@@ -16,6 +16,7 @@ import torch
 import helion
 from helion._compiler.cute import cute_epilogue
 from helion._compiler.cute import target_facts
+from helion._compiler.cute.tcgen05.pointwise_epilogue import silu_div_step_template
 from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
 
@@ -451,10 +452,13 @@ def test_explicit_division_keeps_its_arithmetic_form() -> None:
     # SiLU's division templates route through the packed f32x2 helper: the
     # default form matches ``div.full.f32`` and ``cute_exact_division`` passes
     # ``exact_div=True`` (``div.rn.f32``).
-    assert cute_epilogue._SILU_DIVISION_TEMPLATE == "_cute_silu_exact_f32x2({inner})"
     assert (
-        cute_epilogue._SILU_EXACT_DIVISION_TEMPLATE
-        == "_cute_silu_exact_f32x2({inner}, exact_div=True)"
+        silu_div_step_template(fast_math=False, exact_division=False)
+        == "_cute_silu_exact_f32x2({x})"
+    )
+    assert (
+        silu_div_step_template(fast_math=False, exact_division=True)
+        == "_cute_silu_exact_f32x2({x}, exact_div=True)"
     )
 
 

@@ -178,6 +178,22 @@ def _n_block_admits(env: CompileEnvironment, n: int | torch.SymInt, width: int) 
     return bounds is None or bounds[0] <= width <= bounds[1]
 
 
+def _m_has_narrow_registered_bounds(
+    env: CompileEnvironment, m: int | torch.SymInt
+) -> bool:
+    """Whether ``m``'s block size was explicitly registered with an upper bound
+    below the 256-row 2-CTA carrier (e.g. ``hl.register_block_size(128)``)."""
+    block_id = env.get_block_id(m)
+    if block_id is None:
+        return False
+    try:
+        spec = env.config_spec.block_sizes.block_id_lookup(block_id)
+    except KeyError:
+        return False
+    bounds = spec.registered_bounds
+    return bounds is not None and bounds[1] < 256
+
+
 def _tensor_tma_aligned(tensor: torch.Tensor | None) -> bool:
     """Whether ``tensor``'s static strides and storage offset are 16-byte
     aligned (the stride/offset half of TensorMap alignment; base-pointer
@@ -2181,8 +2197,27 @@ def _plan_cute_tcgen05_search_candidate(
                 # grouped GEMM whose group tile selects rows through offsets;
                 # its families register whole native tiles), or N admits no
                 # tile the ragged batched pipeline lowers: the search keeps
-                # the power-of-two divisors of the extents.
-                max_search_m = min(max_search_m, static_m & -static_m)
+                # the power-of-two divisors of the extents. For device-offset
+                # grouped worklists (``allow_dynamic_hints``), ``static_m`` is
+                # the total packed rows across all groups rather than a single
+                # group's row count, so ragged totals divisible by 32 (e.g.
+                # 4000 or 32) still admit a carrier tile.
+                m_div = static_m & -static_m
+                if (
+                    allow_dynamic_hints
+                    and lhs.ndim < 3
+                    and rhs.ndim < 3
+                    and static_m >= 32
+                    and 32 <= m_div < min_search_m
+                    and _m_has_narrow_registered_bounds(env, m)
+                ):
+                    if static_m >= 128:
+                        max_search_m = min(max_search_m, 128)
+                    else:
+                        min_search_m = min(min_search_m, m_div)
+                        max_search_m = min(max_search_m, m_div)
+                else:
+                    max_search_m = min(max_search_m, m_div)
                 max_search_n = min(max_search_n, static_n & -static_n)
                 max_search_k = min(max_search_k, static_k & -static_k)
                 if (

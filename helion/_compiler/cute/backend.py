@@ -926,6 +926,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
     from .cute_mma import _tcgen05_dual_b_planned
     from .cute_mma import _tcgen05_fp32_lowering_blocked
+    from .cute_mma import _tcgen05_grouped_dual_b_planned
     from .cute_mma import _tcgen05_k_parts_planned
     from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import analyze_cute_mma_node
@@ -1107,6 +1108,10 @@ def _detect_specialized_mma_loop(
             # the K loop's lanes.
             continue
         if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
+        ):
+            continue
+        if candidate.grouped_dual_b_chains and not _tcgen05_grouped_dual_b_planned(
             fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             continue

@@ -149,6 +149,10 @@ class CuteTcgen05GroupedPlan:
     # The source program drops negative-address rows before applying its
     # static M cap; its original signed offset difference remains unchanged.
     clipped_negative_start: bool = False
+    # Unpadded cumulative offsets of length G (no leading zero entry): group 0
+    # starts at 0 and group g > 0 starts at ``offsets[g - 1]`` with end
+    # ``offsets[g]``.
+    offsets_implicit_zero: bool = False
     # A fixed rank-3 S2G descriptor encodes the clipped row interval through
     # coordinates. It retains ALL_TILES tail semantics without a mutable map.
     bounded_output_shift: bool = False
@@ -161,6 +165,9 @@ class CuteTcgen05GroupedPlan:
     # schedule's own start of a group is where its tiles read the operand.
     source_starts: str | None = None
     full_coverage: Tcgen05GroupedFullCoveragePlan | None = None
+    # Hardware CLC work stealing over the device-offset scheduler mailbox
+    # (``SchedulerFamily.GROUPED_MAILBOX`` with ``is_clc_persistent=True``).
+    mailbox_clc: bool = False
 
     def __post_init__(self) -> None:
         assert (self.valid_m is None) == (self.store_m is None)
@@ -426,8 +433,8 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
 
     @property
     def source_tile_n(self) -> int:
-        # a member store's destination tile is its member's
-        if self.member_count > 1:
+        # a member store's or grouped dual-B store's destination tile is its logical N
+        if self.member_count > 1 or self.grouped_dual_b:
             return self.member_bn
         return super().source_tile_n
 
@@ -467,6 +474,16 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     dual_b: bool = False
     dual_b_source_bn: int = 0
     dual_b_swapped: bool = False
+    # Grouped dual-B shared-A worklist: two rank-3 grouped contractions sharing
+    # A lowered into one stacked ``2 * source_tile_n``-wide UMMA feeding a
+    # cross-accumulator TensorSSA FX DAG (``lower_fx_dag_to_tensorssa``).
+    grouped_dual_b: bool = False
+    grouped_dual_b_tiled_mma: str = ""
+    grouped_dual_b_dag: object | None = None
+    grouped_dual_b_acc_nodes: tuple[Node, Node] | None = None
+    grouped_dual_b_output_node: Node | None = None
+    grouped_dual_b_store_node: Node | None = None
+    grouped_dual_b_owned_nodes: frozenset[Node] = frozenset()
 
     @property
     def d_store_layout(self) -> str:
@@ -649,6 +666,13 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
             return
         scheduler_mode = self.grouped.scheduler_mode
         if scheduler_mode is Tcgen05GroupedSchedulerMode.DEVICE_GROUP_SEARCH:
+            if self.grouped.mailbox_clc:
+                assert self.uses_role_local_persistent_body
+                assert self.has_scheduler_warp
+                assert self.is_clc_persistent
+                assert self.grouped.device_split_sizes
+                assert self.grouped.device_layout_kind == "offsets"
+                return
             if self.grouped.orientation is Tcgen05Orientation.NM:
                 assert self.uses_role_local_persistent_body
                 assert self.has_scheduler_warp

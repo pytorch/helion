@@ -325,9 +325,10 @@ def _build_sched_pipeline_consumer_wait_block(
     valid_slot_index: int = _TCGEN05_WORK_TILE_MAILBOX_VALID,
     work_tile_stage_index: str | None = None,
     snapshot: _SchedMailboxSnapshot | None = None,
+    fence_async_shared: bool = True,
 ) -> list[ast.stmt]:
     """Emit the consumer-side wait block for the ``ROLE_LOCAL_WITH_SCHEDULER``
-    sched_pipeline: ``consumer_wait`` → ``fence_view_async_shared``
+    sched_pipeline: ``consumer_wait`` → optional ``fence_view_async_shared``
     → ``sync_warp`` → read the work-tile valid flag.
 
     Shared between ``_build_role_local_while_with_scheduler`` (the
@@ -340,10 +341,14 @@ def _build_sched_pipeline_consumer_wait_block(
 
     ``mbarrier.wait`` PTX stalls the issuing thread until the phase
     flips, so all 32 threads in the warp can call ``consumer_wait``
-    safely (no lane-0 gate needed). The async-shared fence
-    serializes the scheduler-warp's SMEM writes against the
-    consumer's proxy view of SMEM, and ``sync_warp`` keeps the warp
-    lanes consistent before they read the valid flag from SMEM.
+    safely (no lane-0 gate needed). When ``fence_async_shared=True`` (the
+    default for non-mailbox CLC families), the async-shared fence serializes
+    async-proxy writes against the consumer's generic view of SMEM; when
+    ``fence_async_shared=False`` (``GROUPED_MAILBOX`` CLC, whose scheduler
+    warp decodes ``clc_response`` behind its own async-shared fence and
+    publishes ``work_tile_smem`` via generic stores), consumers rely on the
+    pipeline's mbarrier handoff alone. ``sync_warp`` keeps the warp lanes
+    consistent before they read the valid flag from SMEM.
 
     Each call returns *fresh* AST nodes — caller-supplied factory
     pattern (insertion-point-specific copies of the same shape)
@@ -372,6 +377,11 @@ def _build_sched_pipeline_consumer_wait_block(
             f"{work_tile_stage_index}]"
         )
     )
+    async_fence = (
+        [statement_from_string("cute.arch.fence_view_async_shared()")]
+        if fence_async_shared
+        else []
+    )
     if wait_mode == TCGEN05_SCHED_CONSUMER_WAIT_MODE_WARP_LEADER:
         assert snapshot is not None
         return [
@@ -386,8 +396,12 @@ def _build_sched_pipeline_consumer_wait_block(
                 orelse=[],
             ),
             statement_from_string("cute.arch.sync_warp()"),
-            statement_from_string("cute.arch.fence_view_async_shared()"),
-            statement_from_string("cute.arch.sync_warp()"),
+            *async_fence,
+            *(
+                [statement_from_string("cute.arch.sync_warp()")]
+                if fence_async_shared
+                else []
+            ),
             *snapshot.read_block(
                 work_tile_smem, valid_var, valid_slot_index, work_tile_stage_index
             ),
@@ -397,7 +411,7 @@ def _build_sched_pipeline_consumer_wait_block(
             statement_from_string(
                 f"{sched_pipeline}.consumer_wait({sched_consumer_state})"
             ),
-            statement_from_string("cute.arch.fence_view_async_shared()"),
+            *async_fence,
             statement_from_string("cute.arch.sync_warp()"),
             *snapshot.read_block(
                 work_tile_smem, valid_var, valid_slot_index, work_tile_stage_index
@@ -407,7 +421,7 @@ def _build_sched_pipeline_consumer_wait_block(
         statement_from_string(
             f"{sched_pipeline}.consumer_wait({sched_consumer_state})"
         ),
-        statement_from_string("cute.arch.fence_view_async_shared()"),
+        *async_fence,
         statement_from_string("cute.arch.sync_warp()"),
         statement_from_string(f"{valid_var} = {valid_slot} != cutlass.Int32(0)"),
     ]
@@ -459,8 +473,20 @@ class SchedConsumerHandshake:
     valid_slot_index: int = _TCGEN05_WORK_TILE_MAILBOX_VALID
     work_tile_stage_index: str | None = None
     snapshot: _SchedMailboxSnapshot | None = None
+    fence_async_shared: bool = True
 
     def wait(self) -> list[ast.stmt]:
+        if not self.fence_async_shared:
+            return _build_sched_pipeline_consumer_wait_block(
+                sched_pipeline=self.sched_pipeline,
+                sched_consumer_state=self.sched_consumer_state,
+                work_tile_smem=self.work_tile_smem,
+                valid_var=self.valid_var,
+                valid_slot_index=self.valid_slot_index,
+                work_tile_stage_index=self.work_tile_stage_index,
+                snapshot=self.snapshot,
+                fence_async_shared=False,
+            )
         return _build_sched_pipeline_consumer_wait_block(
             sched_pipeline=self.sched_pipeline,
             sched_consumer_state=self.sched_consumer_state,
@@ -620,6 +646,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         return (
             plan is not None
             and plan.is_clc_persistent
+            and not (plan.grouped is not None and plan.grouped.mailbox_clc)
             and self._tcgen05_cluster_m() * self._tcgen05_cluster_n() > 1
         )
 
@@ -4768,6 +4795,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             "sched_pipeline plan; was cute_state.register_tcgen05_sched_pipeline_plan "
             "called by _codegen_cute_mma?"
         )
+        grouped = plan.grouped if (plan := self._tcgen05_plan()) is not None else None
         return SchedConsumerHandshake(
             sched_pipeline=sched_pipeline_plan.pipeline,
             sched_consumer_state=sched_pipeline_plan.consumer_state,
@@ -4780,6 +4808,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 else None
             ),
             snapshot=snapshot,
+            # ``GROUPED_MAILBOX`` CLC writes ``work_tile_smem`` via generic SMEM
+            # stores from the scheduler warp (never through the async proxy;
+            # CLC responses are fenced inside the scheduler warp before being
+            # decoded), so consumer warps need no ``fence_view_async_shared``.
+            fence_async_shared=not (
+                self._scheduler_family() is SchedulerFamily.GROUPED_MAILBOX
+                and grouped is not None
+                and grouped.mailbox_clc
+            ),
         )
 
     def _build_grouped_worklist_nm_scheduler_warp_role_local_while(
@@ -5195,18 +5232,202 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 ]
             )
 
-        prelude: list[ast.stmt] = [
-            *sched.create_stmts(self._tcgen05_group_search_scheduler_create_expr(plan)),
-            create(
-                ast.While,
-                test=expr_from_string(sched.loop_test),
-                body=[
-                    *publish.publish(publish_current_tile_leader_stmts()),
-                    *sched.advance_stmts(),
-                ],
-                orelse=[],
-            ),
-        ]
+        if grouped.mailbox_clc:
+            bidx_var = device_function.new_var("tcgen05_grouped_clc_bidx")
+            bidy_var = device_function.new_var("tcgen05_grouped_clc_bidy")
+            bidz_var = device_function.new_var("tcgen05_grouped_clc_bidz")
+            clc_valid_var = device_function.new_var("tcgen05_grouped_clc_valid")
+            clc_init_stmts: list[ast.stmt] = [
+                statement_from_string("cute.arch.griddepcontrol_wait()")
+            ]
+            clc_tail_stmts: list[ast.stmt] = []
+            if layout.cluster_m > 1:
+                assert sched_plan.clc_fetch_pipeline
+                clc_pipe = sched_plan.clc_fetch_pipeline
+                clc_p = sched_plan.clc_fetch_producer_state
+                clc_c = sched_plan.clc_fetch_consumer_state
+                clc_resp = sched_plan.clc_fetch_response_smem_ptr
+                leader_cta_test = (
+                    "cute.arch.make_warp_uniform("
+                    "cute.arch.block_idx_in_cluster()) == cutlass.Int32(0)"
+                )
+                clc_query_stmts: list[ast.stmt] = [
+                    create(
+                        ast.If,
+                        test=expr_from_string(leader_cta_test),
+                        body=[
+                            statement_from_string(
+                                f"{clc_pipe}.producer_acquire({clc_p})"
+                            ),
+                            statement_from_string("cute.arch.sync_warp()"),
+                            statement_from_string(
+                                "with cute.arch.elect_one():\n"
+                                f"    cute.arch.issue_clc_query("
+                                f"{clc_pipe}.producer_get_barrier({clc_p}), "
+                                f"{clc_resp} + {clc_p}.index, "
+                                "multicast=True)"
+                            ),
+                        ],
+                        orelse=[],
+                    ),
+                    # Advance the register-only producer cursor outside the
+                    # leader-CTA branch so its SSA state dominates the loop
+                    # yield and post-loop producer_tail on both peers.
+                    statement_from_string(emit_pipeline_advance(clc_p)),
+                    statement_from_string(f"{clc_pipe}.consumer_wait({clc_c})"),
+                    statement_from_string(
+                        f"({bidx_var}, {bidy_var}, {bidz_var}, {clc_valid_var}) = "
+                        f"cute.arch.clc_response({clc_resp} + {clc_c}.index)"
+                    ),
+                    statement_from_string("cute.arch.fence_view_async_shared()"),
+                    statement_from_string(
+                        f"with cute.arch.elect_one():\n"
+                        f"    {clc_pipe}.consumer_release({clc_c})"
+                    ),
+                    statement_from_string(emit_pipeline_advance(clc_c)),
+                ]
+                clc_tail_stmts = [
+                    create(
+                        ast.If,
+                        test=expr_from_string(leader_cta_test),
+                        body=[
+                            statement_from_string(
+                                f"{clc_pipe}.producer_tail({clc_p}.clone())"
+                            ),
+                        ],
+                        orelse=[],
+                    ),
+                ]
+            else:
+                assert (
+                    sched_plan.clc_mbar_smem_ptr
+                    and sched_plan.clc_response_smem_ptr
+                    and sched_plan.clc_mbar_phase
+                )
+                clc_mbar = sched_plan.clc_mbar_smem_ptr
+                clc_resp = sched_plan.clc_response_smem_ptr
+                clc_phase = sched_plan.clc_mbar_phase
+                clc_init_stmts.extend(
+                    [
+                        create(
+                            ast.If,
+                            test=expr_from_string(_LEADER_PREDICATE),
+                            body=[
+                                statement_from_string(
+                                    f"cute.arch.mbarrier_init({clc_mbar}, 1)"
+                                ),
+                            ],
+                            orelse=[],
+                        ),
+                        statement_from_string("cute.arch.mbarrier_init_fence()"),
+                        statement_from_string("cute.arch.sync_warp()"),
+                    ]
+                )
+                clc_query_stmts = [
+                    statement_from_string("cute.arch.sync_warp()"),
+                    create(
+                        ast.If,
+                        test=expr_from_string(_LEADER_PREDICATE),
+                        body=[
+                            statement_from_string(
+                                f"cute.arch.mbarrier_arrive_and_expect_tx("
+                                f"{clc_mbar}, 16)"
+                            ),
+                            statement_from_string(
+                                f"_cute_issue_clc_query_nomulticast("
+                                f"{clc_mbar}, {clc_resp})"
+                            ),
+                        ],
+                        orelse=[],
+                    ),
+                    statement_from_string("cute.arch.sync_warp()"),
+                    statement_from_string(
+                        f"cute.arch.mbarrier_wait({clc_mbar}, {clc_phase})"
+                    ),
+                    statement_from_string(
+                        f"{clc_phase} = {clc_phase} ^ cutlass.Int32(1)"
+                    ),
+                    statement_from_string(
+                        f"({bidx_var}, {bidy_var}, {bidz_var}, {clc_valid_var}) = "
+                        f"cute.arch.clc_response({clc_resp})"
+                    ),
+                    statement_from_string("cute.arch.fence_view_async_shared()"),
+                ]
+            prelude: list[ast.stmt] = [
+                *clc_init_stmts,
+                *sched.create_stmts(
+                    self._tcgen05_group_search_scheduler_create_expr(plan)
+                ),
+                statement_from_string(f"{clc_valid_var} = cutlass.Int32(1)"),
+                create(
+                    ast.While,
+                    test=expr_from_string(f"{clc_valid_var} != cutlass.Int32(0)"),
+                    body=[
+                        create(
+                            ast.While,
+                            test=expr_from_string(sched.loop_test),
+                            body=[
+                                *publish.publish(publish_current_tile_leader_stmts()),
+                                statement_from_string(
+                                    f"{sched_var}._current_work_linear_idx = "
+                                    f"{sched_var}._current_work_linear_idx + "
+                                    "cutlass.Int32(cute.arch.grid_dim()[2])"
+                                ),
+                                statement_from_string(
+                                    f"{sched.work_tile_var} = {sched_var}.get_current_work()"
+                                ),
+                            ],
+                            orelse=[],
+                        ),
+                        *clc_query_stmts,
+                        create(
+                            ast.If,
+                            test=expr_from_string(
+                                f"{clc_valid_var} != cutlass.Int32(0)"
+                            ),
+                            body=[
+                                create(
+                                    ast.If,
+                                    test=expr_from_string(
+                                        f"{bidz_var} < {sched_var}.search_state.tile_count_prev_group"
+                                    ),
+                                    body=[
+                                        statement_from_string(
+                                            f"{sched_var}.search_state = "
+                                            "cutlass.utils.create_initial_search_state()"
+                                        )
+                                    ],
+                                    orelse=[],
+                                ),
+                                statement_from_string(
+                                    f"{sched_var}._current_work_linear_idx = {bidz_var}"
+                                ),
+                                statement_from_string(
+                                    f"{sched.work_tile_var} = {sched_var}.get_current_work()"
+                                ),
+                            ],
+                            orelse=[],
+                        ),
+                    ],
+                    orelse=[],
+                ),
+                *clc_tail_stmts,
+            ]
+        else:
+            prelude = [
+                *sched.create_stmts(
+                    self._tcgen05_group_search_scheduler_create_expr(plan)
+                ),
+                create(
+                    ast.While,
+                    test=expr_from_string(sched.loop_test),
+                    body=[
+                        *publish.publish(publish_current_tile_leader_stmts()),
+                        *sched.advance_stmts(),
+                    ],
+                    orelse=[],
+                ),
+            ]
 
         if (
             grouped.full_coverage is not None

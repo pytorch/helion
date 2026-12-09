@@ -961,6 +961,22 @@ def _grouped_worklist_search_pid(state: CuteTcgen05Config) -> str | None:
     return None
 
 
+def _is_grouped_mailbox_clc_admitted(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether ``config`` is an admitted device-offsets ``GROUPED_MAILBOX`` CLC
+    schedule (M,N orientation or full-allocation A, single-cluster along N)."""
+    return (
+        repair._is_grouped_mailbox_clc_config(config)
+        and state.grouped_device_worklist_supported
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and (
+            config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+            or config.get("tcgen05_grouped_worklist_orientation") == "mn"
+        )
+    )
+
+
 def prepare_normalization(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -991,17 +1007,16 @@ def prepare_normalization(
             config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
                 Tcgen05PersistenceModel.STATIC_PERSISTENT.value
             )
-    # The static-persistent worker is the only one a device worklist has:
-    # codegen admits runtime-direct (the host's tile table) only on a kernel
-    # without device split sizes, and a grouped CLC schedule only on the
-    # runtime-direct worklist. A sample that asks for runtime-direct loses
-    # the request, and one that carries CLC takes the static-persistent
-    # model, on a flat grid and on a persistent pid type alike: here, before
-    # the options below are judged (they refuse CLC and runtime-direct).
+    # Device-worklist samples drop runtime-direct (the host tile table is
+    # unavailable when split sizes live on device) and demote CLC to
+    # static-persistent except on admitted GROUPED_MAILBOX CLC shapes (M,N or
+    # full-allocation A with cluster_n=1).
     if device_worklist_sample:
         if config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY) is True:
             config.pop(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY)
-        if repair._is_grouped_clc_config(config):
+        if repair._is_grouped_clc_config(
+            config
+        ) and not _is_grouped_mailbox_clc_admitted(state, config):
             # (the scheduler role goes with the model, as in the grouped CLC
             # check below)
             config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
@@ -1011,6 +1026,10 @@ def prepare_normalization(
                 Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
             )
             config[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 0
+    # Normalize grouped dual-B before the M,N projection and full-allocation
+    # checks below: dual-B rewrites sampled N,M configs onto M,N, and those
+    # checks must see the final orientation so normalization is idempotent.
+    repair._normalize_grouped_dual_b(state, config, fix_invalid=fix_invalid)
     # A sampled M,N worklist is projected onto its physical profile first:
     # the full-allocation, ring and panel options below are judged on the
     # CTA pair, row tile and width that codegen will see.
@@ -1077,15 +1096,15 @@ def prepare_normalization(
         ):
             config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
     # In M,N orientation transposed weights are the worklist's MN-major B,
-    # which the launch reads through the descriptor it rewrites for every
-    # group and refuses beside an immutable one. The compiler's own M,N seeds
-    # of such a binding carry no immutable option
-    # (``_tcgen05_grouped_mn_device_tile_seeds``), and a sampled M,N worklist
-    # keeps its tiles on the mutable descriptors with them, where the bind
-    # has those seeds (``grouped_device_mn_major_b_offered``).
+    # which supports immutable descriptors only via rank-3 B when
+    # ``grouped_mn_full_allocation_supported`` holds (contiguous MN-major
+    # weights within the rank-3 index domain and pure output proof). Where that
+    # proof does not hold, a sampled M,N worklist falls back to the mutable
+    # per-group descriptors.
     if (
         fix_invalid
         and state.grouped_device_mn_major_b_offered
+        and not state.grouped_mn_full_allocation_supported
         and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
         == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
@@ -1143,16 +1162,17 @@ def prepare_normalization(
                     state.grouped_device_worklist_supported
                     and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
                     == TCGEN05_GROUPED_MODE_WORKLIST_NM
-                    and config.get("tcgen05_cluster_m", 1) == 2
+                    and config.get("tcgen05_cluster_m", 1) in (1, 2)
                     and config.get("tcgen05_cluster_n", 1)
                     in (
                         (1, 2)
                         if config.get("tcgen05_grouped_worklist_orientation", "nm")
                         == "mn"
+                        and config.get("tcgen05_cluster_m", 1) == 2
                         else (1,)
                     )
                     and config.get("num_sm_multiplier", 1) == 1
-                    and not repair._is_grouped_clc_config(config)
+                    and not repair._is_grouped_runtime_direct_clc_config(config)
                     and config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY, False)
                     is False
                     and config.get(TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY)
@@ -1175,7 +1195,10 @@ def prepare_normalization(
     repair._normalize_grouped_grid_multiplier(config, fix_invalid=fix_invalid)
     grouped_mode = config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
     grouped_clc = repair._is_grouped_clc_config(config)
-    if grouped_clc and not repair._is_grouped_runtime_direct_clc_config(config):
+    grouped_mailbox_clc = _is_grouped_mailbox_clc_admitted(state, config)
+    if grouped_clc and not (
+        repair._is_grouped_runtime_direct_clc_config(config) or grouped_mailbox_clc
+    ):
         if fix_invalid:
             config.pop(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, None)
             config[TCGEN05_STRATEGY_CONFIG_KEY] = (
@@ -2872,7 +2895,13 @@ def flat_fields(
         # render the tiles a sample gives it, and each such member costs the
         # search a compile and its timings. Explicit configs may still name it.
         lane_store = (
-            state.grouped_row_placement or state.grouped_worklist_program
+            state.grouped_row_placement
+            or state.grouped_worklist_program
+            or state.grouped_dual_b
+            or (
+                state.grouped_device_worklist_supported
+                and (state.grouped_carrier_bm < 256 or state.grouped_carrier_bn < 128)
+            )
         ) and TCGEN05_GROUPED_MODE_WORKLIST_NM in modes
         fields[TCGEN05_GROUPED_MODE_CONFIG_KEY] = _enum_fragment_with_seed_values(
             (None,),

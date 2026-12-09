@@ -4532,6 +4532,32 @@ def _try_splice_tcgen05_unary_epilogue(
         return None
     if not isinstance(tensor, torch.Tensor):
         return None
+    for result_var, tv in cute_state.tcgen05.store_values.items():
+        if (
+            tv.grouped_dual_b
+            and tv.grouped_dual_b_dag is not None
+            and tv.grouped_dual_b_store_node is state.fx_node
+        ):
+            rewritten_stmt = _codegen_cute_store_tcgen05_tile(
+                state,
+                tensor,
+                subscript,
+                ast_subscript,
+                extra_mask,
+                result_var,
+            )
+            if rewritten_stmt is not None:
+                state.codegen.allow_dead_assignments_owned_by_nodes(
+                    tuple(tv.grouped_dual_b_owned_nodes)
+                )
+                stmts = (
+                    rewritten_stmt
+                    if isinstance(rewritten_stmt, list)
+                    else [rewritten_stmt]
+                )
+                for stmt in stmts:
+                    state.add_statement(stmt)
+                return ast.Constant(value=None)
     analyzed = analyze_tcgen05_unary_epilogue_chain(
         state,
         value_node,

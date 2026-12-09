@@ -2179,13 +2179,17 @@ TCGEN05_GROUPED_RUNTIME_DIRECT_CLC_MAX_CLUSTERS = (1 << 16) - 1
 # Compact source rows avoid padding small-M experts to the historical 224-row
 # default while retaining the 32-row granularity of the validated store wave.
 TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE = 32
+# 64-row tile: used by 1-CTA M,N decode worklists (mma_m=64, mma_n in (128, 256))
+# and, in N,M orientation, by the proved dense-local source64 profile.
+TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE = 64
 TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE = 128
 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT = 224
 TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE = 256
 TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES = (64, 128)
 # An M,N worklist issues the packed rows as the physical MMA M tile and its
-# own N width; the N,M tiles above (32, 224) are not M,N row tiles.
+# own N width; the N,M tiles (32, 224) are not M,N row tiles.
 TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES = (
+    TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
 )
@@ -2208,13 +2212,6 @@ TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,
     TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
 )
-# N,M orientation maps the packed source-M tile onto the physical MMA-N mode.
-# Keep the role-specific alias so descriptor assertions do not appear to be
-# validating an MMA dimension against an unrelated packing knob.
-# External worklists retain their established packing domain. Device layouts
-# additionally admit source128 on ONE and TWO; source64 remains admitted only
-# by the dense-local proof.
-TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE = 64
 # The compute capabilities that the grouped worklist heuristic seeds
 # (``CuteTcgen05GroupedWorklistHeuristic``): both Blackwell datacenter ones.
 TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = frozenset({"sm100", "sm103"})
@@ -2300,14 +2297,19 @@ TCGEN05_ONE_CTA_MIN_BLOCK_M = 64
 TCGEN05_ONE_CTA_MAX_BLOCK_M = 128
 
 
-def tcgen05_grouped_worklist_block_sizes(block_k: int) -> list[int]:
-    """The block sizes of a grouped N,M worklist config: the DSL tile of 256
-    by 128 that every such config keeps
+def tcgen05_grouped_worklist_block_sizes(
+    block_k: int,
+    *,
+    block_m: int = TCGEN05_TWO_CTA_BLOCK_M,
+    block_n: int = 128,
+) -> list[int]:
+    """The block sizes of a grouped N,M worklist config: the DSL carrier tile
+    that every such config keeps
     (:func:`resolve_tcgen05_grouped_worklist_mma_shape`), and its K block.
 
     The seed heuristics build each worklist config from it, and the grouped
     worklist's plan reads a branch that block sizes decide under it."""
-    return [256, 128, block_k]
+    return [block_m, block_n, block_k]
 
 
 def resolve_tcgen05_grouped_worklist_mma_shape(
@@ -2378,18 +2380,42 @@ def resolve_tcgen05_grouped_worklist_mma_profile(
     if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn":
         source_m = config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY, 128)
         mma_n = config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY, 256)
+        cluster_m = config.get("tcgen05_cluster_m", 1)
+        cluster_n = config.get("tcgen05_cluster_n", 1)
         if (
             type(source_m) is int
             and source_m in TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES
             and type(mma_n) is int
             and mma_n in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
-            and config.get("tcgen05_cluster_m", 1) == 2
-            and config.get("tcgen05_cluster_n", 1) in (1, 2)
+            and (
+                (
+                    cluster_m == 2
+                    and cluster_n in (1, 2)
+                    and source_m
+                    in (
+                        TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+                        TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+                    )
+                )
+                or (
+                    cluster_m == 1
+                    and cluster_n == 1
+                    and source_m
+                    in (
+                        TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
+                        TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+                    )
+                    and mma_n in (128, 256)
+                )
+            )
             and block_k in (64, 128)
             and config.get(TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY)
             in (None, source_m)
         ):
-            return Tcgen05GroupedWorklistMmaProfile(2, source_m, source_m, mma_n)
+            assert type(cluster_m) is int
+            return Tcgen05GroupedWorklistMmaProfile(
+                cluster_m, source_m, source_m, mma_n
+            )
         return None
     cluster_m = config.get("tcgen05_cluster_m", 1)
     source_m_tile = config.get(
@@ -2896,6 +2922,8 @@ def tcgen05_grouped_worklist_smem_bytes(
     immutable_ab_tensormaps: bool = False,
     immutable_d_tensormap: bool = False,
     output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+    mailbox_clc: bool = False,
+    grouped_dual_b: bool = False,
 ) -> int:
     """Return the worklist allocation bound for the resolved physical modes.
 
@@ -2945,6 +2973,18 @@ def tcgen05_grouped_worklist_smem_bytes(
     offset = _append_aligned_tcgen05_smem(offset, 8, 8)
     offset = _append_aligned_tcgen05_smem(offset, acc_stages * 2 * 8, 8)
     offset = _append_aligned_tcgen05_smem(offset, sched_stage_count * 2 * 8, 8)
+    # GROUPED_MAILBOX CLC allocates its fetch/response state beside the
+    # scheduler pipeline right before the A/B staging rings: 2-CTA allocates
+    # 2-stage fetch barriers (4 x Int64) and 16-byte-aligned response slots
+    # (2 x Uint128); 1-CTA allocates 1 response (4 x Int32, 16-byte aligned)
+    # and 1 mbarrier (Int64) via ``_emit_clc_smem_setup``.
+    if mailbox_clc:
+        if cluster_m > 1:
+            offset = _append_aligned_tcgen05_smem(offset, 4 * 8, 8)
+            offset = _append_aligned_tcgen05_smem(offset, 2 * 16, 16)
+        else:
+            offset = _append_aligned_tcgen05_smem(offset, 4 * 4, 16)
+            offset = _append_aligned_tcgen05_smem(offset, 8, 8)
     # A/B stages, mutable input TensorMaps, and AB barriers.
     offset = _append_aligned_tcgen05_smem(
         offset, ab_stages * a_stage_bytes // cluster_m, 128
@@ -2953,7 +2993,8 @@ def tcgen05_grouped_worklist_smem_bytes(
         offset, ab_stages * b_stage_bytes // cluster_m, 128
     )
     if not immutable_ab_tensormaps:
-        offset = _append_aligned_tcgen05_smem(offset, 2 * 128, 128)
+        ab_tmap_count = 3 if grouped_dual_b and cluster_m == 1 else 2
+        offset = _append_aligned_tcgen05_smem(offset, ab_tmap_count * 128, 128)
     # PipelineTmaUmma owns a full and an empty barrier for every AB stage.
     offset = _append_aligned_tcgen05_smem(offset, ab_stages * 2 * 8, 8)
     if output_staging in (

@@ -137,7 +137,6 @@ def _helion__grouped_offsets_k64(offsets, a, weights, out, tcgen05_grouped_tile_
         tcgen05_tmem_allocator.relinquish_alloc_permit()
     tcgen05_exec_acc_tmem_ptr = cute.make_ptr(cutlass.Float32, 0, cute.AddressSpace.tmem, assumed_align=16)
     tcgen05_epi_acc_tmem_ptr = cute.make_ptr(cutlass.Float32, 0, cute.AddressSpace.tmem, assumed_align=16)
-    cute.arch.sync_threads()
     if tcgen05_exec_active or tcgen05_epi_active:
         tcgen05_tmem_allocator.wait_for_alloc()
     if tcgen05_exec_active:

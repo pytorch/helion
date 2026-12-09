@@ -1313,6 +1313,7 @@ def _tcgen05_grouped_dynamic_tensormap_workspace(
     device: torch.device,
     tensormap_count: int,
     num_sm_multiplier: int = 1,
+    min_workspace_rows: int | None = None,
 ) -> torch.Tensor:
     num_sm = get_num_sm(device)
     workspace_rows = grouped_static_active_clusters(
@@ -1321,6 +1322,8 @@ def _tcgen05_grouped_dynamic_tensormap_workspace(
         reserved_sms=0,
         num_sm_multiplier=num_sm_multiplier,
     )
+    if min_workspace_rows is not None and min_workspace_rows > workspace_rows:
+        workspace_rows = min_workspace_rows
     stream_handle, capture_id = _cuda_stream_capture_context(device)
     cache_key = (
         device.type,
@@ -1410,14 +1413,44 @@ def _tcgen05_grouped_device_source_m_tile_supported(plan: dict[str, object]) -> 
     """Admit compact ONE profiles and retain the proved source64 contract."""
     source_m_tile = plan.get("source_m_tile")
     if plan.get("orientation", "mn") == "mn":
+        dual_b = plan.get("rhs2_idx") is not None
         return (
             plan.get("kind") == "tcgen05_grouped_static_persistent"
             and plan.get("scheduler_mode") == "device_group_search"
-            and source_m_tile in (128, 256)
+            and source_m_tile in (64, 128, 256)
             and plan.get("bm") == source_m_tile
-            and plan.get("bn") in (128, 192, 224, 256)
-            and plan.get("cluster_m") == 2
-            and plan.get("cluster_n") in (1, 2)
+            and (
+                (
+                    plan.get("bn") in (64, 128)
+                    and (
+                        (
+                            plan.get("cluster_m") == 2
+                            and source_m_tile == 256
+                            and plan.get("cluster_n") in (1, 2)
+                        )
+                        or (
+                            plan.get("cluster_m") == 1
+                            and source_m_tile in (64, 128)
+                            and plan.get("cluster_n") == 1
+                        )
+                    )
+                )
+                if dual_b
+                else (
+                    (
+                        plan.get("bn") in (128, 192, 224, 256)
+                        and plan.get("cluster_m") == 2
+                        and source_m_tile in (128, 256)
+                        and plan.get("cluster_n") in (1, 2)
+                    )
+                    or (
+                        plan.get("bn") in (128, 256)
+                        and plan.get("cluster_m") == 1
+                        and source_m_tile in (64, 128)
+                        and plan.get("cluster_n") == 1
+                    )
+                )
+            )
             and plan.get("device_split_sizes") is True
             and plan.get("device_layout_kind") in ("offsets", "split_sizes")
         )
@@ -1524,9 +1557,16 @@ def _validate_tcgen05_grouped_device_split_sizes(
 ) -> None:
     group_count = _plan_int_value(plan, "group_count")
     layout_kind = _tcgen05_grouped_device_layout_kind(plan)
-    expected_values = group_count + (layout_kind == "offsets")
+    offsets_implicit_zero = bool(plan.get("offsets_implicit_zero"))
+    expected_values = group_count + (
+        layout_kind == "offsets" and not offsets_implicit_zero
+    )
     if int(split_sizes.numel()) != expected_values:
-        expected_shape = "[G + 1]" if layout_kind == "offsets" else "[G]"
+        expected_shape = (
+            "[G + 1]"
+            if layout_kind == "offsets" and not offsets_implicit_zero
+            else "[G]"
+        )
         raise exc.BackendUnsupported(
             "cute",
             f"tcgen05 grouped device {layout_kind} must have shape {expected_shape}",
@@ -1566,7 +1606,8 @@ def _validate_tcgen05_grouped_device_split_sizes(
             "divisible by the CTA K tile",
         )
     if (
-        source_m_tile == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+        _tcgen05_plan_orientation(plan) == "nm"
+        and source_m_tile == TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
         and split_sizes.dtype != torch.int32
     ):
         raise exc.BackendUnsupported(
@@ -1685,16 +1726,20 @@ def _validate_tcgen05_grouped_device_split_sizes(
 def _tcgen05_grouped_device_split_total_clusters(
     plan: dict[str, object],
 ) -> int:
-    """Return a value-independent bound for device split-size metadata.
+    """Return the cluster grid extent for device split-size metadata.
 
-    The kernel clips every raw group interval to the packed ``[0, M)`` extent,
-    and a worklist that places its rows, which keeps the rows of a group
-    behind that extent, takes the M rows of the source's row loop at most.
-    So any one group can expose at most ``ceil(M / source_m_tile)`` row tiles,
-    regardless of split signs, sums, or overlaps.  Multiply that bound by G
-    and by the output-column cluster count.  The wrapper caps the physical grid
-    at the active-cluster limit, so this conservative logical bound does not
-    increase resident clusters and requires no host read of split values.
+    For static-persistent schedules, the kernel clips every raw group interval
+    to ``[0, M)``, so each group exposes at most ``ceil(M / source_m_tile)``
+    row tiles regardless of split signs or overlaps; multiplying by ``G`` and
+    by the output-column cluster count gives a value-independent logical bound
+    while the wrapper caps the physical grid at the active-cluster limit.
+
+    For ``grouped_mailbox_clc``, the grid launches one cluster per ``z`` entry,
+    so we size ``z`` to the tight pigeonhole bound for monotonic offsets
+    ``floor((M + G * (source_m_tile - 1)) / source_m_tile) * n_clusters``.
+    The device CLC scheduler strides each ``bidz`` by ``grid_dim.z``, so even
+    non-monotonic or overlapping offsets whose total tiles exceed that grid
+    still visit every real tile exactly once without a host sync.
     """
     group_count = _plan_int_value(plan, "group_count")
     m_size = _plan_int_value(plan, "m_size")
@@ -1719,8 +1764,16 @@ def _tcgen05_grouped_device_split_total_clusters(
         else physical_mma_m
     )
     n_clusters = (n_size + physical_columns - 1) // physical_columns
-    packed_m_clusters = (m_size + source_m_tile - 1) // source_m_tile
-    total_clusters = n_clusters * group_count * packed_m_clusters
+    if plan.get("grouped_mailbox_clc"):
+        # Tight pigeonhole bound for monotonic device offsets:
+        # sum_e ceil(m_e / B) <= floor((M + E * (B - 1)) / B).
+        # The device CLC scheduler strides each bidz by grid_dim.z so even
+        # non-monotonic/overlapping offsets visit every real tile exactly once.
+        packed_m_tiles = (m_size + group_count * (source_m_tile - 1)) // source_m_tile
+        total_clusters = n_clusters * packed_m_tiles
+    else:
+        packed_m_clusters = (m_size + source_m_tile - 1) // source_m_tile
+        total_clusters = n_clusters * group_count * packed_m_clusters
     if total_clusters > torch.iinfo(torch.int32).max:
         raise exc.BackendUnsupported(
             "cute",
@@ -3205,7 +3258,10 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         m = _plan_int_value(plan, "m_size")
         n = _plan_int_value(plan, "n_size")
         k = _plan_int_value(plan, "k_total_size")
-        length = groups + (_tcgen05_grouped_device_layout_kind(plan) == "offsets")
+        length = groups + (
+            _tcgen05_grouped_device_layout_kind(plan) == "offsets"
+            and not bool(plan.get("offsets_implicit_zero"))
+        )
         tensors = (lhs, rhs, layout)
         bound = plan.get("borrowed_read_layouts")
         actual = tuple((str(t.dtype), t.stride()) for t in tensors)
@@ -3449,6 +3505,31 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             "tcgen05 grouped dynamic A/B TensorMaps require 16-byte-aligned "
             "A/B bases and outer strides",
         )
+    rhs2_idx = plan.get("rhs2_idx")
+    if rhs2_idx is not None:
+        if (
+            not isinstance(rhs2_idx, int)
+            or not (0 <= rhs2_idx < len(args))
+            or not isinstance(args[rhs2_idx], torch.Tensor)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "invalid grouped dual-B second weights tensor metadata",
+            )
+        rhs2 = args[rhs2_idx]
+        assert isinstance(rhs2, torch.Tensor)
+        if (
+            rhs2.device != rhs.device
+            or rhs2.dtype != rhs.dtype
+            or rhs2.shape != rhs.shape
+            or rhs2.stride() != rhs.stride()
+            or int(rhs2.data_ptr()) % alignment != 0
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "grouped dual-B second weights tensor must match primary weights "
+                "device, dtype, shape, strides, and 16-byte base alignment",
+            )
 
 
 def _validate_tcgen05_grouped_fixed_tensormaps(
@@ -4786,18 +4867,30 @@ def _build_cute_schema_and_args(
                 plan, args, descriptor.plans
             )
             workspace_name = _plan_str_value(plan, "ab_tensormaps_arg")
-            tensormap_count = 3 if bool(plan.get("dynamic_d_tensormap")) else 2
+            tensormap_count = (
+                (4 if bool(plan.get("dynamic_d_tensormap")) else 3)
+                if bool(plan.get("grouped_dual_b_1cta"))
+                else (3 if bool(plan.get("dynamic_d_tensormap")) else 2)
+            )
         elif bool(plan.get("dynamic_d_tensormap")):
             workspace_name = _plan_str_value(plan, "d_tensormaps_arg")
             tensormap_count = 1
         _validate_tcgen05_grouped_dynamic_d_tensormap(cute_kernel, plan, args, schedule)
         _validate_tcgen05_grouped_descriptor_output(plan, descriptor_output)
         if workspace_name is not None:
+            min_rows: int | None = None
+            if plan.get("grouped_mailbox_clc"):
+                min_rows = (
+                    _plan_int_value(plan, "cluster_m")
+                    * _plan_int_value(plan, "cluster_n")
+                    * _tcgen05_grouped_device_split_total_clusters(plan)
+                )
             workspace = _tcgen05_grouped_dynamic_tensormap_workspace(
                 cute_kernel,
                 device=layout.device,
                 tensormap_count=tensormap_count,
                 num_sm_multiplier=cast("int", plan.get("num_sm_multiplier", 1)),
+                min_workspace_rows=min_rows,
             )
             append_wrapper_tensor(workspace_name, workspace, owned=True)
 
