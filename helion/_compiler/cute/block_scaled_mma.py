@@ -38,6 +38,8 @@ from .block_scaled_config import EPILOGUE_TEAMS_KEY
 from .block_scaled_config import GATED_LANE_PAIRS_KEY
 from .block_scaled_config import IDLE_EXIT_KEY
 from .block_scaled_config import K_PREFIX_K_LIMIT
+from .block_scaled_config import L2_GROUP_M_CHOICES
+from .block_scaled_config import L2_GROUP_M_KEY
 from .block_scaled_config import MIXED_ROWS_KEY
 from .block_scaled_config import NVFP4_MAX_STAGES
 from .block_scaled_config import POOLED_MAX_BATCHES
@@ -48,25 +50,30 @@ from .block_scaled_config import ROUTE_WARP_KEY
 from .block_scaled_config import ROW_SCALE_PER_TILE
 from .block_scaled_config import ROW_SCALE_REUSE_KEY
 from .block_scaled_config import ROWS_FIRST_KEY
+from .block_scaled_config import TMA_OUTPUT_KEY
 from .block_scaled_config import WIDE_TILE_N
 from .block_scaled_config import block_scaled_workspace_shape
 from .block_scaled_config import default_scaled_mma
 from .block_scaled_config import direct_scale_threads
+from .block_scaled_config import direct_stage_bytes
+from .block_scaled_config import dual_b_second_accumulator_fits
 from .block_scaled_config import epilogue_register_cap
-from .block_scaled_config import mxfp8_direct_stage_bytes
 from .block_scaled_config import mxfp8_second_accumulator_fits
 from .block_scaled_config import nvfp4_pipeline_fits
 from .block_scaled_config import nvfp4_second_accumulator_fits
-from .block_scaled_config import nvfp4_stage_bytes
 from .block_scaled_config import paired_direct_tiles
 from .block_scaled_config import pooled_batches_fit
 from .block_scaled_config import shared_batch_workers
 from .block_scaled_config import tile_walk_fits
+from .block_scaled_config import tma_output_stage_count
+from .block_scaled_config import tma_output_supported
 from .block_scaled_dot import GROUP_AXIS
 from .block_scaled_dot import GROUP_ELEMENTS
 from .block_scaled_dot import ScaledDot
 from .block_scaled_dot import group_coordinate
-from .block_scaled_dot import match_scaled_dot
+from .block_scaled_dot import match_scaled_dots
+from .block_scaled_epilogue import EpilogueProgramPlan
+from .block_scaled_epilogue import match_pointwise_block_scaled_epilogue
 from .block_scaled_fused_layout import contiguous_scale_prefix
 from .block_scaled_fused_layout import has_blocked_scales
 from .block_scaled_gated_columns import match_gated_columns
@@ -81,6 +88,7 @@ from .block_scaled_provenance import _plain_load
 from .block_scaled_provenance import operand_fingerprint
 from .block_scaled_provenance import packed_store_axis
 from .block_scaled_provenance import packed_subscript_coordinate
+from .block_scaled_provenance import same_packed_operand
 from .block_scaled_row_base import RowBase
 from .block_scaled_row_base import match_row_base
 from .block_scaled_row_placement import RowPlacement
@@ -196,6 +204,8 @@ class BlockScaledMmaPlan:
     # Batched MXFP8: a worker's tile index counts a column tile's live row
     # tiles first (``cute_scaled_rows_first``).
     rows_first: bool = False
+    # 2-D L2 swizzle group height along M (``cute_scaled_l2_group_m``).
+    l2_group_m: int = 1
     # ``cute_scaled_mixed_rows``: the pool takes a product's row tiles
     # alternately from the two halves of its live rows.
     mixed_rows: bool = False
@@ -206,6 +216,14 @@ class BlockScaledMmaPlan:
 
     # Ordered FP32 loads: one value per logical output row and one per tensor.
     output_scales: tuple[torch.Tensor, ...] = ()
+    # Dual-B second RHS operand sharing ``lhs`` (2-D direct consumer).
+    rhs1: PreparedOperand | None = None
+    # Serialized ``PointwiseBlockScaledEpilogue.to_plan_tuple()`` when a
+    # general ``PointwiseLowering`` epilogue drives the store.
+    epilogue_program: EpilogueProgramPlan | None = None
+    # Whether the packed epilogue may fuse ``a * b + c`` into ``fma_packed_f32x2``
+    # (mirrors ``Settings.fp_contraction``).
+    epilogue_allow_fma: bool = True
 
     @property
     def register_cap(self) -> int | None:
@@ -215,10 +233,16 @@ class BlockScaledMmaPlan:
 
     @property
     def scale_team_threads(self) -> int:
-        """Threads of the transform team: the batched MXFP8 consumer reads
-        its scale atoms as they are and has none."""
-        batched_mxfp8 = self.format == "mxfp8" and self.batch_size is not None
-        return 0 if batched_mxfp8 else self.scale_fold_threads
+        """Threads of the transform team: direct unfolded consumers (batched
+        MXFP8, MXFP4, or unsigned-scale NVFP4 with scale_fold_threads=0)
+        read their scale atoms as they are and have none."""
+        if (
+            (self.format == "mxfp8" and self.batch_size is not None)
+            or self.format == "mxfp4"
+            or (self.fused is not None and self.scale_fold_threads == 0)
+        ):
+            return 0
+        return self.scale_fold_threads
 
     def to_wrapper_dict(
         self,
@@ -279,10 +303,34 @@ class BlockScaledMmaPlan:
             "epilogue_n": self.epilogue_n,
             "fused": self.fused,
         }
-        # The batched direct consumer is one device form for both formats.
+        # Direct unfolded/fused consumers share one device form across NVFP4, MXFP4, and MXFP8.
         batched_mxfp8 = self.format == "mxfp8" and self.batch_size is not None
-        if (self.format == "nvfp4" or batched_mxfp8) and self.accumulator_stages != 1:
+        direct_2d_unfolded = (
+            self.batch_size is None
+            and self.fused is not None
+            and (self.format in ("mxfp4", "mxfp8") or self.scale_fold_threads == 0)
+        )
+        if (
+            self.format in ("nvfp4", "mxfp4") or batched_mxfp8 or direct_2d_unfolded
+        ) and self.accumulator_stages != 1:
             wrapper_plan["accumulator_stages"] = self.accumulator_stages
+        if (
+            self.batch_size is None
+            and self.tma_output
+            and (self.format in ("nvfp4", "mxfp4") or direct_2d_unfolded)
+        ):
+            wrapper_plan["tma_output"] = True
+        if self.l2_group_m != 1:
+            wrapper_plan["l2_group_m"] = self.l2_group_m
+        if self.epilogue_program is not None:
+            wrapper_plan["epilogue_program"] = self.epilogue_program
+            if not self.epilogue_allow_fma:
+                wrapper_plan["epilogue_allow_fma"] = False
+        if self.rhs1 is not None:
+            wrapper_plan["dual_b"] = True
+            rhs1_pos = 5 + len(self.output_scales)
+            wrapper_plan["rhs1_name"] = names[rhs1_pos]
+            wrapper_plan["rhs1_scale_name"] = names[rhs1_pos + 1]
         if self.batch_size is not None:
             wrapper_plan["block_scaled_batch_size"] = self.batch_size
             assert self.row_prefix is not None
@@ -330,10 +378,10 @@ class BlockScaledMmaPlan:
                     ),
                 )
             }
-        elif self.format == "nvfp4":
-            # One NVFP4 product: every tensor of the caller's that the device
-            # code reads or stores, in the element types and layouts it is
-            # compiled for.
+        elif self.format in ("nvfp4", "mxfp4") or direct_2d_unfolded:
+            # One 2-D block-scaled product: every tensor of the caller's that
+            # the device code reads or stores, in the element types and layouts
+            # it is compiled for.
             wrapper_plan["operand_layouts"] = {
                 role: (
                     str(t.dtype),
@@ -346,6 +394,14 @@ class BlockScaledMmaPlan:
                     ("lhs_scale", self.lhs.source.scale),
                     ("rhs_scale", self.rhs.source.scale),
                     ("out", self.output),
+                    *(
+                        (
+                            ("rhs1", self.rhs1.source.tensor),
+                            ("rhs1_scale", self.rhs1.source.scale),
+                        )
+                        if self.rhs1 is not None
+                        else ()
+                    ),
                     *(
                         (("row_prefix", self.row_prefix.bounds),)
                         if self.row_prefix is not None
@@ -427,6 +483,8 @@ class BlockScaledMmaPlan:
             if self.row_base is not None:
                 wrapper_plan["row_base_index"] = self.row_base.index
                 wrapper_plan["row_base_shift"] = self.row_base.shift
+        elif direct_2d_unfolded:
+            wrapper_plan["format"] = self.format
         elif self.format == "mxfp8":
             wrapper_plan["format"] = self.format
             wrapper_plan["rhs_transposed"] = self.rhs_transposed
@@ -460,9 +518,9 @@ class BlockScaledMmaPlan:
 
     @property
     def workspace_bytes(self) -> int:
-        # A batched plan reads both packed operands and their scales directly:
+        # Fused / direct plans read both packed operands and their scales directly:
         # the workspace argument is only the entry's placeholder.
-        if self.fused_scales or self.batch_size is not None:
+        if self.fused_scales or self.batch_size is not None or self.fused is not None:
             return 1
         padded_m, padded_n, padded_k = block_scaled_workspace_shape(
             self.m, self.n, self.k, self.bn, self.bk
@@ -488,6 +546,11 @@ class BlockScaledMmaPlan:
                 else ()
             ),
             *((self.window_codes,) if self.window_codes is not None else ()),
+            *(
+                (self.rhs1.source.tensor, self.rhs1.source.scale)
+                if self.rhs1 is not None
+                else ()
+            ),
         )
 
 
@@ -760,50 +823,71 @@ def _prepare_dot_operand(
     row_count: int,
     group_count: int,
     resolve: Callable[[object], int | None],
-    batch_axis: int,
+    batch_axis: int | None,
     k_leading: bool = False,
+    group_bytes: int = GROUP_ELEMENTS,
 ) -> PreparedOperand | None:
-    """One side of a batched whole-K E4M3 contraction (``block_scaled_dot``).
+    """One side of a whole-K ``hl.dot_scaled`` contraction (``block_scaled_dot``).
 
-    The data must be the batch's own dense plane, K-contiguous rows or with
-    ``k_leading`` a ``[K, rows]`` matrix whose rows are contiguous, and
-    every scale subscript a recipe of the row and group coordinates under the
-    same batch. Returns the rendered scale address; the caller proves that it
+    Supports both batched 3-D and unbatched 2-D operands across MXFP8, MXFP4,
+    and NVFP4. Returns the rendered scale address; the caller proves that it
     is the native atom layout.
     """
     shape = tuple(map(resolve, source.tensor.shape))
-    depth = group_count * GROUP_ELEMENTS
+    depth = group_count * group_bytes
     (data,) = source.byte_indices
     plane = (depth, row_count) if k_leading else (row_count, depth)
-    if (
-        shape != (shape[0], *plane)
-        or tuple(map(resolve, source.tensor.stride()))
-        != (row_count * depth, plane[1], 1)
-        or len(data) != 2
-        or data[0] != IntegerRecipe("tile_begin", value=batch_axis, bits=data[0].bits)
-        or data[1]
-        != IntegerRecipe("coordinate", value=source.row_axis, bits=data[1].bits)
-    ):
-        return None
+    if batch_axis is not None:
+        if (
+            shape != (shape[0], *plane)
+            or tuple(map(resolve, source.tensor.stride()))
+            != (row_count * depth, plane[1], 1)
+            or len(data) != 2
+            or data[0]
+            != IntegerRecipe("tile_begin", value=batch_axis, bits=data[0].bits)
+            or data[1]
+            != IntegerRecipe("coordinate", value=source.row_axis, bits=data[1].bits)
+        ):
+            return None
+    else:
+        if (
+            shape != plane
+            or tuple(map(resolve, source.tensor.stride())) != (plane[1], 1)
+            or len(data) != 1
+            or data[0]
+            != IntegerRecipe("coordinate", value=source.row_axis, bits=data[0].bits)
+        ):
+            return None
     sizes = tuple(map(resolve, source.scale.shape))
     steps = tuple(map(resolve, source.scale.stride()))
     indices = source.scale_indices
-    if (
-        len(indices) != len(sizes)
-        or len(indices) < 2
-        or any(size is None or size <= 0 for size in sizes)
-        or any(step is None or step < 0 for step in steps)
-        or indices[0]
-        != IntegerRecipe("tile_begin", value=batch_axis, bits=indices[0].bits)
-    ):
-        return None
+    if batch_axis is not None:
+        if (
+            len(indices) != len(sizes)
+            or len(indices) < 2
+            or any(size is None or size <= 0 for size in sizes)
+            or any(step is None or step < 0 for step in steps)
+            or indices[0]
+            != IntegerRecipe("tile_begin", value=batch_axis, bits=indices[0].bits)
+        ):
+            return None
+        scale_iter = zip(indices[1:], sizes[1:], steps[1:], strict=True)
+    else:
+        if (
+            len(indices) != len(sizes)
+            or len(indices) < 1
+            or any(size is None or size <= 0 for size in sizes)
+            or any(step is None or step < 0 for step in steps)
+        ):
+            return None
+        scale_iter = zip(indices, sizes, steps, strict=True)
     coordinates = {
         source.row_axis: ("row", row_count),
         GROUP_AXIS: ("group", group_count),
     }
     terms = []
     span = 1
-    for index, size, step in zip(indices[1:], sizes[1:], steps[1:], strict=True):
+    for index, size, step in scale_iter:
         assert size is not None and step is not None
         recipe = group_coordinate(index, group_count)
         code = (
@@ -1071,9 +1155,10 @@ _BATCH_INDEX = (
 _EPILOGUE = (
     "the stored value is not the contraction's result under an epilogue the "
     "consumer runs: the result r, r * f or f * r for one float f (a finite "
-    "literal or a host value), or (r * row[m].unsqueeze(1)) * scalar[0] as "
-    "written for FP32 tensors row and scalar and the store's row index m; "
-    "then any conversions to FP16, BF16 or FP32"
+    "literal or a host value), (r * row[m].unsqueeze(1)) * scalar[0] as "
+    "written for FP32 tensors row and scalar and the store's row index m "
+    "(then any conversions to FP16, BF16 or FP32), or a pure pointwise "
+    "TensorSSA epilogue over the contraction accumulator(s)"
 )
 # A batch takes its two multipliers and no float factor (``_BATCH_OPERANDS``).
 # Under a gate the plan matched, the epilogue is of the value the gate reads,
@@ -1209,6 +1294,23 @@ _DOT_LAYOUT = (
     "atoms (padded to whole atoms), a dense output and, where it scales, a "
     "(batches, M) row multiplier and a (batches,) batch multiplier"
 )
+_DIRECT_2D_PREPARATION = (
+    "a 2-D whole-K hl.dot_scaled contraction reads packed operands and blocked "
+    "scale atoms in place: cute_scaled_prepare must be 'fused'"
+)
+_DIRECT_2D_TILES = (
+    "a 2-D whole-K hl.dot_scaled contraction needs complete tiles: N a multiple "
+    "of 128 and of cute_scaled_tile_n, K a multiple of cute_scaled_tile_k"
+)
+_DIRECT_2D_LAYOUT = (
+    "a 2-D whole-K hl.dot_scaled contraction needs contiguous K-major operands "
+    "and 128-row by four-group blocked scale atoms (padded to whole atoms)"
+)
+_TMA_OUTPUT = (
+    "cute_scaled_tma_output requires an unbatched 2-D dense BF16 output with "
+    "16-byte aligned base, row stride, and storage offset, and no gate or "
+    "row placement"
+)
 _BATCH_SHARED = (
     "cute_scaled_persistent 'shared' splits the SM budget between the "
     "batches, and so does True where SMs are reserved "
@@ -1315,6 +1417,30 @@ def _root_grid_begins_at_zero(device_ir: DeviceIR) -> bool:
     )
 
 
+def _loop_acc_source(
+    root: GraphInfo, loop: Node, seed: Node, index: int
+) -> tuple[Node, set[Node]] | None:
+    """Resolve the root-graph accumulator handle for carry ``index`` of ``loop``."""
+    gets = [
+        node
+        for node in root.graph.nodes
+        if node.target is operator.getitem
+        and node.args == (loop, index)
+        and not node.kwargs
+    ]
+    if len(gets) != 1:
+        return None
+    item = gets[0]
+    phis = [
+        user
+        for user in item.users
+        if user.target is _tracing_ops._phi and user.args == (seed, item)
+    ]
+    if len(phis) == 1 and len(item.users) == 1:
+        return phis[0], {item, phis[0]}
+    return item, {item}
+
+
 def _plan_block_scaled(
     graphs: Sequence[GraphInfo], reasons: list[str] | None = None
 ) -> BlockScaledMmaPlan | None:
@@ -1352,12 +1478,15 @@ def _plan_block_scaled(
         if BLOCK_SCALED_PROVENANCE in node.meta
     ]
     # Two source forms reach this plan: the explicit NVFP4 scaled sum, which
-    # ``scaled_contraction`` rewrote into a K loop over a packed ``dot``, and
-    # a whole-K MXFP8 ``hl.dot_scaled`` of the root itself.
-    scaled_dot = None if candidates else match_scaled_dot(graphs, device_ir)
-    if len(candidates) != 1 and scaled_dot is None:
+    # ``scaled_contraction`` rewrote into a K loop over 1 or 2 packed ``dot``s,
+    # and 1 or 2 whole-K ``hl.dot_scaled`` contractions in the root itself.
+    scaled_dots = () if candidates else match_scaled_dots(graphs, device_ir)
+    scaled_dot = scaled_dots[0] if scaled_dots else None
+    if len(candidates) not in (1, 2) and not scaled_dots:
         return None
+    dual_b = len(candidates) == 2 or len(scaled_dots) == 2
     provenance: BlockScaledProvenance | ScaledDot
+    provenance1: BlockScaledProvenance | ScaledDot | None = None
     root = graphs[device_ir.root_ids[0]]
     root_outputs = list(root.graph.find_nodes(op="output"))
     if len(root_outputs) != 1 or root_outputs[0].args != (None,):
@@ -1365,59 +1494,84 @@ def _plan_block_scaled(
     loops = [node for node in root.graph.nodes if node.target is _tracing_ops._for_loop]
     stores = [node for node in root.graph.nodes if node.target is memory_ops.store]
     resolve = _metadata_resolver(env)
-    placement = match_row_placement(stores, resolve) if len(stores) == 2 else None
+    placement = (
+        match_row_placement(stores, resolve)
+        if len(stores) == 2 and not dual_b
+        else None
+    )
     # The other two-store form: a gate quantized again in windows, whose
     # second store holds one code per window. The epilogue is the batch's in
     # either format; only the whole-K form has run it on a device.
     program = (
         match_window_program(stores, env)
-        if len(stores) == 2 and placement is None and scaled_dot is not None
+        if len(stores) == 2
+        and not dual_b
+        and placement is None
+        and scaled_dot is not None
         else None
     )
     if len(stores) != 1 and placement is None and program is None:
         return decline(_RESULT_STORES)
     store = program.payload_store if program else stores[0]
     loop = seed = None
+    seeds: tuple[Node, ...] = ()
     if scaled_dot is not None:
         if loops:
             return None
         provenance = scaled_dot
+        if dual_b:
+            provenance1 = scaled_dots[1]
     else:
-        info, contraction = candidates[0]
-        provenance = contraction.meta[BLOCK_SCALED_PROVENANCE]
-        if (
-            not isinstance(info, ForLoopGraphInfo)
-            or not isinstance(provenance, BlockScaledProvenance)
-            or info.graph_id != provenance.loop_graph_id
-            or contraction.target is not dot
+        num_c = len(candidates)
+        info = candidates[0][0]
+        contractions = [c for _, c in candidates]
+        provs = [c.meta[BLOCK_SCALED_PROVENANCE] for c in contractions]
+        if any(
+            cand_info is not info
+            or not isinstance(cand_info, ForLoopGraphInfo)
+            or not isinstance(prov, BlockScaledProvenance)
+            or cand_info.graph_id != prov.loop_graph_id
+            or c.target is not dot
+            for (cand_info, c), prov in zip(candidates, provs, strict=True)
         ):
             return None
+        provenance = provs[0]
+        if dual_b:
+            provenance1 = provs[1]
+            if (
+                provenance1.group_axis != provenance.group_axis
+                or not same_packed_operand(provenance1.lhs, provenance.lhs)
+                or provenance1.rhs.row_axis != provenance.rhs.row_axis
+            ):
+                return None
         carries = list(info.graph.find_nodes(op="placeholder"))
         exits = list(info.graph.find_nodes(op="output"))
         if (
-            len(carries) != 1
+            len(carries) != num_c
             or len(exits) != 1
-            or exits[0].args != ([contraction],)
-            or len(contraction.args) != 4
-            or contraction.args[3] != torch.float32
-            or contraction.kwargs
-            or not all(
-                isinstance(value, torch.fx.Node) for value in contraction.args[:2]
+            or exits[0].args != (contractions,)
+            or any(
+                len(c.args) != 4
+                or c.args[3] != torch.float32
+                or c.kwargs
+                or not all(isinstance(value, torch.fx.Node) for value in c.args[:2])
+                or operand_fingerprint(cast("tuple[Node, Node]", c.args[:2]))
+                != prov.operand_fingerprint
+                for c, prov in zip(contractions, provs, strict=True)
             )
-            or operand_fingerprint(cast("tuple[Node, Node]", contraction.args[:2]))
-            != provenance.operand_fingerprint
         ):
             return None
-        carry = contraction.args[2]
-        if (
-            isinstance(carry, torch.fx.Node)
-            and carry.target is _tracing_ops._new_var
-            and len(carry.args) == 1
-            and not carry.kwargs
-        ):
-            carry = carry.args[0]
-        if carry is not carries[0]:
-            return None
+        for idx, c in enumerate(contractions):
+            carry = c.args[2]
+            if (
+                isinstance(carry, torch.fx.Node)
+                and carry.target is _tracing_ops._new_var
+                and len(carry.args) == 1
+                and not carry.kwargs
+            ):
+                carry = carry.args[0]
+            if carry is not carries[idx]:
+                return None
         if any(
             node.op != "output"
             and node.target
@@ -1435,17 +1589,21 @@ def _plan_block_scaled(
             or loop.args[1] != [0]
             or loop.kwargs
             or len(loop.args[2]) != 1
-            or len(loop.args[3]) != 1
+            or len(loop.args[3]) != num_c
         ):
             return None
-        seed = loop.args[3][0]
-        if not isinstance(seed, torch.fx.Node) or not is_zero_float32_carry(seed):
-            return None
-    # Logical K elements and data bytes per scale: 16 packed in 8 for E2M1
-    # pairs, 32 in 32 for E4M3.
-    group_k = GROUP_ELEMENTS if scaled_dot is not None else 16
-    layout = _DOT_LAYOUT if scaled_dot is not None else _BATCH_LAYOUT
-    group_bytes = GROUP_ELEMENTS if scaled_dot is not None else 8
+        seed_list: list[Node] = []
+        for s in loop.args[3]:
+            if not isinstance(s, torch.fx.Node) or not is_zero_float32_carry(s):
+                return None
+            seed_list.append(s)
+        seeds = tuple(seed_list)
+        seed = seeds[0]
+    # Logical K elements and data bytes per scale: 16 packed in 8 for NVFP4,
+    # 32 packed in 16 for MXFP4, 32 in 32 for MXFP8.
+    plan_format = scaled_dot.format if scaled_dot is not None else "nvfp4"
+    group_k = scaled_dot.group_elements if scaled_dot is not None else 16
+    group_bytes = scaled_dot.group_bytes if scaled_dot is not None else 8
     # The one index of a flat destination names a batch's rows behind a
     # device offset (``block_scaled_row_base``): the whole-K form's own.
     row_base = None
@@ -1540,6 +1698,13 @@ def _plan_block_scaled(
         )
     ):
         return None
+    layout = (
+        _DIRECT_2D_LAYOUT
+        if scaled_dot is not None and batch is None
+        else _DOT_LAYOUT
+        if scaled_dot is not None
+        else _BATCH_LAYOUT
+    )
     gated = None
     if batch is not None and not placement and not row_base:
         gated = program.gated if program else match_gated_columns(store)
@@ -1558,19 +1723,60 @@ def _plan_block_scaled(
         return decline(
             _GATE_ARITHMETIC if scaled_dot is None else _WHOLE_K_GATE_ARITHMETIC
         )
+    if dual_b and (
+        batch is not None
+        or placement is not None
+        or program is not None
+        or prefix is not None
+    ):
+        return None
     # A flat store has one index and no row among its indices: its rows are
     # the ones ``match_row_base`` found, so the two multipliers in front of a
     # flat destination are matched here and declined below by the rule they
     # break (``_ROW_BASE``: no output multiplier), not as an unknown epilogue.
-    result = _epilogue(
-        store,
-        loop,
-        seed,
-        batch,
-        placement.row if placement else row_base.row if row_base else None,
-        gated.rounded if gated else None,
-        scaled_dot.node if scaled_dot is not None else None,
+    epilogue_program: EpilogueProgramPlan | None = None
+    acc_extra_nodes: set[Node] = set()
+    result = (
+        None
+        if dual_b
+        else _epilogue(
+            store,
+            loop,
+            seed,
+            batch,
+            placement.row if placement else row_base.row if row_base else None,
+            gated.rounded if gated else None,
+            scaled_dot.node if scaled_dot is not None else None,
+        )
     )
+    if (
+        result is None
+        and batch is None
+        and placement is None
+        and program is None
+        and not gated
+        and row_base is None
+    ):
+        acc_sources: list[Node] = []
+        if scaled_dot is not None:
+            acc_sources = [d.node for d in scaled_dots]
+            acc_extra_nodes.update(acc_sources)
+        elif loop is not None:
+            for idx, s in enumerate(seeds):
+                resolved = _loop_acc_source(root, loop, s, idx)
+                if resolved is None:
+                    acc_sources = []
+                    break
+                acc_sources.append(resolved[0])
+                acc_extra_nodes.update(resolved[1])
+        pw_epi = (
+            match_pointwise_block_scaled_epilogue(store, acc_sources)
+            if len(acc_sources) == (2 if dual_b else 1) and prefix is None
+            else None
+        )
+        if pw_epi is not None:
+            epilogue_program = pw_epi.to_plan_tuple()
+            result = (1.0, (), pw_epi.epilogue_nodes | acc_extra_nodes, ())
     if result is None:
         return decline(
             _EPILOGUE
@@ -1594,8 +1800,9 @@ def _plan_block_scaled(
     if row_base is not None and output_scales:
         return decline(_ROW_BASE)
     allowed = {*epilogue_nodes, store.args[0]}
-    if loop is not None and seed is not None:
-        allowed.update((loop, seed))
+    if loop is not None and seeds:
+        allowed.add(loop)
+        allowed.update(seeds)
     if isinstance(mask, torch.fx.Node):
         allowed.add(mask)
     if placement or program:
@@ -1626,7 +1833,7 @@ def _plan_block_scaled(
         return None
     extents = [resolve(env.block_sizes[axis].size) for axis in row_axes]
     if isinstance(provenance, ScaledDot):
-        # The whole K extent of both operands, in complete 32-element groups.
+        # The whole K extent of both operands, in complete scale groups.
         depths = {
             resolve(provenance.lhs.tensor.shape[-1]),
             resolve(
@@ -1634,9 +1841,9 @@ def _plan_block_scaled(
             ),
         }
         depth = depths.pop() if len(depths) == 1 else None
-        if depth is None or depth <= 0 or depth % group_k:
+        if depth is None or depth <= 0 or depth % group_bytes:
             return None
-        extents.append(depth // group_k)
+        extents.append(depth // group_bytes)
     else:
         extents.append(resolve(env.block_sizes[provenance.group_axis].size))
     if any(value is None or value <= 0 or value >= 1 << 31 for value in extents):
@@ -1782,6 +1989,11 @@ def _plan_block_scaled(
         provenance.lhs.scale,
         provenance.rhs.tensor,
         provenance.rhs.scale,
+        *(
+            (provenance1.rhs.tensor, provenance1.rhs.scale)
+            if provenance1 is not None
+            else ()
+        ),
         *((prefix.bounds,) if prefix is not None else ()),
         *((k_prefix.bounds,) if k_prefix is not None else ()),
         *((row_base.base,) if row_base is not None else ()),
@@ -1806,11 +2018,16 @@ def _plan_block_scaled(
     ):
         return None
     if isinstance(provenance, ScaledDot):
-        # The whole-K form exists for the batched direct consumer only: the
-        # single-matrix MXFP8 contractions have their own plan (``plan_mxfp8``).
-        if batch_axis is None:
+        if batch_axis is None and provenance.k_mask is not None:
             return None
-        lhs = _prepare_dot_operand(provenance.lhs, m, groups, resolve, batch_axis)
+        lhs = _prepare_dot_operand(
+            provenance.lhs,
+            m,
+            groups,
+            resolve,
+            batch_axis,
+            group_bytes=group_bytes,
+        )
         rhs = _prepare_dot_operand(
             provenance.rhs,
             n,
@@ -1818,6 +2035,20 @@ def _plan_block_scaled(
             resolve,
             batch_axis,
             k_leading=provenance.rhs_k_leading,
+            group_bytes=group_bytes,
+        )
+        rhs1 = (
+            _prepare_dot_operand(
+                provenance1.rhs,
+                n,
+                groups,
+                resolve,
+                batch_axis,
+                k_leading=False,
+                group_bytes=group_bytes,
+            )
+            if isinstance(provenance1, ScaledDot)
+            else None
         )
     else:
         lhs = _prepare_operand(
@@ -1826,7 +2057,14 @@ def _plan_block_scaled(
         rhs = _prepare_operand(
             provenance.rhs, n, groups, provenance.group_axis, resolve, batch_axis
         )
-    if lhs is None or rhs is None:
+        rhs1 = (
+            _prepare_operand(
+                provenance1.rhs, n, groups, provenance1.group_axis, resolve, batch_axis
+            )
+            if isinstance(provenance1, BlockScaledProvenance)
+            else None
+        )
+    if lhs is None or rhs is None or (dual_b and rhs1 is None):
         return None
     bn = df.config.get("cute_scaled_tile_n", 256)
     bk = df.config.get("cute_scaled_tile_k", 256)
@@ -1862,7 +2100,7 @@ def _plan_block_scaled(
     if (
         prepare not in ("tiled", "linear", *DIRECT_FOLD_PREPARES)
         or prepare_rows not in (16, 32)
-        or epilogue_n not in (32, 64)
+        or epilogue_n not in ((16, 32, 64) if batch is None else (32, 64))
         or type(bn) is not int
         or bn not in (64, 128, WIDE_TILE_N, 256)
         or (
@@ -1876,6 +2114,25 @@ def _plan_block_scaled(
         or type(cluster_m) is not int
         or cluster_m not in (1, 2)
         or type(persistent) is not bool
+    ):
+        return None
+    tma_output = df.config.get(TMA_OUTPUT_KEY) is True
+    if tma_output and not (
+        batch is None
+        and placement is None
+        and program is None
+        and prefix is None
+        and not gated
+        and tma_output_supported(
+            output, m, n, env, resolve=resolve, is_fresh=output in fresh
+        )
+    ):
+        return decline(_TMA_OUTPUT)
+    l2_group_m = df.config.get(L2_GROUP_M_KEY, 1)
+    if (
+        type(l2_group_m) is not int
+        or l2_group_m not in L2_GROUP_M_CHOICES
+        or (l2_group_m > 1 and (batch is not None or not persistent))
     ):
         return None
     tile_count = ((m + 128 * cluster_m - 1) // (128 * cluster_m)) * ((n + bn - 1) // bn)
@@ -1895,17 +2152,15 @@ def _plan_block_scaled(
         or (padded_rows * padded_k // 16 + 255) // 256 >= 1 << 31
     ):
         return None
-    # Two CTAs per tile. A row placement pairs them under the full fold
-    # team without sign classification (``wide_owned_schedule``); each CTA
-    # places its own 128 rows.
+    # Two CTAs per tile (batched or 2-D direct): paired zero-copy TMA.
     cooperative_direct = (
-        batch is not None
+        (batch is not None or (placement is None and prefix is None))
         and (placement is None or df.config.get("cute_scaled_prepare") == "fused")
         and prepare == "fused"
         and cluster_m == 2
         and workers >= cluster_m
         and persistent
-        and not df.config.get("cute_pdl", False)
+        and (batch is None or not df.config.get("cute_pdl", False))
         # The pair's depth is every plan's: what shared memory holds beside
         # the epilogue the config selects (``_PIPELINE_DEPTH`` below).
         and paired_direct_tiles(m, n, groups * group_k, bn, bk)
@@ -1946,22 +2201,38 @@ def _plan_block_scaled(
     if k_prefix is not None and k_prefix.block % bk:
         return decline(_K_PREFIX_TILES)
     # Rings deeper than the workspace forms' five stages belong to the
-    # batched direct consumer (proved below); shared memory bounds them.
-    if stages > 5 and batch is None:
+    # direct consumer (proved below); shared memory bounds them.
+    if stages > 5 and batch is None and prepare not in DIRECT_FOLD_PREPARES:
         return decline(_DEEP_RING)
     fused = None
-    fold_threads = 256
+    fold_threads = 0 if (scaled_dot is not None and batch is None) else 256
+    if dual_b and (bn not in (64, 128) or prepare not in DIRECT_FOLD_PREPARES):
+        return None
     if scaled_dot is not None:
-        # Rows of E4M3 bytes and E8M0 scale atoms are what the tensor cores
-        # take: TMA reads both sources as they are, with no workspace and no
-        # transform warps. Any other layout or preparation is declined.
+        # Whole-K ``hl.dot_scaled`` operands and blocked scale atoms are read
+        # directly by TMA with no workspace and no transform warps.
+        if batch is None and prefix is not None:
+            return decline(_ROW_BOUND)
         if prepare != "fused":
-            return decline(_DOT_PREPARATION)
+            return decline(
+                _DIRECT_2D_PREPARATION if batch is None else _DOT_PREPARATION
+            )
         if batch_lacks:
             # The layout comes last here as well: a config without complete
             # tiles (N or K no multiple of its tile) pads the extents the
             # scale layout is read at, and the layout is not what is wrong.
             return decline(*batch_lacks)
+        if batch is None and not (
+            n % 128 == 0 and n % bn == 0 and (groups * group_k) % bk == 0
+        ):
+            return decline(_DIRECT_2D_TILES)
+        if batch is None and cluster_m == 2 and not cooperative_direct:
+            return decline(_BATCH_PAIR)
+        scale_sides = (
+            ((lhs, padded_m), (rhs, padded_n), (rhs1, padded_n))
+            if dual_b and rhs1 is not None
+            else ((lhs, padded_m), (rhs, padded_n))
+        )
         if (
             min(m, n) <= 1
             or padded_k != groups * group_k
@@ -1975,7 +2246,7 @@ def _plan_block_scaled(
                     rows,
                     groups,
                 )
-                for side, rows in ((lhs, padded_m), (rhs, padded_n))
+                for side, rows in scale_sides
             )
         ):
             return decline(layout)
@@ -1983,25 +2254,39 @@ def _plan_block_scaled(
     elif prepare in DIRECT_FOLD_PREPARES:
         from .block_scaled_fused import fused_geometry
 
-        fused = fused_geometry(
-            lhs_byte_addresses=lhs.byte_addresses,
-            rhs_byte_addresses=rhs.byte_addresses,
-            lhs_scale_address=lhs.scale_address,
-            rhs_scale_address=rhs.scale_address,
-            lhs_scale_span=min(
-                lhs.scale_span, contiguous_scale_prefix(lhs.source.scale, resolve)
-            ),
-            rhs_scale_span=min(
-                rhs.scale_span, contiguous_scale_prefix(rhs.source.scale, resolve)
-            ),
-            m=m,
-            n=n,
-            k=groups * group_k,
-            bn=bn,
-            bk=bk,
-            cluster_m=cluster_m,
-            cooperative_direct=cooperative_direct,
+        lhs_span = min(
+            lhs.scale_span, contiguous_scale_prefix(lhs.source.scale, resolve)
         )
+
+        def _fused_for(rhs_op: PreparedOperand) -> dict[str, tuple[str, int]] | None:
+            return fused_geometry(
+                lhs_byte_addresses=lhs.byte_addresses,
+                rhs_byte_addresses=rhs_op.byte_addresses,
+                lhs_scale_address=lhs.scale_address,
+                rhs_scale_address=rhs_op.scale_address,
+                lhs_scale_span=lhs_span,
+                rhs_scale_span=min(
+                    rhs_op.scale_span,
+                    contiguous_scale_prefix(rhs_op.source.scale, resolve),
+                ),
+                m=m,
+                n=n,
+                k=groups * group_k,
+                bn=bn,
+                bk=bk,
+                cluster_m=cluster_m,
+                cooperative_direct=cooperative_direct,
+            )
+
+        fused = _fused_for(rhs)
+        if dual_b:
+            if (
+                fused != dict.fromkeys(("lhs", "rhs"), ("direct", groups * group_bytes))
+                or rhs1 is None
+            ):
+                return None
+            if _fused_for(rhs1) != fused:
+                return None
         if fused is None:
             # The knob is inert where the fused consumer cannot read the
             # sources directly: keep the preparation kernel.
@@ -2014,6 +2299,8 @@ def _plan_block_scaled(
                 fold_threads = direct_scale_threads(bn, bk)
             # Both policies use the same fused consumer; only its active team differs.
             prepare = "fused"
+    if stages > 5 and batch is None and fused is None:
+        return decline(_DEEP_RING)
     if batch is not None:
         # The layout comes last: ``fused`` is not the direct pair under a
         # tiled or linear preparation or without the pair either.
@@ -2026,15 +2313,21 @@ def _plan_block_scaled(
     accumulator_stages = df.config.get(ACCUMULATOR_STAGES, 1)
     if type(accumulator_stages) is not int or accumulator_stages not in (1, 2):
         return None
-    # A batched plan already proves direct operands and persistence above.
+    # Two accumulator slots require direct operands and persistence.
     # Keep both accumulator slots below the tensor-memory scale columns, or
-    # sharing the columns that are missing (``nvfp4_accumulator_overlap``).
+    # sharing the columns that are missing.
+    scale_vec_32 = plan_format in ("mxfp8", "mxfp4")
     if accumulator_stages == 2 and not (
-        batch is not None
+        fused is not None
+        and persistent
         and (
-            mxfp8_second_accumulator_fits(bn, bk)
-            if scaled_dot is not None
-            else nvfp4_second_accumulator_fits(bn, bk)
+            dual_b_second_accumulator_fits(plan_format, bn, bk)
+            if dual_b
+            else (
+                mxfp8_second_accumulator_fits(bn, bk)
+                if scale_vec_32
+                else nvfp4_second_accumulator_fits(bn, bk)
+            )
         )
     ):
         return None
@@ -2073,11 +2366,7 @@ def _plan_block_scaled(
         workers = budget
     # Data B is divided across paired CTAs; SFB is replicated for the native
     # scale datapath. Leave space for epilogue tiles, alignment and barriers.
-    stage_bytes = (
-        mxfp8_direct_stage_bytes(bn, bk, cluster_m)
-        if scaled_dot is not None
-        else nvfp4_stage_bytes(bn, bk, cluster_m)
-    )
+    stage_bytes = direct_stage_bytes(plan_format, bn, bk, cluster_m, dual_b=dual_b)
     if fused is not None:
         # Raw staging tiles of the transposed sides.
         stage_bytes += sum(
@@ -2101,22 +2390,39 @@ def _plan_block_scaled(
         )
     ):
         return decline(_EPILOGUE_TEAMS)
+    if tma_output and teams != 1:
+        return decline(_EPILOGUE_TEAMS)
     # Their threads share the SM's register file with the scale team's, and
     # every one of them holds a chunk of accumulator columns at once.
     cap = epilogue_register_cap(0 if scaled_dot is not None else fold_threads, teams)
-    need = min(bn, cast("int", epilogue_n)) + ACCUMULATOR_LOAD_REGISTERS
+    need = (2 if dual_b else 1) * min(
+        bn, cast("int", epilogue_n)
+    ) + ACCUMULATOR_LOAD_REGISTERS
     if cap is not None and cap < need:
         return decline(f"{_EPILOGUE_REGISTERS} ({cap} of the {need} it takes)")
     # A lane replays the program on the windows of its own row of a chunk.
-    if program and (epilogue_n != 2 * program.window or bn % epilogue_n):
+    epilogue_n_int = cast("int", epilogue_n)
+    if program and (epilogue_n_int != 2 * program.window or bn % epilogue_n_int):
         return decline(_GATE_WINDOWS)
     # Epilogue staging: 128 rows by one chunk of ``epi_n = min(bn,
-    # epilogue_n)`` columns (``Sm100BlockScaledGemm.epi_n`` for NVFP4), for
-    # each epilogue team. A gate stages the rounded BF16 pairs whatever its
-    # result type; a window program stores from the registers.
+    # epilogue_n)`` columns, for each epilogue team (``tma_output_stage_count``
+    # output stages for TMA output). A gate stages the rounded BF16 pairs
+    # whatever its result type; a window program stores from the registers.
     staged_bytes = (
         0 if program else torch.bfloat16.itemsize if gated else output.element_size()
     )
+    output_stages = (
+        tma_output_stage_count(
+            bn,
+            cast("int", epilogue_n),
+            direct_unfolded=scaled_dot is not None and batch is None,
+            operand_format=plan_format,
+            dual_b=dual_b,
+        )
+        if tma_output
+        else 1
+    )
+    smem_overhead = 4096 if (scaled_dot is not None and batch is None) else 8192
     if not nvfp4_pipeline_fits(
         stage_bytes,
         stages,
@@ -2124,6 +2430,8 @@ def _plan_block_scaled(
         cast("int", epilogue_n),
         staged_bytes,
         teams,
+        output_stages=output_stages,
+        smem_overhead=smem_overhead,
     ):
         fit = max(
             (
@@ -2136,6 +2444,8 @@ def _plan_block_scaled(
                     cast("int", epilogue_n),
                     staged_bytes,
                     teams,
+                    output_stages=output_stages,
+                    smem_overhead=smem_overhead,
                 )
             ),
             default=0,
@@ -2170,7 +2480,8 @@ def _plan_block_scaled(
         cluster_m,
         persistent,
         workers,
-        format="mxfp8" if scaled_dot is not None else "nvfp4",
+        format=plan_format,
+        tma_output=tma_output,
         prepare=cast("str", prepare),
         pdl=df.config.get("cute_pdl", False) is True,
         prepare_rows=cast("int", prepare_rows),
@@ -2183,6 +2494,9 @@ def _plan_block_scaled(
         accumulator_stages=accumulator_stages,
         scale_fold_threads=fold_threads,
         output_scales=output_scales,
+        rhs1=rhs1,
+        epilogue_program=epilogue_program,
+        epilogue_allow_fma=bool(env.settings.fp_contraction),
         gated_lane_pairs=(
             gated is not None
             and output.dtype == torch.bfloat16
@@ -2193,6 +2507,7 @@ def _plan_block_scaled(
         rhs_k_leading=rhs_k_leading,
         k_prefix=k_prefix,
         row_base=row_base,
+        l2_group_m=l2_group_m,
         balanced_workers=balanced,
         idle_exit=batch is not None and df.config.get(IDLE_EXIT_KEY) is True,
         pooled=pooled,

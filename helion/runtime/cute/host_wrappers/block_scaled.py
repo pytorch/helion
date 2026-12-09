@@ -18,6 +18,7 @@ from ...._compiler.cute.block_scaled_config import MXFP8_PIPELINE_STAGES
 from ...._compiler.cute.block_scaled_config import NVFP4_MAX_STAGES
 from ...._compiler.cute.block_scaled_config import WIDE_TILE_N
 from ...._compiler.cute.block_scaled_config import direct_scale_threads
+from ...._compiler.cute.block_scaled_config import dual_b_second_accumulator_fits
 from ...._compiler.cute.block_scaled_config import epilogue_teams_fit
 from ...._compiler.cute.block_scaled_config import mxfp8_direct_stage_bytes
 from ...._compiler.cute.block_scaled_config import mxfp8_second_accumulator_fits
@@ -26,6 +27,7 @@ from ...._compiler.cute.block_scaled_config import nvfp4_second_accumulator_fits
 from ...._compiler.cute.block_scaled_config import nvfp4_stage_bytes
 from ...._compiler.cute.block_scaled_config import paired_direct_tiles
 from ...._compiler.cute.block_scaled_config import valid_gate_clamp
+from ...._compiler.cute.block_scaled_epilogue import validate_pointwise_epilogue_plan
 from ...._compiler.cute.block_scaled_window_program import valid_window_program
 from ...._compiler.cute.companion_device import state_bytes
 from .context import HostWrapperContext
@@ -44,9 +46,21 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # E4M3 scale per 16 K elements (8 bytes), E4M3 with one E8M0 scale per 32.
     # The single-matrix MXFP8 consumer keeps its own tiles and depths.
     batched_mxfp8 = plan.get("format") == "mxfp8" and "block_scaled_batch_size" in plan
-    single_mxfp8 = plan.get("format") == "mxfp8" and not batched_mxfp8
+    direct_2d_unfolded = (
+        "block_scaled_batch_size" not in plan
+        and plan.get("fused") is not None
+        and (
+            plan.get("format") in ("mxfp4", "mxfp8")
+            or plan.get("scale_fold_threads", 256) == 0
+        )
+    )
+    single_mxfp8 = (
+        plan.get("format") == "mxfp8" and not batched_mxfp8 and not direct_2d_unfolded
+    )
+    plan_format = cast("str", plan.get("format", "nvfp4"))
     if (
-        ctx.plan_int("bn")
+        plan_format not in ("nvfp4", "mxfp4", "mxfp8")
+        or ctx.plan_int("bn")
         not in (
             (8, 16, 32, 64, 128, 224, 256)
             if single_mxfp8
@@ -69,13 +83,13 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         or ctx.plan_int("cluster_m") not in (1, 2)
         or (ctx.plan_int("bn") == 8 and ctx.plan_int("cluster_m") != 1)
         or any(ctx.plan_int(key) <= 0 for key in ("m", "n", "k", "workspace_bytes"))
-        or ctx.plan_int("k") % 16
+        or ctx.plan_int("k") % (32 if plan_format in ("mxfp8", "mxfp4") else 16)
         or type(plan.get("persistent")) is not bool
     ):
         raise exc.BackendUnsupported("cute", "invalid block-scaled wrapper geometry")
 
-    group_k = 32 if batched_mxfp8 else 16
-    row_bytes = ctx.plan_int("k") if batched_mxfp8 else ctx.plan_int("k") // 2
+    group_k = 32 if plan_format in ("mxfp8", "mxfp4") else 16
+    row_bytes = ctx.plan_int("k") if plan_format == "mxfp8" else ctx.plan_int("k") // 2
     if "retain_rhs" in plan and not (
         plan["retain_rhs"] is True
         and "block_scaled_batch_size" in plan
@@ -242,32 +256,94 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         and plan.get("window_codes_idx") != plan.get("out_idx")
     ):
         raise exc.BackendUnsupported("cute", "invalid gate window program")
-    # MXFP8 has its own staged TMA epilogue. The direct NVFP4 accumulator
-    # ring serves one contiguous result or a row placement, with C slots
-    # that are disjoint or, at 256 columns, share the columns the scales
-    # take; the batched MXFP8 consumer shares it.
-    if "accumulator_stages" in plan and (
-        plan.get("format") != "mxfp8" or batched_mxfp8
+    # Single-matrix MXFP8 has its own staged TMA epilogue. The direct
+    # accumulator ring serves batched and 2-D direct plans across NVFP4, MXFP4,
+    # and MXFP8, with C slots that are disjoint or share scale columns at 256.
+    dual_b = plan.get("dual_b") is True
+    if "dual_b" in plan and not (
+        dual_b
+        and "block_scaled_batch_size" not in plan
+        and "row_prefix_indices" not in plan
+        and ctx.plan_int("bn") in (64, 128)
+        and plan.get("prepare") == "fused"
+        and plan.get("fused") == dict.fromkeys(("lhs", "rhs"), ("direct", row_bytes))
+        and "epilogue_program" in plan
+        and type(plan.get("rhs1_idx")) is int
+        and type(plan.get("rhs1_scale_idx")) is int
+        and "gated_columns" not in plan
+        and "row_placement_slots" not in plan
+        and plan.get("epilogue_teams", 1) == 1
     ):
+        raise exc.BackendUnsupported("cute", "invalid dual-B block-scaled plan")
+    if "epilogue_program" in plan:
+        prog = plan["epilogue_program"]
+        if not (
+            validate_pointwise_epilogue_plan(prog)
+            and isinstance(prog, tuple)
+            and prog[2] == (2 if dual_b else 1)
+            and "block_scaled_batch_size" not in plan
+            and "row_prefix_indices" not in plan
+            and "gated_columns" not in plan
+            and "window_program" not in plan
+            and plan.get("epilogue_teams", 1) == 1
+            and type(plan.get("epilogue_allow_fma", True)) is bool
+        ):
+            raise exc.BackendUnsupported(
+                "cute", "invalid block-scaled pointwise epilogue program"
+            )
+    if "accumulator_stages" in plan and not single_mxfp8:
         if not (
             type(plan["accumulator_stages"]) is int
             and plan["accumulator_stages"] in (1, 2)
-            and "block_scaled_batch_size" in plan
             and plan.get("persistent") is True
             and plan.get("prepare") == "fused"
             and plan.get("fused")
             == dict.fromkeys(("lhs", "rhs"), ("direct", row_bytes))
             and (
-                mxfp8_second_accumulator_fits
-                if batched_mxfp8
-                else nvfp4_second_accumulator_fits
-            )(ctx.plan_int("bn"), ctx.plan_int("bk"))
+                dual_b_second_accumulator_fits(
+                    plan_format, ctx.plan_int("bn"), ctx.plan_int("bk")
+                )
+                if dual_b
+                else (
+                    mxfp8_second_accumulator_fits
+                    if plan_format in ("mxfp8", "mxfp4")
+                    else nvfp4_second_accumulator_fits
+                )(ctx.plan_int("bn"), ctx.plan_int("bk"))
+            )
         ):
             raise exc.BackendUnsupported("cute", "invalid NVFP4 accumulator stages")
+    if "tma_output" in plan and not single_mxfp8:
+        if not (
+            plan["tma_output"] is True
+            and "block_scaled_batch_size" not in plan
+            and "row_prefix_indices" not in plan
+            and "gated_columns" not in plan
+            and "row_placement_slots" not in plan
+            and plan.get("epilogue_teams", 1) == 1
+            and ctx.plan_int("epilogue_n", 64) in (16, 32, 64)
+        ):
+            raise exc.BackendUnsupported("cute", "invalid 2-D block-scaled TMA output")
+    if "l2_group_m" in plan:
+        if not (
+            type(plan["l2_group_m"]) is int
+            and plan["l2_group_m"] in (1, 4, 8, 16)
+            and "block_scaled_batch_size" not in plan
+            and plan.get("persistent") is True
+            and "rows_first" not in plan
+        ):
+            raise exc.BackendUnsupported("cute", "invalid 2-D block-scaled L2 group")
 
     if "scale_fold_threads" in plan:
         sides = plan.get("fused")
-        if not (
+        fold = ctx.plan_int("scale_fold_threads")
+        if fold == 0:
+            if not (
+                direct_2d_unfolded
+                and plan.get("prepare") == "fused"
+                and sides == dict.fromkeys(("lhs", "rhs"), ("direct", row_bytes))
+            ):
+                raise exc.BackendUnsupported("cute", "invalid direct NVFP4 scale team")
+        elif not (
             plan.get("format", "nvfp4") == "nvfp4"
             and plan.get("prepare") == "fused"
             and ctx.plan_int("cluster_m") == 1
@@ -278,9 +354,8 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 and side[0] == "direct"
                 for name in ("lhs", "rhs")
             )
-            and ctx.plan_int("scale_fold_threads") in (64, 128)
-            and ctx.plan_int("scale_fold_threads")
-            == direct_scale_threads(ctx.plan_int("bn"), ctx.plan_int("bk"))
+            and fold in (64, 128)
+            and fold == direct_scale_threads(ctx.plan_int("bn"), ctx.plan_int("bk"))
         ):
             raise exc.BackendUnsupported("cute", "invalid direct NVFP4 scale team")
     if "epilogue_teams" in plan and not (
@@ -570,9 +645,9 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         raise exc.BackendUnsupported(
             "cute", "a companion pipeline feeds a batched projection only"
         )
-    elif plan.get("format") != "mxfp8":
-        # One NVFP4 product: the device code reads and stores the caller's
-        # tensors in the element types and layouts of the binding.
+    elif not single_mxfp8:
+        # One 2-D block-scaled product: the device code reads and stores the
+        # caller's tensors in the element types and layouts of the binding.
         expected = plan.get("operand_layouts")
         if (
             ctx.schema_key is None
@@ -580,6 +655,7 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             or set(expected)
             != {
                 *_SINGLE_PRODUCT_OPERANDS,
+                *(("rhs1", "rhs1_scale") if dual_b else ()),
                 *(role for role in _SINGLE_PRODUCT_ROLES if role + "_idx" in plan),
             }
         ):
@@ -731,6 +807,7 @@ def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
                 for key in ("window_codes_idx", "k_prefix_idx", "row_base_idx")
                 if key in plan
             ),
+            *(("rhs1_idx", "rhs1_scale_idx") if plan.get("dual_b") is True else ()),
         ),
         trailing,
     )
@@ -747,10 +824,21 @@ EMITTERS = (
         source_dependencies=(
             "exc.py",
             "_compiler/cute/block_scaled_config.py",
+            "_compiler/cute/block_scaled_epilogue.py",
+            "_compiler/cute/_flash_row_mma_runtime.py",
+            "_compiler/cute/_flash_runtime.py",
+            "_compiler/cute/epilogue_helpers.py",
+            "_compiler/cute/gelu_tanh_approx.py",
+            "language/_decorators.py",
+            "language/_gelu_tanh_approx.py",
+            "_compiler/ast_extension.py",
+            "_compiler/cute/math_templates.py",
+            "_compiler/inductor_lowering.py",
             # ``block_scaled_window_program`` proves its panels with it.
             "_compiler/cute/block_scaled_gated_columns.py",
             "_compiler/cute/block_scaled_prepare.py",
             "_compiler/cute/block_scaled_runtime.py",
+            "_compiler/cute/tcgen05/pointwise_epilogue.py",
             "_compiler/cute/block_scaled_window_program.py",
             "_compiler/cute/block_scaled_window_runtime.py",
             "_compiler/cute/companion_device.py",

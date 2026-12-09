@@ -8,6 +8,7 @@ import struct
 from typing import TYPE_CHECKING
 from typing import cast
 
+from cutlass import BFloat16
 from cutlass import Float32
 from cutlass import Int32
 from cutlass import Uint32
@@ -1019,6 +1020,89 @@ def exp_exact_f32x2(
             cute.math.exp2(v * _LOG2_E, fastmath=True)
             if const_expr(fastmath)
             else cute.math.exp(v)
+        ),
+        loc=loc,
+        ip=ip,
+    )
+
+
+def _bf16_roundtrip_f32x2_ptx(
+    x0: Float32,
+    x1: Float32,
+    *,
+    loc: ir.Location | None,
+    ip: ir.InsertionPoint | None,
+) -> _F32Pair:
+    """Bit-exact packed ``f32 -> bf16 -> f32`` RNE via ``cvt.rn.bf16x2.f32`` +
+    ``prmt.b32``. Halves SM100 XU-pipe ``F2F.BF16.F32`` contention with
+    ``MUFU.EX2``/``MUFU.RCP`` compared to scalar ``.to(BFloat16).to(Float32)``."""
+    packed = llvm.inline_asm(
+        T.i32(),
+        [x0.ir_value(loc=loc, ip=ip), x1.ir_value(loc=loc, ip=ip)],
+        "cvt.rn.bf16x2.f32 $0, $2, $1;",
+        "=r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0_bits = llvm.inline_asm(
+        T.i32(),
+        [packed],
+        "prmt.b32 $0, $1, 0, 0x1044;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r1_bits = llvm.inline_asm(
+        T.i32(),
+        [packed],
+        "prmt.b32 $0, $1, 0, 0x3244;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    r0 = Float32(
+        arith.bitcast(T.f32(), r0_bits, loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    r1 = Float32(
+        arith.bitcast(T.f32(), r1_bits, loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    return r0, r1
+
+
+@dsl_user_op
+def bf16_roundtrip_f32x2(
+    x: Float32 | cute.TensorSSA,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Float32 | cute.TensorSSA:
+    """Bit-exact IEEE-754 ``f32 -> bf16 -> f32`` round-to-nearest-even in
+    packed ``f32x2`` pairs (matches ``x.to(BFloat16).to(Float32)`` bit-for-bit
+    across finite, zero, infinity, subnormal, and NaN bit patterns)."""
+
+    def _chunk(xs: list[_F32Pair]) -> list[_F32Pair]:
+        return [_bf16_roundtrip_f32x2_ptx(x0, x1, loc=loc, ip=ip) for x0, x1 in xs]
+
+    return _apply_packed_f32x2(
+        x,
+        _chunk,
+        lambda v: (
+            v.to(BFloat16).to(Float32)
+            if const_expr(isinstance(v, cute.TensorSSA))
+            else Float32(BFloat16(v))
         ),
         loc=loc,
         ip=ip,

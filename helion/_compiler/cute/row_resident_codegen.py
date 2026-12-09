@@ -243,10 +243,17 @@ operand_b_ptr = cute.arch.alloc_smem(cutlass.Float16, {max(n * k for n, k in zip
         + "\ncute.arch.sync_threads()\n"
         + _stage_source(plan, 1)
     )
+    helper_import = (
+        "from helion._compiler.cute.epilogue_helpers import "
+        "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2\n"
+        if "_cute_bf16_roundtrip_f32x2" in body
+        else ""
+    )
     source = (
         "from __future__ import annotations\nimport cutlass\nimport cutlass.cute as cute\n"
         "from cutlass._mlir.dialects import llvm\nfrom cutlass._mlir.extras import types as ir_types\n"
         "from cutlass.cutlass_dsl import dsl_user_op\n"
+        + helper_import
         + _MATRIX_LOAD
         + f"\n@cute.kernel\ndef _helion_row_resident({arguments}):\n"
         + textwrap.indent(body, "    ")

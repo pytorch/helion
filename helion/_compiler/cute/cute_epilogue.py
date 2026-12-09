@@ -126,11 +126,15 @@ _FLOAT_CAST_TYPES = {
 }
 
 
-def _round_epilogue_expression(template: str, dtype: torch.dtype | None) -> str:
+def _round_epilogue_expression(
+    template: str, dtype: torch.dtype | None, *, packed_bf16: bool = False
+) -> str:
     """Keep each low-precision FX result's rounding before later FP32 math."""
     if dtype not in (torch.float16, torch.bfloat16):
         return template
     assert dtype is not None
+    if packed_bf16 and dtype is torch.bfloat16:
+        return f"_cute_bf16_roundtrip_f32x2({template})"
     return f"({template}).to({_FLOAT_CAST_TYPES[dtype]}).to(cutlass.Float32)"
 
 
@@ -180,14 +184,16 @@ def _floating_cast_step(
     cast_operand = _auxiliary_cast_operand(node)
     if cast_operand is None:
         return None
-    operand, _source_dtype, dtype = cast_operand
+    operand, source_dtype, dtype = cast_operand
     # Tensor-core epilogues compute in FP32. A conversion through the requested
     # type retains the explicit rounding without changing subsequent math's
     # compute type. The final store still performs its own target conversion.
     template = (
         "{inner}.to(cutlass.Float32)"
         if dtype is torch.float32
-        else _round_epilogue_expression("{inner}", dtype)
+        else _round_epilogue_expression(
+            "{inner}", dtype, packed_bf16=source_dtype is torch.float32
+        )
     )
     return _UnaryOp(op_name=f"to_{dtype}", template=template), operand
 
@@ -2688,6 +2694,7 @@ def _classify_select(
     depth: int,
     memo: dict[tuple[torch.fx.Node, bool], _TensorExpr | None],
     max_depth: int | None = 32,
+    allow_colvec_pointwise: bool = False,
     colvec_mode: bool = False,
 ) -> _TensorExpr | None:
     """``where(cond, a, b)`` inside an expression: ``cond`` a boolean tensor
@@ -2714,6 +2721,7 @@ def _classify_select(
             depth=depth + 1,
             memo=memo,
             max_depth=max_depth,
+            allow_colvec_pointwise=allow_colvec_pointwise,
             colvec_mode=colvec_mode,
         )
 
@@ -2965,11 +2973,13 @@ def _expr_runtime_dtype(
         # ``store_epilogue`` materializes column vectors either as a per-row
         # scalar or as a full TensorSSA fragment depending on the config's
         # epilogue tile geometry, so general PointwiseLowering declines any
-        # expression containing a column-vector leaf (fast-path float colvec
-        # ops remain supported).
+        # expression containing a column-vector leaf unless the caller always
+        # materializes colvecs as TensorSSA fragments (e.g. ``dual_b_epilogue``).
         return None
     if isinstance(expr, _CurrentTensorExpr):
         return expr.actual_dtype, True
+    if isinstance(expr, _SecondCarrierTensorExpr):
+        return torch.float32, True
     if isinstance(expr, _RuntimeScalarExpr):
         return torch.float32, False
     if isinstance(expr, _AuxiliaryTensorLoadExpr):
@@ -3348,6 +3358,7 @@ def _classify_auxiliary_tensor_expr_fast(
             depth=depth,
             memo=memo,
             max_depth=max_depth,
+            allow_colvec_pointwise=allow_colvec_pointwise,
             colvec_mode=colvec_mode,
         )
     if (
@@ -4080,6 +4091,7 @@ def analyze_tcgen05_dual_acc_epilogue_chain(
         carrier_global_shape=output_global_shape,
         depth=0,
         memo=memo,
+        allow_colvec_pointwise=True,
     )
     if expr is None or not _tensor_expr_contains_current(expr):
         return None

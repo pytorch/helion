@@ -3774,10 +3774,11 @@ def _codegen_cute_store_tcgen05_tile(
                     )
                     source_for_local_tile = rec.aux_view2d
                 elif rec.broadcast_axis == 2 and rec.aux_view2d is not None:
-                    # A rank-1 column vector (``bias[tile_m][:, None]``) or a
-                    # static-leading-index row slice (``stats[0, tile_m][:, None]``):
-                    # stride-(s0, 0) view over the row slice so row m reads element m
-                    # for every column.
+                    # A rank-1 (``bias[tile_m][:, None]``), static-leading-index
+                    # row slice (``stats[0, tile_m][:, None]``), or rank-2
+                    # unit-col (``scale[tile_m, :]`` over ``(M, 1)``) column
+                    # vector: stride-(s0, 0) view so row m reads element m for
+                    # every column.
                     if rec.expr.colvec_leading_indices:
                         lead = ", ".join(
                             f"cutlass.Int32({idx})"

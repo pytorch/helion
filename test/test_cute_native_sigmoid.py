@@ -232,8 +232,10 @@ def test_native_and_pointwise_sigmoid_share_the_same_math(
     assert "tcgen05_acc_loaded" in native_source
     assert "tcgen05_chain_step" in native_source
     assert "1.0 /" not in native_source
-    cast = "cutlass.Float16" if dtype is torch.float16 else "cutlass.BFloat16"
-    assert f".to({cast}).to(cutlass.Float32)" in native_source
+    if dtype is torch.bfloat16:
+        assert "_cute_bf16_roundtrip_f32x2(" in native_source
+    else:
+        assert ".to(cutlass.Float16).to(cutlass.Float32)" in native_source
 
 
 def _fragment_sigmoid(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -418,6 +420,7 @@ def test_sigmoid_keeps_rounding_before_the_next_operation(
     values = torch.linspace(-4.125, 4.125, 64).reshape(4, 16)
     namespace = {
         "values": values,
+        "_cute_bf16_roundtrip_f32x2": lambda v: v.to(torch.bfloat16).to(torch.float32),
         "cute": SimpleNamespace(math=SimpleNamespace(exp2=exp2, rcp=reciprocal)),
         "cutlass": SimpleNamespace(
             Float16=torch.float16, BFloat16=torch.bfloat16, Float32=torch.float32

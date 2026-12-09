@@ -135,12 +135,22 @@ if TYPE_CHECKING:
     from . import CuteTcgen05Config
 
 
+def stacked_ab_bm(state: CuteTcgen05Config, bm: int) -> int:
+    """The staged A-tile M of a tile M ``bm``: swapped dual-B stages two
+    independent A tiles (``W_g`` and ``W_u``) alongside one shared B tile
+    (``X^T``), doubling A SMEM per stage."""
+    if state.dual_b_count > 1 and state.swap_ab:
+        return bm * state.dual_b_count
+    return bm
+
+
 def stacked_bn(state: CuteTcgen05Config, bn: int) -> int:
     """The MMA N of a tile N ``bn``: a members loop or dual-B stacked-B pair
     stacks its B tiles into one MMA, so its B stage and accumulator are that
-    many tiles wide."""
+    many tiles wide. Swapped dual-B stacks its two A tiles instead, leaving N
+    at ``bn``."""
     if state.dual_b_count > 1:
-        return bn * state.dual_b_count
+        return bn if state.swap_ab else bn * state.dual_b_count
     return bn * (1 if state.member_major else state.member_count)
 
 
@@ -806,9 +816,15 @@ def ab_stages_three_fits(
     cluster_m: int,
     ab_stages: int = 3,
 ) -> bool:
+    if state.dual_b_count > 1 and state.swap_ab:
+        return (
+            1
+            <= ab_stages
+            <= max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m)
+        )
     return _ab_stages_fit_constraints(
         constraints=state.ab_stages_three_search_constraints,
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=stacked_bn(state, bn),
         bk=bk,
         cluster_m=cluster_m,
@@ -951,7 +967,7 @@ def default_layout_smem_bytes(
     if acc_stages <= 0 or epi_warps <= 0 or epi_warp_groups <= 0:
         return None
     ab_bytes = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -1215,7 +1231,7 @@ def c_stages_fits(
     if ab_stages <= 0 or c_stages <= 0:
         return False
     ab_bytes = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=stacked_ab_bm(state, bm),
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -2696,9 +2712,11 @@ def max_ab_stages_that_fit(
         return 0
 
     # Calculate SMEM cost for ab_stages=1 (baseline); stacked_bn above already
-    # scales bn by member_count / dual_b_count.
+    # scales bn by member_count / dual_b_count, while swapped dual-B stages two
+    # A tiles (Wg and Wu) alongside one shared B tile (X^T).
+    ab_bm = stacked_ab_bm(state, bm)
     bytes_per_stage = tcgen05_ab_smem_bytes_per_cta(
-        bm=bm,
+        bm=ab_bm,
         bn=bn,
         bk=bk,
         dtype_bytes=constraints.dtype_bytes,
@@ -2712,16 +2730,25 @@ def max_ab_stages_that_fit(
         pre_elem_bytes = state.dual_b_preact_dtype_bytes or out_elem_bytes
         # Base per_cta_smem_budget_bytes already reserves a (128, 32, 2) sD
         # buffer; charge any dual-B epilogue SMEM (sD, sPre/sPre1, bm=128
-        # sXchg) that exceeds that reservation.
+        # sXchg) that exceeds that reservation. Swapped dual-B writes directly
+        # via transposed SIMT store with zero epilogue SMEM.
         base_epi_bytes = 128 * 32 * 2 * out_elem_bytes
         actual_epi_bytes = (
-            0 if state.dual_b_interleaved_only else (epi_m * 32 * 2 * out_elem_bytes)
+            0
+            if (state.dual_b_interleaved_only or state.swap_ab)
+            else (epi_m * 32 * 2 * out_elem_bytes)
         )
-        if state.dual_b_has_preact:
+        if state.dual_b_has_preact and not state.swap_ab:
             actual_epi_bytes += epi_m * 64 * 2 * pre_elem_bytes
-        if cluster_m == 2 and bm == 128:
+        if cluster_m == 2 and bm == 128 and not state.swap_ab:
             actual_epi_bytes += 2 * 64 * (16 + 4) * 4
-        budget_bytes -= max(0, actual_epi_bytes - base_epi_bytes)
+        if state.swap_ab:
+            # The fixed 28 KiB reservation budgets a BF16-sized sD (16 KiB);
+            # add back only that fixed share so FP32 outputs cannot exceed
+            # device SMEM capacity.
+            budget_bytes += 128 * 32 * 2 * 2
+        else:
+            budget_bytes -= max(0, actual_epi_bytes - base_epi_bytes)
 
     # Edge cases: invalid calculation or even ab_stages=1 doesn't fit
     if bytes_per_stage <= 0 or budget_bytes <= 0:
