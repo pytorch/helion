@@ -76,14 +76,14 @@ class HelionPrinter(PythonPrinter):
 
 def rounds_narrow_casts() -> bool:
     """Whether a cast to bf16 or fp16 that computes in float32
-    (use_compute_types) rounds to the narrow dtype before widening back:
-    under emulate_precision_casts on Metal, as stock Inductor's
-    MetalOverrides.to_dtype() rounds every such cast. Triton and CuTe widen
-    without rounding, as stock Triton does (triton_compute_type()): the
-    mode's round trips in the IR round their low-precision pointwise ops,
-    and a cast of a float32 value with no downcast before it stays unrounded
+    (use_compute_types) rounds to the narrow dtype before widening back: on
+    Metal, as stock Inductor's MetalOverrides.to_dtype() rounds every such
+    cast, under emulate_precision_casts or not. Triton and CuTe widen without
+    rounding, as stock Triton does (triton_compute_type()): under the mode,
+    its round trips in the IR round their low-precision pointwise ops, and a
+    cast of a float32 value with no downcast before it stays unrounded
     (KNOWN_GAPS.md, inductor-compute-cast-skips-emulated-rounding)."""
-    return bool(config.emulate_precision_casts) and helion_config.backend == "metal"
+    return helion_config.backend == "metal"
 
 
 class HelionOverrides(OpOverrides):

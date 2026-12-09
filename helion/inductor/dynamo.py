@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 # The Inductor config backend="helion" compiles under; torch.compile's options
 # override it.
 DEFAULT_OPTIONS: dict[str, object] = {
-    # Every CUDA kernel is a Helion kernel. Without it, Inductor writes its
+    # Every CUDA kernel is a Helion kernel (and every MPS kernel under
+    # helion.backend "metal"). Without it, Inductor writes its
     # Triton kernels, torch.relu(x) as
     #     @triton.jit
     #     def triton_poi_fused_relu_0(in_ptr0, out_ptr0, xnumel, XBLOCK : tl.constexpr):
