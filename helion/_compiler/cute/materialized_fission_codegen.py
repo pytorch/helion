@@ -45,10 +45,12 @@ from .tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ...runtime.config import Config
     from ..device_ir import GraphInfo
     from .materialized_fission import MaterializedFissionPlan
+    from .tcgen05.merged_phase_sync import MergedPhaseSyncPlan
     from .tcgen05_config import CuteTcgen05Config
 
 
@@ -416,6 +418,7 @@ def generate_materialized_fission(
     load_transform: Callable[..., ast.AST] | None = None,
     extra_params: list[str] | None = None,
     allow_conditionals: bool = False,
+    merged_phase_sync_plans: Sequence[object] | None = None,
 ) -> ast.Module:
     from ..generate_ast import emit_main_def
     from ..generate_ast import generate_ast
@@ -468,8 +471,15 @@ def generate_materialized_fission(
         # "the" GEMM's (``CuteTcgen05Config.render_region``).
         positions = tcgen05_state.materialized_matmul_region_indices
         previous = tcgen05_state.render_region
+        previous_sync = env_state.active_merged_phase_sync
         tcgen05_state.render_region = (
             positions.index(stage_index) if stage_index in positions else None
+        )
+        env_state.active_merged_phase_sync = (
+            cast("MergedPhaseSyncPlan", merged_phase_sync_plans[stage_index])
+            if merged_phase_sync_plans is not None
+            and stage_index < len(merged_phase_sync_plans)
+            else None
         )
         try:
             return generate_ast(
@@ -491,6 +501,7 @@ def generate_materialized_fission(
             )
         finally:
             tcgen05_state.render_region = previous
+            env_state.active_merged_phase_sync = previous_sync
 
     for stage_index, root in enumerate(roots):
         assert isinstance(root, ast.For)

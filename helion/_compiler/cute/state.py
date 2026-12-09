@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
     from .tcgen05.dual_b import DualBMatch
     from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
+    from .tcgen05.merged_phase_sync import MergedPhaseSyncPlan
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
@@ -160,6 +161,7 @@ class CuteEnvState:
     searched_reduction_extents: list[Hashable] = dataclasses.field(default_factory=list)
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
+    active_merged_phase_sync: MergedPhaseSyncPlan | None = None
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
         default_factory=dict
     )

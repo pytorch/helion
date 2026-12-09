@@ -201,6 +201,10 @@ from .tcgen05.knobs import cluster_m_knob
 from .tcgen05.knobs import cluster_n_knob
 from .tcgen05.knobs import epi_subtile_n_knob
 from .tcgen05.knobs import int_knob
+from .tcgen05.merged_phase_sync import MERGED_SYNC_PLAN_KIND
+from .tcgen05.merged_phase_sync import emit_sync_ptr_line
+from .tcgen05.merged_phase_sync import emit_tma_ready_init_lines
+from .tcgen05.merged_phase_sync import emit_tma_wait_lines
 from .tcgen05.operand_row_view import OperandRowView
 from .tcgen05.operand_row_view import operand_row_view
 from .tcgen05.pointwise_epilogue import is_tensorssa_dtype
@@ -2483,7 +2487,9 @@ def _tcgen05_tma_tensor_is_aligned(
     # Integer helpers in the host code (``helion.cdiv``, a registered
     # tunable) cannot reach tensor storage, so they leave the allocation
     # fresh.
-    if tensor in _fresh_tensors(HostFunction.current(), integer_metadata_calls=True):
+    if tensor in _fresh_tensors(
+        HostFunction.current(), integer_metadata_calls=True, allow_barrier=True
+    ):
         storage_offset = tensor.storage_offset()
         if not isinstance(storage_offset, int) or storage_offset != 0:
             return False
@@ -22635,6 +22641,29 @@ def _emit_mma_pipeline(
             keep_all_rows=keep_group_rows,
         )
     emitted = Tcgen05EmittedKernel(prefix=prefix)
+    merged_sync_plan = cute_env_state(
+        CompileEnvironment.current()
+    ).active_merged_phase_sync
+    if merged_sync_plan is not None:
+        if not (
+            plan.tcgen05_use_role_local_tma_producer and plan.tcgen05_use_role_local_epi
+        ):
+            raise exc.InvalidConfig(
+                "tcgen05_merge_roots: inter-phase sync requires static "
+                "persistent role-local tcgen05 scheduling"
+            )
+        prefix.append(statement_from_string(emit_sync_ptr_line(merged_sync_plan)))
+        cute_codegen_state(cg).wrapper_plans.append(
+            {
+                "kind": MERGED_SYNC_PLAN_KIND,
+                "param": merged_sync_plan.sync_param,
+                "num_slots": 2 * merged_sync_plan.num_stages,
+            }
+        )
+        df.wrapper_only_params.append(merged_sync_plan.sync_param)
+        df.wrapper_only_param_annotations[merged_sync_plan.sync_param] = "cutlass.Int64"
+        for ready_line in emit_tma_ready_init_lines(merged_sync_plan):
+            prefix.append(statement_from_string(ready_line))
 
     paired_prefetch_args: _InitialPrefetchTmaArgs | None = None
     tcgen05_tmem_setup_emitted = False
@@ -24645,7 +24674,8 @@ def _emit_mma_pipeline(
         # previous kernel per tile, after the tile's address math and stage 0's
         # acquire (the per-tile statements below).
         tcgen05_tma_wait_after_first_acquire = bool(
-            (plan.tcgen05_pdl_launch or tcgen05_use_direct_clc_multicast)
+            merged_sync_plan is None
+            and (plan.tcgen05_pdl_launch or tcgen05_use_direct_clc_multicast)
             and plan.tcgen05_use_role_local_tma_producer
             and (
                 tcgen05_effective_scheduler_warps == 0
@@ -29428,6 +29458,14 @@ def _emit_mma_pipeline(
                                             tma_warp=tma_warp,
                                         )
                                     )
+                            if merged_sync_plan is not None:
+                                wait_lines = emit_tma_wait_lines(
+                                    merged_sync_plan, dep_part=0
+                                )
+                                if wait_lines:
+                                    initial_prefetch.extend(
+                                        ast.parse("\n".join(wait_lines)).body
+                                    )
                             tcgen05_shared_ring_emitted = True
                             initial_prefetch.append(
                                 _build_shared_ring_producer(
@@ -29471,6 +29509,14 @@ def _emit_mma_pipeline(
                                 )
                             # Each stage's gates are assigned directly ahead of
                             # its own prefetch block.
+                            if merged_sync_plan is not None:
+                                wait_lines = emit_tma_wait_lines(
+                                    merged_sync_plan, dep_part=0
+                                )
+                                if wait_lines:
+                                    initial_prefetch.extend(
+                                        ast.parse("\n".join(wait_lines)).body
+                                    )
                             for stage_index, (
                                 gate_sources,
                                 gates,

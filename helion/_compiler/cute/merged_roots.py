@@ -94,6 +94,9 @@ from typing import cast
 from ... import exc
 from ..compile_environment import CompileEnvironment
 from .materialized_fission_codegen import drop_launch_count
+from .tcgen05.merged_phase_sync import MERGED_SYNC_PLAN_KIND
+from .tcgen05.merged_phase_sync import resolved_sync_constants
+from .tcgen05.merged_phase_sync import validate_phase_deps
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -117,7 +120,13 @@ _MERGED_TILE = "tcgen05_merged_tile"
 # and the launcher holds one such workspace per launch.
 _SPLIT_K_PLAN = "helion_tcgen05_split_k"
 _PLAN_KINDS = frozenset(
-    {"tcgen05_ab_tma", "tcgen05_d_tma", "tcgen05_aux_tma", _SPLIT_K_PLAN}
+    {
+        "tcgen05_ab_tma",
+        "tcgen05_d_tma",
+        "tcgen05_aux_tma",
+        _SPLIT_K_PLAN,
+        MERGED_SYNC_PLAN_KIND,
+    }
 )
 _PLAN_INDEX_KEYS = ("lhs_idx", "rhs_idx", "d_idx", "c_idx")
 # Calls (by their last name) a statement may make and still be emitted once per
@@ -364,8 +373,8 @@ def _parse_stage(source: str, kernel_name: str, host_name: str) -> _Stage:
 
 def _plan_args(plan: dict[str, object]) -> list[str]:
     """The kernel parameters a wrapper plan passes, in order: its
-    ``kernel_args``, or a split workspace's pointer (``param``)."""
-    if plan["kind"] == _SPLIT_K_PLAN:
+    ``kernel_args``, or a workspace pointer (``param``)."""
+    if plan["kind"] in (_SPLIT_K_PLAN, MERGED_SYNC_PLAN_KIND):
         return [str(plan["param"])]
     return [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
 
@@ -847,7 +856,7 @@ def _merge_role_block(
     role: int,
     order: Sequence[int],
     merged_tile: str,
-) -> tuple[ast.If, list[int]]:
+) -> tuple[ast.If, list[int], int]:
     params_name = f"tcgen05_role_local_{role}_tile_sched_params"
     sched_name = f"tcgen05_role_local_{role}_tile_sched"
     work_name = f"tcgen05_role_local_{role}_work_tile"
@@ -924,7 +933,7 @@ def _merge_role_block(
         ast.While(test=cast("ast.While", bodies[0][loop_at]).test, body=loop, orelse=[])
     )
     merged.extend(_merge_blocks([body[loop_at + 1 :] for body in bodies], renames))
-    return ast.If(test=blocks[0].test, body=merged, orelse=[]), counts
+    return ast.If(test=blocks[0].test, body=merged, orelse=[]), counts, cluster_m
 
 
 def _split_unit_decode(
@@ -1224,6 +1233,7 @@ def merge_stage_sources(
     *,
     merged_name: str,
     tile_costs: Sequence[int] | None = None,
+    phase_deps: Sequence[tuple[int, int, int]] = (),
 ) -> tuple[str, list[dict[str, object]]]:
     """One stage module whose kernel ``_helion_<merged_name>`` runs the tiles of
     every given stage (stage ``name``: kernel ``_helion_<name>``, host
@@ -1271,25 +1281,56 @@ def merge_stage_sources(
     # merge adds the kernels' per-root names to the maps.
     block_maps = [dict(names) for names in maps]
     renames = _Renames(maps, taken)
+    shared_sync_params = {
+        str(plan["param"])
+        for stage in stages
+        for plan in stage.plans
+        if plan["kind"] == MERGED_SYNC_PLAN_KIND
+    }
     for root, stage in enumerate(stages):
         renames[root].update(
-            {name: renames.fresh(f"{name}_r{root}") for name in stage.plan_params}
+            {
+                name: (
+                    name
+                    if name in shared_sync_params
+                    else renames.fresh(f"{name}_r{root}")
+                )
+                for name in stage.plan_params
+            }
         )
         renames.tensor.update(stage.tensor_params, stage.plan_params)
     merged_tile = renames.fresh(_MERGED_TILE)
     bodies = [stage.kernel.body for stage in stages]
     if len({len(body) for body in bodies}) != 1:
         raise _Refused("the roots differ in kernel structure")
-    costs = list(tile_costs) if tile_costs is not None else [0] * len(stages)
-    order = sorted(range(len(stages)), key=lambda root: -costs[root])
+    if phase_deps:
+        try:
+            validate_phase_deps(len(stages), phase_deps)
+        except exc.InvalidConfig as error:
+            raise _Refused(str(error).removeprefix("tcgen05_merge_roots: ")) from None
+        if any(
+            plan.get("kind") == _SPLIT_K_PLAN
+            for stage in stages
+            for plan in stage.plans
+        ):
+            raise _Refused("inter-phase sync does not support region split-K")
+        # Keep strict topological phase order so every producer tile launches
+        # ahead of dependent consumer tiles on the co-resident persistent grid.
+        order = list(range(len(stages)))
+    else:
+        costs = list(tile_costs) if tile_costs is not None else [0] * len(stages)
+        order = sorted(range(len(stages)), key=lambda root: -costs[root])
     merged_body: list[ast.stmt] = []
     pending: list[list[ast.stmt]] = [[] for _ in stages]
     tile_counts: list[int] | None = None
+    role_cluster_m = 1
     # A CLC launch's roles read their tiles from mailboxes the scheduler warp
     # fills; the scheduler's problem (and so every root's tile count) is in
     # its block, after the role blocks.
     clc_planes: list[int] = []
     clc = _clc_counts(bodies, [stage.constants for stage in stages], clc_planes)
+    if phase_deps and clc is not None:
+        raise _Refused("inter-phase sync requires static persistent scheduling")
     for index in range(len(bodies[0])):
         roles = {_role_index(body[index]) for body in bodies}
         if len(roles) != 1:
@@ -1328,7 +1369,7 @@ def merge_stage_sources(
                 clc_planes,
             )
         else:
-            block, counts = _merge_role_block(
+            block, counts, role_cluster_m = _merge_role_block(
                 role_blocks,
                 renames,
                 [stage.constants for stage in stages],
@@ -1357,6 +1398,10 @@ def merge_stage_sources(
     for root, stage in enumerate(stages):
         for plan in stage.plans:
             plan = copy.deepcopy(plan)
+            if plan["kind"] == MERGED_SYNC_PLAN_KIND:
+                if not any(other["kind"] == MERGED_SYNC_PLAN_KIND for other in plans):
+                    plans.append(plan)
+                continue
             if plan["kind"] == _SPLIT_K_PLAN:
                 if any(other["kind"] == _SPLIT_K_PLAN for other in plans):
                     # (the launcher holds one split workspace per launch)
@@ -1431,6 +1476,12 @@ def merge_stage_sources(
         for stmt in stage.module.body:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 imports.setdefault(ast.dump(stmt), stmt)
+    sync_const_stmts: list[ast.stmt] = []
+    if phase_deps:
+        for const_name, const_val in resolved_sync_constants(
+            phase_deps, tile_counts, role_cluster_m
+        ):
+            sync_const_stmts.append(ast.parse(f"{const_name} = {const_val}").body[0])
     body: list[ast.stmt] = [
         *imports.values(),
         *(
@@ -1440,6 +1491,7 @@ def merge_stage_sources(
             and isinstance(stmt.targets[0], ast.Name)
             and stmt.targets[0].id in first.constants
         ),
+        *sync_const_stmts,
     ]
     body.append(kernel)
     body.extend(
@@ -1455,7 +1507,11 @@ def merge_stage_sources(
 
 
 def merge_stage_launches(
-    module: ast.Module, func: HostFunction, *, splits: Sequence[int] | None = None
+    module: ast.Module,
+    func: HostFunction,
+    *,
+    splits: Sequence[int] | None = None,
+    phase_deps: Sequence[tuple[int, int, int]] = (),
 ) -> tuple[ast.Module, list[dict[str, object]]]:
     """Replace the per-root stage launches of ``generate_ordered_phases``'s
     ``module`` with one merged launch; returns the module and the merged
@@ -1518,6 +1574,7 @@ def merge_stage_launches(
             ]
             if len(shapes) == len(modules)
             else None,
+            phase_deps=phase_deps,
         )
     except _Refused as error:
         raise exc.InvalidConfig(f"tcgen05_merge_roots: {error}") from None

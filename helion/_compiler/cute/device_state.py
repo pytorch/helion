@@ -1280,7 +1280,7 @@ class CuteDeviceFunctionState:
     def register_tcgen05_aux_pipeline_plan(self, plan: _Tcgen05AuxPipelinePlan) -> None:
         self.tcgen05.aux_pipeline_plan = plan
 
-    def register_tcgen05_per_tile_stmts(self, stmts: list[ast.AST]) -> None:
+    def register_tcgen05_per_tile_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Keep per-tile setup inside the persistent work-tile loop.
 
         The splitter hoists everything else to once-per-CTA setup, so
@@ -1352,7 +1352,7 @@ class CuteDeviceFunctionState:
     def tcgen05_mma_exec_role_stmt_ids(self) -> frozenset[int]:
         return frozenset(self.tcgen05.mma_exec_role_stmt_ids)
 
-    def register_tcgen05_epi_role_stmts(self, stmts: list[ast.AST]) -> None:
+    def register_tcgen05_epi_role_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Mark acc consumer and TMEM-to-GMEM store work for epilogue warps."""
         self.tcgen05.epi_role_stmt_ids.update(id(stmt) for stmt in stmts)
 

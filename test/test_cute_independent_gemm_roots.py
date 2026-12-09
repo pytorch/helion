@@ -60,6 +60,9 @@ from helion._compiler.cute import merged_roots
 from helion._compiler.cute.autotune.heuristics.cute_materialized import (
     CuteMaterializedMmaHeuristic,
 )
+from helion._compiler.cute.promote_output_axis import _fresh_tensors
+from helion._compiler.cute.tcgen05.merged_phase_sync import build_stage_sync_plans
+from helion._compiler.cute.tcgen05.merged_phase_sync import emit_epi_sync_lines
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
@@ -774,19 +777,316 @@ def test_independent_gemm_roots_search_the_merged_launch() -> None:
     assert seed.config["tcgen05_region_pid_types"] == ["persistent_blocked"] * 3
 
 
-def test_dependent_phases_do_not_merge() -> None:
+def test_barrier_phases_merge_with_proved_deps_and_refuse_unproved() -> None:
+    # 1. Disjoint fresh outputs across hl.barrier() prove zero inter-phase deps
+    #    and retain fresh-allocation TMA output legality.
     bound = _bound("barrier", 1024, 512, (1024, 1024))
-    spec = bound.config_spec
-    state = spec._cute_tcgen05_config
+    state = bound.config_spec._cute_tcgen05_config
     assert len(state.materialized_matmul_block_ids) == 2
-    assert not state.region_merge_search_enabled
-    assert TCGEN05_MERGE_ROOTS_CONFIG_KEY not in surface.optional_fragments(
-        state, for_search=True
-    )
-    config = dict(spec.default_config().config)
-    config[TCGEN05_MERGE_ROOTS_CONFIG_KEY] = True
-    with pytest.raises(exc.InvalidConfig, match="tcgen05_merge_roots"):
-        spec.normalize(config)
+    assert state.region_merge_search_enabled
+    assert state.region_phase_deps == ()
+    assert state.materialized_output_tma_legal == (True, True)
+
+    # 2. Dependent RAW barrier chain (b2b GEMM): dep_part=0, TMA store,
+    #    structured merged_sync wrapper plan, resolved module-level tile-count
+    #    constants, PDL launch_dependents suppressed at emission, acquire poll
+    #    placed after griddepcontrol_wait, CLC and region split-K refused.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _b2b_barrier(
+        x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        hdim = w1.size(0)
+        n = w2.size(0)
+        h = torch.empty([m, hdim], dtype=x.dtype, device=x.device)
+        y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, th in hl.tile([m, hdim]):
+            a1 = hl.zeros([tm, th], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a1 = torch.addmm(a1, x[tm, tk], w1[th, tk].T)
+            h[tm, th] = torch.nn.functional.silu(a1).to(x.dtype)
+        hl.barrier()
+        for tm2, tn in hl.tile([m, n]):
+            a2 = hl.zeros([tm2, tn], dtype=torch.float32)
+            for th2 in hl.tile(hdim):
+                a2 = torch.addmm(a2, h[tm2, th2], w2[tn, th2].T)
+            y[tm2, tn] = a2.to(x.dtype)
+        return y
+
+    with cpu_target():
+        b2b = _b2b_barrier._bind_isolated(
+            (
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+            )
+        )
+        b2b_state = b2b.config_spec._cute_tcgen05_config
+        assert b2b_state.region_merge_search_enabled
+        assert b2b_state.region_phase_deps == ((0, 1, 0),)
+        assert b2b_state.materialized_output_tma_legal == (True, True)
+        b2b_seed = _merged_seed(b2b)
+        b2b_code = _render(b2b, b2b_seed)
+        assert "helion_tcgen05_merged_sync" in b2b_code
+        assert "_helion_cute_cooperative = True" in b2b_code
+        assert "cp_async_bulk_wait_group" in b2b_code
+        assert "_tcgen05_dep_ready_p0" in b2b_code
+        assert "_TCGEN05_SYNC_TARGET_0" in b2b_code
+        assert "_TCGEN05_SYNC_RESET_0" in b2b_code
+        stage_src = stage_sources(b2b_code)[0]
+        poll_pos = stage_src.index("if not _tcgen05_dep_ready_p0:")
+        pdl_pos = stage_src.rindex("cute.arch.griddepcontrol_wait()", 0, poll_pos)
+        assert pdl_pos < poll_pos
+        clc_cfg = {
+            **b2b_seed.config,
+            "tcgen05_region_pid_types": ["persistent_clc", "persistent_clc"],
+        }
+        with pytest.raises(exc.InvalidConfig):
+            b2b.config_spec.normalize(clc_cfg, _fix_invalid=False)
+        split_cfg = {**b2b_seed.config, "tcgen05_region_split_k": [2, 1]}
+        with pytest.raises(exc.InvalidConfig):
+            b2b.config_spec.normalize(split_cfg, _fix_invalid=False)
+        ewg_cfg = {**b2b_seed.config, "tcgen05_epi_warp_groups": 2}
+        with pytest.raises(exc.InvalidConfig):
+            b2b.config_spec.normalize(ewg_cfg, _fix_invalid=False)
+        assert not _fresh_tensors(b2b.host_function, integer_metadata_calls=True)
+        assert _fresh_tensors(
+            b2b.host_function, integer_metadata_calls=True, allow_barrier=True
+        )
+
+    # 2b. Consumer epilogue reading a producer output (outside MMA A/B loads)
+    #     must decline merging because the inter-phase poll only gates the
+    #     consumer A/B TMA warp.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _barrier_epilogue_consumer(
+        x: torch.Tensor,
+        w0: torch.Tensor,
+        w1: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> torch.Tensor:
+        m, k = x.size()
+        n = w0.size(0)
+        h = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            a0 = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a0 = torch.addmm(a0, x[tm, tk], w0[tn, tk].T)
+            h[tm, tn] = (a0 + residual[tm, tn].to(torch.float32)).to(x.dtype)
+        hl.barrier()
+        for tm2, tn2 in hl.tile([m, n]):
+            a1 = hl.zeros([tm2, tn2], dtype=torch.float32)
+            for tk2 in hl.tile(k):
+                a1 = torch.addmm(a1, x[tm2, tk2], w1[tn2, tk2].T)
+            y[tm2, tn2] = (a1 + h[tm2, tn2].to(torch.float32)).to(x.dtype)
+        return y
+
+    with cpu_target():
+        epi_cons = _barrier_epilogue_consumer._bind_isolated(
+            (
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((512, 512), dtype=torch.bfloat16),
+            )
+        )
+        epi_state = epi_cons.config_spec._cute_tcgen05_config
+        assert len(epi_state.materialized_matmul_block_ids) == 2
+        assert not epi_state.region_merge_search_enabled
+        assert epi_state.region_phase_deps == ()
+
+    # 3. Argument-aliased WAR/WAW barrier kernel proves dep_part=0.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _war_barrier(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        n = w0.size(0)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w0[tn, tk].T)
+            out[tm, tn] = acc.to(x.dtype)
+        hl.barrier()
+        for tm2, tn2 in hl.tile([m, n]):
+            acc2 = hl.zeros([tm2, tn2], dtype=torch.float32)
+            for tk2 in hl.tile(k):
+                acc2 = torch.addmm(acc2, x[tm2, tk2], w1[tn2, tk2].T)
+            out[tm2, tn2] = acc2.to(x.dtype)
+        return out
+
+    with cpu_target():
+        war = _war_barrier._bind_isolated(
+            (
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((512, 512), dtype=torch.bfloat16),
+            )
+        )
+        assert war.config_spec._cute_tcgen05_config.region_phase_deps == ((0, 1, 0),)
+
+    # 4. Unsupported barrier phase (batched GEMM with leading passthrough)
+    #    retains per-phase planning but declines merging and refuses
+    #    tcgen05_merge_roots=True under strict normalization.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _batched_barrier(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> torch.Tensor:
+        b, m, k = x.size()
+        n = w0.size(1)
+        h = torch.empty([b, m, n], dtype=x.dtype, device=x.device)
+        y = torch.empty([b, m, n], dtype=x.dtype, device=x.device)
+        for tb, tm, tn in hl.tile([b, m, n], block_size=[1, None, None]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tb.begin, tm, tk], w0[tb.begin, tk, tn])
+            h[tb.begin, tm, tn] = acc.to(x.dtype)
+        hl.barrier()
+        for tb2, tm2, tn2 in hl.tile([b, m, n], block_size=[1, None, None]):
+            acc2 = hl.zeros([tm2, tn2], dtype=torch.float32)
+            for tk2 in hl.tile(n):
+                acc2 = torch.addmm(
+                    acc2, h[tb2.begin, tm2, tk2], w1[tb2.begin, tk2, tn2]
+                )
+            y[tb2.begin, tm2, tn2] = acc2.to(x.dtype)
+        return y
+
+    with cpu_target():
+        unproved = _batched_barrier._bind_isolated(
+            (
+                torch.empty((2, 256, 256), dtype=torch.bfloat16),
+                torch.empty((2, 256, 256), dtype=torch.bfloat16),
+                torch.empty((2, 256, 256), dtype=torch.bfloat16),
+            )
+        )
+        u_state = unproved.config_spec._cute_tcgen05_config
+        assert len(u_state.materialized_matmul_block_ids) == 2
+        assert not u_state.region_merge_search_enabled
+        assert TCGEN05_MERGE_ROOTS_CONFIG_KEY not in surface.optional_fragments(
+            u_state, for_search=True
+        )
+        cfg = dict(unproved.config_spec.default_config().config)
+        cfg[TCGEN05_MERGE_ROOTS_CONFIG_KEY] = True
+        with pytest.raises(exc.InvalidConfig, match="tcgen05_merge_roots"):
+            unproved.config_spec.normalize(cfg)
+
+    # 5. Three-phase barrier chain (0 -> 1 -> 2): proves both dependency edges,
+    #    allocates 6 sync slots, emits both target/reset constant pairs, and
+    #    preserves strict topological order (0, 1, 2) even when phase 2 has a
+    #    longer K than phase 0.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _three_phase_barrier(
+        x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        h1_dim = w1.size(0)
+        h2_dim = w2.size(0)
+        n = w3.size(0)
+        h1 = torch.empty([m, h1_dim], dtype=x.dtype, device=x.device)
+        h2 = torch.empty([m, h2_dim], dtype=x.dtype, device=x.device)
+        y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, t1 in hl.tile([m, h1_dim]):
+            a1 = hl.zeros([tm, t1], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a1 = torch.addmm(a1, x[tm, tk], w1[t1, tk].T)
+            h1[tm, t1] = a1.to(x.dtype)
+        hl.barrier()
+        for tm2, t2 in hl.tile([m, h2_dim]):
+            a2 = hl.zeros([tm2, t2], dtype=torch.float32)
+            for th1 in hl.tile(h1_dim):
+                a2 = torch.addmm(a2, h1[tm2, th1], w2[t2, th1].T)
+            h2[tm2, t2] = a2.to(x.dtype)
+        hl.barrier()
+        for tm3, tn in hl.tile([m, n]):
+            a3 = hl.zeros([tm3, tn], dtype=torch.float32)
+            for th2 in hl.tile(h2_dim):
+                a3 = torch.addmm(a3, h2[tm3, th2], w3[tn, th2].T)
+            y[tm3, tn] = a3.to(x.dtype)
+        return y
+
+    with cpu_target():
+        b3 = _three_phase_barrier._bind_isolated(
+            (
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((512, 512), dtype=torch.bfloat16),
+            )
+        )
+        s3 = b3.config_spec._cute_tcgen05_config
+        assert s3.region_merge_search_enabled
+        assert s3.region_phase_deps == ((0, 1, 0), (1, 2, 0))
+        code3 = _render(b3, _merged_seed(b3))
+        src3 = stage_sources(code3)[0]
+        assert "'num_slots': 6" in src3
+        assert "_helion_cute_cooperative = True" in src3
+        assert "_TCGEN05_SYNC_TARGET_0" in src3 and "_TCGEN05_SYNC_RESET_0" in src3
+        assert "_TCGEN05_SYNC_TARGET_1" in src3 and "_TCGEN05_SYNC_RESET_1" in src3
+
+    # 6. Producer with unaligned SIMT store (bf16 N=130, not 16B aligned) must
+    #    emit the 128-thread epilogue barrier ahead of warp 0's release atomic
+    #    without cp_async_bulk_wait_group, while partial-M TMA stores emit both.
+    with cpu_target():
+        b_simt = _war_barrier._bind_isolated(
+            (
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((130, 256), dtype=torch.bfloat16),
+                torch.empty((130, 256), dtype=torch.bfloat16),
+                torch.empty((512, 130), dtype=torch.bfloat16),
+            )
+        )
+        assert b_simt.config_spec._cute_tcgen05_config.region_phase_deps == ((0, 1, 0),)
+        src_simt = stage_sources(_render(b_simt, _merged_seed(b_simt)))[0]
+        assert "cute.arch.barrier(barrier_id=2, number_of_threads=128)" in src_simt
+        assert "cp_async_bulk_wait_group" not in src_simt
+        b_partial = _b2b_barrier._bind_isolated(
+            (
+                torch.empty((500, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+            )
+        )
+        src_partial = stage_sources(_render(b_partial, _merged_seed(b_partial)))[0]
+        assert "cute.arch.barrier(barrier_id=2, number_of_threads=128)" in src_partial
+        assert "cp_async_bulk_wait_group" in src_partial
+
+    # 7. Unmodeled host-tensor op (hl.prefetch) in a barrier phase must be
+    #    rejected by the _host_tensor allowlist (declining merging).
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _prefetch_barrier(
+        x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        hdim = w1.size(0)
+        n = w2.size(0)
+        h = torch.empty([m, hdim], dtype=x.dtype, device=x.device)
+        y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, th in hl.tile([m, hdim]):
+            hl.prefetch(x, [tm, 0])
+            a1 = hl.zeros([tm, th], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a1 = torch.addmm(a1, x[tm, tk], w1[th, tk].T)
+            h[tm, th] = a1.to(x.dtype)
+        hl.barrier()
+        for tm2, tn in hl.tile([m, n]):
+            a2 = hl.zeros([tm2, tn], dtype=torch.float32)
+            for th2 in hl.tile(hdim):
+                a2 = torch.addmm(a2, h[tm2, th2], w2[tn, th2].T)
+            y[tm2, tn] = a2.to(x.dtype)
+        return y
+
+    with cpu_target():
+        b_pf = _prefetch_barrier._bind_isolated(
+            (
+                torch.empty((512, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16),
+                torch.empty((512, 256), dtype=torch.bfloat16),
+            )
+        )
+        pf_state = b_pf.config_spec._cute_tcgen05_config
+        assert not pf_state.region_merge_search_enabled
+        assert pf_state.region_phase_deps == ()
 
 
 def test_repair_ties_the_launches_to_the_first_root() -> None:
@@ -2298,3 +2598,70 @@ def test_region_m_pair_excludes_mixed_aux_and_batch_one_rank3() -> None:
         )
     assert all(b.max_size <= 256 for b in batch1.config_spec.block_sizes)
     assert not [s for s in _seeds(batch1) if 512 in s.config["block_sizes"]]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _b2b_biased_producer_barrier(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    b1: torch.Tensor,
+    w2: torch.Tensor,
+    b2: torch.Tensor,
+) -> torch.Tensor:
+    m, k1 = x.shape
+    n1 = w1.size(0)
+    n2 = w2.size(0)
+    h = torch.empty([m, n1], dtype=x.dtype, device=x.device)
+    out = torch.empty([m, n2], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n1]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k1):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w1[tile_n, tile_k].T)
+        h[tile_m, tile_n] = (acc + b1[tile_n].to(torch.float32)).to(x.dtype)
+    hl.barrier()
+    for tile_m, tile_n in hl.tile([m, n2]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(n1):
+            acc = torch.addmm(acc, h[tile_m, tile_k], w2[tile_n, tile_k].T)
+        out[tile_m, tile_n] = (acc + b2[tile_n].to(torch.float32)).to(x.dtype)
+    return out
+
+
+def test_merged_barrier_with_biased_producer_and_cp_async_aux_refusal() -> None:
+    """Merged inter-phase sync with auxiliary epilogue operands (rowvec bias)
+    renders cleanly without AttributeError, and staged cp.async rowvec aux
+    raises InvalidConfig via emit_epi_sync_lines."""
+    with cpu_target():
+        bound = _b2b_biased_producer_barrier._bind_isolated(
+            (
+                torch.empty(512, 256, dtype=torch.bfloat16),
+                torch.empty(512, 256, dtype=torch.bfloat16),
+                torch.empty(512, dtype=torch.bfloat16),
+                torch.empty(512, 512, dtype=torch.bfloat16),
+                torch.empty(512, dtype=torch.bfloat16),
+            )
+        )
+        merged_seeds = [
+            s for s in _seeds(bound) if s.config.get("tcgen05_merge_roots") is True
+        ]
+        assert merged_seeds
+        src = bound.to_code(merged_seeds[0])
+        assert "_TCGEN05_SYNC_TARGET_0" in src
+        assert "_tcgen05_merged_sync" in src
+        assert "cute.arch.atomic_add(_tcgen05_sync_ptr" in src
+        assert "tcgen05_aux_view2d_0" in src
+
+        # Direct refusal coverage for staged cp.async rowvec aux.
+        plan = build_stage_sync_plans(2, ((0, 1, 0),))[0]
+        with pytest.raises(helion.exc.InvalidConfig, match="cp.async"):
+            emit_epi_sync_lines(
+                plan,
+                epi_warp_count=4,
+                has_tma_store=True,
+                has_simt_store=False,
+                grouped_epilogue=False,
+                has_store_warp=False,
+                has_aux_producer_warp=False,
+                has_cp_async_aux=True,
+                has_store_fanout=False,
+            )

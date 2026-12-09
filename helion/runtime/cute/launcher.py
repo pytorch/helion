@@ -1045,7 +1045,11 @@ def _cute_stream_workspace_plan_present(cute_kernel: object) -> bool:
     (``_tcgen05_split_k_workspace``) or the MMA DAG fix-up workspace
     (``_mma_dag_fixup_workspace``)."""
     descriptor = cute_launch_descriptor(cute_kernel)
-    return descriptor.split_k_plan is not None or descriptor.fixup_plan is not None
+    return (
+        descriptor.split_k_plan is not None
+        or descriptor.merged_sync_plan is not None
+        or descriptor.fixup_plan is not None
+    )
 
 
 def _tcgen05_grouped_device_split_sizes(plan: dict[str, object]) -> bool:
@@ -1143,6 +1147,30 @@ def _tcgen05_split_k_workspace(
         device=device,
         nbytes=partial_bytes + counter_bytes,
         zero_from=partial_bytes,
+        capture_id=capture_id,
+        limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
+    )
+
+
+def _tcgen05_merged_sync_workspace(
+    cute_kernel: object,
+    *,
+    device: torch.device,
+    num_slots: int,
+) -> torch.Tensor:
+    """Self-resetting int32 completion/reset counter workspace of a merged
+    barrier-phase tcgen05 launch: zeroed once per ``(device, num_slots, stream,
+    capture)`` and reset back to zero by the last consumer tile of every launch
+    so captured CUDA graphs reuse the pointer with no per-launch memset."""
+    nbytes = max(256, -(-num_slots * 4 // 256) * 256)
+    stream_handle, capture_id = _cuda_stream_capture_context(device)
+    return _cached_exchange_workspace(
+        cute_kernel,
+        "_helion_tcgen05_merged_sync_workspace_cache",
+        (device.type, device.index, num_slots, stream_handle, capture_id),
+        device=device,
+        nbytes=nbytes,
+        zero_from=0,
         capture_id=capture_id,
         limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
     )
@@ -4807,6 +4835,22 @@ def _build_cute_schema_and_args(
             splits=splits,
             tile_elems=tile_elems,
             persistent=persistent,
+        )
+        schema.append(("wrapper_host_scalar", param, "int"))
+        launch_args.append(int(workspace.data_ptr()))
+        owned_tensors.append(workspace)
+
+    if descriptor.merged_sync_plan is not None:
+        plan = descriptor.merged_sync_plan
+        param = _plan_str_value(plan, "param")
+        num_slots = int(cast("int", plan["num_slots"]))
+        tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        if not tensor_args or num_slots <= 0:
+            raise exc.BackendUnsupported("cute", "invalid tcgen05 merged-sync launch")
+        workspace = _tcgen05_merged_sync_workspace(
+            cute_kernel,
+            device=tensor_args[0].device,
+            num_slots=num_slots,
         )
         schema.append(("wrapper_host_scalar", param, "int"))
         launch_args.append(int(workspace.data_ptr()))
