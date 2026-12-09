@@ -6,7 +6,6 @@ from typing import cast
 
 from cutlass import Float16
 from cutlass import Float32
-from cutlass import Int8
 from cutlass import Int16
 from cutlass import Int64
 from cutlass._mlir.dialects import llvm
@@ -16,23 +15,31 @@ if TYPE_CHECKING:
     from ._mlir_compat import ir
 
 
+def _ir_value(
+    value: object,
+    *,
+    loc: ir.Location | None,
+    ip: ir.InsertionPoint | None,
+) -> ir.Value:
+    """The MLIR value of ``value``: the one that it wraps, or the constant
+    that the DSL emits for a Python number, which it holds unrounded until
+    then."""
+    raw_value = getattr(value, "value", None)
+    if hasattr(raw_value, "type"):
+        return cast("Any", raw_value)
+    return cast("Any", value).ir_value(loc=loc, ip=ip)
+
+
 def _as_i16(
     value: object,
     *,
     loc: ir.Location | None,
     ip: ir.InsertionPoint | None,
 ) -> ir.Value:
-    raw_value = getattr(value, "value", None)
-    if hasattr(raw_value, "type"):
-        ir_value = cast("Any", raw_value)
-    else:
-        ir_value = cast("Any", value).ir_value(loc=loc, ip=ip)
-    ir_type = str(cast("Any", ir_value).type)
+    ir_value = _ir_value(value, loc=loc, ip=ip)
+    ir_type = str(ir_value.type)
     if ir_type == "i8":
         return llvm.zext(Int16.mlir_type, ir_value, loc=loc, ip=ip)
-    if ir_type.startswith("f8"):
-        as_i8 = llvm.bitcast(Int8.mlir_type, ir_value, loc=loc, ip=ip)
-        return llvm.zext(Int16.mlir_type, as_i8, loc=loc, ip=ip)
     if ir_type == "i16":
         return ir_value
     raise TypeError(f"unsupported quantized scalar type: {ir_type}")
@@ -44,12 +51,8 @@ def _as_i64(
     loc: ir.Location | None,
     ip: ir.InsertionPoint | None,
 ) -> ir.Value:
-    raw_value = getattr(value, "value", None)
-    if hasattr(raw_value, "type"):
-        ir_value = cast("Any", raw_value)
-    else:
-        ir_value = cast("Any", value).ir_value(loc=loc, ip=ip)
-    if str(cast("Any", ir_value).type) != "i64":
+    ir_value = _ir_value(value, loc=loc, ip=ip)
+    if str(ir_value.type) != "i64":
         raise TypeError(f"expected packed i64 value, got {ir_value.type}")
     return ir_value
 
@@ -61,6 +64,19 @@ def fp8e4m3fn_to_float32(
     loc: ir.Location | None = None,
     ip: ir.InsertionPoint | None = None,
 ) -> Float32:
+    """The fp32 value of a ``float8_e4m3fn`` value.
+
+    Of its byte, which is what a thread that loads an element holds (the
+    DSL has no scalar load of the dtype): one PTX conversion.  Of a value
+    that the DSL holds as the dtype (a value converted to it, a literal
+    fill, an element of a register tensor or of a fragment): the DSL's own
+    conversion, which is that decode.  Such a value is no operand of the
+    assembly: its bitcast to a byte is no valid IR.  A number that the
+    kernel wrote for the dtype, which the DSL holds as a Python number, is
+    converted as the constant that the DSL emits for it."""
+    ir_value = _ir_value(value, loc=loc, ip=ip)
+    if str(ir_value.type).startswith("f8"):
+        return Float32(ir_value, loc=loc, ip=ip)
     value_i16 = _as_i16(value, loc=loc, ip=ip)
     result = llvm.inline_asm(
         Float32.mlir_type,

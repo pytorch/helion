@@ -241,9 +241,10 @@ class FragmentOps(GenerateASTFromInductor):
         src_dtype: torch.dtype | None = None,
         use_compute_types: bool = True,
     ) -> str:
-        # Fragment loads and shared buffers contain logical typed scalars.
-        # The parent handler's FP8 byte decoder belongs to ordinary raw-byte
-        # global loads; applying it to a typed Float8 register corrupts its bits.
+        # Fragment loads and shared buffers contain logical typed scalars:
+        # no value here is the raw byte of a global load, so the conversion
+        # by source is asked without ``byte`` and writes the DSL's own
+        # conversion of a typed Float8 value, not the byte's decode.
         # An integer or a bool still becomes a float as in the pointwise
         # lowering, where MLIR could fold an 8-bit float conversion into it,
         # and a constant of the config a 16-bit float as a tensor holds it

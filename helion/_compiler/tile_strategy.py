@@ -1844,6 +1844,28 @@ def _unit_grid_step(step: object) -> bool:
     return step is None or isinstance(step, (int, sympy.Integer)) and step == 1
 
 
+def _stepped_grid_block(block_id: int, block_size: object) -> bool:
+    """Whether ``block_id`` is the block of an ``hl.grid`` whose step is a
+    number other than 1.
+
+    The block of an ``hl.grid`` is sized by its step
+    (``GridIndexType.allocate``): the stride between two iterations, and no
+    number of elements.  Every iteration is one element of the loop, so a
+    thread of the block has no lanes to walk.  (The planner and the
+    strategy still read the size as the block's thread extent:
+    KNOWN_GAPS.md, ``per-thread-stepped-grid-takes-a-thread-axis``.)  A step
+    that is known only when the kernel runs is not asked for its value
+    here: such a block is planned as it was.
+    """
+    source = CompileEnvironment.current().block_sizes[block_id].block_size_source
+    return (
+        isinstance(source, FixedBlockSizeSource)
+        and source.grid_step
+        and isinstance(block_size, int)
+        and block_size != 1
+    )
+
+
 def _tile_padding_can_wrap(
     begin: object, end: object, block_size: SymIntLike, dtype: torch.dtype
 ) -> bool:
@@ -4121,6 +4143,19 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         self.mma_mode = mma_mode
         self.inactive_block_ids = inactive_block_ids or set()
         self._lane_var_by_block: dict[int, str] = {}
+        # The blocks that are an ``hl.grid``'s with a number step other than
+        # 1.  The size of such a block is the stride of a plain loop, which
+        # visits one element an iteration: a thread of it walks no lanes,
+        # whatever thread count the planner or a sibling's shared launch
+        # gives it.  A lane loop over the step would walk the elements
+        # between two iterations.  (An MMA strategy makes no lanes.)
+        self._stepped_grid_block_ids: set[int] = set()
+        if not mma_mode:
+            self._stepped_grid_block_ids = {
+                block_id
+                for block_id, size in zip(block_ids, block_size, strict=True)
+                if _stepped_grid_block(block_id, size)
+            }
         # ``cute_tiles_per_block``: grid axis -> tiles packed per CTA (its
         # thread axis extent); see ``cute/tile_packing.py``.  Resolved here,
         # before layout planning, so the planner sees the packed axis as a
@@ -4173,7 +4208,10 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             for block_id, nt, bs in zip(
                 block_ids, num_threads, block_size, strict=True
             ):
-                if block_id in self.inactive_block_ids:
+                if (
+                    block_id in self.inactive_block_ids
+                    or block_id in self._stepped_grid_block_ids
+                ):
                     continue
                 static_bs = self._configured_block_size_int(bs)
                 if (
@@ -4259,6 +4297,9 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
     def _set_shared_thread_extent(self, block_id: int, size: int, threads: int) -> None:
         self._shared_thread_extents[block_id] = threads
         elements_per_thread = max(1, size // threads)
+        if block_id in self._stepped_grid_block_ids:
+            # The size is the grid's step: no thread walks it as lanes.
+            elements_per_thread = 1
         # Collective caps can narrow a previously scalar tile into lane loops.
         if elements_per_thread > 1 and block_id not in self._lane_var_by_block:
             self._lane_var_by_block[block_id] = self.fn.new_var(f"lane_{block_id}")
@@ -4325,7 +4366,10 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
     def _elements_per_thread_for_block(self, block_id: int) -> int:
         """Elements per thread for *block_id* (derived from num_threads and
         the cluster split)."""
-        if block_id in self.inactive_block_ids:
+        if (
+            block_id in self.inactive_block_ids
+            or block_id in self._stepped_grid_block_ids
+        ):
             return 1
         if block_id in self._cute_pack_by_block:
             return 1  # every thread sub-group owns one tile of one element

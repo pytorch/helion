@@ -133,12 +133,151 @@ _NARROWER_SIGNED: dict[str, tuple[torch.dtype, ...]] = {
 }
 
 
+# The one-byte float dtypes whose values convert through their fp32 value
+# (``_from_fp8_text``).
+FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+# The float types that the DSL converts a value of one of them to as eager
+# does, where it holds the value as its dtype.
+_WIDER_FLOAT_TYPE_NAMES = frozenset(
+    {"cutlass.Float16", "cutlass.BFloat16", "cutlass.Float32", "cutlass.Float64"}
+)
+# The float dtypes whose values convert to uint8 through int64, as eager
+# converts them (``cute_cast_text``).
+_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def _from_fp8_text(value: str, type_name: str, source: torch.dtype, byte: bool) -> str:
+    """``value``, the text of a ``float8_e4m3fn`` or ``float8_e5m2`` scalar,
+    converted to ``type_name``, another type than its own, through its fp32
+    value, which holds every value of both dtypes exactly.
+
+    The DSL's ``cutlass.<Type>(value)`` is that conversion in one case: a
+    value that the DSL holds as its dtype (every ``float8_e5m2`` value; a
+    ``float8_e4m3fn`` one in a register program, a fragment or a tensor that
+    the DSL indexes) to a wider float.  To a bool, to an integer or to the
+    other of the two dtypes neither the DSL nor NVVM converts such a value:
+    the kernel did not compile.  And a thread that loads a ``float8_e4m3fn``
+    element itself holds its byte (the DSL has no scalar load of the dtype:
+    ``memory_ops._cute_scalar_storage_dtype``), of which the DSL's conversion
+    took the number: 0.001953125, the byte 0x01, became 1, as an integer and
+    as a float.  ``byte`` says that ``value`` can be such a byte: the fp32
+    value is then ``_cute_fp8e4m3fn_to_float32``'s, which decodes a byte and
+    converts a value of the dtype as the DSL does.
+
+    The fp32 value converts as a float32 value does (``cute_cast_text``: to
+    uint8 through int64).  ``value`` holds what a tensor of its dtype
+    holds: a number that the kernel writes for the dtype, which the DSL
+    keeps as a Python double and passes on to a conversion, is written as
+    the dtype holds it (``handler_ops.fill_literal_in_dtype``), and one
+    that the kernel converts to the dtype is emitted
+    (``handler_ops.number_to_fp8_expr``)."""
+    if byte and source is torch.float8_e4m3fn:
+        as_float32 = f"_cute_fp8e4m3fn_to_float32({value})"
+    else:
+        if type_name in _WIDER_FLOAT_TYPE_NAMES:
+            return f"{type_name}({value})"
+        as_float32 = f"cutlass.Float32({value})"
+    if type_name == "cutlass.Float32":
+        return as_float32
+    if type_name in _FP8_TYPE_NAMES:
+        # The other of the two dtypes: no value of one is a tie of the
+        # other's, or past it where eager has an infinity.
+        return f"{type_name}({as_float32})"
+    return cute_cast_text(as_float32, type_name, torch.float32)
+
+
+_FP8_TYPE_NAMES = frozenset(CUTLASS_DTYPE_NAME[dtype] for dtype in FP8_DTYPES)
+
+
+def _fp64_rounded_to_odd_text(value: str) -> str:
+    """The fp32 value from which a ``float8_e4m3fn`` or ``float8_e5m2`` type
+    rounds the float64 ``value`` as eager rounds it: once.
+
+    The DSL converts a float64 value to an fp8 type through fp32.  Rounded
+    to the nearest fp32 value first, a value beside a tie of two fp8 values
+    becomes the tie, and is then rounded to the even neighbour whichever
+    side it was on: -431.99999999999994 became -448.0 as a
+    ``float8_e4m3fn``, and is -416.0 in eager.  Eager rounds the value to
+    odd instead (``round_to_odd_float`` of its ``TypeCast.h``): the fp32
+    value toward zero, with its last bit set when ``value`` is not that
+    value.  fp32 has more than two bits beyond either fp8 dtype's, so one
+    rounding of that value is the rounding of ``value``.  The bits of a
+    float count up with its magnitude under either sign.
+
+    The nearest fp32 value is read back from its bits: the DSL holds a
+    number that the kernel writes as a Python double until it emits IR
+    (``cutlass.Float32(value)`` of a float64 literal is that literal), and
+    a bitcast emits it."""
+    bits = f"cutlass.Float32({value}).bitcast(cutlass.Int32)"
+    back = f"cutlass.Float64({bits}.bitcast(cutlass.Float32))"
+    past = f"cutlass.Int32(abs({back}) > abs({value}))"
+    inexact = f"cutlass.Int32({back} != {value})"
+    return f"(({bits} - {past}) | {inexact}).bitcast(cutlass.Float32)"
+
+
+_E5M2_INFINITY_FROM = 61440
+
+
+# The integer dtypes that hold 61440 (a uint16 tensor is declined by name).
+_INTEGERS_UP_TO_61440 = (torch.int32, torch.int64, torch.uint32, torch.uint64)
+
+
+def e5m2_with_infinity_text(value: str, converted: str, signed: bool = True) -> str:
+    """``converted``, the text of ``value`` converted to ``float8_e5m2``
+    through fp32, with the infinity that eager has for a value of 61440 or
+    more in magnitude: 61440 is halfway between 57344, the dtype's largest
+    finite value, and 65536, the value that the next exponent would hold.
+    ``signed``: ``value`` can be negative.
+
+    The instruction that converts the fp32 value
+    (``cvt.rn.satfinite.e5m2x2.f32``) saturates at 57344, for an infinity
+    as well, where the DSL's own conversion of a number that the kernel
+    writes is the infinity: so the infinity is a constant of the dtype, and
+    no conversion of one.  A NaN is no such value and takes the conversion.
+
+    Three conversions take the select, each new text for its kernels: a
+    float64 value's, which is rounded to odd first; an integer's in a
+    lowering that asks ``cute_cast_text`` (a register program), which did
+    not compile; and that of a number that the kernel converts, once it is
+    emitted in its own float type (``handler_ops.number_to_fp8_expr``).
+    The others keep the DSL's conversion, which saturates for a value that
+    the kernel loads or computes: the packed fp8 stores read its text
+    (KNOWN_GAPS.md, ``cute-conversions-of-fp8-tensors``)."""
+    positive = f"cutlass.Float8E5M2(float('inf')) if {value} >= {_E5M2_INFINITY_FROM}"
+    if not signed:
+        return f"({positive} else {converted})"
+    negative = f"cutlass.Float8E5M2(float('-inf')) if {value} <= -{_E5M2_INFINITY_FROM}"
+    return f"({positive} else ({negative} else {converted}))"
+
+
+def _integer_as_float32_text(value: str) -> str:
+    """The fp32 value of the integer or bool ``value`` on its way to an
+    8-bit float.
+
+    The DSL converts an integer to a float with one ``sitofp`` / ``uitofp``,
+    and MLIR folds the conversion to the 8-bit float that follows into it,
+    which the NVVM backend does not compile for a bool or an Int32 and
+    lowers as a reinterpretation of the bits for an 8-bit integer.  Adding
+    0.0 where the integer becomes a float stops the fold; it is exact (an
+    integer's float is never -0.0).  The pointwise lowering has written the
+    same text (``handler_ops.integer_to_float_expr``); a register program
+    and a fragment ask ``cute_cast_text``."""
+    return f"(cutlass.Float32({value}) + cutlass.Float32(0.0))"
+
+
 def cute_cast_text(
-    value: str, type_name: str, source: torch.dtype | None = None
+    value: str,
+    type_name: str,
+    source: torch.dtype | None = None,
+    *,
+    byte: bool = False,
 ) -> str:
     """``value``, the text of a scalar, converted to ``type_name`` (the
     spelling of a ``cutlass`` type); ``source`` is the value's torch dtype
-    where the caller knows it.
+    where the caller knows it, and ``byte`` whether a ``float8_e4m3fn``
+    ``value`` can be the byte of an element that a thread loaded (the
+    pointwise lowering's values, as opposed to a register program's, a
+    fragment's and an indexed tensor's).
 
     The DSL zero-extends a signed integer that it widens to an unsigned
     type (its ``int_to_int``): ``cutlass.Uint64`` of an ``Int32`` that holds
@@ -162,7 +301,42 @@ def cute_cast_text(
 
     A value that is known to be a float converts directly for that reason:
     one of 2**63 or more is a uint64 value, which ``cutlass.Int64`` does
-    not hold."""
+    not hold.  To ``cutlass.Uint8`` alone a float16, bfloat16, float32 or
+    float64 value goes through ``cutlass.Int64``: eager converts a float
+    to uint8 through int64 and keeps the low byte (the
+    ``static_cast_with_inter_type<uint8_t, src_t>`` of torch's
+    ``TypeCast.h``), so -1.0 is 255 and 65536.0 is 0, where the DSL's
+    conversion is 0 for a value of -1 or less and 255 for one of 65536 or
+    more.  A ``float8_e4m3fn`` or ``float8_e5m2`` value is not such a
+    float to the DSL: it converts through its fp32 value
+    (``_from_fp8_text``), to every type but its own and
+    ``cutlass.Float8E8M0FNU``, which nothing computes with.  Nor does a
+    float64 value convert directly to one of those two dtypes' types: the
+    DSL would round it twice (``_fp64_rounded_to_odd_text``; to
+    ``float8_e5m2``, ``e5m2_with_infinity_text``).  An integer or a bool
+    reaches either type through fp32 with 0.0 added
+    (``_integer_as_float32_text``), and ``float8_e5m2`` with the infinity
+    that eager has from 61440 on."""
+    if (
+        source in FP8_DTYPES
+        and type_name != CUTLASS_DTYPE_NAME[source]
+        and type_name != "cutlass.Float8E8M0FNU"
+    ):
+        return _from_fp8_text(value, type_name, source, byte)
+    if type_name in _FP8_TYPE_NAMES:
+        if source is not None and not source.is_floating_point:
+            converted = f"{type_name}({_integer_as_float32_text(value)})"
+            if type_name == "cutlass.Float8E5M2" and source in _INTEGERS_UP_TO_61440:
+                return e5m2_with_infinity_text(value, converted, source.is_signed)
+            return converted
+        if source is torch.float64:
+            converted = f"{type_name}({_fp64_rounded_to_odd_text(value)})"
+            if type_name == "cutlass.Float8E5M2":
+                return e5m2_with_infinity_text(value, converted)
+            return converted
+        return f"{type_name}({value})"
+    if source in _FLOAT_DTYPES and type_name == "cutlass.Uint8":
+        return f"cutlass.Uint8(cutlass.Int64({value}))"
     if source is not None and source.is_floating_point:
         return f"{type_name}({value})"
     if type_name == "cutlass.Uint64":

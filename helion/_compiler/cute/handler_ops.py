@@ -42,7 +42,9 @@ from ..inductor_lowering import functional_target
 from ..inductor_lowering import rounds_its_quotient
 from ..inductor_lowering_extra import carried_by_its_loop
 from ..inductor_lowering_extra import power_multiplies_as_eager
+from .dtypes import FP8_DTYPES
 from .dtypes import cute_cast_text
+from .dtypes import e5m2_with_infinity_text
 from .dtypes import past_a_double
 from .dtypes import round_scalar
 from .dtypes import sum_in
@@ -149,14 +151,11 @@ class CuteHandlerOpOverrides(HandlerOpOverrides):
         dtype: torch.dtype,
         src_dtype: torch.dtype | None,
     ) -> str | None:
-        if src_dtype is torch.float8_e4m3fn and dtype is torch.float32:
-            cast_expr = expr_from_string(
-                "_cute_fp8e4m3fn_to_float32({x})",
-                x=handler._to_ast(x),
-            )
-            return handler._lift(cast_expr)
         x_ast = handler._to_ast(x)
         device_function = handler.cg.device_function
+        emitted = number_to_fp8_expr(x_ast, dtype, src_dtype, device_function)
+        if emitted is not None:
+            return handler._lift(emitted)
         carrier = (
             unsigned_word_numeric_type(
                 src_dtype, device_function, member_cast=V.current_node
@@ -169,7 +168,10 @@ class CuteHandlerOpOverrides(HandlerOpOverrides):
             if carrier is not None
             else x_ast
         )
-        by_source = conversion_by_source_expr(value, dtype, src_dtype)
+        # A ``float8_e4m3fn`` value of this lowering can be the byte of a
+        # loaded element, whose fp32 value is the decode's, for fp32 and for
+        # every other dtype.
+        by_source = conversion_by_source_expr(value, dtype, src_dtype, byte=True)
         if by_source is not None:
             return handler._lift(by_source)
         converted = converted_scalar(
@@ -1497,15 +1499,23 @@ def _converted_operands(
     return kind, typed_left[1], typed_right[1]
 
 
+# How the backend writes an infinity that the kernel writes
+# (``scalar_literal_expr``): a call, and no literal of Python's.
+_WRITTEN_INFINITIES = {"float('inf')": math.inf, "float('-inf')": -math.inf}
+
+
 def _traced_constant(
     x: ast.AST,
     device_function: DeviceFunction,
     names: dict[str, _Constant | None] | None = None,
+    infinities: bool = False,
 ) -> _Constant | None:
     """The number that ``x`` is when the DSL traces the kernel, with its
     kind (``traced_number``).  ``names`` holds the names that this
     evaluation has read: a name that the sums above it share
-    (``fill = fill + fill``, thirty times) is evaluated once."""
+    (``fill = fill + fill``, thirty times) is evaluated once.
+    ``infinities``: an infinity that the kernel writes, ``float('inf')``,
+    is a number too (``traced_number``)."""
     if names is None:
         names = {}
     if isinstance(x, ast.Name):
@@ -1514,14 +1524,14 @@ def _traced_constant(
             names[x.id] = (
                 None
                 if bound is None or not _bound_nowhere_else(x.id, device_function)
-                else _traced_constant(bound, device_function, names)
+                else _traced_constant(bound, device_function, names, infinities)
             )
         return names[x.id]
     if isinstance(x, ast.Constant):
         value = x.value
         return (None, value) if isinstance(value, (bool, int, float)) else None
     if isinstance(x, ast.UnaryOp):
-        operand = _traced_constant(x.operand, device_function, names)
+        operand = _traced_constant(x.operand, device_function, names, infinities)
         if operand is None:
             return None
         kind, value = operand
@@ -1541,14 +1551,14 @@ def _traced_constant(
             (fn for op, fn in _PYTHON_COMPARISONS.items() if isinstance(x.ops[0], op)),
             None,
         )
-        left = _traced_constant(x.left, device_function, names)
-        right = _traced_constant(x.comparators[0], device_function, names)
+        left = _traced_constant(x.left, device_function, names, infinities)
+        right = _traced_constant(x.comparators[0], device_function, names, infinities)
         if compare is None or left is None or right is None:
             return None
         return _folded(compare, left, right, comparison=True)
     if isinstance(x, ast.BinOp):
-        left = _traced_constant(x.left, device_function, names)
-        right = _traced_constant(x.right, device_function, names)
+        left = _traced_constant(x.left, device_function, names, infinities)
+        right = _traced_constant(x.right, device_function, names, infinities)
         if left is None or right is None:
             return None
         for operations, arithmetic in (
@@ -1562,8 +1572,11 @@ def _traced_constant(
     if not isinstance(x, ast.Call) or x.keywords:
         return None
     function = ast.unparse(x.func)
+    if infinities and ast.unparse(x) in _WRITTEN_INFINITIES:
+        return None, _WRITTEN_INFINITIES[ast.unparse(x)]
     arguments = [
-        _traced_constant(argument, device_function, names) for argument in x.args
+        _traced_constant(argument, device_function, names, infinities)
+        for argument in x.args
     ]
     if any(argument is None for argument in arguments):
         return None
@@ -1612,7 +1625,7 @@ def _traced_constant(
 
 
 def traced_number(
-    x: ast.AST, device_function: DeviceFunction
+    x: ast.AST, device_function: DeviceFunction, infinities: bool = False
 ) -> int | float | bool | None:
     """The number that ``x`` is to the DSL when it traces the kernel, where
     the kernel's text says so, else None: a literal, the DSL's conversion of
@@ -1639,9 +1652,15 @@ def traced_number(
     conversion of a NaN to an integer).
 
     The text says which number a name is, not whether it still is one where
-    a statement reads it (``zero_divisor_of_numbers``)."""
+    a statement reads it (``zero_divisor_of_numbers``).
+
+    ``infinities``: an infinity that the kernel writes (``float('inf')``,
+    which the DSL holds as a Python number as well) counts.  The rounding of
+    the numbers of an operation does not ask for it: an infinity is the
+    same in every float dtype.  A conversion to an 8-bit float does
+    (``number_to_fp8_expr``): ``float8_e4m3fn`` has none."""
     try:
-        constant = _traced_constant(x, device_function)
+        constant = _traced_constant(x, device_function, infinities=infinities)
     except (ArithmeticError, TypeError, ValueError):
         return None
     return None if constant is None else constant[1]
@@ -2079,7 +2098,8 @@ def fill_literal_in_dtype(
 ) -> ast.AST | None:
     """The literal ``value`` as a tensor of ``dtype`` (fp16, bf16 or fp32)
     holds it, when that is another number (0.7 is 0.7001953125 in fp16),
-    else None.
+    else None.  For a ``float8_e4m3fn`` or ``float8_e5m2`` tensor:
+    ``_literal_in_fp8``.
 
     ``computed``: ``value`` is the result of a 16-bit operation and no
     number that is converted.  Eager's CUDA kernels compute a 16-bit
@@ -2122,6 +2142,8 @@ def fill_literal_in_dtype(
         negative = "cutlass.Int32(-2147483648).bitcast(cutlass.Float32)"
         backend = CompileEnvironment.current().backend
         return backend.cast_ast(expr_from_string(negative), dtype)
+    if dtype in FP8_DTYPES:
+        return _literal_in_fp8(value, dtype)
     if (
         dtype not in _ROUNDED_SUFFIX
         or isinstance(value, bool)
@@ -2139,6 +2161,41 @@ def fill_literal_in_dtype(
     if held == 0.0 or math.isinf(held):
         (bits,) = struct.unpack("<i", struct.pack("<f", held))
         text = f"cutlass.Int32({bits}).bitcast(cutlass.Float32)"
+    else:
+        text = backend.scalar_literal_expr(held)
+    return backend.cast_ast(expr_from_string(text), dtype)
+
+
+def _literal_in_fp8(value: object, dtype: torch.dtype) -> ast.AST | None:
+    """The literal ``value`` as a ``float8_e4m3fn`` or ``float8_e5m2``
+    tensor holds it, when that is another number, else None.
+
+    The DSL keeps a number that the kernel writes as a Python double until
+    it emits IR, and a conversion of it passes that double on:
+    ``hl.full([tile], 1.9, dtype=torch.float8_e5m2).to(torch.int32)`` was
+    the double's 1, where the tensor holds 2.0.  And ``float8_e4m3fn`` has
+    no infinity: past its largest value, 448.0, eager's conversion has that
+    value with the number's sign, where the DSL's constant is a NaN (the
+    fill held 0x7F).  The literal is rounded here, when the kernel is
+    compiled, as eager rounds it (``round_scalar``), once.
+
+    An infinity of ``float8_e5m2`` stays a Python number: the DSL's
+    constant of it is the infinity, where the instruction that converts a
+    value of the kernel has the largest finite value.  A zero is written by
+    its bits, as ``fill_literal_in_dtype`` writes one, and is a value of the
+    kernel, which the instruction converts with its sign."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    held = round_scalar(value, dtype)
+    negative_zero = held == 0.0 and math.copysign(1.0, held) < 0.0
+    if math.isnan(held) or (held == value and not negative_zero):
+        return None
+    backend = CompileEnvironment.current().backend
+    if held == 0.0:
+        (bits,) = struct.unpack("<i", struct.pack("<f", held))
+        text = f"cutlass.Int32({bits}).bitcast(cutlass.Float32)"
+    elif math.isinf(held):
+        text = "float('inf')" if held > 0.0 else "float('-inf')"
     else:
         text = backend.scalar_literal_expr(held)
     return backend.cast_ast(expr_from_string(text), dtype)
@@ -2183,7 +2240,9 @@ def rounded_number(
     as well, a constant of the config always and one of the kernel's text
     where a double does not hold it: the DSL's cast of a Python int rounds
     the int's double.  A float in an fp32 operand or store is the DSL's to
-    convert.
+    convert.  A number of the kernel's text that is stored into a
+    ``float8_e4m3fn`` or ``float8_e5m2`` tensor is written as the tensor
+    holds it (``fill_literal_in_dtype``).
 
     A float that a pointwise operation of numbers alone converts to fp16,
     bf16 or fp32 is such a number too, whatever statement made it
@@ -2211,7 +2270,13 @@ def rounded_number(
         number = literal_number(x, device_function)
         if number is None and alone:
             number = _float_of_numbers_alone(x, device_function)
-        if rounded or past_a_double(number) or (alone and isinstance(number, float)):
+        if (
+            rounded
+            or past_a_double(number)
+            or (alone and isinstance(number, float))
+            # A number that an 8-bit float tensor holds as another one.
+            or dtype in FP8_DTYPES
+        ):
             converted = fill_literal_in_dtype(number, dtype)
     return converted
 
@@ -2234,7 +2299,9 @@ def _float_of_numbers_alone(
     return number if isinstance(number, float) else None
 
 
-def lowers_numbers_alone(device_function: DeviceFunction, node: object = None) -> bool:
+def lowers_numbers_alone(
+    device_function: DeviceFunction, node: object = None, infinities: bool = False
+) -> bool:
     """Whether ``node``, by default the node being lowered, is a pointwise
     operation that reads numbers alone (``reads_numbers_alone``): the DSL
     then computes it itself, in Python, on the doubles of its constants.
@@ -2246,6 +2313,8 @@ def lowers_numbers_alone(device_function: DeviceFunction, node: object = None) -
     of a ``cute.math`` function of numbers, or of a pointwise node whose
     elements depend on their index (``torch.arange``).  Beside such a value
     the DSL converts a number itself, and the number keeps its text.
+    ``infinities`` is ``traced_number``'s: an infinity that the kernel
+    writes is a number of the text too.
 
     A printer that is called for no device function (the score-mod
     emulation of the flex attention kernels prints a graph of its own) has
@@ -2274,7 +2343,7 @@ def lowers_numbers_alone(device_function: DeviceFunction, node: object = None) -
         # No lowering whose inputs' text could be asked: nothing is proved.
         return False
     return all(
-        traced_number(x, device_function) is not None
+        traced_number(x, device_function, infinities) is not None
         for x in handler.input_name_lookup.values()
     )
 
@@ -2416,7 +2485,11 @@ def reciprocal_root_of_a_number(
 
 
 def conversion_by_source_expr(
-    x: ast.AST, dtype: torch.dtype, src_dtype: torch.dtype | None
+    x: ast.AST,
+    dtype: torch.dtype,
+    src_dtype: torch.dtype | None,
+    *,
+    byte: bool = False,
 ) -> ast.AST | None:
     """``x``, a value of dtype ``src_dtype``, converted to ``dtype`` where
     the conversion depends on what it converts; None for any other
@@ -2424,18 +2497,117 @@ def conversion_by_source_expr(
 
     ``dtypes.cute_cast_text`` says which ones do: a float converts to
     uint64 directly (one of 2**63 or more is a uint64 value, which the
-    Int64 that other conversions to uint64 go through does not hold), and
-    an int8 or int16 converts to uint32 through Int32 (the DSL would
-    zero-extend it).  The lowerings that know the source's dtype ask here:
-    ``.to(dtype)``, and the value of a store into a tensor of another
-    dtype."""
+    Int64 that other conversions to uint64 go through does not hold) and
+    to uint8 through Int64, an int8 or int16 converts to uint32 through
+    Int32 (the DSL would zero-extend it), a ``float8_e4m3fn`` or
+    ``float8_e5m2`` value converts through its fp32 value, and a float64
+    value converts to one of those two dtypes as eager rounds it; ``byte`` is
+    that function's: the pointwise lowering, whose ``float8_e4m3fn`` value
+    can be the byte of a loaded element, sets it.  The lowerings that know
+    the source's dtype ask here: ``.to(dtype)`` and the value of a store
+    into a tensor of another dtype (the pointwise handler and the computed
+    fragment's), ``hl.full``'s element, and the re-read of ``hl.split`` and
+    of a reshaped store; a tile's atomics, a register program, a row
+    fragment and a scan ask ``cute_cast_text`` itself."""
     if src_dtype is None:
         return None
+    if dtype in FP8_DTYPES and not src_dtype.is_floating_point:
+        # An integer or a bool becomes an 8-bit float through fp32 with
+        # 0.0 added: the callers here write that themselves
+        # (``integer_to_float_expr``).
+        return None
     type_name = CompileEnvironment.current().backend.dtype_str(dtype)
-    text = cute_cast_text("{x}", type_name, src_dtype)
+    text = cute_cast_text("{x}", type_name, src_dtype, byte=byte)
     if text == cute_cast_text("{x}", type_name):
         return None
     return expr_from_string(text, x=x)
+
+
+# The sources of a number that the kernel converts to an 8-bit float, and
+# the float type the number has before the conversion: a 16-bit float or an
+# fp32 its own, and an integer or a value of the other 8-bit float fp32,
+# which holds every value of both exactly and every integer inside their
+# range.  (A float64 number is rounded from its emitted bits by
+# ``cute_cast_text``; a bool is 0.0 or 1.0.)
+_NUMBER_BEFORE_FP8 = {
+    **{dtype: dtype for dtype in (torch.float16, torch.bfloat16, torch.float32)},
+    **dict.fromkeys(
+        (*_INTEGER_SOURCES, torch.uint16, torch.uint32, torch.uint64, *FP8_DTYPES),
+        torch.float32,
+    ),
+}
+
+
+def _converts_a_number(src_dtype: torch.dtype, device_function: DeviceFunction) -> bool:
+    """Whether the node being lowered converts a number, which the DSL
+    converts itself when it traces the kernel: a node that reads numbers
+    alone (``lowers_numbers_alone``; an infinity that the kernel writes is
+    such a number here: the DSL's ``float8_e4m3fn`` constant of it is a
+    NaN), one of an expression with a
+    reciprocal root, whose numbers are the DSL's doubles up to a conversion
+    (``keeps_the_dsls_doubles``), and, for a ``src_dtype`` that is an 8-bit
+    float, a pointwise node that the graph says reads numbers alone
+    (``reads_numbers_alone``): a fill of such a dtype is no number to the
+    kernel's text (``traced_number`` knows the wider float types)."""
+    if lowers_numbers_alone(device_function, infinities=True):
+        return True
+    node = V.current_node
+    if keeps_the_dsls_doubles(node, device_function):
+        return True
+    if src_dtype not in FP8_DTYPES or not isinstance(node, torch.fx.Node):
+        return False
+    try:
+        DeviceFunction.current()
+    except NoCurrentFunction:
+        return False
+    return _pointwise(node) and reads_numbers_alone(node, device_function)
+
+
+def number_to_fp8_expr(
+    x: ast.AST,
+    dtype: torch.dtype,
+    src_dtype: torch.dtype | None,
+    device_function: DeviceFunction,
+) -> ast.AST | None:
+    """``x``, a number of dtype ``src_dtype`` that the node being lowered
+    converts to ``float8_e4m3fn`` or ``float8_e5m2``, as a value of the
+    kernel that holds what a tensor of the dtype holds; None for a value
+    that the kernel loads or computes, whose conversion keeps its text
+    (the packed fp8 stores read it: ``vec_utils``).
+
+    The DSL converts a number itself, keeps the result as the Python
+    double, and passes that double on to the next conversion:
+    ``hl.full([tile], 1.9, dtype=torch.float32).to(torch.float8_e5m2)
+    .to(torch.int32)`` was 1, where the ``float8_e5m2`` value is 2.0.  And
+    its constant of a number past the largest value of ``float8_e4m3fn``,
+    448.0, is a NaN (that dtype has no infinity), where eager has the
+    largest value, as the instruction has that converts a value of the
+    kernel.  So the number is emitted (``ir_value()``: a constant of the
+    kernel) in its own float type (``_NUMBER_BEFORE_FP8``), which rounds it
+    as a tensor of that dtype holds it, and the instruction converts that
+    value: eager rounds twice too, and a number that an expression with a
+    reciprocal root kept as its double (1.12500001, which fp32 holds as
+    1.125, a tie of two ``float8_e5m2`` values) would be rounded once.  To
+    ``float8_e5m2`` the conversion has the select of the infinity that
+    eager has from 61440 on, where the instruction has the largest finite
+    value (``dtypes.e5m2_with_infinity_text``), on the emitted value.  A
+    literal that the kernel writes for the dtype is no conversion:
+    ``fill_literal_in_dtype``."""
+    if dtype not in FP8_DTYPES or src_dtype is None or src_dtype == dtype:
+        return None
+    if src_dtype not in _NUMBER_BEFORE_FP8:
+        return None
+    if not _converts_a_number(src_dtype, device_function):
+        return None
+    backend = CompileEnvironment.current().backend
+    via = _NUMBER_BEFORE_FP8[src_dtype]
+    emitted = expr_from_string("{number}.ir_value()", number=backend.cast_ast(x, via))
+    if dtype == torch.float8_e4m3fn:
+        return backend.cast_ast(emitted, dtype)
+    # The emitted constant as a value of its type, which the select compares.
+    value = backend.cast_ast(emitted, via)
+    converted = e5m2_with_infinity_text("{value}", "cutlass.Float8E5M2({value})")
+    return expr_from_string(converted, value=value)
 
 
 def integer_to_float_expr(

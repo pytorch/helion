@@ -3079,7 +3079,9 @@ class GridIndexType(SymIntType):
         from .host_function import SymbolOrigin
 
         env = CompileEnvironment.current()
-        block_id = env.allocate_block_size(numel, source=FixedBlockSizeSource(step))
+        block_id = env.allocate_block_size(
+            numel, source=FixedBlockSizeSource(step, grid_step=True)
+        )
         # assign this a new unbacked symbol since this should be treated like a scalar rather than a tile
         sym = env.create_unbacked_symint()
         HostFunction.current().expr_to_origin[sym._sympy_()] = SymbolOrigin(

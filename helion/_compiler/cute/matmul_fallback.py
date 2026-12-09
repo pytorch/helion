@@ -329,9 +329,8 @@ def _cast_operand_to_f32(
 
     A *computed* fp8 value (``exp2(...).to(fp8)``) is already a typed
     ``cutlass.Float8E4M3FN`` register value, so it widens with the ordinary
-    numeric cast - applying the byte decode there emits an invalid
-    ``(i8) -> f8E4M3FN`` conversion.  bf16/fp16 are genuine numeric widenings
-    and always use the ordinary cast.
+    numeric cast (the decode helper converts such a value the same way).
+    bf16/fp16 are genuine numeric widenings and always use the ordinary cast.
     """
     if dtype is torch.float8_e4m3fn and not is_computed_fp8:
         return expr_from_string("_cute_fp8e4m3fn_to_float32({x})", x=term)

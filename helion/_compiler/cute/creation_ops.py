@@ -27,8 +27,9 @@ def _full_codegen_cute(state: CodegenState) -> ast.AST:
     conversion: an integer or a bool to the float dtype
     (``integer_to_float_expr``), where MLIR could fold an 8-bit float
     conversion into the integer's; a constant of the config or a literal to
-    a 16-bit float or to fp32, which the fill holds as a tensor of its
-    dtype does (``converted_scalar``, ``fill_literal_in_dtype``); and to an
+    a 16-bit float or to fp32, or a literal to an 8-bit float, which the
+    fill holds as a tensor of its dtype does (``converted_scalar``,
+    ``fill_literal_in_dtype``); and to an
     unsigned dtype by what the value is (``conversion_by_source_expr``),
     where the DSL would zero-extend a narrower signed integer.  An unsigned
     member word enters the conversion in its declared width
@@ -66,9 +67,15 @@ def _full_codegen_cute(state: CodegenState) -> ast.AST:
                 node=state.fx_node,
             )
             if converted is None:
-                # A float target is converted above and an unsigned one
-                # here: no value takes both.
-                converted = conversion_by_source_expr(numeric, fake_value.dtype, source)
+                # An integer that becomes a float is converted above, and
+                # every other conversion that depends on its source here
+                # (to an unsigned dtype, of an fp8 element, of a float to
+                # uint8, of a float64 to an fp8 dtype): no value takes both.  The
+                # element is a value of the pointwise lowering: a
+                # ``float8_e4m3fn`` one can be a loaded byte.
+                converted = conversion_by_source_expr(
+                    numeric, fake_value.dtype, source, byte=True
+                )
             if converted is not None:
                 return converted
             if numeric is not original:

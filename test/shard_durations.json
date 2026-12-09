@@ -160,6 +160,7 @@
  "test/test_cute_folded_attention_gpu.py": 5.4,
  "test/test_cute_fp32_dot.py": 4.0,
  "test/test_cute_fp4_pair_dot.py": 9.6,
+ "test/test_cute_fp8_conversions_cuda.py": 22.5,
  "test/test_cute_fp8_integer_conversion.py": 2.8,
  "test/test_cute_fp8_vector_store.py": 14.3,
  "test/test_cute_fragment_arena_gpu.py": 4.0,
