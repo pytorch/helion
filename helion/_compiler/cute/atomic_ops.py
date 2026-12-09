@@ -148,6 +148,13 @@ def _codegen_common_cute(
     value_exprs: list[ast.AST],
     keyword_names: list[str],
 ) -> ast.AST:
+    from .memory_ops import _try_codegen_tcgen05_row_scatter
+    from .memory_ops import reject_reads_of_collective_placeholders
+
+    if cute_func == "atomic_add":
+        if (scattered := _try_codegen_tcgen05_row_scatter(state)) is not None:
+            return scattered
+
     # A thread's release / acquire orders only that thread's accesses, while
     # Helion's memory orders act for the whole program, as the Triton backend
     # implements them: a bar.sync before every release (``tl.debug_barrier``
@@ -164,8 +171,6 @@ def _codegen_common_cute(
     # condition can differ between SIMT threads.  Warp-specialized tcgen05
     # bodies, whose roles no CTA barrier may separate, refuse such atomics
     # (``reject_atomics_beside_warp_roles``).
-    from .memory_ops import reject_reads_of_collective_placeholders
-
     sem = state.proxy_arg(len(state.ast_args) - 1)
     reject_reads_of_collective_placeholders(state, "an atomic")
     statements = state.codegen.statements_stack[-1]
@@ -214,13 +219,22 @@ def reject_atomics_beside_warp_roles(*, ctas_per_tile: str | None) -> None:
     on each other through their pipelines: a deadlock.  A relaxed atomic adds
     once per CTA, which is once per tile only when every tile has exactly one
     CTA; ``ctas_per_tile`` says why it has not (CTAs walking several tiles, or
-    a two-CTA pair sharing one), None when it has.
+    a two-CTA pair sharing one), None when it has.  Relaxed ``hl.atomic_add``
+    row-scatter sinks (``tcgen05.row_scatter``) run inside the epilogue warp
+    role once per tile and are exempt.
     """
     from ..host_function import HostFunction
+    from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
-    for graph in HostFunction.current().device_ir.graphs:
+    graphs = HostFunction.current().device_ir.graphs
+    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(graphs)
+    for graph in graphs:
         for node in graph.graph.nodes:
-            if node.op != "call_function" or node.target not in ATOMIC_OPS:
+            if (
+                node.op != "call_function"
+                or node.target not in ATOMIC_OPS
+                or node in owned_scatter_atomics
+            ):
                 continue
             name = node.target.__name__
             sem = node.args[-1]

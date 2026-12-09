@@ -762,6 +762,10 @@ these labelled lines.
   The generic lowering can read before the packed operand at a negative
   row index. A CuTe grouped worklist that places rows through an
   owner-checked table zero-fills those inputs before the contraction.
+  A tcgen05 row-scatter sink (`helion/_compiler/cute/tcgen05/row_scatter_epilogue.py`)
+  checks both ends (`0 <= dst < dest.shape[0]`) of each loaded destination-row
+  index before issuing an indirect row store or relaxed `atomic_add`, so
+  out-of-range negative or past-the-end indices do not write outside `dest`.
 
   ```python
   for tile in hl.tile(out.size(0)):

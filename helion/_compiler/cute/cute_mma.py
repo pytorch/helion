@@ -199,6 +199,7 @@ from .tcgen05.operand_row_view import OperandRowView
 from .tcgen05.operand_row_view import operand_row_view
 from .tcgen05.pointwise_epilogue import is_tensorssa_dtype
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
 from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
 from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
 from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
@@ -12575,10 +12576,11 @@ def _trace_mma_to_stores(
 
 def tcgen05_sinks_only(graphs: list[GraphInfo], mma_node: Node) -> bool:
     """Whether every store ``mma_node``'s accumulator reaches is one of its
-    row-reduction sinks (``tcgen05.row_reduction``): an epilogue that stores
-    no tile."""
+    row-reduction or row-scatter sinks (``tcgen05.row_reduction``,
+    ``tcgen05.row_scatter``): an epilogue that stores no tile."""
     return _trace_mma_tile_stores(mma_node, graphs) == set() and bool(
         tcgen05_row_reduction_sinks(graphs, mma_node)
+        or tcgen05_row_scatter_sinks(graphs, mma_node)
     )
 
 
@@ -12602,8 +12604,8 @@ def _is_shape_preserving_tensorssa_pointwise(cur: Node, user: Node) -> bool:
 
 def _trace_mma_tile_stores(mma_node: Node, graphs: list[GraphInfo]) -> set[Node] | None:
     """The stores ``mma_node``'s accumulator reaches through traced ops, its
-    row-reduction sinks left out; ``None`` past an op the trace does not
-    follow."""
+    row-reduction and row-scatter sinks left out; ``None`` past an op the trace
+    does not follow."""
     import operator
 
     from ...language import _tracing_ops
@@ -12626,13 +12628,12 @@ def _trace_mma_tile_stores(mma_node: Node, graphs: list[GraphInfo]) -> set[Node]
     if mma_node.graph not in graph_id_of:
         return None
 
-    # A row-reduction sink is an epilogue site but no tile store: the trace
-    # ends at its reduction.
+    # A row-reduction or row-scatter sink is an epilogue site but no tile store.
     sink_nodes = {
         node
         for sink in tcgen05_row_reduction_sinks(graphs, mma_node)
         for node in sink.owned
-    }
+    } | {sink.store for sink in tcgen05_row_scatter_sinks(graphs, mma_node)}
     stores: set[Node] = set()
     visited: set[Node] = set()
     stack: list[Node] = [mma_node]
@@ -13154,8 +13155,9 @@ def _analyze_mma_output_stores(
         ended at a load of one entry at a scalar of a tile ends the same way.
         """
         if tcgen05_sinks_only(graphs, mma_node):
-            # Row-reduction sinks alone: no output tile, so neither an
-            # explicit epilogue tile nor the TMA-store direct-entry path.
+            # Row-reduction / row-scatter sinks alone: no output tile, so
+            # neither an explicit epilogue tile nor the TMA-store direct-entry
+            # path.
             # Asked ahead of the planner, which has no tile store to plan
             # and whose decline or refusal would take the sinks' lowering
             # from the kernel.  The operands still name their batch: one off
@@ -18360,7 +18362,8 @@ def plan_tcgen05_pipeline(
             for store in tcgen05_traced_output_stores
         )
     )
-    # An epilogue of row-reduction sinks alone stores no tile: no D TensorMap.
+    # An epilogue of row-reduction / row-scatter sinks alone stores no tile:
+    # no D TensorMap.
     tcgen05_sinks_only_value = fx_node is not None and tcgen05_sinks_only(
         cg.codegen_graphs, fx_node
     )
@@ -22604,12 +22607,18 @@ def _emit_mma_pipeline(
             df.cute_state.tcgen05.matmul_fx_nodes.update(mma.member_chains)
         # Every output store this accumulator reaches (``None`` when the
         # fanout is untraced, which the store lowering limits to one store),
-        # then its row-reduction sinks: epilogue sites without a C ring.
+        # then its row-reduction and row-scatter sinks: epilogue sites without
+        # a C ring.
         tcgen05_output_stores_value = plan.tcgen05_traced_output_stores
         if sinks := tcgen05_row_reduction_sinks(cg.codegen_graphs, fx_node):
             tcgen05_output_stores_value = (
                 *(tcgen05_output_stores_value or ()),
                 *(sink.store for sink in sinks),
+            )
+        if scatter_sinks := tcgen05_row_scatter_sinks(cg.codegen_graphs, fx_node):
+            tcgen05_output_stores_value = (
+                *(tcgen05_output_stores_value or ()),
+                *(sink.store for sink in scatter_sinks),
             )
         aux_tensor_descriptors_value = (
             ()

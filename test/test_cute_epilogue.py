@@ -1112,3 +1112,304 @@ class TestCuteEpilogue(unittest.TestCase):
         got_c = bc(xc, wc, scc, sr_col)
         ref_c = (xc.float() @ wc.float() * scc * src[:, None]).to(torch.bfloat16)
         torch.testing.assert_close(got_c, ref_c, rtol=2e-2, atol=2e-2)
+
+    @onlyBackends(["cute"])
+    def test_tcgen05_row_scatter_runtime(self) -> None:
+        """GPU runtime check of tcgen05 row-scatter sinks (``atomic_add`` and
+        indirect row store) across all three TMEM ownership layouts (``thread``,
+        ``warp_pair``, ``lanes``), ``int32``/``int64`` indices, epilogue chains,
+        and odd/partial N widths."""
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        @helion.kernel(backend="cute", static_shapes=True)
+        def mm_index_add(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            idx: torch.Tensor,
+            out: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].T)
+                hl.atomic_add(out, [idx[tm], tn], torch.relu(acc))
+            return out
+
+        @helion.kernel(backend="cute", static_shapes=True)
+        def mm_kv_append(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            pos: torch.Tensor,
+            cache: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].T)
+                cache[pos[tm], tn] = acc.to(cache.dtype)
+            return cache
+
+        gen = torch.Generator(device=DEVICE).manual_seed(7)
+        # Cover all 3 ownership layouts + vectorized (N=64), v2 (N=50), scalar (N=49):
+        add_cases = [
+            # warp_pair (bm=128 2-CTA), int64 idx, vectorized red.global.add.v4.f32
+            (
+                "warp_pair_v4_i64",
+                256,
+                64,
+                128,
+                100,
+                torch.int64,
+                helion.Config(
+                    block_sizes=[128, 64, 64],
+                    pid_type="persistent_blocked",
+                    tcgen05_cta_group="two",
+                    tcgen05_cluster_m=2,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=4,
+                    tcgen05_acc_stages=2,
+                    tcgen05_c_stages=2,
+                    tcgen05_num_epi_warps=4,
+                ),
+                "_cute_red_add_f32_vec(",
+            ),
+            # thread (bm=256 2-CTA), int32 idx, partial M=300, v4
+            (
+                "thread_2cta_v4_i32_edgeM",
+                300,
+                128,
+                128,
+                150,
+                torch.int32,
+                helion.Config(
+                    block_sizes=[256, 128, 64],
+                    pid_type="persistent_interleaved",
+                    tcgen05_cta_group="two",
+                    tcgen05_cluster_m=2,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=2,
+                    tcgen05_acc_stages=2,
+                    tcgen05_c_stages=2,
+                    tcgen05_num_epi_warps=4,
+                ),
+                "_cute_red_add_f32_vec(",
+            ),
+            # thread (bm=128 1-CTA), width-2 vectorized N=50
+            (
+                "thread_1cta_v2_N50",
+                128,
+                50,
+                64,
+                64,
+                torch.int64,
+                helion.Config(
+                    block_sizes=[128, 64, 64],
+                    pid_type="persistent_interleaved",
+                    tcgen05_cluster_m=1,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=2,
+                    tcgen05_acc_stages=2,
+                    tcgen05_c_stages=2,
+                    tcgen05_num_epi_warps=4,
+                ),
+                "_cute_red_add_f32_vec(",
+            ),
+            # thread (bm=128 1-CTA), odd N=49 scalar fallback
+            (
+                "thread_1cta_scalar_N49",
+                128,
+                49,
+                64,
+                64,
+                torch.int64,
+                helion.Config(
+                    block_sizes=[128, 64, 64],
+                    pid_type="persistent_interleaved",
+                    tcgen05_cluster_m=1,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=2,
+                    tcgen05_acc_stages=2,
+                    tcgen05_c_stages=2,
+                    tcgen05_num_epi_warps=4,
+                ),
+                "cute.arch.atomic_add(",
+            ),
+            # lanes (bm=64 1-CTA), partial N=48
+            (
+                "lanes_1cta_N48",
+                64,
+                48,
+                64,
+                40,
+                torch.int64,
+                helion.Config(
+                    block_sizes=[64, 64, 64],
+                    pid_type="persistent_interleaved",
+                    tcgen05_cluster_m=1,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=2,
+                    tcgen05_acc_stages=2,
+                    tcgen05_c_stages=2,
+                    tcgen05_num_epi_warps=4,
+                ),
+                "tcgen05_scat_roff1",
+            ),
+        ]
+        for label, m, n, k, r, idx_dtype, cfg, marker in add_cases:
+            with self.subTest(case=label):
+                x = (
+                    torch.randn((m, k), generator=gen, device=DEVICE).to(torch.bfloat16)
+                    * 0.25
+                )
+                w = (
+                    torch.randn((n, k), generator=gen, device=DEVICE).to(torch.bfloat16)
+                    * 0.25
+                )
+                idx = torch.randint(0, r, (m,), generator=gen, device=DEVICE).to(
+                    idx_dtype
+                )
+                out = torch.zeros((r, n), dtype=torch.float32, device=DEVICE)
+                bound = mm_index_add.bind((x, w, idx, out))
+                bound.env.config_spec.tcgen05.search_enabled = True
+                src = bound.to_code(cfg)
+                self.assertIn("tcgen05_scat_roff", src)
+                self.assertIn(marker, src)
+                bound.set_config(cfg)
+                bound(x, w, idx, out)
+                expected = torch.zeros_like(out)
+                expected.index_add_(
+                    0, idx.long(), torch.relu(x.float() @ w.t().float())
+                )
+                torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
+
+        # Indirect row store (KV-cache append): thread 2-CTA (16B) + lanes 1-CTA.
+        kv_cases = [
+            (
+                "kv_thread_2cta_16B",
+                256,
+                128,
+                128,
+                512,
+                helion.Config(
+                    block_sizes=[256, 128, 64],
+                    pid_type="persistent_interleaved",
+                    tcgen05_cta_group="two",
+                    tcgen05_cluster_m=2,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=2,
+                    tcgen05_acc_stages=2,
+                    tcgen05_c_stages=2,
+                    tcgen05_num_epi_warps=4,
+                ),
+                "AddressSpace.gmem, assumed_align=16",
+            ),
+            (
+                "kv_lanes_1cta",
+                64,
+                64,
+                64,
+                256,
+                helion.Config(
+                    block_sizes=[64, 64, 64],
+                    pid_type="persistent_interleaved",
+                    tcgen05_cluster_m=1,
+                    tcgen05_cluster_n=1,
+                    tcgen05_ab_stages=2,
+                    tcgen05_acc_stages=2,
+                    tcgen05_c_stages=2,
+                    tcgen05_num_epi_warps=4,
+                ),
+                "tcgen05_scat_roff1",
+            ),
+        ]
+        for label, m, n, k, r, cfg, marker in kv_cases:
+            with self.subTest(case=label):
+                x = (
+                    torch.randn((m, k), generator=gen, device=DEVICE).to(torch.bfloat16)
+                    * 0.25
+                )
+                w = (
+                    torch.randn((n, k), generator=gen, device=DEVICE).to(torch.bfloat16)
+                    * 0.25
+                )
+                pos = torch.randperm(r, generator=gen, device=DEVICE)[:m].to(
+                    torch.int64
+                )
+                cache = torch.zeros((r, n), dtype=torch.bfloat16, device=DEVICE)
+                bound = mm_kv_append.bind((x, w, pos, cache))
+                bound.env.config_spec.tcgen05.search_enabled = True
+                src = bound.to_code(cfg)
+                self.assertIn("tcgen05_scat_roff", src)
+                self.assertIn(marker, src)
+                bound.set_config(cfg)
+                bound(x, w, pos, cache)
+                expected = torch.zeros_like(cache)
+                expected.index_copy_(
+                    0, pos, (x.float() @ w.t().float()).to(torch.bfloat16)
+                )
+                torch.testing.assert_close(cache, expected, rtol=2e-2, atol=2e-2)
+
+        # Verify explicit atomic root cast ``acc.to(bf16)`` into fp32 ``out``
+        # is preserved (1.00390625 rounds to 1.0 in bf16, not 1.00390625).
+        @helion.kernel(backend="cute", static_shapes=True)
+        def mm_index_add_bf16_cast(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            idx: torch.Tensor,
+            out: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].T)
+                hl.atomic_add(out, [idx[tm], tn], acc.to(torch.bfloat16))
+            return out
+
+        x_rc = torch.zeros((128, 64), dtype=torch.bfloat16, device=DEVICE)
+        w_rc = torch.zeros((64, 64), dtype=torch.bfloat16, device=DEVICE)
+        # 1.0 * 1.0 + 2**-8 * 1.0 = 1.00390625 (exact in fp32, rounds to 1.0 in bf16).
+        x_rc[:, 0] = 1.0
+        w_rc[:, 0] = 1.0
+        x_rc[:, 1] = 2.0**-8
+        w_rc[:, 1] = 1.0
+        idx_rc = torch.arange(128, dtype=torch.int64, device=DEVICE)
+        out_rc = torch.zeros((128, 64), dtype=torch.float32, device=DEVICE)
+        cfg_rc = helion.Config(
+            block_sizes=[128, 64, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=1,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=2,
+            tcgen05_acc_stages=2,
+            tcgen05_c_stages=2,
+            tcgen05_num_epi_warps=4,
+        )
+        bound_rc = mm_index_add_bf16_cast.bind((x_rc, w_rc, idx_rc, out_rc))
+        bound_rc.env.config_spec.tcgen05.search_enabled = True
+        src_rc = bound_rc.to_code(cfg_rc)
+        self.assertIn(".to(cutlass.BFloat16).to(cutlass.Float32)", src_rc)
+        bound_rc.set_config(cfg_rc)
+        bound_rc(x_rc, w_rc, idx_rc, out_rc)
+        torch.testing.assert_close(out_rc, torch.ones_like(out_rc), rtol=0, atol=1e-4)
+
+        # Verify destination-row upper-bound guard: pos[0]=256 into a [256, 64]
+        # view of [257, 64] storage must leave row 256 untouched.
+        backing = torch.zeros((257, 64), dtype=torch.bfloat16, device=DEVICE)
+        view = backing[:256]
+        x_oob = torch.ones((128, 64), dtype=torch.bfloat16, device=DEVICE)
+        w_oob = torch.ones((64, 64), dtype=torch.bfloat16, device=DEVICE)
+        pos_oob = torch.arange(128, dtype=torch.int64, device=DEVICE)
+        pos_oob[0] = 256
+        bound_oob = mm_kv_append.bind((x_oob, w_oob, pos_oob, view))
+        bound_oob.env.config_spec.tcgen05.search_enabled = True
+        bound_oob.set_config(cfg_rc)
+        bound_oob(x_oob, w_oob, pos_oob, view)
+        self.assertTrue(torch.all(backing[256] == 0))
+        self.assertTrue(torch.all(backing[1] == 64.0))

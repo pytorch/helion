@@ -4025,6 +4025,46 @@ def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
     return ast.Constant(value=None)
 
 
+def _try_codegen_tcgen05_row_scatter(state: CodegenState) -> ast.AST | None:
+    """Emit the scatter walk of a tcgen05 row-scatter sink (``tcgen05.row_scatter``).
+
+    Handles both relaxed ``hl.atomic_add(out, [idx[tile_m], tile_n], chain(acc))``
+    and indirect row stores ``cache[pos[tile_m], tile_n] = chain(acc)``.
+    """
+    from .tcgen05.row_scatter_epilogue import codegen_tcgen05_row_scatters
+
+    cute_state = state.device_function.cute_state
+    store = state.fx_node
+    if store is None or not cute_state.tcgen05.matmul_fx_nodes:
+        return None
+    sink = cute_state.tcgen05_row_scatter_sink(state.codegen.codegen_graphs, store)
+    if sink is None or sink.store is not store:
+        return None
+    result_var = cute_state.tcgen05.matmul_fx_node_result_vars[sink.anchor]
+    value = cute_state.get_tcgen05_store_value(
+        state.device_function.variable_aliases(result_var)
+    )
+    if value is None:
+        raise exc.BackendUnsupported(
+            "cute", "tcgen05 row-scatter store has no matmul epilogue"
+        )
+    emitted = cute_state.tcgen05.emitted_row_scatter_stores
+    if store not in emitted:
+        group = [
+            other
+            for other in cute_state.tcgen05.row_scatter_sinks[sink.anchor]
+            if other.store.graph is store.graph and other.store not in emitted
+        ]
+        for statement in codegen_tcgen05_row_scatters(state, group, value):
+            state.add_statement(statement)
+        emitted.update(other.store for other in group)
+        for other in group:
+            state.codegen.allow_dead_assignments_owned_by_nodes(
+                _spliced_value_nodes(other.value, other.chain)
+            )
+    return ast.Constant(value=None)
+
+
 def _try_codegen_tcgen05_fragment_epilogue(
     state: CodegenState,
     tensor: object,
@@ -4386,6 +4426,12 @@ def _(state: CodegenState) -> ast.AST:
     if (programmed := codegen_worklist_program_store(state)) is not None:
         drain_deferred_rebound_checks()
         return programmed
+
+    # A tcgen05 row-scatter sink owns its indirect row-index load (deferred
+    # via ``DEFERRED_TCGEN05_ROW_SCATTER``), so intercept it before inspecting
+    # subscript expressions.
+    if (row_scatter := _try_codegen_tcgen05_row_scatter(state)) is not None:
+        return row_scatter
 
     # Before any store path: a subscript that binds a value dim to another
     # block id needs the exchanged value, whichever path stores it.  On a

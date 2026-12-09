@@ -2538,6 +2538,7 @@ class CuteBackend(Backend):
     ) -> object | None:
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
+        from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
 
         cute_state = cg.device_function.cute_state
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
@@ -2546,6 +2547,11 @@ class CuteBackend(Backend):
             )
             if sink is not None and node in sink.owned:
                 return DEFERRED_TCGEN05_ROW_REDUCTION
+            scatter_sink = cute_state.tcgen05_row_scatter_sink(
+                cg.device_function.codegen.codegen_graphs, node
+            )
+            if scatter_sink is not None and node in scatter_sink.owned:
+                return DEFERRED_TCGEN05_ROW_SCATTER
         if cute_state.has_tcgen05_fragment_epilogue_plan:
             if cute_state.is_deferred_tcgen05_fragment_epilogue_node(node):
                 return DEFERRED_TCGEN05_FRAGMENT_EPILOGUE

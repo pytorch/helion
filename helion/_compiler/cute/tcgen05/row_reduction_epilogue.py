@@ -70,11 +70,18 @@ from ..tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 if TYPE_CHECKING:
     import ast
     from collections.abc import Sequence
+    from typing import Protocol
 
     from ...inductor_lowering import CodegenState
+    from ..cute_epilogue import Tcgen05UnaryEpilogueChain
     from ..device_state import CuteTcgen05StoreValue
     from .row_reduction import Tcgen05RowReductionRide
     from .row_reduction import Tcgen05RowReductionSink
+
+    class _SinkWithChain(Protocol):
+        @property
+        def chain(self) -> Tcgen05UnaryEpilogueChain: ...
+
 
 _ROW_MAJOR = "cutlass.utils.layout.LayoutEnum.ROW_MAJOR"
 
@@ -93,7 +100,7 @@ def _ownership(value: CuteTcgen05StoreValue) -> str | None:
 def _refusal(
     state: CodegenState,
     value: CuteTcgen05StoreValue,
-    sinks: Sequence[Tcgen05RowReductionSink],
+    sinks: Sequence[_SinkWithChain],
 ) -> str | None:
     """What the sinks need that this epilogue lacks, or ``None``."""
     plan = state.device_function.cute_state.tcgen05.matmul_plan
