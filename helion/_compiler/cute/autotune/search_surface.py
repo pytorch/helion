@@ -6572,7 +6572,10 @@ def normalize_reduction_threads(
                 for spec, loop in zip(
                     config_spec.reduction_loops, reduction_loops, strict=False
                 )
-                if loop is None and spec.size_hint > 1 and not spec.pinned
+                if loop is None
+                and spec.size_hint > 1
+                and not spec.pinned
+                and spec.block_id not in config_spec.cute_inactive_tile_block_ids
             ]
             if fix_invalid and available < 2 and persistent:
                 # Leave each a warp, or its extent if smaller.
@@ -6589,7 +6592,10 @@ def normalize_reduction_threads(
             for i, spec in enumerate(config_spec.reduction_loops):
                 if i >= len(new_loops):
                     break
-                if spec.persistent_reason is not None:
+                if (
+                    spec.persistent_reason is not None
+                    or spec.block_id in config_spec.cute_inactive_tile_block_ids
+                ):
                     continue
                 if new_loops[i] is None and spec.size_hint > available:
                     # When other_threads consumes the entire CuTe 1024 thread
@@ -6930,6 +6936,10 @@ def normalize_strategy(
         config,
         fix_invalid=fix_invalid,
     )
+    if fix_invalid:
+        # ``normalize_strategy`` may clamp ``tcgen05_ab_stages`` below
+        # ``tcgen05_warp_spec_ab_load_warps``; re-check so repair is a fixed point.
+        repair._fix_ab_load_warps_search_config(config_spec.tcgen05, config)
     repair.validate_cp_async_a_config(
         config_spec.tcgen05, config, fix_invalid=fix_invalid
     )

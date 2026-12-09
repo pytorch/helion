@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
     from .tcgen05.dual_b import DualBMatch
+    from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
@@ -501,9 +502,24 @@ class CuteTcgen05State:
         default_factory=dict
     )
     emitted_row_scatter_stores: set[Node] = dataclasses.field(default_factory=set)
-    # Shared SMEM exchange buffer reused across all axis=0 column-reduction
-    # sinks and subtiles of a kernel (TCGEN05_COL_REDUCTION_EXCHANGE_BYTES).
+    # Per-tile SMEM exchange buffer sized by
+    # ``tcgen05_col_reduction_exchange_bytes(bn, col_sink_count)`` (4 warps * bn
+    # floats per column sink), plus cluster sync barriers/phase for 2-CTA
+    # (bm=256) column reductions.
     col_reduction_exchange_var: str | None = None
+    col_reduction_exchange_capacity: int = 0
+    col_reduction_ready_mbar_var: str | None = None
+    col_reduction_done_mbar_var: str | None = None
+    col_reduction_phase_var: str | None = None
+    # Unified staged/sub-group TMEM epilogues (``tcgen05.epilogue_dag``):
+    # keyed by matmul anchor and by every store/owned node, plus emitted stores.
+    staged_epilogues: dict[Node, Tcgen05StagedEpilogue | None] = dataclasses.field(
+        default_factory=dict
+    )
+    staged_epilogue_of: dict[Node, Tcgen05StagedEpilogue] = dataclasses.field(
+        default_factory=dict
+    )
+    emitted_staged_stores: set[Node] = dataclasses.field(default_factory=set)
     matmul_plan: CuteTcgen05MatmulPlan | None = None
     # The FX graph of the K loop whose product registered ``matmul_plan``.
     matmul_plan_graph: torch.fx.Graph | None = None

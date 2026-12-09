@@ -3762,18 +3762,22 @@ def _fp8_bias_mm(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.
 
 
 @pytest.mark.parametrize("kind", ("sub", "residual", "square", "fp8_add"))
-def test_fp8_rejects_and_bf16_admits_general_epilogue_dense_facts(kind):
-    # An FP8 GEMM's added row stays outside the dense facts (the FP8 pair was
-    # measured with scales alone), whereas general 16-bit fused epilogues (sub,
-    # exact-shape residual multiply, product of loads) are admitted as extended
-    # epilogues so the search can use aligned-N widths without op whitelisting.
+def test_fp8_and_bf16_admit_general_epilogue_dense_facts(kind):
+    # General 16-bit and FP8 fused epilogues (sub, exact-shape residual
+    # multiply, product of loads, FP8 + bias) are admitted as extended
+    # epilogues so search can use aligned-N widths without op whitelisting;
+    # default whole-N aligned seeds stay off on whole-4096 FP8 N.
     if kind == "fp8_add":
         a, b = scaled_args(256, 4096, 4096)[:2]
         bound = _fp8_bias_mm._bind_isolated(
             (a, b, torch.empty((4096,), dtype=torch.float32))
         )
         state = bound.config_spec._cute_tcgen05_config
-        assert state.dense_gemm_facts is None
+        assert state.dense_gemm_facts is not None
+        assert state.dense_gemm_facts.extended_epilogue
+        assert not state.dense_gemm_facts.plain_epilogue
+        # Default whole-N aligned seeds remain off on whole-4096 N; 256-row
+        # clipped widths (e.g. 256x224) enter through the search seeds.
         assert not seeds.dense_aligned_n_seed_configs(state)
     else:
         a, b, out = _empty_bf16_mm_args(256, 4096, 4096)
@@ -4470,3 +4474,32 @@ def test_swapped_pointwise_keeps_silu_at_hybrid_width_and_binds_scalars() -> Non
         code_sc = bound_sc.to_code(sw_sc[0])
         assert "tcgen05_swapped_colvec_bvec" in code_sc
         assert "tcgen05_scalar = " in code_sc
+
+
+def test_fp8_general_epilogue_pair256_clipped_aligned_n_search_seeds() -> None:
+    """FP8 general epilogues (e.g. rowwise scaled GELU on 4096x4096x14336)
+    emit 256x224x128 clipped aligned-N search seeds with both ``l2_groupings=[1]``
+    and ``[8]``, while plain/scale-only FP8 GEMMs stay on the 128-row pair."""
+    with patch_target_facts(num_sm=152):
+        a = torch.empty((4096, 14336), dtype=torch.float8_e4m3fn)
+        b = torch.empty((4096, 14336), dtype=torch.float8_e4m3fn).T
+        bias = torch.empty((4096,), dtype=torch.float32)
+        bound = _fp8_bias_mm._bind_isolated((a, b, bias))
+        cg = ConfigGeneration(bound.config_spec)
+        s224 = [
+            c
+            for _, c in cg.seed_flat_config_pairs()
+            if c.config.get("tcgen05_tile_n") == 224
+            and c.config["block_sizes"][0] == 256
+        ]
+        assert len(s224) >= 2
+        assert any(c.config.get("l2_groupings") == [1] for c in s224)
+        assert any(c.config.get("l2_groupings") == [8] for c in s224)
+        code = bound.to_code(s224[0])
+        assert "(256, 224, 128)" in code
+
+        # Scale-only (non-extended) FP8 GEMM does not get 256-row aligned-N seeds.
+        sa, sb, s_a, s_b = scaled_args(4096, 4096, 14336)
+        bound_plain = scaled_mm._bind_isolated((sa, sb, s_a, s_b))
+        plain_st = bound_plain.config_spec._cute_tcgen05_config
+        assert not seeds.dense_aligned_n_search_seed_configs(plain_st)

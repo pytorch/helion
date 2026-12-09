@@ -287,7 +287,10 @@ def _ring_ab_stage_cap(
     assert view is not None
     blocks, mi, ni, ki = view
     bm, bn, bk = (cast("int", blocks[index]) for index in (mi, ni, ki))
-    rings = len(pipeline_facts.ring_aux_itemsizes)
+    rings = (
+        len(pipeline_facts.ring_aux_itemsizes)
+        - pipeline_facts.rank2_bool_ring_aux_count
+    )
     masks = len(pipeline_facts.exact_aux_itemsizes) - rings
     if (
         cdiv(k, bk) > _RING_SHORT_K_TILES
@@ -1645,6 +1648,14 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         staged_aux = False
         if (
             surface.epi_tma_search_enabled(state)
+            # Keep rank-2 boolean-mask-only kernels on their measured 2/3-group
+            # SIMT default (rank-3 batched masks and companion-residual rings
+            # keep their existing epi_tma defaults, while aligned rank-2 masks
+            # remain available on the autotune search surface and seeds).
+            and (
+                len(pipeline_facts.ring_aux_itemsizes)
+                > pipeline_facts.rank2_bool_ring_aux_count
+            )
             # A math-bound epilogue gains nothing from the staged loads and
             # loses an AB stage to their ring (GELU backward's erf and exp,
             # 16384x4096x1024: 0.33 of the ATen GEMM on SIMT loads, 0.29
@@ -1824,7 +1835,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # 140 us against 149 us)
             TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY: 1
             if len(pipeline_facts.exact_aux_itemsizes)
-            > len(pipeline_facts.ring_aux_itemsizes)
+            > (
+                len(pipeline_facts.ring_aux_itemsizes)
+                - pipeline_facts.rank2_bool_ring_aux_count
+            )
             else max(
                 1, min(_PREFETCH_SUBTILES, pipeline_facts.epilogue_transcendental_ops)
             ),

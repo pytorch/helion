@@ -1,11 +1,13 @@
-"""CPU codegen of tcgen05 epilogues that store row reductions of the
-accumulator per output tile (``tcgen05.row_reduction``).
+"""CPU codegen of tcgen05 epilogues that store or atomically accumulate row
+reductions of the accumulator per output tile (``tcgen05.row_reduction``).
 
 ``part[tile_m, tile_n.id] = torch.sum(chain(acc), -1)`` (or ``torch.amax``)
-is a sink of the matmul's epilogue: one walk over the accumulator's TMEM
-subtiles folds every sink into registers and stores one value per row and N
-tile, beside the tile stores or without one; a sink of a stored value rides
-that store's own loop instead, whatever epilogue inputs produced the value.
+and relaxed FP32 atomic sums ``hl.atomic_add(dest, [*leads, tile_m],
+torch.sum(chain(acc), -1), sem="relaxed")`` are sinks of the matmul's epilogue:
+one walk over the accumulator's TMEM subtiles folds every sink into registers
+and writes one value per row and N tile (or emits one relaxed atomic per row),
+beside the tile stores or without one; a sink of a stored value rides that
+store's own loop instead, whatever epilogue inputs produced the value.
 The GPU side is ``test_cute_tcgen05_row_reduction_gpu``.
 """
 
@@ -558,3 +560,654 @@ def test_an_odd_width_subtile_rides_with_a_tree() -> None:
     assert "tcgen05_red_tAcc" not in code
     assert "tcgen05_red_tree" in code
     assert "_tcgen05_red_n - _tcgen05_red_h" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _ln_gemm1_atomic(
+    x: torch.Tensor, wo: torch.Tensor, bo: torch.Tensor, res: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = wo.size(0)
+    h = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    stats = torch.zeros([2, m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wo[tile_n, tile_k].T)
+        lin = (acc + bo[tile_n].to(torch.float32)).to(x.dtype)
+        hv = (lin.to(torch.float32) + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+        h[tile_m, tile_n] = hv
+        hf = hv.to(torch.float32)
+        hl.atomic_add(stats, [0, tile_m], hf.sum(1))
+        hl.atomic_add(stats, [1, tile_m], (hf * hf).sum(1))
+    return h, stats
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rms_gemm1_atomic(
+    x: torch.Tensor, wo_t: torch.Tensor, res: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = wo_t.size(1)
+    h = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    ss = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wo_t[tile_k, tile_n])
+        hv = (acc + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+        h[tile_m, tile_n] = hv
+        hf = hv.to(torch.float32)
+        hl.atomic_add(ss, [tile_m], (hf * hf).sum(-1))
+    return h, ss
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomic_acq_rel_row_sum(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    s = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+        hl.atomic_add(s, [tile_m], acc.sum(1), sem="acq_rel")
+    return out, s
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomic_amax_row(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    s = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+        hl.atomic_add(s, [tile_m], acc.amax(1))
+    return out, s
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def _ln_gemm2_colvec(
+    h: torch.Tensor,
+    wf: torch.Tensor,
+    c: torch.Tensor,
+    bf: torch.Tensor,
+    stats: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    m, d = h.size()
+    n = wf.size(0)
+    out = torch.empty([m, n], dtype=h.dtype, device=h.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(d):
+            acc = torch.addmm(acc, h[tile_m, tile_k], wf[tile_n, tile_k].T)
+        mu = stats[0, tile_m] / d
+        r = torch.rsqrt(stats[1, tile_m] / d - mu * mu + eps)
+        out[tile_m, tile_n] = (
+            r[:, None] * (acc - mu[:, None] * c[None, tile_n]) + bf[None, tile_n]
+        ).to(h.dtype)
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def _pre_k_colvec_rmsnorm(
+    h: torch.Tensor, ss: torch.Tensor, wf_t: torch.Tensor
+) -> torch.Tensor:
+    m, k = h.size()
+    n = wf_t.size(1)
+    out = torch.empty([m, n], dtype=h.dtype, device=h.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        r = torch.rsqrt(ss[tile_m] / k + 1e-5)
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, h[tile_m, tile_k], wf_t[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * r[:, None]).to(h.dtype)
+    return out
+
+
+def test_atomic_row_reduction_sinks_ride_two_cta_persistent_epilogue() -> None:
+    """Relaxed atomic_add row-sum sinks (1-D and static-leading-index 2-D)
+    clear kernel_has_atomics and ride the 2-CTA persistent TMA-store epilogue
+    with pairwise register trees and one relaxed atomic per row."""
+    m, k, n = 1024, 512, 1024
+    x = torch.empty((m, k), dtype=torch.bfloat16)
+    wo = torch.empty((n, k), dtype=torch.bfloat16)
+    bo = torch.empty((n,), dtype=torch.bfloat16)
+    res = torch.empty((m, n), dtype=torch.bfloat16)
+    bound_ln = _ln_gemm1_atomic._bind_isolated((x, wo, bo, res))
+    assert not bound_ln.config_spec.tcgen05.kernel_has_atomics
+    assert bound_ln.config_spec.tcgen05.pipeline_smem_facts is not None
+    code_ln = _code(
+        bound_ln,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    assert "tcgen05_tma_store_atom" in code_ln
+    assert "tcgen05_red_tree" in code_ln
+    assert code_ln.count("cute.arch.atomic_add(") == 2
+    assert "cutlass.Int32(0), tcgen05_red_row" in code_ln
+    assert "cutlass.Int32(1), tcgen05_red_row" in code_ln
+    assert "sem='relaxed'" in code_ln
+
+    bound_rms = _rms_gemm1_atomic._bind_isolated((x, wo.T, res))
+    assert not bound_rms.config_spec.tcgen05.kernel_has_atomics
+    code_rms = _code(
+        bound_rms,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    assert "tcgen05_tma_store_atom" in code_rms
+    assert code_rms.count("cute.arch.atomic_add(") == 1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomic_narrow_cast_row_sum(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    s = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+        hl.atomic_add(s, [tile_m], acc.sum(1).to(torch.bfloat16))
+    return out, s
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomic_used_result_row_sum(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    s = torch.zeros([m], dtype=torch.float32, device=x.device)
+    prev = torch.empty([m, 64], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+        old = hl.atomic_add(s, [tile_m], acc.sum(1))
+        prev[tile_m, tile_n.id] = old
+    return out, s, prev
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomic_inplace_residual_row_sum(
+    x: torch.Tensor, w: torch.Tensor, res: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(1)
+    ss = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        hv = (acc + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+        res[tile_m, tile_n] = hv
+        hf = hv.to(torch.float32)
+        hl.atomic_add(ss, [tile_m], (hf * hf).sum(-1))
+    return ss
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def _pre_k_colvec_unsqueeze(
+    h: torch.Tensor, ss: torch.Tensor, wf_t: torch.Tensor
+) -> torch.Tensor:
+    m, k = h.size()
+    n = wf_t.size(1)
+    out = torch.empty([m, n], dtype=h.dtype, device=h.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        r = torch.rsqrt(ss[tile_m] / k + 1e-5)
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, h[tile_m, tile_k], wf_t[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * r.unsqueeze(-1)).to(h.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomic_col_major_output_row_sum(
+    x: torch.Tensor, wo_t: torch.Tensor, res: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = wo_t.size(1)
+    h = torch.empty([n, m], dtype=x.dtype, device=x.device).T
+    ss = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wo_t[tile_k, tile_n])
+        hv = (acc + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+        h[tile_m, tile_n] = hv
+        hf = hv.to(torch.float32)
+        hl.atomic_add(ss, [tile_m], (hf * hf).sum(-1))
+    return h, ss
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _colvec_post_broadcast_relu_epilogue(
+    h: torch.Tensor, stats: torch.Tensor, wf_t: torch.Tensor
+) -> torch.Tensor:
+    m, k = h.size()
+    n = wf_t.size(1)
+    out = torch.empty([m, n], dtype=h.dtype, device=h.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, h[tile_m, tile_k], wf_t[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * torch.relu(stats[0, tile_m][:, None])).to(h.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _colvec_relu_epilogue(
+    h: torch.Tensor, ss: torch.Tensor, wf_t: torch.Tensor
+) -> torch.Tensor:
+    m, k = h.size()
+    n = wf_t.size(1)
+    out = torch.empty([m, n], dtype=h.dtype, device=h.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, h[tile_m, tile_k], wf_t[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * torch.relu(ss[tile_m])[:, None]).to(h.dtype)
+    return out
+
+
+def test_atomic_row_reduction_refuses_non_relaxed_and_non_sum() -> None:
+    """Non-relaxed atomics, non-sum reductions, narrowed casts, used results,
+    and in-place residual chains are declined as atomic sinks and keep
+    kernel_has_atomics=True so default_config stays valid."""
+    x = torch.empty((512, 256), dtype=torch.bfloat16)
+    w = torch.empty((256, 512), dtype=torch.bfloat16)
+    res = torch.empty((512, 512), dtype=torch.bfloat16)
+    assert _atomic_acq_rel_row_sum._bind_isolated(
+        (x, w)
+    ).config_spec.tcgen05.kernel_has_atomics
+    assert _atomic_amax_row._bind_isolated(
+        (x, w)
+    ).config_spec.tcgen05.kernel_has_atomics
+    assert _atomic_narrow_cast_row_sum._bind_isolated(
+        (x, w)
+    ).config_spec.tcgen05.kernel_has_atomics
+    assert _atomic_used_result_row_sum._bind_isolated(
+        (x, w)
+    ).config_spec.tcgen05.kernel_has_atomics
+    bound_inplace = _atomic_inplace_residual_row_sum._bind_isolated((x, w, res))
+    assert bound_inplace.config_spec.tcgen05.kernel_has_atomics
+    inplace_default = bound_inplace.config_spec.default_config().config
+    assert inplace_default.get("pid_type") == "flat"
+    assert inplace_default.get("tcgen05_cluster_m", 1) == 1
+
+    # Column-major output destination prevents store riding (tcgen05_rides_embeddable),
+    # so an auxiliary-load atomic sink is not owned and keeps kernel_has_atomics=True.
+    bound_cm = _atomic_col_major_output_row_sum._bind_isolated((x, w, res))
+    assert bound_cm.config_spec.tcgen05.kernel_has_atomics
+    assert bound_cm.config_spec.default_config().config.get("pid_type") == "flat"
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rank0_scalar_relu_epilogue(
+    h: torch.Tensor, scale: torch.Tensor, wf_t: torch.Tensor
+) -> torch.Tensor:
+    m, k = h.size()
+    n = wf_t.size(1)
+    out = torch.empty([m, n], dtype=h.dtype, device=h.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, h[tile_m, tile_k], wf_t[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * torch.relu(scale[()])).to(h.dtype)
+    return out
+
+
+def test_colvec_relu_materializes_tensor_ssa_and_unsqueeze_dces() -> None:
+    """Non-scalar-safe colvec unary ops (``relu``, both under and above the
+    broadcast) materialize their colvec leaf to TensorSSA on single-row
+    fragments (and stay accepted on bm=64 too) instead of binding scalars into
+    cute.where; rank-0 scalar ``relu(scale[()])`` is declined; pre-K-loop
+    ``r.unsqueeze(-1)`` DCEs its prologue rsqrt."""
+    m, k, n = 1024, 512, 1024
+    h = torch.empty((m, k), dtype=torch.bfloat16)
+    ss = torch.empty((m,), dtype=torch.float32)
+    stats = torch.empty((2, m), dtype=torch.float32)
+    scale = torch.empty((), dtype=torch.float32)
+    wf_t = torch.empty((k, n), dtype=torch.bfloat16)
+
+    bound_r0 = _rank0_scalar_relu_epilogue._bind_isolated((h, scale, wf_t))
+    with pytest.raises(exc.BackendUnsupported):
+        _code(
+            bound_r0,
+            block_sizes=[256, 256, 128],
+            pid_type="persistent_interleaved",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=3,
+        )
+
+    for bound_relu in (
+        _colvec_relu_epilogue._bind_isolated((h, ss, wf_t)),
+        _colvec_post_broadcast_relu_epilogue._bind_isolated((h, stats, wf_t)),
+    ):
+        for cfg in (
+            {
+                "block_sizes": [256, 256, 128],
+                "pid_type": "persistent_interleaved",
+                "tcgen05_persistence_model": "static_persistent",
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": 1,
+                "tcgen05_ab_stages": 3,
+            },
+            {
+                "block_sizes": [64, 64, 128],
+                "pid_type": "persistent_interleaved",
+                "tcgen05_persistence_model": "static_persistent",
+                "tcgen05_cluster_m": 1,
+                "tcgen05_cluster_n": 1,
+                "tcgen05_ab_stages": 3,
+            },
+        ):
+            code = _code(bound_relu, **cfg)
+            assert "tcgen05_colvec_scalar_full_" not in code
+            assert "tcgen05_aux_rmem_0 = cute.make_rmem_tensor(" in code
+            assert "cute.autovec_copy(" in code
+            assert "cute.where(" in code
+
+    bound_unsq = _pre_k_colvec_unsqueeze._bind_isolated((h, ss, wf_t))
+    assert bound_unsq.config_spec.tcgen05.pipeline_smem_facts is not None
+    code_unsq = _code(
+        bound_unsq,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    rsqrts = [
+        i
+        for i, ln in enumerate(code_unsq.splitlines(), 1)
+        if "cute.math.rsqrt(" in ln and not ln.strip().startswith("#")
+    ]
+    subtiles = [
+        i
+        for i, ln in enumerate(code_unsq.splitlines(), 1)
+        if "for _tcgen05_subtile in" in ln
+    ]
+    assert len(rsqrts) == 1 and len(subtiles) == 1 and rsqrts[0] < subtiles[0]
+
+
+def test_lanes_ownership_same_row_mask_matches_partial_shape() -> None:
+    """On bm=64 ('lanes' ownership), the per-row boolean mask allocates
+    partials[0].shape so cute.where matches the retiled partial's profile."""
+    x = torch.empty((64, 512), dtype=torch.bfloat16)
+    wo_t = torch.empty((512, 512), dtype=torch.bfloat16).T
+    res = torch.empty((64, 512), dtype=torch.bfloat16)
+    bound = _rms_gemm1_atomic._bind_isolated((x, wo_t, res))
+    code = _code(
+        bound,
+        block_sizes=[64, 64, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=1,
+        tcgen05_cluster_n=1,
+    )
+    assert re.search(
+        r"tcgen05_red_same_row_\d+ = cute\.make_rmem_tensor\(tcgen05_red_\d+\.shape, cutlass\.Boolean\)",
+        code,
+    )
+
+
+def test_colvec_fx_subgraph_rsqrt_hoists_once_per_row_before_subtile_loop() -> None:
+    """1-D colvec FX subgraphs (multi-index stats[k, tile_m], rsqrt, and
+    pre-K-loop r = rsqrt(ss[tile_m]/k + eps)) get pipeline SMEM facts and hoist
+    rsqrt once per row ahead of the N-subtile loop with no dead prologue rsqrt."""
+    m, d, n = 1024, 512, 1024
+    h = torch.empty((m, d), dtype=torch.bfloat16)
+    wf = torch.empty((n, d), dtype=torch.bfloat16)
+    c = torch.empty((n,), dtype=torch.float32)
+    bf = torch.empty((n,), dtype=torch.float32)
+    stats = torch.empty((2, m), dtype=torch.float32)
+    bound_ln2 = _ln_gemm2_colvec._bind_isolated((h, wf, c, bf, stats, 1e-5))
+    assert bound_ln2.config_spec.tcgen05.pipeline_smem_facts is not None
+    code_ln2 = _code(
+        bound_ln2,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    rsqrt_lines = [
+        i
+        for i, ln in enumerate(code_ln2.splitlines(), 1)
+        if "cute.math.rsqrt(" in ln and not ln.strip().startswith("#")
+    ]
+    subtile_lines = [
+        i
+        for i, ln in enumerate(code_ln2.splitlines(), 1)
+        if "for _tcgen05_subtile in" in ln
+    ]
+    assert len(rsqrt_lines) == 1
+    assert len(subtile_lines) == 1
+    assert rsqrt_lines[0] < subtile_lines[0]
+
+    ss = torch.empty((m,), dtype=torch.float32)
+    bound_qkv = _pre_k_colvec_rmsnorm._bind_isolated((h, ss, wf.T))
+    assert bound_qkv.config_spec.tcgen05.pipeline_smem_facts is not None
+    code_qkv = _code(
+        bound_qkv,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    rsqrt_qkv = [
+        i
+        for i, ln in enumerate(code_qkv.splitlines(), 1)
+        if "cute.math.rsqrt(" in ln and not ln.strip().startswith("#")
+    ]
+    subtile_qkv = [
+        i
+        for i, ln in enumerate(code_qkv.splitlines(), 1)
+        if "for _tcgen05_subtile in" in ln
+    ]
+    assert len(rsqrt_qkv) == 1
+    assert len(subtile_qkv) == 1
+    assert rsqrt_qkv[0] < subtile_qkv[0]
+
+    # Partial M (1500 % 256 != 0): codegens cleanly without OOB colvec hoist.
+    h_p = torch.empty((1500, d), dtype=torch.bfloat16)
+    stats_p = torch.empty((2, 1500), dtype=torch.float32)
+    bound_p = _ln_gemm2_colvec._bind_isolated((h_p, wf, c, bf, stats_p, 1e-5))
+    code_p = _code(
+        bound_p,
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=3,
+    )
+    assert "tcgen05_colvec_scalar_full_" not in code_p
+    assert "cute.math.rsqrt(" in code_p
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gelu_bwd_pre_cast_col_sink(
+    a: torch.Tensor, b: torch.Tensor, pre: torch.Tensor, c1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = a.size()
+    _, n = b.size()
+    d = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        x = pre[tile_m, tile_n].to(torch.float32)
+        cdf = (torch.erf(x * 0.7071067811865476) + 1.0) * 0.5
+        pdf = torch.exp(x * x * -0.5) * 0.3989422804014327
+        vf = acc * (cdf + x * pdf)
+        d[tile_m, tile_n] = vf.to(a.dtype)
+        c1[tile_m.id, tile_n] = torch.sum(vf, 0)
+    return d, c1
+
+
+def test_pre_cast_epilogue_ride_and_packed_erf_exp_codegen() -> None:
+    """``d = vf.to(bf16); c1 = sum(vf, 0)`` reuses ``tcgen05_acc_pre_cast``
+    instead of re-evaluating the GELU backward ``erf``/``exp`` epilogue twice,
+    and lowers both ``erf`` and auxiliary ``exp`` to packed ``f32x2`` helpers."""
+    a = torch.empty((512, 256), dtype=torch.bfloat16)
+    b = torch.empty((256, 512), dtype=torch.bfloat16)
+    pre = torch.empty((512, 512), dtype=torch.bfloat16)
+    c1 = torch.empty((2, 512), dtype=torch.float32)
+    for fast_math in (False, True):
+        kern = helion.kernel(
+            _gelu_bwd_pre_cast_col_sink.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+            fast_math=fast_math,
+        )
+        bound = kern._bind_isolated((a, b, pre, c1))
+        code = _code(
+            bound,
+            block_sizes=[256, 256, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_cluster_m=2,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=4,
+            tcgen05_aux_load_mode="epi_tma",
+        )
+        assert "tcgen05_acc_pre_cast" in code
+        assert code.count("_cute_erf_exact_f32x2(") == 1
+        assert code.count("_cute_exp_exact_f32x2(") == 1
+        if fast_math:
+            assert "fastmath=True" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bmm_post_store_pointwise_stats(
+    q: torch.Tensor, k: torch.Tensor, pmax: torch.Tensor, pok: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, m, kk = q.size()
+    n = k.size(2)
+    out = torch.empty([batch, m, n], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m, tile_n in hl.tile([batch, m, n], block_size=[1, None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(kk):
+            acc = torch.addmm(
+                acc, q[tile_b.begin, tile_m, tile_k], k[tile_b.begin, tile_k, tile_n]
+            )
+        out[tile_b.begin, tile_m, tile_n] = acc
+        pmax[tile_b.begin, tile_m, tile_n.id] = torch.amax(acc, 1)
+        ok = torch.where(acc > float("-inf"), 1.0, 0.0)
+        pok[tile_b.begin, tile_m, tile_n.id] = torch.amax(ok, 1)
+    return out, pmax, pok
+
+
+def test_post_store_pointwise_dag_ride_codegen() -> None:
+    """Any pointwise FX expression over a stored tile (e.g. ``where(s > -inf, 1.0, 0.0)``)
+    rides the tile store via general ``PointwiseLowering`` (``post_store_dag``)."""
+    q = torch.empty((2, 256, 64), dtype=torch.bfloat16)
+    k = torch.empty((2, 64, 256), dtype=torch.bfloat16)
+    pmax = torch.empty((2, 256, 2), dtype=torch.float32)
+    pok = torch.empty((2, 256, 2), dtype=torch.float32)
+    bound = _bmm_post_store_pointwise_stats._bind_isolated((q, k, pmax, pok))
+    code = _code(
+        bound,
+        block_sizes=[128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=1,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=2,
+    )
+    assert "tcgen05_red_pw" in code
+    assert "cute.where(" in code
+    assert "tcgen05_tma_store_atom" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bmm_strip_128_stg_v2(
+    q: torch.Tensor, k: torch.Tensor, pmax: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    b, m, kk = q.size()
+    n = k.size(2)
+    out = torch.empty([b, m, n], dtype=torch.float32, device=q.device)
+    bn = hl.register_block_size(n)
+    for tile_b, tile_m, tile_n in hl.tile([b, m, n], block_size=[1, None, bn]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(kk):
+            acc = torch.addmm(
+                acc, q[tile_b.begin, tile_m, tile_k], k[tile_b.begin, tile_k, tile_n]
+            )
+        out[tile_b.begin, tile_m, tile_n] = acc
+        n_strips = tile_n.block_size // 128
+        pmax[tile_b.begin, tile_m, tile_n.begin // 128 + hl.arange(0, n_strips)] = (
+            torch.amax(acc.reshape(tile_m, n_strips, 128), 2)
+        )
+    return out, pmax
+
+
+def test_per_strip_128_stg_v2_f32_codegen() -> None:
+    """A 128-column strip partial indexed by ``tile_n.begin // 128`` emits
+    ``_cute_stg_v2_f32`` when lowered on a 256-column tile."""
+    q = torch.empty((2, 256, 64), dtype=torch.bfloat16)
+    k = torch.empty((2, 64, 512), dtype=torch.bfloat16)
+    pmax = torch.empty((2, 256, 4), dtype=torch.float32)
+    bound = _bmm_strip_128_stg_v2._bind_isolated((q, k, pmax))
+    code = _code(
+        bound,
+        block_sizes=[256, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=1,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=2,
+    )
+    assert "_cute_stg_v2_f32" in code

@@ -397,10 +397,31 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     input_dtype = str(plan["input_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
     _refuse_layouts_off_their_tensor_maps(ctx)
+    c_bool_storage = bool(plan.get("c_bool_storage"))
+    c_ptr_expr = (
+        f"cute.recast_ptr(arg{c_idx}.iterator, dtype=cutlass.Uint8)"
+        if c_bool_storage
+        else f"arg{c_idx}.iterator"
+    )
     c_tensor_name: str | None = None
     if bool(plan.get("c_leading_passthrough")):
         c_tensor_name = f"{kernel_args[0]}_c_tma"
-        ctx.append_permuted_cute_tensor_view(c_tensor_name, c_idx, (1, 2, 0))
+        if c_bool_storage:
+            ctx.body.append(
+                f"    {c_tensor_name} = cute.make_tensor({c_ptr_expr}, "
+                f"layout=cute.make_layout("
+                f"(arg{c_idx}_shape1, arg{c_idx}_shape2, arg{c_idx}_shape0), "
+                f"stride=(arg{c_idx}_stride1, arg{c_idx}_stride2, "
+                f"arg{c_idx}_stride0)))"
+            )
+        else:
+            ctx.append_permuted_cute_tensor_view(c_tensor_name, c_idx, (1, 2, 0))
+    elif c_bool_storage:
+        c_tensor_name = f"{kernel_args[0]}_c_u8"
+        ctx.body.append(
+            f"    {c_tensor_name} = cute.make_tensor({c_ptr_expr}, "
+            f"layout=arg{c_idx}.layout)"
+        )
     append_epilogue_tma_wrapper(
         ctx,
         tensor_idx=c_idx,
@@ -411,6 +432,7 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         kernel_args=kernel_args,
         copy_op="cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp()",
         tensor_name=c_tensor_name,
+        bool_storage=c_bool_storage,
         # The ring stages the kernel's epilogue subtile, which the
         # epilogue (output) dtype sizes; an operand of another dtype keeps
         # that subtile in its own element type. Without this a bf16

@@ -183,6 +183,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import PerThreadNDTileStrategy
     from .cute_epilogue import Tcgen05UnaryEpilogueChain
     from .device_state import CuteVloopWrapperFact
+    from .tcgen05.row_reduction import Tcgen05RowReductionSink
 
     CuteLaneTileStrategy = PerThreadNDTileStrategy | PerThreadFlattenedTileStrategy
 
@@ -3799,6 +3800,8 @@ def _pure_epilogue_ancestors(value_node: torch.fx.Node) -> tuple[torch.fx.Node, 
     assignments DCE candidates, rather than deleting the FX slice, preserves
     scalar definitions shared with an unfused use.
     """
+    from ...language import view_ops
+
     pending = [value_node]
     visited: set[torch.fx.Node] = set()
     result = []
@@ -3810,7 +3813,9 @@ def _pure_epilogue_ancestors(value_node: torch.fx.Node) -> tuple[torch.fx.Node, 
         if node.graph is not value_node.graph or node.op != "call_function":
             continue
         target = node.target
-        if isinstance(target, torch._ops.OpOverload):
+        if target in (view_ops.subscript, torch.ops.aten.unsqueeze.default):
+            pass
+        elif isinstance(target, torch._ops.OpOverload):
             if (
                 torch.Tag.pointwise not in target.tags
                 or torch.Tag.nondeterministic_seeded in target.tags
@@ -3959,10 +3964,26 @@ def _spliced_value_nodes(
     value_node: torch.fx.Node, chain: Tcgen05UnaryEpilogueChain
 ) -> tuple[torch.fx.Node, ...]:
     """The nodes a spliced store's scalar lowering computed that the epilogue
-    recomputes: the pure ancestors of its value and the chain's rank-0 device
-    scalar loads (``scale[()]``), which the epilogue re-reads per tile."""
+    recomputes: the pure ancestors of its value, its rank-0 device scalar loads
+    (``scale[()]``), and any column-vector or pre-K-loop auxiliary tensor loads
+    (which are not suppressed to a post-K-loop placeholder), all of which the
+    epilogue re-reads per tile."""
+    # Post-K-loop 2-D/rowvec aux loads emit a benign ``load = dtype(0)``
+    # placeholder preserved by existing role-local render goldens; colvec loads
+    # and any aux load hoisted before a ``_for_loop`` must DCE cleanly so they
+    # do not leave lane-loop reads or dead prologue math behind.
+    nodes_before_loop: set[torch.fx.Node] = set()
+    for node in value_node.graph.nodes:
+        if node.op == "call_function" and _tracing_ops.is_for_loop_target(node.target):
+            break
+        nodes_before_loop.add(node)
     return (
         *_pure_epilogue_ancestors(value_node),
+        *(
+            leaf.load_node
+            for leaf in chain.auxiliary_tensor_loads
+            if leaf.broadcast_axis == 2 or leaf.load_node in nodes_before_loop
+        ),
         *(
             leaf.source
             for leaf in chain.runtime_scalars
@@ -4032,6 +4053,40 @@ def _try_splice_tcgen05_aux_only_epilogue(
     return ast.Constant(value=None)
 
 
+def _try_codegen_tcgen05_staged_epilogue(state: CodegenState) -> tuple[bool, bool]:
+    """Handle stores owned by a unified :class:`Tcgen05StagedEpilogue`.
+
+    Earlier stores in the plan are absorbed (``(True, False)``) and the final
+    store in graph order emits the complete staged/sub-group epilogue
+    (``(True, True)``).
+    """
+    from .tcgen05.staged_epilogue import codegen_tcgen05_staged_epilogue
+
+    cute_state = state.device_function.cute_state
+    store = state.fx_node
+    if store is None or not cute_state.tcgen05.matmul_fx_nodes:
+        return False, False
+    plan = cute_state.tcgen05_staged_epilogue(state.codegen.codegen_graphs, store)
+    if plan is None or store not in plan.all_store_nodes:
+        return False, False
+    state.codegen.allow_dead_assignments_owned_by_nodes(tuple(plan.owned_nodes))
+    if store is not plan.final_store:
+        return True, False
+    result_var = cute_state.tcgen05.matmul_fx_node_result_vars[plan.anchor]
+    value = cute_state.get_tcgen05_store_value(
+        state.device_function.variable_aliases(result_var)
+    )
+    if value is None:
+        raise exc.BackendUnsupported(
+            "cute", "tcgen05 staged epilogue store has no matmul epilogue"
+        )
+    if store not in cute_state.tcgen05.emitted_staged_stores:
+        for stmt in codegen_tcgen05_staged_epilogue(state, plan=plan, value=value):
+            state.add_statement(stmt)
+        cute_state.tcgen05.emitted_staged_stores.update(plan.all_store_nodes)
+    return True, True
+
+
 def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
     """Emit the store of a tcgen05 row-reduction sink (``tcgen05.row_reduction``).
 
@@ -4057,9 +4112,18 @@ def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
             "cute", "tcgen05 row-reduction store has no matmul epilogue"
         )
     rides = cute_state.tcgen05.row_reduction_rides
-    embedded = tcgen05_rides_embeddable(state, value, (sink,))
+
+    def _is_embedded_rider(candidate_sink: Tcgen05RowReductionSink) -> bool:
+        ride = rides.get(candidate_sink.store)
+        if ride is None:
+            return False
+        riders = cute_state.tcgen05_row_reduction_riders(
+            state.codegen.codegen_graphs, ride.store
+        )
+        return bool(riders) and tcgen05_rides_embeddable(state, value, riders)
+
     emitted = cute_state.tcgen05.emitted_row_reduction_stores
-    if embedded and store in rides:
+    if _is_embedded_rider(sink):
         # The tile store it rides folds it in its own walk, before or after
         # this point (``Tcgen05RowReductionRiders``).
         state.codegen.allow_dead_assignments_owned_by_nodes(
@@ -4072,7 +4136,7 @@ def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
             for other in cute_state.tcgen05.row_reduction_sinks[sink.anchor]
             if other.store.graph is store.graph
             and other.store not in emitted
-            and not (embedded and other.store in rides)
+            and not _is_embedded_rider(other)
         ]
         for statement in codegen_tcgen05_row_reductions(state, group, value):
             state.add_statement(statement)
@@ -4540,6 +4604,11 @@ def _(state: CodegenState) -> ast.AST:
                 state, tensor, subscript, state.ast_arg(2), rebound
             )
             raw_value = exchanged
+    staged_handled, staged_finish = _try_codegen_tcgen05_staged_epilogue(state)
+    if staged_handled:
+        if staged_finish:
+            finish_tcgen05_store()
+        return ast.Constant(value=None)
     if (row_reduction := _try_codegen_tcgen05_row_reduction(state)) is not None:
         return row_reduction
     if (

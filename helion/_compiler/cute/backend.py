@@ -268,12 +268,14 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_atomic_min_float32",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
+        "_cute_erf_exact_f32x2",
         "_cute_exp_exact_f32x2",
         "_cute_gelu_erf_exact_f32x2",
         "_cute_gelu_tanh_exact_f32x2",
         "_cute_log1p_exact_f32x2",
         "_cute_sigmoid_approx_ftz_f32",
         "_cute_silu_exact_f32x2",
+        "_cute_stg_v2_f32",
         "_cute_tanh_exact_f32x2",
     }
 )
@@ -2021,8 +2023,11 @@ class CuteBackend(Backend):
         self, result: torch.fx.Node, source: torch.fx.Node, dims: tuple[int, ...]
     ) -> bool:
         from .full_reduction_owner import defer_full_logical_reduction
+        from .tcgen05.row_reduction import defer_2d_tile_reduction_sink
 
-        return defer_full_logical_reduction(result, source, dims)
+        return defer_full_logical_reduction(
+            result, source, dims
+        ) or defer_2d_tile_reduction_sink(result, source, dims)
 
     @property
     def warns_fast_math_unused(self) -> bool:
@@ -2544,9 +2549,15 @@ class CuteBackend(Backend):
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
         from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
+        from .tcgen05.row_reduction import TCGEN05_2D_SINK_OWNER_KEY
 
         cute_state = cg.device_function.cute_state
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
+            staged = cute_state.tcgen05_staged_epilogue(
+                cg.device_function.codegen.codegen_graphs, node
+            )
+            if staged is not None and node in staged.owned_nodes:
+                return DEFERRED_TCGEN05_ROW_REDUCTION
             sink = cute_state.tcgen05_row_reduction_sink(
                 cg.device_function.codegen.codegen_graphs, node
             )
@@ -2557,6 +2568,12 @@ class CuteBackend(Backend):
             )
             if scatter_sink is not None and node in scatter_sink.owned:
                 return DEFERRED_TCGEN05_ROW_SCATTER
+        if node.meta.get(TCGEN05_2D_SINK_OWNER_KEY) is not None:
+            raise exc.BackendUnsupported(
+                self.name,
+                "multi-dimensional 2-D tile reduction was deferred for a "
+                "tcgen05 matmul epilogue sink that did not claim it",
+            )
         if cute_state.has_tcgen05_fragment_epilogue_plan:
             if cute_state.is_deferred_tcgen05_fragment_epilogue_node(node):
                 return DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
@@ -3933,9 +3950,17 @@ class CuteBackend(Backend):
                 "select_small_alloc_class as _cute_select_small_alloc_class"
             ),
             "_cute_aux_copy_layout": "from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout",
+            "_cute_erf_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "erf_exact_f32x2 as _cute_erf_exact_f32x2"
+            ),
             "_cute_exp_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "exp_exact_f32x2 as _cute_exp_exact_f32x2"
+            ),
+            "_cute_stg_v2_f32": (
+                "from helion._compiler.cute.device.ptx import "
+                "stg_v2_f32 as _cute_stg_v2_f32"
             ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
@@ -4003,6 +4028,10 @@ class CuteBackend(Backend):
             "_cute_grouped_reduce_cluster_warp_online_pair": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster_warp_online_pair",
             "_cute_grouped_reduce_cluster_online_pair": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster_online_pair",
             "_cute_store_shared_remote_x4": "from helion._compiler.cute.cluster_helpers import store_shared_remote_x4 as _cute_store_shared_remote_x4",
+            "_cute_cluster_load_remote_f32": "from helion._compiler.cute.cluster_helpers import load_shared_remote_f32 as _cute_cluster_load_remote_f32",
+            "_cute_fence_release_shared_cluster": "from helion._compiler.cute.cluster_helpers import fence_release_shared_cluster as _cute_fence_release_shared_cluster",
+            "_cute_mbar_arrive_relaxed_cluster": "from helion._compiler.cute.cluster_helpers import mbar_arrive_relaxed_cluster as _cute_mbar_arrive_relaxed_cluster",
+            "_cute_mbar_wait_shared_cluster": "from helion._compiler.cute.cluster_helpers import mbar_wait_shared_cluster as _cute_mbar_wait_shared_cluster",
             "_cute_issue_clc_query_nomulticast": "from helion._compiler.cute.clc_helpers import issue_clc_query_nomulticast as _cute_issue_clc_query_nomulticast",
             "_cute_python_mod": "from helion._compiler.cute.integer_helpers import python_mod as _cute_python_mod",
             "_cute_flex_tanh": "from helion._compiler.cute.flex_score_mod_runtime import tanh_f32 as _cute_flex_tanh",

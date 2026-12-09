@@ -1698,7 +1698,7 @@ def tcgen05_role_launch_n_width(epi_warp_groups: int) -> int:
 # prefetch ring and the per-group hoist fit their register budget on the
 # 256-wide CTA-pair tile.
 TCGEN05_EPI_SUBTILE_N_CONFIG_KEY = "tcgen05_epi_subtile_n"
-TCGEN05_EPI_SUBTILE_N_CHOICES = (None, 32, 64)
+TCGEN05_EPI_SUBTILE_N_CHOICES = (None, 16, 32, 64)
 # Subtiles of the role-local TMA-store epilogue staged and stored per round
 # (one async-proxy fence, one named barrier and one bulk commit per round;
 # ``tcgen05_epilogue_rounds``).  1 is the per-subtile loop.  The C ring keeps
@@ -1743,7 +1743,7 @@ class Tcgen05RowvecAuxFacts(NamedTuple):
     # plan's with-source epilogue subtile).
     exact_aux_itemsizes: tuple[int, ...] = ()
     # Those the epilogue-issued ``epi_tma`` ring carries
-    # (``stages_through_epi_tma_ring``: rank-2 or rank-3, not a boolean mask),
+    # (``stages_through_epi_tma_ring``: rank-2 or rank-3; sole row-aligned bool as Uint8),
     # on the store that stages the most bytes: one ``tcgen05_aux_stages``-deep
     # ring of epilogue subtiles per operand, in its own dtype.
     ring_aux_itemsizes: tuple[int, ...] = ()
@@ -2974,8 +2974,24 @@ def tcgen05_grouped_worklist_smem_bytes(
 # (``tcgen05.row_reduction_epilogue``).
 TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES = 64 * 4
 
-# Shared memory a column-reduction sink (axis=0 over 128 rows on one CTA) hands
-# warp partials through across the 4 epilogue warps: 4 warps x up to 64 columns
-# per epilogue subtile x 4 bytes (``tcgen05.row_reduction_epilogue``). One buffer
-# is allocated per kernel and reused across subtiles and column-reduction sinks.
+# Base 128-row-per-CTA column/tile exchange buffer: 4 epilogue warps x 64
+# columns x 4 bytes = 1024 bytes. Per-tile batched column reductions scale
+# this to ``4 * bn * 4 * col_sink_count`` bytes via
+# :func:`tcgen05_col_reduction_exchange_bytes`.
 TCGEN05_COL_REDUCTION_EXCHANGE_BYTES = 4 * 64 * 4
+# Two 8-byte cluster mbarriers plus one 4-byte phase word (rounded to 16-byte
+# alignment) synchronizing CTA 0 and CTA 1 on 2-CTA (bm=256) column reductions.
+TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES = 32
+
+
+def tcgen05_col_reduction_exchange_bytes(bn: int, col_sink_count: int) -> int:
+    """SMEM bytes for the 128-row-per-CTA column/tile reduction exchange buffer.
+
+    Each ``axis=0`` column sink reserves ``4 * bn`` FP32 slots (one row per
+    epilogue warp across all ``bn`` tile columns) so every epilogue subtile
+    scatters its warp-reduced partial columns into disjoint slots with zero
+    in-loop CTA barriers or cluster roundtrips, then combines all sinks once at
+    tile exit. ``axis=2`` tile-only kernels (``col_sink_count == 0``) keep the
+    1024-byte base buffer.
+    """
+    return max(TCGEN05_COL_REDUCTION_EXCHANGE_BYTES, 4 * bn * 4 * col_sink_count)

@@ -36,11 +36,12 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
         from ...tcgen05_schedule_facts import prove_full_tile_schedule_facts
 
         state = env.config_spec._cute_tcgen05_config
-        if state.has_col_reduction_sink:
-            return frozenset()
         # The preceding TMA registrar owns alignment/metadata specialization.
         # These proofs read only its result and compile-time shape/graph facts.
         gemm = analyze_native_gemm(env, device_ir)
+        if state.has_col_reduction_sink:
+            state.dense_gemm_facts = prove_dense_gemm_facts(gemm)
+            return frozenset()
         schedule_facts = prove_full_tile_schedule_facts(gemm)
         if schedule_facts is not None:
             facts.register_full_tile_schedule_facts(state, schedule_facts)
