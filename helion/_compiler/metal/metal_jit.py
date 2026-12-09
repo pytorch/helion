@@ -740,6 +740,12 @@ class MSLKernel:
     #: Whether the body moves straight-line runs or stages byte stores, which
     #: rest on the arguments' overlaps and sizes (``_MetalKernel._keys_runs``).
     straight_runs: bool = False
+    #: The baked integer arguments the vector passes read the values of,
+    #: each with the modulus its value keeps at every size the kernel runs
+    #: at: 0 where a step of a moved access, or of another access of a moved
+    #: run's base, is the value; four where a moved run's alignment reads it
+    #: (``lane_vectors``). An export guards them.
+    baked_reads: tuple[tuple[str, int], ...] = ()
 
     def scratch_decl(self, t: str, n: str, slots: int) -> str:
         """The declaration of the threadgroup array ``n``."""
@@ -985,7 +991,8 @@ def _generate_msl_kernel(
     hints = _DropTritonHints()
     body_stmts = [hints.visit(s) for s in body_stmts]
     # The non-tensor arguments are baked in (``scalar_preamble``): a
-    # reduction loop's step among them.
+    # reduction loop's step among them, and a dynamic-shape kernel's strides,
+    # whose values the vector passes read too.
     baked = {
         name: arg
         for name, arg in zip(param_names, args, strict=True)
@@ -1252,9 +1259,18 @@ def _generate_msl_kernel(
     read_only = read_only_buffers(body_stmts, loadable)
     reserved = {*param_names, *fn_globals, *LAUNCH_DIM_VARS}
     overlaps = _possible_overlaps(param_names, args)
+    # The baked integers the vector passes' moved accesses rest on, with the
+    # modulus each must keep (``MSLKernel.baked_reads``).
+    baked_reads: dict[str, int] = {}
     if vectors:
         body_stmts = vector_lane_accesses(
-            body_stmts, tensor_types, unshared, read_only, reserved=reserved
+            body_stmts,
+            tensor_types,
+            unshared,
+            read_only,
+            reserved=reserved,
+            constants=baked,
+            reads=baked_reads,
         )
     body_stmts = branch_masked_steps(body_stmts)
     if vectors:
@@ -1270,6 +1286,8 @@ def _generate_msl_kernel(
             read_only - overlaps,
             _wide(param_names, args),
             reserved=reserved,
+            constants=baked,
+            reads=baked_reads,
         )
     body_stmts = select_masked_loads(body_stmts, loadable)
     planned_bytes = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
@@ -1606,6 +1624,7 @@ def _generate_msl_kernel(
         aligned=frozenset(state.vector_tiles)
         | (frozenset() if stage_tile is None else frozenset({stage_tile[1]})),
         straight_runs=bool(helpers & {*RUN_LOADS, RUN_STORE, *STAGE_HELPERS}),
+        baked_reads=tuple(sorted(baked_reads.items())),
         vector_reads=frozenset(
             node.args[0].id
             for stmt in body_stmts

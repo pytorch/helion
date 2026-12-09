@@ -734,6 +734,16 @@ def lane_scale_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=False)
+def lane_scale_rows_dynamic(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``lane_scale_rows`` at run-time sizes: its strides baked in."""
+    r, h = x.size()
+    out = torch.empty([r, h], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = x[tile_r, tile_c] * w[tile_c][None, :]
+    return out
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def lane_add_int_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """Each int32 row of x plus w: lane_scale_rows's lane loop over integer
@@ -763,6 +773,20 @@ def run_triple_groups(x4: torch.Tensor) -> torch.Tensor:
     step an element, masked where the tile of groups overhangs them: its
     steps are straight-line runs (``lane_vectors.vector_straight_runs``)."""
     m, ng, lanes, per = x4.shape
+    out = torch.empty_like(x4)
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for v in hl.static_range(per):
+            out[tm, tg, :, v] = x4[tm, tg, :, v] * 3
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def run_triple_groups_dynamic(x4: torch.Tensor) -> torch.Tensor:
+    """``run_triple_groups`` at run-time sizes, its lanes and steps fixed:
+    the strides reach the shader as integer arguments, which it bakes in."""
+    m, ng, lanes, per = x4.shape
+    hl.specialize(lanes)
+    hl.specialize(per)
     out = torch.empty_like(x4)
     for tm, tg in hl.tile([m, ng], block_size=[1, None]):
         for v in hl.static_range(per):
