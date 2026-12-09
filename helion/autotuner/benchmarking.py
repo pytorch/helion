@@ -330,16 +330,28 @@ _graph_warmup_kept: list[object] = []
 _graph_warmup_notes: dict[int, str] = {}
 
 
+def _warm_up_on_a_side_stream(
+    fn: Callable[[], T], device: torch.device | None = None
+) -> T:
+    """Run ``fn`` once on a fresh side stream of ``device`` (default: the
+    current one), ordered after the device's current stream (the caller may
+    still be writing ``fn``'s inputs there, and a side stream does not wait
+    for it implicitly) and before its next work, also when ``fn`` raises
+    behind work that it queued. Returns what ``fn`` returned."""
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    try:
+        with torch.cuda.stream(side):
+            return fn()
+    finally:
+        torch.cuda.current_stream(device).wait_stream(side)
+
+
 def _graph_warmup_launch(x: torch.Tensor) -> object:
     """One eager launch on a fresh side stream of ``x``'s device, ordered
-    after the device's current stream (``x`` is filled there, and side
-    streams do not synchronize with it implicitly) and before its next
-    work.  Returns what must stay alive."""
-    side = torch.cuda.Stream(device=x.device)
-    side.wait_stream(torch.cuda.current_stream(x.device))
-    with torch.cuda.stream(side):
-        y = x * 2
-    torch.cuda.current_stream(x.device).wait_stream(side)
+    after the device's current stream (``x`` is filled there) and before its
+    next work.  Returns what must stay alive."""
+    y = _warm_up_on_a_side_stream(lambda: x * 2, x.device)
     torch.cuda.synchronize(x.device)
     return y
 
@@ -449,9 +461,12 @@ def _make_cudagraph_replay(fn: Callable[[], T]) -> Callable[[], T]:
 
     steady_graph_dispatch()
     stream = _capture_stream()
-    with torch.cuda.stream(stream):
-        fn()
-    torch.cuda.current_stream().wait_stream(stream)
+    try:
+        with torch.cuda.stream(stream):
+            fn()
+    finally:
+        # Also when the call raises behind work that it queued.
+        torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
 
     static_output: list[T] = []
@@ -982,9 +997,12 @@ def _make_batched_cudagraph_replay(
     steady_graph_dispatch()
     stream = _capture_stream()
     if fn is not None:
-        with torch.cuda.stream(stream):
-            fn()
-        torch.cuda.current_stream().wait_stream(stream)
+        try:
+            with torch.cuda.stream(stream):
+                fn()
+        finally:
+            # Also when the call raises behind work that it queued.
+            torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     outputs: list[object] = []
     with cute_cuda_graph(stream=stream) as graph:
@@ -3300,19 +3318,23 @@ def do_bench_cuda_graph(
     stream.wait_stream(torch.cuda.current_stream())
     start = torch.cuda.Event(enable_timing=True, external=True)
     end = torch.cuda.Event(enable_timing=True, external=True)
-    with torch.cuda.stream(stream):
-        if reset is not None:
-            reset()
-        if not pre_warmed:
-            if pre_timing is not None:
-                pre_timing()
-                if reset is not None:
-                    reset()
-            fn()
-        # Materialize event handles before capture.
-        start.record()
-        end.record()
-    stream.synchronize()
+    try:
+        with torch.cuda.stream(stream):
+            if reset is not None:
+                reset()
+            if not pre_warmed:
+                if pre_timing is not None:
+                    pre_timing()
+                    if reset is not None:
+                        reset()
+                fn()
+            # Materialize event handles before capture.
+            start.record()
+            end.record()
+    finally:
+        # Also when a callback raises behind work that it queued on the side
+        # stream: the caller's next work must not start before that ends.
+        stream.synchronize()
     if phase is not None:
         phase("capture")
     graph = None
