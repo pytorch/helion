@@ -678,12 +678,14 @@ class HelionGluonSemantic(GluonSemantic):
         """One layout for the concrete tensor operands of an elementwise op: the one
         whose others convert the fewest bytes (``_convert_cost``), else (as Triton,
         whose layouts propagate from its coalesced memory accesses) a layout a global
-        access took, else the layout more values have."""
+        access took, if one of the operands' layouts gives its access a vector
+        (``_vector_anchor``), else the layout more values have."""
         blocks = [x for x in args if _is_block(x) and not _is_auto(x)]
         layouts = list(dict.fromkeys(x.type.layout for x in blocks))
         if len(layouts) <= 1:
             return args
         memos: dict[Any, dict[int, int]] = {}
+        vector = any(self._vector_anchor(layout) for layout in layouts)
         lead = min(
             layouts,
             key=lambda layout: (
@@ -694,11 +696,24 @@ class HelionGluonSemantic(GluonSemantic):
                     for x in blocks
                     if x.type.layout != layout
                 ),
-                layout not in self.anchors,
+                vector and layout not in self.anchors,
                 -self.popularity[layout],
             ),
         )
         return [self.remat(x, lead) if any(x is y for y in blocks) else x for x in args]
+
+    def _vector_anchor(self, layout: Any) -> bool:
+        """Whether ``layout`` is one a global access took that gives each thread more
+        than one contiguous element of the access (along its fastest dimension), a
+        vector a conversion would narrow. Accesses of one element per thread keep no
+        width to protect: among their layouts and derived ones, popularity decides (a
+        128-element load spread over 4 warps beside a reduction's row that each warp
+        holds whole keeps the row's layout, and the reductions after it in a warp)."""
+        if layout not in self.anchors:
+            return False
+        if not isinstance(layout, gl.BlockedLayout):
+            return True
+        return layout.size_per_thread[next(iter(layout.order))] > 1
 
     def binary_op_sanitize_overflow_impl(
         self, lhs: Any, rhs: Any, binary_op: Any
