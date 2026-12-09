@@ -668,6 +668,9 @@ def glmf_mtp_moe_rows_tp4(
                 extra_mask=qa_used[:, None],
             )
 
+    # Every combine task reads every W2 part's rows, and all of W2's keys end in its
+    # final wave: one barrier, not keyed waits.
+    hl.barrier()
     # The tail's code toward L2 again: the experts' weight stream evicted it.
     hl.prefetch_code()
     # 9. combine per (row, eighth of the hidden): the picks' rows in pick order,
