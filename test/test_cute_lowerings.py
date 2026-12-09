@@ -123,6 +123,7 @@ from helion._compiler.cute.reduction_emitter import CutePersistentReductionEmitt
 from helion._compiler.cute.reduction_emitter import CutePersistentReductionStrategy
 from helion._compiler.cute.repeated_block_ids import _is_matmul_operand_load
 from helion._compiler.cute.state import CuteCodegenState
+from helion._compiler.cute.state import CuteEnvState
 from helion._compiler.cute.strategies import ROLE_LOCAL_MONOLITHIC_DEFAULT_WARP_SPEC
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -844,12 +845,18 @@ class _FakeDeviceFunction:
 
 
 class _FakeGenerateAST:
+    # These lowerings use the production raw-register lookup on their test
+    # compiler even when all input values keep their original types.
+    type_witness = GenerateAST.type_witness
+    record_type_witness = GenerateAST.record_type_witness
+
     def __init__(
         self,
         active_block_ids: set[int],
         current_grid_state: object | None = None,
     ) -> None:
         self.device_function = _FakeDeviceFunction()
+        self._type_witnesses: dict[str | ast.AST, ast.AST] = {}
         self.active_device_loops = {
             block_id: [
                 SimpleNamespace(
@@ -974,6 +981,7 @@ def _fake_env(
     )
     return SimpleNamespace(
         backend=backend,
+        backend_state=CuteEnvState(),
         block_sizes=block_sizes,
         canonical_block_id=lambda block_id: block_id,
         get_block_id=lambda size: block_ids_by_size.get(int(size)),
@@ -7942,25 +7950,14 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertGreater(first_step, first_load)
         self.assertGreater(first_vec, first_step)
 
-    def test_tcgen05_fused_chain_rejects_alpha_kwarg(self) -> None:
-        """G3.1.1 must reject ``aten.add.Tensor(carrier, scalar, alpha=k)``
-        and similar kwarg-bearing scalar binary ops, falling back to
-        the G3.1.0 ``BackendUnsupported`` raise.
-
-        Silently rendering ``carrier + scalar`` when the FX node is
-        ``add(carrier, scalar, alpha=2.0)`` would emit incorrect
-        arithmetic — ``alpha`` scales the second argument, so the
-        correct rendering is ``carrier + 2.0 * scalar``. The
-        conservative response is to bail; an explicit residual-add
-        with alpha is rare enough that requiring the user to express
-        it as ``carrier + alpha_times_scalar`` (a constant fold the
-        user is expected to do at lambda-build time) is acceptable.
+    def test_tcgen05_fused_chain_fuses_alpha_kwarg(self) -> None:
+        """``aten.add.Tensor(carrier, scalar, alpha=k)`` fuses via Inductor's
+        general :class:`PointwiseLowering` and applies the ``alpha`` scaling.
 
         Also assert the FX node the analyzer actually sees has
-        ``kwargs == {'alpha': 2.0}`` so this test exercises the
-        kwarg-reject branch (and not a constant-folded version
-        upstream decomp might produce, which would silently leave the
-        analyzer believing the test passed for the wrong reason).
+        ``kwargs == {'alpha': 2.0}`` so this test exercises the general
+        kwarg-bearing ``PointwiseLowering`` path rather than an upstream
+        constant-folded form.
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -8012,27 +8009,26 @@ class TestCuteLowerings(unittest.TestCase):
         x = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         y = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         with (
-            self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
             patch.object(cute_epilogue, "analyze_tcgen05_unary_epilogue_chain", spy),
             patch.object(memory_ops, "analyze_tcgen05_unary_epilogue_chain", spy),
         ):
-            cute_matmul_add_alpha.bind((x, y)).set_config(
+            bound = cute_matmul_add_alpha.bind((x, y))
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
                 )
             )
-            cute_matmul_add_alpha(x, y)
-        self.assertIn("tcgen05 MMA path", str(cm.exception))
-        # The analyzer must have seen at least one `aten.add.Tensor`
-        # node carrying the `alpha` kwarg — otherwise the test is
-        # passing because of some other unrelated rejection (e.g.,
-        # the residual was constant-folded), not because the
-        # kwarg-reject path fired.
+            out = cute_matmul_add_alpha(x, y)
+        # The analyzer must have seen `aten.add.Tensor` carrying `alpha=2.0`,
+        # and general PointwiseLowering fusion must apply the alpha scaling
+        # (`acc + 2.0`, not `acc + 1.0`).
         self.assertTrue(seen_fx_kwargs, "analyzer never saw aten.add.Tensor")
         self.assertIn("alpha", seen_fx_kwargs[0])
         self.assertEqual(seen_fx_kwargs[0]["alpha"], 2.0)
+        expected = torch.add(x.float() @ y.float(), 1.0, alpha=2.0).to(x.dtype)
+        torch.testing.assert_close(out, expected, atol=5e-2, rtol=2e-2)
 
     def test_tcgen05_fused_chain_preserves_intermediate_cast_dtype_mismatch(
         self,
@@ -8377,8 +8373,8 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertNotIn("fastmath", call)
 
     def test_tcgen05_fused_gelu_fast_math_uses_approximate_erf(self) -> None:
-        """``fast_math`` routes the fused GELU through the DSL's approximate erf,
-        as the pointwise lowering of ``erf`` does under the same setting."""
+        """``fast_math`` routes fused GELU through ``gelu_erf_exact_f32x2`` with
+        ``fastmath=True`` (packed single-MUFU ``tanh.approx.f32`` minimax)."""
         code = self._gelu_erf_epilogue_code(fast_math=True)
         (call,) = [
             line for line in code.splitlines() if "_cute_gelu_erf_exact_f32x2(" in line
@@ -8445,7 +8441,7 @@ class TestCuteLowerings(unittest.TestCase):
             return bound.to_code(cfg)
 
     def test_tcgen05_fused_gelu_fast_math_runtime_correctness(self) -> None:
-        """The approximate-erf GELU epilogue stays within half-precision tolerance."""
+        """The fast-math minimax GELU epilogue stays within half-precision tolerance."""
         from helion._compiler.cute.mma_support import get_cute_mma_support
 
         if not get_cute_mma_support().tcgen05_f16bf16:
@@ -8476,6 +8472,108 @@ class TestCuteLowerings(unittest.TestCase):
         out = bound(x, y)
         expected = torch.nn.functional.gelu((x @ y).float()).to(x.dtype)
         torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
+
+    def test_tcgen05_single_group_one_c_stage_fp32_out_gpu(self) -> None:
+        """Single-group tcgen05_c_stages=1 normal-TMA store runs accurately on SM10x."""
+        from helion._compiler.cute.mma_support import get_cute_mma_support
+
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        @helion.kernel(
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[256, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=4,
+                tcgen05_acc_stages=2,
+                tcgen05_c_stages=1,
+                tcgen05_epi_warp_groups=1,
+                tcgen05_persistence_model="static_persistent",
+            ),
+        )
+        def bf16_mm_fp32_c1(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            _, n = b.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                out[tile_m, tile_n] = acc
+            return out
+
+        torch.manual_seed(0)
+        a = torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE) * 0.1
+        b = torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE) * 0.1
+        out = bf16_mm_fp32_c1(a, b)
+        expected = a.float() @ b.float()
+        torch.testing.assert_close(out, expected, atol=5e-2, rtol=1e-2)
+
+    def test_gelu_erf_fast_math_minimax_accuracy_and_edges(self) -> None:
+        """Fast-math GELU (erf form) uses the clamped 3-term tanh.approx
+        minimax polynomial: <= 5e-5 max FP32 error on finite inputs and exact
+        edge/sign preservation at -0.0, +-inf, NaN, and large |x|."""
+        from helion._compiler.cute.mma_support import get_cute_mma_support
+
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        @helion.kernel(backend="cute", fast_math=True, autotune_effort="none")
+        def cute_gelu_fast_fp32(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = torch.nn.functional.gelu(x[tile_m, tile_n])
+            return out
+
+        grid = torch.linspace(-12.0, 12.0, 4096, dtype=torch.float32, device=DEVICE)
+        edges = torch.tensor(
+            [
+                float("-inf"),
+                -1e20,
+                -100.0,
+                -20.0,
+                -0.0,
+                0.0,
+                20.0,
+                100.0,
+                1e20,
+                float("inf"),
+                float("nan"),
+            ],
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        pad = torch.zeros(64 - len(edges), dtype=torch.float32, device=DEVICE)
+        inp = torch.cat([grid, edges, pad]).view(-1, 64)
+        bound = cute_gelu_fast_fp32.bind((inp,))
+        cfg = helion.Config(block_sizes=[16, 16])
+        bound.set_config(cfg)
+        out = bound(inp).view(-1)
+
+        ref_grid = torch.nn.functional.gelu(grid.double()).float()
+        max_err = (out[:4096] - ref_grid).abs().max().item()
+        self.assertLessEqual(max_err, 5e-5)
+
+        edge_out = out[4096 : 4096 + len(edges)].tolist()
+        # 0.5 * (-inf) * (1 + (-1)) = -inf * 0 = NaN, matching the formula used
+        # by exact GELU and tanh-approximate GELU.
+        self.assertTrue(math.isnan(edge_out[0]))
+        self.assertEqual(edge_out[1], 0.0)  # -1e20 -> 0 (no sign flip)
+        self.assertEqual(edge_out[2], 0.0)  # -100 -> 0 (no sign flip)
+        self.assertEqual(edge_out[3], 0.0)  # -20 -> 0
+        self.assertEqual(edge_out[4], 0.0)
+        self.assertEqual(math.copysign(1.0, edge_out[4]), -1.0)  # -0.0 preserved
+        self.assertEqual(edge_out[5], 0.0)
+        self.assertAlmostEqual(edge_out[6], 20.0, delta=1e-4)
+        self.assertAlmostEqual(edge_out[7], 100.0, delta=1e-3)
+        self.assertEqual(edge_out[8], float(edges[8].item()))
+        self.assertTrue(math.isinf(edge_out[9]) and edge_out[9] > 0)
+        self.assertTrue(math.isnan(edge_out[10]))
 
     def test_gelu_exact_cute_pointwise_tensor_ssa_numeric_runtime_correctness(
         self,
@@ -8555,17 +8653,9 @@ class TestCuteLowerings(unittest.TestCase):
         torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
 
     def test_tcgen05_fused_gelu_tanh_approx_codegen_marker(self) -> None:
-        """The spliced ``F.gelu(approximate="tanh")`` chain step renders
-        the polynomial inline with the canonical tanh-approx constants
-        without adding a redundant carrier alias.
-
-        Pins that the renderer reuses the already-bound chain carrier
-        rather than creating a no-op ``tcgen05_chain_step_in`` vector
-        alias before the GELU polynomial. Also pins that the constants
-        are baked in as Python literals (``0.7978845608028654 =
-        sqrt(2/pi)`` and the cubic coefficient ``0.044715``) so a future
-        refactor that re-derives them from a different source cannot
-        silently drift the rounded values.
+        """The spliced ``F.gelu(approximate="tanh")`` chain step routes through
+        the packed f32x2 helper ``_cute_gelu_tanh_exact_f32x2`` without adding
+        a redundant carrier alias.
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -8601,14 +8691,16 @@ class TestCuteLowerings(unittest.TestCase):
             bound.set_config(cfg)
             code = bound.to_code(cfg)
         # The chain analyzer must accept the decomp-mapped
-        # ``_gelu_tanh_approx`` op and the splice site must emit the
-        # polynomial without a redundant carrier alias. The
-        # constants must appear verbatim in the rendered source.
-        self.assertIn("cute.math.tanh", code)
+        # ``_gelu_tanh_approx`` op and route it through the packed f32x2
+        # helper without adding a redundant carrier alias.
+        self.assertIn(
+            "from helion._compiler.cute.epilogue_helpers import "
+            "gelu_tanh_exact_f32x2 as _cute_gelu_tanh_exact_f32x2",
+            code,
+        )
+        self.assertIn("_cute_gelu_tanh_exact_f32x2(", code)
         self.assertIn("tcgen05_acc_loaded", code)
         self.assertIn("tcgen05_chain_step", code)
-        self.assertIn("0.7978845608028654", code)
-        self.assertIn("0.044715", code)
         self.assertNotIn("tcgen05_chain_step_in", code)
 
     def test_tcgen05_fused_gelu_tanh_approx_eager_polynomial(
@@ -8660,7 +8752,7 @@ class TestCuteLowerings(unittest.TestCase):
             code = bound.to_triton_code(cfg)
             out = bound(x, y)
         self.assertIn("tcgen05_acc_loaded", code)
-        self.assertIn("cute.math.tanh", code)
+        self.assertIn("_cute_tanh_exact_f32x2(", code)
         acc = x.float() @ y.float()
         expected = (
             0.5
@@ -9885,7 +9977,7 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertIn(
                 "tcgen05_acc_pipeline = "
                 "_helion_tc_pro.make_umma_async_pipeline("
-                "num_stages=2, "
+                "num_stages=1, "
                 "producer_group=tcgen05_acc_pipeline_producer_group, "
                 "consumer_group=tcgen05_acc_pipeline_consumer_group, "
                 "barrier_storage=tcgen05_acc_pipeline_barriers, "

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import array
 import ast
+import collections
 from collections import OrderedDict
 from collections.abc import Sequence
 import contextlib
@@ -32,6 +34,7 @@ from typing_extensions import Protocol
 from typing_extensions import runtime_checkable
 import weakref
 
+import numpy as np
 import sympy
 import torch
 from torch._dynamo.source import AttrSource
@@ -72,6 +75,9 @@ from .._compiler.compile_environment import shape_env_var_hints
 from .._compiler.compile_environment import (
     tensor_descriptor_layout_signature_from_strides,
 )
+from .._compiler.fragment_call import _PLAIN_WALK_HOLDERS
+from .._compiler.fragment_call import _WALKED
+from .._compiler.fragment_call import _WalkMemo
 from .._compiler.generate_ast import generate_ast
 from .._compiler.host_function import ReproValues
 from .._compiler.host_function import repro_symbol_value
@@ -93,11 +99,14 @@ from .._utils import counters
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import next_power_of_2
 from ..autotuner.base_search import _AutotunableKernel
+from ..autotuner.base_search import _normalize_spec_key_str
 from ..autotuner.benchmark_provider import _SEARCHING_CANDIDATES
 from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import _immutable_fragment_key
 from ..autotuner.config_fragment import _plain_builtin_fragment_key
+from ..autotuner.render_pool import in_render_worker
+from ..language._decorators import is_api_func_itself
 from ..language.constexpr import ConstExpr
 from .config import Config
 from .config import _config_key
@@ -109,6 +118,7 @@ from .ref_mode import RefModeContext
 from .ref_mode import is_ref_mode_enabled
 from .settings import Settings
 from .settings import default_autotuner_fn
+from .settings import default_dot_precision
 from .settings import runs_default_search
 from .structural_policy import SelectedConfig
 from .structural_policy import StructuralConfig
@@ -268,6 +278,52 @@ class _FastDispatchSchema:
             self.full_key = (*prefix, results) if extra_fns else prefix
 
 
+class _FunctionWalk(threading.local):
+    """The functions whose closure cells and defaults a key of a callable
+    argument is being read from, the outermost first: a thread's walk from
+    the argument down to the value it is at.
+
+    A function can reach itself through its cells and defaults: a local
+    ``def`` that names itself, two that name each other, a decorator's
+    wrapper, a default that calls the argument.  The walk of an argument
+    that is such a function, or reaches one, has no end.  It stops there,
+    and the argument has no key: ``_function_key`` refuses it by name, and
+    the fast key is None, so no prepared call is built for it.  What a key
+    of such an argument would have to read is the listed gap of
+    ``KNOWN_GAPS.md`` (``function-argument-key-misses-baked-values``).
+
+    The specialization key reads a function in two ways (``_function_key``):
+    by the types of what its cells hold, or, below a default, by their
+    values.  A function that the walk meets again in the other way is no
+    cycle: the read by value ends, at a number or at a container (the
+    last paragraph).  So ``full`` holds each function with the way it is
+    read, and the walk stops only where the same pair comes back.  The fast
+    key and the prepared guard read by type alone (``fast``).
+
+    A Helion API function also holds itself in a cell, its decorator's.
+    Where it is the argument itself it is not walked and keys by itself
+    (``is_api_func_itself``); where the walk of another function meets it,
+    that argument has no key either.  A user's wrapper that carries an API
+    function's attributes is walked like any function.
+
+    A holder below a default (a container, a dataclass, a bound method, a
+    partial) keeps its own key, an equality or an identity, and
+    ``_constant_key`` reads beside it what it holds (``_held_node``).
+    That read is no part of this walk: it reads the functions it meets
+    itself and refuses none, since without the read the walk never came
+    there and the argument had the holder's own key.  It names a function
+    whose cells are being read above it by its place in ``full``
+    (``_WalkKey``).
+    """
+
+    def __init__(self) -> None:
+        self.full: list[tuple[types.FunctionType, bool]] = []
+        self.fast: list[types.FunctionType] = []
+
+
+_function_walk = _FunctionWalk()
+
+
 def _nested_fast_dispatch_key(
     value: object, *, specialize_numeric: bool = False
 ) -> tuple[Hashable, bool, bool] | None:
@@ -391,19 +447,34 @@ def _function_fast_dispatch_key(
     defaults_key, has_fragment = defaults
     if not closure and not defaults_key:
         return (types.FunctionType, fn.__code__), False, False
+    walk = _function_walk.fast
+    if is_api_func_itself(fn):
+        # One object for every kernel, as a builtin is: where it is the
+        # argument itself it keys by itself and is not walked (its cells
+        # are the decorator's, the function itself among them).  Where the
+        # walk of another function meets it, that argument has no key.
+        return None if walk else ((types.FunctionType, fn), False, False)
+    if fn in walk:
+        # The function reaches itself (``_FunctionWalk``): no fast key for
+        # the argument; the specialization key refuses it by name.
+        return None
     cells: list[Hashable] = []
     has_tensor = False
-    for cell in closure or ():
-        filled, contents = _read_cell(cell)
-        if not filled:
-            return None
-        nested = _nested_fast_dispatch_key(contents)
-        if nested is None:
-            return None
-        cell_key, cell_has_tensor, cell_has_fragment = nested
-        cells.append(cell_key)
-        has_tensor = has_tensor or cell_has_tensor
-        has_fragment = has_fragment or cell_has_fragment
+    walk.append(fn)
+    try:
+        for cell in closure or ():
+            filled, contents = _read_cell(cell)
+            if not filled:
+                return None
+            nested = _nested_fast_dispatch_key(contents)
+            if nested is None:
+                return None
+            cell_key, cell_has_tensor, cell_has_fragment = nested
+            cells.append(cell_key)
+            has_tensor = has_tensor or cell_has_tensor
+            has_fragment = has_fragment or cell_has_fragment
+    finally:
+        walk.pop()
     if not defaults_key:
         return (types.FunctionType, fn.__code__, tuple(cells)), has_tensor, has_fragment
     return (
@@ -527,14 +598,25 @@ def _input_fragment_aliases(values: Sequence[object]) -> tuple[int, ...] | None:
     Fresh declarations may share a binding only if their alias partition also
     agrees. In particular, BooleanFragment uses identity equality, so (f, f)
     and two distinct declarations can generate different code.
+
+    Every path to a fragment is an occurrence of it. Once the walk has
+    entered many holders again it keeps a memo (``_WalkMemo``): a holder
+    that holds no fragment by any path is then walked once, however many
+    paths reach it.
     """
     fragments: list[object] = []
+    plain = shared = _PLAIN_WALK_HOLDERS
+    entered: set[int] = set()
+    memo: _WalkMemo | None = None
 
     pending: list[tuple[object, frozenset[int]]] = [
         (value, frozenset()) for value in reversed(values)
     ]
     while pending:
         value, ancestors = pending.pop()
+        if memo is not None and ancestors is _WALKED:
+            memo.leave(value, len(fragments))
+            continue
         kind = type(value)
         if kind in _BUILTIN_TUNABLE_FRAGMENTS:
             if (
@@ -556,6 +638,10 @@ def _input_fragment_aliases(values: Sequence[object]) -> tuple[int, ...] | None:
             continue
         identity = id(value)
         if identity in ancestors:
+            if memo is not None:
+                memo.came_back(identity)
+            continue
+        if memo is not None and identity in memo.without:
             continue
         ancestors = ancestors | {identity}
         if is_dataclass:
@@ -590,6 +676,19 @@ def _input_fragment_aliases(values: Sequence[object]) -> tuple[int, ...] | None:
             ]
         else:
             children = cast("Sequence[object]", value)
+        if not children:
+            continue
+        if memo is None:
+            if plain:
+                plain -= 1
+            elif identity not in entered:
+                entered.add(identity)
+            elif shared:
+                shared -= 1
+            else:
+                memo = _WalkMemo()
+        if memo is not None:
+            pending.append(memo.enter(value, len(ancestors), len(fragments)))
         pending.extend((child, ancestors) for child in reversed(children))
     if len(fragments) < 2:
         return None
@@ -1338,6 +1437,9 @@ def _make_prepared_arg_guard(
     # ``Parameter`` is one of them: the guard pins each argument's exact
     # type, and a Parameter reads its metadata as the tensor it wraps does.
     cxx_tensor_paths: list[tuple[str, torch.Tensor]] = []
+    # The function arguments whose cells are being guarded, the outermost
+    # first (``_FunctionWalk``).
+    guarded_functions: list[types.FunctionType] = []
 
     def append_checks(
         value: object,
@@ -1479,8 +1581,20 @@ def _make_prepared_arg_guard(
             # kernel).  Module globals the function reads are not guarded, as
             # the kernel's own globals are not.
             function = cast("types.FunctionType", value)
+            if is_api_func_itself(function) and not guarded_functions:
+                # The argument itself: keyed by the function
+                # (``_function_key``).
+                namespace[f"value_{token}"] = value
+                checks.append(f"{prefix} is value_{token}")
+                return
+            if function in guarded_functions or is_api_func_itself(function):
+                # No key (``_FunctionWalk``), so no call to prepare.
+                raise TypeError(
+                    "a function that reaches itself cannot use a prepared call"
+                )
             namespace[f"code_{token}"] = function.__code__
             checks.append(f"{prefix}.__code__ is code_{token}")
+            guarded_functions.append(function)
             for cell_index, cell in enumerate(function.__closure__ or ()):
                 filled, contents = _read_cell(cell)
                 if not filled:
@@ -1489,6 +1603,7 @@ def _make_prepared_arg_guard(
                 namespace["_read_cell"] = _read_cell
                 checks.append(f"_read_cell({cell_prefix})[0]")
                 append_checks(contents, f"{cell_prefix}.cell_contents")
+            guarded_functions.pop()
             if _function_defaults_fast_dispatch_key(function) is None:
                 raise TypeError("callable default without a constexpr key")
             defaults = function.__defaults__ or ()
@@ -1745,6 +1860,60 @@ def _dynamic_tensor_width_key(tensor: torch.Tensor, index_limit: int | None) -> 
     except RuntimeError:  # unbacked SymInt
         width_class = 2
     return bool(width_class) if index_limit is None else width_class
+
+
+class _EndlessArgumentError(TypeError):
+    """The refusal that ``_endless_argument_error`` builds: a ``TypeError``
+    to a caller, and a class of its own for the two places of this module
+    that tell it from every other ``TypeError``, an application's among
+    them: the fast key, which gives None for it, and the bind after a
+    call's kernel has run."""
+
+
+def _endless_argument_error(
+    kernel_name: str, parameter: str | None
+) -> _EndlessArgumentError:
+    """The refusal of an argument whose read reached Python's recursion
+    limit: a value that holds itself (a list appended to itself; a dict,
+    tuple or dataclass that holds a list which holds it; two values that
+    hold each other), as the argument, in a container, in a closure cell or
+    as a default of a function argument, or one nested deeper than the
+    limit lets a read go.  A function whose closure cells or defaults come
+    back to it does not get here: ``_function_key`` refuses it by name
+    (``_FunctionWalk``).
+
+    A read goes through a value level by level and, but for the walk of
+    functions, does not remember the values it is inside: the
+    specialization key, the walks for aliases, for
+    the device and for index widths, in a process group the walk for
+    symmetric-memory tensors, the typing of an argument at the start of the
+    compile, and the hash and the ``==`` of a constexpr, which keys by the
+    value itself, in the lookup of a key.  Such an argument is not compiled
+    for.  ``parameter`` names the argument where the read was of one
+    argument (its key, its typing); it is None where the read takes the
+    arguments together (``Kernel._endless_read``)."""
+    if parameter is None:
+        which = "arguments"
+        what = "one of them holds itself or holds a value that does, or is"
+    else:
+        which = f"argument {parameter!r}"
+        what = "it holds itself or holds a value that does, or it is"
+    return _EndlessArgumentError(
+        f"unsupported {which} of kernel {kernel_name!r}: {what} nested too "
+        "deep to read. A read of the arguments goes through a container's "
+        "items, a dataclass's fields and a function's closure cells and "
+        "defaults level by level, and this one reached Python's recursion "
+        "limit. Pass a value that does not hold itself and is not nested "
+        "this deep."
+    )
+
+
+# Set on an error of the application's ``key=`` function that this module
+# would otherwise take for its own: a ``RecursionError``, or the refusal
+# that a kernel called inside the function raised.  The function is the
+# application's code and not a read of the arguments by this module: its
+# error stays what it raised, from the one call (``Kernel._endless_read``).
+_KEY_FUNCTION_ERROR = "_helion_key_function_error"
 
 
 def _resolve_index_widths(
@@ -2657,6 +2826,46 @@ class Kernel(Generic[_R]):
             and (self.settings.distributed or self._declares_process_group)
         )
 
+    def _endless_argument(self, index: int | None = None) -> TypeError:
+        """``_endless_argument_error`` for this kernel's argument at
+        ``index``, or for its arguments together."""
+        return _endless_argument_error(
+            self.name,
+            None if index is None else tuple(self.signature.parameters)[index],
+        )
+
+    def _endless_read(self, error: RecursionError) -> TypeError:
+        """The refusal that a ``RecursionError`` becomes where an entry reads
+        a call's arguments ahead of the compile (``_endless_argument_error``
+        for the arguments together); the handler of each such read:
+        ``except RecursionError as error: raise self._endless_read(error)
+        from error``.
+
+        Every entry of this module that reads arguments has its reads in a
+        ``try`` with that handler: ``Kernel.__call__`` (its lookups of the
+        dispatch cache), ``Kernel.bind`` (``_bind`` and ``_bind_isolated``),
+        ``Kernel.specialization_key``, ``Kernel.autotune_multi``, the
+        construction of a ``BoundKernel`` up to its compile, and the call
+        of a ``BoundKernel``, which compares the arguments with those it
+        was bound for.  ``Kernel.autotune`` and ``BoundKernel.autotune``
+        read them through ``Kernel.bind``.  The reads end where the compile
+        begins: the compile types each argument and refuses it by its name
+        (``_create_type_propagation``), and the kernel's body after that,
+        like the run of a compiled kernel, keeps its own ``RecursionError``.
+
+        Three kinds of code inside such a ``try`` give it nothing to turn:
+        the key of one argument, which catches the error itself to name the
+        argument (``_base_specialization_key``); the fast paths, which do
+        not raise, so that the bind after them refuses
+        (``_fast_dispatch_key`` is None; a prepared call is not built or
+        does not match); and the application's ``key=`` function, whose
+        error is raised again as it is (``_KEY_FUNCTION_ERROR``).  Once a
+        call's kernel has run nothing is refused any more: the fast paths
+        are then not published."""
+        if getattr(error, _KEY_FUNCTION_ERROR, False):
+            raise error
+        return self._endless_argument()
+
     def _fast_dispatch_key(
         self,
         args: tuple[object, ...],
@@ -2671,141 +2880,172 @@ class Kernel(Generic[_R]):
         Without ``signature``, a kernel with specialization extras reads them
         through the schema memoized for the key's prefix
         (``_memoized_fast_dispatch_key``); the key's value is the same.
+
+        None as well for an argument whose read does not end: the key does
+        not raise for it (``_endless_read``).
         """
-        key: list[Hashable] = []
-        has_tensor = False
-        # Top-level tensors, for the alias partition below; a container
-        # argument defers to the recursive ``_input_tensor_aliases`` walk.
-        tensors: list[torch.Tensor] = []
-        has_container = False
-        has_fragment = False
-        # A constexpr-annotated tensor keys the base signature by identity,
-        # which its metadata in the prefix does not pin, and an index-less
-        # accelerator device resolves against the current device.
-        memoizable = True
-        for index, a in enumerate(args):
-            t = type(a)
-            annotation = self._annotations[index] if index < self._num_params else None
-            if t is torch.Tensor or t is torch.nn.Parameter:
-                tensor = cast("torch.Tensor", a)
-                has_tensor = True
-                tensors.append(tensor)
-                if annotation is ConstExpr:
-                    memoizable = False
-                si = getattr(tensor, "_dynamo_static_indices", None)
-                key.append(
-                    (
-                        tensor.dtype,
-                        tensor.shape,
-                        tensor.stride(),
-                        tensor.device,
-                        None if si is None else frozenset(si),
+        try:
+            key: list[Hashable] = []
+            has_tensor = False
+            # Top-level tensors, for the alias partition below; a container
+            # argument defers to the recursive ``_input_tensor_aliases`` walk.
+            tensors: list[torch.Tensor] = []
+            has_container = False
+            has_fragment = False
+            # A constexpr-annotated tensor keys the base signature by identity,
+            # which its metadata in the prefix does not pin, and an index-less
+            # accelerator device resolves against the current device.
+            memoizable = True
+            for index, a in enumerate(args):
+                t = type(a)
+                annotation = (
+                    self._annotations[index] if index < self._num_params else None
+                )
+                if t is torch.Tensor or t is torch.nn.Parameter:
+                    tensor = cast("torch.Tensor", a)
+                    has_tensor = True
+                    tensors.append(tensor)
+                    if annotation is ConstExpr:
+                        memoizable = False
+                    si = getattr(tensor, "_dynamo_static_indices", None)
+                    key.append(
+                        (
+                            tensor.dtype,
+                            tensor.shape,
+                            tensor.stride(),
+                            tensor.device,
+                            None if si is None else frozenset(si),
+                        )
                     )
-                )
-            elif t is int or t is float or t is bool:
-                key.append((t, _constexpr_key(a)) if annotation is ConstExpr else t)
-            elif t is str:
-                key.append((t, a))
-            elif isinstance(a, ConstExpr):
-                constexpr_key = _constexpr_key(a.value)
-                has_fragment = has_fragment or (
-                    type(a.value) not in (bool, float) and constexpr_key is not a.value
-                )
-                try:
-                    hash(constexpr_key)
-                except TypeError:
+                elif t is int or t is float or t is bool:
+                    key.append((t, _constexpr_key(a)) if annotation is ConstExpr else t)
+                elif t is str:
+                    key.append((t, a))
+                elif isinstance(a, ConstExpr):
+                    constexpr_key = _constexpr_key(a.value)
+                    has_fragment = has_fragment or (
+                        type(a.value) not in (bool, float)
+                        and constexpr_key is not a.value
+                    )
+                    try:
+                        hash(constexpr_key)
+                    except TypeError:
+                        return None
+                    key.append((t, constexpr_key))
+                elif annotation is ConstExpr and t in _BUILTIN_TUNABLE_FRAGMENTS:
+                    constexpr_key = _constexpr_key(a)
+                    has_fragment = has_fragment or constexpr_key is not a
+                    try:
+                        hash(constexpr_key)
+                    except TypeError:
+                        return None
+                    key.append((t, constexpr_key))
+                elif a is None:
+                    key.append(None)
+                elif t is torch.dtype:
+                    key.append(a)
+                elif t is torch.device:
+                    key.append(a)
+                    device = cast("torch.device", a)
+                    # (Even behind a tensor, which ``_find_device`` would find
+                    # first: rare enough to stay conservative.)
+                    if device.index is None and device.type not in (
+                        "cpu",
+                        "meta",
+                        "mps",
+                    ):
+                        memoizable = False
+                elif (
+                    t is tuple
+                    or t is list
+                    or t is dict
+                    or t is types.FunctionType
+                    or t is types.BuiltinFunctionType
+                ):
+                    nested = _nested_fast_dispatch_key(
+                        a,
+                        specialize_numeric=annotation is ConstExpr,
+                    )
+                    if nested is None:
+                        return None
+                    nested_key, nested_has_tensor, nested_has_fragment = nested
+                    key.append(nested_key)
+                    has_tensor = has_tensor or nested_has_tensor
+                    has_fragment = has_fragment or nested_has_fragment
+                    # Callables are flat to the alias walk and the device lookup.
+                    if t is tuple or t is list or t is dict:
+                        has_container = True
+                else:
                     return None
-                key.append((t, constexpr_key))
-            elif annotation is ConstExpr and t in _BUILTIN_TUNABLE_FRAGMENTS:
-                constexpr_key = _constexpr_key(a)
-                has_fragment = has_fragment or constexpr_key is not a
-                try:
-                    hash(constexpr_key)
-                except TypeError:
-                    return None
-                key.append((t, constexpr_key))
-            elif a is None:
-                key.append(None)
-            elif t is torch.dtype:
-                key.append(a)
-            elif t is torch.device:
-                key.append(a)
-                device = cast("torch.device", a)
-                # (Even behind a tensor, which ``_find_device`` would find
-                # first: rare enough to stay conservative.)
-                if device.index is None and device.type not in ("cpu", "meta", "mps"):
-                    memoizable = False
-            elif (
-                t is tuple
-                or t is list
-                or t is dict
-                or t is types.FunctionType
-                or t is types.BuiltinFunctionType
-            ):
-                nested = _nested_fast_dispatch_key(
-                    a,
-                    specialize_numeric=annotation is ConstExpr,
-                )
-                if nested is None:
-                    return None
-                nested_key, nested_has_tensor, nested_has_fragment = nested
-                key.append(nested_key)
-                has_tensor = has_tensor or nested_has_tensor
-                has_fragment = has_fragment or nested_has_fragment
-                # Callables are flat to the alias walk and the device lookup.
-                if t is tuple or t is list or t is dict:
-                    has_container = True
-            else:
+            if not has_tensor:
                 return None
-        if not has_tensor:
-            return None
-        if is_distributed is None:
-            is_distributed = self._compute_is_distributed(args)
-        key.append(is_distributed)
-        custom_key: object = _CUSTOM_KEY_UNSET
-        if self._key_fn is not None:
-            # User key functions execute exactly once per launch.
-            custom_key = self._key_fn(*args) if signature is None else signature[-1]
-            key.append(custom_key)
-        # ``_input_tensor_aliases(args)`` without re-walking flat arguments.
-        by_storage = self._keys_storage_aliases
-        tensor_aliases = (
-            _input_tensor_aliases(args, by_storage=by_storage)
-            if has_container
-            else _tensor_aliases(tensors, by_storage=by_storage)
-        )
-        if tensor_aliases is not None:
-            key.append(("input_tensor_aliases", tensor_aliases))
-        if has_fragment:
-            if (fragment_aliases := _input_fragment_aliases(args)) is not None:
-                key.append(("input_fragment_aliases", fragment_aliases))
-        prefix = tuple(key)
-        if signature is None:
-            if not self._has_specialization_extras:
-                return prefix
-            # Dynamo would guard on the memo's contents and replay its writes.
-            if memoizable and not torch.compiler.is_compiling():
-                return self._memoized_fast_dispatch_key(
-                    prefix,
-                    args,
-                    is_distributed,
-                    custom_key,
-                    _extra_guards,
-                    has_container,
-                )
-            signature = self._base_specialization_key(
-                args, is_distributed=is_distributed, custom_key=custom_key
+            if is_distributed is None:
+                is_distributed = self._compute_is_distributed(args)
+            key.append(is_distributed)
+            custom_key: object = _CUSTOM_KEY_UNSET
+            if self._key_fn is not None:
+                # User key functions execute exactly once per launch.
+                if signature is None:
+                    try:
+                        custom_key = self._key_fn(*args)
+                    except (RecursionError, _EndlessArgumentError) as error:
+                        # The application's function: its error passes.
+                        setattr(error, _KEY_FUNCTION_ERROR, True)
+                        raise
+                else:
+                    custom_key = signature[-1]
+                key.append(custom_key)
+            # ``_input_tensor_aliases(args)`` without re-walking flat arguments.
+            by_storage = self._keys_storage_aliases
+            tensor_aliases = (
+                _input_tensor_aliases(args, by_storage=by_storage)
+                if has_container
+                else _tensor_aliases(tensors, by_storage=by_storage)
             )
-        extra_fns = self._specialize_extra.get(signature)
-        if not extra_fns:
-            return prefix
-        extra_results: list[Hashable] = []
-        for extractor in extra_fns:
-            result = extractor(args)
-            extra_results.append(result)
-            if _extra_guards is not None:
-                _extra_guards.append((extractor, result))
-        return (*prefix, tuple(extra_results))
+            if tensor_aliases is not None:
+                key.append(("input_tensor_aliases", tensor_aliases))
+            if has_fragment:
+                if (fragment_aliases := _input_fragment_aliases(args)) is not None:
+                    key.append(("input_fragment_aliases", fragment_aliases))
+            prefix = tuple(key)
+            if signature is None:
+                if not self._has_specialization_extras:
+                    return prefix
+                # Dynamo would guard on the memo's contents and replay its writes.
+                if memoizable and not torch.compiler.is_compiling():
+                    return self._memoized_fast_dispatch_key(
+                        prefix,
+                        args,
+                        is_distributed,
+                        custom_key,
+                        _extra_guards,
+                        has_container,
+                    )
+                signature = self._base_specialization_key(
+                    args, is_distributed=is_distributed, custom_key=custom_key
+                )
+            extra_fns = self._specialize_extra.get(signature)
+            if not extra_fns:
+                return prefix
+            extra_results: list[Hashable] = []
+            for extractor in extra_fns:
+                result = extractor(args)
+                extra_results.append(result)
+                if _extra_guards is not None:
+                    _extra_guards.append((extractor, result))
+            return (*prefix, tuple(extra_results))
+        except (RecursionError, _EndlessArgumentError) as error:
+            # The read of an argument did not end (``_endless_argument_error``).
+            # The fast paths do not raise for it: without a fast key the call
+            # binds, and the bind refuses the argument.  So for the refusal
+            # itself: for a kernel with specialization extras the body above
+            # reads the specialization key, which refuses by name, and a
+            # call asks for the fast key once more after its kernel has run,
+            # a frame or two deeper than its bind read the key: no failure
+            # then.  The application's ``key=`` function keeps its error.
+            if getattr(error, _KEY_FUNCTION_ERROR, False):
+                raise
+            return None
 
     def _memoized_fast_dispatch_key(
         self,
@@ -2909,9 +3149,10 @@ class Kernel(Generic[_R]):
         value-based specializations.
 
         Returns None when an argument type is not handled (for example, tensor
-        subclasses or unsupported objects nested in a container), or when there
-        is no tensor argument to pin down the device; callers must then take the
-        regular ``bind()`` path.
+        subclasses or unsupported objects nested in a container), when an
+        argument holds itself or is nested too deep to read
+        (``_endless_argument_error``), or when there is no tensor argument to
+        pin down the device; callers must then take the regular ``bind()`` path.
         """
         specialization_generation = self._specialization_generation
         extra_guards: list[tuple[Callable[[Sequence[object]], Hashable], Hashable]] = []
@@ -3034,10 +3275,15 @@ class Kernel(Generic[_R]):
         args = self._validate_bind_args(args)
         args = self.normalize_args(*args)
         dist_initialized = dist.is_initialized()
-        is_distributed = self._compute_is_distributed(
-            args, dist_initialized=dist_initialized
-        )
-        signature = self._base_specialization_key(args, is_distributed=is_distributed)
+        try:
+            is_distributed = self._compute_is_distributed(
+                args, dist_initialized=dist_initialized
+            )
+            signature = self._base_specialization_key(
+                args, is_distributed=is_distributed
+            )
+        except RecursionError as error:
+            raise self._endless_read(error) from error
         return BoundKernel(
             self,
             args,
@@ -3052,16 +3298,23 @@ class Kernel(Generic[_R]):
         with measure("Kernel.bind"):
             args = self._validate_bind_args(args)
             dist_initialized = dist.is_initialized()
-            is_distributed = self._compute_is_distributed(
-                args, dist_initialized=dist_initialized
-            )
-            signature = self._base_specialization_key(
-                args, is_distributed=is_distributed
-            )
-            cache_key = self._get_bound_kernel_cache_key(args, signature)
-            bound_kernel = (
-                None if cache_key is None else self._bound_kernels.get(cache_key, None)
-            )
+            try:
+                is_distributed = self._compute_is_distributed(
+                    args, dist_initialized=dist_initialized
+                )
+                signature = self._base_specialization_key(
+                    args, is_distributed=is_distributed
+                )
+                # The lookups hash the key and compare it with the keys of
+                # earlier binds, by the ``==`` of a constexpr's value.
+                cache_key = self._get_bound_kernel_cache_key(args, signature)
+                bound_kernel = (
+                    None
+                    if cache_key is None
+                    else self._bound_kernels.get(cache_key, None)
+                )
+            except RecursionError as error:
+                raise self._endless_read(error) from error
             created = False
             if bound_kernel is None:
                 normalized_args: tuple[object, ...] = self.normalize_args(*args)
@@ -3181,13 +3434,22 @@ class Kernel(Generic[_R]):
                 ("cute_structural_policy", self.cute_structural_policy.identity())
             )
         assert len(args) <= len(self._annotations)
-        for value, annotation in zip(args, self._annotations, strict=False):
-            if isinstance(value, ConstExpr):
-                result.append(_constexpr_key(value.value))
-            elif annotation is ConstExpr:
-                result.append(_constexpr_key(value))
-            else:
-                result.append(self._specialization_key(value))
+        try:
+            for value, annotation in zip(args, self._annotations, strict=False):
+                if isinstance(value, ConstExpr):
+                    result.append(_constexpr_key(value.value))
+                elif annotation is ConstExpr:
+                    result.append(_constexpr_key(value))
+                else:
+                    result.append(self._specialization_key(value))
+        except RecursionError as error:
+            # The read of one argument did not end, and this is where the
+            # refusal can name it (``_endless_argument_error``): ``result``
+            # holds the structural policy's entry, if there is one, and a
+            # key for each argument before it.
+            raise self._endless_argument(
+                len(result) - (self.cute_structural_policy is not None)
+            ) from error
         if (
             tensor_aliases := _input_tensor_aliases(
                 args, by_storage=self._keys_storage_aliases
@@ -3210,7 +3472,13 @@ class Kernel(Generic[_R]):
             is_distributed = self._compute_is_distributed(args)
         if self._key_fn is not None:
             if custom_key is _CUSTOM_KEY_UNSET:
-                custom_key = self._key_fn(*args)
+                try:
+                    custom_key = self._key_fn(*args)
+                except (RecursionError, _EndlessArgumentError) as error:
+                    # The application's function: ``_endless_read`` raises
+                    # its error again as it is.
+                    setattr(error, _KEY_FUNCTION_ERROR, True)
+                    raise
             return (
                 *result,
                 device_type,
@@ -3242,9 +3510,12 @@ class Kernel(Generic[_R]):
         Returns:
             Hashable: A hashable key representing the specialization of the arguments.
         """
-        base = self._base_specialization_key(args)
-        extra_results = self._stable_specialization_extra_results(args, base)
-        compiler_seed_results = self._stable_compiler_seed_results(args, base)
+        try:
+            base = self._base_specialization_key(args)
+            extra_results = self._stable_specialization_extra_results(args, base)
+            compiler_seed_results = self._stable_compiler_seed_results(args, base)
+        except RecursionError as error:
+            raise self._endless_read(error) from error
         compiler_seed_key = (
             ()
             if compiler_seed_results is None or not compiler_seed_results
@@ -3516,19 +3787,23 @@ class Kernel(Generic[_R]):
                 ) from error
 
         if cache_tag is None:
-            for case_index, normalized_args in enumerate(normalized_arg_sets):
-                if any(
-                    annotation is not ConstExpr
-                    and _has_unspecialized_numeric_value(value)
-                    for value, annotation in zip(
-                        normalized_args, self._annotations, strict=True
-                    )
-                ):
-                    raise exc.InvalidAPIUsage(
-                        "autotune_multi requires cache_tag when an argument set "
-                        "contains a runtime numeric value; "
-                        f"arg_sets[{case_index}] does"
-                    )
+            # This walk of the arguments comes ahead of their bind.
+            try:
+                for case_index, normalized_args in enumerate(normalized_arg_sets):
+                    if any(
+                        annotation is not ConstExpr
+                        and _has_unspecialized_numeric_value(value)
+                        for value, annotation in zip(
+                            normalized_args, self._annotations, strict=True
+                        )
+                    ):
+                        raise exc.InvalidAPIUsage(
+                            "autotune_multi requires cache_tag when an argument "
+                            "set contains a runtime numeric value; "
+                            f"arg_sets[{case_index}] does"
+                        )
+            except RecursionError as error:
+                raise self._endless_read(error) from error
 
         cases: list[tuple[BoundKernel[_R], tuple[object, ...]]] = []
         case_keys: list[tuple[object, ...]] = []
@@ -3541,8 +3816,11 @@ class Kernel(Generic[_R]):
                     "autotune_multi requires each argument set to have a device "
                     f"discoverable by normal kernel binding; arg_sets[{case_index}] did not"
                 ) from error
-            signature = self._base_specialization_key(normalized_args)
-            case_key = self._get_bound_kernel_cache_key(normalized_args, signature)
+            try:
+                signature = self._base_specialization_key(normalized_args)
+                case_key = self._get_bound_kernel_cache_key(normalized_args, signature)
+            except RecursionError as error:
+                raise self._endless_read(error) from error
             cases.append((bound_kernel, normalized_args))
             if bound_kernel.env.requires_fresh_binding:
                 # Snapshot compatibility before code generation mutates any
@@ -3767,12 +4045,21 @@ class Kernel(Generic[_R]):
                 # exact key without allocating guard metadata on every launch.
                 specialization_generation = self._specialization_generation
                 dist_initialized = dist.is_initialized()
-                is_distributed = self._compute_is_distributed(
-                    args, dist_initialized=dist_initialized
-                )
-                fast_key = self._fast_dispatch_key(args, is_distributed=is_distributed)
+                try:
+                    is_distributed = self._compute_is_distributed(
+                        args, dist_initialized=dist_initialized
+                    )
+                    fast_key = self._fast_dispatch_key(
+                        args, is_distributed=is_distributed
+                    )
+                    # The lookup hashes the key and compares it with the keys
+                    # of earlier calls, by the ``==`` of a constexpr's value.
+                    bound = (
+                        None if fast_key is None else self._dispatch_cache.get(fast_key)
+                    )
+                except RecursionError as error:
+                    raise self._endless_read(error) from error
                 if fast_key is not None:
-                    bound = self._dispatch_cache.get(fast_key)
                     if bound is not None and bound._run is not None:
                         run = bound._run
                         if is_compiling:
@@ -3794,7 +4081,10 @@ class Kernel(Generic[_R]):
                 fast_entry = self._fast_dispatch_key_and_guards(args)
             if fast_entry is not None:
                 fast_key = fast_entry.key
-                bound = self._dispatch_cache.get(fast_key)
+                try:
+                    bound = self._dispatch_cache.get(fast_key)
+                except RecursionError as error:
+                    raise self._endless_read(error) from error
                 if bound is not None and bound._run is not None:
                     run = bound._run
                     if is_compiling:
@@ -3804,10 +4094,11 @@ class Kernel(Generic[_R]):
                     # path state while the mapping is still current; the same
                     # lock protects specialization-driven invalidation.
                     with self._bind_lock:
-                        if (
-                            self._dispatch_cache.get(fast_key) is bound
-                            and bound._run is run
-                        ):
+                        try:
+                            current = self._dispatch_cache.get(fast_key) is bound
+                        except RecursionError as error:
+                            raise self._endless_read(error) from error
+                        if current and bound._run is run:
                             entry = self._prepare_dispatch_entry(
                                 args,
                                 bound,
@@ -3850,7 +4141,16 @@ class Kernel(Generic[_R]):
             # one atomic update with respect to discovery and reset.
             with self._bind_lock:
                 if self._has_specialization_extras:
-                    bound = self._bind(args)
+                    try:
+                        bound = self._bind(args)
+                    except _EndlessArgumentError as error:
+                        # As for the store below: the refusal of a read
+                        # that does not end publishes nothing and adds
+                        # no failure after the run.  (Not the error of the
+                        # application's ``key=`` function.)
+                        if getattr(error, _KEY_FUNCTION_ERROR, False):
+                            raise
+                        return result
                 if bound._run is not None:
                     entry = self._prepare_dispatch_entry(
                         args,
@@ -3858,7 +4158,14 @@ class Kernel(Generic[_R]):
                         fast_entry,
                     )
                     if entry is not None:
-                        self._dispatch_cache[fast_key] = bound
+                        try:
+                            self._dispatch_cache[fast_key] = bound
+                        except RecursionError:
+                            # The kernel has run, and publication is
+                            # optional: a key whose store among the keys
+                            # of earlier calls does not end is not
+                            # published, and the next call binds.
+                            return result
                         self._prepared_call = entry[0]
                         if entry[1]:
                             bound._dispatch_generation = (
@@ -3981,23 +4288,31 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         self._direct_prepared_call: _PreparedCall | None = None
         self._cache_managed = cache_managed
         self._pending_runtime_specialization_keys: set[str] = set()
-        self._has_input_fragment_aliases = _input_fragment_aliases(args) is not None
-        if is_distributed is None:
-            dist_initialized = dist.is_initialized()
-            is_distributed = kernel._compute_is_distributed(
-                args, dist_initialized=dist_initialized
+        # The construction reads ``args`` in three places ahead of the
+        # compile: here, for the index widths and the device below, and inside
+        # the environment.  (The backend's ``on_bind`` between them may trace
+        # the kernel: a compile already.)  After the compile it looks the key
+        # up, inside a fourth one.
+        try:
+            self._has_input_fragment_aliases = _input_fragment_aliases(args) is not None
+            if is_distributed is None:
+                dist_initialized = dist.is_initialized()
+                is_distributed = kernel._compute_is_distributed(
+                    args, dist_initialized=dist_initialized
+                )
+            # Base specialization key from the REAL args (the same key bind() uses to
+            # distinguish BoundKernels).  Reused in compile_config as the PyCodeCache
+            # ``extra`` discriminator for backends that cache shape-specific module state
+            # (Backend.requires_shape_specialized_module).  Must be computed on the real
+            # args: fake_args turn scalar int/float/bool into SymInt/SymFloat/SymBool,
+            # which the specialization extractors reject.
+            self._base_spec_key = (
+                kernel._base_specialization_key(args, is_distributed=is_distributed)
+                if base_spec_key is None
+                else base_spec_key
             )
-        # Base specialization key from the REAL args (the same key bind() uses to
-        # distinguish BoundKernels).  Reused in compile_config as the PyCodeCache
-        # ``extra`` discriminator for backends that cache shape-specific module state
-        # (Backend.requires_shape_specialized_module).  Must be computed on the real
-        # args: fake_args turn scalar int/float/bool into SymInt/SymFloat/SymBool,
-        # which the specialization extractors reject.
-        self._base_spec_key = (
-            kernel._base_specialization_key(args, is_distributed=is_distributed)
-            if base_spec_key is None
-            else base_spec_key
-        )
+        except RecursionError as error:
+            raise kernel._endless_read(error) from error
         self._run: Callable[..., _R] | None = None
         self._config: Config | None = None
         self._compiler_seed_specialization_extractors: tuple[
@@ -4070,14 +4385,19 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # specialization cache key and CompileEnvironment gating; that keeps a
         # symmetric-memory call from ever aliasing a non-distributed compiled
         # kernel of the same shape. See GitHub issue #3024.
-        index_dtype, wide_empty_grid = _resolve_index_widths(self.kernel.settings, args)
-        self._env = CompileEnvironment(
-            _canonicalize_argument_device(_find_device(args)),
-            self.kernel.settings,
-            index_dtype=index_dtype,
-            wide_empty_grid=wide_empty_grid,
-            is_distributed=is_distributed,
-        )
+        try:
+            index_dtype, wide_empty_grid = _resolve_index_widths(
+                self.kernel.settings, args
+            )
+            self._env = CompileEnvironment(
+                _canonicalize_argument_device(_find_device(args)),
+                self.kernel.settings,
+                index_dtype=index_dtype,
+                wide_empty_grid=wide_empty_grid,
+                is_distributed=is_distributed,
+            )
+        except RecursionError as error:
+            raise kernel._endless_read(error) from error
         # The original AOT bundler cannot preserve every backend schedule.
         # Carry this binding's actual deployment format into its search surface.
         self._env.config_spec.unversioned_aot_bundle = (
@@ -4103,47 +4423,52 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         self._env.backend.on_bind(self, args, rewrite_ast=rewrite_ast)
 
         with self.env:
-            self._env.process_group_name = _find_process_group_name(
-                kernel.fn, args, is_distributed
-            )
-            assert len(args) == len(self.kernel.signature.parameters)
-            self.fake_args: list[object] = []
-            constexpr_args = {}
-            for name, arg, annotation in zip(
-                self.kernel.signature.parameters,
-                args,
-                self.kernel._annotations,
-                strict=False,
-            ):
-                if isinstance(arg, ConstExpr):
-                    assert not isinstance(arg.value, torch.Tensor), (
-                        "ConstExpr cannot be a tensor"
-                    )
-                    self.fake_args.append(arg.value)
-                    constexpr_args[name] = arg.value
-                elif annotation is ConstExpr:
-                    assert not isinstance(arg, torch.Tensor), (
-                        "ConstExpr cannot be a tensor"
-                    )
-                    self.fake_args.append(arg)
-                    constexpr_args[name] = arg
-                else:
-                    self.fake_args.append(self.env.to_fake(arg, ArgumentOrigin(name)))
-
-            # Merge where the kernel also keys by overlap; its backend may
-            # since have changed (``Kernel._keys_storage_aliases``).
-            if (
-                self.kernel._keys_storage_aliases
-                and self._env.backend.orders_overlapping_inputs
-            ):
-                self._env.input_storage_aliases = _input_storage_aliases(
-                    args, self.fake_args
+            try:
+                self._env.process_group_name = _find_process_group_name(
+                    kernel.fn, args, is_distributed
                 )
+                assert len(args) == len(self.kernel.signature.parameters)
+                self.fake_args: list[object] = []
+                constexpr_args = {}
+                for name, arg, annotation in zip(
+                    self.kernel.signature.parameters,
+                    args,
+                    self.kernel._annotations,
+                    strict=False,
+                ):
+                    if isinstance(arg, ConstExpr):
+                        assert not isinstance(arg.value, torch.Tensor), (
+                            "ConstExpr cannot be a tensor"
+                        )
+                        self.fake_args.append(arg.value)
+                        constexpr_args[name] = arg.value
+                    elif annotation is ConstExpr:
+                        assert not isinstance(arg, torch.Tensor), (
+                            "ConstExpr cannot be a tensor"
+                        )
+                        self.fake_args.append(arg)
+                        constexpr_args[name] = arg
+                    else:
+                        self.fake_args.append(
+                            self.env.to_fake(arg, ArgumentOrigin(name))
+                        )
 
-            self._apply_mark_static(args)
-            runtime_args = dict(
-                zip(self.kernel.signature.parameters, args, strict=False)
-            )
+                # Merge where the kernel also keys by overlap; its backend may
+                # since have changed (``Kernel._keys_storage_aliases``).
+                if (
+                    self.kernel._keys_storage_aliases
+                    and self._env.backend.orders_overlapping_inputs
+                ):
+                    self._env.input_storage_aliases = _input_storage_aliases(
+                        args, self.fake_args
+                    )
+
+                self._apply_mark_static(args)
+                runtime_args = dict(
+                    zip(self.kernel.signature.parameters, args, strict=False)
+                )
+            except RecursionError as error:
+                raise kernel._endless_read(error) from error
 
             with (
                 maybe_skip_dtype_check_in_meta_registrations(),
@@ -4170,18 +4495,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 )
 
                 if self._cache_managed:
-                    if any(
-                        isinstance(extractor, _RuntimeInputSpecializationExtractor)
-                        and extractor.specialization is not None
-                        and extractor.specialization.retains_input_identity
-                        for extractor in self.kernel._specialize_extra.get(
-                            self._base_spec_key, ()
+                    # The lookups of the key: its first ones where the bound
+                    # kernel is built by hand and not by ``Kernel.bind``.
+                    try:
+                        if any(
+                            isinstance(extractor, _RuntimeInputSpecializationExtractor)
+                            and extractor.specialization is not None
+                            and extractor.specialization.retains_input_identity
+                            for extractor in self.kernel._specialize_extra.get(
+                                self._base_spec_key, ()
+                            )
+                        ):
+                            self.env.has_opaque_fragment_inputs = True
+                        extensions = self.kernel._runtime_specialization_extensions(
+                            self._base_spec_key, self.env.runtime_input_specializations
                         )
-                    ):
-                        self.env.has_opaque_fragment_inputs = True
-                    extensions = self.kernel._runtime_specialization_extensions(
-                        self._base_spec_key, self.env.runtime_input_specializations
-                    )
+                    except RecursionError as error:
+                        raise kernel._endless_read(error) from error
                     if extensions is None:
                         # A changed classifier or anchor cannot be merged merely
                         # because its source-site key happens to match.
@@ -4589,7 +4919,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         ``static_shapes=False`` that state holds the sizes the parent's own
         renders have specialized so far, so ``code`` can differ from what
         this process generates for ``config`` at another time
-        (``KNOWN_GAPS.md``, to-code-specializes-sizes-for-later-configs). See
+        (``KNOWN_GAPS.md``, to-code-specializes-sizes-for-later-configs and
+        render-history-changes-source). See
         :mod:`helion.autotuner.render_pool`.
         """
         normalized = self._normalized_config_copy(self._normalize_config(config))
@@ -4664,13 +4995,17 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             # specific state (Backend.requires_shape_specialized_module -- e.g. Pallas
             # output-meta descriptors proved fixed by the input specialization),
             # that shared module returns the first shape's cached output extent for
-            # both. Fold the specialization key into
-            # the PyCodeCache key (via ``extra``, leaving the source untouched) so each
-            # specialization gets its own module.  Reusing the same key that
-            # distinguishes BoundKernels (``self._base_spec_key``, computed from the
-            # real args in __init__) guarantees distinct BoundKernel => distinct module
-            # and already covers shape/dtype/stride recursively through nested
-            # container args.
+            # both. Fold the text of the specialization key into the PyCodeCache key
+            # (via ``extra``, leaving the source untouched) so that two shapes do not
+            # share a module: the key that distinguishes BoundKernels
+            # (``self._base_spec_key``, computed from the real args in __init__)
+            # covers shape/dtype/stride recursively through nested container args.
+            # The text is no name of the BoundKernel: two unequal keys can print
+            # alike (identity-keyed defaults whose values print alike; defaults that
+            # differ by a set's iteration order or by which of two equal holders a
+            # place comes back to, ``_default_text``).  Kernels whose code differs are
+            # kept apart by the generated source, which is part of the same
+            # PyCodeCache key.
             cache_extra = ""
             if (
                 self.settings.static_shapes
@@ -4739,6 +5074,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         generated for calls that hold fewer facts than the binding's own
         launches (an Inductor render, ``inductor_call_facts``) keys by those
         facts: a config tuned for one set of calls may be refused for another.
+        Non-default math codegen settings (``fast_math``, ``fp_contraction``,
+        ``dot_precision``) also alter the generated instructions and optimal
+        schedule for the same kernel source and arguments, so they are folded
+        into the key when set away from their static defaults.
         """
         policy = self.kernel.cute_structural_policy
         key = "" if policy is None else f"cute_structural_policy:{policy.identity()}"
@@ -4749,6 +5088,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 f"call_facts:{env.input_alignment_limit}:"
                 f"{env.dispatch_guards_enforced}:{strides}"
             )
+        settings = env.settings
+        math_parts: list[str] = []
+        if settings.fast_math:
+            math_parts.append("fast_math=1")
+        if not settings.fp_contraction:
+            math_parts.append("fp_contraction=0")
+        mapped_dot = env.backend.map_dot_precision(settings.dot_precision)
+        ref_dot = (
+            default_dot_precision(settings.backend, device=env.device)
+            if env.device.type == "cuda"
+            else settings._host_default_dot_precision
+        )
+        default_dot = env.backend.map_dot_precision(ref_dot)
+        if mapped_dot != default_dot:
+            math_parts.append(f"dot_precision={mapped_dot}")
+        if math_parts:
+            key += f"math_settings:{','.join(math_parts)}"
         return key
 
     def supports_subprocess_benchmark(self) -> bool:
@@ -5494,7 +5850,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
     def _publish_guarded_input_facts(self) -> None:
         """Extend the dispatch schema with guard facts it does not check yet."""
-        if self._cache_managed:
+        if self._cache_managed and not in_render_worker():
             self.kernel._publish_guard_facts(self, self._guarded_input_facts())
 
     def _guarded_input_facts(
@@ -5676,7 +6032,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         one that the signature keys already is checked against the key of
         the binding (``Kernel._key_holds_for_generated_code``).
         """
-        if not descriptors:
+        if not descriptors or in_render_worker():
             return
         signature = self._base_spec_key
         # Serialize descriptor discovery with schema extension so concurrent
@@ -5982,32 +6338,35 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             return self._run(*args)
 
         if self._cache_managed and self._compiler_seed_specialization_extractors:
-            device_results: tuple[Hashable | None, ...] | None = None
-            new_compiler_seed_device = False
-            if self._compiler_seed_device_resolver is not None:
-                device = self._compiler_seed_device_resolver(args)
-                device_results = self._compiler_seed_device_results.get(device)
-                if device_results is None:
-                    new_compiler_seed_device = True
-                    device_results = tuple(
-                        (
-                            None
-                            if extractor.fact == "input_tensor_metadata"
-                            else extractor.for_device(device)
+            try:
+                device_results: tuple[Hashable | None, ...] | None = None
+                new_compiler_seed_device = False
+                if self._compiler_seed_device_resolver is not None:
+                    device = self._compiler_seed_device_resolver(args)
+                    device_results = self._compiler_seed_device_results.get(device)
+                    if device_results is None:
+                        new_compiler_seed_device = True
+                        device_results = tuple(
+                            (
+                                None
+                                if extractor.fact == "input_tensor_metadata"
+                                else extractor.for_device(device)
+                            )
+                            for extractor in self._compiler_seed_specialization_extractors
                         )
-                        for extractor in self._compiler_seed_specialization_extractors
+                        self._compiler_seed_device_results[device] = device_results
+                compiler_seed_results = tuple(
+                    (
+                        extractor(args)
+                        if extractor.fact == "input_tensor_metadata"
+                        else cast("tuple[Hashable | None, ...]", device_results)[index]
                     )
-                    self._compiler_seed_device_results[device] = device_results
-            compiler_seed_results = tuple(
-                (
-                    extractor(args)
-                    if extractor.fact == "input_tensor_metadata"
-                    else cast("tuple[Hashable | None, ...]", device_results)[index]
+                    for index, extractor in enumerate(
+                        self._compiler_seed_specialization_extractors
+                    )
                 )
-                for index, extractor in enumerate(
-                    self._compiler_seed_specialization_extractors
-                )
-            )
+            except RecursionError as error:
+                raise self.kernel._endless_read(error) from error
             if (
                 new_compiler_seed_device
                 or compiler_seed_results != self._compiler_seed_specialization_results
@@ -6501,31 +6860,76 @@ def _function_key(
     are never lifted) and its cells key by value too. Module globals the
     function reads are not part of the key: like the kernel's own globals
     they are read from the module when the kernel runs and specialized once,
-    on the first call's values."""
+    on the first call's values.
+
+    A Helion API function (one that ``helion.language``'s ``api`` decorator
+    made: ``is_api_func_itself``, which a user's wrapper that carries its
+    attributes does not pass) that is the argument itself, or an element of
+    an argument, keys by itself: it is the same object for every kernel and
+    holds no state of the user's, and its decorator's cells hold the
+    function itself. An argument has no key and is refused by name
+    (``_FunctionWalk``) when the walk of its cells and defaults comes back
+    to a function read the same way, or meets an API function. A function
+    that a holder below a default holds is not read here and refuses
+    nothing (``_held_node``): there the API function keys by itself, and a
+    function met again is named and not read a second time."""
     cells = obj.__closure__ or ()
     defaults = obj.__defaults__ or ()
     kwdefaults = obj.__kwdefaults__ or {}
     if not cells and not defaults and not kwdefaults:
         return obj.__code__
-    closure_keys = []
-    for cell in cells:
-        filled, contents = _read_cell(cell)
-        closure_keys.append(
-            (_constant_key(fn, contents) if baked else fn._specialization_key(contents))
-            if filled
-            else (types.CellType,)
+    walk = _function_walk.full
+    met = None
+    if is_api_func_itself(obj):
+        if not walk:
+            # The argument itself: one object for every kernel, as a builtin
+            # is.  Its cells are the decorator's, the function itself among
+            # them, and none is the user's: it is not walked.
+            return obj
+        met = (
+            f"meets the Helion API function {obj.__qualname__!r}, which has a "
+            "key only where it is itself an argument"
         )
-    closures = tuple(closure_keys)
-    return (
-        obj.__code__,
-        closures,
-        tuple(_constant_key(fn, value) for value in defaults),
-        tuple(
-            sorted(
-                (name, _constant_key(fn, value)) for name, value in kwdefaults.items()
+    elif (obj, baked) in walk:
+        met = f"comes back to {obj.__qualname__!r}, a function that reaches itself"
+    if met is not None:
+        raise TypeError(
+            f"unsupported function argument {walk[0][0].__qualname__!r}: the "
+            f"walk of its closure cells and defaults {met}, and the "
+            "specialization key does not read such a function: what the "
+            "kernel bakes of the argument could change and keep the kernel "
+            "compiled for it. Reach that function through a module global "
+            "and not through a closure cell or a default, or pass what it "
+            "needs as arguments of the kernel."
+        )
+    walk.append((obj, baked))
+    try:
+        closure_keys = []
+        for cell in cells:
+            filled, contents = _read_cell(cell)
+            closure_keys.append(
+                (
+                    _constant_key(fn, contents)
+                    if baked
+                    else fn._specialization_key(contents)
+                )
+                if filled
+                else (types.CellType,)
             )
-        ),
-    )
+        closures = tuple(closure_keys)
+        return (
+            obj.__code__,
+            closures,
+            tuple(_constant_key(fn, value) for value in defaults),
+            tuple(
+                sorted(
+                    (name, _constant_key(fn, value))
+                    for name, value in kwdefaults.items()
+                )
+            ),
+        )
+    finally:
+        walk.pop()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6625,7 +7029,264 @@ class _IdentityKey:
         return type(other) is _IdentityKey and other.value is self.value
 
     def __repr__(self) -> str:
-        return f"_IdentityKey({self.value!r})"
+        # The object as it prints, as before: the autotune cache hashes this
+        # text for its file name, and a warm start matches it with the text
+        # that another process stored. A holder prints its type alone: what
+        # it holds stands beside this key, each part once, where the
+        # holder's own repr prints a shared part at every place it has (it
+        # does not end for holders that share their items 60 levels deep)
+        # and reads every field of a dataclass, also one that was never
+        # assigned. Where the repr of any other object raises: its type
+        # and identity.
+        value = self.value
+        try:
+            if _holder_items(value) is not None:
+                return f"_IdentityKey({type(value).__qualname__})"
+            text = repr(value)
+        except Exception:
+            text = f"{type(value).__qualname__} at {id(value):#x}"
+        return f"_IdentityKey({text})"
+
+
+class _EqualityKey:
+    """Stand-in for a baked-in value that keys by its own equality: equal to
+    a key of an equal value of the same type. What a cache does with a key
+    runs no method of the value that can stop a call: the hash is taken
+    once, where the key is made and its error is the maker's to judge; an
+    equality that raises is no equality; and the repr, which the autotune
+    cache hashes to name its file, is the pair of the type and the value as
+    it prints, with the type's name and the id where the value's own repr
+    raises."""
+
+    __slots__ = ("_hash", "value")
+
+    def __init__(self, value: Hashable) -> None:
+        self.value = value
+        self._hash = hash((type(value), value))
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not _EqualityKey:
+            return False
+        if other.value is self.value:
+            return True
+        if type(other.value) is not type(self.value):
+            return False
+        try:
+            return bool(other.value == self.value)
+        except Exception:
+            return False
+
+    def __repr__(self) -> str:
+        try:
+            text = repr(self.value)
+        except Exception:
+            text = f"{type(self.value).__qualname__} at {id(self.value):#x}"
+        return f"({type(self.value)!r}, {text})"
+
+
+@dataclasses.dataclass(frozen=True)
+class _SeenKey:
+    # In the key of what a default holds: a holder or a function that the
+    # read met before, named by how many it had read ahead of it (the same
+    # count on every call for the same objects).  One that holds itself and
+    # one that two places share are each read once.  Two keys compare that
+    # count alone.  The text of a default does not print it
+    # (``_default_text``) and takes the other two: ``held`` gets the node of
+    # what this comes back to once that is read, and ``up`` says how many
+    # holders and functions above this place that one stands where the read
+    # was still inside it (0 where it had been read).
+    index: int
+    held: list[Hashable] = dataclasses.field(compare=False, repr=False)
+    up: int = dataclasses.field(compare=False, repr=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class _WalkKey:
+    # In the key of what a default holds: a function whose cells are being
+    # read above that read, named by its place in the walk.
+    index: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _SetItemsKey:
+    # In the key of what a default holds: the nodes of a set's items in the
+    # order the set gives them, which is the order a trace reads.  Strings
+    # hash anew in each process, so that order is one process's, and so is
+    # which of two items that share a holder has its node.  The AOT cache,
+    # whose key outlives the process, writes no node (``_DefaultNode``).
+    nodes: tuple[Hashable, ...]
+
+
+# What ``_default_text`` does not print through ``repr``.
+_PRINTED_APART = (tuple, _SeenKey, _SetItemsKey)
+
+
+class _DefaultNode(tuple[Hashable, ...]):
+    """Node of a default that holds something (``_held_node``): the tuple of
+    its own key and the nodes of what it holds, which is what the caches of
+    the process compare, hash and print. The AOT cache, whose key outlives
+    the process, writes the own key alone (``_serialize_value``): what it
+    wrote for such a default before, or refused to write."""
+
+    __slots__ = ()
+
+
+class _ReadOrderNode(_DefaultNode):
+    """The node of a default that holds a set or comes back to something
+    that it holds (``_SeenKey``): such a node follows the order of the
+    read, and its text does not (``_default_text``)."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return _default_text(self)
+
+
+def _default_text(root: tuple[Hashable, ...]) -> str:
+    """Text of the node of a default, which names the autotune cache's file
+    and is matched with the text that another process stored (a warm
+    start), and names a compiled module in the process. The node follows
+    the read: a set's items stand in the order the set gave them, and a
+    holder that two places share has its node where the read met it first
+    and a count elsewhere. Strings hash anew in each process, so that
+    order is one process's, and the default's own repr, which was the text
+    before, did not always show it (a field with ``repr=False``; items
+    that print alike). So the text has neither the order nor the count:
+
+    - A set's items print sorted by their text.
+    - A holder or a function that something comes back to (``_SeenKey``)
+      prints at each of its places, the first one too, as its own key or
+      code object and a digest of its text; that text stands once behind
+      the default's nodes, under the same digest. The digest is of the
+      text as a warm start matches it (``_normalize_spec_key_str``), so two
+      such texts that differ by a code object alone have one digest: the
+      second of them is numbered, at its places and behind the nodes, in
+      the order in which the print meets them.
+    - One that the read was still inside (it holds itself) prints how many
+      holders and functions up it stands.
+
+    Left to the read's order, so one process's where the default's own
+    repr did not show a set: which of two texts with one digest is
+    numbered, where two items of a set hold them; holders that hold each
+    other through two items of a set; and a holder that one item of a set
+    holds ``_HELD_DEPTH`` deep and another one above that.
+
+    A default that holds no set and nothing twice does not come here: its
+    node prints as the tuple that it is (``_DefaultNode``). Every holder's
+    text is made once, however many places share it, in a loop that does
+    not recurse: the text of holders that share their items 60 levels deep
+    has 61 short parts, where the holders' own repr has two to the power
+    of 60."""
+    # The nodes that something comes back to, by id (the node of each
+    # holder and function is a tuple of its own), to what each prints at
+    # its places once its text is made.
+    shared: dict[int, list[str]] = {}
+    pending: list[object] = [root]
+    while pending:
+        item = pending.pop()
+        kind = type(item)
+        if kind is _SeenKey:
+            seen = cast("_SeenKey", item)
+            if not seen.up:
+                shared.setdefault(id(seen.held[0]), [])
+        elif kind is _SetItemsKey:
+            pending.extend(cast("_SetItemsKey", item).nodes)
+        elif kind is tuple or kind is _ReadOrderNode:
+            pending.extend(cast("tuple[Hashable, ...]", item))
+    # The texts of the shared ones by their digest, in the order met.
+    behind: dict[str, list[str]] = {}
+    # What the print is inside, outermost first: what the text is of (a
+    # tuple: None; a set's items; a shared node: where its places' text is
+    # put), the parts, and the parts' texts.
+    inside: list[tuple[object, tuple[Hashable, ...], list[str]]] = [(None, root, [])]
+    text = ""
+    while inside:
+        about, parts, texts = inside[-1]
+        index, count = len(texts), len(parts)
+        while index < count:
+            part = parts[index]
+            kind = type(part)
+            if kind is _SetItemsKey:
+                inside.append((part, cast("_SetItemsKey", part).nodes, []))
+                break
+            if kind is _SeenKey and cast("_SeenKey", part).up:
+                texts.append(f"_SeenKey({cast('_SeenKey', part).up} up)")
+            elif kind is tuple or kind is _SeenKey:
+                node = cast(
+                    "tuple[Hashable, ...]",
+                    cast("_SeenKey", part).held[0] if kind is _SeenKey else part,
+                )
+                places = shared.get(id(node))
+                if places:
+                    texts.append(places[0])
+                elif places is None and not any(
+                    type(item) in _PRINTED_APART for item in node
+                ):
+                    # A leaf's key: the tuple as it prints.
+                    texts.append(repr(node))
+                else:
+                    # Its text first; a shared one's places then print.
+                    inside.append((places, node, []))
+                    break
+            else:
+                texts.append(repr(part))
+            index += 1
+        else:
+            inside.pop()
+            if type(about) is _SetItemsKey:
+                texts.sort(key=lambda item: (_normalize_spec_key_str(item), item))
+            text = f"({', '.join(texts)}{',' if count == 1 else ''})"
+            if type(about) is _SetItemsKey:
+                text = f"_SetItemsKey(nodes={text})"
+            elif about is not None:
+                digest = hashlib.sha256(
+                    _normalize_spec_key_str(text).encode("utf-8", "backslashreplace")
+                ).hexdigest()[:12]
+                alike = behind.setdefault(digest, [])
+                if text not in alike:
+                    alike.append(text)
+                if at := alike.index(text):
+                    digest = f"{digest}.{at}"
+                text = f"_SeenKey({parts[0]!r} #{digest})"
+                cast("list[str]", about).append(text)
+            if inside:
+                inside[-1][2].append(text)
+    if behind:
+        full = sorted(
+            f"#{digest}.{at}={body}" if at else f"#{digest}={body}"
+            for digest, alike in behind.items()
+            for at, body in enumerate(alike)
+        )
+        text = f"{text[:-1]}, ({', '.join(full)}{',' if len(full) == 1 else ''}))"
+    return text
+
+
+# A holder or a function that the read of a default has entered: how many
+# it had entered before, the object, where its node is put once it is read,
+# and how many the read was inside when it entered.
+_Met = tuple[int, object, list[Hashable], int]
+
+# One that the read is inside: what finishes its node, its parts, the
+# parts' nodes, and where its node is put.
+_Inside = tuple[tuple[object, object], list[object], list[Hashable], list[Hashable]]
+
+# How many holders and functions below one another the read of a default
+# enters: one nested deeper has its identity (``_held_node``).  The key is
+# as nested as what was read, and a cache compares and prints a key by
+# recursion, so the read ends at a number, the same one wherever the key
+# is asked.  No default that a program writes comes near it.
+_HELD_DEPTH = 100
+
+# What ``_held_enter`` returns for a holder or a function that it has opened.
+_OPENED: Hashable = object()
+
+# Exact types whose values hold nothing (``_container_items``).
+_ATOM_TYPES = frozenset(
+    (int, float, bool, complex, str, bytes, type(None), torch.Tensor)
+)
 
 
 def _constant_key(fn: Kernel, value: object) -> Hashable:
@@ -6638,29 +7299,377 @@ def _constant_key(fn: Kernel, value: object) -> Hashable:
     by identity (a tensor or a container holding one, an unhashable
     object).
 
-    Built-in float defaults retain their binary value, including signed zero,
-    through nested built-in containers. For other value-keyed types equality
-    is Python's: a frozenset, namedtuple or frozen dataclass
-    holding ``1``, ``1.0`` or ``True`` (or ``0.0`` and ``-0.0``) shares one
-    specialization although the baked constant differs (``1.0`` casts an
-    int32 input through float32), the same merge a constexpr argument
-    holding that container makes. Only a default that is itself a function
-    is read through ``_function_key``: a function inside a container
-    default keys by identity with the container, so its cells are not
-    re-read (a ``nonlocal`` rebind reuses the old kernel) and a lambda
-    rebuilt per call inside a tuple is a new specialization each call."""
+    A value keyed by equality or identity keeps that key, so a container
+    built again is the specialization it was (a lambda rebuilt per call
+    inside a tuple is a new one each call). Where the value is a holder
+    (``_container_items``: a container, a dataclass, a bound method, a
+    ``functools.partial``) its key is a node: that key, and the nodes of
+    what it holds in the order the trace reads it (``_held_node``). The
+    holder's own key did not say that a cell of a function in it was
+    rebound, that an item was replaced in place, or that an item is ``1.0``
+    and not ``1`` or ``True``, and the call kept the old kernel. A buffer
+    that can change in place (``_buffer_digest``) has its identity and
+    a digest of its bytes.
+
+    The hash of the value is asked once, as before, and what it raises is
+    raised, as before: a default that had no key has none. A ``TypeError``
+    (unhashable) leaves the value its identity, as before. No other error
+    of the hash becomes an identity, since an identity is sound only for
+    what the key reads beside it: a holder with a field that was never
+    assigned raises ``AttributeError``, one that holds itself
+    ``RecursionError``, a writable ``memoryview`` ``ValueError``. The walk
+    for tensors raises what it raised as well. (A ``RecursionError`` of
+    either leaves the specialization key as its refusal of the argument
+    by name: ``_endless_argument_error``.)
+
+    Built-in float defaults retain their binary value, including signed
+    zero, through nested built-in containers and through the nodes of a
+    holder. Not read (``KNOWN_GAPS.md``): an attribute of an instance, of a
+    class or of a function; the order of a dict that the constexpr rules
+    key; the elements of a NumPy array that holds no object and the items
+    of a ``memoryview``; what lies more than ``_HELD_DEPTH`` holders and
+    functions deep."""
     if type(value) is types.FunctionType:
         return cast("Hashable", _function_key(fn, value, baked=True))
     nested = _nested_fast_dispatch_key(value, specialize_numeric=True)
     if nested is not None:
         return nested[0]
+    if (contents := _buffer_digest(value)) is not None:
+        return _IdentityKey(value), contents
+    # The value's own key, by its hash as before.
+    key: Hashable = _IdentityKey(value)
     try:
-        hash(value)
+        equal = _EqualityKey(cast("Hashable", value))
     except TypeError:
+        # Unhashable: its identity.
+        pass
+    else:
+        # A tensor inside: its ``==`` is not a bool.
+        if not _contains_tensor(value, set()):
+            key = equal
+    items = _container_items(value)
+    if not items:
+        return key
+    # What the value holds, beside that key.
+    return _held_node(value, key, items)
+
+
+def _held_node(value: object, own: Hashable, items: list[object]) -> Hashable:
+    """Node of a default that holds something: its own key ``own`` (which
+    ``_constant_key`` made from the default's own hash) and the nodes of its
+    ``items`` in the order the trace reads them. An item that is a holder
+    is such a node in turn; a function is its code object with the nodes of
+    what its cells and defaults hold, in the shape ``_function_key`` gives
+    a default that is a function; anything else is a leaf (``_leaf_key``).
+
+    A holder below the default is not asked for a hash or an equality, which
+    no key asked of it before and which can raise or not end: it has its
+    identity where its type is unhashable or compares by identity (a list,
+    a ``functools.partial``), else its type, and its items say the rest.
+    Each holder and each function is read once: one met again is named by
+    how many the read had entered before it (``_SeenKey``), so the key says
+    which one a reference comes back to, and the read ends on a holder that
+    holds itself and is linear where holders are shared. A function whose
+    cells are being read above the read is named by its place in that walk
+    (``_WalkKey``), and a Helion API function keys by itself. Nothing met
+    here refuses the argument (``_FunctionWalk``).
+
+    The read does not recurse: it keeps the holders and functions that it
+    is inside in a list, so it takes the same few frames of the
+    interpreter's stack whatever the default holds, and the key of one
+    default is one key however deep the call stands. It enters
+    ``_HELD_DEPTH`` holders and functions below one another: a holder's
+    items and a function's cells and defaults are one deeper than it. One
+    nested deeper has its identity, and what stands beside it is read."""
+    # The id of each holder and function entered, to how many were entered
+    # before it, the object (kept, so no id passes to another one while the
+    # read lasts), where its node is put, and how many the read was inside.
+    seen: dict[int, _Met] = {}
+    # The holders and functions that the read is inside, outermost first:
+    # for each what finishes its node, its parts, the parts' nodes, and
+    # where its node is put for those that come back to it (``_SeenKey``).
+    inside: list[_Inside] = []
+    # Whether the node follows the read's order: it has a set's items, or
+    # comes back to something (``_ReadOrderNode``).
+    ordered = False
+    node = _held_enter(inside, seen, value, own, items)
+    while inside:
+        about, parts, nodes, held = inside[-1]
+        index, count = len(nodes), len(parts)
+        while index < count:
+            part = parts[index]
+            if type(part) in _ATOM_TYPES:
+                nodes.append(_leaf_key(part))
+            else:
+                node = _held_enter(inside, seen, part, None, None)
+                if node is _OPENED:
+                    # Its parts first; its node then comes after ``nodes``.
+                    break
+                if type(node) is _SeenKey:
+                    ordered = True
+                nodes.append(node)
+            index += 1
+        else:
+            inside.pop()
+            node = _held_finish(about, nodes)
+            if about[1] is True:
+                ordered = True
+            held.append(node)
+            if inside:
+                inside[-1][2].append(node)
+    kind = _ReadOrderNode if ordered else _DefaultNode
+    return kind(cast("tuple[Hashable, ...]", node))
+
+
+def _held_enter(
+    inside: list[_Inside],
+    seen: dict[int, _Met],
+    value: object,
+    own: Hashable | None,
+    items: list[object] | None,
+) -> Hashable:
+    """The node of ``value`` where it holds nothing that is read (a leaf,
+    one met again, one nested too deep); else ``_OPENED``, with the value
+    put on ``inside`` for ``_held_node`` to read its parts."""
+    kind = type(value)
+    if kind in _ATOM_TYPES:
+        return _leaf_key(value)
+    if kind is types.FunctionType:
+        function = cast("types.FunctionType", value)
+        cells = function.__closure__ or ()
+        defaults = function.__defaults__ or ()
+        kwdefaults = function.__kwdefaults__ or {}
+        if not cells and not defaults and not kwdefaults:
+            return function.__code__
+        if is_api_func_itself(function):
+            # One object for every kernel, as a builtin is.
+            return function
+        if (met := seen.get(id(function))) is not None:
+            return _SeenKey(met[0], met[2], 0 if met[2] else len(inside) - met[3])
+        walk = _function_walk.full
+        if (function, True) in walk:
+            return _WalkKey(walk.index((function, True)))
+        if len(inside) >= _HELD_DEPTH:
+            # Nested too deep to read: its identity.
+            return _IdentityKey(function)
+        held: list[Hashable] = []
+        seen[id(function)] = (len(seen), function, held, len(inside))
+        filled: list[bool] = []
+        parts: list[object] = []
+        for cell in cells:
+            has, contents = _read_cell(cell)
+            filled.append(has)
+            if has:
+                parts.append(contents)
+        parts.extend(defaults)
+        names = sorted(kwdefaults)
+        parts.extend(kwdefaults[name] for name in names)
+        shape = (tuple(filled), len(defaults), tuple(names))
+        inside.append(((function.__code__, shape), parts, [], held))
+        return _OPENED
+    if (met := seen.get(id(value))) is not None:
+        return _SeenKey(met[0], met[2], 0 if met[2] else len(inside) - met[3])
+    if items is None:
+        items = _container_items(value)
+    if not items:
+        return _leaf_key(value)
+    if len(inside) >= _HELD_DEPTH:
+        # Nested too deep to read: its identity.
         return _IdentityKey(value)
-    if _contains_tensor(value, set()):
+    held = []
+    seen[id(value)] = (len(seen), value, held, len(inside))
+    if own is None:
+        by_identity = kind.__hash__ is None or kind.__eq__ is object.__eq__
+        own = _IdentityKey(value) if by_identity else kind
+    inside.append(((own, isinstance(value, (set, frozenset))), items, [], held))
+    return _OPENED
+
+
+def _held_finish(about: tuple[object, object], nodes: list[Hashable]) -> Hashable:
+    """The node of a holder or a function from the nodes of its parts."""
+    first, second = about
+    if second is True:
+        return cast("Hashable", first), _SetItemsKey(tuple(nodes))
+    if second is False:
+        return cast("Hashable", first), tuple(nodes)
+    # A function: ``_function_key``'s shape for one that is a default.
+    filled, defaults, names = cast(
+        "tuple[tuple[bool, ...], int, tuple[str, ...]]", second
+    )
+    closures: list[Hashable] = []
+    at = 0
+    for has in filled:
+        if has:
+            closures.append(nodes[at])
+            at += 1
+        else:
+            closures.append((types.CellType,))
+    return (
+        cast("Hashable", first),
+        tuple(closures),
+        tuple(nodes[at : at + defaults]),
+        tuple(zip(names, nodes[at + defaults :], strict=True)),
+    )
+
+
+def _leaf_key(value: object) -> Hashable:
+    """Key of a value that holds nothing, read below a holder: the key a
+    default of its own has (the constexpr rules, a buffer's digest, its
+    equality), and its identity for a tensor, for a ``memoryview`` (its
+    hash reads every byte, or raises) and whatever its ``hash`` raises:
+    no key asked a hash of what an unhashable default holds before."""
+    nested = _nested_fast_dispatch_key(value, specialize_numeric=True)
+    if nested is not None:
+        return nested[0]
+    if (contents := _buffer_digest(value)) is not None:
+        return _IdentityKey(value), contents
+    if isinstance(value, (torch.Tensor, memoryview)):
         return _IdentityKey(value)
-    return (type(value), cast("Hashable", value))
+    try:
+        return _EqualityKey(cast("Hashable", value))
+    except Exception:
+        return _IdentityKey(value)
+
+
+def _buffer_digest(value: object) -> Hashable | None:
+    """The SHA-256 of the bytes of a ``bytearray`` or an ``array.array``, which
+    can change in place; None for any other value, a subclass of the two
+    among them. Its key is its identity and this. The digest is taken
+    through the buffer protocol without a copy: every call reads the whole
+    buffer, and the key holds 32 bytes of it whatever its size."""
+    if type(value) is bytearray:
+        return hashlib.sha256(value).digest()
+    if type(value) is array.array:
+        return value.typecode, hashlib.sha256(value).digest()
+    return None
+
+
+def _container_items(value: object) -> list[object]:
+    """What a holder holds, in the order the trace reads it; empty for a
+    value that is no holder. The items of a tuple, list, set, frozenset or
+    ``collections.deque`` (a set's in its iteration order); the keys and
+    values of a dict or a ``mappingproxy`` (a ``defaultdict``'s factory
+    ahead of them); the maps of a ``collections.ChainMap``; the data of a
+    ``UserList``, ``UserDict`` or ``UserString``; the function, arguments
+    and keywords of a ``functools.partial``; the fields of a dataclass
+    (``_field_value``); the function and the object of a bound method; the
+    shape and the elements of a NumPy array that holds objects (of dtype
+    ``object``, or of records with a field of that dtype), and the fields
+    of one such record.
+
+    The read raises nothing: an unhashable default had a key before this
+    read existed, and keeps one. A subclass of a built-in container is
+    read through the built-in type's own iterator, so no method that the
+    subclass overrides runs, and the read returns the stored objects. A
+    holder whose read raises all the same (the iteration of a mapping of
+    the user's behind a ``mappingproxy``) is not read: it keeps its own
+    key, and what stands beside it is read. No attribute outside those
+    named is read."""
+    try:
+        return _holder_items(value) or []
+    except Exception:
+        return []
+
+
+def _holder_items(value: object) -> list[object] | None:
+    """The items of a holder; None for a value that is no holder."""
+    if isinstance(value, tuple):
+        return list(tuple.__iter__(value))
+    if isinstance(value, list):
+        return list(list.__iter__(value))
+    if isinstance(value, set):
+        return list(set.__iter__(value))
+    if isinstance(value, frozenset):
+        return list(frozenset.__iter__(value))
+    if isinstance(value, collections.deque):
+        return list(collections.deque.__iter__(value))
+    if isinstance(value, dict):
+        if isinstance(value, collections.OrderedDict):
+            pairs = collections.OrderedDict.items(value)
+        else:
+            pairs = dict.items(value)
+        items = [item for pair in pairs for item in pair]
+        if isinstance(value, collections.defaultdict):
+            items.insert(0, value.default_factory)
+        return items
+    if isinstance(value, types.MappingProxyType):
+        return [item for pair in value.items() for item in pair]
+    if isinstance(value, collections.ChainMap):
+        return [value.maps]
+    if isinstance(
+        value, (collections.UserList, collections.UserDict, collections.UserString)
+    ):
+        return [value.data]
+    if isinstance(value, functools.partial):
+        return [value.func, *value.args, value.keywords]
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return [_field_value(value, field.name) for field in dataclasses.fields(value)]
+    if isinstance(value, types.MethodType):
+        return [value.__func__, value.__self__]
+    if isinstance(value, np.ndarray):
+        if np.ndarray.dtype.__get__(value).hasobject:
+            return _object_array_items(value)
+        # No object in it: not read (``KNOWN_GAPS.md``).
+        return None
+    if isinstance(value, np.void):
+        # One record on its own.
+        dtype = np.generic.dtype.__get__(value)
+        if dtype.hasobject:
+            return [str(dtype), *_record_fields(value, dtype)]
+    return None
+
+
+def _object_array_items(value: np.ndarray) -> list[object]:
+    """What a NumPy array that holds objects holds, as a list holds them: its
+    shape, which says which element an index reads, and its elements. An
+    array of records with a field of objects gives its dtype as well, which
+    says which field a name reads, and each record as the tuple of its
+    fields (``_record_fields``)."""
+    dtype = np.ndarray.dtype.__get__(value)
+    shape = np.ndarray.shape.__get__(value)
+    elements = np.ndarray.flat.__get__(value)
+    if dtype.kind == "O":
+        return [shape, *elements]
+    return [shape, str(dtype), *[_record_fields(record, dtype) for record in elements]]
+
+
+def _record_fields(
+    record: np.void | tuple[object, ...], dtype: np.dtype
+) -> tuple[object, ...]:
+    """The fields of a NumPy record of ``dtype`` (the record, or the tuple
+    that ``numpy.void.item`` gives for one inside a record), with every
+    part that NumPy makes anew at each read replaced by a tuple, since such
+    a part has no identity to key by: a record in the record by its own
+    fields, and a field of several items (an array) by its shape and its
+    items, or its bytes where it holds no object. A number, and the object
+    of a field of dtype ``object``, stand as they are."""
+    if isinstance(record, np.void):
+        record = cast("tuple[object, ...]", np.void.item(record))
+    parts: list[object] = []
+    for part, name in zip(record, dtype.names or (), strict=True):
+        field = dtype[name]
+        if field.subdtype is not None:
+            assert isinstance(part, np.ndarray)
+            if field.hasobject:
+                part = tuple(_object_array_items(part))
+            else:
+                part = np.ndarray.shape.__get__(part), np.ndarray.tobytes(part)
+        elif field.names is not None:
+            assert isinstance(part, tuple)
+            part = _record_fields(part, field)
+        parts.append(part)
+    return tuple(parts)
+
+
+def _field_value(value: object, name: str) -> object:
+    """A dataclass field as the key reads it: ``dataclasses.MISSING`` where
+    the read raises, for a field that was never assigned and for one behind
+    a property that raises. The trace's read of such a field raises too,
+    and the other fields are read."""
+    try:
+        return getattr(value, name)
+    except Exception:
+        return dataclasses.MISSING
 
 
 def _contains_tensor(value: object, visited: set[int]) -> bool:

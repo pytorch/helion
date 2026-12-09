@@ -1187,10 +1187,8 @@ def _scalar_tensor_index_ast(
     *,
     direct_index: bool = True,
 ) -> ast.AST:
-    if (isinstance(index_ast, ast.Name) and index_ast.id == "_host_tensor") or (
-        isinstance(index_ast, ast.Call)
-        and isinstance(index_ast.func, ast.Name)
-        and index_ast.func.id == "_host_tensor"
+    if isinstance(index_ast, ast.Name) and state.codegen.is_host_tensor_placeholder(
+        index_ast.id
     ):
         if direct_index and not is_integer_dtype(index.dtype):
             raise exc.InvalidIndexingType(

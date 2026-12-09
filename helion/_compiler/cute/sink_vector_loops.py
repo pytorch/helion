@@ -96,6 +96,7 @@ from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import ast_rename
 from ..compile_environment import CompileEnvironment
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import expand_lane
 from ._ast_pass_utils import exposed_reads
 from ._ast_pass_utils import loop_extent
@@ -1139,6 +1140,8 @@ class _Sinker:
                 return _CONFLICT
             if _is_dtype_ctor(func):
                 return func
+            if func in COMPARISON_CALLS:
+                return "cutlass.Boolean"
             if func.startswith(_DTYPE_PRESERVING_CALLS) and node.args:
                 return self._expr_dtype(node.args[0], definitions, cache, visiting)
             if func in ("max", "min"):

@@ -651,12 +651,15 @@ def allow_cluster_m2_search(
     static_k: int,
     max_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES,
     allow_edge_k_tail_family: bool = False,
+    allow_single_k_tile: bool = False,
     allow_fp8_small_grid: bool = False,
     allow_one_wave_tiles: bool = False,
     one_wave_only: bool = False,
     edge_pair128_only: bool = False,
     whole_k: bool = False,
 ) -> None:
+    if state.has_col_reduction_sink:
+        return
     assert static_k > 0, "static_k is required for cluster_m=2 K-cap checks"
     assert max_k_tiles > 0, "cluster_m=2 max K tiles must be positive"
     assert allow_one_wave_tiles or not one_wave_only
@@ -665,6 +668,7 @@ def allow_cluster_m2_search(
         static_k=static_k,
         max_k_tiles=max_k_tiles,
         allow_edge_k_tail_family=allow_edge_k_tail_family,
+        allow_single_k_tile=allow_single_k_tile,
         allow_fp8_small_grid=allow_fp8_small_grid,
         allow_one_wave_tiles=allow_one_wave_tiles,
         one_wave_only=one_wave_only,
@@ -682,6 +686,7 @@ def _aux_tma_edge_search_enabled(state: CuteTcgen05Config) -> bool:
     return (
         state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
+        and not state.matmul_has_leading_passthrough
         # an operand the producer's ring carries (not only a boolean mask)
         and not facts.exact_aux_mask_only(state)
         and constraints is not None
@@ -710,13 +715,39 @@ def _aux_tma_full_tile_search_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
+def _batched_aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Short-K batched exact-shape aux kernels (e.g. attention scores with
+    K <= 256 and a rank-2 producer-ring aux operand) may use the dedicated
+    producer-warp ``tma`` ring alongside CLC."""
+    constraints = state.cluster_m2_search_constraints
+    extents = state.matmul_compile_time_static_extents
+    k = extents[2] if extents is not None and len(extents) == 3 else None
+    rowvec_facts = state.rowvec_aux_facts
+    return (
+        state.matmul_has_leading_passthrough
+        and state.exact_shape_aux_kernel_detected
+        and state.exact_aux_tma_provable
+        and not facts.exact_aux_mask_only(state)
+        and rowvec_facts is not None
+        and bool(rowvec_facts.producer_ring_aux_itemsizes)
+        and constraints is not None
+        and not constraints.allow_edge_k_tail_family
+        and not constraints.one_wave_only
+        and isinstance(k, int)
+        and 0 < k <= 256
+    )
+
+
 def _aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
-    # The TMA aux producer is admitted on either the edge+K-tail family or
-    # the full-tile cluster_m=2 family. Exact-shape aux tensors use the
-    # aux-TMA producer on both full and partial-output tiles; non-staged
-    # aux operands remain on the direct guarded load path.
-    return _aux_tma_edge_search_enabled(state) or _aux_tma_full_tile_search_enabled(
-        state
+    # The TMA aux producer is admitted on either the edge+K-tail family, the
+    # full-tile cluster_m=2 family, or short-K batched exact-shape aux kernels.
+    # Exact-shape aux tensors use the aux-TMA producer on both full and
+    # partial-output tiles; non-staged aux operands remain on the direct
+    # guarded load path.
+    return (
+        _aux_tma_edge_search_enabled(state)
+        or _aux_tma_full_tile_search_enabled(state)
+        or _batched_aux_tma_search_enabled(state)
     )
 
 
@@ -737,8 +768,12 @@ def split_k_search_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The ``tcgen05_split_k`` values the search, the seeds and the defaults
     offer: ``split_k_admissible_choices``, or none under
     ``split_k_reduction="none"`` (torch's reduced-precision split-K flag off,
-    through helion.inductor), where every K loop runs unsplit."""
-    if state.split_k_reduction == "none":
+    through helion.inductor) or for D-less row-scatter sinks
+    (``no_output_ring``), where every K loop runs unsplit."""
+    if state.split_k_reduction == "none" or (
+        state.pipeline_smem_facts is not None
+        and state.pipeline_smem_facts.no_output_ring
+    ):
         return ()
     return split_k_admissible_choices(state)
 
@@ -779,6 +814,24 @@ def split_k_exchange_search_enabled(state: CuteTcgen05Config) -> bool:
     return split_k_exchange_admitted(state) and 2 in split_k_search_choices(state)
 
 
+def dense_swap_ab_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether one-CTA skinny-M ``tcgen05_swap_ab=True`` (1 <= M < 64) is
+    exposed on the search surface."""
+    return (
+        state.search_enabled
+        and state.dense_swap_ab_eligible
+        and not state.swap_ab
+        and state.swapped_dense_gemm_facts is None
+        and len(state.config_spec.matmul_facts) == 1
+        and state.matmul_inputs_tma_provable
+        and not state.matmul_has_leading_passthrough
+        and not state.kernel_has_atomics
+        and not state.materialized_matmul_block_ids
+        and state.grouped_worklist_smem_facts is None
+        and not state.grouped_row_union_eligible
+    )
+
+
 def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     """``tcgen05_fallback_cluster`` on the search surface (beside a
     searched ``tcgen05_cluster_n=2``): an unbatched GEMM whose analyzed stores
@@ -789,37 +842,41 @@ def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     return (
         not state.matmul_has_leading_passthrough
         and state.grouped_worklist_smem_facts is None
-        and not state.non_broadcast_aux_kernel_detected
+        and (
+            not state.non_broadcast_aux_kernel_detected
+            or (state.exact_shape_aux_kernel_detected and state.exact_aux_tma_provable)
+        )
     )
 
 
 def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
-    """The ``tcgen05_split_k`` values the plain GEMM can take: splits no
-    deeper than the K loop of the smallest K tile the search admits, for an
-    unbatched static-shape GEMM whose 128x128 output tiles make less than
-    one and a half waves.  The flat one-CTA pipeline takes the powers of
-    two, the persistent role-local pipeline every value
-    (``repair._normalize_split_k``)."""
+    """The ``tcgen05_split_k`` values the GEMM can take: splits no deeper than
+    the K loop of the smallest K tile the search admits, for a static-shape
+    unbatched GEMM (or batched dual-B, whose wave count is scaled by the
+    leading batch multiplier) whose 128x128 output tiles make less than one
+    and a half waves.  The flat one-CTA pipeline takes the powers of two, the
+    persistent role-local pipeline every value (``repair._normalize_split_k``)."""
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
     if (
         not state.search_enabled
-        # A tile body with an atomic, a second store or a branch would
+        # A tile body with an atomic, an extra store or a branch would
         # run that effect once per split.
         or not state.split_k_plain_body
         or extents is None
         or fragments is None
-        or state.matmul_leading_work_multiplier != 1
-        # a batch of one: codegen splits no leading passthrough axis
-        or state.matmul_has_leading_passthrough
+        or (state.matmul_leading_work_multiplier != 1 and state.dual_b_count == 1)
+        # a batch of one: codegen splits no leading passthrough axis except dual-B
+        or (state.matmul_has_leading_passthrough and state.dual_b_count == 1)
         or state.grouped_worklist_smem_facts is not None
         or any(value is None or value <= 0 for value in extents)
     ):
         return ()
     m, n, k = cast("tuple[int, int, int]", extents)
+    batch_mult = max(1, state.matmul_leading_work_multiplier)
     if (
         state.device_sm_count > 0
-        and 2 * -(-m // 128) * -(-n // 128) >= 3 * state.device_sm_count
+        and 2 * batch_mult * -(-m // 128) * -(-n // 128) >= 3 * state.device_sm_count
     ):
         # At least one and a half waves of 128x128 output tiles: their
         # quantization costs at most a third of a wave, which splitting
@@ -1239,7 +1296,7 @@ def allow_ab_stages_three_search(
     output_stores: int = 1,
 ) -> None:
     assert dtype_bytes > 0, "dtype_bytes must be positive"
-    if facts._matmul_block_indices(state) is None:
+    if facts._matmul_axis_specs(state) is None:
         state.ab_stages_three_search_constraints = None
         return
     budget_bytes = target_facts.per_cta_ab_smem_budget_bytes(device)
@@ -1303,7 +1360,8 @@ def _clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
 
 
 def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
-    """Full-tile cluster_m=2 CLC for matmuls without aux operands.
+    """Full-tile cluster_m=2 CLC for plain matmuls and batched aux epilogues
+    over whole pair tiles (``c_input_warps=0``).
 
     The CLC scheduler warp replaces the static tile sweep with the
     hardware tile scheduler, which keeps CTAs fed as tiles finish at
@@ -1311,11 +1369,16 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     16384^3: 890 vs 738 TFLOP/s; bf16 8192x28672x8192: 956 vs 906; fp16
     2048x128256x4096: 914 vs 878; fp16 4096^3: 1038 vs 981 — same-GPU
     probe pairs) and on the deep-AB edge family (bf16 5000^3: 883 vs 859),
-    matching quack's is_dynamic_persistent=True default. The aux families
-    keep their own aux-TMA/CLC regimes.
+    matching quack's is_dynamic_persistent=True default. Rank-2 aux kernels
+    without dedicated C-input producer warps (``epi_tma`` or SIMT/rowvec aux)
+    outside the edge + K-tail family (``not constraints.allow_edge_k_tail_family``)
+    also take plain CLC persistence so 2x2 fallback clusters and 512-row
+    M-paired tiles can run dynamic CLC; dedicated C-input-warp and edge-K-tail
+    aux regimes keep their own aux-TMA/CLC path.
 
     Batched GEMMs (a leading batch axis that only offsets each tile's TMA
-    source) over whole 256x256 pair tiles take it too, with a staged
+    source) over whole 256x256 pair tiles take it too — both plain and
+    aux-fused with ``c_input_warps=0`` (``epi_tma`` or rowvec) — with a staged
     work-tile mailbox (``TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT``): their
     output-bound tiles finish at uneven rates as well (GB300, of QuACK in
     one process: bf16 32 x 4096x4096x128 on the 256x256 pair 1.006 / 0.994
@@ -1327,8 +1390,19 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     loop, scheduled by its own families.
     """
     constraints = state.cluster_m2_search_constraints
+    rank2_aux_clc = (
+        not state.matmul_has_leading_passthrough
+        and not state.materialized_matmul_block_ids
+        and constraints is not None
+        and not constraints.allow_edge_k_tail_family
+    )
+    batched_aux_clc = (
+        state.matmul_has_leading_passthrough
+        and _batched_whole_pair_tiles(state)
+        and not state.materialized_matmul_block_ids
+    )
     return (
-        not state.aux_kernel_detected
+        (not state.aux_kernel_detected or rank2_aux_clc or batched_aux_clc)
         and (
             not state.matmul_has_leading_passthrough or _batched_whole_pair_tiles(state)
         )
@@ -1508,6 +1582,7 @@ def narrow_autotune_to_validated_configs(
     cluster_m2_static_k: int | None = None,
     cluster_m2_max_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES,
     allow_cluster_m2_edge_k_tail_family: bool = False,
+    allow_cluster_m2_single_k_tile: bool = False,
     allow_cluster_m2_fp8_small_grid: bool = False,
     allow_cluster_m2_one_wave_tiles: bool = False,
     cluster_m2_one_wave_only: bool = False,
@@ -1564,6 +1639,7 @@ def narrow_autotune_to_validated_configs(
             static_k=cluster_m2_static_k_int,
             max_k_tiles=cluster_m2_max_k_tiles,
             allow_edge_k_tail_family=allow_cluster_m2_edge_k_tail_family,
+            allow_single_k_tile=allow_cluster_m2_single_k_tile,
             allow_fp8_small_grid=allow_cluster_m2_fp8_small_grid,
             allow_one_wave_tiles=allow_cluster_m2_one_wave_tiles,
             one_wave_only=cluster_m2_one_wave_only,
@@ -1641,9 +1717,12 @@ def optional_fragments(
     cluster_n_choices: tuple[int, ...] = (
         (1, 2) if not for_search or cluster_n_searchable else (1,)
     )
-    if for_search and state.config_spec.has_explicit_pdl:
+    if for_search and (
+        state.config_spec.has_explicit_pdl or state.has_col_reduction_sink
+    ):
         # Pin unrestricted defaults and N-edge cluster facts as well as
-        # heuristic-restricted choices: explicit markers own one launch.
+        # heuristic-restricted choices: explicit markers own one launch, and
+        # column-reduction sinks reduce 128 rows inside a single CTA.
         cluster_m_choices = cluster_n_choices = (1,)
     if for_search:
         # Pinned (``TCGEN05_NUM_EPI_WARPS_SEARCH_CHOICES``) unless the
@@ -1748,15 +1827,17 @@ def optional_fragments(
             # edge epilogues refuse); let the search ask
             # (``plain_pair128_admitted``).
             or (two_cta_regions and repair.plain_pair128_admitted(state))
+            or (two_cta_regions and state.dual_b_count > 1)
             else ("auto",)
         ),
         "tcgen05_cluster_m": EnumFragment(cluster_m_choices),
         "tcgen05_cluster_n": EnumFragment(cluster_n_choices),
         "tcgen05_ab_stages": IntegerFragment(1, ab_stages_max, 2),
         "tcgen05_acc_stages": IntegerFragment(1, 2, 2),
-        # One stage per epilogue warp group is enough with two or more
-        # groups (``_normalize_epilogue_groups``: a lone group keeps the
-        # two-stage ring); see ``TCGEN05_C_STAGES_SEARCH_CHOICES``.
+        # One stage per epilogue warp group is enough with two or more groups,
+        # and single-output normal-TMA kernels without store warps also admit
+        # ``c_stages=1`` with one group (``_normalize_epilogue_groups``); see
+        # ``TCGEN05_C_STAGES_SEARCH_CHOICES``.
         "tcgen05_c_stages": EnumFragment(
             TCGEN05_C_STAGES_CHOICES, search_choices=TCGEN05_C_STAGES_SEARCH_CHOICES
         ),
@@ -1950,6 +2031,7 @@ def optional_fragments(
         or state.grouped_row_union_eligible
         or state.grouped_row_union_cluster4_eligible
         or state.grouped_row_union_paired_clc_eligible
+        or state.dual_b_count > 1
     )
     fragments[TCGEN05_C_STORE_MODE_CONFIG_KEY] = EnumFragment(
         (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)
@@ -1969,7 +2051,7 @@ def optional_fragments(
         # (a merged launch of independent roots reads its ring depth from
         # ``tcgen05_region_ab_stages``, which its widths leave alone)
         fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
-    if for_search and swapped_aligned_widths:
+    if for_search and (swapped_aligned_widths or dense_swap_ab_search_enabled(state)):
         fragments[SWAP_AB_KEY] = EnumFragment((False, True))
     # The register-MMA GEMM family and its warp count are searched only
     # where the plan admitted the family (``warp_mma_admitted``); every
@@ -2241,17 +2323,16 @@ def aux_load_mode_autotune_fragments(
 def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
     """Whether ``tcgen05_aux_load_mode="epi_tma"`` is on the search surface.
 
-    The epilogue-issued aux ring needs an exact-shape rank-2 auxiliary
-    operand of any dtype (``exact_shape_aux_kernel_detected``)
-    on a rank-2 matmul; every per-config condition (static full tiles,
-    the standard TMA-store epilogue, the SMEM budget) is judged by
-    ``_normalize_epi_tma`` on the sample.
+    The epilogue-issued aux ring needs an exact-shape rank-2 or rank-3
+    auxiliary operand of any non-bool dtype (``exact_shape_aux_kernel_detected``);
+    every per-config condition (static full tiles, the standard TMA-store
+    epilogue, the SMEM budget) is judged by ``_normalize_epi_tma`` on the
+    sample.
     """
     return (
         state.search_enabled
         and state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
-        and not state.matmul_has_leading_passthrough
         # an operand the ring carries (not only a boolean mask)
         and not facts.exact_aux_mask_only(state)
     )

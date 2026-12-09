@@ -26,6 +26,7 @@ from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
 from torch.utils._triton import has_triton
 
+from .._compiler.backend import Backend
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.cute import cute_mma
 from .._compiler.cute import tcgen05_constants
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Sequence
+    from contextlib import AbstractContextManager
     from pathlib import Path
     from types import ModuleType
     from typing import Any
@@ -777,7 +779,12 @@ def full_tile_launch_plan(
 
 @contextmanager
 def cuda_metadata_trace() -> Generator[None, None, None]:
-    """Real static converter, with only the traced device replaced by CUDA."""
+    """Real static converter, with only the traced device replaced by CUDA.
+
+    The trace also gives a lowering's rounding of a Python number the CPU as
+    the default device, for a node with such a number and a float16 or
+    bfloat16 tensor among its arguments (``lowering_context`` below).
+    """
     old_init = CompileEnvironment.__init__
     old_convert = CompileEnvironment._to_fake_tensor
     old_threads = torch.get_num_threads()
@@ -811,6 +818,32 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
         result.fake_device = torch.device("cuda:0")
         return result
 
+    old_context = Backend.inductor_lowering_context
+
+    def lowering_context(
+        backend: Backend, node: torch.fx.Node
+    ) -> AbstractContextManager[object]:
+        # A lowering rounds a number beside a float16 or bfloat16 tensor on
+        # the host, ``torch.tensor(value, dtype).item()``, on the default
+        # device, which is the kernel's: Inductor's ``promote_constants``
+        # for a comparison, and ``create_fp16_to_fp32_fallback_lowering``
+        # for the operations it computes in float32 (a remainder,
+        # ``torch.fmod``, ``torch.copysign``).  Here that is a CUDA device
+        # the process must not initialize, for which fake-tensor mode keeps
+        # no value: ``item()`` was an unbacked symbol (``zuf0``), and such a
+        # kernel did not bind.  The host rounds on the CPU, as
+        # ``MetalBackend.inductor_lowering_context`` has it for MPS; the
+        # number is the one a CUDA device rounds to.
+        leaves = tree_leaves((node.args, node.kwargs))
+        if any(isinstance(leaf, (int, float)) for leaf in leaves) and any(
+            isinstance(leaf, torch.fx.Node)
+            and isinstance(val := leaf.meta.get("val"), torch.Tensor)
+            and val.dtype in (torch.float16, torch.bfloat16)
+            for leaf in leaves
+        ):
+            return torch.device("cpu")
+        return old_context(backend, node)
+
     try:
         with ExitStack() as stack:
             stack.enter_context(
@@ -830,6 +863,9 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
             )
             stack.enter_context(
                 patch.object(CompileEnvironment, "_to_fake_tensor", convert)
+            )
+            stack.enter_context(
+                patch.object(Backend, "inductor_lowering_context", lowering_context)
             )
             stack.enter_context(mock_cuda_unavailable())
             stack.enter_context(
@@ -981,6 +1017,12 @@ def full_slice_target() -> Generator[None, None, None]:
         reduction_smem_budget_bytes=128 * 1024,
     ):
         yield
+
+
+def epilogue_role(code: str) -> str:
+    """Slice rendered CuTe tcgen05 kernel source from the epilogue role's C tile."""
+    start = code.index("tcgen05_gC = cute.local_tile(")
+    return code[start:]
 
 
 def bind_full_slice_matmul(

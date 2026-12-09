@@ -6,8 +6,10 @@ writing (``metal/multi_root.py``).  Binds CPU tensors only;
 from __future__ import annotations
 
 import ast
+import re
 import textwrap
 import unittest
+from unittest import mock
 
 import pytest
 import torch
@@ -16,14 +18,18 @@ import helion
 from helion import exc
 from helion._compiler.metal.lane_fold import is_store
 from helion._compiler.metal.lane_fold import pointer_base
+from helion._compiler.metal.mask_elision import MetalRetry
 from helion._compiler.metal.mpp_matmul import _cross_thread
 from helion._compiler.metal.multi_root import guard_surplus_stores
 from helion._compiler.metal.multi_root import store_reads
 from helion._compiler.metal.multi_root import write_updates_once
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
+from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_multi_root import argmax_bump
 from helion._testing.metal_multi_root import grid_beside_row
+from helion._testing.metal_multi_root import lane_rows
+from helion._testing.metal_multi_root import lane_rows_3
 from helion._testing.metal_multi_root import matmul_then_scale
 from helion._testing.metal_multi_root import scale_beside_update_then_read
 from helion._testing.metal_multi_root import scale_then_accumulate_then_tile
@@ -34,6 +40,9 @@ from helion._testing.metal_multi_root import scale_then_round_trip_then_tile
 from helion._testing.metal_multi_root import scale_then_toggle_then_tile
 from helion._testing.metal_multi_root import scale_then_update_then_tile
 from helion._testing.metal_multi_root import scatter_beside_scale
+from helion._testing.metal_multi_root import sums_after_two_roots
+from helion._testing.metal_multi_root import tile2d_then_rows
+from helion._testing.metal_multi_root import two_matmuls
 from helion._testing.metal_multi_root import update_beside_rowsum
 from helion._testing.metal_multi_root import update_then_read_in_tiles
 from helion._testing.metal_multi_root import update_then_scale
@@ -592,6 +601,157 @@ class TestMultiRootCodegen(unittest.TestCase):
         finally:
             torch.distributed.destroy_process_group()
 
+    def test_roots_lay_out_their_own_threads(self) -> None:
+        """Each root plans its automatic thread counts as it would alone: no
+        tile of one root runs beside another's.  Three roots of
+        ``lane_rows`` launch the 64 x 2 threads one does, each K tile on
+        threads; with every root's tiles counted together, each K tile ran
+        in a lane loop on 2 threads.  A fragment matmul's automatic K count
+        beside another root takes its SIMD group, as alone, where it took
+        one thread and was refused."""
+        x, w = torch.zeros(2, 512), torch.zeros(256, 512)
+        layout = "required_threads_per_threadgroup(64, 2, 1)"
+        one = render_msl(
+            lane_rows, (x, w), helion.Config(block_sizes=[64, 1, 2], num_warps=4)
+        )
+        three = render_msl(
+            lane_rows_3,
+            (x, w, w, w),
+            helion.Config(block_sizes=[64, 64, 64, 1, 2, 1, 2, 1, 2], num_warps=4),
+        )
+        for msl in (one, three):
+            self.assertIn(layout, msl)
+            self.assertNotRegex(msl, r"for \(int lane_")
+        config = helion.Config(
+            block_sizes=[16, 32, 128] * 2,
+            num_threads=[1, 1, 0] * 2,
+            num_warps=8,
+            metal_matmul="fragment",
+        )
+        msl = render_msl(two_matmuls, (torch.zeros(8, 512), w, w), config)
+        self.assertIn("required_threads_per_threadgroup(32, 1, 8)", msl)
+        self.assertEqual(msl.count("simdgroup_multiply_accumulate"), 128)
+
+    def test_roots_fit_their_own_budgets(self) -> None:
+        """A root that asks for more threads than the budget walks its own
+        K tile (block 0) in lanes, as alone, while the roots beside it keep
+        theirs on threads; a loop over a block two roots share fits each
+        root's tiles, not both together's; and a loop over a 2-D tile's
+        blocks counts its own root, not one whose loop runs over one of them.
+        Roots whose layouts, each fitted alone, share a launch past the
+        budget (512 x 2, 32 x 32 and 64 x 2 threads launch 512 x 32) are
+        fitted together, as before, and so is a fragment root beside a copy
+        whose column threads, kept apart, widen the launch past the run's
+        one SIMD group, which is refused."""
+        x, w = torch.zeros(2, 512), torch.zeros(256, 512)
+        msl = render_msl(
+            lane_rows_3,
+            (x, w, w, w),
+            helion.Config(block_sizes=[512, 32, 32, 1, 4, 1, 4, 1, 4], num_warps=4),
+        )
+        self.assertIn("required_threads_per_threadgroup(32, 4, 1)", msl)
+        self.assertEqual(set(re.findall(r"for \(int lane_(\d+)", msl)), {"0"})
+        rows = torch.zeros(64, 128)
+        msl = render_msl(
+            sums_after_two_roots,
+            (rows, rows),
+            helion.Config(block_sizes=[16, 32, 32], num_warps=32),
+        )
+        self.assertIn("required_threads_per_threadgroup(16, 32, 1)", msl)
+        self.assertNotRegex(msl, r"for \(int lane_")
+        code = tile2d_then_rows.bind(
+            (torch.zeros(32, 32, 32), torch.zeros(32, 32, 32))
+        ).to_code(helion.Config(block_sizes=[16, 4, 1, 16], num_warps=4))
+        self.assertIn("_block_dims=(16, 4, 1)", code)
+        msl = render_msl(
+            lane_rows_3,
+            (x, w, w, w),
+            helion.Config(block_sizes=[512, 32, 64, 1, 2, 1, 32, 1, 2], num_warps=32),
+        )
+        self.assertIn("required_threads_per_threadgroup(32, 1, 1)", msl)
+        config = helion.Config(
+            block_sizes=[16, 32, 128, 4, 4],
+            num_threads=[1, 1, 32, 4, 0],
+            num_warps=1,
+            metal_matmul="fragment",
+        )
+        args = (torch.zeros(8, 512), torch.zeros(256, 512), torch.zeros(16, 16))
+        code = matmul_beside_copy.bind(args).to_code(config)
+        self.assertIn("_block_dims=(32, 1, 1)", code)
+
+    def test_roots_planned_again_together(self) -> None:
+        """A kernel whose roots, planned apart, fail is planned again with
+        every root's tiles counted together: an MPP register run beside a
+        root with sibling device loops, whose threads the dispatcher counts
+        one loop after another.  The matmul fallback's next lowering is
+        planned apart again: without MPP, the fragment run's automatic K
+        count takes its SIMD group.  Grid-only roots, whose counts are the
+        same either way, are not planned again."""
+        retries: list[str] = []
+        repair = MetalRetry.repair
+
+        def counted(self: MetalRetry, signal: BaseException, *args, **kwargs):
+            retries.append(type(signal).__name__)
+            return repair(self, signal, *args, **kwargs)
+
+        with mock.patch.object(MetalRetry, "repair", counted):
+            config = helion.Config(
+                block_sizes=[16, 64, 64, 2, 8, 2],
+                num_threads=[4, 8, 1, 2, 0, 0],
+                num_warps=1,
+                metal_matmul="mpp",
+            )
+            args = (*affine_args(4, 32, 32, 64, 1024), torch.randn(4, 16))
+            code = affine_beside_copies.bind(args).to_code(config)
+            self.assertIn("RootsOverLaunch", retries)
+            self.assertIn("_block_dims=(4, 8, 1)", code)
+            w = torch.zeros(256, 512)
+            config = helion.Config(
+                block_sizes=[16, 32, 128] * 2, num_threads=[1, 1, 0] * 2, num_warps=8
+            )
+            with mock.patch(
+                "helion._compiler.metal.mpp_support.mpp_available", return_value=False
+            ):
+                msl = render_msl(two_matmuls, (torch.zeros(8, 512), w, w), config)
+            self.assertIn("required_threads_per_threadgroup(32, 1, 1)", msl)
+            # Literal-size tiles beside the run: their lane limit counts too.
+            code = matmul_beside_literal_copy.bind(
+                (torch.zeros(8, 512), w, torch.zeros(4, 4))
+            ).to_code(
+                helion.Config(
+                    block_sizes=[16, 32, 128],
+                    num_threads=[1, 1, 32],
+                    num_warps=1,
+                    metal_matmul="fragment",
+                )
+            )
+            self.assertIn("_block_dims=(32, 1, 1)", code)
+            retries.clear()
+            x, s_src, s = torch.randn(64, 64), torch.randn(64), torch.randn(64)
+            write_then_read_back.bind((x, s_src, s, torch.randn(1 << 12))).to_code(
+                helion.Config(block_sizes=[16, 16, 64])
+            )
+            self.assertEqual(retries, [])
+
+    def test_loops_of_a_block_the_roots_share(self) -> None:
+        """A loop over one registered block takes the axes the loops around
+        each of its uses leave, the fewest: below the 2-D grid and below
+        ``tile_k`` it walks lanes, and ``tile_k`` takes the third axis.  A
+        loop two roots run whose grids take different axes walks lanes, as
+        both roots' grid axes counted together left it, rather than start on
+        another axis in each root, which the dispatcher refuses."""
+        code = shared_block_at_two_depths.bind(
+            (torch.zeros(4, 4, 4, 4), torch.zeros(4))
+        ).to_code(helion.Config(block_sizes=[2], num_warps=1))
+        self.assertIn("_block_dims=(2, 2, 2)", code)
+        self.assertNotIn("tid[3]", code)
+        self.assertEqual(code.count(" in range(2):"), 2)
+        code = shared_loop_two_roots.bind(
+            (torch.zeros(4, 4, 4), torch.zeros(4, 4))
+        ).to_code(helion.Config(block_sizes=[2], num_warps=1))
+        self.assertIn("_block_dims=(2, 2, 1)", code)
+        self.assertEqual(code.count(" in range(2):"), 2)
+
     def test_update_under_a_test_of_what_it_stores(self) -> None:
         """An update under a test of a tensor the kernel stores is refused:
         another threadgroup may change it between the threads' loads, so
@@ -603,6 +763,120 @@ class TestMultiRootCodegen(unittest.TestCase):
             drain_while_positive.bind(args).to_code(
                 helion.Config(block_sizes=[64], num_warps=2)
             )
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def shared_block_at_two_depths(
+    x: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A loop over one registered block right below the 2-D grid and again
+    below ``tile_k``, beside a 1-D root."""
+    out = torch.empty_like(x)
+    out2 = torch.empty_like(x)
+    out_z = torch.empty_like(z)
+    bk = hl.register_block_size(2, 2)
+    for tile_m, tile_n in hl.tile([x.size(0), x.size(1)], block_size=[2, 2]):
+        for tile_l in hl.tile(x.size(3), block_size=bk):
+            out2[tile_m, tile_n, 0, tile_l] = x[tile_m, tile_n, 0, tile_l]
+        for tile_k in hl.tile(x.size(2), block_size=2):
+            for tile_l in hl.tile(x.size(3), block_size=bk):
+                out[tile_m, tile_n, tile_k, tile_l] = x[tile_m, tile_n, tile_k, tile_l]
+    for tile_p in hl.tile(z.size(0), block_size=2):
+        out_z[tile_p] = z[tile_p]
+    return out, out2, out_z
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def shared_loop_two_roots(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A loop over one registered block in a root with a 2-D grid and in a
+    root with a 1-D grid."""
+    out = torch.empty_like(x)
+    out_y = torch.empty_like(y)
+    bk = hl.register_block_size(2, 2)
+    for tile_m, tile_n in hl.tile([x.size(0), x.size(1)], block_size=[2, 2]):
+        for tile_k in hl.tile(x.size(2), block_size=bk):
+            out[tile_m, tile_n, tile_k] = x[tile_m, tile_n, tile_k]
+    for tile_p in hl.tile(y.size(0), block_size=2):
+        for tile_k in hl.tile(y.size(1), block_size=bk):
+            out_y[tile_p, tile_k] = y[tile_p, tile_k]
+    return out, out_y
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def matmul_beside_copy(
+    x: torch.Tensor, w: torch.Tensor, c: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """x @ w.T beside a 2-D copy of ``c``."""
+    m, k = x.size()
+    out = torch.empty([m, w.size(0)], dtype=torch.float32, device=x.device)
+    out_c = torch.empty_like(c)
+    for tile_m, tile_n in hl.tile([m, w.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_n, tile_k].T)
+        out[tile_m, tile_n] = acc
+    for tile_r in hl.tile(c.size(0)):
+        for tile_c in hl.tile(c.size(1)):
+            out_c[tile_r, tile_c] = c[tile_r, tile_c]
+    return out, out_c
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def affine_beside_copies(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    biases: torch.Tensor,
+    c: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``affine_mm`` (4-bit codes in int16 words) beside a root with two
+    sibling device loops over the columns of ``c``."""
+    m, k = x.size()
+    n, kw = w.size()
+    bits = 16 * kw // k
+    group = k // scales.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_a = torch.empty_like(c)
+    out_b = torch.empty_like(c)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            bit = tile_k.index * bits
+            lo = w[tile_n, bit // 16].to(torch.int32) & 0xFFFF
+            q = (lo >> (bit % 16)[None, :]) & ((1 << bits) - 1)
+            grp = tile_k.index // group
+            scale = scales[tile_n, grp].to(torch.float32)
+            deq = q.to(torch.float32) * scale + biases[tile_n, grp].to(torch.float32)
+            acc = torch.addmm(acc, x[tile_m, tile_k].to(torch.float32), deq.T)
+        out[tile_m, tile_n] = acc.to(x.dtype)
+    for tile_r in hl.tile(c.size(0)):
+        for tile_c in hl.tile(c.size(1)):
+            out_a[tile_r, tile_c] = c[tile_r, tile_c]
+        for tile_d in hl.tile(c.size(1)):
+            out_b[tile_r, tile_d] = c[tile_r, tile_d] * 2.0
+    return out, out_a, out_b
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def matmul_beside_literal_copy(
+    x: torch.Tensor, w: torch.Tensor, c: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``matmul_beside_copy`` with the copy's tiles of a literal size, under
+    a one-program grid."""
+    m, k = x.size()
+    out = torch.empty([m, w.size(0)], dtype=torch.float32, device=x.device)
+    out_c = torch.empty_like(c)
+    for tile_m, tile_n in hl.tile([m, w.size(0)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_n, tile_k].T)
+        out[tile_m, tile_n] = acc
+    for _ in hl.grid(1):
+        for tile_r, tile_c in hl.tile([c.size(0), c.size(1)], block_size=[2, 2]):
+            out_c[tile_r, tile_c] = c[tile_r, tile_c]
+    return out, out_c
 
 
 @helion.kernel(backend="metal", static_shapes=True)

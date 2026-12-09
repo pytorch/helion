@@ -13176,6 +13176,8 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         spec = env.config_spec
+        if spec.tcgen05.dual_b_count > 1:
+            return False
         constraints = spec.tcgen05.cluster_m2_search_constraints
         if constraints is None or constraints.one_wave_only:
             # One-wave-only shapes seed their narrow tiles from the config
@@ -15078,13 +15080,19 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         ``hw`` and ``n`` takes its smallest tile.  That smallest tile grows
         with the grid (16 images of a 512-image batch), so where the other
         axes leave the rows no thread, or the rows do not fit their axis,
-        the next outer axis in that order takes the rows instead.  Where none
-        fits there is no seed: a thread walking the other axes' smallest
-        tiles instead holds 1024 elements (16 query rows of gpt-oss's sink
-        softmax under 8 heads), and that softmax's normalize ran 5.7x slower
-        than its autotuned config.  The seed is the layout and CTAs-per-SM
-        hint that cold full autotunes of repvgg's BatchNorm epilogue
-        converged on.
+        the next outer axis in that order takes the rows instead.  On a 3-D
+        tile where no outer axis fits with the search floors
+        ``fragments[other].low``, the innermost outer axis ``outer[-1]``
+        (consecutive rows right above ``vec_block``) is retried with the outer
+        batch axis at its true ``min_size`` (e.g. one image per CTA), provided
+        ``HOIST_ROWS_PER_THREAD`` rows per thread fit on ``outer[-1]``; on
+        512x196x256 bf16 GRN apply, that ``[1, 64, 128]`` seed runs 1.99x
+        faster than the flattened seed on H100 (45.4 vs 90.4 us).  Where none
+        fits there is no seed: a thread walking the other axes' smallest tiles
+        instead holds 1024 elements (16 query rows of gpt-oss's sink softmax
+        under 8 heads), and that softmax's normalize ran 5.7x slower than its
+        autotuned config.  The seed is the layout and CTAs-per-SM hint that
+        cold full autotunes of repvgg's BatchNorm epilogue converged on.
         """
         spec = env.config_spec
         # One axis leaves no outer axis to hold the rows: no layout to search.
@@ -15143,7 +15151,32 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             ):
                 break
         else:
-            return []
+            # On a 3-D tile where the search floor ``fragments[other].low``
+            # (e.g. 16 on a 512-image batch) left no room for the rows, retry
+            # the innermost outer axis ``outer[-1]`` (consecutive rows right
+            # above ``vec_block``) with the single batch axis at its true
+            # ``min_size`` (e.g. 1 image per CTA).
+            if len(candidates) != 3:
+                return []
+            row = outer[-1]
+            if not any(
+                vec_block in ids and row not in ids and None not in ids for ids in loads
+            ):
+                return []
+            batch_bid = outer[0]
+            batch_size = next_power_of_2(
+                max(1, spec.block_sizes.block_id_lookup(batch_bid).min_size)
+            )
+            if batch_size > fragments[batch_bid].high:
+                return []
+            others = {batch_bid: batch_size}
+            row_threads = cls.HOIST_THREADS // (lanes * batch_size)
+            row_min = next_power_of_2(
+                max(1, spec.block_sizes.block_id_lookup(row).min_size)
+            )
+            rows = row_threads * cls.HOIST_ROWS_PER_THREAD
+            if row_threads < 1 or not row_min <= rows <= fragments[row].high:
+                return []
         layouts = {
             bid: kind
             for bid, kind in ((row, "blocked"), (vec_block, "strided"))
@@ -15626,6 +15659,8 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        if env.config_spec.tcgen05.dual_b_count > 1:
+            return False
         return seeds.full_tile_direct_entry_seed_eligible(env.config_spec.tcgen05)
 
     @classmethod

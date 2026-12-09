@@ -93,6 +93,7 @@ from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
 from .reduction_lanes import unrolled_masked_row_lanes
 from .scalar_recipe import PURE_HELPERS
+from .state import CUTE_MASK_COLUMN_VALUES
 from .state import cute_codegen_state
 from .state import cute_env_state
 from .state import new_codegen_state
@@ -148,6 +149,7 @@ if TYPE_CHECKING:
     from ..helper_function import CodegenInterface
     from ..host_function import HostFunction
     from ..inductor_lowering import CodegenState
+    from ..inductor_lowering import GraphInterpreter
     from ..inductor_matmul import MatmulFacts
     from ..inductor_matmul import MatmulPlan
     from ..program_id import ForEachProgramID
@@ -266,8 +268,13 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_atomic_min_float32",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
+        "_cute_exp_exact_f32x2",
         "_cute_gelu_erf_exact_f32x2",
+        "_cute_gelu_tanh_exact_f32x2",
+        "_cute_log1p_exact_f32x2",
         "_cute_sigmoid_approx_ftz_f32",
+        "_cute_silu_exact_f32x2",
+        "_cute_tanh_exact_f32x2",
     }
 )
 # The ``cute`` entry points through which a body partitions a tile across
@@ -895,6 +902,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _mma_tiles_are_static_full
     from .cute_mma import _ragged_batched_tcgen05_config
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
+    from .cute_mma import _tcgen05_dual_b_planned
     from .cute_mma import _tcgen05_fp32_lowering_blocked
     from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import analyze_cute_mma_node
@@ -1008,7 +1016,7 @@ def _detect_specialized_mma_loop(
             bm=_tcgen05_cp_async_a_mma_bm(
                 env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
             ),
-            bn=bn,
+            bn=2 * bn if candidate.dual_b is not None else bn,
             bk=bk,
             config=config,
             input_device=lhs_val.device,
@@ -1019,6 +1027,10 @@ def _detect_specialized_mma_loop(
             # A members loop runs lane-free only through its tcgen05 plan:
             # declined, its chains take the lowering they had before, over
             # the K loop's lanes.
+            continue
+        if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
+            fn, candidate, bm=bm, bn=bn, bk=bk
+        ):
             continue
         if lhs_val.dtype == torch.int8 and (
             mma_impl != "warp" or candidate.requires_accumulator_seed
@@ -2459,6 +2471,13 @@ class CuteBackend(Backend):
             is None
         )
 
+    def codegen_node(self, interp: GraphInterpreter, node: torch.fx.Node) -> object:
+        if CUTE_MASK_COLUMN_VALUES in node.meta:
+            from .table_column_masks import capture_pointwise
+
+            capture_pointwise(interp, node)
+        return NotImplemented
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
         from .aten_lowering import NumericExtremumLowering
@@ -2524,6 +2543,7 @@ class CuteBackend(Backend):
     ) -> object | None:
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
+        from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
 
         cute_state = cg.device_function.cute_state
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
@@ -2532,6 +2552,11 @@ class CuteBackend(Backend):
             )
             if sink is not None and node in sink.owned:
                 return DEFERRED_TCGEN05_ROW_REDUCTION
+            scatter_sink = cute_state.tcgen05_row_scatter_sink(
+                cg.device_function.codegen.codegen_graphs, node
+            )
+            if scatter_sink is not None and node in scatter_sink.owned:
+                return DEFERRED_TCGEN05_ROW_SCATTER
         if cute_state.has_tcgen05_fragment_epilogue_plan:
             if cute_state.is_deferred_tcgen05_fragment_epilogue_node(node):
                 return DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
@@ -2928,6 +2953,11 @@ class CuteBackend(Backend):
         from .ir_passes import rewrite_device_ir
 
         rewrite_device_ir(stage, func, device_ir, analysis)
+        if stage is DeviceIRStage.AFTER_GRAPH_LOWERINGS:
+            from ..compile_environment import CompileEnvironment
+            from .handler_ops import prepare_integer_promotions
+
+            prepare_integer_promotions(device_ir, CompileEnvironment.current())
 
     def register_search_surface(
         self, device_ir: DeviceIR, config_spec: ConfigSpec
@@ -3903,13 +3933,33 @@ class CuteBackend(Backend):
                 "select_small_alloc_class as _cute_select_small_alloc_class"
             ),
             "_cute_aux_copy_layout": "from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout",
+            "_cute_exp_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "exp_exact_f32x2 as _cute_exp_exact_f32x2"
+            ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "gelu_erf_exact_f32x2 as _cute_gelu_erf_exact_f32x2"
             ),
+            "_cute_gelu_tanh_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "gelu_tanh_exact_f32x2 as _cute_gelu_tanh_exact_f32x2"
+            ),
+            "_cute_log1p_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "log1p_exact_f32x2 as _cute_log1p_exact_f32x2"
+            ),
             "_cute_sigmoid_approx_ftz_f32": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "sigmoid_approx_ftz_f32 as _cute_sigmoid_approx_ftz_f32"
+            ),
+            "_cute_silu_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "silu_exact_f32x2 as _cute_silu_exact_f32x2"
+            ),
+            "_cute_tanh_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "tanh_exact_f32x2 as _cute_tanh_exact_f32x2"
             ),
             "_cute_mma_f16": "from helion._compiler.cute._flash_row_mma_runtime import mma_f16 as _cute_mma_f16",
             "_cute_mma_bf16": "from helion._compiler.cute._flash_row_mma_runtime import mma_bf16 as _cute_mma_bf16",
@@ -4140,6 +4190,7 @@ class CuteBackend(Backend):
 
             @staticmethod
             def constant(value: bool | float, dtype: torch.dtype) -> str:
+                from ..compile_environment import CompileEnvironment
                 from ..inductor_lowering_extra import keeps_negative_nan_literal
 
                 # The DSL types a Python int as Int32, or Int64 outside that
@@ -4150,12 +4201,40 @@ class CuteBackend(Backend):
                 if isinstance(value, int) and (
                     dtype in _NARROW_INTEGER_DTYPES
                     or (dtype == torch.int32 and not -(2**31) <= value < 2**31)
+                    or (
+                        dtype is torch.uint32
+                        and cute_env_state(
+                            CompileEnvironment.current()
+                        ).uses_unsigned_member_values
+                        and not 0 <= value < 2**31
+                        and (expected := CuteDSLOpOverrides._expected_tensor_val())
+                        is not None
+                        and expected.dtype is torch.bool
+                    )
                 ):
                     bits = torch.iinfo(dtype).bits
                     value &= (1 << bits) - 1
                     if dtype.is_signed and value >= 1 << (bits - 1):
                         value -= 1 << bits
+                    if dtype is torch.uint32:
+                        # Inductor's CuTe cast helper falls back to the bare
+                        # Python integer for uint32, which the DSL can widen
+                        # to Int64 before comparing a native Int32 word.
+                        return f"cutlass.Uint32({value})"
                     return CuteDSLOpOverrides._cast_expr(repr(value), dtype)
+                if (
+                    dtype is torch.uint32
+                    and cute_env_state(
+                        CompileEnvironment.current()
+                    ).uses_unsigned_member_values
+                    and type(value) is int
+                    and not 0 <= value < 2**31
+                ):
+                    # Keep the former arithmetic carrier at subsequent raw
+                    # joins. A literal that originally needed Int64 can hold
+                    # every wrapped uint32 value in that same signed type.
+                    if not -(2**31) <= value < 2**31:
+                        return f"cutlass.Int64({value % (2**32)})"
                 if keeps_negative_nan_literal(value):
                     return "-float('nan')"
                 if _is_negative_zero(value):
@@ -4592,14 +4671,33 @@ class CuteBackend(Backend):
                 # A provably nonzero divisor (``x // 2``, ``tile.index %
                 # tile.block_size``) needs no guard.
                 args = V.current_node.args
-                divisor = args[1] if len(args) > 1 else None
-                if isinstance(divisor, torch.fx.Node):
-                    divisor = divisor.meta.get("val")
-                if type(divisor) is int and divisor != 0:
-                    return b
+                source = args[1] if len(args) > 1 else None
+                divisor = (
+                    source.meta.get("val")
+                    if isinstance(source, torch.fx.Node)
+                    else source
+                )
                 env = CompileEnvironment.current()
-                if isinstance(divisor, torch.SymInt) and env.known_nonnegative(
-                    sympy.Add(divisor._sympy_(), -1)
+                if cute_env_state(env).uses_unsigned_member_values:
+                    from ..inductor_lowering import division_dtype
+
+                    dtype = division_dtype(V.current_node)
+                    if (
+                        type(divisor) is int
+                        and dtype is not None
+                        and not (
+                            dtype.is_floating_point
+                            or dtype.is_complex
+                            or dtype is torch.bool
+                        )
+                    ):
+                        if divisor % (1 << torch.iinfo(dtype).bits):
+                            return b
+                elif (
+                    type(divisor) is int
+                    and divisor != 0
+                    or isinstance(divisor, torch.SymInt)
+                    and env.known_nonnegative(sympy.Add(divisor._sympy_(), -1))
                 ):
                     return b
                 # The divisor's DSL type can differ from the FX dtype (index
@@ -4641,14 +4739,26 @@ class CuteBackend(Backend):
                     and not expected.dtype.is_floating_point
                     and expected.dtype != torch.bool
                 ):
-                    # TensorIterator first converts wrapped scalar operands to
-                    # the logical promoted tensor dtype. Keep this distinct
-                    # from scalar PythonMod's ordinary Python/SDK promotion.
-                    b = HelionCuteDSLOpOverrides._nonzero_divisor(b)
+                    from ..compile_environment import CompileEnvironment
+
+                    if not cute_env_state(
+                        CompileEnvironment.current()
+                    ).uses_unsigned_member_values:
+                        b = HelionCuteDSLOpOverrides._nonzero_divisor(b)
+                        left = CuteDSLOpOverrides._cast_expr("{a}", expected.dtype)
+                        right = CuteDSLOpOverrides._cast_expr("{b}", expected.dtype)
+                        return CuteDSLOpOverrides._apply_binary_op(
+                            a, b, f"_cute_python_mod({left}, {right})"
+                        )
+                    # Scalar promotion takes place before integer division.
+                    # Guard the divisor at the same width as the remainder.
                     left = CuteDSLOpOverrides._cast_expr("{a}", expected.dtype)
-                    right = CuteDSLOpOverrides._cast_expr("{b}", expected.dtype)
+                    narrowed = CuteDSLOpOverrides._apply_unary_op(
+                        b, CuteDSLOpOverrides._cast_expr("{x}", expected.dtype)
+                    )
+                    safe = HelionCuteDSLOpOverrides._nonzero_divisor(narrowed)
                     return CuteDSLOpOverrides._apply_binary_op(
-                        a, b, f"_cute_python_mod({left}, {right})"
+                        a, safe, f"_cute_python_mod({left}, {{b}})"
                     )
                 # A float remainder is Python-style too: a nonzero C remainder
                 # whose sign differs from the divisor's moves by one divisor.
@@ -5378,6 +5488,32 @@ class CuteBackend(Backend):
 
     def reduction_threads_hint(self, block_size_var: str | None = None) -> int | None:
         return self._threads_for_block_size_var(block_size_var)
+
+    def numeric_pointwise_operand(
+        self,
+        value: ast.AST,
+        operand: torch.dtype,
+        op: object,
+        device_function: DeviceFunction,
+    ) -> ast.AST:
+        if operand not in (torch.uint8, torch.uint32):
+            return value
+        from .handler_ops import unsigned_member_ordered_operand
+
+        return unsigned_member_ordered_operand(value, operand, op, device_function)
+
+    def numeric_reduction_operand(
+        self, name: str, dtype: torch.dtype, device_function: DeviceFunction
+    ) -> str:
+        from .handler_ops import unsigned_word_numeric_type
+
+        carrier = unsigned_word_numeric_type(dtype, device_function)
+        if carrier is None:
+            return name
+        # Lane-loop splitting traces the reduction's producer by its assigned name.
+        return device_function.codegen.lift(
+            expr_from_string(f"{carrier}({name})"), dce=True, prefix="reduce_input"
+        ).id
 
     def _record_reduce_input_dtype(self, input_name: str, dtype: torch.dtype) -> None:
         """Record that the direct warp reduction of ``input_name`` combines in

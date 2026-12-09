@@ -1,0 +1,832 @@
+"""CPU tests for dense ``tcgen05_swap_ab`` (N,M orientation on skinny-M matmuls)."""
+
+from __future__ import annotations
+
+import random
+
+import pytest
+import torch
+
+import helion
+from helion import exc
+from helion._compiler.cute.tcgen05_config import repair
+from helion._compiler.cute.tcgen05_config import surface
+from helion._compiler.cute.tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
+from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_row_reduction import mm_acc_stats
+import helion.language as hl
+
+pytestmark = pytest.mark.cpu_only
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _plain_mm(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bias_silu_mm(x: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = torch.nn.functional.silu(
+            acc + bias[tile_n].to(torch.float32)
+        ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _residual_mm(x: torch.Tensor, b: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bmm_plain(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    batch, m, k = x.size()
+    n = b.size(2)
+    out = torch.empty([batch, m, n], dtype=x.dtype, device=x.device)
+    for tile_b, tile_m, tile_n in hl.tile([batch, m, n]):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, x[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        out[tile_b, tile_m, tile_n] = acc.to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _fp8_mm(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc.to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _fp8_rowwise_mm(
+    x: torch.Tensor, b: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    sa1 = sa.reshape(m)
+    sb1 = sb.reshape(n)
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = (acc * sa1[tile_m][:, None] * sb1[tile_n]).to(
+            torch.bfloat16
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _fp8_transposed_b_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(0)
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_n, tile_k].T, acc=acc)
+        out[tile_m, tile_n] = acc.to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _fp8_tensorwise_bias_mm(
+    x: torch.Tensor,
+    b: torch.Tensor,
+    sa: float,
+    sb: float,
+    bias: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+        y = acc * sa * sb + bias[tile_n].to(torch.float32)
+        out[tile_m, tile_n] = torch.nn.functional.gelu(y).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bf16_colvec_rowvec_mm(
+    x: torch.Tensor, b: torch.Tensor, rs: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (
+            acc * rs[tile_m][:, None] + bias[tile_n].to(torch.float32)
+        ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bf16_hl_dot_mm(
+    x: torch.Tensor, b: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], b[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = torch.nn.functional.silu(
+            acc + bias[tile_n].to(torch.float32)
+        ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bf16_hl_dot_no_acc(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = acc + hl.dot(x[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _transposed_a_mm(xt: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    k, m = xt.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=xt.dtype, device=xt.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, xt[tile_k, tile_m].T, b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(xt.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _two_matmul_gated(
+    x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w1.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc2 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc1 = torch.addmm(acc1, x[tile_m, tile_k], w1[tile_k, tile_n])
+            acc2 = torch.addmm(acc2, x[tile_m, tile_k], w2[tile_k, tile_n])
+        out[tile_m, tile_n] = (torch.nn.functional.silu(acc1) * acc2).to(x.dtype)
+    return out
+
+
+def _bind_plain(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    a_col_major: bool = False,
+    b_col_major: bool = True,
+) -> helion.runtime.kernel.BoundKernel:
+    x = (
+        torch.empty((k, m), dtype=dtype).T
+        if a_col_major
+        else torch.empty((m, k), dtype=dtype)
+    )
+    b = (
+        torch.empty((n, k), dtype=dtype).T
+        if b_col_major
+        else torch.empty((k, n), dtype=dtype)
+    )
+    return _plain_mm._bind_isolated((x, b))
+
+
+def test_dense_swap_ab_search_eligibility_and_seeds() -> None:
+    with gb300_target(), forbid_cuda_work():
+        for m in (1, 16, 63):
+            bound = _bias_silu_mm._bind_isolated(
+                (
+                    torch.empty((m, 4096), dtype=torch.bfloat16),
+                    torch.empty((4096, 4096), dtype=torch.bfloat16).T,
+                    torch.empty((4096,), dtype=torch.bfloat16),
+                )
+            )
+            state = bound.config_spec.tcgen05
+            assert state.dense_swap_ab_eligible
+            assert surface.dense_swap_ab_search_enabled(state)
+            assert not state.output_edge_persistent_admitted
+            assert TCGEN05_SWAP_AB_CONFIG_KEY in bound.config_spec._flat_fields()
+            seeds = bound.config_spec.compiler_seed_configs
+            swap_seeds = [s for s in seeds if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)]
+            assert swap_seeds
+            assert any(
+                s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY) is True for s in seeds[:4]
+            )
+            for seed in swap_seeds:
+                cfg = dict(bound.config_spec.default_config().config) | dict(
+                    seed.config
+                )
+                bound.config_spec.normalize(cfg, _fix_invalid=False)
+
+        # Ineligible cases: M >= 64, N/K not divisible by 64, fp32,
+        # column-major A, and batched rank-3.
+        for kwargs in (
+            {"m": 64, "n": 4096, "k": 4096},
+            {"m": 128, "n": 4096, "k": 4096},
+            {"m": 1, "n": 96, "k": 4096},
+            {"m": 1, "n": 4096, "k": 96},
+            {"m": 1, "n": 4096, "k": 4096, "dtype": torch.float32},
+            {"m": 16, "n": 4096, "k": 4096, "a_col_major": True},
+        ):
+            bound = _bind_plain(**kwargs)
+            assert not surface.dense_swap_ab_search_enabled(bound.config_spec.tcgen05)
+
+        # Accumulating hl.dot(..., acc=acc) is eligible for both 16-bit and
+        # K-major FP8 e4m3; non-accumulating hl.dot(a, b) is not.
+        bf16_dot_bound = _bf16_hl_dot_mm._bind_isolated(
+            (
+                torch.empty((16, 4096), dtype=torch.bfloat16),
+                torch.empty((4096, 4096), dtype=torch.bfloat16).T,
+                torch.empty((4096,), dtype=torch.bfloat16),
+            )
+        )
+        assert surface.dense_swap_ab_search_enabled(bf16_dot_bound.config_spec.tcgen05)
+        no_acc_bound = _bf16_hl_dot_no_acc._bind_isolated(
+            (
+                torch.empty((16, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+            )
+        )
+        assert not surface.dense_swap_ab_search_enabled(
+            no_acc_bound.config_spec.tcgen05
+        )
+
+        # FP8 e4m3 skinny-M with K-major A & B and K % 128 == 0 is eligible
+        # (with bm >= 16, bk == 128); N-major B and K % 128 != 0 stay ineligible.
+        for m_fp8 in (1, 16, 63):
+            fp8_bound = _fp8_mm._bind_isolated(
+                (
+                    torch.empty((m_fp8, 4096), dtype=torch.float8_e4m3fn),
+                    torch.empty((4096, 4096), dtype=torch.float8_e4m3fn).T,
+                )
+            )
+            fp8_state = fp8_bound.config_spec.tcgen05
+            assert fp8_state.dense_swap_ab_eligible
+            assert surface.dense_swap_ab_search_enabled(fp8_state)
+            assert TCGEN05_SWAP_AB_CONFIG_KEY in fp8_bound.config_spec._flat_fields()
+            m_id = fp8_state.matmul_block_ids[0]
+            assert (
+                fp8_bound.config_spec.block_sizes.block_id_lookup(m_id).min_size == 16
+            )
+            fp8_swap_seeds = [
+                s
+                for s in fp8_bound.config_spec.compiler_seed_configs
+                if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
+            ]
+            assert fp8_swap_seeds
+            for seed in fp8_swap_seeds:
+                assert seed.config["block_sizes"][0] >= 16
+                assert seed.config["block_sizes"][2] == 128
+                cfg = dict(fp8_bound.config_spec.default_config().config) | dict(
+                    seed.config
+                )
+                fp8_bound.config_spec.normalize(cfg, _fix_invalid=False)
+
+        # In-kernel .T on contiguous (N, K) FP8 weight is K-major logical B.
+        fp8_tb_bound = _fp8_transposed_b_mm._bind_isolated(
+            (
+                torch.empty((16, 4096), dtype=torch.float8_e4m3fn),
+                torch.empty((4096, 4096), dtype=torch.float8_e4m3fn),
+            )
+        )
+        assert surface.dense_swap_ab_search_enabled(fp8_tb_bound.config_spec.tcgen05)
+
+        # Ineligible FP8 cases: N-major contiguous (K, N) B and K % 128 != 0.
+        fp8_nmajor_bound = _fp8_mm._bind_isolated(
+            (
+                torch.empty((16, 4096), dtype=torch.float8_e4m3fn),
+                torch.empty((4096, 4096), dtype=torch.float8_e4m3fn),
+            )
+        )
+        assert not surface.dense_swap_ab_search_enabled(
+            fp8_nmajor_bound.config_spec.tcgen05
+        )
+        fp8_k64_bound = _fp8_mm._bind_isolated(
+            (
+                torch.empty((16, 192), dtype=torch.float8_e4m3fn),
+                torch.empty((256, 192), dtype=torch.float8_e4m3fn).T,
+            )
+        )
+        assert not surface.dense_swap_ab_search_enabled(
+            fp8_k64_bound.config_spec.tcgen05
+        )
+
+        bmm_bound = _bmm_plain._bind_isolated(
+            (
+                torch.empty((4, 1, 256), dtype=torch.bfloat16),
+                torch.empty((4, 256, 256), dtype=torch.bfloat16),
+            )
+        )
+        assert not surface.dense_swap_ab_search_enabled(bmm_bound.config_spec.tcgen05)
+
+        # In-kernel transpose of contiguous (K, M) makes logical A col-major
+        # (strides (1, 16) at M=16), which is ineligible for dense swap-AB.
+        trans_a_bound = _transposed_a_mm._bind_isolated(
+            (
+                torch.empty((256, 16), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+            )
+        )
+        assert not trans_a_bound.config_spec.tcgen05.dense_swap_ab_eligible
+        assert not surface.dense_swap_ab_search_enabled(
+            trans_a_bound.config_spec.tcgen05
+        )
+
+        # Multi-matmul (gated MLP) and row-reduction kernels must neither expose
+        # the knob nor widen the M search floor below 64.
+        gated_bound = _two_matmul_gated._bind_isolated(
+            (
+                torch.empty((16, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+            )
+        )
+        assert not gated_bound.config_spec.tcgen05.dense_swap_ab_eligible
+        assert not surface.dense_swap_ab_search_enabled(gated_bound.config_spec.tcgen05)
+        if gated_bound.config_spec.tcgen05.matmul_block_ids is not None:
+            m_id = gated_bound.config_spec.tcgen05.matmul_block_ids[0]
+            assert (
+                gated_bound.config_spec.block_sizes.block_id_lookup(m_id).min_size >= 64
+            )
+
+        row_red_bound = mm_acc_stats._bind_isolated(
+            (
+                torch.empty((16, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+                torch.empty((16, 4), dtype=torch.float32),
+                torch.empty((16, 4), dtype=torch.float32),
+                torch.empty((16, 4), dtype=torch.float32),
+            )
+        )
+        assert not row_red_bound.config_spec.tcgen05.dense_swap_ab_eligible
+        assert not surface.dense_swap_ab_search_enabled(
+            row_red_bound.config_spec.tcgen05
+        )
+        assert row_red_bound.config_spec.tcgen05.matmul_block_ids is not None
+        rr_m_id = row_red_bound.config_spec.tcgen05.matmul_block_ids[0]
+        assert (
+            row_red_bound.config_spec.block_sizes.block_id_lookup(rr_m_id).min_size
+            >= 64
+        )
+        rr_bad = dict(row_red_bound.config_spec.default_config().config) | {
+            "block_sizes": [16, 128, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 4,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        with pytest.raises((exc.InvalidConfig, exc.BackendUnsupported)):
+            row_red_bound.to_code(helion.Config(**rr_bad))
+
+
+def test_dense_swap_ab_normalization_refusals_and_fuzz() -> None:
+    with gb300_target(), forbid_cuda_work():
+        bound = _bind_plain(1, 192, 192)
+        spec = bound.config_spec
+        base = dict(spec.default_config().config)
+
+        # Non-swapped tcgen05 clamps bm < 64 back to 64 in both strict and
+        # fix_invalid=True normalization so existing provided configs still work.
+        small_non_swap = dict(base)
+        small_non_swap["block_sizes"] = [8, 64, 64]
+        small_non_swap[TCGEN05_SWAP_AB_CONFIG_KEY] = False
+        if "cute_matmul_family" in small_non_swap:
+            small_non_swap["cute_matmul_family"] = "tcgen05"
+        strict_non_swap = dict(small_non_swap)
+        spec.normalize(strict_non_swap, _fix_invalid=False)
+        assert strict_non_swap["block_sizes"][0] == 64
+        repaired_non_swap = dict(small_non_swap)
+        spec.normalize(repaired_non_swap, _fix_invalid=True)
+        assert repaired_non_swap["block_sizes"][0] == 64
+
+        # Non-swapped persistent one-CTA on partial M flattens to flat.
+        pers_non_swap = dict(base)
+        pers_non_swap["block_sizes"] = [64, 64, 64]
+        pers_non_swap["pid_type"] = "persistent_interleaved"
+        pers_non_swap["tcgen05_persistence_model"] = "static_persistent"
+        pers_non_swap[TCGEN05_SWAP_AB_CONFIG_KEY] = False
+        if "tcgen05_split_k" in pers_non_swap:
+            pers_non_swap["tcgen05_split_k"] = 1
+        spec.normalize(pers_non_swap, _fix_invalid=True)
+        assert pers_non_swap["pid_type"] == "flat"
+
+        # Invalid swap-AB combinations fail strict refusal: bn=128 / bk=128 not
+        # dividing N=192 / K=192, cluster_m=2, split_k=2, dynamic_clc, and
+        # explicit epi subtile.
+        valid_swap = dict(base) | {
+            "block_sizes": [8, 64, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 4,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in valid_swap:
+            valid_swap["tcgen05_split_k"] = 1
+        spec.normalize(dict(valid_swap), _fix_invalid=False)
+
+        for override in (
+            {"block_sizes": [8, 128, 64]},
+            {"block_sizes": [8, 64, 128]},
+            {"tcgen05_cluster_m": 2},
+            {"tcgen05_split_k": 2},
+            {"tcgen05_persistence_model": "dynamic_clc"},
+            {"tcgen05_epi_subtile_n": 32},
+        ):
+            bad = dict(valid_swap) | override
+            assert repair.dense_swap_ab_refusal(spec.tcgen05, bad) is not None
+            with pytest.raises(exc.InvalidConfig):
+                spec.normalize(bad, _fix_invalid=False)
+
+        # With cute_flat_edge_tma=False, flat partial-M swap-AB is refused in
+        # strict normalization, repaired to persistent under fix_invalid=True,
+        # and refused at direct codegen.
+        no_edge_tma_kernel = helion.kernel(
+            _plain_mm.fn,
+            backend="cute",
+            static_shapes=True,
+            cute_flat_edge_tma=False,
+        )
+        bound_no_fet = no_edge_tma_kernel._bind_isolated(
+            (
+                torch.empty((1, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+            )
+        )
+        flat_swap = dict(bound_no_fet.config_spec.default_config().config) | {
+            "block_sizes": [8, 64, 64],
+            "pid_type": "flat",
+            "tcgen05_persistence_model": "non_persistent",
+            "tcgen05_ab_stages": 4,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in flat_swap:
+            flat_swap["tcgen05_split_k"] = 1
+        assert (
+            repair.dense_swap_ab_refusal(bound_no_fet.config_spec.tcgen05, flat_swap)
+            is not None
+        )
+        with pytest.raises(exc.InvalidConfig):
+            bound_no_fet.config_spec.normalize(dict(flat_swap), _fix_invalid=False)
+        repaired_flat = dict(flat_swap)
+        bound_no_fet.config_spec.normalize(repaired_flat, _fix_invalid=True)
+        assert repaired_flat["pid_type"] == "persistent_interleaved"
+        assert repaired_flat["tcgen05_persistence_model"] == "static_persistent"
+        bound_no_fet.config_spec.normalize(dict(repaired_flat), _fix_invalid=False)
+        with pytest.raises((exc.InvalidConfig, exc.BackendUnsupported)):
+            bound_no_fet.to_code(helion.Config(**flat_swap))
+
+        # Randomized search-space repair is strict-valid and idempotent.
+        rng = random.Random(7)
+        for _ in range(150):
+            cand = dict(base)
+            cand["block_sizes"] = [
+                rng.choice([8, 16, 32, 64, 128, 256]) for _ in range(3)
+            ]
+            cand[TCGEN05_SWAP_AB_CONFIG_KEY] = rng.choice([True, False])
+            cand["pid_type"] = rng.choice(
+                ["flat", "persistent_interleaved", "persistent_blocked"]
+            )
+            cand["tcgen05_ab_stages"] = rng.choice([2, 3, 6, 11, 12])
+            if "tcgen05_split_k" in cand:
+                cand["tcgen05_split_k"] = rng.choice([1, 2, 4])
+            spec.normalize(cand, _fix_invalid=True)
+            snapshot = dict(cand)
+            spec.normalize(cand, _fix_invalid=False)
+            assert cand == snapshot
+
+
+def test_dense_swap_ab_codegen_structure() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # M=1 bias + silu, transposed B (b_k_major=True -> physical a_k_major=True).
+        x = torch.empty((1, 4096), dtype=torch.bfloat16)
+        wt = torch.empty((4096, 4096), dtype=torch.bfloat16).T
+        bias = torch.empty((4096,), dtype=torch.bfloat16)
+        bound = _bias_silu_mm._bind_isolated((x, wt, bias))
+        swap_seed = next(
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get(TCGEN05_SWAP_AB_CONFIG_KEY)
+        )
+        cfg = dict(bound.config_spec.default_config().config) | dict(swap_seed.config)
+        bound.config_spec.normalize(cfg, _fix_invalid=False)
+        code = bound.to_code(helion.Config(**cfg))
+        assert "'kind': 'tcgen05_ab_tma'" in code
+        assert "'kind': 'tcgen05_d_tma'" not in code
+        assert "'m_size': 4096, 'n_size': 1" in code
+        assert "'lhs_tma_order': (1, 0), 'rhs_tma_order': (0, 1)" in code
+        assert "'lhs_idx': 0, 'rhs_idx': 1" in code
+        assert "), b, x, out, bias, block=(32, 6, 1))" in code
+        assert "block=(32, 6, 1)" in code
+        assert "cute.select(out.layout, mode=[1, 0])" in code
+        assert "stride=(1, 0)" in code
+        assert "tile_offset_0 < cutlass.Int32(1)" in code
+        assert "tile_offset_1 + cutlass.Int32(64) <= cutlass.Int32(4096)" in code
+
+        # Contiguous B (b_k_major=False -> physical a_k_major=False).
+        bound_c = _plain_mm._bind_isolated(
+            (
+                torch.empty((16, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16),
+            )
+        )
+        cfg_c = dict(bound_c.config_spec.default_config().config) | {
+            "block_sizes": [16, 64, 128],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 4,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in cfg_c:
+            cfg_c["tcgen05_split_k"] = 1
+        bound_c.config_spec.normalize(cfg_c, _fix_invalid=False)
+        code_c = bound_c.to_code(helion.Config(**cfg_c))
+        assert "'a_k_major': False" in code_c
+        assert "'kind': 'tcgen05_d_tma'" not in code_c
+
+        # 2-D residual add transposes the aux view strides.
+        bound_res = _residual_mm._bind_isolated(
+            (
+                torch.empty((5, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+                torch.empty((5, 256), dtype=torch.bfloat16),
+            )
+        )
+        cfg_res = dict(bound_res.config_spec.default_config().config) | {
+            "block_sizes": [8, 64, 128],
+            "pid_type": "flat",
+            "tcgen05_ab_stages": 4,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in cfg_res:
+            cfg_res["tcgen05_split_k"] = 1
+        bound_res.config_spec.normalize(cfg_res, _fix_invalid=False)
+        code_res = bound_res.to_code(helion.Config(**cfg_res))
+        assert "cute.make_layout((256, 5), stride=(1, 256))" in code_res
+        assert "cute.select(out.layout, mode=[1, 0])" in code_res
+
+
+def test_dense_swap_ab_fp8_normalization_and_rowwise_codegen() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # FP8 rowwise scaling (1 colvec + 1 rowvec) at bm=32 (where
+        # prefer_simt_narrow_store is False) must stay on direct transposed
+        # SIMT store instead of trying hoisted 1-rowvec TMA store, which would
+        # reject the extra colvec operand.
+        bound_m32 = _fp8_rowwise_mm._bind_isolated(
+            (
+                torch.empty((32, 4096), dtype=torch.float8_e4m3fn),
+                torch.empty((14336, 4096), dtype=torch.float8_e4m3fn).T,
+                torch.empty((32, 1), dtype=torch.float32),
+                torch.empty((1, 14336), dtype=torch.float32),
+            )
+        )
+        cfg_m32 = dict(bound_m32.config_spec.default_config().config) | {
+            "block_sizes": [32, 128, 128],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 8,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in cfg_m32:
+            cfg_m32["tcgen05_split_k"] = 1
+        bound_m32.config_spec.normalize(dict(cfg_m32), _fix_invalid=False)
+        code_m32 = bound_m32.to_code(helion.Config(**cfg_m32))
+        assert "'kind': 'tcgen05_ab_tma'" in code_m32
+        assert "'kind': 'tcgen05_d_tma'" not in code_m32
+        assert "'m_size': 14336, 'n_size': 32" in code_m32
+        assert "cute.select(out.layout, mode=[1, 0])" in code_m32
+
+        # Positive TMA-store check: FP8 tensorwise scaling (runtime scalars +
+        # single 1-D rowvec bias) at bm=32 takes the 1-CTA hoisted-bias
+        # TMA-store path (at bm=16, prefer_simt_narrow_store keeps SIMT store).
+        tw_bound = _fp8_tensorwise_bias_mm._bind_isolated(
+            (
+                torch.empty((32, 4096), dtype=torch.float8_e4m3fn),
+                torch.empty((14336, 4096), dtype=torch.float8_e4m3fn).T,
+                0.5,
+                0.25,
+                torch.empty((14336,), dtype=torch.bfloat16),
+            )
+        )
+        tw_cfg = dict(tw_bound.config_spec.default_config().config) | {
+            "block_sizes": [32, 128, 128],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 8,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in tw_cfg:
+            tw_cfg["tcgen05_split_k"] = 1
+        tw_bound.config_spec.normalize(dict(tw_cfg), _fix_invalid=False)
+        tw_code = tw_bound.to_code(helion.Config(**tw_cfg))
+        assert "'kind': 'tcgen05_d_tma'" in tw_code
+        assert "'d_transposed': True" in tw_code
+
+        # M=16 FP8 rowwise decode codegen & normalization checks.
+        bound = _fp8_rowwise_mm._bind_isolated(
+            (
+                torch.empty((16, 4096), dtype=torch.float8_e4m3fn),
+                torch.empty((14336, 4096), dtype=torch.float8_e4m3fn).T,
+                torch.empty((16, 1), dtype=torch.float32),
+                torch.empty((1, 14336), dtype=torch.float32),
+            )
+        )
+        spec = bound.config_spec
+        base = dict(spec.default_config().config)
+        valid_fp8 = dict(base) | {
+            "block_sizes": [16, 128, 128],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 9,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in valid_fp8:
+            valid_fp8["tcgen05_split_k"] = 1
+        spec.normalize(dict(valid_fp8), _fix_invalid=False)
+        code = bound.to_code(helion.Config(**valid_fp8))
+        assert "'kind': 'tcgen05_ab_tma'" in code
+        assert "'kind': 'tcgen05_d_tma'" not in code
+        assert "'m_size': 14336, 'n_size': 16" in code
+        assert "cute.select(out.layout, mode=[1, 0])" in code
+
+        # Regression guard for 16-bit mixed colvec + 1-rowvec epilogues at
+        # swapped bm=128, logical bm=16: must also stay on direct transposed
+        # SIMT store instead of failing in store_epilogue.py.
+        bf16_mixed_bound = _bf16_colvec_rowvec_mm._bind_isolated(
+            (
+                torch.empty((16, 4096), dtype=torch.bfloat16),
+                torch.empty((4096, 4096), dtype=torch.bfloat16).T,
+                torch.empty((16,), dtype=torch.float32),
+                torch.empty((4096,), dtype=torch.bfloat16),
+            )
+        )
+        bf16_mixed_cfg = dict(bf16_mixed_bound.config_spec.default_config().config) | {
+            "block_sizes": [16, 128, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 4,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in bf16_mixed_cfg:
+            bf16_mixed_cfg["tcgen05_split_k"] = 1
+        bf16_mixed_bound.config_spec.normalize(dict(bf16_mixed_cfg), _fix_invalid=False)
+        bf16_mixed_code = bf16_mixed_bound.to_code(helion.Config(**bf16_mixed_cfg))
+        assert "'kind': 'tcgen05_d_tma'" not in bf16_mixed_code
+        assert "cute.select(out.layout, mode=[1, 0])" in bf16_mixed_code
+
+        # Accumulating 16-bit hl.dot(..., acc=acc) compiles cleanly on skinny swap-AB.
+        bf16_dot_bound = _bf16_hl_dot_mm._bind_isolated(
+            (
+                torch.empty((16, 4096), dtype=torch.bfloat16),
+                torch.empty((4096, 4096), dtype=torch.bfloat16).T,
+                torch.empty((4096,), dtype=torch.bfloat16),
+            )
+        )
+        bf16_dot_cfg = dict(bf16_dot_bound.config_spec.default_config().config) | {
+            "block_sizes": [16, 128, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 4,
+            TCGEN05_SWAP_AB_CONFIG_KEY: True,
+        }
+        if "tcgen05_split_k" in bf16_dot_cfg:
+            bf16_dot_cfg["tcgen05_split_k"] = 1
+        bf16_dot_bound.config_spec.normalize(dict(bf16_dot_cfg), _fix_invalid=False)
+        bf16_dot_code = bf16_dot_bound.to_code(helion.Config(**bf16_dot_cfg))
+        assert "'kind': 'tcgen05_d_tma'" in bf16_dot_code
+        assert "'d_transposed': True" in bf16_dot_code
+
+        # FP8 refuses bm=8 and bk=64 strictly and repairs them to bm=16, bk=128.
+        for bad_blocks in ([8, 128, 128], [16, 128, 64]):
+            bad = dict(valid_fp8) | {"block_sizes": bad_blocks}
+            assert repair.dense_swap_ab_refusal(spec.tcgen05, bad) is not None
+            with pytest.raises(exc.InvalidConfig):
+                spec.normalize(dict(bad), _fix_invalid=False)
+            repaired = dict(bad)
+            spec.normalize(repaired, _fix_invalid=True)
+            assert repaired["block_sizes"][0] == 16
+            assert repaired["block_sizes"][2] == 128
+            snapshot = dict(repaired)
+            spec.normalize(repaired, _fix_invalid=False)
+            assert repaired == snapshot
+
+        # Randomized FP8 repair is strict-valid and idempotent.
+        rng = random.Random(19)
+        for _ in range(100):
+            cand = dict(base)
+            cand["block_sizes"] = [rng.choice([16, 32, 64, 128]) for _ in range(3)]
+            cand[TCGEN05_SWAP_AB_CONFIG_KEY] = rng.choice([True, False])
+            cand["pid_type"] = rng.choice(
+                ["flat", "persistent_interleaved", "persistent_blocked"]
+            )
+            cand["tcgen05_ab_stages"] = rng.choice([2, 6, 11, 12])
+            if "tcgen05_split_k" in cand:
+                cand["tcgen05_split_k"] = rng.choice([1, 2, 4])
+            spec.normalize(cand, _fix_invalid=True)
+            snapshot = dict(cand)
+            spec.normalize(cand, _fix_invalid=False)
+            assert cand == snapshot
+
+
+def test_dense_swap_ab_refuses_taller_destination_and_device_if() -> None:
+    """Destinations larger than (M, N) and contractions under a device-dependent
+    if stay off skinny one-CTA tcgen05_swap_ab."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def _taller_dest_mm(
+        x: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        _, n = b.size()
+        for tile_m, tile_n in hl.tile([m, n]):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, x[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = (acc + bias[tile_n].to(torch.float32)).to(x.dtype)
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def _device_if_mm(
+        x: torch.Tensor, b: torch.Tensor, rows: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        _, n = b.size()
+        out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tile_m, tile_n in hl.tile([m, n]):
+            if tile_m.begin < rows[0]:
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, x[tile_m, tile_k], b[tile_k, tile_n])
+                out[tile_m, tile_n] = acc.to(x.dtype)
+        return out
+
+    with gb300_target(), forbid_cuda_work():
+        taller = _taller_dest_mm._bind_isolated(
+            (
+                torch.empty((13, 256), dtype=torch.bfloat16),
+                torch.empty((256, 256), dtype=torch.bfloat16).T,
+                torch.empty((256,), dtype=torch.bfloat16),
+                torch.empty((16, 256), dtype=torch.bfloat16),
+            )
+        )
+        assert taller.config_spec.tcgen05.search_enabled
+        assert not taller.config_spec.tcgen05.dense_swap_ab_eligible
+
+        branched = _device_if_mm._bind_isolated(
+            (
+                torch.empty((1, 4096), dtype=torch.bfloat16),
+                torch.empty((4096, 4096), dtype=torch.bfloat16).T,
+                torch.empty((1,), dtype=torch.int32),
+            )
+        )
+        assert branched.config_spec.tcgen05.search_enabled
+        assert not branched.config_spec.tcgen05.dense_swap_ab_eligible
+        assert not surface.dense_swap_ab_search_enabled(branched.config_spec.tcgen05)

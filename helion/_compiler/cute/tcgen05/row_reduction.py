@@ -1,16 +1,21 @@
-"""Row reductions of a tcgen05 accumulator stored once per output tile.
+"""Row and column reductions of a tcgen05 accumulator stored once per output tile.
 
-A row reduction of the accumulator tile, written once per (row, N tile)::
+A row reduction (``axis=1``, over columns) or column reduction (``axis=0``,
+over rows) of the accumulator tile, written once per tile::
 
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
-        part[tile_m, tile_n.id] = torch.sum(chain(acc), -1)  # or torch.amax
+        part[tile_m, tile_n.id] = torch.sum(chain(acc), -1)  # axis=1 (or amax)
+        c1[tile_m.id, tile_n] = torch.sum(chain(acc), 0)  # axis=0 (or amax)
 
-is a *sink* of the tcgen05 epilogue: the epilogue warps reduce the tile's
-columns in registers and store one value per row, beside (or instead of)
-the tile stores. ``chain`` is any epilogue chain the tile stores accept
+is a *sink* of the tcgen05 epilogue: the epilogue warps reduce the tile along
+its columns (``axis=1``, storing one value per row) or along its rows
+(``axis=0``, combining across the 128 epilogue threads of one CTA and storing
+one value per column, with an optional scalar leading index for rank-3
+batched partial buffers ``c1[leading, tile_m.id, tile_n]``), beside or instead
+of the tile stores. ``chain`` is any epilogue chain the tile stores accept
 (``analyze_tcgen05_unary_epilogue_chain``), so ``torch.sum(vf * vf, 1)`` is
 a sum of squares. A sink joins the accumulator's epilogue sites (the
 accumulator wait and release, the TMEM free) but owns no C ring, TMA store
@@ -74,9 +79,9 @@ _SINK_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Tcgen05RowReductionSink:
-    """``store`` writes ``reduction`` (``reduction_type`` over the tile's
-    columns of ``chain`` applied to ``anchor``'s accumulator) at
-    ``[tile_m, tile_n.id]``."""
+    """``store`` writes ``reduction`` (``reduction_type`` over ``axis`` of
+    ``chain`` applied to ``anchor``'s accumulator) at ``[tile_m, tile_n.id]``
+    (``axis=1``) or ``[[leading,] tile_m.id, tile_n]`` (``axis=0``)."""
 
     store: Node
     reduction: Node
@@ -91,6 +96,13 @@ class Tcgen05RowReductionSink:
     # The nodes only the store lowering emits: the reduction, the
     # ``_mask_to`` of its input and the store's cast of its result.
     owned: frozenset[Node]
+    # Reduced axis of the 2-D tile: 1 = row reduction (over columns, stored at
+    # ``[tile_m, tile_n.id]``), 0 = column reduction (over rows, stored at
+    # ``[tile_m.id, tile_n]`` or ``[leading, tile_m.id, tile_n]``).
+    axis: int = 1
+    # Optional scalar leading index (e.g. ``tile_h.begin``) for rank-3
+    # column-reduction partial destinations.
+    leading_index: Node | int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,9 +166,9 @@ def tcgen05_row_reduction_rides(
     return rides
 
 
-def _row_reduction(node: Node) -> tuple[str, float, Node] | None:
-    """``(type, identity, input)`` of a reduction over the columns of a 2-D
-    FP32 tile that keeps no dim."""
+def _row_reduction(node: Node) -> tuple[str, float, Node, int] | None:
+    """``(type, identity, input, axis)`` of a reduction over the columns
+    (``axis=1``) or rows (``axis=0``) of a 2-D FP32 tile that keeps no dim."""
     spec = _ROW_REDUCTIONS.get(node.target)
     if spec is None or len(node.args) not in (2, 3) or set(node.kwargs) - {"keepdim"}:
         return None
@@ -170,10 +182,16 @@ def _row_reduction(node: Node) -> tuple[str, float, Node] | None:
         or fake.ndim != 2
         or fake.dtype is not torch.float32
         or not isinstance(dims, (list, tuple))
-        or list(dims) not in ([1], [-1])
     ):
         return None
-    return spec[0], spec[1], source
+    dims_list = list(dims)
+    if dims_list in ([1], [-1]):
+        axis = 1
+    elif dims_list in ([0], [-2]):
+        axis = 0
+    else:
+        return None
+    return spec[0], spec[1], source, axis
 
 
 def _is_block_size(node: object, size: object) -> bool:
@@ -205,10 +223,10 @@ def analyze_tcgen05_row_reduction_store(
     dest = dest_node.meta.get("val") if isinstance(dest_node, torch.fx.Node) else None
     if (
         not isinstance(dest, torch.Tensor)
-        or dest.ndim != 2
+        or dest.ndim not in (2, 3)
         or dest.dtype not in _SINK_DTYPES
         or not isinstance(index, (list, tuple))
-        or len(index) != 2
+        or len(index) != dest.ndim
         or not isinstance(value, torch.fx.Node)
     ):
         return None
@@ -225,9 +243,9 @@ def analyze_tcgen05_row_reduction_store(
     reduced = _row_reduction(reduction)
     if reduced is None or len(reduction.users) != 1:
         return None
-    reduction_type, identity, source = reduced
+    reduction_type, identity, source, axis = reduced
     if source.target is _tracing_ops._mask_to:
-        # ``_mask_to(x, other)``: the padded columns read the identity.
+        # ``_mask_to(x, other)``: the padded elements read the identity.
         if len(source.users) != 1 or source.args[1] != identity:
             return None
         owned.add(source)
@@ -237,17 +255,46 @@ def analyze_tcgen05_row_reduction_store(
     masked = reduction.args[0]
     assert isinstance(masked, torch.fx.Node)
     tile_rows, tile_cols = masked.meta["val"].shape
-    rows, column = index
-    # ``part[tile_m, tile_n.id]``: the tile's rows from their first, and its
-    # column tile's index.
-    if not (
-        _is_block_size(rows, tile_rows)
-        and "tile_with_offset" not in rows.meta  # pyrefly: ignore [missing-attribute]
-        and isinstance(column, torch.fx.Node)
-        and column.target is tile_ops.tile_id
-        and _is_block_size(column.args[0], tile_cols)
-    ):
-        return None
+    leading_index: Node | int | None = None
+    if axis == 1:
+        if dest.ndim != 2:
+            return None
+        rows, column = index
+        # ``part[tile_m, tile_n.id]``: the tile's rows from their first, and its
+        # column tile's index.
+        if not (
+            _is_block_size(rows, tile_rows)
+            and "tile_with_offset" not in rows.meta  # pyrefly: ignore [missing-attribute]
+            and isinstance(column, torch.fx.Node)
+            and column.target is tile_ops.tile_id
+            and _is_block_size(column.args[0], tile_cols)
+        ):
+            return None
+    else:
+        if dest.ndim == 3:
+            lead, row_tile_id, cols = index
+            if (isinstance(lead, int) and lead >= 0) or (
+                isinstance(lead, torch.fx.Node)
+                and lead.target is tile_ops.tile_begin
+                and len(lead.args) == 1
+                and isinstance(lead.args[0], torch.fx.Node)
+                and isinstance(lead.meta.get("val"), (int, torch.SymInt))
+            ):
+                leading_index = lead
+            else:
+                return None
+        else:
+            row_tile_id, cols = index
+        # ``part[[leading,] tile_m.id, tile_n]``: the row tile's index and the
+        # tile's columns from their first.
+        if not (
+            isinstance(row_tile_id, torch.fx.Node)
+            and row_tile_id.target is tile_ops.tile_id
+            and _is_block_size(row_tile_id.args[0], tile_rows)
+            and _is_block_size(cols, tile_cols)
+            and "tile_with_offset" not in cols.meta  # pyrefly: ignore [missing-attribute]
+        ):
+            return None
     analyzed = analyze_tcgen05_unary_epilogue_chain(
         None,
         source,
@@ -267,6 +314,8 @@ def analyze_tcgen05_row_reduction_store(
         anchor=anchor,
         tile_shape=(tile_rows, tile_cols),
         owned=frozenset(owned),
+        axis=axis,
+        leading_index=leading_index,
     )
 
 
@@ -280,11 +329,16 @@ def row_reduction_sink_partials(
     block size, a host helper call the type pass recorded
     (``CompileEnvironment.host_helper_calls``) and the launch evaluates under
     the block sizes codegen projects, so it counts the N tiles at whatever
-    width they run; and -1 for any other extent (another helper, another
-    block size, a dynamic extent), which no aligned-N tile takes
+    width they run; ``None`` as well for ``axis=0`` column-reduction sinks,
+    whose partial count is over M tiles and independent of the N tile width;
+    and -1 for any other extent (another helper, another block size, a dynamic
+    extent), which no aligned-N tile takes
     (``pipeline_smem.row_reduction_partials_take``)."""
     partials: list[int | None] = []
     for sink in sinks:
+        if sink.axis == 0:
+            partials.append(None)
+            continue
         destination = sink.store.args[0].meta["val"]  # pyrefly: ignore [missing-attribute]
         columns = destination.shape[1]
         if isinstance(columns, int):

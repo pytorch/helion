@@ -41,6 +41,7 @@ from helion._testing.metal import Q_VIEW
 from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import attention_split_p
 from helion._testing.metal import attention_v_converted
+from helion._testing.metal import bits_scaled_products
 from helion._testing.metal import chained_addmm
 from helion._testing.metal import chained_addmm_scaled
 from helion._testing.metal import chained_around_another
@@ -11361,6 +11362,28 @@ class TestMppFold(_MppCase):
                 self.assertIn("simdgroup_multiply_accumulate", msl)
                 _close(out, ref)
 
+    def test_scale_from_bits(self) -> None:
+        """Each tile's column scales decoded from their float16 bits in the
+        update, on MPP and on fragments."""
+        x = torch.randn(48, 128, device=DEVICE)
+        w = torch.randn(32, 128, device=DEVICE)
+        scales = (torch.rand(32, 4, device=DEVICE) + 0.5).half()
+        tiles = torch.einsum(
+            "mtk,ntk->tmn", _d(x).view(48, 4, 32), _d(w).view(32, 4, 32)
+        )
+        ref = (tiles * _d(scales).T[:, None, :]).sum(0)
+        for config, op in (
+            (helion.Config(block_sizes=[16, 16], metal_matmul="mpp"), "matmul2d"),
+            (fragment_config([16, 32]), "simdgroup_multiply_accumulate"),
+        ):
+            with self.subTest(config=config):
+                out, code, msl = _run(
+                    bits_scaled_products, (x, w, scales.view(torch.int16)), config
+                )
+                self._folded(code, msl)
+                self.assertIn(op, msl)
+                _close(out, ref)
+
     def test_int_carry(self) -> None:
         x = torch.randint(-128, 128, (40, 96), dtype=torch.int8, device=DEVICE)
         y = torch.randint(-128, 128, (96, 48), dtype=torch.int8, device=DEVICE)
@@ -11573,6 +11596,46 @@ def nibble_int8_steps_fold(
 
 
 @helion.kernel(**S)
+def nibble_int8_acc_shifted(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """nibble_int8_acc over the activation's rows from 4 on: the view's last
+    4 rows of the last M tile lie past the tensor, which add nothing."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.int32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.int32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            w = ((nib ^ 8) - 8).to(torch.int8)
+            acc = hl.dot(xq[tm.index + 4, tk], w.T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_int8_steps_fold256(
+    xq: torch.Tensor, wks: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    """nibble_int8_steps_fold with 256-wide groups (MG1.5's W4A8 linears):
+    K-step-major bytes wks [K / 256, N, 128], one K tile a group."""
+    m, k = xq.size()
+    n = wks.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=256):
+            byte = wks[tk.begin // 256, tn, (tk.index - tk.begin) // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(
+                xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=torch.int32
+            )
+            acc = acc + d.to(torch.float32) * s[tk.begin // 256, tn][None, :]
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
 def nibble_half_steps_acc(x: torch.Tensor, wks: torch.Tensor) -> torch.Tensor:
     """nibble_half_acc over K-step-major bytes wks [K / 64, N, 32]."""
     m, k = x.size()
@@ -11586,6 +11649,10 @@ def nibble_half_steps_acc(x: torch.Tensor, wks: torch.Tensor) -> torch.Tensor:
             acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
         out[tm, tn] = acc
     return out
+
+
+#: Bytes of codes packed for an activation's K that holds fewer than they do.
+_PACKED = {270: 136}
 
 
 def _k_steps(wpt: torch.Tensor, step: int) -> torch.Tensor:
@@ -11825,6 +11892,191 @@ class TestMppNibbles(_MppCase):
                 )
                 torch.testing.assert_close(out, row_major, atol=0, rtol=0)
                 _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+    @_mpp_4bit_formats
+    def test_odd_k_keeps_the_codes_computed(self) -> None:
+        """A K loop ending in an odd code takes no 4-bit view, which reads
+        the last byte's other code with the left operand's next element:
+        the codes stay a computed operand, int8 x int4 exact against float64
+        math and half x uint4 within half precision's tolerance, at K tails
+        of 15 and 63 codes."""
+        torch.manual_seed(0)
+        for k, blocks in (
+            (271, [64, 32, 64]),
+            (255, [64, 32, 64]),
+            (271, [64, 32, 32]),
+        ):
+            with self.subTest(k=k, blocks=blocks):
+                xq = torch.randint(-127, 128, (64, k), dtype=torch.int8, device=DEVICE)
+                x = torch.randn(64, k, device=DEVICE).half()
+                wpt = torch.randint(
+                    0, 256, (128, (k + 1) // 2), dtype=torch.uint8, device=DEVICE
+                )
+                config = helion.Config(block_sizes=blocks, num_warps=4)
+                out, _, msl = _run(nibble_int8_acc, (xq, wpt), config)
+                self.assertNotIn("int4b_format", msl)
+                ref = _d(xq) @ _nibble_codes(wpt, signed=True)[:, :k].T
+                torch.testing.assert_close(out.cpu().double(), ref, atol=0, rtol=0)
+                half, _, msl = _run(nibble_half_acc, (x, wpt), config)
+                self.assertNotIn("uint4b_format", msl)
+                _close(half, _d(x) @ _nibble_codes(wpt, signed=False)[:, :k].T)
+        # An odd K long enough for an int8 x int8 op's sum to pass 2**24,
+        # which GPUs before the M5 round, takes no MPP op: exact.
+        xq = torch.randint(-127, 128, (64, 16399), dtype=torch.int8, device=DEVICE)
+        wpt = torch.randint(0, 256, (128, 8200), dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_int8_acc,
+            (xq, wpt),
+            helion.Config(block_sizes=[64, 32, 64], num_warps=4, metal_matmul="mpp"),
+        )
+        self.assertNotIn("matmul2d", msl)
+        ref = _d(xq) @ _nibble_codes(wpt, signed=True)[:, :16399].T
+        torch.testing.assert_close(out.cpu().double(), ref, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
+    @_float_bits_fold
+    def test_staged_codes_match_the_view(self) -> None:
+        """``metal_mpp_stage_nibbles`` stages the codes, as int8 or as the
+        bytes, in a threadgroup tile all the op's SIMD groups read: bit for bit the
+        view's results on the same codes, accumulated by the op and folded
+        per K tile, row-major and K-step-major, at M, N and K tails, over
+        rows whose bytes aren't 16-byte aligned (copied a byte at a time,
+        K = 272), with every byte value and the int8 extremes in the
+        operands and the weight rows permuted."""
+        torch.manual_seed(0)
+        # (kernel, (M, K, N), block sizes, num_warps)
+        cases = (
+            (nibble_int8_acc, (64, 256, 128), [64, 64, 64], 4),
+            (nibble_int8_acc, (40, 288, 72), [32, 32, 64], 2),
+            (nibble_int8_acc, (48, 272, 64), [32, 32, 64], 2),
+            # 270 codes of activation over 272 packed ones (_PACKED): the
+            # view's K isn't the loop's, its extent a bound the handle reads.
+            (nibble_int8_acc, (64, 270, 128), [64, 32, 64], 4),
+            (nibble_int8_fold, (128, 512, 192), [64, 64], 4),
+            (nibble_int8_fold, (50, 192, 200), [32, 64], 2),
+            (nibble_int8_steps_fold, (128, 256, 128), [64, 64], 4),
+            (nibble_int8_steps_fold, (72, 192, 96), [64, 32], 4),
+        )
+        for kernel, (m, k, n), blocks, warps in cases:
+            with self.subTest(
+                kernel=kernel.fn.__name__, shape=(m, k, n), blocks=blocks
+            ):
+                xq = torch.randint(-128, 128, (m, k), dtype=torch.int8)
+                xq[0], xq[-1] = -128, 127
+                half = _PACKED.get(k, (k + 1) // 2)
+                wpt = torch.randint(0, 256, (n, half), dtype=torch.uint8)
+                wpt[0, : min(256, half)] = torch.arange(min(256, half))
+                wpt[1] = 0x88
+                wpt[2] = 0x77
+                wpt = wpt[torch.randperm(n)].to(DEVICE)
+                xq = xq.to(DEVICE)
+                if kernel is nibble_int8_acc:
+                    args: tuple[torch.Tensor, ...] = (xq, wpt)
+                else:
+                    s = torch.rand(k // 64, n, device=DEVICE) + 0.5
+                    bytes_ = wpt if kernel is nibble_int8_fold else _k_steps(wpt, 64)
+                    args = (xq, bytes_, s)
+                config = {"block_sizes": blocks, "num_warps": warps}
+                view, _, msl = _run(kernel, args, helion.Config(**config))
+                self.assertIn("tensor<device int4b_format", msl)
+                # 1: int8 codes; 2: the bytes, read as int4b; and the bytes
+                # in two tiles the K loop alternates, which fit at every case.
+                for stage, buffers, handle in (
+                    (1, 1, "int8_t*)(_mpp_nib"),
+                    (2, 1, "uchar*)(_mpp_nib"),
+                    (2, 2, "uchar*)(_mpp_nib_cur"),
+                ):
+                    staged, _, msl = _run(
+                        kernel,
+                        args,
+                        helion.Config(
+                            **config,
+                            metal_mpp_stage_nibbles=stage,
+                            metal_mpp_stage_buffers=buffers,
+                        ),
+                    )
+                    self.assertIn(f"(threadgroup {handle}", msl)
+                    self.assertNotIn("tensor<device int4b_format", msl)
+                    torch.testing.assert_close(staged, view, atol=0, rtol=0)
+                if kernel is nibble_int8_acc:
+                    ref = _d(xq) @ _nibble_codes(wpt, signed=True)[:, :k].T
+                    torch.testing.assert_close(view.cpu().double(), ref, atol=0, rtol=0)
+
+    @_mpp_4bit_formats
+    @_float_bits_fold
+    def test_stepped_codes_match_the_view(self) -> None:
+        """``metal_mpp_stage_nibbles=3`` stages the codes as int8 in its own
+        K order and steps each SIMD group's op over its rows, the activation
+        gathered in registers in that order: bit for bit the view's results
+        on the same codes, accumulated by the op and folded per K tile,
+        row-major and K-step-major, in one tile and in two that take each K
+        tile's halves (and with each threadgroup one row of threads over the
+        N tiles along the grid's x), at M and N tails, at 32 and 64 columns,
+        over activation rows whose words aren't aligned (read a byte at a
+        time, the K loop's copy that tests each K tile), with every byte value
+        and the int8 extremes in the operands and the weight rows permuted."""
+        torch.manual_seed(0)
+        # (kernel, (M, K, N), block sizes, num_warps, activation offset)
+        cases = (
+            (nibble_int8_acc, (64, 256, 128), [64, 64, 128], 4, 0),
+            (nibble_int8_acc, (100, 512, 72), [64, 64, 256], 4, 0),
+            (nibble_int8_acc, (48, 256, 96), [32, 32, 256], 2, 0),
+            (nibble_int8_acc, (64, 256, 64), [64, 64, 128], 4, 3),
+            (nibble_int8_steps_fold256, (128, 512, 128), [64, 64], 4, 0),
+            (nibble_int8_steps_fold256, (50, 768, 200), [32, 64], 2, 0),
+            # The activation's rows from 4 on: the last tile's last rows lie
+            # past the tensor and add nothing.
+            (nibble_int8_acc_shifted, (64, 256, 64), [64, 64, 128], 4, 0),
+        )
+        for kernel, (m, k, n), blocks, warps, offset in cases:
+            with self.subTest(
+                kernel=kernel.fn.__name__, shape=(m, k, n), blocks=blocks
+            ):
+                wide = torch.randint(-128, 128, (m, k + offset), dtype=torch.int8)
+                wide[0], wide[-1] = -128, 127
+                xq = wide.to(DEVICE)[:, offset : offset + k]
+                wpt = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8)
+                wpt[0, : min(256, k // 2)] = torch.arange(min(256, k // 2))
+                wpt[1] = 0x88
+                wpt[2] = 0x77
+                wpt = wpt[torch.randperm(n)].to(DEVICE)
+                if kernel in (nibble_int8_acc, nibble_int8_acc_shifted):
+                    args: tuple[torch.Tensor, ...] = (xq, wpt)
+                else:
+                    s = torch.rand(k // 256, n, device=DEVICE) + 0.5
+                    args = (xq, _k_steps(wpt, 256), s)
+                config = {"block_sizes": blocks, "num_warps": warps}
+                view, _, msl = _run(kernel, args, helion.Config(**config))
+                self.assertIn("tensor<device int4b_format", msl)
+                for buffers, flat in ((1, False), (2, False), (2, True)):
+                    # The last: each threadgroup one row of threads, the N
+                    # tiles along the grid's x.
+                    geometry = (
+                        {
+                            "pid_type": "xyz",
+                            "loop_orders": [[1, 0]],
+                            "metal_flat_threadgroup": True,
+                        }
+                        if flat
+                        else {}
+                    )
+                    staged, _, msl = _run(
+                        kernel,
+                        args,
+                        helion.Config(
+                            **config,
+                            **geometry,
+                            metal_mpp_stage_nibbles=3,
+                            metal_mpp_stage_buffers=buffers,
+                        ),
+                    )
+                    self.assertIn("execution_simdgroup>", msl)
+                    self.assertNotIn("tensor<device int4b_format", msl)
+                    self.assertEqual("_flat_tid" in msl, flat)
+                    torch.testing.assert_close(staged, view, atol=0, rtol=0)
+                if kernel is nibble_int8_acc:
+                    ref = _d(xq) @ _nibble_codes(wpt, signed=True).T
+                    torch.testing.assert_close(view.cpu().double(), ref, atol=0, rtol=0)
 
     @_mpp_4bit_formats
     def test_half_by_unsigned_codes(self) -> None:

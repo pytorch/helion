@@ -959,3 +959,36 @@ def test_members_loop_extra_mask_store_declines_tcgen05() -> None:
         code = bound.to_code(bound.config_spec.default_config())
     assert bound.config_spec.tcgen05.member_count == 1
     assert "tma_atom_b_m1" not in code
+
+
+def test_members_loop_prices_single_shared_c_ring() -> None:
+    """A members loop's stores share one C ring in smem.default_layout_smem_bytes."""
+    with gb300_target(), forbid_cuda_work():
+        args2 = _args(2, m=512, n=512, k=512)
+        bound2 = members2._bind_isolated(args2)
+    st2 = bound2.config_spec._cute_tcgen05_config
+    assert st2.member_count == 2
+    smem_off = smem.default_layout_smem_bytes(
+        st2,
+        bm=256,
+        bn=256,
+        bk=64,
+        cluster_m=2,
+        ab_stages=5,
+        c_stages=2,
+        stage_rows=False,
+        shared_fanout=False,
+    )
+    smem_shared = smem.default_layout_smem_bytes(
+        st2,
+        bm=256,
+        bn=256,
+        bk=64,
+        cluster_m=2,
+        ab_stages=5,
+        c_stages=2,
+        stage_rows=False,
+        shared_fanout=True,
+    )
+    assert smem_off is not None and smem_shared is not None
+    assert smem_off == smem_shared

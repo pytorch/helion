@@ -51,6 +51,8 @@ import torch
 from ... import exc
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
+from ._constants import FLAT_TID
+from ._constants import INDEX_32_GLOBAL
 from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import NO_FP_CONTRACTION_GLOBAL
@@ -115,6 +117,7 @@ from .mpp_support import mpp_preamble
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
+from .msl_ast_walker import index_quotients
 from .msl_ast_walker import read_only_buffers
 from .msl_ast_walker import select_masked_loads
 from .msl_expr import PHILOX_UNIFORM
@@ -195,9 +198,17 @@ class _MetalKernel:
         ] = {}
         self._keys_overlaps: bool | None = None
         self._keys_tiles: bool | None = None
+        #: The threadgroup's ``(x, y, z)`` layout where the launch dispatches
+        #: its threads as one row (:meth:`lay_out`), else None.
+        self._layout: tuple[int, int, int] | None = None
         #: The persistent counters of a per-tile phased launch, by device
         #: and MPS stream (``metal_launcher.tile_counters``).
         self.tile_counters: dict[tuple[str, int | None], torch.Tensor] = {}
+
+    @property
+    def fn_globals(self) -> dict[str, object]:
+        """The globals of the generated module that defines the kernel."""
+        return self._fn.__globals__
 
     def capture(
         self,
@@ -289,6 +300,8 @@ class _MetalKernel:
             key = (*key, tuple(_constant_base(arg) for arg in args))
         if self._completes_tiles():
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
+        if self._keys_spans:
+            key = (*key, _spans_fit(args))
         plan = self._plans.get(key)
         if plan is None:
             plan = self._plans[key] = self._plan(block_dims, args, by_value)
@@ -311,6 +324,15 @@ class _MetalKernel:
     @functools.cached_property
     def _has_atomic_add(self) -> bool:
         return any(is_atomic_add(node) for node in ast.walk(self._fn_def()))
+
+    @functools.cached_property
+    def _keys_spans(self) -> bool:
+        """Whether the shader depends on whether the tensors' spans fit 32
+        bits (:func:`_spans_fit`): a kernel indexed in 32 bits whose stepped
+        form offsets its views in 32 bits where they do."""
+        return self._fn.__globals__.get(INDEX_32_GLOBAL) is True and _stepped_runs(
+            self._fn_def().body
+        )
 
     @functools.cached_property
     def _keys_lane_relations(self) -> bool:
@@ -354,6 +376,16 @@ class _MetalKernel:
         if self._keys_tiles is None:
             self._keys_tiles = TILE_COMPLETION_GLOBAL in self._fn.__globals__
         return self._keys_tiles
+
+    def lay_out(self, layout: tuple[int, int, int] | None) -> None:
+        """Record that each launch dispatches the threadgroup's threads as
+        one row, which the kernel lays out as ``layout``
+        (``search_surface.METAL_FLAT_THREADGROUP``; the launcher's
+        ``_thread_layout``), or, None, as the launch's own threadgroup.  A
+        kernel's config fixes it, so it never changes once a plan exists."""
+        if layout != self._layout:
+            assert not self._plans, (self._layout, layout)
+            self._layout = layout
 
     @staticmethod
     def _plan_key(
@@ -519,6 +551,7 @@ class _MetalKernel:
                 },
                 apart=apart,
                 compensate_sums=compensate_sums,
+                layout=self._layout,
             )
 
         if not compensate_sums:
@@ -771,6 +804,23 @@ class _PairOptimizationUnavailable(exc.BackendUnsupported):
     """An optional compensated render cannot preserve collective participation or fit scratch."""
 
 
+def _spans_fit(args: tuple[object, ...]) -> bool:
+    """Whether every tensor argument's elements lie within 2**31 of its
+    base: the offsets of a kernel indexed in 32 bits then fit wherever its
+    strides lead, not only within its ``numel``, which is what the kernel's
+    index width checks.  The launch keys on it where the shader depends on
+    it (``_MetalKernel._keys_spans``)."""
+    for arg in args:
+        if isinstance(arg, torch.Tensor) and arg.numel():
+            span = sum(
+                (size - 1) * abs(stride)
+                for size, stride in zip(arg.size(), arg.stride(), strict=True)
+            )
+            if span > torch.iinfo(torch.int32).max:
+                return False
+    return True
+
+
 def _generate_msl_kernel(
     kernel_name: str,
     body_stmts: list[ast.stmt],
@@ -782,6 +832,7 @@ def _generate_msl_kernel(
     apart: Mapping[str, frozenset[str]] = _NOTHING_APART,
     *,
     compensate_sums: bool = True,
+    layout: tuple[int, int, int] | None = None,
 ) -> MSLKernel:
     """Generate a kernel's MSL from Python AST body and actual args.
 
@@ -799,6 +850,14 @@ def _generate_msl_kernel(
     from .mpp_matmul import elementize
     from .mpp_matmul import names_read
 
+    # A flat threadgroup dispatches the layout's threads as one row: every
+    # analysis below reads the layout, and only the kernel's attribute and
+    # the threads' positions read the row.
+    dispatched = required_threads_per_threadgroup
+    flat = layout is not None
+    if layout is not None:
+        assert dispatched == (math.prod(layout), 1, 1), (dispatched, layout)
+        required_threads_per_threadgroup = layout
     tensor_dtypes = {
         name: arg.dtype
         for name, arg in zip(param_names, args, strict=True)
@@ -995,6 +1054,10 @@ def _generate_msl_kernel(
     # such layout per SIMD group along z.
     split = _k_split(body_stmts)
     grid = _grid_runs(body_stmts)
+    # Each SIMD group's op of the stepped form gathers its left input by lane
+    # (``msl_ast_walker._StepGather``) over its SIMD group's rows, which reads
+    # the lane and SIMD group attributes the kernel's signature then declares.
+    stepped = _stepped_runs(body_stmts)
     row_split, row_base, nax = _fragment_row_split(body_stmts)
     assert split == 1 or row_split == 1, (split, row_split)
     simdgroups = split * row_split
@@ -1261,13 +1324,15 @@ def _generate_msl_kernel(
     # lane and SIMD group indices.
     mpp_line_layouts, mpp_line_rows = read_line_globals(fn_globals)
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
-    if simdgroups == 1:
+    if simdgroups == 1 and not flat:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
+    elif simdgroups == 1:
+        attributes.append(("uint", FLAT_TID, "thread_index_in_threadgroup"))
     if uses_fragments:
         attributes.append(("uint", LANE, "thread_index_in_simdgroup"))
-    if uses_registers or mpp_line_layouts:
+    if uses_registers or mpp_line_layouts or stepped:
         attributes.append(("uint", REGISTER_LANE, "thread_index_in_simdgroup"))
-    if simdgroups > 1 or grid or mpp_line_layouts:
+    if simdgroups > 1 or grid or mpp_line_layouts or stepped:
         # The same integer type as the other position attributes.
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
@@ -1291,6 +1356,15 @@ def _generate_msl_kernel(
     if any(n.startswith(SHARE_PREFIX) for n, _, _ in threadgroup_buffers):
         # The shared tile a shared rhs's run takes (``fragment_mma._share_at``).
         prologue.append(f"    ushort {SHARE_PHASE} = 0;")
+    if simdgroups == 1 and flat:
+        # The row's threads in the layout's order: x fastest, as the layout's
+        # own launch numbers them.
+        assert required_threads_per_threadgroup is not None
+        tx, ty, _ = required_threads_per_threadgroup
+        prologue.append(
+            f"    const uint3 tid = uint3({FLAT_TID} % {tx}, ({FLAT_TID} / {tx}) "
+            f"% {ty}, {FLAT_TID} / {tx * ty});"
+        )
     if simdgroups > 1:
         # Each SIMD group's lanes take the layout's threads, in launch order.
         assert layout is not None
@@ -1307,6 +1381,10 @@ def _generate_msl_kernel(
     # globals.
     scratch = [(dtype, name, slots) for name, dtype, slots in threadgroup_buffers]
 
+    # The stepped form's kernels only: over the 4-bit view form's W4A8 GEMMs
+    # the 32-bit quotient ran 0.99-1.05x as fast on the M5 Max, but 0.92x on
+    # MG1.5's qkv projection at 32 rows (a split-K GEMM).
+    index32 = fn_globals.get(INDEX_32_GLOBAL) is True and stepped and _spans_fit(args)
     state = EmitState(
         declared={
             *block_sizes,
@@ -1340,6 +1418,15 @@ def _generate_msl_kernel(
         mpp_lines=mpp_line_layouts,
         mpp_rows=mpp_line_rows,
         fast_folds=fast_math,
+        quotients=index_quotients(body_stmts) if index32 else {},
+        index32=index32,
+        block_sizes=block_sizes,
+        taken=frozenset(param_names)
+        | {
+            node.id
+            for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
+            if isinstance(node, ast.Name)
+        },
     )
 
     body: list[str] = []
@@ -1390,7 +1477,7 @@ def _generate_msl_kernel(
         ),
         params=tuple(params),
         attributes=tuple(attributes),
-        threads=required_threads_per_threadgroup,
+        threads=dispatched,
         constexprs=tuple(constexprs),
         prologue=tuple(prologue),
         scratch=tuple(scratch),
@@ -1928,6 +2015,26 @@ def _grid_runs(body_stmts: list[ast.stmt]) -> bool:
         and any(k.arg == "grid" for k in node.keywords)
         for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
     )
+
+
+def _stepped_runs(body_stmts: list[ast.stmt]) -> bool:
+    """Whether the body has MPP runs of the stepped form
+    (``mpp_matmul.steps_nibbles``): form 3 of their ``nibbles`` keyword."""
+    for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == RUN
+        ):
+            continue
+        for k in node.keywords:
+            if (
+                k.arg == "nibbles"
+                and isinstance(k.value, ast.List)
+                and ast.literal_eval(k.value.elts[3]) == 3
+            ):
+                return True
+    return False
 
 
 def _k_split(body_stmts: list[ast.stmt]) -> int:

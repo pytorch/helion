@@ -1367,19 +1367,27 @@ def test_roots_with_cta_pair_seeds_take_no_one_cta_seeds() -> None:
 
 
 def test_rank3_roots_against_a_shared_weight_launch_per_root() -> None:
-    # Rank-3 A tiles against a B without a batch mode: the roots launch per
-    # root on tcgen05.  Their single-output allocation proof declines the
-    # shared B, so they stay on the flat one-CTA launches, with no
-    # persistent region schedule and no merge.
+    # Rank-3 A tiles against a rank-2 shared weight B without a batch mode:
+    # ``analyze_pipeline_smem_facts`` admits the mixed rank-(3, 2) operands,
+    # so the roots expose persistent region schedules (per-root and merged)
+    # alongside the per-root default launch on tcgen05.
     bound = _bound("rank3_shared_w", 16, 128, (128, 256))
     state = bound.config_spec._cute_tcgen05_config
     assert state.materialized_matmul_batches == (16, 16)
-    assert surface.region_pid_type_choices(state) is None
+    assert surface.region_pid_type_choices(state) == (
+        "inherit",
+        "persistent_blocked",
+        "persistent_interleaved",
+    )
     with cpu_target():
-        code = bound.to_code(bound.config_spec.default_config())
-    stages = stage_sources(code)
-    assert len(stages) == 2
-    assert all("make_trivial_tiled_mma" in stage for stage in stages)
+        default_code = bound.to_code(bound.config_spec.default_config())
+        merged_code = bound.to_code(_merged_seed(bound))
+    default_stages = stage_sources(default_code)
+    assert len(default_stages) == 2
+    assert all("make_trivial_tiled_mma" in stage for stage in default_stages)
+    merged_stages = stage_sources(merged_code)
+    assert len(merged_stages) == 1
+    assert "make_trivial_tiled_mma" in merged_stages[0]
 
 
 def test_transposed_host_views_launch_and_merge() -> None:

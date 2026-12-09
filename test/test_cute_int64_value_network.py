@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from test.cute_population_contracts import _target
-from test.test_cute_topk import _simulate_network_topk_fragment
 
 import helion
 from helion._compiler.cute.autotune.heuristics.cute_fragment_topk_network import (
@@ -20,6 +19,7 @@ from helion._compiler.cute.autotune.heuristics.cute_fragment_topk_network import
 from helion._compiler.cute.selection.ordered_selection import selection_values_only
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_fragment_models import _simulate_network_topk_fragment
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only

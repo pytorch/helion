@@ -3,6 +3,8 @@ from __future__ import annotations
 import linecache
 
 from ... import exc
+from ..host_tensor_placeholders import module_globals
+from ..host_tensor_placeholders import raise_unloaded_host_tensor
 
 # cache_key -> @flyc.jit-wrapped launcher / flyc.CompiledFunction. Both grow
 # unbounded across distinct (kernel, nargs, grid, threads) keys; acceptable for
@@ -82,7 +84,18 @@ def _make(kernel):
     if compiled is None:
         import flydsl.compiler as _flyc  # pyrefly: ignore[missing-import]
 
-        compiled = _flyc.compile(_flydsl_jit_cache[cache_key], *args, _flydsl_stream)
+        try:
+            compiled = _flyc.compile(
+                _flydsl_jit_cache[cache_key], *args, _flydsl_stream
+            )
+        except Exception as error:
+            # FlyDSL traces the kernel here: a use of an unloaded host tensor
+            # that it traces fails on the placeholder that names the tensor.
+            raise_unloaded_host_tensor(
+                error,
+                lambda: module_globals(flydsl_kernel),
+            )
+            raise
         if compiled is None:
             # COMPILE_ONLY: flyc compiled the kernel but built nothing to run.
             # Not cached: a cached None would be called on the next launch.

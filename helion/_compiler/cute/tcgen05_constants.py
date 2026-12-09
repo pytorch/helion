@@ -1603,6 +1603,25 @@ TCGEN05_SPLIT_K_EXCHANGE_CHOICES: tuple[str, ...] = (
 #             _helion_mm_body(..., tma_atom_a_fb, ..., True)
 #     ...launch(grid=..., cluster=[2, 2, 1], fallback_cluster=[2, 1, 1], smem_merge_branch_allocs=True)
 TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY = "tcgen05_fallback_cluster"
+TCGEN05_SWAP_AB_CONFIG_KEY = "tcgen05_swap_ab"
+TCGEN05_SWAP_AB_BLOCK_MS: tuple[int, ...] = (8, 16, 32, 64)
+# FP8 tcgen05 requires MMA N >= 16 (swapped logical M >= 16) and a full
+# 128-byte K-major swizzle atom (128 FP8 elements along K).
+TCGEN05_SWAP_AB_FP8_BLOCK_MS: tuple[int, ...] = (16, 32, 64)
+TCGEN05_SWAP_AB_BLOCK_NKS: tuple[int, ...] = (64, 128)
+TCGEN05_SWAP_AB_FP8_BLOCK_KS: tuple[int, ...] = (128,)
+
+
+def tcgen05_swap_ab_block_ms(is_fp8: bool) -> tuple[int, ...]:
+    """Valid logical M (swapped MMA N) tiles for one-CTA skinny ``tcgen05_swap_ab``."""
+    return TCGEN05_SWAP_AB_FP8_BLOCK_MS if is_fp8 else TCGEN05_SWAP_AB_BLOCK_MS
+
+
+def tcgen05_swap_ab_block_ks(is_fp8: bool) -> tuple[int, ...]:
+    """Valid K tiles for one-CTA skinny ``tcgen05_swap_ab``."""
+    return TCGEN05_SWAP_AB_FP8_BLOCK_KS if is_fp8 else TCGEN05_SWAP_AB_BLOCK_NKS
+
+
 # Upper wave bound (in 2x2 cluster slots) where static_persistent twins of 2x2
 # seeds are also emitted under ``tcgen05_fallback_cluster``: on moderate grids
 # (1..8 waves of 2x2 slots, e.g. bf16 1000x28672x4096: 224 slots = 5.89 waves
@@ -1694,9 +1713,13 @@ class Tcgen05RowvecAuxRow(NamedTuple):
 
     itemsize: int
     # The store lowering stages the row converted to FP32 once per tile
-    # (``memory_ops`` ``rowvec_stage_promotes_to_f32``): a 16-bit row that only
-    # the FP32 root op ``acc <op> row`` consumes.
+    # (``store_epilogue`` ``rowvec_stage_promotes_to_f32``): a 16-bit row that
+    # the epilogue chain always reads as FP32.
     promoted: bool
+    # Whether the store lowering can stage this row in SMEM (False for
+    # per-batch rows whose trailing N axis is non-contiguous or whose leading
+    # batch stride is not statically 16-byte aligned).
+    stageable: bool = True
 
 
 class Tcgen05RowvecAuxFacts(NamedTuple):
@@ -1715,15 +1738,31 @@ class Tcgen05RowvecAuxFacts(NamedTuple):
     output_itemsize: int
     rows: tuple[Tcgen05RowvecAuxRow, ...]
     output_count: int = 1
-    # Element sizes of the exact-shape rank-2 auxiliary operands on the store
-    # that reads the most bytes of them (whose presence keeps the plan's
-    # with-source epilogue subtile).
+    # Element sizes of the exact-shape rank-2 or rank-3 auxiliary operands on
+    # the store that reads the most bytes of them (whose presence keeps the
+    # plan's with-source epilogue subtile).
     exact_aux_itemsizes: tuple[int, ...] = ()
-    # Those the staged aux load modes carry (``stages_through_smem_ring``: not
-    # a boolean mask), on the store that stages the most bytes: one
-    # ``tcgen05_aux_stages``-deep ring of epilogue subtiles per operand, in
-    # its own dtype.
+    # Those the epilogue-issued ``epi_tma`` ring carries
+    # (``stages_through_epi_tma_ring``: rank-2 or rank-3, not a boolean mask),
+    # on the store that stages the most bytes: one ``tcgen05_aux_stages``-deep
+    # ring of epilogue subtiles per operand, in its own dtype.
     ring_aux_itemsizes: tuple[int, ...] = ()
+    # Pure 1D row-vector subexpressions cooperatively evaluated once per column
+    # into CTA-shared FP32 SMEM (``tcgen05.rowvec_hoist``), regardless of
+    # ``tcgen05_aux_load_placement``, and the subset of ``rows`` still staged
+    # when hoisting suppresses exclusive leaves.
+    hoisted_rowvec_expr_count: int = 0
+    hoisted_rowvec_remaining_rows: tuple[Tcgen05RowvecAuxRow, ...] = ()
+    # Whether every analyzed matmul reads at least two auxiliary tensor loads
+    # (deduplicated per store value, matching
+    # ``discover_tcgen05_aux_tensor_descriptors``) and whether any analyzed
+    # output store is column-major, so ``smem.epilogue_subtile`` mirrors
+    # ``cute_mma``'s ``tcgen05_multi_aux_subtile`` (128, 32) narrowing.
+    multi_aux_operands: bool = False
+    output_column_major: bool = False
+    # Those the producer-warp aux ring carries (``stages_through_smem_ring``:
+    # rank-2 only, not a boolean mask), priced by ``aux_producer_ring_smem``.
+    producer_ring_aux_itemsizes: tuple[int, ...] = ()
 
 
 def tcgen05_rowvec_stage_smem_bytes(
@@ -1740,6 +1779,8 @@ def tcgen05_rowvec_stage_smem_bytes(
     """
     total = 0
     for row in rows:
+        if not row.stageable:
+            continue
         if row.promoted and bn % 32 == 0:
             total += bn * 4
         elif row.itemsize == 4 and bn % 128 == 0 and bn >= 64:
@@ -1750,7 +1791,11 @@ def tcgen05_rowvec_stage_smem_bytes(
 
 
 def tcgen05_partial_output_row_stage_smem_bytes(
-    *, rows: tuple[Tcgen05RowvecAuxRow, ...], bn: int, slots: int = 1
+    *,
+    rows: tuple[Tcgen05RowvecAuxRow, ...],
+    bn: int,
+    slots: int = 1,
+    promote_f32: bool = True,
 ) -> int:
     """An upper bound on the per-CTA SMEM of the partial-output TMA store's row
     stages for an N tile of ``bn`` across ``slots`` slots: each row-vector
@@ -1763,7 +1808,7 @@ def tcgen05_partial_output_row_stage_smem_bytes(
     raw = slots * sum(bn * row.itemsize for row in rows)
     promoted = (
         sum(tcgen05_round_up_smem_bytes(bn * 4, 128) for row in rows if row.promoted)
-        if slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS
+        if promote_f32 and slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS
         else 0
     )
     return raw + promoted
@@ -1941,8 +1986,9 @@ TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY = "tcgen05_tvm_ffi_launch"
 # (``aux_stages_autotune_fragments`` in ``tcgen05_config/surface.py``)
 # searches the knob only for the ``_aux_tma_edge_search_enabled`` family so
 # other paths stay byte-identical at the default; elsewhere it only encodes a
-# compiler seed's other depth (search-only; the ``epi_tma`` default's
-# deeper ring). (Cycle 46 widened ``_aux_tma_search_enabled`` to also admit
+# compiler seed's other depth (search-only; the ``epi_tma`` default's or
+# short-K batched CLC ``tma`` seed's deeper ring).
+# (Cycle 46 widened ``_aux_tma_search_enabled`` to also admit
 # the full-tile cluster_m=2 family, but this stage-count knob remains scoped
 # to the edge gate because its choices were measured only on the T8/CLC
 # edge rows.)
@@ -2927,3 +2973,9 @@ def tcgen05_grouped_worklist_smem_bytes(
 # of the CTA's 64 rows: one FP32 value per row
 # (``tcgen05.row_reduction_epilogue``).
 TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES = 64 * 4
+
+# Shared memory a column-reduction sink (axis=0 over 128 rows on one CTA) hands
+# warp partials through across the 4 epilogue warps: 4 warps x up to 64 columns
+# per epilogue subtile x 4 bytes (``tcgen05.row_reduction_epilogue``). One buffer
+# is allocated per kernel and reused across subtiles and column-reduction sinks.
+TCGEN05_COL_REDUCTION_EXCHANGE_BYTES = 4 * 64 * 4

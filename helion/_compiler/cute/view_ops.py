@@ -11,7 +11,6 @@ from __future__ import annotations
 import ast
 import math
 from typing import TYPE_CHECKING
-from typing import cast
 
 import torch
 
@@ -34,6 +33,7 @@ from ..ast_read_writes import HELION_LANE_ORDERED_ATTR
 from ..compile_environment import CompileEnvironment
 from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
+from .handler_ops import promoted_stack_operands
 from .target_facts import static_smem_budget
 
 if TYPE_CHECKING:
@@ -993,16 +993,7 @@ def refuse_unlisted_forms(cg: object, *, scans: bool = False) -> None:
     form, at_its_own = found
     if not scans:
         raise _unlisted(form, _MASKED_STACK_STORE, at_its_own=at_its_own)
-    holds, since, advice, own, forms = _UNSIGNED_WARP_SCAN
-    if form == _STACK_ACCESS_BESIDE_THE_SCAN:
-        # A load of unsigned elements through a stack tensor holds the signed
-        # integer of their width, in whichever kernel it stands.
-        advice = (
-            f"{advice}; where the elements of the stack tensor are unsigned, "
-            "store them as they are in the other kernel (their bits are right) "
-            "and widen or compare them from an ordinary tensor"
-        )
-    raise _unlisted(form, (holds, since, advice, own, forms), at_its_own=at_its_own)
+    raise _unlisted(form, _UNSIGNED_WARP_SCAN, at_its_own=at_its_own)
 
 
 def _split_leaf_expr(
@@ -1119,7 +1110,7 @@ def _check_split_smem_exchange(
 
 
 def _unbound_stack_operands(
-    state: CodegenState, input_node: torch.fx.Node
+    state: CodegenState, input_node: torch.fx.Node, names: tuple[str, str]
 ) -> list[ast.AST] | None:
     """``hl.split`` of ``torch.unbind(torch.stack((a, b), d), d)`` is ``(a, b)``.
 
@@ -1134,12 +1125,36 @@ def _unbound_stack_operands(
         return None
     tensors = stack.args[0]
     assert isinstance(tensors, (list, tuple))
-    values = [
-        state.env[tensor] for tensor in tensors if isinstance(tensor, torch.fx.Node)
-    ]
-    if len(values) != 2 or not all(isinstance(value, ast.AST) for value in values):
+    values: list[ast.AST] = []
+    dtypes: list[torch.dtype] = []
+    for tensor in tensors:
+        if not isinstance(tensor, torch.fx.Node):
+            return None
+        value = state.env[tensor]
+        logical = tensor.meta.get("val")
+        if not isinstance(value, ast.AST) or not isinstance(logical, torch.Tensor):
+            return None
+        values.append(value)
+        dtypes.append(logical.dtype)
+    result = stack.meta.get("val")
+    if len(values) != 2 or not isinstance(result, torch.Tensor):
         return None
-    return cast("list[ast.AST]", values)
+    # The shortcut needs the same operand promotion as storing the stack.
+    # It never merges its two halves into a raw DSL selection.
+    original = [state.codegen.type_witness(value) for value in values]
+    promoted = promoted_stack_operands(
+        values,
+        dtypes,
+        result.dtype,
+        state.device_function,
+        unbind=state.fx_node,
+        has_type_witness=any(a is not b for a, b in zip(values, original, strict=True)),
+    )
+    if promoted is None:
+        return values
+    for name, source in zip(names, original, strict=True):
+        state.codegen.record_type_witness(name, source)
+    return promoted
 
 
 def _pair_coord_info(cg: GenerateAST, node: torch.fx.Node) -> dict[object, object]:
@@ -1212,7 +1227,7 @@ def _(state: CodegenState) -> list[ast.AST]:
 
     lo_var = df.new_var("split_lo")
     hi_var = df.new_var("split_hi")
-    halves = _unbound_stack_operands(state, input_node)
+    halves = _unbound_stack_operands(state, input_node, (lo_var, hi_var))
     if halves is None:
         # The re-read and the exchange both reach the pair element by moving
         # the pair dim's coordinate.
@@ -1312,8 +1327,22 @@ def _(state: CodegenState) -> ast.AST:
         state.codegen, fx_node, output_val, new_dim, strict=True
     )
 
-    return expr_from_string(
-        f"(({{a}}) if ({selector}) == cutlass.Int32(0) else ({{b}}))",
-        a=state.ast_arg(0),
-        b=state.ast_arg(1),
+    def select(a: ast.AST, b: ast.AST) -> ast.AST:
+        return expr_from_string(
+            f"(({{a}}) if ({selector}) == cutlass.Int32(0) else ({{b}}))", a=a, b=b
+        )
+
+    a, b = state.ast_arg(0), state.ast_arg(1)
+    raw_a, raw_b = state.codegen.type_witness(a), state.codegen.type_witness(b)
+    if raw_a is a and raw_b is b:
+        return select(a, b)
+    backend = CompileEnvironment.current().backend
+    dtype = output_val.dtype
+    raw_join = select(raw_a, raw_b)
+    result = expr_from_string(
+        "_cute_join_cast({value}, {type_source})",
+        value=select(backend.cast_ast(a, dtype), backend.cast_ast(b, dtype)),
+        type_source=backend.cast_ast(raw_join, dtype),
     )
+    state.codegen.record_type_witness(result, raw_join)
+    return result

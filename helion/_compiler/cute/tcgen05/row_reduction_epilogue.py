@@ -62,19 +62,27 @@ from ..math_templates import float_literal
 from ..strategies import tcgen05_resolve_epilogue_tile
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
+from ..tcgen05_constants import TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
+from .row_reduction import Tcgen05RowReductionSink
 
 if TYPE_CHECKING:
     import ast
     from collections.abc import Sequence
+    from typing import Protocol
 
     from ...inductor_lowering import CodegenState
+    from ..cute_epilogue import Tcgen05UnaryEpilogueChain
     from ..device_state import CuteTcgen05StoreValue
     from .row_reduction import Tcgen05RowReductionRide
-    from .row_reduction import Tcgen05RowReductionSink
+
+    class _SinkWithChain(Protocol):
+        @property
+        def chain(self) -> Tcgen05UnaryEpilogueChain: ...
+
 
 _ROW_MAJOR = "cutlass.utils.layout.LayoutEnum.ROW_MAJOR"
 
@@ -93,7 +101,9 @@ def _ownership(value: CuteTcgen05StoreValue) -> str | None:
 def _refusal(
     state: CodegenState,
     value: CuteTcgen05StoreValue,
-    sinks: Sequence[Tcgen05RowReductionSink],
+    sinks: Sequence[_SinkWithChain],
+    *,
+    allow_aux: bool = False,
 ) -> str | None:
     """What the sinks need that this epilogue lacks, or ``None``."""
     plan = state.device_function.cute_state.tcgen05.matmul_plan
@@ -103,6 +113,7 @@ def _refusal(
         return "a 64- or 128-row tile per CTA"
     if (
         value.orientation is not Tcgen05Orientation.MN
+        or value.transposed_output
         or value.row_union is not None
         or value.segment_store_m_offset
         or value.split_k_last
@@ -115,8 +126,13 @@ def _refusal(
         return "a dense M,N tile without K splits"
     if plan.has_store_warp:
         return "no store warp"
-    if any(sink.chain.auxiliary_tensor_loads for sink in sinks):
+    if not allow_aux and any(sink.chain.auxiliary_tensor_loads for sink in sinks):
         return "a chain without auxiliary loads"
+    if any(
+        isinstance(sink, Tcgen05RowReductionSink) and sink.axis == 0 for sink in sinks
+    ):
+        if _ownership(value) != "thread" or value.lifecycle_context.is_two_cta:
+            return "a single-CTA 128-row tile for column reductions"
     return None
 
 
@@ -154,7 +170,142 @@ def _reduce(reduction_type: str, fragment: str, identity: float) -> str:
     return f"{fragment}.reduce(cute.ReductionOp.{op}, {float_literal(identity)}, 0)"
 
 
-def tcgen05_rides_embeddable(state: CodegenState, value: CuteTcgen05StoreValue) -> bool:
+def _leading_index_expr(state: CodegenState, leading_index: torch.fx.Node | int) -> str:
+    """CuTe Int32 expression for a column-reduction sink's leading axis index."""
+    if isinstance(leading_index, int):
+        return f"cutlass.Int32({leading_index})"
+    env = CompileEnvironment.current()
+    block_id = env.resolve_block_id(leading_index.args[0].meta["val"])  # pyrefly: ignore [missing-attribute]
+    assert block_id is not None
+    return _cute_tile_begin_expr(state, env.block_sizes[block_id].var)
+
+
+def _col_subtile_reduce_and_store(
+    state: CodegenState,
+    value: CuteTcgen05StoreValue,
+    sink: Tcgen05RowReductionSink,
+    *,
+    values: str,
+    tree: str,
+    coords: str,
+    col_row: str,
+    col_warp: str,
+    col_lane: str,
+    col_barrier: str,
+    col_exchange: str,
+    m_size: int,
+    n_size: int,
+    m_tile_id: str,
+) -> list[str]:
+    """Reduce one subtile's columns across the 128 epilogue threads (1 row per
+    thread across 4 warps) and write warp 0's coalesced partial outputs."""
+    df = state.device_function
+    env = CompileEnvironment.current()
+    dest = sink.store.args[0].meta["val"]  # pyrefly: ignore [missing-attribute]
+    dest_name = df.tensor_arg(dest).name
+    dest_dtype = env.backend.dtype_str(dest.dtype)
+    idx_prefix: list[str] = []
+    if sink.leading_index is not None:
+        idx_prefix.append(_leading_index_expr(state, sink.leading_index))
+    idx_prefix.append(m_tile_id)
+    pointer = _cute_scalar_pointer_expr(dest_name, [*idx_prefix, "_tcgen05_col_c"])
+    val_expr = (
+        f"({tree}[_tcgen05_col_i] if {col_row} < cutlass.Int32({m_size}) "
+        f"else cutlass.Float32({float_literal(sink.identity)}))"
+        if m_size % value.bm
+        else f"{tree}[_tcgen05_col_i]"
+    )
+    bfly_combine = _combine_scalar(
+        sink.reduction_type, "_tcgen05_col_v", "_tcgen05_col_p"
+    )
+    rs_combine = _combine_scalar(
+        sink.reduction_type, "_tcgen05_rs_keep", "_tcgen05_rs_peer"
+    )
+    c01 = _combine_scalar(sink.reduction_type, "_tcgen05_col_w0", "_tcgen05_col_w1")
+    c23 = _combine_scalar(sink.reduction_type, "_tcgen05_col_w2", "_tcgen05_col_w3")
+    ctot = _combine_scalar(sink.reduction_type, c01, c23)
+    rs_buf = df.new_var("tcgen05_col_rs")
+    masked_val = (
+        f"({tree}[_tcgen05_col_base + _tcgen05_col_j] if {col_row} < cutlass.Int32({m_size}) "
+        f"else cutlass.Float32({float_literal(sink.identity)}))"
+        if m_size % value.bm
+        else f"{tree}[_tcgen05_col_base + _tcgen05_col_j]"
+    )
+    return [
+        f"{tree}.store({values})",
+        f"_tcgen05_col_k = cutlass.const_expr(cute.size({tree}))",
+        "assert cutlass.const_expr(_tcgen05_col_k <= 64)",
+        "_tcgen05_col_chunks = cutlass.const_expr(_tcgen05_col_k // 32)",
+        f"{rs_buf} = cute.make_rmem_tensor(32, cutlass.Float32)",
+        # Reduce-scatter each 32-column chunk across the warp in 31 shuffles
+        # (16 + 8 + 4 + 2 + 1) instead of 32 * 5 = 160 all-reduce shuffles:
+        # after step s (half = 16 >> s), each lane holds only the half of the
+        # active columns matching its lane bit, ending with lane l holding
+        # column (base + l) reduced over all 32 rows of the warp.
+        (
+            "for _tcgen05_col_ch in cutlass.range_constexpr(_tcgen05_col_chunks):\n"
+            "    _tcgen05_col_base = cutlass.const_expr(_tcgen05_col_ch * 32)\n"
+            "    for _tcgen05_col_j in cutlass.range_constexpr(32):\n"
+            f"        {rs_buf}[_tcgen05_col_j] = {masked_val}\n"
+            "    for _tcgen05_col_s in cutlass.range_constexpr(5):\n"
+            "        _tcgen05_col_half = cutlass.const_expr(16 >> _tcgen05_col_s)\n"
+            f"        _tcgen05_rs_hi = ({col_lane} & cutlass.Int32(_tcgen05_col_half)) != cutlass.Int32(0)\n"
+            "        for _tcgen05_col_j in cutlass.range_constexpr(_tcgen05_col_half):\n"
+            f"            _tcgen05_rs_lo_v = {rs_buf}[_tcgen05_col_j]\n"
+            f"            _tcgen05_rs_hi_v = {rs_buf}[_tcgen05_col_j + _tcgen05_col_half]\n"
+            "            _tcgen05_rs_keep = _tcgen05_rs_hi_v if _tcgen05_rs_hi else _tcgen05_rs_lo_v\n"
+            "            _tcgen05_rs_send = _tcgen05_rs_lo_v if _tcgen05_rs_hi else _tcgen05_rs_hi_v\n"
+            "            _tcgen05_rs_peer = cute.arch.shuffle_sync_bfly("
+            "_tcgen05_rs_send, offset=_tcgen05_col_half)\n"
+            f"            {rs_buf}[_tcgen05_col_j] = {rs_combine}\n"
+            f"    {col_exchange}[{col_warp} * cutlass.Int32(_tcgen05_col_k) "
+            f"+ cutlass.Int32(_tcgen05_col_base) + {col_lane}] = {rs_buf}[0]"
+        ),
+        (
+            "for _tcgen05_col_i in cutlass.range_constexpr(_tcgen05_col_chunks * 32, _tcgen05_col_k):\n"
+            f"    _tcgen05_col_v = {val_expr}\n"
+            "    for _tcgen05_col_d in cutlass.range_constexpr(5):\n"
+            "        _tcgen05_col_p = cute.arch.shuffle_sync_bfly("
+            "_tcgen05_col_v, offset=1 << _tcgen05_col_d)\n"
+            f"        _tcgen05_col_v = {bfly_combine}\n"
+            f"    if {col_lane} == cutlass.Int32(_tcgen05_col_i % 32):\n"
+            f"        {col_exchange}[{col_warp} * cutlass.Int32(_tcgen05_col_k) "
+            "+ cutlass.Int32(_tcgen05_col_i)] = _tcgen05_col_v"
+        ),
+        f"{col_barrier}.arrive_and_wait()",
+        (
+            f"_tcgen05_col_coords = {coords}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
+            "for _tcgen05_col_ch in cutlass.range_constexpr(_tcgen05_col_chunks):\n"
+            f"    if {col_warp} == cutlass.Int32(_tcgen05_col_ch % 4):\n"
+            "        _tcgen05_col_idx = cutlass.Int32(_tcgen05_col_ch * 32) + "
+            f"{col_lane}\n"
+            "        _tcgen05_col_c = _tcgen05_col_coords[_tcgen05_col_idx][1]\n"
+            f"        if _tcgen05_col_c < cutlass.Int32({n_size}):\n"
+            f"            _tcgen05_col_w0 = {col_exchange}[_tcgen05_col_idx]\n"
+            f"            _tcgen05_col_w1 = {col_exchange}[cutlass.Int32(_tcgen05_col_k) + _tcgen05_col_idx]\n"
+            f"            _tcgen05_col_w2 = {col_exchange}[cutlass.Int32(2 * _tcgen05_col_k) + _tcgen05_col_idx]\n"
+            f"            _tcgen05_col_w3 = {col_exchange}[cutlass.Int32(3 * _tcgen05_col_k) + _tcgen05_col_idx]\n"
+            f"            {pointer}.store({dest_dtype}({ctot}))\n"
+            f"if {col_warp} == cutlass.Int32(0):\n"
+            "    for _tcgen05_col_i in cutlass.range_constexpr(_tcgen05_col_chunks * 32, _tcgen05_col_k):\n"
+            f"        if {col_lane} == cutlass.Int32(_tcgen05_col_i % 32):\n"
+            "            _tcgen05_col_c = _tcgen05_col_coords[_tcgen05_col_i][1]\n"
+            f"            if _tcgen05_col_c < cutlass.Int32({n_size}):\n"
+            f"                _tcgen05_col_w0 = {col_exchange}[cutlass.Int32(_tcgen05_col_i)]\n"
+            f"                _tcgen05_col_w1 = {col_exchange}[cutlass.Int32(_tcgen05_col_k + _tcgen05_col_i)]\n"
+            f"                _tcgen05_col_w2 = {col_exchange}[cutlass.Int32(2 * _tcgen05_col_k + _tcgen05_col_i)]\n"
+            f"                _tcgen05_col_w3 = {col_exchange}[cutlass.Int32(3 * _tcgen05_col_k + _tcgen05_col_i)]\n"
+            f"                {pointer}.store({dest_dtype}({ctot}))"
+        ),
+        f"{col_barrier}.arrive_and_wait()",
+    ]
+
+
+def tcgen05_rides_embeddable(
+    state: CodegenState,
+    value: CuteTcgen05StoreValue,
+    sinks: Sequence[Tcgen05RowReductionSink],
+) -> bool:
     """Whether the tile stores of ``value`` fold the sinks riding them in
     their own subtile walks (``Tcgen05RowReductionRide``): the plain TMA or
     SIMT store loop, without a cluster K split, shared fanout, epilogue
@@ -163,8 +314,9 @@ def tcgen05_rides_embeddable(state: CodegenState, value: CuteTcgen05StoreValue) 
     Otherwise the sinks take their own walk."""
     config = state.device_function.config
     rows = value.bm // 2 if value.lifecycle_context.is_two_cta else value.bm
+    has_col = any(sink.axis == 0 for sink in sinks)
     return (
-        _refusal(state, value, ()) is None
+        _refusal(state, value, sinks, allow_aux=True) is None
         and config.get(FANOUT_CONFIG_KEY, "off") != "shared"
         and config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) == 1
         and config.get(
@@ -175,6 +327,14 @@ def tcgen05_rides_embeddable(state: CodegenState, value: CuteTcgen05StoreValue) 
         == TCGEN05_C_STORE_MODE_NORMAL
         and not value.split_k_cluster_recv
         and (not value.has_explicit_epilogue_tile or value.explicit_epi_tile_m == rows)
+        and (
+            not has_col
+            or not value.has_explicit_epilogue_tile
+            or (
+                value.explicit_epi_tile_n is not None
+                and value.explicit_epi_tile_n <= 64
+            )
+        )
         # an M-major 16-bit D loads TMEM with the 16-row atom, whose threads
         # hold four rows each (CUTLASS ``get_tmem_load_op``)
         and not value.output_column_major
@@ -209,9 +369,11 @@ class Tcgen05RowReductionRiders:
         self.state, self.value = state, value
         self.sinks, self.rides = tuple(sinks), tuple(rides)
         self.m_size, self.n_size = m_size, n_size
-        # The CTA pair's hand-off, shared by the store's TMA and SIMT bodies;
-        # the store returns ``prelude`` ahead of its own statements.
-        self.exchange, self.prelude = _exchange_prelude(state, value, sinks)
+        # The SMEM hand-off buffer(s), shared by the store's TMA and SIMT
+        # bodies; the store returns ``prelude`` ahead of its own statements.
+        self.exchange, self.col_exchange, self.prelude = _exchange_prelude(
+            state, value, sinks
+        )
         self.m_index = _cute_tile_begin_expr(state, env.block_sizes[m_block_id].var)
         self.n_index = _cute_tile_begin_expr(state, env.block_sizes[n_block_id].var)
 
@@ -237,7 +399,10 @@ class Tcgen05RowReductionRiders:
         active = value.lifecycle_context.epi_active
         coords = df.new_var("tcgen05_red_tTR_cC")
         thr_copy = df.new_var("tcgen05_red_thr_t2r")
-        partials = [df.new_var("tcgen05_red") for _ in self.sinks]
+        row_indices = [i for i, s in enumerate(self.sinks) if s.axis == 1]
+        col_indices = [i for i, s in enumerate(self.sinks) if s.axis == 0]
+        row_sinks = [self.sinks[i] for i in row_indices]
+        partials = [df.new_var("tcgen05_red") for _ in row_sinks]
         setup = [
             f"{thr_copy} = {tiled_copy_t2r}.get_slice({value.epi_tidx})",
             f"{coords} = cute.local_tile(cute.make_identity_tensor(({self.m_size}, {self.n_size})), ({bm}, {bn}), (({self.m_index}) // cutlass.Int32({bm}), ({self.n_index}) // cutlass.Int32({bn})))",
@@ -246,13 +411,13 @@ class Tcgen05RowReductionRiders:
             *([f"{coords} = {retile}.retile({coords})"] if retile is not None else []),
             f"{coords} = cute.group_modes({coords}, 3, cute.rank({coords}))",
         ]
-        scalar = [_scalar_partial(value, sink) for sink in self.sinks]
+        scalar = [_scalar_partial(value, sink) for sink in row_sinks]
         tree = df.new_var("tcgen05_red_tree")
-        if any(scalar):
+        if any(scalar) or col_indices:
             setup.append(
                 f"{tree} = cute.make_rmem_tensor({carrier}.shape, cutlass.Float32)"
             )
-        for sink, partial, is_scalar in zip(self.sinks, partials, scalar, strict=True):
+        for sink, partial, is_scalar in zip(row_sinks, partials, scalar, strict=True):
             setup += (
                 [f"{partial} = cutlass.Float32({float_literal(sink.identity)})"]
                 if is_scalar
@@ -261,9 +426,25 @@ class Tcgen05RowReductionRiders:
                     f"{partial}.fill({float_literal(sink.identity)})",
                 ]
             )
+        col_row = col_warp = col_lane = col_barrier = ""
+        if col_indices:
+            col_row = df.new_var("tcgen05_col_row")
+            col_warp = df.new_var("tcgen05_col_warp")
+            col_lane = df.new_var("tcgen05_col_lane")
+            col_barrier = df.new_var("tcgen05_col_barrier")
+            setup += [
+                f"{col_row} = {coords}[0][0]",
+                f"{col_warp} = {value.epi_tidx} // cutlass.Int32(32)",
+                f"{col_lane} = {value.epi_tidx} % cutlass.Int32(32)",
+                (
+                    f"{col_barrier} = cutlass.pipeline.NamedBarrier("
+                    f"barrier_id=cutlass.Int32({value.epilog_sync_barrier_id}), "
+                    "num_threads=cutlass.Int32(128))"
+                ),
+            ]
         fold: list[str] = []
         col_ok = None
-        if self.n_size % bn:
+        if row_sinks and self.n_size % bn:
             cols = df.new_var("tcgen05_red_cols")
             col_ok = df.new_var("tcgen05_red_col_ok")
             fold += [
@@ -274,9 +455,8 @@ class Tcgen05RowReductionRiders:
                     f"    {col_ok}[_tcgen05_red_i] = {cols}[_tcgen05_red_i][1] < cutlass.Int32({self.n_size})"
                 ),
             ]
-        for sink, ride, partial, is_scalar in zip(
-            self.sinks, self.rides, partials, scalar, strict=True
-        ):
+        for idx, partial, is_scalar in zip(row_indices, partials, scalar, strict=True):
+            sink, ride = self.sinks[idx], self.rides[idx]
             if (
                 is_scalar
                 and sink.reduction_type == "max"
@@ -349,27 +529,62 @@ class Tcgen05RowReductionRiders:
             fold.append(
                 f"{partial}.store({_combine(sink.reduction_type, f'{partial}.load()', values)})"
             )
-        stores = _row_stores(
-            self.state,
-            value,
-            self.sinks,
-            partials,
-            coords,
-            df.new_var("tcgen05_red_row"),
-            self.m_size,
-            f"({self.n_index}) // cutlass.Int32({bn})",
-            self.exchange,
-            scalar,
+        m_tile_id = f"({self.m_index}) // cutlass.Int32({bm})"
+        for idx in col_indices:
+            sink, ride = self.sinks[idx], self.rides[idx]
+            values = stored
+            for op in ride.suffix:
+                step = df.new_var("tcgen05_col_step")
+                fold.append(
+                    f"{step} = {values} * {values}"
+                    if op == "square"
+                    else f"{step} = {values}.to({env.backend.dtype_str(op)})"  # pyrefly: ignore [bad-argument-type]
+                )
+                values = step
+            assert self.col_exchange is not None
+            fold.extend(
+                _col_subtile_reduce_and_store(
+                    self.state,
+                    value,
+                    sink,
+                    values=values,
+                    tree=tree,
+                    coords=coords,
+                    col_row=col_row,
+                    col_warp=col_warp,
+                    col_lane=col_lane,
+                    col_barrier=col_barrier,
+                    col_exchange=self.col_exchange,
+                    m_size=self.m_size,
+                    n_size=self.n_size,
+                    m_tile_id=m_tile_id,
+                )
+            )
+        stores = (
+            _row_stores(
+                self.state,
+                value,
+                row_sinks,
+                partials,
+                coords,
+                df.new_var("tcgen05_red_row"),
+                self.m_size,
+                f"({self.n_index}) // cutlass.Int32({bn})",
+                self.exchange,
+                scalar,
+            )
+            if row_sinks
+            else []
         )
         # Only the epilogue warps store; a role-local tile body runs on them
         # alone, while every warp runs the flat kernel's.
         stores_source = "\n".join(stores)
-        if not value.use_role_local_epi:
+        if stores_source and not value.use_role_local_epi:
             stores_source = f"if {active}:\n" + textwrap.indent(stores_source, "    ")
         return (
             "\n".join(setup) + "\n",
             textwrap.indent("\n".join(fold), subtile_indent) + "\n",
-            stores_source + "\n",
+            (stores_source + "\n") if stores_source else "",
         )
 
 
@@ -429,7 +644,10 @@ def codegen_tcgen05_row_reductions(
             "row",
         )
     }
-    partials = [df.new_var("tcgen05_red") for _ in sinks]
+    exchange, col_exchange, prelude = _exchange_prelude(state, value, sinks)
+    row_sinks = [s for s in sinks if s.axis == 1]
+    col_sinks = [s for s in sinks if s.axis == 0]
+    partials = [df.new_var("tcgen05_red") for _ in row_sinks]
     # The walk keeps a fragment per sink: its loop holds nothing else, and the
     # fragment's independent adds beat a per-subtile reduction (bf16
     # 4096x4096x512 relu + row sums, 256x256 CTA pair, GB300: 19.0 us
@@ -450,10 +668,28 @@ def codegen_tcgen05_row_reductions(
         f"{n['tTR_rAcc']} = cute.make_rmem_tensor({n['tTR_cC']}[(None, None, None, 0)].shape, cutlass.Float32)",
         f"{n['subtile_count']} = cutlass.const_expr(cute.size({n['tTR_tAcc']}.shape, mode=[3]))",
     ]
-    for sink, partial in zip(sinks, partials, strict=True):
+    for sink, partial in zip(row_sinks, partials, strict=True):
         body += [
             f"{partial} = cute.make_rmem_tensor({n['tTR_rAcc']}.shape, cutlass.Float32)",
             f"{partial}.fill({float_literal(sink.identity)})",
+        ]
+    col_tree = col_row = col_warp = col_lane = col_barrier = ""
+    if col_sinks:
+        col_tree = df.new_var("tcgen05_col_tree")
+        col_row = df.new_var("tcgen05_col_row")
+        col_warp = df.new_var("tcgen05_col_warp")
+        col_lane = df.new_var("tcgen05_col_lane")
+        col_barrier = df.new_var("tcgen05_col_barrier")
+        body += [
+            f"{col_tree} = cute.make_rmem_tensor({n['tTR_rAcc']}.shape, cutlass.Float32)",
+            f"{col_row} = {n['tTR_cC']}[0][0]",
+            f"{col_warp} = {value.epi_tidx} // cutlass.Int32(32)",
+            f"{col_lane} = {value.epi_tidx} % cutlass.Int32(32)",
+            (
+                f"{col_barrier} = cutlass.pipeline.NamedBarrier("
+                f"barrier_id=cutlass.Int32({value.epilog_sync_barrier_id}), "
+                "num_threads=cutlass.Int32(128))"
+            ),
         ]
     loop = [
         f"cute.copy({n['t2r']}, {n['tTR_tAcc']}[(None, None, None, cutlass.Int32(_tcgen05_subtile))], {n['tTR_rAcc']})",
@@ -464,7 +700,7 @@ def codegen_tcgen05_row_reductions(
             0,
             f"if _tcgen05_subtile == 0:\n    {acc_pipeline}.consumer_wait({acc_state})",
         )
-    if n_size % bn:
+    if row_sinks and n_size % bn:
         # Columns past N hold the zeros TMA loaded there; each sink reads its
         # reduction's identity instead (``_mask_to``).
         loop += [
@@ -475,12 +711,12 @@ def codegen_tcgen05_row_reductions(
                 f"    {n['col_ok']}[_tcgen05_red_i] = {n['cols']}[_tcgen05_red_i][1] < cutlass.Int32({n_size})"
             ),
         ]
-    for sink, partial in zip(sinks, partials, strict=True):
+    for sink, partial in zip(row_sinks, partials, strict=True):
         if sink.chain.steps:
-            prelude, values = sink.chain.render_prelude_and_expr(
+            chain_prelude, values = sink.chain.render_prelude_and_expr(
                 n["loaded"], df.new_var, ""
             )
-            loop += prelude.splitlines()
+            loop += chain_prelude.splitlines()
         else:
             values = n["loaded"]
         if n_size % bn:
@@ -491,6 +727,34 @@ def codegen_tcgen05_row_reductions(
             values = masked
         loop.append(
             f"{partial}.store({_combine(sink.reduction_type, f'{partial}.load()', values)})"
+        )
+    m_tile_id = f"({m_index}) // cutlass.Int32({bm})"
+    for sink in col_sinks:
+        if sink.chain.steps:
+            chain_prelude, values = sink.chain.render_prelude_and_expr(
+                n["loaded"], df.new_var, ""
+            )
+            loop += chain_prelude.splitlines()
+        else:
+            values = n["loaded"]
+        assert col_exchange is not None
+        loop.extend(
+            _col_subtile_reduce_and_store(
+                state,
+                value,
+                sink,
+                values=values,
+                tree=col_tree,
+                coords=n["tTR_cC"],
+                col_row=col_row,
+                col_warp=col_warp,
+                col_lane=col_lane,
+                col_barrier=col_barrier,
+                col_exchange=col_exchange,
+                m_size=m_size,
+                n_size=n_size,
+                m_tile_id=m_tile_id,
+            )
         )
     if releases:
         loop.append(
@@ -504,18 +768,21 @@ def codegen_tcgen05_row_reductions(
         + textwrap.indent("\n".join(loop), "    ")
     )
     column = f"({n_index}) // cutlass.Int32({bn})"
-    exchange, prelude = _exchange_prelude(state, value, sinks)
-    stores = _row_stores(
-        state,
-        value,
-        sinks,
-        partials,
-        n["tTR_cC"],
-        n["row"],
-        m_size,
-        column,
-        exchange,
-        [False] * len(sinks),
+    stores = (
+        _row_stores(
+            state,
+            value,
+            row_sinks,
+            partials,
+            n["tTR_cC"],
+            n["row"],
+            m_size,
+            column,
+            exchange,
+            [False] * len(row_sinks),
+        )
+        if row_sinks
+        else []
     )
     body += stores
     if releases:
@@ -562,22 +829,46 @@ def _exchange_prelude(
     state: CodegenState,
     value: CuteTcgen05StoreValue,
     sinks: Sequence[Tcgen05RowReductionSink],
-) -> tuple[str | None, list[ast.AST]]:
-    """The shared-memory hand-off of ``"warp_pair"`` ownership: its name and
-    its allocation, a static reservation the caller places in the epilogue
-    role's prelude (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per sink, which
-    the pipeline SMEM facts charge)."""
-    if _ownership(value) != "warp_pair":
-        return None, []
+) -> tuple[str | None, str | None, list[ast.AST]]:
+    """The shared-memory hand-off buffers: ``(row_exchange, col_exchange, stmts)``.
+
+    ``row_exchange`` serves ``"warp_pair"`` row reductions
+    (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per row sink); ``col_exchange``
+    serves single-CTA 128-row column reductions
+    (``TCGEN05_COL_REDUCTION_EXCHANGE_BYTES`` reused across subtiles/sinks).
+    """
     df = state.device_function
-    exchange = df.new_var("tcgen05_red_exchange")
-    count = TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES // 4 * len(sinks)
-    stmt = statement_from_string(
-        f"{exchange} = cute.make_tensor(cute.arch.alloc_smem(cutlass.Float32, "
-        f"{count}), cute.make_layout({count}))"
-    )
-    df.cute_state.register_tcgen05_epi_role_prelude_stmts([stmt])
-    return exchange, [stmt]
+    row_exchange: str | None = None
+    col_exchange: str | None = None
+    stmts: list[ast.AST] = []
+    row_sinks = [s for s in sinks if s.axis == 1]
+    has_col = any(s.axis == 0 for s in sinks)
+    if row_sinks and _ownership(value) == "warp_pair":
+        row_exchange = df.new_var("tcgen05_red_exchange")
+        count = TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES // 4 * len(row_sinks)
+        stmts.append(
+            statement_from_string(
+                f"{row_exchange} = cute.make_tensor(cute.arch.alloc_smem("
+                f"cutlass.Float32, {count}), cute.make_layout({count}))"
+            )
+        )
+    if has_col:
+        existing = df.cute_state.tcgen05.col_reduction_exchange_var
+        if existing is not None:
+            col_exchange = existing
+        else:
+            col_exchange = df.new_var("tcgen05_col_exchange")
+            df.cute_state.tcgen05.col_reduction_exchange_var = col_exchange
+            col_count = TCGEN05_COL_REDUCTION_EXCHANGE_BYTES // 4
+            stmts.append(
+                statement_from_string(
+                    f"{col_exchange} = cute.make_tensor(cute.arch.alloc_smem("
+                    f"cutlass.Float32, {col_count}), cute.make_layout({col_count}))"
+                )
+            )
+    if stmts:
+        df.cute_state.register_tcgen05_epi_role_prelude_stmts(stmts)
+    return row_exchange, col_exchange, stmts
 
 
 def _row_stores(

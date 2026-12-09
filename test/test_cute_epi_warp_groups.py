@@ -26,7 +26,6 @@ from test.test_cute_tcgen05_aux_fragment_hoist import PLACEMENT
 from test.test_cute_tcgen05_aux_fragment_hoist import PRE
 from test.test_cute_tcgen05_aux_fragment_hoist import SHARED
 from test.test_cute_tcgen05_aux_fragment_hoist import _carriers
-from test.test_cute_tcgen05_aux_fragment_hoist import _epilogue_role
 from test.test_cute_tcgen05_aux_fragment_hoist import _group
 from test.test_cute_tcgen05_aux_fragment_hoist import _pair
 from test.test_cute_tcgen05_aux_fragment_hoist import base_config
@@ -42,6 +41,7 @@ from test.test_cute_tcgen05_aux_fragment_hoist import state_of
 
 import helion
 from helion._compiler.cute.epilogue_fanout import FANOUT_CONFIG_KEY
+from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._compiler.cute.split_k_exchange import Tcgen05SplitKClusterNames
 from helion._compiler.cute.split_k_exchange import render_split_k_cluster_exchange
 from helion._compiler.cute.tcgen05_config import repair
@@ -69,6 +69,7 @@ from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import epilogue_role as _epilogue_role
 from helion.exc import InvalidConfig
 import helion.language as hl
 
@@ -122,14 +123,14 @@ def test_two_group_hoist_renders_the_grouped_epilogue() -> None:
             "NamedBarrier(barrier_id=cutlass.Int32(6) + tcgen05_epi_group, "
             "num_threads=cutlass.Int32(128))"
         )
-        == 2
+        == 1
     )
-    # Each output's ring: two stages per group, four in total; each group's
-    # bulk-store accounting is two deep.
+    # One shared ring across both outputs: two stages per group, four in total;
+    # each group's bulk-store accounting is two deep.
     assert code.count("'num_c_stage': cutlass.Int32(4)") == 2
     assert code.count("tcgen05_store_epi_tile, 4)") == 1
-    assert code.count("tcgen05_store_epi_tile_1, 4)") == 1
-    assert code.count("PipelineTmaStore.create(num_stages=2, ") == 2
+    assert code.count("tcgen05_store_epi_tile_1, 4)") == 0
+    assert code.count("PipelineTmaStore.create(num_stages=2, ") == 1
     assert code.count("'c_stage_count': 4") == 2
     assert code.count("'epi_tile_m': 128, 'epi_tile_n': 32, 'd_store_box_n': 32") == 2
     assert code.count(NARROW_TILE) == 3
@@ -159,17 +160,20 @@ def test_two_group_hoist_renders_the_grouped_epilogue() -> None:
         "tcgen05_aux_loaded_0 = tcgen05_aux_ring_0[_tcgen05_local % 4].load()" in role
     )
     assert (
-        "if cutlass.const_expr(_tcgen05_local != 0) and tcgen05_epi_leader:\n"
-        "                    tcgen05_c_pipeline.producer_acquire()"
-    ) in role
+        role.count(
+            "if tcgen05_epi_leader:\n                    tcgen05_c_pipeline.producer_acquire()"
+        )
+        == 2
+    )
     assert (
         "tcgen05_c_buffer = tcgen05_epi_group * cutlass.Int32(2) + "
-        "(tcgen05_tma_store_role_tile * cutlass.Int32(4) + "
-        "cutlass.Int32(_tcgen05_local)) % cutlass.Int32(2)"
+        "((tcgen05_tma_store_role_tile * cutlass.Int32(4) + "
+        "cutlass.Int32(_tcgen05_local)) * cutlass.Int32(2) + cutlass.Int32(0)) "
+        "% cutlass.Int32(2)"
     ) in role
-    # The first acquire (ahead of the role text), the store issue and the
+    # Each output's acquire, each output's fence + TMA store + commit, and the
     # tail drain belong to each group's leader warp.
-    assert code.count("if tcgen05_epi_leader:") == 3
+    assert code.count("if tcgen05_epi_leader:") == 5
     assert "tcgen05_warp_idx == cutlass.Int32(0)" not in role
     release = role.index("cute.arch.fence_view_async_tmem_load()")
     commit = role.index("tcgen05_c_pipeline.producer_commit()")
@@ -187,14 +191,15 @@ def test_two_group_hoist_renders_the_grouped_epilogue() -> None:
     assert "tcgen05_aux_rmem_full_0" not in code
     assert "cute.autovec_copy(tcgen05_tTR_gAux_subtile_0" not in code
     assert "unroll=1" not in code
-    # One stage per group: the ring shrinks to two stages in total.
+    # One stage per group: the single shared ring shrinks to two stages in total.
     one_stage = render(bound, two_groups(ON, tcgen05_c_stages=1))
     assert one_stage.count("'num_c_stage': cutlass.Int32(2)") == 2
-    assert one_stage.count("PipelineTmaStore.create(num_stages=1, ") == 2
+    assert one_stage.count("PipelineTmaStore.create(num_stages=1, ") == 1
     assert (
         "tcgen05_c_buffer = tcgen05_epi_group * cutlass.Int32(1) + "
-        "(tcgen05_tma_store_role_tile * cutlass.Int32(4) + "
-        "cutlass.Int32(_tcgen05_local)) % cutlass.Int32(1)"
+        "((tcgen05_tma_store_role_tile * cutlass.Int32(4) + "
+        "cutlass.Int32(_tcgen05_local)) * cutlass.Int32(2) + cutlass.Int32(0)) "
+        "% cutlass.Int32(1)"
     ) in one_stage
 
 
@@ -242,8 +247,8 @@ def test_prefetch_ring_renders_the_subtile_reads_ahead() -> None:
     ) in role
     assert "if cutlass.const_expr(_tcgen05_subtile == 0):" in role
     assert (
-        "if cutlass.const_expr(_tcgen05_subtile != 0) and "
-        "tcgen05_warp_idx == cutlass.Int32(0):"
+        "if tcgen05_warp_idx == cutlass.Int32(0):\n"
+        "                    tcgen05_c_pipeline.producer_acquire()"
     ) in role
     assert (
         "if cutlass.const_expr(_tcgen05_subtile == tcgen05_subtile_count_1 - 1):"
@@ -285,8 +290,9 @@ def test_ragged_group_split_guards_the_missing_subtile() -> None:
     # of a group cycle its stages and the bulk-store drain
     # (``wait_group.read(c_stages - 1)``) covers every stage's reuse.
     ragged_index = (
-        "(tcgen05_tma_store_role_tile * ((cutlass.Int32(10) - tcgen05_epi_group) "
-        "// cutlass.Int32(3)) + cutlass.Int32(_tcgen05_local)) % cutlass.Int32("
+        "((tcgen05_tma_store_role_tile * ((cutlass.Int32(10) - tcgen05_epi_group) "
+        "// cutlass.Int32(3)) + cutlass.Int32(_tcgen05_local)) * cutlass.Int32(2) "
+        "+ cutlass.Int32(0)) % cutlass.Int32("
     )
     assert (
         f"tcgen05_c_buffer = tcgen05_epi_group * cutlass.Int32(1) + {ragged_index}1)"
@@ -368,7 +374,7 @@ def test_group_barrier_ids_skip_the_pipeline_init_barrier() -> None:
     group_ids = re.findall(
         r"NamedBarrier\(barrier_id=cutlass\.Int32\((\d+)\) \+ tcgen05_epi_group,", code
     )
-    assert group_ids == ["6", "6"]
+    assert group_ids == ["6"]
     assert not static_ids & set(
         range(
             TCGEN05_EPI_GROUP_BARRIER_BASE_ID,
@@ -419,7 +425,7 @@ def test_groups_render_single_output_and_aux_free_epilogues() -> None:
     code = render(bind(pair_no_aux), no_aux)
     assert "tcgen05_aux_ring" not in code
     assert "tcgen05_epi_group = tcgen05_warp_idx // cutlass.Int32(4)" in code
-    assert code.count("if tcgen05_epi_leader:") == 3
+    assert code.count("if tcgen05_epi_leader:") == 5
     # A plain store at its own narrow subtile takes the groups too.
     code = render(
         bind(plain_single),
@@ -488,13 +494,20 @@ def test_subtile_knob_is_admitted_and_priced() -> None:
     ) - smem.default_layout_smem_bytes(
         state, **kwargs, ab_stages=1, epi_subtile_n=32
     ) == (2 * 2 * 128 * 32 * 2)
-    # The pair admission and the ring judge read the knobs: ab6 is admitted
-    # at the narrow subtile and refused at the plan's.
+    # The pair admission and the ring judge read the knobs: with the shared
+    # single C ring, ab6 fits at both the narrow subtile and the plan's, and
+    # with two epilogue warp groups too (overflowing at ab7); fanout off keeps
+    # two separate rings and refuses ab6 at the plan's (128, 64) subtile.
     assert normalized(bound, _pair(256, 64, 6, N32))["tcgen05_ab_stages"] == 6
+    assert normalized(bound, _pair(256, 64, 6))["tcgen05_ab_stages"] == 6
     with pytest.raises(InvalidConfig, match="SMEM budget"):
-        normalized(bound, _pair(256, 64, 6))
+        normalized(
+            bound,
+            _pair(256, 64, 6) | {FANOUT_CONFIG_KEY: "off", PLACEMENT: "post_acc_wait"},
+        )
+    assert normalized(bound, two_groups(tcgen05_ab_stages=6))["tcgen05_ab_stages"] == 6
     with pytest.raises(InvalidConfig, match="SMEM budget"):
-        normalized(bound, two_groups(tcgen05_ab_stages=6))
+        normalized(bound, two_groups(tcgen05_ab_stages=7))
     assert (
         normalized(bound, two_groups(tcgen05_ab_stages=6, tcgen05_c_stages=1))[
             "tcgen05_ab_stages"
@@ -502,13 +515,13 @@ def test_subtile_knob_is_admitted_and_priced() -> None:
         == 6
     )
     assert (
-        normalized(bound, two_groups(tcgen05_ab_stages=6), fix_invalid=True)[
+        normalized(bound, two_groups(tcgen05_ab_stages=7), fix_invalid=True)[
             "tcgen05_ab_stages"
         ]
-        == 5
+        == 6
     )
-    # Rings that fit at no AB depth (three groups at the one-CTA 128x256 tile:
-    # 192 KiB of two-stage rings) shed a stage per group, then the groups.
+    # Rings that fit at no AB depth (four groups at the one-CTA 128x256 tile:
+    # 128 KiB of two-stage shared ring + ab=4 192 KiB > 232 KiB) shed stages.
     wide = base_config(
         PRE,
         SHARED,
@@ -520,8 +533,18 @@ def test_subtile_knob_is_admitted_and_priced() -> None:
     with pytest.raises(InvalidConfig, match="SMEM budget"):
         normalized(bound, wide)
     shed = normalized(bound, wide, fix_invalid=True)
-    assert (shed[GROUPS], shed["tcgen05_c_stages"]) in ((3, 1), (1, 2))
     assert shed["tcgen05_ab_stages"] >= 1
+    assert smem._config_arena_fits(
+        state,
+        shed,
+        bm=128,
+        bn=256,
+        bk=64,
+        cluster_m=1,
+        ab_stages=shed["tcgen05_ab_stages"],
+        c_stages=shed["tcgen05_c_stages"],
+        epi_subtile_n=None,
+    )
     # The repair pass keeps the subtile and the groups through the search's
     # geometry projections.
     repaired = normalized(bound, two_groups(ON), fix_invalid=True)
@@ -647,7 +670,7 @@ def test_epi_warp_groups_coverage_group() -> None:
     assert pair[SUBTILE] == 32 and pair[PREFETCH] == 3
     assert pair[FANOUT_CONFIG_KEY] == "shared"
     assert pair[PLACEMENT] == "pre_acc_wait" and pair[HOIST] is False
-    assert pair["tcgen05_ab_stages"] == 5 and pair["tcgen05_c_stages"] == 2
+    assert pair["tcgen05_ab_stages"] == 6 and pair["tcgen05_c_stages"] == 2
     assert one["block_sizes"] == [128, 128, 64] and one["tcgen05_cluster_m"] == 1
     # The one-CTA 128x128 tile's (128, 32) subtiles: two per group, so the
     # ring both group counts admit is one deep.
@@ -721,7 +744,7 @@ def test_tma_store_shared_fence_runs_only_in_leader_warp_after_barrier() -> None
             role,
             barrier="tcgen05_epilog_sync_barrier",
             leader=leader,
-            expected=1,
+            expected=2,
         )
     plain_role = _epilogue_role(
         render(
@@ -998,3 +1021,396 @@ def test_grouped_epilogues_match_torch_and_the_one_group_render_bitwise(
         out2, s2 = fn(x, w)
         torch.cuda.synchronize()
         assert torch.equal(out2, base_out) and torch.equal(s2, base_s)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _raw_pre_gelu_device(
+    x: Tensor, wt: Tensor, b: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    raw = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    pre = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc.to(x.dtype)
+        g = (y.to(torch.float32) + b[tile_n].to(torch.float32)).to(x.dtype)
+        raw[tile_m, tile_n] = y
+        pre[tile_m, tile_n] = g
+        out[tile_m, tile_n] = torch.nn.functional.gelu(g.to(torch.float32)).to(x.dtype)
+    return raw, pre, out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bf16_bool_device(x: Tensor, wt: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    mask = torch.empty([m, n], dtype=torch.bool, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        r = torch.relu((acc + b[tile_n].to(torch.float32)).to(x.dtype))
+        out[tile_m, tile_n] = r
+        mask[tile_m, tile_n] = r.to(torch.bool)
+    return out, mask
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bool_bf16_device(x: Tensor, wt: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    mask = torch.empty([m, n], dtype=torch.bool, device=x.device)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        r = torch.relu((acc + b[tile_n].to(torch.float32)).to(x.dtype))
+        mask[tile_m, tile_n] = r.to(torch.bool)
+        out[tile_m, tile_n] = r
+    return mask, out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bool_only_device(x: Tensor, wt: Tensor) -> Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    mask = torch.empty([m, n], dtype=torch.bool, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        mask[tile_m, tile_n] = torch.relu(acc).to(torch.bool)
+    return mask
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_multi_output_shared_c_ring_and_bool_stores_match_torch_cuda() -> None:
+    torch.manual_seed(0)
+    x = torch.randn((512, 256), device=DEVICE, dtype=torch.bfloat16)
+    wt = (torch.randn((512, 256), device=DEVICE, dtype=torch.bfloat16) / 16.0).t()
+    b = torch.randn((512,), device=DEVICE, dtype=torch.bfloat16)
+    ref_raw = (x.float() @ wt.float()).to(torch.bfloat16)
+    ref_pre = (ref_raw.float() + b.float()).to(torch.bfloat16)
+    ref_gelu = torch.nn.functional.gelu(ref_pre.float()).to(torch.bfloat16)
+    ref_relu = torch.relu((x.float() @ wt.float() + b.float()).to(torch.bfloat16))
+    ref_mask = ref_relu.to(torch.bool)
+
+    pair_shared: dict[str, object] = {
+        "block_sizes": [256, 256, 64],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_strategy": "role_local_monolithic",
+        "tcgen05_layout_strategy": "default",
+        "tcgen05_flat_role_coordinates": False,
+        "tcgen05_layout_overrides_d_store_box_n": None,
+        "tcgen05_layout_overrides_epi_tile_m": None,
+        "tcgen05_layout_overrides_epi_tile_n": None,
+        "tcgen05_layout_overrides_smem_swizzle_a": None,
+        "tcgen05_layout_overrides_smem_swizzle_b": None,
+        "tcgen05_cta_group": "auto",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 2,
+        "tcgen05_persistent_grid_cap": "resident_clusters",
+        "tcgen05_ab_stages": 6,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        "tcgen05_epi_subtile_n": 32,
+        "tcgen05_epi_warp_groups": 2,
+        "tcgen05_aux_load_placement": "post_acc_wait",
+        FANOUT_CONFIG_KEY: "shared",
+    }
+
+    # 3-output (raw, pre, gelu) on one shared C ring (ab=6, c=2, ewg=2, 2x2).
+    bk3 = _raw_pre_gelu_device._bind_isolated((x, wt, b))
+    cfg3 = dict(bk3.config_spec.default_config().config) | pair_shared
+    bk3.config_spec.normalize(cfg3, _fix_invalid=False)
+    fn3 = bk3.compile_config(helion.Config(**cfg3), allow_print=False)
+    for _ in range(2):
+        raw, pre, out = fn3(x, wt, b)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(raw, ref_raw, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(pre, ref_pre, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(out, ref_gelu, rtol=1e-2, atol=2e-2)
+
+    # Mixed (bf16, bool) and reversed (bool, bf16) sharing one C ring.
+    for kernel, bool_first in ((_bf16_bool_device, False), (_bool_bf16_device, True)):
+        bk_b = kernel._bind_isolated((x, wt, b))
+        cfg_b = dict(bk_b.config_spec.default_config().config) | pair_shared
+        bk_b.config_spec.normalize(cfg_b, _fix_invalid=False)
+        fn_b = bk_b.compile_config(helion.Config(**cfg_b), allow_print=False)
+        a0, a1 = fn_b(x, wt, b)
+        torch.cuda.synchronize()
+        mask_out, relu_out = (a0, a1) if bool_first else (a1, a0)
+        torch.testing.assert_close(relu_out, ref_relu, rtol=1e-2, atol=2e-2)
+        assert torch.equal(mask_out, relu_out.to(torch.bool))
+        assert torch.equal(mask_out, ref_mask)
+
+    # Standalone bool TMA store (full tile) and SIMT edge store (100x100).
+    bk_tma = _bool_only_device._bind_isolated((x, wt))
+    cfg_tma = dict(bk_tma.config_spec.default_config().config) | {
+        "block_sizes": [128, 128, 64],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_strategy": "role_local_monolithic",
+        "tcgen05_layout_strategy": "default",
+        "tcgen05_cta_group": "auto",
+        "tcgen05_cluster_m": 1,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": 4,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+    }
+    bk_tma.config_spec.normalize(cfg_tma, _fix_invalid=False)
+    m_tma = bk_tma.compile_config(helion.Config(**cfg_tma), allow_print=False)(x, wt)
+    torch.cuda.synchronize()
+    assert torch.equal(m_tma, torch.relu(x @ wt).to(torch.bool))
+
+    xe = torch.randn((100, 64), device=DEVICE, dtype=torch.bfloat16)
+    we = (torch.randn((100, 64), device=DEVICE, dtype=torch.bfloat16) / 8.0).t()
+    bk_edge = _bool_only_device._bind_isolated((xe, we))
+    m_edge = bk_edge.compile_config(
+        bk_edge.config_spec.default_config(), allow_print=False
+    )(xe, we)
+    torch.cuda.synchronize()
+    assert torch.equal(m_edge, torch.relu(xe @ we).to(torch.bool))
+
+    # persistent_blocked shared fanout on 3-output (raw, pre, gelu).
+    cfg_pb = dict(bk3.config_spec.default_config().config) | {
+        **cfg_tma,
+        "pid_type": "persistent_blocked",
+        FANOUT_CONFIG_KEY: "shared",
+    }
+    bk3.config_spec.normalize(cfg_pb, _fix_invalid=False)
+    raw_pb, pre_pb, out_pb = bk3.compile_config(
+        helion.Config(**cfg_pb), allow_print=False
+    )(x, wt, b)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(raw_pb, ref_raw, rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(pre_pb, ref_pre, rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(out_pb, ref_gelu, rtol=1e-2, atol=2e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bf16_fp32_device(x: Tensor, wt: Tensor) -> tuple[Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    out_bf16 = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    out_fp32 = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        out_bf16[tile_m, tile_n] = acc.to(torch.bfloat16)
+        out_fp32[tile_m, tile_n] = acc
+    return out_bf16, out_fp32
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fp16_bf16_device(x: Tensor, wt: Tensor) -> tuple[Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    out_fp16 = torch.empty([m, n], dtype=torch.float16, device=x.device)
+    out_bf16 = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        out_fp16[tile_m, tile_n] = acc.to(torch.float16)
+        out_bf16[tile_m, tile_n] = acc.to(torch.bfloat16)
+    return out_fp16, out_bf16
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fp16_bool_underflow_device(x: Tensor, wt: Tensor) -> tuple[Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    out_fp16 = torch.empty([m, n], dtype=torch.float16, device=x.device)
+    out_bool = torch.empty([m, n], dtype=torch.bool, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        y = acc * (2.0**-40)
+        out_fp16[tile_m, tile_n] = y.to(torch.float16)
+        out_bool[tile_m, tile_n] = y.to(torch.bool)
+    return out_fp16, out_bool
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_bools_device(x: Tensor, wt: Tensor) -> tuple[Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    m0 = torch.empty([m, n], dtype=torch.bool, device=x.device)
+    m1 = torch.empty([m, n], dtype=torch.bool, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        r = torch.relu(acc).to(torch.bool)
+        m0[tile_m, tile_n] = r
+        m1[tile_m, tile_n] = r
+    return m0, m1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bf16_bf16_fp32_device(x: Tensor, wt: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    a = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    b = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    c = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        a[tile_m, tile_n] = acc.to(torch.bfloat16)
+        b[tile_m, tile_n] = acc.to(torch.bfloat16)
+        c[tile_m, tile_n] = acc
+    return a, b, c
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_mixed_dtype_and_identical_bool_shared_fanout_cuda() -> None:
+    one_cta_shared: dict[str, object] = {
+        "block_sizes": [128, 128, 64],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_strategy": "role_local_monolithic",
+        "tcgen05_layout_strategy": "default",
+        "tcgen05_flat_role_coordinates": False,
+        "tcgen05_layout_overrides_d_store_box_n": None,
+        "tcgen05_layout_overrides_epi_tile_m": None,
+        "tcgen05_layout_overrides_epi_tile_n": None,
+        "tcgen05_layout_overrides_smem_swizzle_a": None,
+        "tcgen05_layout_overrides_smem_swizzle_b": None,
+        "tcgen05_cta_group": "auto",
+        "tcgen05_cluster_m": 1,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": 4,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        FANOUT_CONFIG_KEY: "shared",
+    }
+    # (bf16, fp32) and 3-output (bf16, bf16, fp32): fp32 output must keep the
+    # unrounded sum 64.0078125 (which bf16 rounds to 64.0), even when a copy
+    # store precedes it.
+    x_bf = torch.full((256, 64), 1.0, device=DEVICE, dtype=torch.bfloat16)
+    wt_bf = torch.full((256, 64), 1.0, device=DEVICE, dtype=torch.bfloat16).t()
+    x_bf[:, 0] = torch.tensor(1.0 + 1.0 / 128.0, dtype=torch.bfloat16)
+    bk_bf32 = _bf16_fp32_device._bind_isolated((x_bf, wt_bf))
+    cfg = dict(bk_bf32.config_spec.default_config().config) | one_cta_shared
+    bk_bf32.config_spec.normalize(cfg, _fix_invalid=False)
+    o_bf16, o_fp32 = bk_bf32.compile_config(helion.Config(**cfg), allow_print=False)(
+        x_bf, wt_bf
+    )
+    torch.cuda.synchronize()
+    ref_fp32 = x_bf.float() @ wt_bf.float()
+    assert torch.equal(o_bf16, ref_fp32.to(torch.bfloat16))
+    assert torch.equal(o_fp32, ref_fp32)
+    assert not torch.equal(o_fp32, o_bf16.float())
+
+    bk_bbf32 = _bf16_bf16_fp32_device._bind_isolated((x_bf, wt_bf))
+    cfg = dict(bk_bbf32.config_spec.default_config().config) | one_cta_shared
+    bk_bbf32.config_spec.normalize(cfg, _fix_invalid=False)
+    o_a, o_b, o_c = bk_bbf32.compile_config(helion.Config(**cfg), allow_print=False)(
+        x_bf, wt_bf
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(o_a, ref_fp32.to(torch.bfloat16))
+    assert torch.equal(o_b, ref_fp32.to(torch.bfloat16))
+    assert torch.equal(o_c, ref_fp32)
+    assert not torch.equal(o_c, o_a.float())
+
+    # (fp16, bf16): values > 65504 overflow fp16 to inf while bf16 stays finite.
+    x_f16 = torch.full((256, 64), 32.0, device=DEVICE, dtype=torch.float16)
+    wt_f16 = torch.full((256, 64), 40.0, device=DEVICE, dtype=torch.float16).t()
+    bk_16bf = _fp16_bf16_device._bind_isolated((x_f16, wt_f16))
+    cfg = dict(bk_16bf.config_spec.default_config().config) | one_cta_shared
+    bk_16bf.config_spec.normalize(cfg, _fix_invalid=False)
+    o_f16, o_bf = bk_16bf.compile_config(helion.Config(**cfg), allow_print=False)(
+        x_f16, wt_f16
+    )
+    torch.cuda.synchronize()
+    assert torch.isinf(o_f16).all()
+    assert torch.equal(o_bf, (x_f16.float() @ wt_f16.float()).to(torch.bfloat16))
+
+    # (fp16, bool) underflow: 64 * 2^-40 = 2^-34 underflows fp16 to 0, bool is True.
+    x_ones = torch.ones((256, 64), device=DEVICE, dtype=torch.float16)
+    wt_ones = torch.ones((256, 64), device=DEVICE, dtype=torch.float16).t()
+    bk_16b = _fp16_bool_underflow_device._bind_isolated((x_ones, wt_ones))
+    cfg = dict(bk_16b.config_spec.default_config().config) | one_cta_shared
+    bk_16b.config_spec.normalize(cfg, _fix_invalid=False)
+    o_f16u, o_bu = bk_16b.compile_config(helion.Config(**cfg), allow_print=False)(
+        x_ones, wt_ones
+    )
+    torch.cuda.synchronize()
+    assert (o_f16u == 0).all()
+    assert o_bu.all()
+
+    # Two identical bool outputs compile and match eager bit-for-bit.
+    torch.manual_seed(1)
+    xr = torch.randn((256, 64), device=DEVICE, dtype=torch.bfloat16)
+    wr = torch.randn((256, 64), device=DEVICE, dtype=torch.bfloat16).t()
+    bk_bb = _two_bools_device._bind_isolated((xr, wr))
+    cfg = dict(bk_bb.config_spec.default_config().config) | one_cta_shared
+    bk_bb.config_spec.normalize(cfg, _fix_invalid=False)
+    m0, m1 = bk_bb.compile_config(helion.Config(**cfg), allow_print=False)(xr, wr)
+    torch.cuda.synchronize()
+    ref_bb = torch.relu(xr.float() @ wr.float()).to(torch.bool)
+    assert torch.equal(m0, ref_bb) and torch.equal(m1, ref_bb)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _two_output_clc_gelu(
+    x: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    pre = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        g = acc.to(x.dtype)
+        pre[tile_m, tile_n] = g
+        out[tile_m, tile_n] = torch.nn.functional.gelu(g.to(torch.float32)).to(x.dtype)
+    return pre, out
+
+
+@pytest.mark.cuda
+def test_pair_fanout_clc_shared_ring_matches_torch_cuda() -> None:
+    """Numeric SM100 check of the cute.epilogue_fanout_pair_clc 2x2 CLC witness."""
+    if not torch.cuda.is_available() or not get_cute_mma_support().tcgen05_f16bf16:
+        pytest.skip("requires SM100 tcgen05")
+    x = torch.randn((2048, 256), dtype=torch.bfloat16, device=DEVICE)
+    wt = torch.randn((2048, 256), dtype=torch.bfloat16, device=DEVICE).t()
+    bound = _two_output_clc_gelu._bind_isolated((x, wt))
+    pair_groups = [
+        g
+        for g in bound.config_spec.compiler_coverage_groups
+        if g.mechanism == "cute.epilogue_fanout_pair_clc"
+    ]
+    assert len(pair_groups) == 1
+    witness = pair_groups[0].witnesses[0]
+    cfg = helion.Config.from_dict(
+        dict(witness.carrier.config) | {pair_groups[0].key: witness.value}
+    )
+    assert cfg.config.get("tcgen05_epilogue_fanout") == "shared"
+    assert cfg.config.get("tcgen05_persistence_model") == "clc_persistent"
+    pre, out = bound.compile_config(cfg, allow_print=False)(x, wt)
+    torch.cuda.synchronize()
+    ref_pre = (x.float() @ wt.float()).to(torch.bfloat16)
+    ref_out = torch.nn.functional.gelu(ref_pre.float()).to(torch.bfloat16)
+    torch.testing.assert_close(pre, ref_pre, atol=1e-1, rtol=1e-2)
+    torch.testing.assert_close(out, ref_out, atol=1e-1, rtol=1e-2)

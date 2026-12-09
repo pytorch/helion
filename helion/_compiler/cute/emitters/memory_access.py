@@ -639,14 +639,14 @@ def _cute_index_exprs(
     ).index_exprs
 
 
-_SCALAR_INDEX_DTYPE = "_helion_cute_scalar_index_dtype"
+_NUMERIC_INDEX_DTYPE = "_helion_cute_numeric_index_dtype"
 
 
-def scalar_index_bound(
+def numeric_index_bound(
     state: CodegenState, tensor: torch.Tensor, dim: int, expr: object
 ) -> str | None:
-    """Check a captured scalar argument before narrowing its pointer coordinate."""
-    dtype = getattr(expr, _SCALAR_INDEX_DTYPE, None)
+    """Compare the logical coordinate with the extent before narrowing its address."""
+    dtype = getattr(expr, _NUMERIC_INDEX_DTYPE, None)
     if dtype is None:
         return None
     assert isinstance(expr, ast.Name)
@@ -656,24 +656,61 @@ def scalar_index_bound(
     return f"(0 <= {expr.id} and cutlass.Int64({expr.id}) < cutlass.Int64({size}))"
 
 
-def resolve_scalar_index_args(state: CodegenState) -> CodegenState:
-    """Read scalar tensor arguments at this operation, once for address and mask."""
+def protect_numeric_coordinates(state: CodegenState) -> bool:
+    from ...device_function import DeviceFunction
+    from ..state import cute_env_state
+
+    return (
+        isinstance(state.device_function, DeviceFunction)
+        and cute_env_state(CompileEnvironment.current()).protect_numeric_coordinates
+    )
+
+
+def numeric_tensor_index(
+    state: CodegenState,
+    index: torch.Tensor,
+    expr: ast.AST,
+    *,
+    read_argument: bool = False,
+) -> ast.AST:
+    """Materialize the logical index, including when a store replays a load."""
+    from ..handler_ops import unsigned_word_numeric_type
+    from ..indexing import CuteAffineRangeIndex
+
+    if (
+        isinstance(expr, CuteAffineRangeIndex)
+        or getattr(expr, _NUMERIC_INDEX_DTYPE, None) is not None
+    ):
+        return expr
+    word = unsigned_word_numeric_type(index.dtype, state.device_function)
+    protected = protect_numeric_coordinates(state) and not (
+        index.dtype.is_floating_point or index.dtype.is_complex
+    )
+    if word is None and not (read_argument or protected):
+        return expr
+    value = _scalar_tensor_index_ast(state, index, expr) if index.ndim == 0 else expr
+    if word is not None:
+        value = expr_from_string(f"{word}({{value}})", value=value)
+    if value is expr and not protected:
+        return expr
+    captured = state.codegen.lift(value, dce=True, prefix="index")
+    setattr(captured, _NUMERIC_INDEX_DTYPE, index.dtype)
+    return captured
+
+
+def resolve_tensor_index_args(state: CodegenState) -> CodegenState:
+    """Share the numeric tensor index between its bound and address calculations."""
     indices, expressions = state.proxy_arg(1), state.ast_args[1]
     assert isinstance(indices, (list, tuple)) and isinstance(expressions, (list, tuple))
     resolved = None
     for pos, (index, expr) in enumerate(zip(indices, expressions, strict=True)):
-        if (
-            isinstance(index, torch.Tensor)
-            and index.ndim == 0
-            and isinstance(expr, ast.AST)
-        ):
-            value = _scalar_tensor_index_ast(state, index, expr)
-            if value is not expr:
-                if resolved is None:
-                    resolved = list(expressions)
-                captured = state.codegen.lift(value, dce=True, prefix="index")
-                setattr(captured, _SCALAR_INDEX_DTYPE, index.dtype)
-                resolved[pos] = captured
+        if not isinstance(index, torch.Tensor) or not isinstance(expr, ast.AST):
+            continue
+        value = numeric_tensor_index(state, index, expr, read_argument=True)
+        if value is not expr:
+            if resolved is None:
+                resolved = list(expressions)
+            resolved[pos] = value
     if resolved is None:
         return state
     return state._replace(ast_args=[state.ast_args[0], resolved, *state.ast_args[2:]])
@@ -898,6 +935,7 @@ def _cute_resolve_subscript(
                 raise exc.BackendUnsupported(
                     "cute", f"tensor index without AST at position {pos}"
                 )
+            ast_idx = numeric_tensor_index(state, idx, ast_idx)
             lifted = state.codegen.lift(ast_idx, dce=True, prefix="index")
             index_dtype = (
                 "cutlass.Int64"
@@ -1249,6 +1287,12 @@ def _cute_scalar_pointer_expr(tensor_name: str, index_exprs: list[str]) -> str:
     return f"({tensor_name}.iterator + {offset})"
 
 
+def _cute_scalar_storage_dtype(dtype: torch.dtype) -> str:
+    if dtype in (torch.float4_e2m1fn_x2, torch.float8_e4m3fn):
+        return "cutlass.Uint8"
+    return CompileEnvironment.current().backend.dtype_str(dtype)
+
+
 def _cute_scalar_load_expr(
     tensor_name: str,
     index_exprs: list[str],
@@ -1346,6 +1390,7 @@ def _cute_combined_mask(
     # masks admit (``gathered_bounds.proven_gather_positions``): their
     # ``index < size`` term repeats those masks and is left out.
     env = CompileEnvironment.current()
+    protected_coordinates = protect_numeric_coordinates(state)
     terms: list[str] = []
 
     def mask_var_for_block_id(block_id: int) -> str | None:
@@ -1426,11 +1471,11 @@ def _cute_combined_mask(
             and isinstance(ast_args[1][pos], ast.AST)
         ):
             return None
-        scalar_bound = scalar_index_bound(state, tensor, tensor_dim, ast_args[1][pos])
-        if scalar_bound is not None:
-            return scalar_bound
         if pos in proven_index_bounds:
             return None
+        scalar_bound = numeric_index_bound(state, tensor, tensor_dim, ast_args[1][pos])
+        if scalar_bound is not None:
+            return scalar_bound
         index_var = state.codegen.lift(
             ast_args[1][pos],
             dce=True,
@@ -1456,7 +1501,10 @@ def _cute_combined_mask(
         # of a partial tile still zeros its inactive reduction lanes.
         folded_singleton = bool(
             not for_store
-            and state.device_function.cute_state.split_store_owners
+            and (
+                state.device_function.cute_state.split_store_owners
+                or protected_coordinates
+            )
             and tensor is not None
             and tensor_dim < tensor.ndim
             and env.known_equal(tensor.shape[tensor_dim], 1)
@@ -1654,7 +1702,7 @@ def _cute_combined_mask(
                                 terms.append(mask_var)
                             break
                 if (
-                    not added_tensor_index_mask
+                    (not added_tensor_index_mask or protected_coordinates)
                     and not folded_singleton
                     and (bound := tensor_index_bounds_term(pos, tensor_dim)) is not None
                 ):
@@ -1676,7 +1724,7 @@ def _cute_combined_mask(
                 else:
                     continue
             if (
-                not added_tensor_index_mask
+                (not added_tensor_index_mask or protected_coordinates)
                 and not folded_singleton
                 and (bound := tensor_index_bounds_term(pos, tensor_dim)) is not None
             ):

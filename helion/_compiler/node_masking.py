@@ -189,6 +189,8 @@ def remove_unnecessary_masking(graph: torch.fx.Graph) -> None:
     for node in graph.find_nodes(op="call_function", target=_mask_to):
         input_node, masked_value0 = node.args
         assert isinstance(input_node, torch.fx.Node)
+        if input_node.meta.get("preserve_computed_numeric_padding"):
+            continue
         masked_value1 = cached_masked_value(input_node)
         if _same_masked_value(masked_value0, masked_value1):
             value = input_node.meta.get("val")
@@ -1201,7 +1203,8 @@ class LaneReads:
         ):
             return False
         return (
-            cached_masked_value(operand) != identity
+            operand.meta.get("preserve_computed_numeric_padding", False)
+            or cached_masked_value(operand) != identity
             or broadcasts_onto_masked_lanes(operand, op, blocks)
             or any(
                 leaf.op == "placeholder" for leaf in self.leaves(operand, body, blocks)
@@ -1390,8 +1393,8 @@ def recompute_masked_values(graph: torch.fx.Graph) -> None:
 def defer_pallas_load_masks(graph: torch.fx.Graph) -> None:
     """Defer a Pallas load's eager out-of-bounds mask to a downstream ``_mask_to``.
 
-    Pallas load codegen materializes a tile's out-of-bounds mask multiplicatively
-    in the load's own layout (``ref[idx] * mask``).  When the loaded value is only
+    Pallas load codegen materializes a tile's out-of-bounds mask as a select in
+    the load's own layout (``jnp.where(mask, ref[idx], 0)``).  When the value is only
     *relayouted* (an axis permutation; see ``_RELAYOUT_TARGETS``) and then consumed
     by a dot or reduction, that consumer already inserts a ``_mask_to(x, 0)`` which
     can re-materialize the same mask in the consumer's layout.  The mask is dynamic

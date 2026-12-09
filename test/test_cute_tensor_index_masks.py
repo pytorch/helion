@@ -118,7 +118,7 @@ def _predicate(
     user_mask = ast.Name(id="user_mask", ctx=ast.Load()) if extra else None
     with patch.object(CompileEnvironment, "current", return_value=env):
         if stack:
-            result = _cute_stack_tensor_mask_expr(
+            _, result = _cute_stack_tensor_mask_expr(
                 state, tensor, torch.empty(8, dtype=torch.int64), [index], user_mask
             )
         else:

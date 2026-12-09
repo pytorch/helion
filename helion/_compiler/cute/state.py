@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from .direct_affine_candidate import DirectAffineCandidate
     from .direct_affine_plan import DirectAffinePlan
     from .early_indexed_input import Prelude
+    from .epilogue_fanout import FanoutSharedRing
     from .epilogue_fanout import FanoutStore
     from .fixed_token_rank1_recurrence import CuteFixedTokenRank1Plan
     from .flex_bwd_match import FlexBwdMatch
@@ -106,14 +107,19 @@ if TYPE_CHECKING:
     from .simt_gemm import SimtGemmSite
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .tcgen05.dual_b import DualBMatch
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
+    from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .warp_row_unroll import WarpRowUnroll
 
 
 # ---------------------------------------------------------------------------
 # Per CompileEnvironment / per GenerateAST
 # ---------------------------------------------------------------------------
+
+
+CUTE_MASK_COLUMN_VALUES = "cute_mask_column_values"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -126,6 +132,11 @@ class CuteSearchFacts:
 @dataclasses.dataclass
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
+
+    # An unsigned pointer-table word is consumed numerically in this bind.
+    uses_unsigned_member_values: bool = False
+    # A member or virtual integer stack can change previously live indices.
+    protect_numeric_coordinates: bool = False
 
     # The proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``), set by the expose pass.
     nvfp4_attention_match: Nvfp4AttentionMatch | None = None
@@ -226,6 +237,14 @@ class CuteCodegenState:
     gather_device_range_guards: dict[
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
+    # Original offset and bounds of a source read replayed by a pointer-table copy.
+    table_load_coordinates: dict[torch.fx.Node, tuple[str, str | None]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    # Captured columns of each source or pointwise operand of a table-copy mask.
+    table_mask_values: dict[tuple[torch.fx.Node, int, int], str] = dataclasses.field(
+        default_factory=dict
+    )
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
@@ -400,7 +419,10 @@ class CuteTcgen05State:
     emitted_store_nodes: dict[int, set[Node | None]] = dataclasses.field(
         default_factory=dict
     )
-    pending_paired_stores: dict[Node, FanoutStore] = dataclasses.field(
+    pending_paired_stores: dict[Node, list[FanoutStore]] = dataclasses.field(
+        default_factory=dict
+    )
+    fanout_shared_rings: dict[Node, FanoutSharedRing] = dataclasses.field(
         default_factory=dict
     )
     # FX matmul / hl.dot / addmm nodes lowered through tcgen05. The store
@@ -469,6 +491,19 @@ class CuteTcgen05State:
     row_reduction_riders: dict[Node, list[Tcgen05RowReductionSink]] = dataclasses.field(
         default_factory=dict
     )
+    # The row-scatter sinks (``tcgen05.row_scatter``) of each registered matmul,
+    # in graph order, the sink of each store and owned node, and the sink stores
+    # whose accumulator walk was emitted.
+    row_scatter_sinks: dict[Node, tuple[Tcgen05RowScatterSink, ...]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    row_scatter_sink_of: dict[Node, Tcgen05RowScatterSink] = dataclasses.field(
+        default_factory=dict
+    )
+    emitted_row_scatter_stores: set[Node] = dataclasses.field(default_factory=set)
+    # Shared SMEM exchange buffer reused across all axis=0 column-reduction
+    # sinks and subtiles of a kernel (TCGEN05_COL_REDUCTION_EXCHANGE_BYTES).
+    col_reduction_exchange_var: str | None = None
     matmul_plan: CuteTcgen05MatmulPlan | None = None
     # The FX graph of the K loop whose product registered ``matmul_plan``.
     matmul_plan_graph: torch.fx.Graph | None = None
@@ -543,6 +578,10 @@ class CuteTcgen05State:
     # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
     # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
     compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): secondary -> primary
+    # addmm FX node map and matched dual-B epilogue plans keyed by primary dot.
+    dual_b_primary: dict[Node, Node] = dataclasses.field(default_factory=dict)
+    dual_b_matches: dict[Node, DualBMatch] = dataclasses.field(default_factory=dict)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``

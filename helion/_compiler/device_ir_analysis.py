@@ -11,6 +11,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from .. import exc
 from .. import language as hl
@@ -26,6 +27,7 @@ from ..autotuner.config_spec import LoopAxisFact
 from ..autotuner.config_spec import MemoryOpFact
 from ..autotuner.config_spec import PipelinedRegion
 from ..autotuner.config_spec import PointwiseElementwiseFact
+from ..autotuner.config_spec import ReductionOperand
 from ..autotuner.config_spec import ResidentRegion
 from ..autotuner.config_spec import ResolvedMatmulFact
 from ..autotuner.config_spec import RootGridFact
@@ -53,6 +55,7 @@ from .variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Container
     from collections.abc import Iterable
     from collections.abc import Sequence
@@ -1353,6 +1356,223 @@ def _tile_from_tensor(
     )
 
 
+def _sized_host_tensor_apis() -> frozenset[object]:
+    # Host-tensor ops whose accesses are recorded as tiles, or that access none.
+    return frozenset(
+        {hl.load, hl.store, hl.prefetch, _tracing_ops._phi, _tracing_ops._new_var}
+    )
+
+
+def _base_is_aligned(fake: torch.Tensor, env: CompileEnvironment) -> bool:
+    """Whether the tensor a load reads starts 16-byte aligned, from facts the
+    bound kernel is keyed on.
+
+    The binding is keyed on dtype, sizes and strides, not on pointer values or
+    storage offsets, so this reads neither: an input's base is assumed 16-byte
+    aligned, and a view an input owns (``tensor_alignment_owner``) adds its
+    traced byte displacement. A tensor no input owns counts only when it views
+    storage a wrapper factory allocated (``tensor_storage_is_compiler_allocated``),
+    by its backed traced storage offset; anything else is not aligned.
+    """
+    owner = env.tensor_alignment_owner(fake)
+    if owner is not None:
+        return owner[1] % 16 == 0
+    if not env.tensor_storage_is_compiler_allocated(fake):
+        return False
+    offset = fake.storage_offset()
+    if isinstance(offset, torch.SymInt) and free_unbacked_symbols(offset):
+        return False  # its hint is a default
+    return env.size_hint(offset) * fake.element_size() % 16 == 0
+
+
+def _extra_mask_keeps_vectors(mask: object, env: CompileEnvironment) -> bool:
+    """Whether a load's extra mask leaves its last-dimension vectors whole: a
+    mask broadcast along that dimension (0-d, or size 1 there) does, one that
+    varies along it splits them. The size is proven equal to 1 statically:
+    comparing a size symbol would guard on it, or replace it, at bind time."""
+    return isinstance(mask, torch.Tensor) and (
+        mask.dim() == 0 or env.known_equal(mask.shape[-1], 1)
+    )
+
+
+def _load_vector_elements(
+    node: torch.fx.Node,
+    env: CompileEnvironment,
+    noncanonical_block_ids: Collection[int],
+) -> int:
+    """Elements one thread can be shown to read in one 16-byte access along the
+    last dimension of a load's value; 1 when that cannot be shown.
+
+    The tensor's stride-1 dimension must be the value's last, read by a slice
+    with a literal start and unit step or by a plain tile whose loop starts at
+    0 with step 1 (a tile with an offset, an index expression, a symbolic start
+    count as not contiguous; an ``hl.grid`` index is a scalar; a gather reads
+    1). The vector is halved until the base offset, a slice's literal start
+    and every other stride are aligned to it, and capped by the largest power of two
+    dividing the extent the load mask compares against (the tile loop's, or
+    the slice's; a load with an ``extra_mask`` not proven broadcast along the
+    last dimension, size 1 there, reads 1). A stride known for
+    every call is used as is; one read at run time is a unit stride only when
+    its hint is 1 and otherwise credits 16 when its hint is a multiple of 16
+    (what Triton specializes at launch), else 1. A symbolic extent credits 16
+    only as a plain launch-argument symbol whose hint is a multiple of 16; an
+    expression credits 1. Under ``triton_do_not_specialize`` nothing read at
+    run time is credited. Negative or possibly clamped slice bounds give 1.
+    A base not 16-byte aligned (``_base_is_aligned``) gives 1: Triton marks
+    a pointer divisible by 16 or knows nothing of it. A stride with an
+    unbacked symbol gives 1.
+    """
+    fake = _accessed_tensor_fake(node)
+    index_list = node.args[1] if len(node.args) >= 2 else None
+    extra_mask = node.args[2] if len(node.args) >= 3 else node.kwargs.get("extra_mask")
+    if (
+        fake is None
+        or not isinstance(index_list, (list, tuple))
+        or not fake.ndim
+        or (
+            extra_mask is not None
+            and not (
+                isinstance(extra_mask, torch.fx.Node)
+                and _extra_mask_keeps_vectors(extra_mask.meta.get("val"), env)
+            )
+        )
+    ):
+        return 1
+    no_specialize = env.settings.triton_do_not_specialize
+
+    def alignment(value: int | torch.SymInt) -> int:
+        """What Triton can prove ``value`` divisible by: an int as is; a plain
+        launch-argument symbol 16 when its hint is a multiple of 16 (Triton
+        specializes that at launch, unless told not to); anything else 1."""
+        if isinstance(value, int):
+            return value
+        expr = value.node.expr
+        if (
+            no_specialize
+            or not isinstance(expr, sympy.Symbol)
+            or free_unbacked_symbols(value)
+        ):
+            return 1
+        return 16 if env.size_hint(value) % 16 == 0 else 1
+
+    strides: list[int] = []
+    unit: list[bool] = []
+    for dim in range(fake.ndim):
+        # known_stride evaluates a specialized symbolic stride with int(), which
+        # guards and replaces the size symbols the stride is a product of: only
+        # ask it about a stride that is already a plain int, and read any other
+        # by its hint below, as a stride read at run time.
+        known = (
+            env.known_stride(fake, dim) if isinstance(fake.stride(dim), int) else None
+        )
+        if known is not None:
+            strides.append(known)
+            unit.append(known == 1)
+            continue
+        # Read at run time: Triton specializes a 1 to a constant and a
+        # multiple of 16 to its divisibility, nothing else.
+        stride = fake.stride(dim)
+        if no_specialize or (
+            isinstance(stride, torch.SymInt) and free_unbacked_symbols(stride)
+        ):
+            return 1  # Triton never learns it, or its hint is a default
+        hint = env.size_hint(stride)
+        strides.append(1 if hint == 1 else (16 if hint % 16 == 0 else 1))
+        unit.append(hint == 1)
+    itemsize = fake.element_size()
+    if not _base_is_aligned(fake, env):
+        # Triton marks a pointer 16-byte divisible or knows nothing of it.
+        return 1
+    offset = 0
+    dim = 0
+    # (tensor dim, read contiguously, extent the load mask compares against)
+    last: tuple[int, bool, int | torch.SymInt] | None = None
+    for subscript in index_list:
+        if subscript is None:
+            last = None
+            continue
+        if dim >= fake.ndim:
+            return 1
+        if isinstance(subscript, slice):
+            start, stop = subscript.start, subscript.stop
+            if not (
+                (start is None or (isinstance(start, int) and start >= 0))
+                and (stop is None or (isinstance(stop, int) and stop >= 0))
+                and subscript.step in (None, 1)
+            ):
+                return 1
+            begin = start or 0
+            size = fake.shape[dim]
+            if stop is not None and not (isinstance(size, int) and stop <= size):
+                return 1  # a bound that may be clamped
+            offset += begin * strides[dim] * itemsize
+            last = (dim, True, (size if stop is None else stop) - begin)
+        elif isinstance(subscript, torch.fx.Node):
+            value = subscript.meta.get("val")
+            info = subscript_tile_info(env, subscript)
+            if isinstance(value, (int, torch.SymInt)) and not is_block_size_index(
+                value
+            ):
+                dim += 1  # a scalar index (an hl.grid index): one element
+                continue
+            if info is None:
+                # A gather: Triton cannot prove the alignment of the gathered
+                # rows (a 256-byte fp16 row gather reads 8 bytes a lane).
+                return 1
+            plain_tile = (
+                isinstance(info.offset, int)
+                and info.offset == 0
+                and isinstance(value, torch.SymInt)
+                and info.block_id not in noncanonical_block_ids
+            )
+            # The mask compares against the tile loop's extent.
+            loop_extent = env.block_sizes[info.block_id].size
+            if not isinstance(loop_extent, (int, torch.SymInt)):
+                return 1
+            last = (dim, plain_tile, loop_extent)
+        elif isinstance(subscript, int):
+            # It moves the base by a multiple of this dim's stride, which the
+            # stride check below holds to the vector (a size-1 dim takes only 0).
+            dim += 1
+            continue
+        else:
+            return 1
+        dim += 1
+    if dim < fake.ndim:
+        last = (fake.ndim - 1, True, fake.shape[-1])  # trailing dims read whole
+    if last is None or not last[1] or not unit[last[0]]:
+        return 1
+    vector = max(1, 16 // itemsize)
+    extent = alignment(last[2])
+    others = [
+        strides[other] * itemsize
+        for other in range(fake.ndim)
+        if other != last[0] and env.size_hint(fake.shape[other]) > 1
+    ]
+    while vector > 1 and (
+        extent % vector
+        or any(value % (vector * itemsize) for value in (offset, *others))
+    ):
+        vector //= 2
+    return vector
+
+
+def _extents_are_exact(value: torch.Tensor, env: CompileEnvironment) -> bool:
+    """Whether every dimension of ``value`` is a block or a constant extent.
+
+    A dimension such as ``B1 * B2`` resolves to no block and has only a generic
+    size hint, which would stand in for its extent under every candidate.
+    """
+    for size in value.shape:
+        if env.resolve_block_id(size) is not None or isinstance(size, int):
+            continue
+        # A backed symbol's hint is the bound extent; an unbacked one (a block
+        # size, a product of them) has only the generic hint.
+        if not (isinstance(size, torch.SymInt) and not free_unbacked_symbols(size)):
+            return False
+    return True
+
+
 def _index_depends_on_loop(
     obj: object,
     env: CompileEnvironment,
@@ -1451,6 +1671,19 @@ class GraphAnalysis:
     dot_nodes: tuple[torch.fx.Node, ...]
     reduction_occurrences: tuple[int, ...]
     reduction_axis_by_node_id: dict[int, int]
+    # (reduction axis, input tile, output tile) per reduction node; the output
+    # tile is None for a reduction to a scalar.
+    reduction_operands: tuple[tuple[int, LiveTile, LiveTile | None], ...]
+    # Whether a value has a dimension that is neither a block nor a known
+    # extent, or the graph has inline asm or an API other than load, store and
+    # prefetch that may take a host tensor: either way no tile records the
+    # per-program size of a value or of a global memory access.
+    has_unsized_value_or_access: bool
+    # Each load's value tile, the elements a thread reads in one 16-byte access
+    # along its last dimension (``_load_vector_elements``), and the positions in
+    # ``reduction_operands`` of the reductions its value reaches without
+    # crossing another reduction.
+    load_vectors: tuple[tuple[LiveTile, int, frozenset[int]], ...]
     memory_tiles: tuple[tuple[torch.fx.Node, LiveTile], ...]
     _memory_tiles_by_loop_axes: dict[frozenset[int], tuple[LiveTile, ...]] = (
         dataclasses.field(
@@ -1468,6 +1701,7 @@ class GraphAnalysis:
         is_reduction_loop: bool,
         dot_targets: frozenset[object],
         resolve_placeholder: Callable[[torch.fx.Node], torch.fx.Node],
+        noncanonical_block_ids: Collection[int],
     ) -> GraphAnalysis:
         from ..language import memory_ops
         from .inductor_lowering import ReductionLowering
@@ -1482,6 +1716,12 @@ class GraphAnalysis:
         reduction_occurrences: list[int] = []
         seen_reductions: set[int] = set()
         reduction_axis_by_node_id: dict[int, int] = {}
+        reduction_operands: list[tuple[int, LiveTile, LiveTile | None]] = []
+        has_unsized_value_or_access = False
+        load_vectors: list[tuple[LiveTile, int, frozenset[int]]] = []
+        vector_loads: list[tuple[torch.fx.Node, LiveTile, int]] = []
+        operand_index_by_node_id: dict[int, int] = {}
+        sized_apis = _sized_host_tensor_apis()
         memory_tiles: list[tuple[torch.fx.Node, LiveTile]] = []
         operand_positions = matmul_operand_positions()
         promoted_lhs_nodes: set[torch.fx.Node] = set()
@@ -1532,18 +1772,62 @@ class GraphAnalysis:
                     if (owner := env.registered_extent_owner(block_id)) is not None:
                         block_id = owner
                     reduction_axis_by_node_id[id(node)] = block_id
+                    # A reduction that compiles reads exactly one tensor.
+                    inputs = [
+                        value
+                        for value in lowering.input_fake_tensors(node)
+                        if value.shape
+                    ]
+                    reduced = inputs[0] if len(inputs) == 1 else None
+                    output = node.meta.get("val")
+                    if (
+                        reduced is not None
+                        and isinstance(output, torch.Tensor)
+                        and _extents_are_exact(reduced, env)
+                        and _extents_are_exact(output, env)
+                    ):
+                        input_tile = _tile_from_tensor(reduced, env, kind="other")
+                        assert input_tile is not None
+                        operand_index_by_node_id[id(node)] = len(reduction_operands)
+                        reduction_operands.append(
+                            (
+                                block_id,
+                                input_tile,
+                                _tile_from_tensor(output, env, kind="other"),
+                            )
+                        )
                     if block_id not in seen_reductions:
                         seen_reductions.add(block_id)
                         reduction_occurrences.append(block_id)
 
             if node.op != "call_function":
                 continue
+            if node.target is hl.inline_asm_elementwise or (
+                is_api_func(node.target)
+                and node.target._allow_host_tensor
+                and node.target not in sized_apis
+            ):
+                # Inline asm, or an API that may take a host tensor other than
+                # load, store and prefetch (a packed fp4 load, an atomic, inline
+                # Triton): it may access global memory, through any alias or
+                # computed address, without a recorded tile.
+                has_unsized_value_or_access = True
+            value = node.meta.get("val")
+            if isinstance(value, torch.Tensor) and not _extents_are_exact(value, env):
+                # Packing would grow a value no live tile records.
+                has_unsized_value_or_access = True
             if node.target is memory_ops.load:
-                memory_tile = _tile_from_tensor(
-                    node.meta.get("val"),
-                    env,
-                    kind="load",
-                )
+                memory_tile = _tile_from_tensor(value, env, kind="load")
+                # Only the original graphs' loads are read (rolled copies are
+                # not), so only they pay for the analysis.
+                if memory_tile is not None and not is_reduction_loop:
+                    vector_loads.append(
+                        (
+                            node,
+                            memory_tile,
+                            _load_vector_elements(node, env, noncanonical_block_ids),
+                        )
+                    )
             elif node.target is memory_ops.store:
                 stored_value = None
                 for arg in node.args:
@@ -1557,6 +1841,21 @@ class GraphAnalysis:
             if memory_tile is not None:
                 memory_tiles.append((node, memory_tile))
 
+        for load_node, load_tile, vector in vector_loads:
+            fed, _stores = _classify_load_dataflow(
+                load_node, reduction_axis_by_node_id.keys(), env
+            )
+            load_vectors.append(
+                (
+                    load_tile,
+                    vector,
+                    frozenset(
+                        operand_index_by_node_id[node_id]
+                        for node_id in fed
+                        if node_id in operand_index_by_node_id
+                    ),
+                )
+            )
         live_tile_steps: list[tuple[LiveTile, ...]] = []
         seen_steps: set[frozenset[int]] = set()
         for live in _live_node_steps(nodes, tile_details, last_use):
@@ -1608,6 +1907,9 @@ class GraphAnalysis:
             dot_nodes=tuple(dot_nodes),
             reduction_occurrences=tuple(reduction_occurrences),
             reduction_axis_by_node_id=reduction_axis_by_node_id,
+            reduction_operands=tuple(reduction_operands),
+            has_unsized_value_or_access=has_unsized_value_or_access,
+            load_vectors=tuple(load_vectors),
             memory_tiles=tuple(memory_tiles),
         )
 
@@ -1689,6 +1991,9 @@ class DeviceIRAnalysis:
                 ),
                 dot_targets=dot_targets,
                 resolve_placeholder=resolve_placeholder,
+                noncanonical_block_ids=frozenset(
+                    device_ir.noncanonical_task_origin_block_ids
+                ),
             )
             for graph_info in device_ir.graphs
         )
@@ -1798,6 +2103,35 @@ class DeviceIRAnalysis:
             step
             for graph in self.non_reduction_graphs
             for step in graph.live_tile_steps
+        )
+
+    def kernel_has_unsized_value_or_access(self) -> bool:
+        """Whether an original graph has a value or a global memory access of
+        no known per-program size (see
+        ``GraphAnalysis.has_unsized_value_or_access``)."""
+        return any(
+            graph.has_unsized_value_or_access for graph in self.non_reduction_graphs
+        )
+
+    def kernel_load_vectors(
+        self,
+    ) -> tuple[tuple[int, LiveTile, int, frozenset[int]], ...]:
+        """Every load of the original graphs: its graph, value tile, vector
+        width and the reductions (``ReductionOperand.index``) its value feeds."""
+        return tuple(
+            (graph.graph_id, tile, vector, fed)
+            for graph in self.non_reduction_graphs
+            for tile, vector, fed in graph.load_vectors
+        )
+
+    def kernel_reduction_operands(self) -> tuple[ReductionOperand, ...]:
+        """Each reduction node of the original graphs with its input and output."""
+        return tuple(
+            ReductionOperand(graph.graph_id, block_id, input_tile, output_tile, index)
+            for graph in self.non_reduction_graphs
+            for index, (block_id, input_tile, output_tile) in enumerate(
+                graph.reduction_operands
+            )
         )
 
     def _kernel_peak_role_tiles(self, field: str) -> tuple[LiveTile, ...]:

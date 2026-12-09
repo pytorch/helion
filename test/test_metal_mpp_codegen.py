@@ -31,6 +31,7 @@ from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import attention_q_before_loop_into
 from helion._testing.metal import attention_split_p
 from helion._testing.metal import attention_v_converted
+from helion._testing.metal import bits_scaled_products
 from helion._testing.metal import chained_addmm
 from helion._testing.metal import chained_addmm_scaled
 from helion._testing.metal import chained_around_another
@@ -216,6 +217,24 @@ def codes_by_k(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def codes_fold_by_k(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """codes_by_k's signed codes beside an int8 x, each K tile's product
+    folded into a float32 carry: the op starts each tile's product
+    afresh."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            byte = wpt[tile_n, tile_k.index // 2].to(I32)
+            c = (((byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF) ^ 8) - 8
+            acc = acc + hl.dot(x[tile_m, tile_k], c.to(torch.int8).T).to(F32)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def codes_by_k_steps(
     x: torch.Tensor, wks: torch.Tensor, signed: hl.constexpr, tile: hl.constexpr
 ) -> torch.Tensor:
@@ -377,6 +396,20 @@ def grouped_int8_products(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def mm_of_an_alias(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """x @ y, the accumulator detached each K tile."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc.detach(), x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def dot_transposed_accumulator(
     a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
 ) -> torch.Tensor:
@@ -446,6 +479,44 @@ class TestMppCodegen(unittest.TestCase):
             msl = render_msl(kernel, _float_args(), config)
             self.assertIn("matmul2d_descriptor", msl)
             self.assertIn("_mpp_mat", msl)
+
+    def test_fold_decoding_bits(self) -> None:
+        """A fold's update may decode a scale from its bits: an element loop
+        recomputes a same-width bitcast and the alias it traces with.  MPP
+        keeps the carry in the product's layout, with no materialization of
+        the product, and the fragment run takes the kernel, where it refused
+        the product's read in the Scalar layout."""
+        args = (
+            torch.randn(16, 128),
+            torch.randn(64, 128),
+            torch.randn(64, 4).half().view(torch.int16),
+        )
+        for config, op in (
+            (helion.Config(block_sizes=[16, 16], metal_matmul="mpp"), "matmul2d"),
+            (
+                helion.Config(
+                    block_sizes=[8, 32], num_warps=1, metal_matmul="fragment"
+                ),
+                "simdgroup_multiply_accumulate",
+            ),
+        ):
+            with self.subTest(config=config):
+                code, msl = render_code_and_msl(bits_scaled_products, args, config)
+                self.assertEqual(code.count("fold=True"), 1)
+                self.assertIn(op, msl)
+                self.assertNotIn("_mpp_mat", msl)
+                self.assertIn("as_type<half>", msl)
+
+    def test_alias_of_the_carry_refused(self) -> None:
+        """An alias of a K loop's carry is no element-wise update of its
+        accumulator: the alias would name the cooperative tensor's storage
+        (``acc.detach()`` traces as one)."""
+        with self.assertRaisesRegex(exc.BackendUnsupported, "by alias"):
+            render_msl(
+                mm_of_an_alias,
+                (torch.randn(32, 64), torch.randn(64, 32)),
+                helion.Config(block_sizes=[16, 16, 16], metal_matmul="mpp"),
+            )
 
     def test_float_carry_of_int8_products_in_registers(self) -> None:
         """W4A8's float carry of int8 products is a fold held as int32 bits:
@@ -528,6 +599,46 @@ class TestMppCodegen(unittest.TestCase):
         msl = render_msl(codes_by_rows, (x16, one), config)
         self.assertNotIn("4b_format", msl)
         self.assertIn("threadgroup_barrier", msl)
+
+    def test_four_bit_codes_by_odd_k(self) -> None:
+        """A K loop ending in an odd code keeps the codes a computed, staged
+        operand: MPP's 4-bit view reads the last byte's other code there.
+        An int8 left then makes the op int8 x int8, so an odd K long enough
+        for its sum to pass 2**24, which GPUs before the M5 round, takes no
+        MPP op, while a per-K-tile product, which sums one tile, keeps its
+        op; K-step-major codes that a partial last step keeps computed at
+        any K stay the MPP operand they were."""
+        config = helion.Config(
+            block_sizes=[32, 64, 64], num_warps=4, metal_matmul="mpp"
+        )
+        wpt = torch.randint(0, 256, (64, 136), dtype=torch.uint8)
+        x8 = torch.randint(-127, 128, (32, 271), dtype=torch.int8)
+        for x, signed in ((x8, True), (torch.randn(32, 271).half(), False)):
+            with self.subTest(dtype=x.dtype):
+                msl = render_msl(codes_by_k, (x, wpt, signed), config)
+                self.assertNotIn("4b_format", msl)
+                self.assertIn("matmul2d_descriptor", msl)
+                self.assertIn("threadgroup_barrier", msl)
+        long = torch.randint(-127, 128, (32, 16399), dtype=torch.int8)
+        wide = torch.randint(0, 256, (64, 8200), dtype=torch.uint8)
+        msl = render_msl(codes_by_k, (long, wide, True), config)
+        self.assertNotIn("matmul2d_descriptor", msl)
+        steps = torch.randint(0, 256, (257, 64, 32), dtype=torch.uint8)
+        msl = render_msl(
+            codes_by_k_steps,
+            (long, steps, True, 64),
+            helion.Config(block_sizes=[32, 64], num_warps=4, metal_matmul="mpp"),
+        )
+        self.assertNotIn("4b_format", msl)
+        self.assertIn("matmul2d_descriptor", msl)
+        # A per-K-tile product sums one tile, whose fold adds the rest
+        # element-wise: it keeps its MPP op at any odd K.
+        for x, w in ((x8, wpt), (long, wide)):
+            with self.subTest(k=x.size(1)):
+                code, msl = render_code_and_msl(codes_fold_by_k, (x, w), config)
+                self.assertIn("fold=True, bits='float'", code)
+                self.assertNotIn("4b_format", msl)
+                self.assertIn("matmul2d_descriptor", msl)
 
     def test_four_bit_codes_by_k_steps(self) -> None:
         """K-step-major bytes [K / S, N, S / 2] (``codes_by_k_steps``) are the

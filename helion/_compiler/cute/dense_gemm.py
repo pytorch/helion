@@ -14,7 +14,6 @@ from .cute_epilogue import _AuxiliaryTensorLoadExpr
 from .cute_epilogue import _BinaryTensorExpr
 from .cute_epilogue import _CurrentTensorExpr
 from .cute_epilogue import _RuntimeScalarExpr
-from .cute_epilogue import _UnaryTensorExpr
 from .tcgen05_schedule_facts import prove_full_tile_schedule_facts
 
 if TYPE_CHECKING:
@@ -54,9 +53,10 @@ class DenseGemmFacts:
     # (``CuteTcgen05DefaultTileHeuristic``).
     additive_aux: bool = False
     # True ONLY on swapped dense GEMM facts (``tcgen05_swap_ab=True``) whose
-    # epilogue consists solely of adding a contiguous 1-D length-N bias vector
-    # along the broadcast-N axis (which indexes physical M after swapping and
-    # lowers as hoisted per-thread scalar colvec loads with zero bias SMEM).
+    # epilogue is a non-empty elementwise chain reading at most one contiguous
+    # 1-D length-N row-vector operand along the broadcast-N axis (which indexes
+    # physical M after swapping and lowers as hoisted per-thread scalar colvec
+    # loads with zero bias SMEM, followed by any elementwise pointwise ops).
     # Always False on as-written ``DenseGemmFacts`` so as-written column-major
     # bias kernels keep their own SMEM pricing and cluster rules unchanged.
     swapped_colvec_bias: bool = False
@@ -77,15 +77,21 @@ class DenseGemmFacts:
     # Each row-reduction sink's partial columns, which an aligned-N tile
     # must take (``pipeline_smem.row_reduction_partials_take``).
     row_reduction_partials: tuple[int | None, ...] = ()
+    # Whether any chain reads an exact-shape 2-D auxiliary operand (residual/mask).
+    has_2d_aux: bool = False
+    # Number of TMA outputs sharing the single C ring (>1 for shared fanout).
+    output_count: int = 1
+    # Widest stored element size across all outputs sharing the C ring (bytes).
+    max_output_itemsize: int = 0
 
     @property
     def extended_epilogue(self) -> bool:
         """An epilogue beyond FP32 scales (an added operand, an elementwise
-        op of the accumulator): the aligned-N family's widths are the
-        search's but not the autotune-off default's
+        op of the accumulator, or a multi-output shared fanout): the aligned-N
+        family's widths are the search's but not the autotune-off default's
         (``CuteTcgen05DefaultTileHeuristic``), and it stores through the
         normal (TMA) store (``dense_aligned_n_plan``)."""
-        return self.additive_aux or self.pointwise_steps
+        return self.additive_aux or self.pointwise_steps or self.output_count > 1
 
     @property
     def matrices(self) -> int:
@@ -171,19 +177,15 @@ def _additive_aux_supported(
     )
 
 
-def is_single_rowvec_bias_epilogue(
-    chain: Tcgen05UnaryEpilogueChain, shape: tuple[int, int, int]
+def _is_contiguous_1d_rowvec_bias_leaf(
+    leaf: _AuxiliaryTensorLoadExpr | None, shape: tuple[int, int, int]
 ) -> bool:
-    """Whether ``chain`` consists solely of adding one contiguous 1-D length-N
-    row-vector bias (``broadcast_axis == 1``) in fp16/bf16/fp32."""
-    if len(chain.steps) != 1:
+    """Whether ``leaf`` loads a contiguous 1-D length-N fp16/bf16/fp32 rowvec."""
+    if leaf is None or leaf.broadcast_axis != 1:
         return False
-    addend = _additive_aux(chain.steps[0].expr)
-    if addend is None or addend.broadcast_axis != 1:
+    if leaf.template not in ("{aux}", "({aux}).to(cutlass.Float32)"):
         return False
-    if addend.template not in ("{aux}", "({aux}).to(cutlass.Float32)"):
-        return False
-    tensor_node = addend.load_node.args[0]
+    tensor_node = leaf.load_node.args[0]
     if not isinstance(tensor_node, torch.fx.Node):
         return False
     tensor = tensor_node.meta.get("val")
@@ -197,6 +199,88 @@ def is_single_rowvec_bias_epilogue(
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and _static_extents(tensor)
     )
+
+
+def is_swapped_pointwise_or_rowvec_epilogue(
+    chain: Tcgen05UnaryEpilogueChain, shape: tuple[int, int, int]
+) -> bool:
+    """Whether ``chain`` can run on a swapped (``tcgen05_swap_ab=True``)
+    column-major TMA-store epilogue: a non-empty elementwise chain reading at
+    most one contiguous 1-D length-N row-vector operand (``broadcast_axis == 1``)
+    in fp16/bf16/fp32 (which lowers as hoisted per-thread scalar colvec loads
+    with zero SMEM, followed by any elementwise pointwise ops)."""
+    if not chain.steps:
+        return False
+    aux_loads = chain.auxiliary_tensor_loads
+    if not aux_loads:
+        return True
+    return len(aux_loads) == 1 and _is_contiguous_1d_rowvec_bias_leaf(
+        aux_loads[0], shape
+    )
+
+
+def is_single_rowvec_bias_epilogue(
+    chain: Tcgen05UnaryEpilogueChain, shape: tuple[int, int, int]
+) -> bool:
+    """Whether ``chain`` consists solely of adding one contiguous 1-D length-N
+    row-vector bias (``broadcast_axis == 1``) in fp16/bf16/fp32."""
+    if len(chain.steps) != 1:
+        return False
+    return _is_contiguous_1d_rowvec_bias_leaf(_additive_aux(chain.steps[0].expr), shape)
+
+
+_GENERAL_AUX_DTYPES: frozenset[torch.dtype] = frozenset(
+    (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int32,
+    )
+)
+
+
+def _general_aux_leaf_supported(
+    leaf: _AuxiliaryTensorLoadExpr,
+    shape: tuple[int, int, int],
+) -> bool:
+    """Whether an auxiliary tensor leaf in a 16-bit fused epilogue chain has
+    static extents, a supported dtype, and a tile-compatible shape."""
+    tensor_node = leaf.load_node.args[0]
+    if not isinstance(tensor_node, torch.fx.Node):
+        return False
+    tensor = tensor_node.meta.get("val")
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.dtype not in _GENERAL_AUX_DTYPES
+        or not _static_extents(tensor)
+    ):
+        return False
+    m, n, _k = shape
+    axis = leaf.broadcast_axis
+    if axis is None:
+        return tensor.shape == (m, n)
+    if axis == 1:
+        return tensor.shape == (n,)
+    if axis == 0:
+        return (
+            tensor.ndim == 2
+            and tensor.shape[1] == n
+            and (
+                tensor.shape[0] == 1 or (tensor.shape[0] == m and tensor.stride(0) == 0)
+            )
+        )
+    if axis == 2:
+        return tensor.shape == (m,) or (
+            tensor.ndim == 2
+            and tensor.shape[0] == m
+            and (
+                tensor.shape[1] == 1 or (tensor.shape[1] == n and tensor.stride(1) == 0)
+            )
+        )
+    return False
 
 
 def prove_dense_gemm_facts(
@@ -217,6 +301,7 @@ def prove_dense_gemm_facts(
         output_dtypes=(torch.float16, torch.bfloat16, torch.float32),
         leading_batch=leading_batch,
         exact_shape_aux=True,
+        allow_shared_fanout=not leading_batch,
     )
     if (
         base is None
@@ -228,75 +313,120 @@ def prove_dense_gemm_facts(
             base.dtype == torch.float8_e4m3fn
             and not (base.rhs_k_major and base.lhs_k_major)
         )
-        # The FP8 instruction stores a BF16 D ring.
-        or (base.dtype == torch.float8_e4m3fn and gemm.output.dtype != torch.bfloat16)
+        # The FP8 instruction stores a single BF16 D ring.
+        or (
+            base.dtype == torch.float8_e4m3fn
+            and (gemm.output.dtype != torch.bfloat16 or gemm.output_count > 1)
+        )
         # The TMA store clips at the destination's edge, not at the problem's.
         or tuple(gemm.output.shape[-2:]) != gemm.shape[:2]
         # (the producer's batch stores its accumulators unscaled)
         or (leading_batch and bool(gemm.chain.steps))
     ):
         return None
+    all_chains = (gemm.chain, *gemm.extra_chains)
+    has_any_steps = any(bool(c.steps) for c in all_chains)
     additive_aux = False
     pointwise_steps = False
-    for step in gemm.chain.steps:
-        expr = step.expr
-        if isinstance(expr, _UnaryTensorExpr) and isinstance(
-            expr.operand, _CurrentTensorExpr
-        ):
-            # An elementwise op of the accumulator reads nothing beside it:
-            #
-            #     out[tile_m, tile_n] = torch.relu(acc).to(out.dtype)
-            #
-            # (the 16-bit pairs only, as for an added operand)
-            if base.dtype not in (torch.float16, torch.bfloat16):
-                return None
-            pointwise_steps = True
-            continue
-        addend = _additive_aux(expr)
-        if addend is not None:
-            # (the 16-bit pairs only: the FP8 pair's N-permuted 64-row D
-            # ring was measured with scales alone)
-            if base.dtype not in (torch.float16, torch.bfloat16):
-                return None
-            additive_aux = True
-            tensor_node = addend.load_node.args[0]
-            assert isinstance(tensor_node, torch.fx.Node)
-            tensor = tensor_node.meta.get("val")
-            if not isinstance(tensor, torch.Tensor) or not _additive_aux_supported(
-                tensor, addend.broadcast_axis, addend.template, base.shape
-            ):
-                return None
-            continue
-        if not (
-            isinstance(expr, _BinaryTensorExpr)
-            and expr.op_name == "mul"
-            and expr.op_template == "{lhs} * {rhs}"
-            and isinstance(expr.lhs, _CurrentTensorExpr)
-        ):
-            return None
-        scale = expr.rhs
-        if isinstance(scale, _AuxiliaryTensorLoadExpr):
-            tensor_node = scale.load_node.args[0]
-            assert isinstance(tensor_node, torch.fx.Node)
-            tensor = tensor_node.meta.get("val")
-            if not isinstance(tensor, torch.Tensor) or scale.template != "{aux}":
-                return None
-            if not _scale_view_supported(tensor, scale.broadcast_axis, base.shape):
-                return None
-        elif isinstance(scale, _RuntimeScalarExpr) and isinstance(
-            scale.source, torch.fx.Node
-        ):
-            tensor_node = scale.source.args[0]
-            assert isinstance(tensor_node, torch.fx.Node)
-            tensor = tensor_node.meta.get("val")
+    has_2d_aux = False
+    if base.dtype in (torch.float16, torch.bfloat16):
+        # General 16-bit fused epilogue admission: any chain lowered by the
+        # tcgen05 epilogue (unary/binary/select/pointwise, 1-D rowvec/colvec,
+        # 2-D residual/mask, multi-output shared fanout) leaves the MMA intact
+        # and reads auxiliary operands at the tile's own physical coordinates.
+        for chain in all_chains:
+            for leaf in chain.auxiliary_tensor_loads:
+                if not _general_aux_leaf_supported(leaf, base.shape):
+                    return None
+                if leaf.broadcast_axis is None:
+                    has_2d_aux = True
+            for step in chain.steps:
+                expr = step.expr
+                addend = _additive_aux(expr)
+                if addend is not None:
+                    tensor_node = addend.load_node.args[0]
+                    assert isinstance(tensor_node, torch.fx.Node)
+                    tensor = tensor_node.meta.get("val")
+                    if isinstance(tensor, torch.Tensor) and _additive_aux_supported(
+                        tensor, addend.broadcast_axis, addend.template, base.shape
+                    ):
+                        additive_aux = True
+                        continue
+                # Bare FP32 scale step preserves the non-extended scale family.
+                if (
+                    isinstance(expr, _BinaryTensorExpr)
+                    and expr.op_name == "mul"
+                    and expr.op_template == "{lhs} * {rhs}"
+                    and isinstance(expr.lhs, _CurrentTensorExpr)
+                ):
+                    scale = expr.rhs
+                    if isinstance(scale, _AuxiliaryTensorLoadExpr):
+                        t_node = scale.load_node.args[0]
+                        t_val = (
+                            t_node.meta.get("val")
+                            if isinstance(t_node, torch.fx.Node)
+                            else None
+                        )
+                        if (
+                            isinstance(t_val, torch.Tensor)
+                            and scale.template == "{aux}"
+                            and _scale_view_supported(
+                                t_val, scale.broadcast_axis, base.shape
+                            )
+                        ):
+                            continue
+                    elif isinstance(scale, _RuntimeScalarExpr) and isinstance(
+                        scale.source, torch.fx.Node
+                    ):
+                        t_node = scale.source.args[0]
+                        t_val = (
+                            t_node.meta.get("val")
+                            if isinstance(t_node, torch.fx.Node)
+                            else None
+                        )
+                        if (
+                            isinstance(t_val, torch.Tensor)
+                            and t_val.ndim == 0
+                            and t_val.dtype == torch.float32
+                        ):
+                            continue
+                pointwise_steps = True
+                if chain.auxiliary_tensor_loads:
+                    additive_aux = True
+    else:
+        # FP8 keeps the N-permuted 64-row D ring measured with FP32 scales alone.
+        for step in gemm.chain.steps:
+            expr = step.expr
             if not (
-                isinstance(tensor, torch.Tensor)
-                and tensor.ndim == 0
-                and tensor.dtype == torch.float32
+                isinstance(expr, _BinaryTensorExpr)
+                and expr.op_name == "mul"
+                and expr.op_template == "{lhs} * {rhs}"
+                and isinstance(expr.lhs, _CurrentTensorExpr)
             ):
                 return None
-        else:
-            return None
+            scale = expr.rhs
+            if isinstance(scale, _AuxiliaryTensorLoadExpr):
+                tensor_node = scale.load_node.args[0]
+                assert isinstance(tensor_node, torch.fx.Node)
+                tensor = tensor_node.meta.get("val")
+                if not isinstance(tensor, torch.Tensor) or scale.template != "{aux}":
+                    return None
+                if not _scale_view_supported(tensor, scale.broadcast_axis, base.shape):
+                    return None
+            elif isinstance(scale, _RuntimeScalarExpr) and isinstance(
+                scale.source, torch.fx.Node
+            ):
+                tensor_node = scale.source.args[0]
+                assert isinstance(tensor_node, torch.fx.Node)
+                tensor = tensor_node.meta.get("val")
+                if not (
+                    isinstance(tensor, torch.Tensor)
+                    and tensor.ndim == 0
+                    and tensor.dtype == torch.float32
+                ):
+                    return None
+            else:
+                return None
     capacity = target_facts.per_cta_smem_capacity_bytes(
         gemm.candidate.operands.lhs.source_fake.device
     )
@@ -307,13 +437,16 @@ def prove_dense_gemm_facts(
         capacity,
         output_dtype=gemm.output.dtype,
         output_column_major=gemm.candidate.output_column_major,
-        plain_epilogue=not gemm.chain.steps,
+        plain_epilogue=not has_any_steps and gemm.output_count == 1,
         additive_aux=additive_aux,
         pointwise_steps=pointwise_steps,
         rhs_k_major=base.rhs_k_major,
         leading_batch=leading_batch,
         exchange_bytes=gemm.exchange_bytes,
         row_reduction_partials=gemm.row_reduction_partials,
+        has_2d_aux=has_2d_aux,
+        output_count=gemm.output_count,
+        max_output_itemsize=gemm.max_output_itemsize or gemm.output.dtype.itemsize,
     )
 
 
@@ -321,7 +454,12 @@ def prove_batched_dense_gemm_facts(gemm: NativeGemm | None) -> DenseGemmFacts | 
     """The facts of a plain batched 16-bit GEMM: rank-3 operands and output
     over one leading passthrough axis (the batch), each matrix a dense MMA
     whose accumulator is converted and stored once."""
-    if gemm is None or not gemm.owns_output_ring or gemm.chain.steps:
+    if (
+        gemm is None
+        or gemm.output_count > 1
+        or not gemm.owns_output_ring
+        or gemm.chain.steps
+    ):
         return None
     operands = gemm.candidate.operands
     lhs = operands.lhs.source_fake

@@ -4,9 +4,13 @@ import contextvars
 import functools
 import logging
 from typing import TYPE_CHECKING
+from typing import Any
+from typing import cast
 
 from .. import _compat as _compat  # ensure Triton compatibility patches run
 from .. import exc
+from .._compiler.host_tensor_placeholders import module_globals
+from .._compiler.host_tensor_placeholders import raise_unloaded_host_tensor
 from .._compiler.metal.export import MetalArgument as MetalArgument
 from .._compiler.metal.export import MetalLaunch as MetalLaunch
 from .._compiler.metal.export import MLXKernel as MLXKernel
@@ -22,7 +26,7 @@ from .cute.occupancy import get_max_active_clusters as get_max_active_clusters
 from .kernel import Kernel as Kernel
 from .kernel import OutputCodeOptions as OutputCodeOptions
 from .kernel import kernel as kernel
-from .pallas.launcher import default_pallas_launcher as default_pallas_launcher
+from .pallas.launcher import default_pallas_launcher as _pallas_default_launcher
 from .settings import is_pallas_interpret as _module_is_pallas_interpret
 from .triton.launcher import CLUSTER_LAUNCH_REFUSED as _CLUSTER_LAUNCH_REFUSED
 from .triton.launcher import HIP_DISPATCH_REFUSED as _HIP_DISPATCH_REFUSED
@@ -105,7 +109,9 @@ def default_launcher(
     """Thin in-process wrapper over the dependency-free
     :func:`helion.runtime.triton.launcher.default_launcher` that translates
     Triton's opaque "incompatible dimensions" error into
-    :class:`helion.exc.ShapeMismatch`.
+    :class:`helion.exc.ShapeMismatch`, the launcher's refusals into
+    :class:`helion.exc.InvalidConfig`, and a failure on the placeholder of an
+    unloaded host tensor into :class:`helion.exc.HostTensorDirectUsage`.
     """
     try:
         return _triton_default_launcher(
@@ -136,6 +142,14 @@ def default_launcher(
             **kwargs,
         )
     except Exception as error:
+        # Triton compiles the kernel here: a use of an unloaded host tensor
+        # that it compiles fails on the placeholder that names the tensor.
+        raise_unloaded_host_tensor(
+            error,
+            # Triton's JITFunction and its interpreter's InterpretedFunction
+            # keep the kernel's function in ``fn``.
+            lambda: module_globals(triton_kernel.fn),  # pyrefly: ignore [missing-attribute]
+        )
         message = str(error)
         if "Cannot make_shape_compatible: incompatible dimensions" in message:
             raise exc.ShapeMismatch("kernel operands", message) from error
@@ -148,6 +162,23 @@ def default_launcher(
             )
         ):
             raise exc.InvalidConfig(message) from error
+        raise
+
+
+def default_pallas_launcher(
+    pallas_kernel: object, grid: tuple[int, ...], *args: object, **kwargs: object
+) -> object:
+    """Thin in-process wrapper over the dependency-free
+    :func:`helion.runtime.pallas.launcher.default_pallas_launcher`, where JAX
+    traces the kernel: a use of an unloaded host tensor that it traces fails
+    on the placeholder that names the tensor, raised again as
+    :class:`helion.exc.HostTensorDirectUsage`."""
+    try:
+        return _pallas_default_launcher(
+            pallas_kernel, grid, *args, **cast("dict[str, Any]", kwargs)
+        )
+    except Exception as error:
+        raise_unloaded_host_tensor(error, lambda: module_globals(pallas_kernel))
         raise
 
 

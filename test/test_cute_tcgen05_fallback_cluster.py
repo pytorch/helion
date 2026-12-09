@@ -947,7 +947,23 @@ def test_aligned_n_bias_admits_fallback_clc_and_l2_warmup() -> None:
         r = torch.empty(1000, 5120, dtype=torch.bfloat16)
         b_res = bias_residual_mm_into._bind_isolated((a, b, bias, r, out))
         st_res = b_res.config_spec._cute_tcgen05_config
-        assert not surface.fallback_cluster_search_enabled(st_res)
+        # Exact-shape 2-D residual kernels with epi_tma support admit fallback
+        # clusters (c_input_warps=0), while c_input_warps=1 (producer-warp TMA)
+        # is still refused by ``_fallback_cluster_refusal``.
+        assert surface.fallback_cluster_search_enabled(st_res)
+        assert (
+            repair._fallback_cluster_refusal(
+                st_res,
+                {
+                    "block_sizes": [256, 256, 64],
+                    "pid_type": "persistent_interleaved",
+                    "tcgen05_cluster_m": 2,
+                    "tcgen05_cluster_n": 2,
+                    "tcgen05_warp_spec_c_input_warps": 1,
+                },
+            )
+            is not None
+        )
         orig_res_ext = st_res.matmul_compile_time_static_extents
         try:
             st_res.matmul_compile_time_static_extents = (524288, 16384, 1024)

@@ -118,6 +118,7 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "attn_scale_name",
     "lhs_name",
     "rhs_name",
+    "rhs2_name",
     "lhs_scale_name",
     "row_prefix_name",
     "k_prefix_name",

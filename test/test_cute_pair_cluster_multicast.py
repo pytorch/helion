@@ -228,7 +228,7 @@ def test_pair_fanout_admits_the_2x2_cluster() -> None:
     # epilogue is untouched; every line that exists on one side only is a
     # cluster line (or 2x1-only bulk TMA L2 prefetch).
     for code in codes.values():
-        assert code.count("cutlass.pipeline.PipelineTmaStore.create(num_stages=2") == 2
+        assert code.count("cutlass.pipeline.PipelineTmaStore.create(num_stages=2") == 1
         assert "tcgen05_tma_store_atom_1" in code
     _cluster_lines_only(codes[1], codes[2])
 

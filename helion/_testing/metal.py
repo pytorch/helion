@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -14,6 +15,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from types import ModuleType
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
@@ -236,6 +238,26 @@ def rotate_half_rows(x: torch.Tensor, out: torch.Tensor) -> None:
         hi = x[row, half:].to(torch.float32) * inv
         out[row, :half] = (lo - hi).to(x.dtype)
         out[row, half:] = (lo + hi).to(x.dtype)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def bits_scaled_products(
+    x: torch.Tensor, w: torch.Tensor, d: torch.Tensor
+) -> torch.Tensor:
+    """Each 32-deep K tile's product scaled by its columns' half-precision
+    scales, which ``d`` holds as int16 bits: a bitcast (``.view``, traced as
+    ``aten.view.dtype`` and ``aten.alias``) decodes them in the update."""
+    m, k = x.size()
+    n = w.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=32):
+            part = x[tile_m, tile_k] @ w[tile_n, tile_k].T
+            scale = d[tile_n, tile_k.begin // 32].view(torch.float16).to(torch.float32)
+            acc = acc + part * scale[None, :]
+        out[tile_m, tile_n] = acc
+    return out
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -817,6 +839,23 @@ def no_mpp_lines() -> mock._patch[mock.MagicMock]:
     from .._compiler.metal import fragment_lines
 
     return mock.patch.object(fragment_lines, "has_row_reductions", return_value=False)
+
+
+@contextlib.contextmanager
+def metal_gpu_cores(backend_name: str) -> Iterator[None]:
+    """A GPU core count for the Metal backend's grid budget off a Mac.
+
+    An autotuner asks the backend whether a config is viable, and Metal
+    answers by the cores of this Mac's GPU (``grid_budget.gpu_cores``,
+    ``torch.backends.mps.get_core_count()``). A torch built without MPS has
+    none to report, so under ``backend_name`` "metal" there the CPU-only
+    checks get an M4 Pro's 16; with MPS built, or for another backend,
+    nothing is patched."""
+    if backend_name != "metal" or torch.backends.mps.is_built():
+        yield
+        return
+    with mock.patch("helion._compiler.metal.grid_budget.gpu_cores", return_value=16):
+        yield
 
 
 def mpp_only(

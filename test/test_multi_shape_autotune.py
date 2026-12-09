@@ -438,6 +438,31 @@ class TestMultiShapeRuntime(unittest.TestCase):
 
         kernel.bind.assert_not_called()
 
+    @patch("helion.runtime.kernel.dist.is_initialized", return_value=False)
+    def test_argument_that_holds_itself_is_refused(self, distributed: object) -> None:
+        """The check for runtime numeric values walks the arguments ahead of
+        their bind.  A list that holds itself, and no number that would end
+        the walk, is refused there, where the walk ended in
+        ``RecursionError``."""
+        kernel = object.__new__(Kernel)
+        kernel.settings = _runtime_settings()  # pyrefly: ignore [bad-assignment]
+        kernel._annotations = [object]
+        kernel.name = "stub"
+        kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
+        kernel.bind = Mock()
+        items: list[object] = []
+        items.append(items)
+
+        with self.assertRaisesRegex(
+            TypeError,
+            "unsupported arguments of kernel 'stub': one of them holds itself "
+            "or holds a value that does, or is nested too deep to read",
+        ) as raised:
+            kernel.autotune_multi([(items,)])
+
+        self.assertIsInstance(raised.exception.__cause__, RecursionError)
+        kernel.bind.assert_not_called()
+
     @patch("helion.runtime.kernel.target_device_capability", return_value=(9, 0))
     @patch("helion.runtime.kernel._current_device_index", return_value=0)
     @patch("helion.runtime.kernel.dist.is_initialized", return_value=False)

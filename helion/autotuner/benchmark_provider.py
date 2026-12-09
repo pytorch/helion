@@ -3100,7 +3100,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         )
 
     def _render_jobs(self) -> int:
-        """Render workers alive at once.
+        """Render workers alive at once (but for workers given up after
+        their kill: ``RenderFuture._reap_killed``).
 
         The precompile job setting when given; otherwise the CPUs this
         process may run on, shared between the autotuning processes of the
@@ -3112,6 +3113,36 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return max(1, jobs)
         jobs = _available_cpus() // _local_rank_count()
         return max(1, min(jobs, _RENDER_POOL_DEFAULT_MAX_JOBS))
+
+    @staticmethod
+    def _needs_render_worker(kernel: BoundKernel[Any], config: Config) -> bool:
+        """Whether ``config`` gets a render worker.
+
+        Asked for the whole batch before its first compile. The worker is
+        handed the config as the batch has it, and its source is cached
+        under that config: the worker, the cache and the parent's compile
+        then each normalize it once, from the same config, and reach one
+        key. (A normalized config is not handed on: normalizing it again
+        need not give it back.)
+
+        No worker for
+
+        - a config the kernel has compiled;
+        - a config this cannot answer for, whatever the error (a rejected
+          knob, a malformed value): a worker would fail on it in the same
+          way. This runs for the whole batch before its first config is
+          compiled, so the error is left to the parent's compile of that
+          config, which reports it as that config's failure. (Where the
+          failure handler itself cannot take the config, the batch still
+          ends, as it did: a value JSON cannot encode on a backend that
+          deduplicates sources, or a float that is not finite where the
+          failure message is formatted with a CuTe structural policy.)
+        """
+        try:
+            # The key ``compile_config`` looks up.
+            return kernel._normalized_config_copy(config) not in kernel._compile_cache
+        except Exception:
+            return False
 
     def _render_ahead(self, configs: list[Config]) -> RenderAhead | None:
         """Start rendering ``configs`` in forked workers, or None for inline."""
@@ -3131,7 +3162,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             facts=self._cuda_facts,
             result_path=self._next_precompile_result_path,
             log=self.log,
-            already_compiled=kernel.has_compiled_config,
+            needs_worker=[
+                self._needs_render_worker(kernel, config) for config in configs
+            ],
         )
 
     def benchmark(
@@ -3356,6 +3389,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     renders.kernel.prime_rendered_code(
                         config, rendered.code, rendered.record
                     )
+                    # The kernel has the source now; the batch's futures live
+                    # until it is timed and need not hold every source too.
+                    rendered.code = None
                     self._render_fork_only_failures = 0
                 elif rendered is not None and rendered.status == "timeout":
                     # Rendering in-process now costs the same render again; a
@@ -3413,8 +3449,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                                 "candidates in-process."
                             )
                 except Exception as e:
-                    if worker_failed:
+                    if worker_failed or (
+                        rendered is not None and rendered.status == "cached"
+                    ):
                         # The parent fails too: a real failure of the config.
+                        # So is that of a config that was given no worker
+                        # (one the provider could not answer for; a compiled config
+                        # does not fail here): its worker would have failed.
                         self._render_fork_only_failures = 0
                     results[i] = results[i]._replace(completed_at=time.perf_counter())
                     no_viable_config = (

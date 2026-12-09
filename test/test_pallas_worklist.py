@@ -22,6 +22,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.backend_registry import repair_backend_codegen
 from helion._compiler.pallas.compact_worklist import Axis
 from helion._compiler.pallas.compact_worklist import CompactWorklistPlan
 from helion._compiler.pallas.compact_worklist import TensorPolicy
@@ -36,6 +37,7 @@ from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfPallasInterpret
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessPallas
 from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
@@ -1883,10 +1885,11 @@ class TestStaticInnerLoopWorklist(unittest.TestCase):
 
     @staticmethod
     def _lhs_load(code):
+        # The first load, of ``lhs``: raw, or selected by its tile's mask.
         (line,) = [
             line.strip()
             for line in code.splitlines()
-            if line.strip().startswith("load = lhs")
+            if line.strip().startswith("load = ") and "lhs" in line
         ]
         return line
 
@@ -1912,7 +1915,7 @@ class TestStaticInnerLoopWorklist(unittest.TestCase):
                 code = self._bound(kernel=kernel).to_triton_code(
                     _worklist_config([32, 256, 128], loop_type=loop_type)
                 )
-                self.assertIn("* mask_", self._lhs_load(code))
+                self.assertIn("jnp.where(mask_", self._lhs_load(code))
 
 
 @skipUnlessPallas("compact worklist numerics need Pallas TPU")
@@ -3296,6 +3299,14 @@ class TestOrderedWindowBudget(unittest.TestCase):
         self.assertEqual(self._budget([], prep_operands=[]), 0)
 
 
+# The two classes below run under every backend and bind Pallas kernels on the
+# CPU.  Reference mode (``HELION_INTERPRET=1``) binds a kernel without
+# compiling it: there is no generated code and no device IR to read.
+_READS_GENERATED_CODE = "asks a kernel bound on the CPU for its Pallas code"
+_READS_DEVICE_IR = "walks the device IR of a kernel bound on the CPU"
+
+
+@skipIfRefEager(_READS_GENERATED_CODE)
 @unittest.skipUnless(HAS_JAX, "jax not available")
 class TestResidentPrepHoistCodegen(unittest.TestCase):
     """Codegen checks for optional resident-prep cache lowering."""
@@ -3425,13 +3436,18 @@ class TestResidentPrepHoistCodegen(unittest.TestCase):
         # cache is zero-filled, so the per-tile masks are still required.  Patch the
         # prep-lowering install to return [] (the shape of every fallback branch) and
         # confirm no prep cache is read and the reduction keeps its jnp.where masks.
+        # The first Pallas render of a process reloads the codegen modules, which
+        # would put the patched function back: complete that reload before the patch,
+        # and check that the render asked the patch.
+        repair_backend_codegen("pallas")
         with patch(
             "helion._compiler.pallas.tracing_ops._prepare_resident_prep_lowerings",
             return_value=[],
-        ):
+        ) as prepare:
             code = _fully_jagged_kernel.bind(self._resident_args()).to_triton_code(
                 _worklist_config([8, 8])
             )
+        self.assertGreater(prepare.call_count, 0)
         self.assertNotIn("_prep[", code)  # no prep cache installed -> none read
         self.assertIn("jnp.where", code)  # per-tile masks preserved
 
@@ -3517,6 +3533,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
                 plan = detect_compact_worklist_plan(bk.host_function)
                 return detect_resident_prep_hoists(codegen.codegen_graphs, plan)
 
+    @skipIfRefEager(_READS_DEVICE_IR)
     def test_descriptor_scan_accepts_direct_major_transpose(self):
         qo = _offsets([12, 20, 5, 30])
         kvo = _offsets([13, 7, 19, 11])
@@ -3534,6 +3551,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         self.assertEqual({h.host_arg for h in hoists}, {"k", "v"})
         self.assertEqual({h.perm for h in hoists}, {(1, 0, 2)})
 
+    @skipIfRefEager(_READS_DEVICE_IR)
     def test_descriptor_scan_rejects_trailing_dim_transpose(self):
         qo = _offsets([12, 20, 5, 30])
         lq = int(qo[-1])
@@ -3543,6 +3561,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         )
         self.assertEqual(hoists, ())
 
+    @skipIfRefEager(_READS_DEVICE_IR)
     def test_descriptor_scan_rejects_permute_when_ordered_dim_stays_leading(self):
         qo = _offsets([12, 20, 5, 30])
         lq = int(qo[-1])
@@ -3552,6 +3571,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         )
         self.assertEqual(hoists, ())
 
+    @skipIfRefEager(_READS_DEVICE_IR)
     def test_descriptor_scan_rejects_duplicate_preps_for_host(self):
         qo = _offsets([12, 20, 5, 30])
         lq = int(qo[-1])
@@ -3561,6 +3581,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         )
         self.assertEqual(hoists, ())
 
+    @skipIfRefEager(_READS_DEVICE_IR)
     def test_descriptor_scan_rejects_raw_plus_prepped_use(self):
         qo = _offsets([12, 20, 5, 30])
         lq = int(qo[-1])
@@ -3570,6 +3591,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         )
         self.assertEqual(hoists, ())
 
+    @skipIfRefEager(_READS_GENERATED_CODE)
     def test_no_prep_ordered_reduction_gets_resident_window_without_prep_cache(self):
         qo = _offsets([12, 20, 5, 30])
         lq = int(qo[-1])
@@ -3587,6 +3609,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         self.assertNotIn("_compact_active_mask_arg_index=-1", code)
         self.assertNotIn("_compact_ordered_window=0", code)
 
+    @skipIfRefEager(_READS_GENERATED_CODE)
     def test_resident_unroll_rejects_insufficient_vmem(self):
         qo = _offsets([12, 20, 5, 30])
         lq = int(qo[-1])
@@ -3634,6 +3657,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         ):
             PallasBackend()._compact_worklist_launcher_args(args)
 
+    @skipIfRefEager(_READS_GENERATED_CODE)
     def test_unpacked_ordered_bound_streams_with_emit_pipeline(self):
         qo = _offsets([12, 20, 5, 30])
         kvo = _offsets([13, 7, 19, 11])
@@ -3661,6 +3685,7 @@ class TestResidentCacheAndPrepHoist(unittest.TestCase):
         self.assertIn("_ds_pad_dims=[(3, 0, 128, 127), (4, 0, 128, 127)]", code)
         self.assertNotIn("jnp.clip(50 -", code)
 
+    @skipIfRefEager(_READS_GENERATED_CODE)
     def test_unpacked_ordered_bound_rejects_resident_unroll(self):
         qo = _offsets([12, 20, 5, 30])
         kvo = _offsets([13, 7, 19, 11])

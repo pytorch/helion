@@ -9,6 +9,7 @@ from typing import cast
 
 import torch
 
+from .epilogue_fanout import prove_paired_fanout
 from .pipeline_smem import has_other_store
 from .state import cute_env_state
 from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
@@ -232,6 +233,14 @@ class NativeGemm:
     # Whether the destination also passes TMA-store legality transposed
     # (for the optional ``tcgen05_swap_ab`` aligned-N pair orientation).
     transposed_output_ring: bool = False
+    # Additional output store chains of a proved shared-C-ring fanout
+    # (``epilogue_fanout.prove_paired_fanout``); empty for single-output GEMMs.
+    extra_chains: tuple[Tcgen05UnaryEpilogueChain, ...] = ()
+    # Number of TMA outputs sharing the single C ring (1 for single-output GEMMs).
+    output_count: int = 1
+    # Widest stored element size across all outputs sharing the C ring (0 =>
+    # ``output.dtype.itemsize``).
+    max_output_itemsize: int = 0
 
 
 def _tensor_base(tensor: torch.Tensor) -> torch.Tensor:
@@ -351,23 +360,70 @@ def _analyze_native_gemm_in(
         ):
             return None
         stores = analyze_tcgen05_matmul_store_chains(graphs, node)
-        if stores is None or len(stores) != 1:
+        if not stores:
             return None
+        extra_chains: tuple[Tcgen05UnaryEpilogueChain, ...] = ()
+        output_count = 1
+        max_output_itemsize = 0
+        ring_sharing: frozenset[torch.fx.Node] = frozenset()
+        fresh = _fresh_tensors(host, integer_metadata_calls=True)
+        if len(stores) > 1:
+            store_nodes = tuple(s for s, _ in stores)
+            fanout_plan = prove_paired_fanout(env, host, graphs, store_nodes, {node})
+            if fanout_plan is None or candidate.output_column_major:
+                return None
+            # Secondary outputs that introduce their own 1-D row-vector loads
+            # are rejected by partial-N SMEM row staging in ``store_epilogue``;
+            # keep those outside dense aligned-N admission.
+            for idx in range(1, len(stores)):
+                live_suffix = {
+                    leaf.load_node
+                    for step in fanout_plan.chains[idx].steps[
+                        fanout_plan.prefix_steps :
+                    ]
+                    for leaf in step.operands
+                }
+                if any(
+                    leaf.broadcast_axis == 1 and leaf.load_node in live_suffix
+                    for leaf in stores[idx][1].auxiliary_tensor_loads
+                ):
+                    return None
+            # Verify every output of the shared fanout is a valid fresh or
+            # read-never argument tensor matching the primary output shape.
+            extra_outputs: list[torch.Tensor] = []
+            for extra_store in store_nodes[1:]:
+                extra_out = _output_tensor_from_store_node(extra_store)
+                if extra_out is None:
+                    return None
+                extra_outputs.append(extra_out)
+            extra_chains = tuple(c for _, c in stores[1:])
+            output_count = len(stores)
+            max_output_itemsize = max(out.element_size() for out in extra_outputs)
+            ring_sharing = frozenset(store_nodes[1:])
+        else:
+            extra_outputs = []
         store, chain = stores[0]
         output = _output_tensor_from_store_node(store)
-        # Another output would add a store ring that no allocation proof prices.
-        if output is None or has_other_store(graphs, store, node):
+        # Another output outside the proved shared C ring would add a store
+        # ring that no allocation proof prices.
+        if output is None or has_other_store(
+            graphs, store, node, ring_sharing=ring_sharing
+        ):
+            return None
+        all_outputs = (output, *extra_outputs)
+        if any(tuple(out.shape) != tuple(output.shape) for out in extra_outputs):
             return None
         owns_output_ring = (
             owns_output_ring
             and not device_ir.has_atomic_ops()
             and not candidate.requires_fragment_epilogue
-            and (
-                output in _fresh_tensors(host, integer_metadata_calls=True)
+            and all(
+                out in fresh
                 or (
-                    env.tensor_input_source(output) is not None
-                    and not _tensor_is_loaded(device_ir.graphs, output)
+                    env.tensor_input_source(out) is not None
+                    and not _tensor_is_loaded(device_ir.graphs, out)
                 )
+                for out in all_outputs
             )
         )
         transposed_output_ring = False
@@ -377,10 +433,17 @@ def _analyze_native_gemm_in(
             # the direct-entry seed gate does, over the active runtime
             # arguments.
             with _host_function_tma_proof_scope(env, host):
-                owns_output_ring = _tcgen05_tma_destination_is_legal(
-                    env, store, output_column_major=candidate.output_column_major
+                owns_output_ring = all(
+                    _tcgen05_tma_destination_is_legal(
+                        env, s, output_column_major=candidate.output_column_major
+                    )
+                    for s, _ in stores
                 )
-                if owns_output_ring and not candidate.operands.swapped:
+                if (
+                    owns_output_ring
+                    and output_count == 1
+                    and not candidate.operands.swapped
+                ):
                     transposed_output_ring = _tcgen05_tma_destination_is_legal(
                         env,
                         store,
@@ -399,10 +462,14 @@ def _analyze_native_gemm_in(
         chain,
         output,
         owns_output_ring,
-        exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * len(sinks),
+        exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
+        * sum(1 for sink in sinks if sink.axis == 1),
         row_reduction_partials=partials,
         node=node,
         transposed_output_ring=transposed_output_ring,
+        extra_chains=extra_chains,
+        output_count=output_count,
+        max_output_itemsize=max(max_output_itemsize, output.dtype.itemsize),
     )
 
 
@@ -412,6 +479,7 @@ def prove_full_tile_schedule_facts(
     output_dtypes: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16),
     leading_batch: bool = False,
     exact_shape_aux: bool = False,
+    allow_shared_fanout: bool = False,
 ) -> Tcgen05FullTileScheduleFacts | None:
     """Admit one aligned rank-two MMA with a supported single epilogue
     storing one of ``output_dtypes``. ``leading_batch`` admits instead one
@@ -422,11 +490,13 @@ def prove_full_tile_schedule_facts(
     admits auxiliary loads of the output's own shape (``broadcast_axis``
     None: a residual), which the dense facts read
     (``dense_gemm.prove_dense_gemm_facts``); the full-tile schedule families
-    take broadcast operands only."""
-    if gemm is None:
+    take broadcast operands only. ``allow_shared_fanout`` also admits a proved
+    multi-output epilogue sharing one C ring."""
+    if gemm is None or (gemm.output_count > 1 and not allow_shared_fanout):
         return None
     operands = gemm.candidate.operands
     rank = 3 if leading_batch else 2
+    all_chains = (gemm.chain, *gemm.extra_chains)
     if (
         operands.has_leading_passthrough is not leading_batch
         or (operands.m_block_id, operands.n_block_id, operands.k_block_id) != gemm.axes
@@ -456,10 +526,11 @@ def prove_full_tile_schedule_facts(
         or any(
             leaf.broadcast_axis
             not in ((None, 0, 1, 2) if exact_shape_aux else (0, 1, 2))
-            for leaf in gemm.chain.auxiliary_tensor_loads
+            for c in all_chains
+            for leaf in c.auxiliary_tensor_loads
         )
         # (the batch's epilogue reads nothing beside its accumulator)
-        or (leading_batch and bool(gemm.chain.auxiliary_tensor_loads))
+        or (leading_batch and any(bool(c.auxiliary_tensor_loads) for c in all_chains))
         or gemm.output.ndim != rank
         or gemm.output.dtype not in output_dtypes
     ):

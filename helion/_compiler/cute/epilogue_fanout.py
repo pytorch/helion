@@ -1,10 +1,13 @@
-"""Share a typed, rounded epilogue prefix between two fresh output stores.
+"""Share a typed, rounded epilogue prefix across fresh output stores.
 
 The proof consumes the original typed host and complete FX fanout. The emitter
 consumes structured pieces from the ordinary store lowering; it does not match
 generated variable names or search generated source for an arithmetic pattern.
-Both output arenas remain distinct. One TMA commit group owns both reads of the
-same ring slot, and only the final shared TMEM traversal releases the producer.
+All outputs of a proved fanout share one C-SMEM ring and one ``PipelineTmaStore``
+(each output acquires its next slot, writes its registers to SMEM, synchronizes
+at store 0's named barrier, then fences SMEM visibility and issues its TMA
+store and commit in the leader warp), and only the final shared TMEM traversal
+releases the accumulator producer.
 """
 
 from __future__ import annotations
@@ -263,10 +266,47 @@ def _fresh_returned_tensors(host: HostFunction) -> frozenset[torch.Tensor]:
     return frozenset()
 
 
+_FANOUT_SUPPORTED_OUTPUT_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.bool,
+)
+
+
+def fanout_storage_dtype_str(dtype: torch.dtype) -> str:
+    """CuTe DSL SMEM/TMA storage dtype string for a fanout output."""
+    if dtype is torch.bool:
+        return "cutlass.Uint8"
+    if dtype is torch.float16:
+        return "cutlass.Float16"
+    if dtype is torch.bfloat16:
+        return "cutlass.BFloat16"
+    if dtype is torch.float32:
+        return "cutlass.Float32"
+    raise AssertionError(f"unsupported fanout output dtype {dtype}")
+
+
+def fanout_output_itemsize(dtype: torch.dtype) -> int:
+    return 1 if dtype is torch.bool else dtype.itemsize
+
+
+@dataclass(frozen=True)
+class FanoutSharedRing:
+    """Shared C-SMEM ring and TMA-store pipeline owned by store 0 of a fanout."""
+
+    c_pipeline: str
+    smem_d_ptr: str
+    smem_d: str
+    storage_dtype: str
+    c_stage_count: int
+    epilog_sync_barrier: str
+
+
 @dataclass(frozen=True)
 class PairedFanoutPlan:
-    stores: tuple[torch.fx.Node, torch.fx.Node]
-    chains: tuple[Tcgen05UnaryEpilogueChain, Tcgen05UnaryEpilogueChain]
+    stores: tuple[torch.fx.Node, ...]
+    chains: tuple[Tcgen05UnaryEpilogueChain, ...]
     output_dtype: torch.dtype
     block_ids: tuple[int, int]
     shape: tuple[int, int]
@@ -278,6 +318,42 @@ class PairedFanoutPlan:
     # True: the second chain continues from the shared prefix's FP32 value (the
     # value the first store rounds), e.g. ``aux = pre.to(f16); out = gelu(pre)``.
     unrounded_prefix: bool = False
+    # Per-store extensions for N >= 2 outputs (defaulting cleanly for 2-store
+    # callers and unit tests).
+    output_dtypes: tuple[torch.dtype, ...] = ()
+    parent_indices: tuple[int | None, ...] = ()
+    prefix_steps_per_store: tuple[int, ...] = ()
+    rounded_suffixes: tuple[bool, ...] = ()
+    unrounded_prefixes: tuple[bool, ...] = ()
+
+    def __post_init__(self) -> None:
+        n = len(self.stores)
+        assert n >= 2
+        if not self.output_dtypes:
+            object.__setattr__(self, "output_dtypes", (self.output_dtype,) * n)
+        if not self.parent_indices:
+            assert n == 2
+            object.__setattr__(self, "parent_indices", (None, 0))
+        if not self.prefix_steps_per_store:
+            assert n == 2
+            object.__setattr__(self, "prefix_steps_per_store", (0, self.prefix_steps))
+        if not self.rounded_suffixes:
+            assert n == 2
+            object.__setattr__(self, "rounded_suffixes", (False, self.rounded_suffix))
+        if not self.unrounded_prefixes:
+            assert n == 2
+            object.__setattr__(
+                self, "unrounded_prefixes", (False, self.unrounded_prefix)
+            )
+
+    @property
+    def max_output_itemsize(self) -> int:
+        return max(fanout_output_itemsize(dt) for dt in self.output_dtypes)
+
+    @property
+    def max_storage_dtype(self) -> str:
+        widest = max(self.output_dtypes, key=fanout_output_itemsize)
+        return fanout_storage_dtype_str(widest)
 
 
 def _output_rounding_step(dtype: torch.dtype) -> _AuxiliaryTensorExprStep:
@@ -304,27 +380,47 @@ def shared_prefix(
     second: Tcgen05UnaryEpilogueChain,
     dtype: torch.dtype,
     prefix_dtype: torch.dtype | None,
+    child_dtype: torch.dtype | None = None,
 ) -> tuple[int, bool, bool] | None:
     """Compare complete typed expression nodes, including rounding templates.
 
     Returns ``(prefix_steps, rounded_suffix, unrounded_prefix)``. The whole
-    first chain is the shared prefix (its auxiliary leaves included: the
-    second store re-emits the same per-subtile loads, which are dead when the
-    prefix already consumed them). The second chain either repeats the prefix
-    exactly (the second output copies the first), consumes the first output's
-    rounded value (an explicit cast to the output dtype, or a prefix already
-    computed in it), or continues from the prefix's FP32 value as the FX
-    graph does (``aux = pre.to(f16); out = gelu(pre)``).
+    first chain is the shared prefix (including an empty chain when the first
+    output stores the accumulator directly, e.g. ``raw = acc.to(bf16)``). The
+    second chain either repeats the prefix with the same output dtype (the
+    second output copies the first's rounded value), consumes the first
+    output's rounded value (an explicit cast to the output dtype, or a prefix
+    already computed in it), or continues from the prefix's FP32 value as the
+    FX graph does (``aux = pre.to(f16); out = gelu(pre)``, or equal-length
+    chains with different output dtypes such as ``(bf16, fp32)`` or
+    ``(fp16, bool)``).
     """
+    if child_dtype is None:
+        child_dtype = dtype
+    if dtype is torch.bool:
+        # A bool store's rounded value is 0/1 Uint8, so any subsequent output
+        # sharing its pre-cast chain (including another bool output or a float
+        # output like ``mask = r.to(bool); out = r``) continues from the
+        # pre-cast FP32 chain value (``unrounded_prefix``).
+        if prefix_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            return None
+        count = len(first.steps)
+        if count and _chain_key(second)[:count] != _chain_key(first):
+            return None
+        if len(second.steps) == count:
+            return count, False, True
+        return count, True, True
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return None
     count = len(first.steps)
     # Aux leaves are identity-keyed and rebuilt per walker; compare the stable
     # chain keys (FX load identity, broadcast axis, template) instead.
-    if not count or _chain_key(second)[:count] != _chain_key(first):
+    if count and _chain_key(second)[:count] != _chain_key(first):
         return None
     if len(second.steps) == count:
-        return count, False, False
+        if child_dtype is dtype:
+            return count, False, False
+        return count, False, True
     # A low-precision operation already rounds its result. Its consumer need
     # not contain a redundant explicit cast to the first output's dtype.
     if (
@@ -333,6 +429,20 @@ def shared_prefix(
     ):
         return count, True, True
     return count, True, False
+
+
+def suffix_used_load_nodes(
+    plan: PairedFanoutPlan, store_index: int
+) -> frozenset[torch.fx.Node]:
+    """FX ``load`` nodes referenced by secondary store ``store_index``'s unshared suffix."""
+    assert store_index > 0
+    if not plan.rounded_suffixes[store_index]:
+        return frozenset()
+    chain = plan.chains[store_index]
+    start = plan.prefix_steps_per_store[store_index]
+    return frozenset(
+        leaf.load_node for step in chain.steps[start:] for leaf in step.operands
+    )
 
 
 def prove_paired_fanout(
@@ -352,15 +462,14 @@ def prove_paired_fanout(
     from .promote_output_axis import _access_tensor
     from .promote_output_axis import _ordinary_operation
 
-    if (
-        len(stores) != 2
-        or stores[0] is stores[1]
-        or stores[0].graph is not stores[1].graph
-    ):
+    if len(stores) < 2 or len(set(stores)) != len(stores):
         return None
     graph = stores[0].graph
-    ordered = tuple(node for node in graph.nodes if node in stores)
-    if len(ordered) != 2:
+    if any(store.graph is not graph for store in stores[1:]):
+        return None
+    store_set = set(stores)
+    ordered = tuple(node for node in graph.nodes if node in store_set)
+    if len(ordered) != len(stores):
         return None
     fresh = _fresh_returned_tensors(host)
     tensors: list[torch.Tensor] = []
@@ -382,7 +491,7 @@ def prove_paired_fanout(
             tensor is None
             or tensor not in fresh
             or tensor.ndim != 2
-            or tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or tensor.dtype not in _FANOUT_SUPPORTED_OUTPUT_DTYPES
             or any(type(size) is not int or size <= 0 for size in tensor.shape)
             or not env.known_equal(tensor.stride(1), 1)
             or not env.known_equal(tensor.stride(0), tensor.shape[1])
@@ -406,38 +515,66 @@ def prove_paired_fanout(
         tensors.append(tensor)
         axes.append(block_ids)
         chains.append(chain)
-    first, second = tensors
-    if (
-        first.dtype is not second.dtype
-        or first.shape != second.shape
-        or first.stride() != second.stride()
-        or axes[0] != axes[1]
-        or first.untyped_storage()._cdata == second.untyped_storage()._cdata
-    ):
-        return None
-    prefix_value = ordered[0].args[2]
-    assert isinstance(prefix_value, torch.fx.Node)
-    # Chain analysis omits the terminal store conversion. Inspect its input,
-    # since the omitted conversion cannot prove that the shared prefix rounds.
-    if prefix_value.target is torch.ops.prims.convert_element_type.default:
-        prefix_value = prefix_value.args[0]
-    assert isinstance(prefix_value, torch.fx.Node)
-    common = shared_prefix(
-        chains[0], chains[1], first.dtype, _node_tensor_dtype(prefix_value)
-    )
-    if common is None:
-        return None
+    first = tensors[0]
     output_storage = {tensor.untyped_storage()._cdata for tensor in tensors}
+    if len(output_storage) != len(tensors):
+        return None
+    for tensor, axis in zip(tensors[1:], axes[1:], strict=True):
+        if (
+            tensor.shape != first.shape
+            or tensor.stride() != first.stride()
+            or axis != axes[0]
+        ):
+            return None
+    # Each output store i >= 1 must extend some earlier store p < i through a
+    # proved shared prefix (maximizing the shared prefix length so 3-output
+    # chains like raw -> pre -> act reuse pre for act rather than raw).
+    prefix_dtypes: list[torch.dtype | None] = []
+    for store in ordered:
+        val = store.args[2]
+        assert isinstance(val, torch.fx.Node)
+        if val.target is torch.ops.prims.convert_element_type.default:
+            val = val.args[0]
+        assert isinstance(val, torch.fx.Node)
+        prefix_dtypes.append(_node_tensor_dtype(val))
+    parent_indices: list[int | None] = [None]
+    prefix_steps_list: list[int] = [0]
+    rounded_suffixes: list[bool] = [False]
+    unrounded_prefixes: list[bool] = [False]
+    for i in range(1, len(ordered)):
+        best: tuple[int, int, tuple[int, bool, bool]] | None = None
+        for p in range(i):
+            common = shared_prefix(
+                chains[p],
+                chains[i],
+                tensors[p].dtype,
+                prefix_dtypes[p],
+                child_dtype=tensors[i].dtype,
+            )
+            if common is None:
+                continue
+            # Prefer longer shared prefix, then a rounded match over an
+            # unrounded-FP32 one, then the closest preceding store.
+            rank = (common[0], 0 if common[2] else 1, p)
+            if best is None or rank > (best[0], 0 if best[2][2] else 1, best[1]):
+                best = (common[0], p, common)
+        if best is None:
+            return None
+        _, parent, common = best
+        parent_indices.append(parent)
+        prefix_steps_list.append(common[0])
+        rounded_suffixes.append(common[1])
+        unrounded_prefixes.append(common[2])
     writes: set[int] = set()
     between = False
     for node in graph.nodes:
         if node is ordered[0]:
             between = True
-        if node is ordered[1]:
+        if node is ordered[-1]:
             between = False
         if node.target is memory_ops.store:
             target = _access_tensor(node)
-            if target is None or between and node not in ordered:
+            if target is None or between and node not in store_set:
                 return None
             writes.add(target.untyped_storage()._cdata)
         elif node.target is memory_ops.load:
@@ -452,24 +589,20 @@ def prove_paired_fanout(
             or node.target is _tracing_ops._if
         ):
             return None
-    # Row-vector (``bias[tile_n]``) and exact-shape leaves alike: the second
-    # store's per-subtile loads are emitted next to the first's and read the
-    # same aliasing-free storage; a leaf of the shared prefix is simply dead
-    # in the second chain. The splice declines the SMEM-staged rowvec forms,
-    # whose per-store stage and barrier do not compose.
-    for load in chains[1].auxiliary_tensor_loads:
-        target = _access_tensor(load.load_node)
-        if target is None or target.untyped_storage()._cdata in writes:
-            return None
+    for chain in chains[1:]:
+        for load in chain.auxiliary_tensor_loads:
+            target = _access_tensor(load.load_node)
+            if target is None or target.untyped_storage()._cdata in writes:
+                return None
     assert len(axes[0]) == 2
     return PairedFanoutPlan(
-        (ordered[0], ordered[1]),
-        (chains[0], chains[1]),
+        ordered,
+        tuple(chains),
         first.dtype,
         (axes[0][0], axes[0][1]),
         (int(first.shape[0]), int(first.shape[1])),
-        common[0],
-        common[1],
+        prefix_steps_list[1],
+        rounded_suffixes[1],
         # Moving a read ahead of the ACC wait must not cross an aliased writer.
         # Fresh factories are disjoint on every call, unlike sampled argument
         # storage IDs. Reject other writers throughout the enclosing regions.
@@ -479,7 +612,12 @@ def prove_paired_fanout(
             for info in graphs
             for node in info.graph.nodes
         ),
-        unrounded_prefix=common[2],
+        unrounded_prefix=unrounded_prefixes[1],
+        output_dtypes=tuple(tensor.dtype for tensor in tensors),
+        parent_indices=tuple(parent_indices),
+        prefix_steps_per_store=tuple(prefix_steps_list),
+        rounded_suffixes=tuple(rounded_suffixes),
+        unrounded_prefixes=tuple(unrounded_prefixes),
     )
 
 
@@ -495,19 +633,46 @@ def fanout_schedule() -> dict[str, object]:
     }
 
 
-def schedule_supported(config: dict[str, object]) -> bool:
-    """Standard role-local stores, with one CTA or an M-paired CTA group."""
+def schedule_supported(
+    config: dict[str, object], *, allow_extra_schedules: bool = False
+) -> bool:
+    """Standard role-local stores, with one CTA or an M-paired CTA group.
+
+    Coverage-group carrier selectors pass ``allow_extra_schedules=False`` so
+    only the canonical ``persistent_interleaved`` schedule feeds single-output
+    hoist and swizzle witnesses. Shared fanout validation and codegen pass
+    ``allow_extra_schedules=True`` to also admit ``persistent_blocked`` and
+    CLC ``role_local_with_scheduler`` schedules with one scheduler warp.
+    """
     expected = fanout_schedule()
+    clc_extra = (
+        allow_extra_schedules
+        and config.get("tcgen05_persistence_model") == "clc_persistent"
+        and config.get("tcgen05_strategy") == "role_local_with_scheduler"
+        and config.get("tcgen05_warp_spec_scheduler_warps") == 1
+    )
+    for key, default in expected.items():
+        if allow_extra_schedules and key == "pid_type":
+            if config.get(key, default) not in (
+                "persistent_interleaved",
+                "persistent_blocked",
+            ):
+                return False
+            continue
+        if clc_extra and key in (
+            "tcgen05_persistence_model",
+            "tcgen05_strategy",
+            "tcgen05_warp_spec_scheduler_warps",
+        ):
+            continue
+        val = config.get(key, default)
+        if type(val) is not type(default) or val != default:
+            return False
     return (
-        all(
-            type(config.get(key, default)) is type(default)
-            and config.get(key, default) == default
-            for key, default in expected.items()
-        )
         # The register (SIMT) aux reads and the epilogue-issued aux TMA ring
         # both live inside the standard store body; the producer-warp ring
         # (``tma``) needs the scheduler strategy the fanout does not merge.
-        and config.get("tcgen05_aux_load_mode", "simt") in ("simt", "epi_tma")
+        config.get("tcgen05_aux_load_mode", "simt") in ("simt", "epi_tma")
         and type(config.get("tcgen05_cluster_m", 1)) is int
         and config.get("tcgen05_cluster_m", 1) in (1, 2)
         # The cluster's N multicast only shapes the mainloop and the tile
@@ -525,15 +690,13 @@ def schedule_supported(config: dict[str, object]) -> bool:
         and config.get("tcgen05_aux_load_placement", "post_acc_wait")
         in ("post_acc_wait", "pre_acc_wait")
         # One C stage per epilogue warp group is legal with two or more groups
-        # (``tcgen05_config.repair._normalize_epilogue_groups``); the pair's rings
-        # are priced per group by ``_pair_fanout_refusal``.
+        # (``tcgen05_config.repair._normalize_epilogue_groups``); the shared C
+        # ring is priced per group by ``_pair_fanout_refusal`` and
+        # ``_normalize_c_rings``.
         and config.get("tcgen05_c_stages", 2) in (1, 2, 4)
         and (
             config.get("tcgen05_cluster_m", 1) == 1
-            or (
-                config.get("tcgen05_c_stages", 2) in (1, 2)
-                and config.get("tcgen05_acc_stages", 2) == 2
-            )
+            or config.get("tcgen05_acc_stages", 2) == 2
         )
         and not config.get("tcgen05_grouped_mode")
         and not config.get("tcgen05_flat_role_coordinates")
@@ -546,22 +709,25 @@ def schedule_supported(config: dict[str, object]) -> bool:
     )
 
 
-def store_protocol_supported(value: CuteTcgen05StoreValue) -> bool:
+def store_protocol_supported(
+    value: CuteTcgen05StoreValue, *, mixed_dtype: bool = False
+) -> bool:
     from .device_state import Tcgen05Orientation
 
     return (
         value.use_role_local_epi
         and value.use_tma_store_epilogue
         and not value.tma_store_full_tiles_only
-        and not value.partial_output_tma_store
-        # A CTA pair stores its 128-row half of the 256-row pair tile (the
-        # same fact ``tcgen05_config.repair._pair_fanout_refusal`` requires of
-        # the config, which admits the pair's N tile and ring depth from the
+        and (not mixed_dtype or value.bm >= 128)
+        # A CTA pair stores its 128-row half of the 256-row pair tile (or two
+        # 256-row M subtiles on M-paired bm=512; the same fact
+        # ``tcgen05_config.repair._pair_fanout_refusal`` requires of the
+        # config, which admits the pair's N tile and ring depth from the
         # SMEM budget); the ring depth is judged per epilogue warp group.
         and (
             not value.lifecycle_context.is_two_cta
-            or value.bm == TCGEN05_TWO_CTA_BLOCK_M
-            and value.c_stages_per_group in (1, 2)
+            or value.bm in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
+            and value.c_stages_per_group in (1, 2, 4)
         )
         and value.orientation is Tcgen05Orientation.MN
         and not value.output_column_major
@@ -623,50 +789,91 @@ def _chain_key(chain: Tcgen05UnaryEpilogueChain) -> tuple[object, ...]:
     from .cute_epilogue import _AuxiliaryTensorLoadExpr
     from .cute_epilogue import _BinaryTensorExpr
     from .cute_epilogue import _CurrentTensorExpr
+    from .cute_epilogue import _PointwiseTensorExpr
     from .cute_epilogue import _RuntimeScalarExpr
     from .cute_epilogue import _SelectTensorExpr
+    from .cute_epilogue import _tensor_expr_children
     from .cute_epilogue import _UnaryTensorExpr
 
-    keys: dict[int, object] = {}
+    def step_key(root: object) -> tuple[object, ...]:
+        # Flat post-order records with integer child indices: two independent
+        # chains of arbitrary depth (e.g. 2,000 nested selects) compare in O(N)
+        # with constant tuple nesting depth (no CPython recursion limit hit).
+        index_of: dict[int, int] = {}
+        interned: dict[tuple[object, ...], int] = {}
+        records: list[tuple[object, ...]] = []
+        stack: list[tuple[object, bool]] = [(root, False)]
+        while stack:
+            expr, ready = stack.pop()
+            if id(expr) in index_of:
+                continue
+            if not ready:
+                stack.append((expr, True))
+                for child in reversed(_tensor_expr_children(expr)):  # type: ignore[arg-type]
+                    if id(child) not in index_of:
+                        stack.append((child, False))
+                continue
+            record: tuple[object, ...]
+            if isinstance(expr, _CurrentTensorExpr):
+                record = (
+                    ("current",)
+                    if expr.actual_dtype is torch.float32
+                    else ("current", expr.actual_dtype)
+                )
+            elif isinstance(expr, _RuntimeScalarExpr):
+                record = ("runtime_scalar", expr.source)
+            elif isinstance(expr, _AuxiliaryTensorLoadExpr):
+                record = (
+                    "aux",
+                    expr.load_node,
+                    expr.broadcast_axis,
+                    expr.template,
+                )
+            elif isinstance(expr, _UnaryTensorExpr):
+                record = ("unary", expr.step, index_of[id(expr.operand)])
+            elif isinstance(expr, _BinaryTensorExpr):
+                record = (
+                    "binary",
+                    expr.op_name,
+                    expr.op_template,
+                    index_of[id(expr.lhs)],
+                    index_of[id(expr.rhs)],
+                )
+            elif isinstance(expr, _SelectTensorExpr):
+                record = (
+                    "select",
+                    index_of[id(expr.condition)],
+                    *(
+                        # spelled, so 0.0 and -0.0 differ
+                        ("literal", float_literal(branch))
+                        if isinstance(branch, float)
+                        else index_of[id(branch)]
+                        for branch in (expr.on_true, expr.on_false)
+                    ),
+                )
+            elif isinstance(expr, _PointwiseTensorExpr):
+                record = (
+                    "pointwise",
+                    expr.op_name,
+                    expr.program,
+                    expr.result_expr,
+                    expr.result_dtype,
+                    expr.actual_dtype,
+                    tuple(index_of[id(operand)] for operand in expr.operands),
+                )
+            else:
+                raise AssertionError(
+                    f"unexpected typed epilogue expression {type(expr)}"
+                )
+            idx = interned.get(record)
+            if idx is None:
+                idx = len(records)
+                interned[record] = idx
+                records.append(record)
+            index_of[id(expr)] = idx
+        return tuple(records)
 
-    def key(expr: object) -> object:
-        # a subtree several uses share is keyed once
-        if id(expr) not in keys:
-            keys[id(expr)] = expr_key(expr)
-        return keys[id(expr)]
-
-    def expr_key(expr: object) -> object:
-        if isinstance(expr, _CurrentTensorExpr):
-            return ("current",)
-        if isinstance(expr, _RuntimeScalarExpr):
-            return ("runtime_scalar", expr.source)
-        if isinstance(expr, _AuxiliaryTensorLoadExpr):
-            return ("aux", expr.load_node, expr.broadcast_axis, expr.template)
-        if isinstance(expr, _UnaryTensorExpr):
-            return ("unary", expr.step, key(expr.operand))
-        if isinstance(expr, _BinaryTensorExpr):
-            return (
-                "binary",
-                expr.op_name,
-                expr.op_template,
-                key(expr.lhs),
-                key(expr.rhs),
-            )
-        if isinstance(expr, _SelectTensorExpr):
-            return (
-                "select",
-                key(expr.condition),
-                *(
-                    # spelled, so 0.0 and -0.0 differ
-                    ("literal", float_literal(branch))
-                    if isinstance(branch, float)
-                    else key(branch)
-                    for branch in (expr.on_true, expr.on_false)
-                ),
-            )
-        raise AssertionError(f"unexpected typed epilogue expression {type(expr)}")
-
-    return tuple(key(step.expr) for step in chain.steps)
+    return tuple(step_key(step.expr) for step in chain.steps)
 
 
 def render_shared_suffix(
@@ -675,31 +882,38 @@ def render_shared_suffix(
     first_value: str,
     indent: str,
     aux: _LeafBindings,
+    *,
+    store_index: int = 1,
 ) -> tuple[str, str]:
     """Replay the old suffix names, replacing only its proved redundant cast.
 
-    ``first_value`` is the first output's rounded value, or the prefix's FP32
-    value when the plan continues from it (``unrounded_prefix``).
+    ``first_value`` is the parent output's rounded value, or the prefix's FP32
+    value when the plan continues from it (``unrounded_prefixes[store_index]``).
     """
-    assert _chain_key(rendered.chain) == _chain_key(plan.chains[1])
-    if not plan.rounded_suffix:
+    assert _chain_key(rendered.chain) == _chain_key(plan.chains[store_index])
+    if not plan.rounded_suffixes[store_index]:
         return "", first_value
     from .cute_epilogue import _AuxiliaryTensorExprStep
     from .cute_epilogue import _CurrentTensorExpr
     from .cute_epilogue import _UnaryOp
     from .cute_epilogue import _UnaryTensorExpr
 
+    parent_index = plan.parent_indices[store_index]
+    assert parent_index is not None
+    parent_dtype = plan.output_dtypes[parent_index]
+    prefix_steps = plan.prefix_steps_per_store[store_index]
+    unrounded_prefix = plan.unrounded_prefixes[store_index]
     source: list[str] = []
-    has_cast = not plan.unrounded_prefix and rendered.chain.steps[
-        plan.prefix_steps
-    ] == _output_rounding_step(plan.output_dtype)
-    if plan.unrounded_prefix:
+    has_cast = not unrounded_prefix and rendered.chain.steps[
+        prefix_steps
+    ] == _output_rounding_step(parent_dtype)
+    if unrounded_prefix:
         carrier = first_value
     else:
         carrier = first_value if has_cast else f"{first_value}.to(cutlass.Float32)"
-    for index in range(plan.prefix_steps, len(rendered.chain.steps)):
+    for index in range(prefix_steps, len(rendered.chain.steps)):
         step = rendered.chain.steps[index]
-        if index == plan.prefix_steps and has_cast:
+        if index == prefix_steps and has_cast:
             step = _AuxiliaryTensorExprStep(
                 _UnaryTensorExpr(
                     _UnaryOp("promote_rounded_output", "{inner}.to(cutlass.Float32)"),
@@ -732,6 +946,7 @@ class FanoutIteration:
     chain: RenderedChain
     auxiliary_names: _LeafBindings
     pre_wait_aux: bool = False
+    bool_source_is_boolean: bool = True
 
 
 @dataclass(frozen=True)
@@ -767,86 +982,160 @@ class FanoutStore:
     loop_header: str = ""
     body_indent: str = ""
     post_loop: str = ""
+    # M-paired subtile count (2 for block_m=512, else 1).
+    msub_count: int = 1
+    # Shared C-ring protocol: per-output leader acquire and leader-gated
+    # fence + TMA store + commit block on the single shared ``PipelineTmaStore``.
+    leader_acquire: str = ""
+    tma_commit_block: str = ""
 
 
-def combine_stores(first: FanoutStore, second: FanoutStore) -> None:
-    """Replace the first marked body with one ordered two-output traversal."""
-    plan = first.plan
-    if (
-        first.site is not plan.stores[0]
-        or second.site is not plan.stores[1]
-        or second.plan.stores != plan.stores
-        or first.c_stages != second.c_stages
-        or first.iteration.release
-        or first.post_loop
-        or not (second.iteration.release or second.post_loop)
-        or first.advance
-        or not second.advance
-        or first.iteration.pre_wait_aux != second.iteration.pre_wait_aux
-        or bool(first.late_acquire) != bool(second.late_acquire)
-        or first.iteration.pre_wait_aux
-        and not plan.pre_wait_aux_safe
-        or first.body_indent != second.body_indent
-        or bool(first.buffer_prefix) != bool(second.buffer_prefix)
-        or second.pre_loop_wait
-    ):
+def combine_stores(*stores: FanoutStore) -> None:
+    """Replace the first marked body with one ordered N-output traversal sharing
+    a single TMEM read and a single C-SMEM ring."""
+    if len(stores) < 2:
         raise exc.BackendUnsupported("cute", "incomplete shared epilogue lifetime")
-    left, right = first.iteration, second.iteration
-    assert _chain_key(left.chain.chain) == _chain_key(plan.chains[0])
-    suffix, result = render_shared_suffix(
-        plan,
-        right.chain,
-        # The prefix's FP32 value is the first chain's final step; the first
-        # output's rounded value is its assignment.
-        left.chain.result if plan.unrounded_prefix else left.value_name,
-        "        ",
-        right.auxiliary_names,
+    first = stores[0]
+    last = stores[-1]
+    plan = first.plan
+    n_outputs = len(plan.stores)
+    if len(stores) != n_outputs:
+        raise exc.BackendUnsupported("cute", "incomplete shared epilogue lifetime")
+    for idx, store in enumerate(stores):
+        is_last = idx == n_outputs - 1
+        if (
+            store.site is not plan.stores[idx]
+            or store.plan.stores != plan.stores
+            or store.c_stages != first.c_stages
+            or (not is_last and (store.iteration.release or store.post_loop))
+            or (is_last and not (store.iteration.release or store.post_loop))
+            or (not is_last and store.advance)
+            or (is_last and not store.advance)
+            or store.iteration.pre_wait_aux != first.iteration.pre_wait_aux
+            or bool(store.late_acquire) != bool(first.late_acquire)
+            or (store.iteration.pre_wait_aux and not plan.pre_wait_aux_safe)
+            or store.body_indent != first.body_indent
+            or bool(store.buffer_prefix) != bool(first.buffer_prefix)
+            or (idx > 0 and store.pre_loop_wait)
+        ):
+            raise exc.BackendUnsupported("cute", "incomplete shared epilogue lifetime")
+        assert _chain_key(store.iteration.chain.chain) == _chain_key(plan.chains[idx])
+
+    pre_wait_aux = first.iteration.pre_wait_aux
+    late_acquire = bool(first.late_acquire)
+    slot_acquire = (
+        first.late_acquire if late_acquire else (first.leader_acquire or first.acquire)
     )
-    pre_wait_aux = left.pre_wait_aux
-    # Both TMA strings share the leader predicate in ``first.tma``; keep the
-    # post-barrier async shared fence inside that leader branch (see
-    # ``store_epilogue``).
-    first_tma_guard, first_tma_body = first.tma.split("\n", 1)
-    assert first_tma_guard.lstrip().startswith("if "), first.tma
-    body = (
-        (left.auxiliary_loads + right.auxiliary_loads if pre_wait_aux else "")
-        + first.acquire
-        + first.wait
-        + left.tmem_read
-        + ("" if pre_wait_aux else left.auxiliary_loads)
-        + left.arithmetic
-        + left.assignment
-        + ("" if pre_wait_aux else right.auxiliary_loads)
-        + suffix
-        + f"        {right.value_name} = ({result}).to({right.target_dtype})\n"
-        + right.release
-        + left.register_store
-        + right.register_store
-        + first.late_acquire
-        + f"        {first.barrier}.arrive_and_wait()\n"
-        + f"        {first.buffer} = {first.buffer_prefix}({first.buffer_expr}) % cutlass.Int32({first.c_stages})\n"
-        + f"        {second.buffer} = {second.buffer_prefix}({second.buffer_expr}) % cutlass.Int32({second.c_stages})\n"
-        + first.r2s
-        + second.r2s
-        + f"        {first.barrier}.arrive_and_wait()\n"
-        + f"{first_tma_guard}\n"
-        + "            cute.arch.fence_view_async_shared()\n"
-        + first_tma_body
-        + second.tma
-        + first.commit
+    fp32_results: list[str] = [first.iteration.chain.result]
+    rounded_names: list[str] = [first.iteration.value_name]
+
+    parts: list[str] = []
+    if pre_wait_aux:
+        for store in stores:
+            parts.append(store.iteration.auxiliary_loads)
+    if not late_acquire:
+        parts.append(slot_acquire)
+    # Release TMEM immediately after the last subtile's T2R copy lands in
+    # registers (before activation math and TMA stores), freeing TMEM earlier
+    # for the next MMA tile.
+    parts.extend((first.wait, first.iteration.tmem_read, last.iteration.release))
+
+    for idx, store in enumerate(stores):
+        it = store.iteration
+        if idx == 0:
+            if not pre_wait_aux:
+                parts.append(it.auxiliary_loads)
+            parts.extend((it.arithmetic, it.assignment, it.register_store))
+        else:
+            parent_index = plan.parent_indices[idx]
+            assert parent_index is not None
+            parent_val = (
+                fp32_results[parent_index]
+                if plan.unrounded_prefixes[idx]
+                else rounded_names[parent_index]
+            )
+            if not pre_wait_aux:
+                parts.append(it.auxiliary_loads)
+            suffix, result = render_shared_suffix(
+                plan,
+                it.chain,
+                parent_val,
+                "        ",
+                it.auxiliary_names,
+                store_index=idx,
+            )
+            # Keep the true unrounded FP32 value for a copy store (whose
+            # ``result`` is the parent's rounded output) so any later output
+            # continuing from this store with ``unrounded_prefix=True`` never
+            # reads a prematurely rounded value.
+            fp32_results.append(
+                fp32_results[parent_index] if not plan.rounded_suffixes[idx] else result
+            )
+            rounded_names.append(it.value_name)
+            parts.append(suffix)
+            if (
+                not plan.rounded_suffixes[idx]
+                and not plan.unrounded_prefixes[idx]
+                and plan.output_dtypes[idx] is plan.output_dtypes[parent_index]
+            ):
+                parts.append(f"        {it.value_name} = {result}\n")
+            elif (
+                plan.output_dtypes[idx] is torch.bool and not it.bool_source_is_boolean
+            ):
+                parts.append(
+                    f"        {it.value_name} = (({result}).to(cutlass.Float32) != 0.0).to({it.target_dtype})\n"
+                )
+            else:
+                parts.append(
+                    f"        {it.value_name} = ({result}).to({it.target_dtype})\n"
+                )
+            parts.append(it.register_store)
+        if late_acquire:
+            parts.append(slot_acquire)
+        if not store.tma_commit_block:
+            raise exc.BackendUnsupported("cute", "incomplete shared epilogue lifetime")
+        tma_guard, tma_body = store.tma_commit_block.split("\n", 1)
+        assert tma_guard.lstrip().startswith("if "), store.tma_commit_block
+        parts.extend(
+            (
+                f"        {first.barrier}.arrive_and_wait()\n",
+                (
+                    f"        {store.buffer} = {first.buffer_prefix}"
+                    f"(({first.buffer_expr}) * cutlass.Int32({n_outputs}) + cutlass.Int32({idx}))"
+                    f" % cutlass.Int32({first.c_stages})\n"
+                ),
+                store.r2s,
+                f"        {first.barrier}.arrive_and_wait()\n",
+                f"{tma_guard}\n",
+                "            cute.arch.fence_view_async_shared()\n",
+                tma_body,
+            )
+        )
+        if not late_acquire and idx + 1 < n_outputs:
+            parts.append(slot_acquire)
+
+    body = "".join(parts)
+    assertions = "".join(
+        f"assert cutlass.const_expr({first.subtile_count} == {store.subtile_count})\n"
+        for store in stores[1:]
     )
     loop = (
-        f"assert cutlass.const_expr({first.subtile_count} == {second.subtile_count})\n"
-        + first.pre_loop
-        + second.pre_loop
+        assertions
+        + "".join(store.pre_loop for store in stores)
         + first.pre_loop_wait
         + (
             first.loop_header
             or f"for _tcgen05_subtile in cutlass.range({first.subtile_count}, unroll_full=True):\n"
         )
         + textwrap.indent(textwrap.dedent(body), "    " + first.body_indent)
-        + second.post_loop
-        + second.advance
+        + last.post_loop
+        + last.advance
     )
-    source = "\n".join((*first.setup, *second.setup_without_acquire, loop))
+    setup_lines = [line for store in stores for line in store.setup_without_acquire]
+    source = "\n".join((*setup_lines, loop))
+    if first.msub_count > 1:
+        source = (
+            f"for _tcgen05_msub in cutlass.range({first.msub_count}, unroll_full=True):\n"
+            + textwrap.indent(source, "    ")
+        )
     first.main.body[:] = ast.parse(textwrap.dedent(source)).body

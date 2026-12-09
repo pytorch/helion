@@ -10,6 +10,7 @@ from typing import cast
 
 import torch
 
+from .epilogue_fanout import FANOUT_CONFIG_KEY
 from .one_cta_pipeline import one_cta_pipeline_defaults
 from .pipeline_smem import TCGEN05_SMEM_AWARE_MAX_AB_STAGES
 from .pipeline_smem import Tcgen05PipelineSmemFacts
@@ -27,6 +28,8 @@ from .strategies import Tcgen05Strategy
 from .tcgen05_constants import TCGEN05_ALIGNED_N_MN_B_ROW_BYTES
 from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
+from .tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
 from .tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from .tcgen05_constants import TCGEN05_AUX_STAGES_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_CLC_MAX_GRID_CLUSTERS
@@ -61,6 +64,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from .dense_gemm import DenseGemmFacts
+    from .tcgen05_constants import Tcgen05RowvecAuxFacts
+    from .tcgen05_constants import Tcgen05RowvecAuxRow
 
 
 TILE_N_KEY = "tcgen05_tile_n"
@@ -109,7 +114,6 @@ def dense_aligned_n_block_ms(
     output_column_major: bool,
     plain_epilogue: bool,
     m_paired: bool = False,
-    swapped_colvec_bias: bool = False,
 ) -> tuple[int, ...]:
     """Every pair M of the family, the default (``dense_aligned_n_block_m``)
     first. A plain 16-bit pair over a row-major output whose N one pair tile
@@ -136,8 +140,8 @@ def dense_aligned_n_block_ms(
 
     ``m_paired``: the kernel admits the M-paired tile (``block_m=512``, two
     256-row subtiles of a CTA pair sharing each B stage:
-    ``tcgen05_config.repair._m_pair_block_m_is_valid``), which a plain
-    16-bit pair also runs at the family's widths: a narrower N tile can fill
+    ``tcgen05_config.repair._m_pair_block_m_is_valid``), which any 16-bit pair
+    runs at the family's widths: a narrower N tile can fill
     the 512-row tiles' last wave where the 256-wide one leaves it short.
     bf16 512x30528x32768 with a [K, N] row-major b (a vocabulary
     projection's weight gradient), GB300, CUDA graphs over cold inputs, each
@@ -153,7 +157,7 @@ def dense_aligned_n_block_ms(
     sixteen_bit_plain = sixteen_bit and plain_epilogue
     if sixteen_bit_plain and (output_column_major or n <= TCGEN05_TWO_CTA_BLOCK_N):
         block_ms.append(TCGEN05_TWO_CTA_BLOCK_M // 2)
-    if sixteen_bit and m_paired and (plain_epilogue or swapped_colvec_bias):
+    if sixteen_bit and m_paired:
         block_ms.append(2 * TCGEN05_TWO_CTA_BLOCK_M)
     return tuple(block_ms)
 
@@ -897,6 +901,32 @@ class DenseAlignedNPlan:
     col_major_hybrid_32_16: bool = False
 
 
+def _effective_rowvec_smem_fields(
+    smem_facts: Tcgen05PipelineSmemFacts | None,
+    rowvec_facts: Tcgen05RowvecAuxFacts | None,
+) -> tuple[
+    tuple[Tcgen05RowvecAuxRow, ...],
+    int,
+    tuple[Tcgen05RowvecAuxRow, ...],
+]:
+    """Select ``(rows, hoisted_rowvec_expr_count, hoisted_rowvec_remaining_rows)``
+    preferring ``smem_facts`` and falling back to ``rowvec_facts`` when
+    non-floating aux operands omit ``pipeline_smem_facts``."""
+    if smem_facts is not None:
+        return (
+            smem_facts.rows,
+            smem_facts.hoisted_rowvec_expr_count,
+            smem_facts.hoisted_rowvec_remaining_rows,
+        )
+    if rowvec_facts is not None:
+        return (
+            rowvec_facts.rows,
+            rowvec_facts.hoisted_rowvec_expr_count,
+            rowvec_facts.hoisted_rowvec_remaining_rows,
+        )
+    return (), 0, ()
+
+
 def dense_aligned_n_plan(
     facts: DenseGemmFacts | None,
     config: Mapping[str, object],
@@ -908,6 +938,7 @@ def dense_aligned_n_plan(
     sm_count: int = 0,
     batched_partial_tiles: bool = True,
     smem_facts: Tcgen05PipelineSmemFacts | None = None,
+    rowvec_facts: Tcgen05RowvecAuxFacts | None = None,
     row_stage_itemsizes: tuple[int, ...] = (),
     row_stage_promoted_count: int | None = None,
     partial_output_row_slots: int = 0,
@@ -939,8 +970,8 @@ def dense_aligned_n_plan(
     ``partial_output_row_slots``: how many physical-width rows of each such
     operand, in total, the partial-output store stages beside the rings
     (``smem.partial_output_row_stage_fits``, for register loads; the staged
-    ring's own row counts as one). The CTA pair's plan prices them; the
-    single-CTA tile runs a plain epilogue, which has no rows.
+    ring's own row counts as one). Both the CTA pair's plan and the
+    single-CTA plan price them alongside any hoisted row-expression buffers.
     """
     width = config.get(TILE_N_KEY, 0)
     if (
@@ -956,7 +987,16 @@ def dense_aligned_n_plan(
         return None
     if one_cta_aligned_n_config(config):
         return one_cta_aligned_n_plan(
-            facts, config, tile, bounds=bounds, sm_count=sm_count or 2 * sm_pairs
+            facts,
+            config,
+            tile,
+            bounds=bounds,
+            sm_count=sm_count or 2 * sm_pairs,
+            smem_facts=smem_facts,
+            rowvec_facts=rowvec_facts,
+            row_stage_itemsizes=row_stage_itemsizes,
+            row_stage_promoted_count=row_stage_promoted_count,
+            partial_output_row_slots=partial_output_row_slots,
         )
     block_ms = (
         ()
@@ -967,7 +1007,6 @@ def dense_aligned_n_plan(
             output_column_major=facts.output_column_major,
             plain_epilogue=facts.plain_epilogue,
             m_paired=m_paired,
-            swapped_colvec_bias=facts.swapped_colvec_bias,
         )
     )
     if (
@@ -1054,7 +1093,8 @@ def dense_aligned_n_plan(
         )
         or (k + bk - 1) // bk > tcgen05_two_cta_max_k_tiles(facts.input_dtype.itemsize)
         or type(c_stages) is not int
-        or c_stages not in (2, 4)
+        or c_stages not in (1, 2, 4)
+        or (c_stages == 1 and store_mode != "normal")
         or type(acc_stages) is not int
         or acc_stages not in (1, 2)
         or store_mode not in ("normal", "direct")
@@ -1119,23 +1159,21 @@ def dense_aligned_n_plan(
             and config.get("l2_groupings", [1]) == [1]
         ):
             pinned.pop("tcgen05_cluster_m")
-        # 256-row unbatched row-major aligned-N pairs may also run the CLC
-        # scheduler (``role_local_with_scheduler``, 1 scheduler warp) on whole
-        # K tiles (whole N or double-edge) when the cluster launch count fits
-        # CUDA's 65,535 grid-z cap (``TCGEN05_CLC_MAX_GRID_CLUSTERS``), pricing
+        # 256-row and 512-row unbatched row-major aligned-N pairs may also run
+        # the CLC scheduler (``role_local_with_scheduler``, 1 scheduler warp)
+        # on whole K tiles when the cluster launch count fits CUDA's 65,535
+        # grid-z cap (``TCGEN05_CLC_MAX_GRID_CLUSTERS``), pricing
         # ``TCGEN05_CLC_SCHEDULER_SMEM_BYTES`` beside the AB/C rings below.
         clc_cluster_n = 2 if "tcgen05_cluster_n" not in pinned else 1
         clc_clusters = -(-m // block_m) * -(-n_tiles // clc_cluster_n)
         if (
-            block_m == TCGEN05_TWO_CTA_BLOCK_M
+            block_m in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
             and not n_paired_tile
             and "tcgen05_cluster_m" in pinned
             and facts.batch is None
             and not facts.output_column_major
             and not facts.row_reduction_partials
             and k % bk == 0
-            and config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, "simt")
-            != TCGEN05_AUX_LOAD_MODE_EPI_TMA
             and (n % width == 0 or double_edge)
             and clc_clusters <= TCGEN05_CLC_MAX_GRID_CLUSTERS
             and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
@@ -1149,9 +1187,9 @@ def dense_aligned_n_plan(
             pinned.pop(TCGEN05_STRATEGY_CONFIG_KEY)
             pinned.pop(TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY)
     # A residual (an exact-shape auxiliary tile) may be bulk-loaded through
-    # the epilogue-issued ring of the 256-row pair, which its epilogue warps
-    # fill without a producer warp (``TCGEN05_AUX_LOAD_MODE_EPI_TMA``); its
-    # ring is priced below. bf16 4096x4032x4096 with a bf16 residual on the
+    # the epilogue-issued ring of the 256- or 512-row pair, which its epilogue
+    # warps fill without a producer warp (``TCGEN05_AUX_LOAD_MODE_EPI_TMA``);
+    # its ring is priced below. bf16 4096x4032x4096 with a bf16 residual on the
     # 256x224 pair (18 whole N tiles), six AB stages, two aux stages:
     #
     #     out[tile_m, tile_n] = (acc + r[tile_m, tile_n].to(torch.float32)).to(out.dtype)
@@ -1163,7 +1201,7 @@ def dense_aligned_n_plan(
         aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
         and sixteen_bit
         and not facts.plain_epilogue
-        and block_m == TCGEN05_TWO_CTA_BLOCK_M
+        and block_m in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
         and smem_facts is not None
         and bool(smem_facts.ring_aux_itemsizes)
     )
@@ -1174,6 +1212,23 @@ def dense_aligned_n_plan(
         ):
             return None
         pinned.pop(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+    has_rowvec_accounting = smem_facts is not None or rowvec_facts is not None
+    aux_load_placement = config.get("tcgen05_aux_load_placement", "post_acc_wait")
+    if (
+        sixteen_bit
+        and not facts.plain_epilogue
+        and (
+            aux_load_placement == "post_acc_wait"
+            # ``pre_acc_wait`` stages promoted row buffers in SMEM; admit it
+            # only when complete SMEM or rowvec facts are present to price them.
+            or (aux_load_placement == "pre_acc_wait" and has_rowvec_accounting)
+        )
+    ):
+        pinned.pop("tcgen05_aux_load_placement", None)
+    if facts.output_count > 1:
+        if not sixteen_bit or config.get(FANOUT_CONFIG_KEY) != "shared":
+            return None
+        pinned.pop(FANOUT_CONFIG_KEY, None)
     # An added operand or an elementwise op is applied beside the normal
     # (TMA) store only, the store its codegen is tested with; the direct
     # (R2G) store keeps the plain and scaled products.
@@ -1196,10 +1251,16 @@ def dense_aligned_n_plan(
     # partial last N tile
     # that rule leaves out, a column-major output) the model's own
     # with-source tile.
+    (
+        effective_rows,
+        effective_hoisted_count,
+        effective_hoisted_remaining,
+    ) = _effective_rowvec_smem_fields(smem_facts, rowvec_facts)
     allocations = Tcgen05PipelineSmemFacts(
         facts.input_dtype.itemsize,
-        facts.output_dtype.itemsize,
+        facts.max_output_itemsize or facts.output_dtype.itemsize,
         facts.capacity_bytes,
+        rows=effective_rows,
         output_column_major=facts.output_column_major,
         exchange_bytes=facts.exchange_bytes,
         ring_aux_itemsizes=(
@@ -1207,6 +1268,9 @@ def dense_aligned_n_plan(
             if staged_aux and smem_facts is not None
             else ()
         ),
+        hoisted_rowvec_expr_count=effective_hoisted_count,
+        hoisted_rowvec_remaining_rows=effective_hoisted_remaining,
+        output_count=facts.output_count,
     )
     epi_warp_groups = config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1)
     configured_subtile_n = config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY)
@@ -1310,6 +1374,7 @@ def dense_aligned_n_plan(
         c_stages=c_stages,
         acc_stages=acc_stages,
         epi_warp_groups=epi_warp_groups,
+        aux_load_placement=cast("str", aux_load_placement),
         plain_layout=sixteen_bit
         and (facts.plain_epilogue or facts.swapped_colvec_bias),
         **(
@@ -1424,6 +1489,7 @@ def dense_aligned_n_plan(
         and not n_paired_tile
         and facts.output_column_major
         and (facts.plain_epilogue or facts.swapped_colvec_bias)
+        and not facts.pointwise_steps
         and sixteen_bit
         and facts.output_dtype in (torch.float16, torch.bfloat16)
         and store_mode == "normal"
@@ -1477,17 +1543,24 @@ def one_cta_aligned_n_plan(
     *,
     bounds: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
     sm_count: int,
+    smem_facts: Tcgen05PipelineSmemFacts | None = None,
+    rowvec_facts: Tcgen05RowvecAuxFacts | None = None,
+    row_stage_itemsizes: tuple[int, ...] = (),
+    row_stage_promoted_count: int | None = None,
+    partial_output_row_slots: int = 0,
 ) -> DenseAlignedNPlan | None:
     """The single-CTA aligned-N tile: a 64- or 128-row CtaGroup.ONE tile
     whose MMA N is the physical width (``ONE_CTA_ALIGNED_N_CHOICES``) behind
-    its power-of-two carrier, on the persistent one-CTA schedule, for a plain
-    16-bit GEMM over whole M and K tiles. A partial last N tile runs that
-    schedule's N edge: the producer issues the tile's B box whole (TMA
-    zero-fills its rows past N) and the store clips the tile at N.
+    its power-of-two carrier, on the persistent one-CTA schedule, for a 16-bit
+    single-output GEMM without exact-shape 2-D auxiliary operands over whole M
+    and K tiles (plain, pointwise, or 1-D broadcast-aux epilogues). A partial
+    last N tile runs that schedule's N edge: the producer issues the tile's B
+    box whole (TMA zero-fills its rows past N) and the store clips the tile
+    at N.
 
-    A plain 16-bit output only (the store measured), and an N-major B only
-    at widths whose SMEM rows hold 64-byte swizzle atoms or wider
-    (``one_cta_aligned_n_mn_b_width``).
+    A 16-bit output only (the normal TMA store for fused epilogues), and an
+    N-major B only at widths whose SMEM rows hold 64-byte swizzle atoms or
+    wider (``one_cta_aligned_n_mn_b_width``).
 
     A skinny GEMM tiles only its N side, so a power-of-two width quantizes
     the wave coarsely where a width in between fills it: bf16 64x14336x4096
@@ -1497,8 +1570,9 @@ def one_cta_aligned_n_plan(
 
     The arena is the one-CTA byte model's at the physical width
     (``one_cta_pipeline_smem_bytes``: the AB ring, the default C ring and
-    the barriers); a grid of at most one tile per CTA fills at most its K
-    loop's stages.
+    the barriers), minus the actual SMEM staged for any 1-D row-vector
+    operands on partial-N / lookahead tiles; a grid of at most one tile per
+    CTA fills at most its K loop's stages.
     """
     width = config.get(TILE_N_KEY, 0)
     if (
@@ -1508,7 +1582,10 @@ def one_cta_aligned_n_plan(
         or facts.batch is not None
         or not dense_aligned_n_sixteen_bit(facts.input_dtype)
         or facts.output_dtype not in (torch.float16, torch.bfloat16)
-        or not facts.plain_epilogue
+        # Single-CTA aligned-N handles plain, pointwise, and broadcast-aux
+        # epilogues (no exact-shape 2-D aux ring or multi-output fanout).
+        or facts.has_2d_aux
+        or facts.output_count > 1
         or facts.capacity_bytes <= 0
         or type(width) is not int
         or width not in ONE_CTA_ALIGNED_N_CHOICES
@@ -1540,8 +1617,11 @@ def one_cta_aligned_n_plan(
         or m % bm
         or k % bk
         or n < width
-        # (the direct store writes a row-major output only)
-        or (facts.output_column_major and store_mode == "direct")
+        # (the direct store writes a plain row-major output only)
+        or (
+            (facts.output_column_major or facts.extended_epilogue)
+            and store_mode == "direct"
+        )
         or type(c_stages) is not int
         or c_stages not in (2, 4)
         or type(acc_stages) is not int
@@ -1560,13 +1640,55 @@ def one_cta_aligned_n_plan(
     pinned = one_cta_aligned_n_defaults(
         acc_stages=acc_stages, store_mode=cast("str", store_mode)
     )
+    if (
+        not facts.plain_epilogue
+        and bm == TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and width <= 128
+        and config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+        == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+    ):
+        pinned[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+            TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        )
     if any(config.get(key, value) != value for key, value in pinned.items()):
         return None
+    # Fused one-CTA epilogues can allocate hoisted row-vector subexpression
+    # buffers in SMEM; require complete SMEM or rowvec facts to price them.
+    if not facts.plain_epilogue and smem_facts is None and rowvec_facts is None:
+        return None
+    # Price the actual SMEM staged for every 1-D row-vector operand (including
+    # lookahead slots and promoted FP32 buffers) against the one-CTA arena.
+    row_bytes = sum(-(-width * size // 128) * 128 for size in row_stage_itemsizes)
+    promoted_count = (
+        sum(size == 2 for size in row_stage_itemsizes)
+        if row_stage_promoted_count is None
+        else row_stage_promoted_count
+    )
+    promoted_row_bytes = promoted_count * (-(-width * 4 // 128) * 128)
+    row_slots = max(
+        1 if (n % width and row_stage_itemsizes) else 0, partial_output_row_slots
+    )
+    row_stage_bytes = row_slots * row_bytes + (
+        promoted_row_bytes
+        if partial_output_row_slots >= TCGEN05_ROW_LOOKAHEAD_SLOTS
+        else 0
+    )
+    if row_stage_bytes >= facts.capacity_bytes:
+        return None
+    (
+        effective_rows,
+        effective_hoisted_count,
+        effective_hoisted_remaining,
+    ) = _effective_rowvec_smem_fields(smem_facts, rowvec_facts)
     allocations = Tcgen05PipelineSmemFacts(
         facts.input_dtype.itemsize,
         facts.output_dtype.itemsize,
-        facts.capacity_bytes,
+        facts.capacity_bytes - row_stage_bytes,
+        rows=effective_rows,
         output_column_major=facts.output_column_major,
+        hoisted_rowvec_expr_count=effective_hoisted_count,
+        hoisted_rowvec_remaining_rows=effective_hoisted_remaining,
+        output_count=facts.output_count,
     )
     max_stages = TCGEN05_SMEM_AWARE_MAX_AB_STAGES
     if (m // bm) * -(-n // width) <= sm_count:

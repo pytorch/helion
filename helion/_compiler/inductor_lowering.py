@@ -673,6 +673,9 @@ class InductorLowering(Lowering):
         def visit(n: torch.fx.Node) -> None:
             ast_val = cast("ast.AST", ctx.env[n])
             if isinstance(fake_val := n.meta["val"], torch.Tensor):
+                ast_val = backend.numeric_pointwise_operand(
+                    ast_val, fake_val.dtype, node.target, device_function
+                )
                 # Don't expand scalars (0-D tensors) - let Triton handle broadcasting naturally
                 # Expanding scalars with [None, None] creates incorrect broadcast shapes
                 # The expands_broadcast_dims() check lets FlyDSL skip the
@@ -1354,7 +1357,9 @@ class ReductionLowering(InductorLowering):
             )
         result_ast = strategy.codegen_reduction(
             state,
-            output_name,
+            env.backend.numeric_reduction_operand(
+                output_name, reduction.src_dtype, ctx.cg.device_function
+            ),
             reduction.reduction_type,
             dims[0],
             repr_input,
@@ -1668,7 +1673,7 @@ class GenerateASTFromInductor(DefaultHandler):
         return backend.parse_op_expression(_unpack_opsvalue(x))
 
     def _lift(self, expr: ast.AST) -> str:
-        return self.cg.lift(expr).id
+        return self.cg.lift_pointwise(expr).id
 
     def _expected_tensor_dtype(self) -> torch.dtype | None:
         """Best-effort retrieval of the current FX node's tensor dtype."""
@@ -1865,17 +1870,29 @@ class GenerateASTFromInductor(DefaultHandler):
             # Fall back to reciprocal(sqrt(x)) so lowering remains backend-agnostic.
             return self.reciprocal(self.sqrt(x))
 
-    def _integer_shift(self, name: str, x: object, y: object) -> str:
-        override = self.handler_overrides.integer_shift(self, name, x, y)
+    def _integer_binary(self, name: str, x: object, y: object) -> str:
+        override = self.handler_overrides.integer_binary(self, name, x, y)
         if override is not None:
             return override
         return self._default(name, (x, y), {})
 
+    def floordiv(self, x0: object, x1: object) -> str:
+        return self._integer_binary("floordiv", x0, x1)
+
+    def truncdiv(self, x0: object, x1: object) -> str:
+        return self._integer_binary("truncdiv", x0, x1)
+
+    def mod(self, x0: object, x1: object) -> str:
+        return self._integer_binary("mod", x0, x1)
+
+    def remainder(self, x0: object, x1: object) -> str:
+        return self._integer_binary("remainder", x0, x1)
+
     def bitwise_left_shift(self, x0: object, x1: object) -> str:
-        return self._integer_shift("bitwise_left_shift", x0, x1)
+        return self._integer_binary("bitwise_left_shift", x0, x1)
 
     def bitwise_right_shift(self, x0: object, x1: object) -> str:
-        return self._integer_shift("bitwise_right_shift", x0, x1)
+        return self._integer_binary("bitwise_right_shift", x0, x1)
 
     def neg(self, x: object) -> str:  # type: ignore[override]
         override = self.handler_overrides.neg(self, x)

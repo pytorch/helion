@@ -28,6 +28,8 @@ from ..backend import DeviceIRStage
 from ..backend import _largest_divisor_at_most
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
+from ._constants import FLAT_TID
+from ._constants import INDEX_32_GLOBAL
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
@@ -39,6 +41,7 @@ from .lane_fold import MASKED_LOAD
 from .mask_elision import InvariantStagingOverBudget
 from .mask_elision import MaskElisionRefuted
 from .mask_elision import MppLinesUnavailable
+from .mask_elision import RootsOverLaunch
 from .msl_expr import MATH_CALLS
 from .msl_expr import PHILOX_UNIFORM
 from .msl_expr import PURE_CALLS
@@ -53,6 +56,7 @@ from .thread_counts import shrink_tile_threads
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
     from torch._inductor.ops_handler import OpsHandler
@@ -554,6 +558,57 @@ def _lane_floor(config: Config, device_ir: DeviceIR | None = None) -> int:
     return floor
 
 
+def root_loops(device_ir: DeviceIR) -> list[set[tuple[int, ...]]]:
+    """Each root's loops: its grid's blocks and those of every for loop nested
+    in it.  A kernel's roots are cases of one launch, each laying out its own
+    threads (``MetalBackend._launch_dims`` takes their per-axis maximum), so
+    no tile of one root runs beside another root's."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_parent_ids
+
+    roots = {root: i for i, root in enumerate(device_ir.root_ids)}
+    loops = [{tuple(grid)} for grid in device_ir.grid_block_ids]
+    parent = control_flow_parent_ids(device_ir.graphs)
+    for info in device_ir.graphs:
+        if isinstance(info, ForLoopGraphInfo):
+            graph_id = info.graph_id
+            while graph_id not in roots and graph_id in parent:
+                graph_id = parent[graph_id]
+            if graph_id in roots:
+                loops[roots[graph_id]].add(tuple(info.block_ids))
+    return loops
+
+
+def holding_roots(device_ir: DeviceIR, block_ids: Iterable[int]) -> list[set[int]]:
+    """The loop blocks of each root (:func:`root_loops`) that runs a loop over
+    ``block_ids`` itself."""
+    loop = tuple(block_ids)
+    return [
+        {block for own in loops for block in own}
+        for loops in root_loops(device_ir)
+        if loop in loops
+    ]
+
+
+def tile_threads(config: Config, block_ids: Iterable[int]) -> int:
+    """The threads the tiles of ``block_ids`` ask for under ``config``: each
+    tile's count, or its block on auto; reduction blocks count none."""
+    from ..compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
+    total = 1
+    for block_id in block_ids:
+        info = env.block_sizes[block_id]
+        size = info.from_config(config)
+        if info.reduction or not isinstance(size, int):
+            continue
+        threads = int(
+            env.config_spec.num_threads.config_get(config.num_threads, block_id, 0)
+        )
+        total *= threads if threads > 0 else size
+    return total
+
+
 def blocks_reduced_after_loop(device_ir: DeviceIR) -> set[int]:
     """Tile blocks a reduction contracts outside the loop that walks them."""
     from ..device_ir import ForLoopGraphInfo
@@ -714,11 +769,16 @@ class MetalBackend(Backend):
     def falls_back_from_refused_default(self) -> bool:
         return True
 
+    @property
+    def device_code_in_strings(self) -> bool:
+        return True
+
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
+        from .nibble_stage_heuristic import MetalNibbleStageHeuristic
         from .output_row_stream_heuristic import MetalOutputRowStreamHeuristic
         from .partial_reduction_heuristic import MetalThreadedPartialReductionHeuristic
         from .pointwise_heuristic import MetalNDPointwiseHeuristic
@@ -747,6 +807,7 @@ class MetalBackend(Backend):
             MetalRereadRowHeuristic,
             MetalCountedRowScanHeuristic,
             MetalStreamingReductionHeuristic,
+            MetalNibbleStageHeuristic,
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
             MetalNaxMatmulHeuristic,
@@ -812,6 +873,18 @@ class MetalBackend(Backend):
         #: (``_uniform_thread_extent``), after a pass whose launch refuted the
         #: per-axis elision (``MaskElisionRefuted``); set by ``MetalRetry``.
         self.uniform_masks = False
+        #: Whether this pass counts every root's tiles together when it fits
+        #: automatic thread counts, after a pass whose roots, each fitted
+        #: alone, launched more threads together than the budget
+        #: (``RootsOverLaunch``); set by ``MetalRetry``.
+        self.joint_roots = False
+        #: The blocks of the loop ``create_loop_strategy`` is planning.
+        self._planned_blocks: list[int] = []
+        #: Whether this pass's kernel has several roots, and whether fitting
+        #: a root's counts alone gave another count than fitting every
+        #: root's together would (``MetalRetry``, ``after_device_codegen``).
+        self.several_roots = False
+        self.roots_apart_differ = False
         self._uniform_extent: int | None = None
         #: Whether this pass may elide masks per axis (``pre_codegen``).
         self._per_axis_masks = False
@@ -848,17 +921,27 @@ class MetalBackend(Backend):
 
     def reserved_device_names(self) -> frozenset[str]:
         # The phase helpers' namespace, the helpers a kernel body calls by
-        # name, Metal's scalar and vector type names and the other words the
-        # MSL spells unqualified: an argument or local of such a name reaches
-        # the kernel renamed, so it can't hide them.
+        # name, the kernel's thread-position parameters, Metal's scalar and
+        # vector type names and the other words the MSL spells unqualified:
+        # an argument or local of such a name reaches the kernel renamed, so
+        # it can't hide them.
+        from .fragment_mma import LANE
         from .lane_vectors import VECTOR_ALIGNED
         from .lane_vectors import VECTOR_LOADS
         from .lane_vectors import VECTOR_STORE
         from .mpp_matmul import ROUND
+        from .mpp_registers import LANE as REGISTER_LANE
+        from .operand_elements import SIMDGROUP
 
         return frozenset(
             {
                 PHASE_NAMESPACE,
+                "tgid",
+                "tid",
+                LANE,
+                REGISTER_LANE,
+                SIMDGROUP,
+                FLAT_TID,
                 BF16_CAST,
                 BF16_TRUNC,
                 MASKED_LOAD,
@@ -1260,6 +1343,7 @@ class MetalBackend(Backend):
         from .fragment_mma import whole_k
         from .free_arange import free_arange_blocks
         from .mpp_matmul import has_matmuls
+        from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
         from .operand_elements import split_refusal
         from .search_surface import FragmentNumStagesSpec
@@ -1336,6 +1420,13 @@ class MetalBackend(Backend):
             and len(mpp.by_matmul) == len(config_spec.matmul_facts)
             and not any(
                 op.staged for g in mpp.by_matmul.values() for op in (g.lhs, g.rhs)
+            ),
+            nibble_matmuls=()
+            if mpp is None
+            else tuple(
+                (g.m_block, g.n_block, g.k_block)
+                for g in mpp.by_matmul.values()
+                if nibble_stageable(g)
             ),
         )
         reductions = any(
@@ -1716,6 +1807,7 @@ class MetalBackend(Backend):
         from .literal_dims import reject_literal_dims
         from .mpp_matmul import MppPlan
         from .mpp_matmul import metal_unsupported
+        from .mpp_matmul import nibble_stageable
         from .mpp_matmul import plan_mpp_matmuls
         from .mpp_registers import REGISTER_LOWERING
         from .mpp_registers import register_split
@@ -1734,6 +1826,8 @@ class MetalBackend(Backend):
         from .search_surface import metal_fragment_share
         from .search_surface import metal_fragment_stage
         from .search_surface import metal_matmul
+        from .search_surface import metal_mpp_stage_buffers
+        from .search_surface import metal_mpp_stage_nibbles
         from .search_surface import mpp_one_simdgroup
         from .ticketed_phases import add_phase_state
         from .ticketed_phases import is_phased_launch
@@ -1780,6 +1874,18 @@ class MetalBackend(Backend):
                 else None,
             )
             self.mpp_plan_refused = False
+            if (
+                metal_mpp_stage_nibbles(config)
+                and metal_matmul(config) == "mpp"
+                and self.mpp_plan.by_matmul
+            ):
+                if not any(nibble_stageable(g) for g in self.mpp_plan.groups()):
+                    raise metal_unsupported(
+                        "metal_mpp_stage_nibbles: no MPP matmul reads the 4-bit "
+                        "view of signed codes beside an int8 operand"
+                    )
+                self.mpp_plan.stage_nibbles = metal_mpp_stage_nibbles(config)
+                self.mpp_plan.stage_buffers = metal_mpp_stage_buffers(config)
             # The device matters: render_msl generates MSL from CPU tensors
             # without compiling it, where MPP's headers are never needed and
             # the MPS version query is unavailable.
@@ -1973,6 +2079,20 @@ class MetalBackend(Backend):
                     if other in params and frozenset((target, other)) not in disjoint:
                         add_alias_check(checks, target, other, strict=True)
             return
+        # Roots whose automatic counts were each fitted alone can launch more
+        # threads together, on different axes, than the budget the kernel
+        # had when they were counted together: generated again so
+        # (``RootsOverLaunch``).
+        if (
+            self.roots_apart_differ
+            and not self.joint_roots
+            and math.prod(launch) > self._thread_budget
+        ):
+            raise RootsOverLaunch(
+                f"roots laid out in {self._root_dims} threads share a "
+                f"{list(launch)} launch, more than the {self._thread_budget} "
+                "threads they were fitted to"
+            )
         # Each root fits a threadgroup, but their per-axis maximum need not:
         # refuse here rather than when Metal builds the pipeline.  A phased
         # launch that lays each root out anew fits (``relayout_roots``).
@@ -2536,6 +2656,7 @@ class MetalBackend(Backend):
         from ..device_function import DeviceFunction
         from .free_arange import check_free_arange_launch
         from .mpp_matmul import check_mpp_launch
+        from .search_surface import metal_flat_threadgroup
 
         if CompileEnvironment.current().settings.fast_math:
             # MSL emission takes the setting's max, min and folds.
@@ -2545,6 +2666,17 @@ class MetalBackend(Backend):
         if not CompileEnvironment.current().settings.fp_contraction:
             DeviceFunction.current().codegen.ensure_module_statements(
                 f"{NO_FP_CONTRACTION_GLOBAL} = True"
+            )
+        # Static shapes only: a kernel compiled with dynamic ones runs one
+        # shader at many sizes (an export's included), whose spans the
+        # shader's render can't bound (``metal_jit._spans_fit``).
+        env = CompileEnvironment.current()
+        if (
+            env.settings.static_shapes
+            and torch.iinfo(env.index_dtype).max <= torch.iinfo(torch.int32).max
+        ):
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{INDEX_32_GLOBAL} = True"
             )
         dims = self._launch_dims()
         if self._uniform_rule() and self._uniform_extent is not None:
@@ -2561,6 +2693,21 @@ class MetalBackend(Backend):
         check_free_arange_launch(self.free_arange_plan, self._tid_axes, dims)
         simdgroups = 1
         if self.mpp_plan is not None:
+            if (
+                self.several_roots
+                and self.roots_apart_differ
+                and not self.joint_roots
+                and any(
+                    t != math.prod(dims) for t in self.mpp_plan.register_groups.values()
+                )
+            ):
+                # A register run's threads come from the dispatcher's axes,
+                # which lay a root's sibling device loops out one after
+                # another where the body puts them on one axis.
+                raise RootsOverLaunch(
+                    f"register runs planned for {self.mpp_plan.register_groups} "
+                    f"threads in a {list(dims)} launch"
+                )
             check_mpp_launch(self.mpp_plan, dims)
             simdgroups = self.mpp_plan.split * self.mpp_plan.row_split
             if self.mpp_plan.fragment is None and (
@@ -2576,7 +2723,15 @@ class MetalBackend(Backend):
         # The SIMD groups that split fragment or register runs' K loops, or
         # fragment grid rows, each run the tiles' threads: the launch stacks
         # them along z.
-        return [f"_block_dims=({dims[0]}, {dims[1]}, {dims[2] * simdgroups})"]
+        block = (dims[0], dims[1], dims[2] * simdgroups)
+        if metal_flat_threadgroup(config.config) and block[1:] != (1, 1):
+            # The layout's threads dispatched as one row (search_surface's
+            # METAL_FLAT_THREADGROUP), which MSL emission lays out again.
+            return [
+                f"_block_dims={(math.prod(block), 1, 1)!r}",
+                f"_thread_layout={block!r}",
+            ]
+        return [f"_block_dims={block!r}"]
 
     def build_launcher_args(
         self,
@@ -2631,6 +2786,10 @@ class MetalBackend(Backend):
         )
         self._thread_budget = threadgroup_budget(config)
         self._num_warps = int(config.num_warps)
+        self._planned_blocks = list(block_ids)
+        from ..host_function import HostFunction
+
+        self.several_roots = len(HostFunction.current().device_ir.root_ids) > 1
         self._fragment_tiles = fragment_tiles(
             CompileEnvironment.current().config_spec, config
         )
@@ -2722,6 +2881,51 @@ class MetalBackend(Backend):
         from ...runtime.config import Config
 
         return Config.from_dict({**config.config, "num_threads": num_threads})
+
+    def loop_axes_above(
+        self, every_root: int, per_root: Callable[[], int | None]
+    ) -> int:
+        """Each root's branch lays its loops out after its own grid and the
+        tile loops around them (``TileStrategyDispatch._root_branches``), so
+        the axes of the roots that run the loop count, unless they disagree
+        or a pass whose roots, planned apart, failed asks for every root's
+        grid axes (``joint_roots``)."""
+        if self.joint_roots:
+            return every_root
+        count = per_root()
+        if count is None:
+            return every_root
+        self.roots_apart_differ |= count != every_root
+        return count
+
+    def tile_loop_thread_count(
+        self, fn: DeviceFunction, config: Config, inactive_grid_block_ids: set[int]
+    ) -> int:
+        """The base backend's product of every active loop block's threads,
+        taken within each root that runs the loop being planned: a kernel's
+        roots lay out their own threads (:func:`root_loop_blocks`), so the
+        count is the most that one of those roots' tiles ask for.  Every
+        root counts together after a pass whose roots launched too many
+        threads together (``joint_roots``)."""
+        from ..backend import _active_loop_block_ids
+        from ..host_function import HostFunction
+        from ..per_thread_planning import MAX_THREADS_PER_BLOCK
+
+        device_ir = HostFunction.current().device_ir
+        roots = holding_roots(device_ir, self._planned_blocks)
+        joint = super().tile_loop_thread_count(fn, config, inactive_grid_block_ids)
+        if len(device_ir.root_ids) <= 1 or self.joint_roots or not roots:
+            return joint
+        active = _active_loop_block_ids(fn)
+        apart = max(tile_threads(config, active & own) for own in roots)
+        # The planner reads only which side of its limit the count lies on,
+        # and only to send a device loop's automatic counts to one thread:
+        # a root's grid keeps them either way.
+        grid_ids = {b for ids in device_ir.grid_block_ids for b in ids}
+        limit = MAX_THREADS_PER_BLOCK
+        if any(b not in grid_ids for b in self._planned_blocks):
+            self.roots_apart_differ |= (apart > limit) != (joint > limit)
+        return apart
 
     def _config_with_divisible_thread_counts(self, config: Config) -> Config:
         """Round each explicit ``num_threads`` down to a divisor of its block
@@ -2886,10 +3090,14 @@ class MetalBackend(Backend):
         num_threads: list[int],
         budget: int,
     ) -> bool:
-        """When the kernel's loop blocks together pass ``budget``, shrink this
-        device loop's auto tiles to the largest divisor that fits; lanes walk
-        the rest.  A tile reduced after its loop needs one element per thread
-        or one thread (``MetalBlockReductionStrategy``), so it goes to one."""
+        """When the loop blocks of a root that runs this device loop together
+        pass ``budget``, shrink the loop's auto tiles to the largest divisor
+        that fits the root that asks for the most; lanes walk the rest.
+        Another root's tiles don't count, as roots lay out their own threads
+        (:func:`root_loops`), unless a pass whose roots, planned apart,
+        failed asks for it (``joint_roots``).  A tile reduced
+        after its loop needs one element per thread or one thread
+        (``MetalBlockReductionStrategy``), so it goes to one."""
         from ..backend import _active_loop_block_ids
         from ..compile_environment import CompileEnvironment
         from ..host_function import HostFunction
@@ -2897,21 +3105,34 @@ class MetalBackend(Backend):
         env = CompileEnvironment.current()
         spec = env.config_spec.num_threads
         tunable = set(spec.valid_block_ids())
-        total = 1
-        for block_id in _active_loop_block_ids(fn):
+        device_ir = HostFunction.current().device_ir
+        active = _active_loop_block_ids(fn)
+        roots = holding_roots(device_ir, block_ids)
+        if len(device_ir.root_ids) <= 1 or self.joint_roots or not roots:
+            roots = [active]
+        else:
+            roots.append(active)
+
+        def requested(block_id: int) -> int:
             info = env.block_sizes[block_id]
             size = info.from_config(config)
             if info.reduction or not isinstance(size, int):
-                continue
+                return 1
             threads = (
                 num_threads[spec.block_id_to_index(block_id)]
                 if block_id in tunable
                 else 0
             )
-            total *= threads if threads > 0 else size
-        if total <= budget:
+            return threads if threads > 0 else size
+
+        totals = [math.prod(map(requested, active & own)) for own in roots]
+        # With several entries the last counts every root's tiles together,
+        # as a pass fitting them jointly would; the others are the roots
+        # that run the loop, each alone, the most of which this pass fits.
+        joint = totals.pop() if len(totals) > 1 else None
+        total = max(totals)
+        if total <= budget and (joint is None or joint <= budget):
             return False
-        device_ir = HostFunction.current().device_ir
         grid_ids = {b for ids in device_ir.grid_block_ids for b in ids}
         after_loop = blocks_reduced_after_loop(device_ir)
         serial: list[tuple[int, int]] = []
@@ -2926,18 +3147,19 @@ class MetalBackend(Backend):
         # The tile pass may already have given a block fewer threads than its
         # size; that count is its share of ``total``.
         current = [num_threads[spec.block_id_to_index(b)] or size for b, size in serial]
-        chosen, total = serialize_auto_threads(
-            [size for _, size in serial],
-            current,
-            range(len(serial)),
-            total,
-            budget,
-            to_one={i for i, (b, _) in enumerate(serial) if b in after_loop},
-        )
-        changed = False
-        for (block_id, _), was, count in zip(serial, current, chosen, strict=True):
-            if count != was:
-                changed |= self._record_thread_count(env, num_threads, block_id, count)
+
+        def fit(asked: int) -> tuple[list[int], int]:
+            if asked <= budget:
+                return current, asked
+            return serialize_auto_threads(
+                [size for _, size in serial],
+                current,
+                range(len(serial)),
+                asked,
+                budget,
+                to_one={i for i, (b, _) in enumerate(serial) if b in after_loop},
+            )
+
         literal = math.prod(
             size
             for block_id in block_ids
@@ -2945,8 +3167,25 @@ class MetalBackend(Backend):
             and block_id not in grid_ids
             and isinstance(size := env.block_sizes[block_id].from_config(config), int)
         )
-        if total > budget and literal > 1:
-            self._literal_tile_limit = max(1, budget // max(1, total // literal))
+
+        def literal_limit(fitted: int) -> int | None:
+            if fitted > budget and literal > 1:
+                return max(1, budget // max(1, fitted // literal))
+            return None
+
+        chosen, total = fit(total)
+        limit = literal_limit(total)
+        if joint is not None:
+            joint_chosen, joint_total = fit(joint)
+            self.roots_apart_differ |= (
+                joint_chosen != chosen or literal_limit(joint_total) != limit
+            )
+        changed = False
+        for (block_id, _), was, count in zip(serial, current, chosen, strict=True):
+            if count != was:
+                changed |= self._record_thread_count(env, num_threads, block_id, count)
+        if limit is not None:
+            self._literal_tile_limit = limit
         return changed
 
     def _config_with_auto_threads_shrunk(

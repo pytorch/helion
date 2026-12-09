@@ -290,7 +290,7 @@ class Refusal:
 
 
 HOIST_STRICT = "aux_fragment_hoist=True requires an exact-shape auxiliary operand"
-EXACT_AUX_STRICT = "requires an exact-shape rank-2 auxiliary operand"
+EXACT_AUX_STRICT = "requires an exact-shape auxiliary operand"
 
 CORPUS: list[Refusal] = [
     # ``validate_strategy_invariants``: tcgen05_cluster_n=2 without cluster_m=2

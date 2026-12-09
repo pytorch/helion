@@ -198,7 +198,7 @@ class HandlerOpOverrides:
         ``ops.div_rn`` (``GenerateASTFromInductor.div_rn``)."""
         return None
 
-    def integer_shift(
+    def integer_binary(
         self, handler: GenerateASTFromInductor, name: str, x: object, y: object
     ) -> str | None:
         return None
@@ -793,6 +793,12 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def device_code_in_strings(self) -> bool:
+        """Whether the generated module holds device code as the text of a
+        string (Metal's MSL), where the names it reads are no Python names."""
+        return False
+
+    @property
     def compiler_pipelines_ranges(self) -> bool:
         """Whether the compiler software-pipelines ``tl.range`` loops by their
         ``num_stages`` (Triton's), issuing an iteration's loads ahead of the
@@ -1275,6 +1281,22 @@ class Backend(abc.ABC):
     def supports_lane_loop_reductions(self) -> bool:
         """Whether reductions may be carried by a tile strategy's lane loop."""
         return False
+
+    def numeric_pointwise_operand(
+        self,
+        value: ast.AST,
+        operand: torch.dtype,
+        op: object,
+        device_function: DeviceFunction,
+    ) -> ast.AST:
+        """The scalar tensor value consumed by a pointwise operator."""
+        return value
+
+    def numeric_reduction_operand(
+        self, name: str, dtype: torch.dtype, device_function: DeviceFunction
+    ) -> str:
+        """Materialize the numeric value consumed by a reduction."""
+        return name
 
     def validate_reduction_input(self, block_index: int, value: torch.Tensor) -> None:
         """Validate a value before lowering its reduction."""
@@ -2544,6 +2566,17 @@ class Backend(abc.ABC):
         asked when :meth:`constexpr_live_graph_ids` returned graphs, which the
         base backend never does."""
         return frozenset()
+
+    def loop_axes_above(
+        self, every_root: int, per_root: Callable[[], int | None]
+    ) -> int:
+        """The thread axes the per-thread planner counts above a device loop
+        that no tile path holds: ``every_root``, every root's grid axes, by
+        default.  A backend that lays each root's loops out after its own
+        grid and the tile loops around them there may take ``per_root``,
+        those axes in the roots that run the loop when they agree (None
+        when they don't)."""
+        return every_root
 
     def shares_sibling_thread_axes(self) -> bool:
         """Whether sibling tile loops and mutually exclusive pid branches share

@@ -49,6 +49,10 @@ class CodegenInterface(ABC):
         """Generate a temporary variable name."""
         return self.device_function.unique_name(prefix, dce=dce)
 
+    def lift_pointwise(self, expr: ast.AST) -> ast.Name:
+        """Name a pure scalar expression emitted by the pointwise handler."""
+        return self.lift(expr)
+
     def lift(self, expr: ast.AST, *, dce: bool = False, prefix: str = "v") -> ast.Name:
         """Lift an expression to a temporary variable if needed."""
         if isinstance(expr, ast.Name):

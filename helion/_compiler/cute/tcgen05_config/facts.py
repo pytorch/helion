@@ -18,6 +18,7 @@ from typing import cast
 
 import torch
 
+from ....autotuner.config_fragment import BlockSizeFragment
 from ....exc import InvalidConfig
 from ....runtime.config import Config
 from ..cute_warp_mma_gemm import WARP_MMA_GROUPED_MAX_GROUPS
@@ -116,7 +117,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
 
-    from ....autotuner.config_fragment import BlockSizeFragment
     from ....runtime.config import PidTypeLiteral
     from ...compile_environment import CompileEnvironment
     from ...device_ir import GraphInfo
@@ -192,15 +192,41 @@ def register_mma_analysis(
     has_leading_passthrough: bool,
     explicit_epi_tile_compatible: bool,
     leading_work_multiplier: int = 1,
+    fixed_block_sizes: tuple[int | None, int | None, int | None] = (None, None, None),
 ) -> None:
     """Record semantic axes from the structurally accepted MMA candidate."""
     assert state.matmul_block_ids is None, "tcgen05 MMA analysis registered twice"
     state.matmul_block_ids = (m_block_id, n_block_id, k_block_id)
     state.matmul_compile_time_static_extents = compile_time_static_extents
+    state.matmul_fixed_block_sizes = fixed_block_sizes
     state.matmul_input_dtype = input_dtype
     state.matmul_has_leading_passthrough = has_leading_passthrough
     state.matmul_leading_work_multiplier = max(1, leading_work_multiplier)
     state.matmul_explicit_epi_tile_compatible = explicit_epi_tile_compatible
+
+
+def _matmul_axis_specs(
+    state: CuteTcgen05Config,
+) -> (
+    tuple[
+        tuple[int | None, int | None],
+        tuple[int | None, int | None],
+        tuple[int | None, int | None],
+    ]
+    | None
+):
+    """Per-axis ``(config_block_index, fixed_size)`` for ``(m, n, k)``."""
+    if state.matmul_block_ids is None:
+        return None
+    specs: list[tuple[int | None, int | None]] = []
+    for block_id, fixed in zip(
+        state.matmul_block_ids, state.matmul_fixed_block_sizes, strict=True
+    ):
+        index = _config_block_index(state, block_id)
+        if index is None and fixed is None:
+            return None
+        specs.append((index, fixed))
+    return specs[0], specs[1], specs[2]
 
 
 def _matmul_block_indices(state: CuteTcgen05Config) -> tuple[int, int, int] | None:
@@ -614,7 +640,11 @@ def materialized_operand_pdl_supported(
 
 
 def _matmul_config_view(
-    state: CuteTcgen05Config, config: dict[str, object], *, region: int | None = None
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    region: int | None = None,
+    writable: bool = False,
 ) -> tuple[list[object], int, int, int] | None:
     """``(block_sizes, m, n, k indices)`` of the GEMM ``config`` tiles.
 
@@ -622,8 +652,17 @@ def _matmul_config_view(
     ``region`` -- that GEMM launch of a materialized chain
     (``materialized_matmul_block_ids``), whose epilogue knobs are judged
     per launch (``chain_launches``).
+
+    When ``writable=False`` (the default, for read-only callers), axes pinned
+    by ``block_size=`` (``matmul_fixed_block_sizes``) are appended to a shallow
+    copy of ``block_sizes`` so callers read ``(bm, bn, bk)`` uniformly without
+    mutating ``config['block_sizes']``. Callers that write back through the
+    returned list pass ``writable=True`` and receive ``None`` if any matmul
+    axis is fixed.
     """
     block_sizes = config.get("block_sizes")
+    if not isinstance(block_sizes, list):
+        return None
     indices: tuple[int, int, int] | None
     if region is not None:
         if region >= len(state.materialized_matmul_block_ids):
@@ -637,7 +676,25 @@ def _matmul_config_view(
         indices = cast("tuple[int, int, int]", region_indices)
     else:
         indices = _matmul_block_indices(state)
-    if not isinstance(block_sizes, list) or indices is None:
+        if indices is None:
+            if writable:
+                return None
+            specs = _matmul_axis_specs(state)
+            if specs is None:
+                return None
+            view_blocks: list[object] = list(block_sizes)
+            resolved: list[int] = []
+            for index, fixed in specs:
+                if index is not None:
+                    if index >= len(block_sizes):
+                        return None
+                    resolved.append(index)
+                else:
+                    assert fixed is not None
+                    resolved.append(len(view_blocks))
+                    view_blocks.append(fixed)
+            return view_blocks, resolved[0], resolved[1], resolved[2]
+    if indices is None:
         return None
     m_index, n_index, k_index = indices
     if max(indices) >= len(block_sizes):
@@ -649,14 +706,23 @@ def _matmul_config_tiles(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> tuple[object, object, object] | None:
     """``(bm, bn, bk)`` of ``config``, read at the matmul's block indices
-    (``_matmul_config_view``).  A spec without the MMA analysis's block
-    ids (one normalizing a saved config by itself) reads the leading three
-    block sizes as the canonical ``[M, N, K]`` triple."""
-    view = _matmul_config_view(state, config)
-    if view is not None:
-        block_sizes, m_index, n_index, k_index = view
-        return block_sizes[m_index], block_sizes[n_index], block_sizes[k_index]
+    (or from ``matmul_fixed_block_sizes`` for axes pinned by ``block_size=``).
+    A spec without the MMA analysis's block ids (one normalizing a saved config
+    by itself) reads the leading three block sizes as the canonical ``[M, N, K]``
+    triple."""
     block_sizes = config.get("block_sizes")
+    specs = _matmul_axis_specs(state)
+    if specs is not None and isinstance(block_sizes, list):
+        tiles: list[object] = []
+        for index, fixed in specs:
+            if index is not None:
+                if index >= len(block_sizes):
+                    return None
+                tiles.append(block_sizes[index])
+            else:
+                assert fixed is not None
+                tiles.append(fixed)
+        return tiles[0], tiles[1], tiles[2]
     if (
         state.matmul_block_ids is None
         and isinstance(block_sizes, list)
@@ -699,7 +765,7 @@ def region_has_ring_aux(state: CuteTcgen05Config, region: int) -> bool:
     """Whether GEMM launch ``region``'s epilogue reads an operand a staged
     aux ring (``tma``, ``epi_tma``) carries: an exact-shape one other
     than a boolean mask, which stays on the direct read
-    (``stages_through_smem_ring``); False without the single-output
+    (``stages_through_epi_tma_ring``); False without the single-output
     allocation proof that records it."""
     facts = _region_output_facts(state, region)
     return facts is not None and bool(facts.ring_aux_itemsizes)
@@ -708,7 +774,7 @@ def region_has_ring_aux(state: CuteTcgen05Config, region: int) -> bool:
 def exact_aux_mask_only(state: CuteTcgen05Config) -> bool:
     """Whether the kernel's exact-shape operands are all boolean masks,
     which no staged aux ring (``tma``, ``epi_tma``) carries: a mask stays
-    on the direct read (``stages_through_smem_ring``), so codegen would
+    on the direct read (``stages_through_epi_tma_ring``), so codegen would
     find nothing to stage. The single-output allocation proof answers,
     else the row-vector store facts (computed for every analyzed store, a
     second output's too). False without facts, and without exact-shape
@@ -880,19 +946,24 @@ def _launch_pipeline_facts(
 def _matmul_block_fragments(
     state: CuteTcgen05Config,
 ) -> tuple[BlockSizeFragment, BlockSizeFragment, BlockSizeFragment] | None:
-    indices = _matmul_block_indices(state)
-    if indices is None:
+    specs = _matmul_axis_specs(state)
+    if specs is None:
         return None
-    return cast(
-        "tuple[BlockSizeFragment, BlockSizeFragment, BlockSizeFragment]",
-        tuple(
-            cast(
-                "BlockSizeFragment",
-                state.config_spec.block_sizes[index]._fragment(state.config_spec),
+    fragments: list[BlockSizeFragment] = []
+    for index, fixed in specs:
+        if index is not None:
+            fragments.append(
+                cast(
+                    "BlockSizeFragment",
+                    state.config_spec.block_sizes[index]._fragment(state.config_spec),
+                )
             )
-            for index in indices
-        ),
-    )
+        else:
+            assert fixed is not None
+            fragments.append(
+                BlockSizeFragment(low=fixed, high=fixed, default_val=fixed)
+            )
+    return fragments[0], fragments[1], fragments[2]
 
 
 def small_n_persistent_zero_fill_tile(state: CuteTcgen05Config) -> bool:
@@ -937,8 +1008,8 @@ def narrow_n_pair_gemm(state: CuteTcgen05Config) -> bool:
 def _matmul_seed_block_sizes(
     state: CuteTcgen05Config, *, bm: int, bn: int, bk: int
 ) -> list[int] | None:
-    indices = _matmul_block_indices(state)
-    if indices is None:
+    specs = _matmul_axis_specs(state)
+    if specs is None:
         return None
     block_sizes = [
         cast(
@@ -947,10 +1018,11 @@ def _matmul_seed_block_sizes(
         ).default()
         for spec in state.config_spec.block_sizes
     ]
-    m_index, n_index, k_index = indices
-    block_sizes[m_index] = bm
-    block_sizes[n_index] = bn
-    block_sizes[k_index] = bk
+    for requested, (index, fixed) in zip((bm, bn, bk), specs, strict=True):
+        if index is not None:
+            block_sizes[index] = requested
+        elif fixed != requested:
+            return None
     return block_sizes
 
 
@@ -960,8 +1032,8 @@ def _direct_entry_k_block_index(state: CuteTcgen05Config) -> int | None:
         torch.float16,
     ):
         return None
-    indices = _matmul_block_indices(state)
-    return indices[2] if indices is not None else None
+    specs = _matmul_axis_specs(state)
+    return specs[2][0] if specs is not None else None
 
 
 def _matmul_search_bounds(
@@ -973,7 +1045,13 @@ def _matmul_search_bounds(
     if axes is None or fragments is None:
         return None
     bounds = []
-    for axis, fragment in zip(axes, fragments, strict=True):
+    for axis, fixed, fragment in zip(
+        axes, state.matmul_fixed_block_sizes, fragments, strict=True
+    ):
+        if _config_block_index(state, axis) is None:
+            assert fixed is not None
+            bounds.append((fixed, fixed))
+            continue
         spec = state.config_spec.block_sizes.block_id_lookup(axis)
         if spec.bounded_by_block_id is not None:
             return None
@@ -1097,6 +1175,7 @@ def _dense_aligned_n_plan(
         sm_count=state.device_sm_count,
         batched_partial_tiles=False if swapped else state.flat_edge_tma,
         smem_facts=None if swapped else state.pipeline_smem_facts,
+        rowvec_facts=rowvec_facts,
         row_stage_itemsizes=(
             ()
             if rowvec_facts is None
@@ -1441,14 +1520,13 @@ def region_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
 def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
     """Whether the aligned-N plan (``dense_aligned_n_plan``) takes the M-paired
     tile (``block_m=512``) at all: ``cute_mma``'s M-paired envelope, whole
-    512-row M tiles of a plain 2-D GEMM (the plan checks the 16-bit operands,
-    the plain epilogue and both accumulator stages). An explicit config is
-    valid wherever the envelope holds; which grids the search samples and
+    512-row M tiles of a 2-D 16-bit GEMM (plain or fused epilogue; the plan
+    checks the 16-bit operands and both accumulator stages). An explicit config
+    is valid wherever the envelope holds; which grids the search samples and
     seeds it on is ``_dense_aligned_n_m_paired``'s."""
     facts = state.dense_gemm_facts
     return (
         facts is not None
-        and not state.aux_kernel_detected
         and not state.matmul_has_leading_passthrough
         and facts.shape[0] % (2 * TCGEN05_TWO_CTA_BLOCK_M) == 0
     )
@@ -1657,7 +1735,8 @@ def _one_cta_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
         or not state.search_enabled
         or not dense_aligned_n_sixteen_bit(dense.input_dtype)
         or dense.output_dtype not in (torch.float16, torch.bfloat16)
-        or not dense.plain_epilogue
+        or dense.has_2d_aux
+        or dense.output_count > 1
         or not dense.rhs_k_major
         # (``one_cta_aligned_n_plan``: rank-2 GEMMs only)
         or dense.batch is not None
@@ -1872,25 +1951,43 @@ def _dense_aligned_n_proved_plans(
     if pid is None:
         return
     # The 16-bit pair's short-K families want the deep 64-wide ring with
-    # both accumulators: one seed per width.
+    # both accumulators: one seed per width (plus an ``epi_tma`` twin when
+    # exact-shape 2-D auxiliary operands can be bulk-staged in SMEM).
+    aux_modes: tuple[str, ...] = (TCGEN05_AUX_LOAD_MODE_SIMT,)
+    if (
+        sixteen_bit
+        and not facts.plain_epilogue
+        and block_m in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
+        and state.exact_aux_tma_provable
+        and state.pipeline_smem_facts is not None
+        and bool(state.pipeline_smem_facts.ring_aux_itemsizes)
+    ):
+        aux_modes = (TCGEN05_AUX_LOAD_MODE_SIMT, TCGEN05_AUX_LOAD_MODE_EPI_TMA)
     for bk in (DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,) if sixteen_bit else (64, 128):
         for acc_stages in (2,) if sixteen_bit else (2, 1):
-            values: dict[str, Any] = {
-                **_dense_aligned_n_surface(state, acc_stages=acc_stages),
-                TILE_N_KEY: width,
-                "block_sizes": _matmul_seed_block_sizes(
-                    state, bm=block_m, bn=carrier_n(width), bk=bk
-                ),
-                "pid_type": pid,
-                "tcgen05_c_stages": c_stages,
-            }
-            if facts.batch is not None:
-                # A matrix's tiles run together, sharing its narrow
-                # operand's slab in L2 (``batched_pair_tile_wave_cost``).
-                values[TCGEN05_BATCH_RASTER_CONFIG_KEY] = TCGEN05_BATCH_RASTER_SLOWEST
-            plan = _dense_aligned_n_plan(state, values)
-            if plan is not None:
-                yield values, plan
+            for aux_mode in aux_modes:
+                values: dict[str, Any] = {
+                    **_dense_aligned_n_surface(state, acc_stages=acc_stages),
+                    TILE_N_KEY: width,
+                    "block_sizes": _matmul_seed_block_sizes(
+                        state, bm=block_m, bn=carrier_n(width), bk=bk
+                    ),
+                    "pid_type": pid,
+                    "tcgen05_c_stages": c_stages,
+                }
+                if aux_mode != TCGEN05_AUX_LOAD_MODE_SIMT:
+                    values[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = aux_mode
+                if facts.output_count > 1:
+                    values["tcgen05_epilogue_fanout"] = "shared"
+                if facts.batch is not None:
+                    # A matrix's tiles run together, sharing its narrow
+                    # operand's slab in L2 (``batched_pair_tile_wave_cost``).
+                    values[TCGEN05_BATCH_RASTER_CONFIG_KEY] = (
+                        TCGEN05_BATCH_RASTER_SLOWEST
+                    )
+                plan = _dense_aligned_n_plan(state, values)
+                if plan is not None:
+                    yield values, plan
 
 
 def merged_root_edges_uniform(
@@ -2204,18 +2301,19 @@ def register_swapped_dense_gemm_facts(
     graphs: Sequence[GraphInfo],
 ) -> None:
     """Register the optional ``tcgen05_swap_ab=True`` dense-GEMM facts when
-    ``gemm`` is an unbatched plain or single-rowvec-bias rank-2 16-bit GEMM
-    with K-major A and either N-major or K-major B whose transposed orientation
-    beats the as-written pair-tile wave model (or unlocks a 1-wave M-paired
-    ``512xN`` 4x1 cluster).
+    ``gemm`` is an unbatched plain or pointwise/single-rowvec-aux rank-2 16-bit
+    GEMM with K-major A and either N-major or K-major B whose transposed
+    orientation beats the as-written pair-tile wave model (or unlocks a 1-wave
+    M-paired ``512xN`` 4x1 cluster).
 
     Always resets prior state first so repeated fact registration cannot retain
     stale swapped facts."""
     from ..cute_mma import _tcgen05_swap_ab_pair_admissible
     from ..dense_gemm import DenseGemmFacts
-    from ..dense_gemm import is_single_rowvec_bias_epilogue
+    from ..dense_gemm import is_swapped_pointwise_or_rowvec_epilogue
 
-    state.swap_ab_option_node = None
+    if not state.dense_swap_ab_eligible:
+        state.swap_ab_option_node = None
     state.swapped_dense_gemm_facts = None
     state._swapped_dense_aligned_n_widths_cache = None
     dense = state.dense_gemm_facts
@@ -2233,7 +2331,7 @@ def register_swapped_dense_gemm_facts(
         return
     is_swapped_colvec_bias = (
         not dense.plain_epilogue
-        and is_single_rowvec_bias_epilogue(gemm.chain, dense.shape)
+        and is_swapped_pointwise_or_rowvec_epilogue(gemm.chain, dense.shape)
     )
     if not (dense.plain_epilogue or is_swapped_colvec_bias):
         return
@@ -2266,6 +2364,7 @@ def register_swapped_dense_gemm_facts(
         plain_epilogue=dense.plain_epilogue,
         additive_aux=dense.additive_aux,
         swapped_colvec_bias=is_swapped_colvec_bias,
+        pointwise_steps=dense.pointwise_steps,
         rhs_k_major=True,
     )
 
@@ -2322,7 +2421,6 @@ def _swapped_dense_aligned_n_block_ms(state: CuteTcgen05Config) -> tuple[int, ..
             output_column_major=dense.output_column_major,
             plain_epilogue=dense.plain_epilogue,
             m_paired=_swapped_dense_aligned_n_m_paired(state),
-            swapped_colvec_bias=dense.swapped_colvec_bias,
         )
         if low <= bm <= high
     )
@@ -2516,18 +2614,27 @@ def project_dense_aligned_n_codegen(state: CuteTcgen05Config, config: Config) ->
     if plan is None:
         raise InvalidConfig("physical N projection lacks its typed dense plan")
     if state.render_region is None:
-        indices = _matmul_block_indices(state)
-        if indices is not None and config.get(SWAP_AB_KEY) is True:
-            mi, ni, ki = indices
-            indices = (ni, mi, ki)
+        specs = _matmul_axis_specs(state)
+        if specs is not None and config.get(SWAP_AB_KEY) is True:
+            specs = (specs[1], specs[0], specs[2])
     else:
         # (a GEMM launch of independent roots: its own block indices)
         view = _matmul_config_view(state, config.config, region=state.render_region)
-        indices = None if view is None else view[1:]
-    assert indices is not None
+        specs = (
+            None
+            if view is None
+            else ((view[1], None), (view[2], None), (view[3], None))
+        )
+    assert specs is not None
     blocks = list(config.block_sizes)
-    for index, value in zip(indices, plan.physical_tile, strict=True):
-        blocks[index] = value
+    for (index, fixed), value in zip(specs, plan.physical_tile, strict=True):
+        if index is not None:
+            blocks[index] = value
+        elif fixed != value:
+            raise InvalidConfig(
+                f"physical N projection tile {plan.physical_tile} conflicts with "
+                f"pinned block size {fixed}"
+            )
     return Config.from_dict(config.config | {"block_sizes": blocks})
 
 
@@ -2610,9 +2717,7 @@ def _config_is_two_cta_mma(
         return False
     if config.get(TCGEN05_CTA_GROUP_CONFIG_KEY, "auto") == "two":
         return True
-    if bm == TCGEN05_TWO_CTA_BLOCK_M or (
-        cluster_m == 4 and bm == 2 * TCGEN05_TWO_CTA_BLOCK_M
-    ):
+    if bm in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M):
         return True
     return (
         cluster_m == 2

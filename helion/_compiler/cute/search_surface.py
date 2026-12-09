@@ -764,8 +764,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     else:
         from .aux_tensor import analyze_tcgen05_matmul_store_chains
         from .cute_mma import _rank3_grouped_root_axes
+        from .cute_mma import _tcgen05_swap_ab_skinny_admissible
         from .cute_mma import analyze_cute_mma_node
         from .cute_mma import batched_ab_tma_provable
+        from .cute_mma import dual_b_base_aligned_provable
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
         from .cute_mma import tcgen05_member_major
         from .cute_mma import tcgen05_member_major_offered
@@ -918,15 +920,26 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 ),
                 lhs_source=candidate.operands.lhs.source_fake,
                 rhs_source=candidate.operands.rhs.source_fake,
+                rhs_is_grouped=(
+                    candidate.operands.rhs.rhs_is_grouped
+                    or candidate.operands.rhs.rhs_segment_group is not None
+                ),
                 operands_permuted=(
                     candidate.operands.lhs.source_to_logical_order is not None
                     or candidate.operands.rhs.source_to_logical_order is not None
+                ),
+                lhs_permuted=(
+                    candidate.operands.lhs.source_to_logical_order is not None
+                ),
+                rhs_permuted=(
+                    candidate.operands.rhs.source_to_logical_order is not None
                 ),
                 operand_casts=candidate in cast_candidates,
                 batched_ab_tma=(
                     candidate.operands.has_leading_passthrough
                     and batched_ab_tma_provable(env, candidate.operands)
                 ),
+                dual_b_count=2 if candidate.dual_b is not None else 1,
             )
 
         one_swap_group = (
@@ -972,6 +985,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         search_candidates = []
         planning_results = []
         for candidate, lhs, rhs, _node in mma_candidates:
+            if candidate.dual_b is not None and not dual_b_base_aligned_provable(
+                env,
+                candidate.dual_b,
+                lhs_tensor=candidate.operands.lhs.source_fake,
+                rhs0_tensor=candidate.operands.rhs.source_fake,
+            ):
+                continue
             planning_result = plan_candidate(candidate, lhs, rhs, flags)
             planning_results.append(planning_result)
             search_plan = planning_result.plan
@@ -1045,9 +1065,43 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             mma_node = next(
                 node for item, _lhs, _rhs, node in mma_candidates if item is candidate
             )
-            output_store_facts = _cute_tcgen05_output_store_facts(device_ir, mma_node)
+            dual_b = candidate.dual_b
+            is_dual_b = dual_b is not None
+            dual_b_has_preact = dual_b is not None and dual_b.has_preact
+            dual_b_preact_dtype_bytes = (
+                dual_b.interleaved_store.tensor.element_size()
+                if (dual_b is not None and dual_b.interleaved_store is not None)
+                else 0
+            )
+            dual_b_interleaved_only = (
+                dual_b is not None and dual_b.combined_store is None
+            )
+            output_store_facts = (
+                (
+                    dual_b.primary_output_tensor.element_size(),
+                    2 if (dual_b_has_preact and not dual_b_interleaved_only) else 1,
+                )
+                if dual_b is not None
+                else _cute_tcgen05_output_store_facts(device_ir, mma_node)
+            )
             config_spec._cute_tcgen05_config.fission_bundle = (
                 env_state.fission_plan is not None
+            )
+            dense_swap_ab_plain_kernel = (
+                len(mma_candidates) == 1
+                and not cast_candidates
+                and not config_spec.tcgen05.swap_ab_nodes
+                and env_state.fission_plan is None
+                and not device_ir.has_atomic_ops()
+                and not (
+                    config_spec.reduction_block_ids - {candidate.operands.k_block_id}
+                )
+                and _tcgen05_swap_ab_skinny_admissible(
+                    candidate, mma_node, device_ir.graphs
+                )
+            )
+            config_spec._cute_tcgen05_config.dual_b_allowed_stores = (
+                dual_b.all_stores if dual_b is not None else None
             )
             enable_cute_tcgen05_search(
                 lhs,
@@ -1065,11 +1119,20 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # The register-MMA family replaces the whole device
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
-                warp_mma_plain_kernel=gemm_body,
+                warp_mma_plain_kernel=gemm_body and not is_dual_b,
+                dense_swap_ab_plain_kernel=dense_swap_ab_plain_kernel and not is_dual_b,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
-                plain_epilogue=_cute_tcgen05_plain_epilogue(device_ir, mma_node),
-                radix_store=_cute_tcgen05_radix_store(device_ir, mma_node),
+                plain_epilogue=(
+                    False
+                    if is_dual_b
+                    else _cute_tcgen05_plain_epilogue(device_ir, mma_node)
+                ),
+                radix_store=(
+                    False
+                    if is_dual_b
+                    else _cute_tcgen05_radix_store(device_ir, mma_node)
+                ),
                 operands_tma_aligned=_cute_tcgen05_operands_tma_aligned(
                     device_ir, mma_node, candidate
                 ),
@@ -1077,7 +1140,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 member_b_k_major=candidate.operands.rhs.matrix_major == "col",
                 member_major=tcgen05_member_major(candidate),
                 member_major_offered=tcgen05_member_major_offered(candidate),
+                dual_b_count=2 if is_dual_b else 1,
+                dual_b_has_preact=dual_b_has_preact,
+                dual_b_preact_dtype_bytes=dual_b_preact_dtype_bytes,
+                dual_b_interleaved_only=dual_b_interleaved_only,
             )
+            if config_spec.tcgen05.dense_swap_ab_eligible:
+                config_spec.tcgen05.swap_ab_option_node = mma_node.name
             if (
                 # one GEMM, or the chains of one members loop
                 len(mma_candidates) == max(1, len(candidate.member_chains))

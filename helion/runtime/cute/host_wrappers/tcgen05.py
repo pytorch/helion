@@ -94,6 +94,7 @@ def append_epilogue_tma_wrapper(
     transposed: bool = False,
     bounded_output_shift: bool = False,
     extents: tuple[int, int] | None = None,
+    bool_storage: bool = False,
 ) -> None:
     assert len(kernel_args) == 2
     assert orientation in ("mn", "nm")
@@ -167,7 +168,11 @@ def append_epilogue_tma_wrapper(
         if swap_view
         else f"(arg{tensor_idx}_stride0, arg{tensor_idx}_stride1, 0)"
     )
-    gmem_pointer = f"arg{tensor_idx}.iterator"
+    gmem_pointer = (
+        f"cute.recast_ptr(arg{tensor_idx}.iterator, dtype=cutlass.Uint8)"
+        if bool_storage
+        else f"arg{tensor_idx}.iterator"
+    )
     if bounded_output_shift:
         if not rank3_mnl_tensor or column_major or ctx.descriptors is not None:
             raise exc.BackendUnsupported(
@@ -184,8 +189,13 @@ def append_epilogue_tma_wrapper(
             if worklist_nm_store
             else f"(arg{tensor_idx}_stride0, arg{tensor_idx}_stride1, arg{tensor_idx}_stride0)"
         )
+        base_ptr = (
+            f"cute.recast_ptr(arg{tensor_idx}.iterator, dtype=cutlass.Uint8)"
+            if bool_storage
+            else f"arg{tensor_idx}.iterator"
+        )
         gmem_pointer = (
-            f"(arg{tensor_idx}.iterator - cutlass.Int64(arg{tensor_idx}_shape0) "
+            f"({base_ptr} - cutlass.Int64(arg{tensor_idx}_shape0) "
             f"* cutlass.Int64(arg{tensor_idx}_stride0))"
         )
     if extents is not None and not worklist_nm_store and not bounded_output_shift:
@@ -245,6 +255,15 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     c_stage_count = ctx.plan_int("c_stage_count")
     output_dtype = str(plan["output_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
+    d_bool_storage = bool(plan.get("d_bool_storage"))
+    # PyTorch stores ``torch.bool`` as 1-byte values (0/1), whereas CuTe DSL
+    # treats ``cutlass.Boolean`` as 1-bit; recast the GMEM pointer to
+    # ``cutlass.Uint8`` so TMA stores write 1-byte entries matching PyTorch.
+    d_ptr_expr = (
+        f"cute.recast_ptr(arg{d_idx}.iterator, dtype=cutlass.Uint8)"
+        if d_bool_storage
+        else f"arg{d_idx}.iterator"
+    )
     d_tensor_name = None
     hier_layout = plan.get("d_hier_layout")
     if hier_layout is not None:
@@ -254,13 +273,40 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         hier_shape, hier_stride = cast("list[str]", hier_layout)
         d_tensor_name = f"{kernel_args[0]}_d_hier"
         ctx.body.append(
-            f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
             f"layout=cute.make_layout({hier_shape}, stride={hier_stride}))"
         )
+    elif bool(plan.get("d_interleaved_pair")):
+        # Interleaved pair destination: [M, I, 2] viewed as [M, 2*I], or
+        # batched [M, H, J, 2] (d_leading_passthrough) viewed as [M, 2*J, H].
+        if bool(plan.get("d_leading_passthrough")):
+            d_tensor_name = f"{kernel_args[0]}_d_pair_b"
+            ctx.body.append(
+                f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+                "layout=cute.make_layout("
+                f"(arg{d_idx}_shape0, arg{d_idx}_shape2 * 2, arg{d_idx}_shape1), "
+                f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride3, arg{d_idx}_stride1)))"
+            )
+        else:
+            d_tensor_name = f"{kernel_args[0]}_d_pair"
+            ctx.body.append(
+                f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+                f"layout=cute.make_layout((arg{d_idx}_shape0, arg{d_idx}_shape1 * 2), "
+                f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
+            )
     elif bool(plan.get("d_leading_passthrough")):
         d_tensor_name = f"{kernel_args[0]}_d_tma"
         if (d_extents := plan.get("d_extents")) is None:
-            ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, (1, 2, 0))
+            if d_bool_storage:
+                ctx.body.append(
+                    f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
+                    f"layout=cute.make_layout("
+                    f"(arg{d_idx}_shape1, arg{d_idx}_shape2, arg{d_idx}_shape0), "
+                    f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
+                    f"arg{d_idx}_stride0)))"
+                )
+            else:
+                ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, (1, 2, 0))
         else:
             # A batched destination larger than the GEMM: its (M, N, L) view
             # stops at the GEMM's (M, N), as a rank-2 one's does below. Keep
@@ -270,12 +316,29 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             rows_expr = _dynamic_size_one_extent(rows)
             cols_expr = _dynamic_size_one_extent(cols)
             ctx.body.append(
-                f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+                f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
                 f"layout=cute.make_layout(({rows_expr}, {cols_expr}, "
                 f"arg{d_idx}_shape0), "
                 f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
                 f"arg{d_idx}_stride0)))"
             )
+    elif (chunk_slot := plan.get("d_chunk_slot")) is not None:
+        # Chunk pre-activation destination [M, 2, I]: expose slot 0 or 1 as
+        # [M, I] with row stride arg_stride0 (2*I) and unit column stride.
+        slot_int = int(cast("int", chunk_slot))
+        assert slot_int in (0, 1)
+        d_tensor_name = f"{kernel_args[0]}_d_chunk_{slot_int}"
+        ptr_expr = (
+            f"arg{d_idx}.iterator"
+            if slot_int == 0
+            else f"arg{d_idx}.iterator + arg{d_idx}_stride1"
+        )
+        ctx.body.append(
+            f"    {d_tensor_name} = cute.make_tensor({ptr_expr}, "
+            "layout=cute.make_layout("
+            f"(arg{d_idx}_shape0, arg{d_idx}_shape2), "
+            f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
+        )
     elif (d_extents := plan.get("d_extents")) is not None:
         # A destination larger than the GEMM: the TensorMap clips the edge
         # tiles at the GEMM's (M, N), not at the destination's shape. Keep
@@ -286,9 +349,15 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         cols_expr = _dynamic_size_one_extent(cols)
         d_tensor_name = f"{kernel_args[0]}_d_view"
         ctx.body.append(
-            f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
             f"layout=cute.make_layout(({rows_expr}, {cols_expr}), "
             f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride1)))"
+        )
+    elif d_bool_storage and not bool(plan.get("rank3_mnl_tensor")):
+        d_tensor_name = f"{kernel_args[0]}_d_u8"
+        ctx.body.append(
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
+            f"layout=arg{d_idx}.layout)"
         )
     _refuse_layouts_off_their_tensor_maps(ctx)
     append_epilogue_tma_wrapper(
@@ -315,6 +384,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             if (d_extents := plan.get("d_extents")) is None
             else cast("tuple[int, int]", tuple(cast("list[int]", d_extents)))
         ),
+        bool_storage=d_bool_storage,
     )
 
 
@@ -327,6 +397,10 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     input_dtype = str(plan["input_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
     _refuse_layouts_off_their_tensor_maps(ctx)
+    c_tensor_name: str | None = None
+    if bool(plan.get("c_leading_passthrough")):
+        c_tensor_name = f"{kernel_args[0]}_c_tma"
+        ctx.append_permuted_cute_tensor_view(c_tensor_name, c_idx, (1, 2, 0))
     append_epilogue_tma_wrapper(
         ctx,
         tensor_idx=c_idx,
@@ -336,6 +410,7 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         dtype=input_dtype,
         kernel_args=kernel_args,
         copy_op="cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp()",
+        tensor_name=c_tensor_name,
         # The ring stages the kernel's epilogue subtile, which the
         # epilogue (output) dtype sizes; an operand of another dtype keeps
         # that subtile in its own element type. Without this a bf16
@@ -687,11 +762,23 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # (``cute_mma``'s ``tcgen05_cp_async_a``; no TensorMap can address it), so
     # the wrapper builds B's TMA atom only.
     a_cp_async = bool(plan.get("a_cp_async"))
-    # A members loop (``cute_mma._mma_member_chains``): one B atom per member
-    # tensor, each over one member's (bm, member_bn) tile of the stacked MMA.
+    # A members loop (or 1-CTA dual-B): one B atom per member tensor, each over
+    # one member's (bm, member_bn) tile of the stacked MMA.
     member_idxs = cast("list[int] | None", plan.get("rhs_member_idxs"))
     # or one A atom per member tensor under one B (member-major tiles)
     lhs_member_idxs = cast("list[int] | None", plan.get("lhs_member_idxs"))
+    # 2-CTA dual-B specialization (CTA 0 loads B0, CTA 1 loads B1 — 1 B copy/CTA).
+    dual_b = bool(plan.get("dual_b"))
+    raw_slot_axis = plan.get("rhs_slot_axis")
+    rhs_slot_axis: int | None = (
+        int(cast("int", raw_slot_axis)) if raw_slot_axis is not None else None
+    )
+    rhs_slot_rank: int | None = (
+        ctx.plan_int("rhs_slot_rank") if rhs_slot_axis is not None else None
+    )
+    tma_atom_b2 = ""
+    tma_tensor_b2 = ""
+    rhs2_idx: int | None = None
     if member_idxs is not None:
         if (
             a_cp_async
@@ -722,6 +809,17 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         # No A atom: the wrapper locals below (``{tma_atom_a}_tiled_mma``, ...)
         # take a prefix of their own.
         tma_atom_a, tma_tensor_a = f"{tma_atom_b}_cpa", ""
+    elif dual_b:
+        assert len(kernel_args) == 6
+        (
+            tma_atom_a,
+            tma_tensor_a,
+            tma_atom_b,
+            tma_tensor_b,
+            tma_atom_b2,
+            tma_tensor_b2,
+        ) = kernel_args
+        rhs2_idx = None if rhs_slot_axis is not None else ctx.plan_int("rhs2_idx")
     else:
         assert len(kernel_args) == 4
         tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b = kernel_args
@@ -939,8 +1037,39 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     )
     if lhs_tma_order is not None and lhs_member_idxs is None:
         ctx.append_permuted_cute_tensor_view(lhs_tma, lhs_idx, lhs_tma_order)
-    if rhs_tma_order is not None:
+    if rhs_tma_order is not None and member_idxs is None and rhs_slot_axis is None:
         ctx.append_permuted_cute_tensor_view(rhs_tma, rhs_idx, rhs_tma_order)
+    rhs2_tma = f"{tma_atom_b2}_rhs_tma" if dual_b else ""
+    rhs2_tma_setup_lines: tuple[str, ...] = ()
+    if dual_b and rhs_slot_axis is not None:
+        assert rhs_slot_rank is not None
+        # 2-slot RHS view (rank 3 [2, J, K]/[J, 2, K] or rank 4
+        # [H, 2, J, K]/[H, J, 2, K]): expose slot 0 and slot 1 as two
+        # TensorMap views over the single tensor argument.
+        rhs_tma_setup = (
+            _rhs_slot_view_line(
+                rhs_tma, rhs_idx, 0, slot_axis=rhs_slot_axis, rank=rhs_slot_rank
+            ),
+        )
+        rhs2_tma_setup_lines = (
+            _rhs_slot_view_line(
+                rhs2_tma, rhs_idx, 1, slot_axis=rhs_slot_axis, rank=rhs_slot_rank
+            ),
+        )
+    elif dual_b:
+        assert rhs2_idx is not None
+        if rhs_tma_order is not None:
+            ctx.append_permuted_cute_tensor_view(rhs2_tma, rhs2_idx, rhs_tma_order)
+        else:
+            rhs2_tma_setup_lines = (
+                (
+                    f"    {rhs2_tma} = cute.make_tensor("
+                    f"arg{rhs2_idx}.iterator, "
+                    "layout=cute.make_layout("
+                    f"(arg{rhs2_idx}_shape1, arg{rhs2_idx}_shape0), "
+                    f"stride=(arg{rhs2_idx}_stride1, arg{rhs2_idx}_stride0)))"
+                ),
+            )
     if lhs_tma_flat is not None:
         ctx.append_flat_matrix_view(lhs_tma, lhs_idx, lhs_tma_flat)
     if rhs_tma_flat is not None:
@@ -951,7 +1080,11 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         else lhs_tma_setup
     )
     rhs_tma_setup_lines = (
-        () if rhs_tma_order is not None or rhs_tma_flat is not None else rhs_tma_setup
+        ()
+        if member_idxs is not None
+        or (rhs_tma_order is not None and rhs_slot_axis is None)
+        or rhs_tma_flat is not None
+        else rhs_tma_setup
     )
     ctx.body.extend(
         (
@@ -982,6 +1115,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"    {smem_b_layout} = {smem_b_layout_expr}",
             *lhs_tma_setup_lines,
             *rhs_tma_setup_lines,
+            *rhs2_tma_setup_lines,
             # ``make_tiled_tma_atom_A`` vs ``_B`` asymmetry:
             # - ``_B`` always passes ``cluster_layout_vmnk.shape`` as
             #   its trailing arg (CuTe's signature for B requires the
@@ -1022,7 +1156,52 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             # for why ``_B`` always passes the cluster shape and ``_A``
             # only does at cluster_n>1.
             *(
-                (
+                ()
+                if member_idxs is not None
+                else (
+                    (
+                        # 2-CTA dual-B: CTA 0 loads all of B0 (bn // 2 cols)
+                        # and CTA 1 loads all of B1 (1 B TMA per CTA into the
+                        # full per-CTA smem_b_layout). 1-CTA dual-B reuses
+                        # ``_emit_member_b_atoms`` via ``rhs_member_idxs``.
+                        f"    {tma_atom_b}_sub_mma = "
+                        "cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
+                        f"{input_dtype}, {input_dtype}, "
+                        + (
+                            "cute.nvgpu.OperandMajorMode.K, "
+                            if a_k_major
+                            else "cute.nvgpu.OperandMajorMode.MN, "
+                        )
+                        + (
+                            "cute.nvgpu.OperandMajorMode.K, "
+                            if b_k_major
+                            else "cute.nvgpu.OperandMajorMode.MN, "
+                        )
+                        + f"{acc_dtype}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
+                        f"({bm // 2}, {bn // 2}), "
+                        "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                    ),
+                    *(
+                        (
+                            f"    {atom_name}, {tensor_name} = cute.nvgpu.make_tiled_tma_atom_B("
+                            "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+                            f"{cluster_shape}, {tiled_mma}.thr_id), "
+                            f"{rhs_expr}, "
+                            + tcgen05_smem_stage_expr(
+                                smem_b_layout,
+                                select=bool(plan.get("b_stage_select")),
+                            )
+                            + f", ({bm // 2}, {bn // 2}, {bk}), "
+                            f"{tma_atom_b}_sub_mma, (1, 1, 1, 1){tma_internal_type_arg})"
+                        )
+                        for atom_name, tensor_name, rhs_expr in (
+                            (tma_atom_b, tma_tensor_b, rhs_tma),
+                            (tma_atom_b2, tma_tensor_b2, rhs2_tma),
+                        )
+                    ),
+                )
+                if dual_b
+                else (
                     (
                         f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
                         "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
@@ -1038,8 +1217,6 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                         f"{tma_internal_type_arg})"
                     ),
                 )
-                if member_idxs is None
-                else ()
             ),
         )
     )
@@ -1073,6 +1250,8 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             input_dtype=input_dtype,
             rhs_tma_order=rhs_tma_order,
             b_k_major=b_k_major,
+            rhs_slot_axis=rhs_slot_axis,
+            rhs_slot_rank=rhs_slot_rank,
         )
     if lhs_member_idxs is not None:
         # Member-major tiles over the members' own A: each member's
@@ -1095,6 +1274,38 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     ctx.call_args.extend(kernel_args)
 
 
+def _rhs_slot_view_line(
+    view_name: str,
+    arg_idx: int,
+    slot: int,
+    *,
+    slot_axis: int,
+    rank: int,
+) -> str:
+    """Emit a Cute tensor view slicing ``slot`` (0 or 1) along ``slot_axis`` of
+    a rank-3 ``[2, J, K]``/``[J, 2, K]`` or rank-4 ``[H, 2, J, K]``/``[H, J, 2, K]``
+    K-major RHS argument."""
+    ptr = (
+        f"arg{arg_idx}.iterator"
+        if slot == 0
+        else f"arg{arg_idx}.iterator + arg{arg_idx}_stride{slot_axis}"
+    )
+    if rank == 3:
+        n_dim = 1 if slot_axis == 0 else 0
+        layout = (
+            f"cute.make_layout((arg{arg_idx}_shape{n_dim}, arg{arg_idx}_shape2), "
+            f"stride=(arg{arg_idx}_stride{n_dim}, arg{arg_idx}_stride2))"
+        )
+    else:
+        assert rank == 4
+        n_dim = 2 if slot_axis == 1 else 1
+        layout = (
+            f"cute.make_layout((arg{arg_idx}_shape{n_dim}, arg{arg_idx}_shape3, arg{arg_idx}_shape0), "
+            f"stride=(arg{arg_idx}_stride{n_dim}, arg{arg_idx}_stride3, arg{arg_idx}_stride0))"
+        )
+    return f"    {view_name} = cute.make_tensor({ptr}, layout={layout})"
+
+
 def _emit_member_b_atoms(
     ctx: HostWrapperContext,
     *,
@@ -1106,11 +1317,13 @@ def _emit_member_b_atoms(
     input_dtype: str,
     rhs_tma_order: tuple[int, ...] | None,
     b_k_major: bool,
+    rhs_slot_axis: int | None = None,
+    rhs_slot_rank: int | None = None,
 ) -> None:
-    """A members loop's B atoms (``cute_mma._mma_member_chains``): each
-    member's ``(bm, member_bn)`` tile through a tiled MMA of that width, so
-    a CTA pair loads half of every member's rows per CTA into its view of
-    the stacked B stage (``cute_mma._tcgen05_member_smem_setup``)."""
+    """A members loop's (or 1-CTA dual-B's) B atoms: each member's
+    ``(bm, member_bn)`` tile through a tiled MMA of that width, so each CTA
+    loads its share of every member's rows into its view of the stacked B stage
+    (``cute_mma._tcgen05_member_smem_setup``)."""
     bm = ctx.plan_int("bm")
     bk = ctx.plan_int("bk")
     member_bn = ctx.plan_int("member_bn")
@@ -1136,7 +1349,14 @@ def _emit_member_b_atoms(
     for g, idx in enumerate(member_idxs):
         atom, tensor = member_args[2 * g], member_args[2 * g + 1]
         rhs = f"{atom}_rhs_tma"
-        if rhs_tma_order is not None:
+        if rhs_slot_axis is not None:
+            assert rhs_slot_rank is not None
+            ctx.body.append(
+                _rhs_slot_view_line(
+                    rhs, idx, g, slot_axis=rhs_slot_axis, rank=rhs_slot_rank
+                )
+            )
+        elif rhs_tma_order is not None:
             ctx.append_permuted_cute_tensor_view(rhs, idx, rhs_tma_order)
         else:
             ctx.body.append(

@@ -268,6 +268,7 @@ def _analyzed_specialized_mma_plan(
     from ..cute_mma import _mma_tiles_are_static_full
     from ..cute_mma import _ragged_batched_tcgen05_config
     from ..cute_mma import _tcgen05_cp_async_a_mma_bm
+    from ..cute_mma import _tcgen05_dual_b_planned
     from ..cute_mma import _tcgen05_fp32_lowering_blocked
     from ..cute_mma import _tcgen05_member_group_planned
     from ..cute_mma import analyze_cute_mma_node
@@ -310,7 +311,7 @@ def _analyzed_specialized_mma_plan(
         bm=_tcgen05_cp_async_a_mma_bm(
             env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
         ),
-        bn=bn,
+        bn=2 * bn if candidate.dual_b is not None else bn,
         bk=bk,
         config=config,
         input_device=lhs_val.device,
@@ -322,6 +323,10 @@ def _analyzed_specialized_mma_plan(
     ):
         # a members loop takes the tcgen05 root layout and scheduler only
         # through its tcgen05 plan (``_detect_specialized_mma_loop``)
+        return None
+    if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
+        fn, candidate, bm=bm, bn=bn, bk=bk
+    ):
         return None
     if (
         mma_impl == "tcgen05"

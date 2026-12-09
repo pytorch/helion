@@ -1,4 +1,4 @@
-"""Fill a shared-memory image of a CTA's loads of one tensor with packets.
+"""Stage a CTA's transposed loads and uncoalesced scalar stores through shared memory.
 
 Role: kernel-definition pass (``cute_staged_load``), before
 ``cute_staged_store``.
@@ -37,17 +37,26 @@ Three choices make the image cheap to read:
   lines, the store packets' axis fastest.  The fill then reads, and the
   stores write, whole lines per warp instruction.
 
-Soundness.  The pass replaces the loads of one or more tensors ``T`` only when
-it proves, for the generated body:
+Soundness.  The pass replaces the loads of one or more tensors ``T`` — and
+optionally stages uncoalesced scalar stores of one or more disjoint output
+tensors ``S`` through shared-memory store images flushed with coalesced
+packets of at least 8 bytes (narrower 4-byte or scalar flushes are declined
+because the extra shared-memory round-trip and barrier outweigh their gain) —
+only when it proves, for the generated body:
 
 * Effects.  Every load of ``T`` is a statement ``name = (T.iterator +
   ...).load()`` or masked ``name = (T.iterator + ...).load() if mask else fill``,
   run outside any branch the threads of a CTA may disagree on; ``T`` is named
   nowhere else and is proven not to overlap any tensor the kernel writes, so
-  no store can change what the image holds.  The body has no early ``return``
-  or other irregular control flow, no barrier, shared memory or warp
-  collective, and every other call is a load, a store, or one the relocation
-  proofs call pure.
+  no store can change what the image holds.  Every staged store of ``S`` is a
+  scalar ``(S.iterator + ...).store(...)`` (unmasked or under a uniform/exact
+  bound mask) on a tensor ``S`` that is never read in the kernel and is proven
+  disjoint from every other tensor read or written, where every active element
+  in the image box is written by exactly one thread (bijective write coverage)
+  and is not already coalesced along both thread and inner axes.  The body has
+  no early ``return`` or other irregular control flow, no barrier, shared
+  memory or warp collective, and every other call is a load, a store, or one
+  the relocation proofs call pure.
 * Footprint and bounds.  The body is run symbolically over the thread block as
   ``cute_staged_store``'s proof runs it.  Every load's element offset must be
   the same combination of CTA-uniform symbols plus a per-thread number, and
@@ -65,9 +74,11 @@ it proves, for the generated body:
   the proof treats ``var`` as a CTA-uniform symbol over ``0 .. B - 1`` (while
   forgetting every name written inside the loop so loop-carried variables
   cannot be treated as constant).  Shared memory is allocated once before the
-  loop, filled before each iteration's first read, and protected by a trailing
-  ``sync_threads()`` at the end of the loop body before the next iteration
-  overwrites the image.
+  loop and filled before each iteration's first read; a trailing
+  ``sync_threads()`` at the end of the loop body protects the image before the
+  next iteration refills it (omitted only when staged stores are also present
+  and every staged load precedes the store flush, whose own leading barrier
+  already protects the load image).
 * Multi-tensor staging.  Every qualifying 2D+ tensor that fits in the
   remaining shared-memory budget, shares the same staging scope, thread axis
   order, and CTA order, and has its symbols defined before the earliest fill
@@ -81,8 +92,8 @@ it proves, for the generated body:
 
 Anything else declines (dynamic shapes, unsupported masks, a footprint with
 holes, a tensor the kernel also writes), and the body is left as it was.  The
-staged kernel reads the same values and computes the same results; only the
-instructions that read them change.
+staged kernel reads and writes the same values and computes the same results;
+only the instructions that read staged inputs or write staged outputs change.
 """
 
 from __future__ import annotations
@@ -109,6 +120,7 @@ from .packet_access import match_packet_access
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
 from .packet_access import store_pointer
+from .packet_access import vector_type_source
 from .staged_stores import _INDEX_RANGE
 from .staged_stores import _LOOP_CALLS
 from .staged_stores import _MAX_BLOCKS
@@ -152,11 +164,12 @@ _BATCH_LOAD_BYTES = 64
 
 @dataclasses.dataclass(frozen=True)
 class _Load:
-    """One execution of a load statement by every thread: its terms (the
-    index expression and stride of each, the stride 1 for a bare index),
-    the value of each term, and the evaluated mask (None when unmasked)."""
+    """One execution of a staged load or store statement by every thread: its
+    terms (the index expression and stride of each, the stride 1 for a bare
+    index), the value of each term, and the evaluated mask (None when
+    unmasked)."""
 
-    site: ast.Assign
+    site: ast.Assign | ast.Expr
     terms: tuple[tuple[ast.expr, int], ...]
     values: tuple[_Affine, ...]
     mask: _Mask | None = None
@@ -203,21 +216,26 @@ class _LoadInterpreter(_Interpreter):
         self.stores: list[_Store] = []
         self.masked_stores: list[_Store] = []
 
+    def _record_site(
+        self, statement: ast.Assign | ast.Expr, mask: _Mask | None
+    ) -> None:
+        self.steps += 1
+        terms = self.site_terms[id(statement)]
+        values = []
+        for index, stride in terms:
+            value = self.eval(index)
+            if not isinstance(value, _Affine):
+                raise _Decline
+            scaled = self.held(value.scaled(stride))
+            if scaled is None:
+                raise _Decline
+            values.append(scaled)
+        self.loads.append(_Load(statement, terms, tuple(values), mask))
+
     def execute(self, statement: ast.stmt) -> None:
         if isinstance(statement, ast.Assign) and id(statement) in self.sites:
-            self.steps += 1
             target = statement.targets[0]
             assert isinstance(target, ast.Name)
-            terms = self.site_terms[id(statement)]
-            values = []
-            for index, stride in terms:
-                value = self.eval(index)
-                if not isinstance(value, _Affine):
-                    raise _Decline
-                scaled = self.held(value.scaled(stride))
-                if scaled is None:
-                    raise _Decline
-                values.append(scaled)
             test = self.site_tests.get(id(statement))
             mask: _Mask | None = None
             if test is not None:
@@ -225,8 +243,11 @@ class _LoadInterpreter(_Interpreter):
                 if not isinstance(evaluated, tuple):
                     raise _Decline
                 mask = evaluated
-            self.loads.append(_Load(statement, terms, tuple(values), mask))
+            self._record_site(statement, mask)
             self.bind(target.id, None)
+            return
+        if isinstance(statement, ast.Expr) and id(statement) in self.sites:
+            self._record_site(statement, None)
             return
         if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
             store = self.store_calls.get(id(statement.value))
@@ -237,9 +258,11 @@ class _LoadInterpreter(_Interpreter):
 
     def branch(self, branch: ast.If) -> None:
         # Undecided masked stores (``if mask: _cute_store_...(ptr, vals) else:
-        # pass``) are observed for warp-layout, swizzle, and CTA-order
-        # selection on masked 2D+ boxes only; always-true branches still run
-        # through ``super().branch`` into ``self.stores``.
+        # pass`` or ``if mask: (T.iterator + ...).store(v) else: pass``) are
+        # observed for warp-layout, swizzle, and CTA-order selection on masked
+        # 2D+ boxes, and staged store sites under ``if mask:`` record their
+        # mask directly.  Always-true branches still run through
+        # ``super().branch``.
         mask = self.eval(branch.test)
         if (
             isinstance(mask, tuple)
@@ -247,15 +270,26 @@ class _LoadInterpreter(_Interpreter):
             and branch.body
             and all(
                 isinstance(s, ast.Expr)
-                and isinstance(s.value, ast.Call)
-                and id(s.value) in self.store_calls
+                and (
+                    id(s) in self.sites
+                    or (
+                        isinstance(s.value, ast.Call)
+                        and id(s.value) in self.store_calls
+                    )
+                )
                 for s in branch.body
             )
             and all(isinstance(s, ast.Pass) for s in branch.orelse)
         ):
             for s in branch.body:
-                assert isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
-                self.record_store(s.value, self.store_calls[id(s.value)], masked=True)
+                assert isinstance(s, ast.Expr)
+                if id(s) in self.sites:
+                    self._record_site(s, mask)
+                else:
+                    assert isinstance(s.value, ast.Call)
+                    self.record_store(
+                        s.value, self.store_calls[id(s.value)], masked=True
+                    )
             return
         super().branch(branch)
 
@@ -332,19 +366,26 @@ def _sites(
     strides: Mapping[tuple[str, int], int],
 ) -> tuple[
     dict[str, list[ast.Assign]],
+    dict[str, list[ast.Expr]],
     dict[int, tuple[tuple[ast.expr, int], ...]],
     dict[int, ast.expr | None],
     dict[int, tuple[str, int, int]],
     set[str],
+    set[str],
 ]:
-    """Per tensor, its load statements of the staged form; their terms; their
-    optional mask tests; the stores (call, tensor, itemsize, packet width); the
-    tensors written.  ``_Decline`` when the body's effects allow no staging."""
+    """Per tensor, its load statements and scalar store statements of the
+    staged form; their terms; optional load mask tests; all stores (call,
+    tensor, itemsize, packet width); the tensors read; the tensors written.
+    ``_Decline`` when the body's effects allow no staging."""
     loads: dict[str, list[ast.Assign]] = {}
+    scalar_stores: dict[str, list[ast.Expr]] = {}
     other_loads: set[str] = set()
+    other_stores: set[str] = set()
+    read_tensors: set[str] = set()
     terms: dict[int, tuple[tuple[ast.expr, int], ...]] = {}
     site_tests: dict[int, ast.expr | None] = {}
     site_calls: set[int] = set()
+    store_site_calls: set[int] = set()
     stores: dict[int, tuple[str, int, int]] = {}
     written: set[str] = set()
     for node in ast.walk(ast.Module(body=list(body), type_ignores=[])):
@@ -359,6 +400,8 @@ def _sites(
                 access = match_packet_access(load_call)
                 if access is not None and access.kind == "load":
                     name = _root_tensor(access.pointer)
+                    if name is not None:
+                        read_tensors.add(name)
                     pointer_terms = (
                         None if name is None else _pointer_terms(access.pointer, name)
                     )
@@ -372,11 +415,35 @@ def _sites(
                             site_tests[id(node)] = test
                             site_calls.add(id(load_call))
                             continue
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "store"
+            and len(node.value.args) == 1
+            and not node.value.keywords
+        ):
+            store_call = node.value
+            access = match_packet_access(store_call)
+            if access is not None and access.kind == "store" and not access.is_vector:
+                name = _root_tensor(access.pointer)
+                pointer_terms = (
+                    None if name is None else _pointer_terms(access.pointer, name)
+                )
+                if name in tensors and pointer_terms is not None:
+                    parts = [_term_parts(term, strides) for term in pointer_terms]
+                    if all(part is not None for part in parts):
+                        scalar_stores.setdefault(name, []).append(node)
+                        terms[id(node)] = tuple(
+                            cast("tuple[ast.expr, int]", part) for part in parts
+                        )
+                        store_site_calls.add(id(store_call))
         if isinstance(node, ast.Call) and id(node) not in site_calls:
             access = match_packet_access(node)
             if access is not None and access.kind != "store":
                 name = _root_tensor(access.pointer)
                 if name is not None:
+                    read_tensors.add(name)
                     other_loads.add(name)
             if is_store_call(node):
                 pointer = store_pointer(node)
@@ -386,6 +453,8 @@ def _sites(
                 if name is None or name not in tensors:
                     raise _Decline
                 written.add(name)
+                if id(node) not in store_site_calls:
+                    other_stores.add(name)
                 itemsize = tensors[name].dtype.itemsize
                 width = (
                     len(node.args[1].elts)
@@ -395,27 +464,39 @@ def _sites(
                 stores[id(node)] = (name, itemsize, width)
     for name in other_loads:
         loads.pop(name, None)
-    return loads, terms, site_tests, stores, written
+    for name in other_stores | read_tensors:
+        scalar_stores.pop(name, None)
+    return loads, scalar_stores, terms, site_tests, stores, read_tensors, written
 
 
 def _effects_allow(
     body: Sequence[ast.stmt],
     tensor: str,
-    sites: Collection[ast.Assign],
+    sites: Collection[ast.Assign | ast.Expr],
     stores: Mapping[int, tuple[str, int, int]],
     tensors: Collection[str],
+    *,
+    store_mode: bool = False,
 ) -> bool:
     """No call but loads, the stores of other tensors, pure ones, trace-time
     list appends and dependent-launch markers; ``tensor`` named only in its
-    staged loads' addresses."""
-    load_calls = [
-        cast("tuple[ast.Call, ast.expr | None]", _site_load_call(site))[0]
-        for site in sites
-    ]
+    staged accesses' addresses."""
+    if store_mode:
+        access_calls = [
+            cast("ast.Call", cast("ast.Expr", site).value) for site in sites
+        ]
+    else:
+        access_calls = [
+            cast(
+                "tuple[ast.Call, ast.expr | None]",
+                _site_load_call(cast("ast.Assign", site)),
+            )[0]
+            for site in sites
+        ]
     pointers = {
-        id(node) for load_call in load_calls for node in ast.walk(load_call.func)
+        id(node) for access_call in access_calls for node in ast.walk(access_call.func)
     }
-    calls = {id(load_call) for load_call in load_calls}
+    calls = {id(access_call) for access_call in access_calls}
     loop_calls = {
         id(node.iter)
         for statement in body
@@ -472,7 +553,7 @@ class _Plan:
     loads, the swizzle shift (None for none), the thread axis order and the
     first statement holding a staged load."""
 
-    sites: tuple[ast.Assign, ...]
+    sites: tuple[ast.Assign | ast.Expr, ...]
     symbols: tuple[tuple[str, int], ...]
     lo: int
     rows: int
@@ -494,6 +575,7 @@ class _Plan:
     swizzle_coordinate: tuple[int, int] | None
     axis_order: tuple[int, ...]
     first_site: int
+    last_site: int = 0
     max_symbol_position: int = -1
     # Top-level batch loop index when staging runs per-iteration inside one
     # outer ``for lane_k in range(B):`` loop; None when staging at top level.
@@ -528,7 +610,7 @@ class _LoopGrid(_Grid):
 
 def _outer_batch_loop(
     body: Sequence[ast.stmt],
-    sites: Collection[ast.Assign],
+    sites: Collection[ast.Assign | ast.Expr],
     constexpr_values: Mapping[str, int],
 ) -> tuple[int, ast.For, str, int] | None:
     """If every load of ``sites`` sits inside one top-level
@@ -791,7 +873,7 @@ def _prove(
     body: Sequence[ast.stmt],
     *,
     tensor: str,
-    sites: Sequence[ast.Assign],
+    sites: Sequence[ast.Assign | ast.Expr],
     terms: Mapping[int, tuple[tuple[ast.expr, int], ...]],
     site_tests: Mapping[int, ast.expr | None],
     stores: Mapping[int, tuple[str, int, int]],
@@ -802,6 +884,8 @@ def _prove(
     block_grid_dims: tuple[int, int, int],
     smem_budget: int,
     loop_info: tuple[int, ast.For, str, int] | None = None,
+    store_mode: bool = False,
+    fixed_axis_order: tuple[int, ...] | None = None,
 ) -> _Plan:
     interpreter = _LoadInterpreter(
         tensor=tensor,
@@ -882,8 +966,13 @@ def _prove(
         ):
             raise _Decline
 
-    # The box: R rows of L contiguous elements, S apart, read exactly.
-    elements = np.unique(np.concatenate([offset.ravel() for offset in offsets]))
+    # The box: R rows of L contiguous elements, S apart, accessed exactly.
+    # For stores, require a bijection (every box element written by exactly one
+    # thread/site, so the staged image is race-free and fully initialized).
+    raw_elements = np.concatenate([offset.ravel() for offset in offsets])
+    elements = np.unique(raw_elements)
+    if store_mode and raw_elements.size != elements.size:
+        raise _Decline
     lo = int(elements[0])
     run = 1
     while run < elements.size and int(elements[run]) == lo + run:
@@ -892,6 +981,8 @@ def _prove(
     if elements.size % length:
         raise _Decline
     rows = elements.size // length
+    if store_mode and rows <= 1:
+        raise _Decline
     stride = int(elements[length]) - lo if rows > 1 else length
     relative = elements - lo
     if (
@@ -1024,6 +1115,12 @@ def _prove(
         for b in (8, 4, itemsize):
             if b >= itemsize and b % itemsize == 0 and b not in fill_candidates:
                 fill_candidates.append(b)
+    if store_mode:
+        # Staging a transposed store adds an SMEM allocation, CTA barrier, and
+        # SMEM round-trip; only >= 8-byte coalesced flushes recover that cost
+        # (4-byte or scalar flushes on narrow/odd channels such as C=58 bf16 or
+        # C=49 fp32/bf16 are slower than writing directly).
+        fill_candidates = [b for b in fill_candidates if b >= 8]
     fill_bytes: int | None = None
     for cand in fill_candidates:
         w = cand // itemsize
@@ -1059,22 +1156,39 @@ def _prove(
         if (rows > 1 and any(load.mask is not None for load in loads))
         else interpreter.stores
     )
-    dims = thread_block_dims
-    axes = [axis for axis in range(3) if dims[axis] > 1]
-    orders = [tuple(range(3))]
-    if _thread_index_subscripted_only(body):
-        orders += [
-            tuple(order) + tuple(a for a in range(3) if a not in order)
-            for order in itertools.permutations(axes)
-        ]
-    best_order = orders[0]
-    best_lines = None
-    for order in orders:
-        warps = _linear_ids(interpreter, order) // _WARP
-        lines = _store_lines(observed_stores, warps, shape)
-        if best_lines is None or lines < best_lines:
-            best_order, best_lines = order, lines
+    if fixed_axis_order is not None:
+        best_order = fixed_axis_order
+    else:
+        dims = thread_block_dims
+        axes = [axis for axis in range(3) if dims[axis] > 1]
+        orders = [tuple(range(3))]
+        if _thread_index_subscripted_only(body):
+            orders += [
+                tuple(order) + tuple(a for a in range(3) if a not in order)
+                for order in itertools.permutations(axes)
+            ]
+        best_order = orders[0]
+        best_lines = None
+        for order in orders:
+            warps = _linear_ids(interpreter, order) // _WARP
+            lines = _store_lines(observed_stores, warps, shape)
+            if best_lines is None or lines < best_lines:
+                best_order, best_lines = order, lines
     warps = _linear_ids(interpreter, best_order) // _WARP
+    if store_mode:
+        # Only stage a scalar store when it is genuinely transposed (uncoalesced)
+        # under ``best_order``: skip stores whose fastest thread axis and inner
+        # consecutive lane both stay within a single row (already contiguous in
+        # global memory, e.g. a scalar int32 copy beside a staged load).
+        fastest_dim = next((a for a in best_order if thread_block_dims[a] > 1), None)
+        thread_same_row = fastest_dim is None or all(
+            int(np.ptp(r, axis=2 - fastest_dim).max()) == 0 for r in image_rows
+        )
+        inner_same_row = len(image_rows) == 1 or np.array_equal(
+            image_rows[0], image_rows[1]
+        )
+        if thread_same_row and inner_same_row:
+            raise _Decline
 
     # The swizzle: the shift whose reads take the fewest wavefronts (vector
     # fills use XOR swizzling over power-of-two chunk counts; scalar fills use
@@ -1137,11 +1251,13 @@ def _prove(
     )
 
     staged = {id(site) for site in sites}
-    first_site = min(
+    site_positions = [
         position
         for position, statement in enumerate(target_body)
         if any(id(node) in staged for node in ast.walk(statement))
-    )
+    ]
+    first_site = min(site_positions)
+    last_site = max(site_positions)
     used = {name for name, _ in symbols}
     used.update(name for name, _ in row_symbols)
     used.update(name for name, _ in col_symbols)
@@ -1171,6 +1287,7 @@ def _prove(
         swizzle_coordinate=swizzle_coordinate,
         axis_order=best_order,
         first_site=first_site,
+        last_site=last_site,
         max_symbol_position=max_sym_pos,
         loop_index=loop_index,
         cta_radices=cta_radices,
@@ -1290,9 +1407,10 @@ def stage_cta_loads(
     new_var: Callable[[str], str],
     packet_policies: Mapping[str, CachePolicy | None],
 ) -> bool:
-    """Stage the loads of one or more tensors of the kernel ``body`` (in place)
-    when the proofs of the module docstring hold; False, with ``body`` as it
-    was, when none does.  The arguments are ``stage_cta_stores``'s, and
+    """Stage the loads (and any eligible uncoalesced scalar stores) of one or
+    more tensors of the kernel ``body`` (in place) when the proofs of the
+    module docstring hold; False, with ``body`` as it was, when neither loads
+    nor stores are staged.  The arguments are ``stage_cta_stores``'s, and
     ``packet_policies``, the kernel's ``element_packet_policies`` under the
     names of ``tensors``: the image's packet fills take the hint the loads they
     replace name (``element_packet_policy``)."""
@@ -1303,12 +1421,13 @@ def stage_cta_loads(
     if not 0 < int(np.prod(block_grid_dims)) <= _MAX_BLOCKS:
         return False
     try:
-        loads, terms, site_tests, stores, written = _sites(
+        loads, scalar_stores, terms, site_tests, stores, read_tensors, written = _sites(
             body, tensors, proven_tensor_stride_values
         )
     except _Decline:
         return False
     plans: list[tuple[str, _Plan]] = []
+    lead_loop_info: tuple[int, ast.For, str, int] | None = None
     remaining_smem = smem_budget
     for tensor, sites in loads.items():
         dtype = tensors[tensor].dtype
@@ -1324,6 +1443,7 @@ def stage_cta_loads(
         ):
             continue
         plan: _Plan | None = None
+        matched_loop_info: tuple[int, ast.For, str, int] | None = None
         candidates: list[tuple[int, ast.For, str, int] | None] = [None]
         loop_info = _outer_batch_loop(body, sites, constexpr_values)
         if loop_info is not None:
@@ -1345,6 +1465,7 @@ def stage_cta_loads(
                     smem_budget=remaining_smem,
                     loop_info=cand_loop,
                 )
+                matched_loop_info = cand_loop
                 break
             except _Decline:
                 continue
@@ -1369,12 +1490,91 @@ def stage_cta_loads(
             continue
         image_bytes = plan.rows * plan.smem_stride * dtype.itemsize
         remaining_smem -= (image_bytes + 15) & ~15
+        if not plans:
+            lead_loop_info = matched_loop_info
         plans.append((tensor, plan))
-    if not plans:
+
+    # Also stage transposed 2D+ scalar stores (e.g. a channels-last output
+    # written beside a contiguous output in the same dual-layout kernel) into
+    # shared memory and flush them with coalesced packets.
+    store_plans: list[tuple[str, _Plan]] = []
+    all_other_tensors = read_tensors | written
+    for tensor, s_sites in scalar_stores.items():
+        dtype = tensors[tensor].dtype
+        if (
+            dtype not in _CUTE_VECTOR_UNROLL_CARRIER
+            or not base_aligned(tensors[tensor])
+            or any(
+                frozenset((tensor, other)) not in proven_disjoint_tensor_pairs
+                for other in all_other_tensors
+                if other != tensor
+            )
+            or not _effects_allow(
+                body, tensor, s_sites, stores, tensors, store_mode=True
+            )
+        ):
+            continue
+        splan: _Plan | None = None
+        existing_plans = [*plans, *store_plans]
+        if existing_plans:
+            cand_loops: list[tuple[int, ast.For, str, int] | None] = [lead_loop_info]
+            fixed_order: tuple[int, ...] | None = existing_plans[0][1].axis_order
+        else:
+            cand_loops = [None]
+            s_loop_info = _outer_batch_loop(body, s_sites, constexpr_values)
+            if s_loop_info is not None:
+                cand_loops.append(s_loop_info)
+            fixed_order = None
+        matched_s_loop: tuple[int, ast.For, str, int] | None = None
+        for cand_loop in cand_loops:
+            try:
+                splan = _prove(
+                    body,
+                    tensor=tensor,
+                    sites=s_sites,
+                    terms=terms,
+                    site_tests=site_tests,
+                    stores=stores,
+                    itemsize=dtype.itemsize,
+                    strides=proven_tensor_stride_values,
+                    constexpr_values=constexpr_values,
+                    thread_block_dims=thread_block_dims,
+                    block_grid_dims=block_grid_dims,
+                    smem_budget=remaining_smem,
+                    loop_info=cand_loop,
+                    store_mode=True,
+                    fixed_axis_order=fixed_order,
+                )
+                matched_s_loop = cand_loop
+                break
+            except _Decline:
+                continue
+        if splan is None:
+            continue
+        if existing_plans and (
+            splan.loop_index != existing_plans[0][1].loop_index
+            or splan.axis_order != existing_plans[0][1].axis_order
+        ):
+            continue
+        insert_pos = min(
+            [splan.first_site, *(existing.first_site for _, existing in existing_plans)]
+        )
+        if splan.max_symbol_position >= insert_pos or any(
+            existing.max_symbol_position >= insert_pos for _, existing in existing_plans
+        ):
+            continue
+        image_bytes = splan.rows * splan.smem_stride * dtype.itemsize
+        remaining_smem -= (image_bytes + 15) & ~15
+        if not existing_plans:
+            lead_loop_info = matched_s_loop
+        store_plans.append((tensor, splan))
+
+    if not plans and not store_plans:
         return False
     _emit(
         body,
         plans,
+        store_plans=store_plans,
         tensors=tensors,
         terms=terms,
         strides=proven_tensor_stride_values,
@@ -1391,6 +1591,7 @@ def _emit(
     body: list[ast.stmt],
     plans: Sequence[tuple[str, _Plan]],
     *,
+    store_plans: Sequence[tuple[str, _Plan]] = (),
     tensors: Mapping[str, torch.Tensor],
     terms: Mapping[int, tuple[tuple[ast.expr, int], ...]],
     strides: Mapping[tuple[str, int], int],
@@ -1400,7 +1601,7 @@ def _emit(
     new_var: Callable[[str], str],
     packet_policies: Mapping[str, CachePolicy | None],
 ) -> None:
-    lead = plans[0][1]
+    lead = plans[0][1] if plans else store_plans[0][1]
     dims = thread_block_dims
     threads = int(np.prod(dims))
     tid = new_var("_cta_image_thread")
@@ -1412,7 +1613,7 @@ def _emit(
     # The thread id and the relabeled coordinates read nothing but the
     # thread index: they open the body, ahead of any statement that reads a
     # coordinate; the image's bases read the symbols, defined before the
-    # first staged load.
+    # first staged access.
     head = [f"{tid} = {hardware or 'cutlass.Int32(0)'}"]
     relabeled = lead.axis_order != tuple(range(3))
     coordinates: dict[int, str] = {}
@@ -1426,7 +1627,7 @@ def _emit(
             head.append(f"{name} = ({tid} // {scale}) % {dims[axis]}")
             scale *= dims[axis]
 
-    insert_at = min(plan.first_site for _, plan in plans)
+    insert_at = min(plan.first_site for _, plan in (*plans, *store_plans))
     pre_loop_statements: list[ast.stmt] = []
     statements: list[ast.stmt] = []
     for tensor, plan in plans:
@@ -1497,6 +1698,7 @@ def _emit(
                     statement_from_string(f"({stage} + ({index_expr})).load()"),
                 ).value,
             )
+            assert isinstance(site, ast.Assign)
             if isinstance(site.value, ast.IfExp):
                 site.value.body = load_expr
             else:
@@ -1634,16 +1836,201 @@ def _emit(
         if pending_stores:
             statements.extend(pending_stores)
 
-    statements.append(statement_from_string("cute.arch.sync_threads()"))
+    if plans:
+        statements.append(statement_from_string("cute.arch.sync_threads()"))
+
+    flush_statements: list[ast.stmt] = []
+    if store_plans:
+        flush_statements.append(statement_from_string("cute.arch.sync_threads()"))
+    for tensor, plan in store_plans:
+        dtype = tensors[tensor].dtype
+        stage = new_var("_cta_store")
+        base = new_var("_cta_store_base")
+        row_base = new_var("_cta_store_row")
+        col_base = new_var("_cta_store_col")
+        width = plan.fill_bytes // dtype.itemsize
+        chunks = plan.length // width
+        log_width = width.bit_length() - 1
+        carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
+        swizzle_name = (
+            new_var("_cta_store_swizzle") if plan.swizzle_coordinate else None
+        )
+
+        def store_swizzled(
+            row: str,
+            chunk: str,
+            *,
+            _plan: _Plan = plan,
+            _chunks: int = chunks,
+            _swizzle_name: str | None = swizzle_name,
+            per_thread: bool = False,
+        ) -> str:
+            if _plan.swizzle is None:
+                return chunk
+            if per_thread and _swizzle_name is not None:
+                return f"(({chunk}) ^ {_swizzle_name})"
+            return f"(({chunk}) ^ ((({row}) >> {_plan.swizzle}) & {_chunks - 1}))"
+
+        # Redirect each staged scalar store to write into the SMEM image.
+        for site in plan.sites:
+            assert isinstance(site, ast.Expr)
+            assert isinstance(site.value, ast.Call)
+            assert isinstance(site.value.func, ast.Attribute)
+            row_terms: list[str] = []
+            col_terms: list[str] = []
+            for (index, term_stride), role in zip(
+                terms[id(site)], plan.site_roles[id(site)], strict=True
+            ):
+                if role == "batch":
+                    continue
+                source = ast.unparse(_with_static_strides(index, strides))
+                if role == "row":
+                    factor = term_stride // plan.stride
+                    row_terms.append(
+                        f"({source}) * {factor}" if factor != 1 else f"({source})"
+                    )
+                else:
+                    col_terms.append(
+                        f"({source}) * {term_stride}"
+                        if term_stride != 1
+                        else f"({source})"
+                    )
+            row = f"(({' + '.join(row_terms) or '0'}) - {row_base})"
+            col = f"(({' + '.join(col_terms) or '0'}) - {col_base})"
+            if width == 1:
+                index_expr = f"{row} * {plan.smem_stride} + {col}"
+            else:
+                index_expr = (
+                    f"{row} * {plan.smem_stride} + "
+                    f"{store_swizzled(row, f'({col} >> {log_width})', per_thread=True)} * {width} + "
+                    f"({col} & {width - 1})"
+                )
+            site.value.func.value = cast(
+                "ast.expr",
+                cast(
+                    "ast.Expr",
+                    statement_from_string(f"{stage} + ({index_expr})"),
+                ).value,
+            )
+
+        alloc_lines = [
+            (
+                f"{stage} = cute.arch.alloc_smem({dtype_str(dtype)}, "
+                f"{plan.rows * plan.smem_stride}, alignment={PACKET_BYTES})"
+            ),
+        ]
+        setup = [
+            f"{base} = {_combination_source(plan.symbols, index_type, plan.lo)}",
+            f"{row_base} = {_combination_source(plan.row_symbols, index_type, plan.row_lo)}",
+            f"{col_base} = {_combination_source(plan.col_symbols, index_type, plan.col_lo)}",
+        ]
+        if swizzle_name is not None:
+            assert plan.swizzle_coordinate is not None
+            axis, shift = plan.swizzle_coordinate
+            coordinate = coordinates.get(
+                axis, f"cutlass.Int32(cute.arch.thread_idx()[{axis}])"
+            )
+            swizzle_line = f"{swizzle_name} = ({coordinate} >> {shift}) & {chunks - 1}"
+            if lead.loop_index is not None:
+                alloc_lines.append(swizzle_line)
+            else:
+                setup.append(swizzle_line)
+        if lead.loop_index is not None:
+            pre_loop_statements.extend(
+                statement_from_string(line) for line in alloc_lines
+            )
+            statements.extend(statement_from_string(line) for line in setup)
+        else:
+            statements.extend(
+                statement_from_string(line) for line in [*alloc_lines, *setup]
+            )
+
+        packets = plan.rows * chunks
+        log_chunks = chunks.bit_length() - 1 if chunks & (chunks - 1) == 0 else None
+        is_masked = plan.row_bound is not None or plan.col_bound is not None
+        vector = vector_type_source(width, carrier) if width > 1 else ""
+        for first in range(0, packets, threads):
+            row_of = (
+                f"(({tid} + {first}) >> {log_chunks})"
+                if log_chunks is not None
+                else f"(({tid} + {first}) // {chunks})"
+            )
+            chunk_of = (
+                f"(({tid} + {first}) & {chunks - 1})"
+                if log_chunks is not None
+                else f"(({tid} + {first}) % {chunks})"
+            )
+            ptr_src = (
+                f"{tensor}.iterator + ({base} + "
+                f"{index_type}({row_of} * {plan.stride} + {chunk_of} * {width}))"
+                if width > 1
+                else f"{tensor}.iterator + ({base} + "
+                f"{index_type}({row_of} * {plan.stride} + {chunk_of}))"
+            )
+            pred_parts: list[str] = []
+            if plan.row_bound is not None:
+                pred_parts.append(f"(({row_base} + {row_of}) < {plan.row_bound})")
+            if plan.col_bound is not None:
+                col_off = f"{chunk_of} * {width}" if width > 1 else chunk_of
+                pred_parts.append(f"(({col_base} + {col_off}) < {plan.col_bound})")
+            pred_src = " and ".join(pred_parts)
+            if width > 1:
+                packet = new_var("_cta_store_packet")
+                smem_ptr = (
+                    f"{stage} + ({row_of} * {plan.smem_stride} + "
+                    f"{store_swizzled(row_of, chunk_of)} * {width})"
+                )
+                moves: list[ast.stmt] = [
+                    statement_from_string(
+                        f"{packet} = cute.arch.load({smem_ptr}, {vector})"
+                    ),
+                    statement_from_string(f"cute.arch.store({ptr_src}, {packet})"),
+                ]
+            else:
+                smem_ptr = f"{stage} + ({row_of} * {plan.smem_stride} + {chunk_of})"
+                moves = [
+                    statement_from_string(f"({ptr_src}).store(({smem_ptr}).load())")
+                ]
+            if is_masked:
+                moves = [_if(pred_src, moves, [])]
+            if first + threads > packets:
+                flush_statements.append(
+                    _if(f"({tid} + {first}) < {packets}", moves, [])
+                )
+            else:
+                flush_statements.extend(moves)
+
     if relabeled:
         _Relabel("cute.arch.thread_idx", coordinates).body(body)
     if lead.loop_index is not None:
         loop_stmt = body[lead.loop_index]
         assert isinstance(loop_stmt, ast.For)
+        if store_plans:
+            # Place the flush right after the last staged store statement (so
+            # it runs before any trailing PDL dependent-launch release).
+            # ``flush_statements`` opens with ``sync_threads()``; when staged
+            # loads are present AND every staged load precedes that flush, that
+            # leading barrier protects ``_cta_image`` from the next iteration's
+            # refill and the next iteration's load-fill barrier separates this
+            # flush from the next compute's ``_cta_store`` writes.  Otherwise
+            # (store-only staging, or any staged load appearing after the last
+            # staged store) keep a trailing ``sync_threads()`` at loop end.
+            max_store_site = max(plan.last_site for _, plan in store_plans)
+            flush_at = max_store_site + 1
+            all_loads_before_flush = bool(plans) and all(
+                plan.last_site <= max_store_site for _, plan in plans
+            )
+            loop_stmt.body[flush_at:flush_at] = flush_statements
+            if not all_loads_before_flush:
+                loop_stmt.body.append(statement_from_string("cute.arch.sync_threads()"))
+        else:
+            loop_stmt.body.append(statement_from_string("cute.arch.sync_threads()"))
         loop_stmt.body[insert_at:insert_at] = statements
-        loop_stmt.body.append(statement_from_string("cute.arch.sync_threads()"))
         body[lead.loop_index : lead.loop_index] = pre_loop_statements
     else:
+        if flush_statements:
+            flush_at = max(plan.last_site for _, plan in store_plans) + 1
+            body[flush_at:flush_at] = flush_statements
         body[insert_at:insert_at] = statements
     body[0:0] = [statement_from_string(line) for line in head]
     if lead.cta_order:
@@ -1665,6 +2052,8 @@ def transposed_load_sites(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
     from .analysis.match_common import node_tensor
     from .flat_gather_lane import _block_id_of_size
     from .flat_gather_lane import _scalar
+    from .indexing import _tile_index_block_id
+    from .indexing import match_cute_flat_row_tile_index
 
     def unit_blocks(subscript: object, tensor: torch.Tensor) -> frozenset[int] | None:
         if not isinstance(subscript, (list, tuple)):
@@ -1672,6 +2061,13 @@ def transposed_load_sites(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         if not all(type(value) is int for value in (*tensor.stride(), *tensor.size())):
             return None
         items = [item for item in subscript if item is not None]
+        if tensor.ndim == 1 and len(items) == 1 and tensor.stride(0) == 1:
+            flat_match = match_cute_flat_row_tile_index(env, items[0])
+            if flat_match is not None:
+                bid = _tile_index_block_id(env, flat_match[0])
+                if bid is not None:
+                    return frozenset({bid})
+            return None
         if len(items) != tensor.ndim or tensor.ndim < 2:
             return None
         blocks = [_block_id_of_size(env, _scalar(item)) for item in items]

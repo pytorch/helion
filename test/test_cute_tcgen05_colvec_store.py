@@ -58,7 +58,8 @@ def configured(bound: BoundKernel, overrides: dict[str, object]) -> helion.Confi
     config = {
         key: value
         for key, value in bound.config_spec.default_config().config.items()
-        if key not in ("tcgen05_persistence_model", "tcgen05_cta_group")
+        if key
+        not in ("tcgen05_persistence_model", "tcgen05_cta_group", "tcgen05_ab_stages")
     }
     return helion.Config.from_dict({**config, **overrides})
 

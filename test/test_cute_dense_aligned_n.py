@@ -28,6 +28,7 @@ from helion._compiler.cute.dense_aligned_n import dense_aligned_n_mn_b_atom_byte
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_mn_b_width
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_plan
 from helion._compiler.cute.dense_aligned_n import n_major_b_one_wave_pair128_gain
+from helion._compiler.cute.dense_aligned_n import one_cta_aligned_n_defaults
 from helion._compiler.cute.dense_aligned_n import pair_tile_wave_cost
 from helion._compiler.cute.dense_aligned_n import transposed_double_edge_without_pairs
 from helion._compiler.cute.dense_aligned_n import transposed_pair_tile_gain
@@ -66,6 +67,7 @@ from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
 from helion._compiler.cute.tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
+from helion._compiler.cute.tcgen05_constants import Tcgen05RowvecAuxFacts
 from helion._compiler.cute.tcgen05_constants import Tcgen05RowvecAuxRow
 from helion._compiler.cute.tcgen05_constants import tcgen05_last_wave_idle_sms
 from helion._compiler.cute.tcgen05_constants import (
@@ -3546,10 +3548,9 @@ def test_additive_epilogues_take_the_aligned_pair(kind):
     assert state.dense_gemm_facts is not None
     assert not state.dense_gemm_facts.plain_epilogue
     assert 224 in _search_seed_widths(bound)
-    # (the M-paired tile stays a plain product's: its two accumulator
-    # stages become its subtiles, so an epilogue with auxiliary reads no
-    # longer overlaps the next tile)
-    assert not facts._dense_aligned_n_m_pair_envelope(state)
+    # The M-paired aligned-N envelope also covers 16-bit fused epilogues on
+    # whole 512-row M grids (e.g. 512x224 on 4096^3: 2.000 exact waves).
+    assert facts._dense_aligned_n_m_pair_envelope(state)
     # (the autotune-off default keeps its own tile, ``additive_aux``)
     assert state.dense_gemm_facts.additive_aux
     assert not bound.config_spec.default_config().config.get("tcgen05_tile_n")
@@ -3560,6 +3561,15 @@ def test_additive_epilogues_take_the_aligned_pair(kind):
     assert "CtaGroup.TWO, (256, 224)" in code
     if kind == "residual":
         assert "cute.local_tile(residual, (256, 224)," in code
+    mpair_cfg = aligned_n_bf16_config(
+        block_sizes=[512, 256, 64],
+        tcgen05_tile_n=224,
+        tcgen05_ab_stages=4,
+        pid_type="persistent_interleaved",
+    )
+    mpair_code = bound.to_code(mpair_cfg)
+    assert "CtaGroup.TWO, (256, 224)" in mpair_code
+    assert "_tcgen05_msub" in mpair_code
     with pytest.raises(InvalidConfig, match="permits AB stages 1..6"):
         bound.to_code(
             aligned_n_bf16_config(**{**config.config, "tcgen05_ab_stages": 7})
@@ -3752,15 +3762,19 @@ def _fp8_bias_mm(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.
 
 
 @pytest.mark.parametrize("kind", ("sub", "residual", "square", "fp8_add"))
-def test_epilogues_outside_the_chain_keep_no_dense_facts(kind):
-    # A subtraction, an exact-shape product, a product of loads and an FP8
-    # GEMM's added row (the FP8 pair was measured with scales alone) stay
-    # outside the dense facts, so no aligned width reaches them.
+def test_fp8_rejects_and_bf16_admits_general_epilogue_dense_facts(kind):
+    # An FP8 GEMM's added row stays outside the dense facts (the FP8 pair was
+    # measured with scales alone), whereas general 16-bit fused epilogues (sub,
+    # exact-shape residual multiply, product of loads) are admitted as extended
+    # epilogues so the search can use aligned-N widths without op whitelisting.
     if kind == "fp8_add":
         a, b = scaled_args(256, 4096, 4096)[:2]
         bound = _fp8_bias_mm._bind_isolated(
             (a, b, torch.empty((4096,), dtype=torch.float32))
         )
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is None
+        assert not seeds.dense_aligned_n_seed_configs(state)
     else:
         a, b, out = _empty_bf16_mm_args(256, 4096, 4096)
         aux = (
@@ -3769,9 +3783,10 @@ def test_epilogues_outside_the_chain_keep_no_dense_facts(kind):
             else torch.empty((4096,), dtype=torch.float32)
         )
         bound = unsupported_epilogue_mm._bind_isolated((a, b, aux, kind))
-    state = bound.config_spec._cute_tcgen05_config
-    assert state.dense_gemm_facts is None
-    assert not seeds.dense_aligned_n_seed_configs(state)
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is not None
+        assert state.dense_gemm_facts.extended_epilogue
+        assert not state.dense_gemm_facts.plain_epilogue
 
 
 def test_pointwise_epilogues_take_the_aligned_pair():
@@ -4029,3 +4044,429 @@ def test_odd_width_subtile_fast_tma_and_f32_rowvec_for_simt_aux() -> None:
         assert plan_2f32.max_ab_stages == 8
         assert plan_2f32.odd_width_max_ab_stages == 7
         assert plan_2f32.store_subtile_n is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bias_silu_mm(x: torch.Tensor, y: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = torch.nn.functional.silu(
+            acc + b[tile_n].to(torch.float32)
+        ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scale_col_row_mm(
+    x: torch.Tensor, y: torch.Tensor, sc: torch.Tensor, sr: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = (
+            acc * sc[tile_n].to(torch.float32) * sr[tile_m].to(torch.float32)[:, None]
+        ).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bias_res_colvec_mm(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    b: torch.Tensor,
+    res: torch.Tensor,
+    sr: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = (
+            (acc + b[tile_n].to(torch.float32)) * sr[tile_m].to(torch.float32)[:, None]
+            + res[tile_m, tile_n].to(torch.float32)
+        ).to(x.dtype)
+    return out
+
+
+def test_general_16bit_fused_epilogues_admit_aligned_n_m_pair_and_one_cta() -> None:
+    with patch_target_facts(num_sm=152):
+        # 1. 4096^3 bias + silu gets aligned-N (224) and M-paired (512x224) seeds.
+        a, b, _ = _empty_bf16_mm_args(4096, 4096, 4096)
+        bias = torch.empty((4096,), dtype=torch.bfloat16)
+        bound = _bias_silu_mm._bind_isolated((a, b, bias))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is not None
+        assert state.dense_gemm_facts.extended_epilogue
+        search_seeds = seeds.dense_aligned_n_search_seed_configs(state)
+        assert any(
+            s.config.get("tcgen05_tile_n") == 224
+            and s.config.get("block_sizes", [0])[0] == 512
+            for s in search_seeds
+        )
+        mpair_seed = next(
+            s
+            for s in search_seeds
+            if s.config.get("tcgen05_tile_n") == 224
+            and s.config.get("block_sizes", [0])[0] == 512
+        )
+        code = bound.to_code(mpair_seed)
+        assert "CtaGroup.TWO, (256, 224)" in code
+        assert "_tcgen05_msub" in code
+
+        # 2. 64x14336x4096 bias + silu admits single-CTA aligned-N (64x96 / 64x112).
+        a64 = torch.empty((64, 4096), dtype=torch.bfloat16)
+        b64 = torch.empty((14336, 4096), dtype=torch.bfloat16).t()
+        bias64 = torch.empty((14336,), dtype=torch.bfloat16)
+        bound64 = _bias_silu_mm._bind_isolated((a64, b64, bias64))
+        state64 = bound64.config_spec._cute_tcgen05_config
+        one_cta_seeds = seeds.one_cta_aligned_n_seed_configs(state64)
+        assert any(s.config.get("tcgen05_tile_n") == 96 for s in one_cta_seeds)
+        code64 = bound64.to_code(one_cta_seeds[0])
+        assert "(64, 96)" in code64 or "(64, 112)" in code64
+
+        # 3. 8192^3 scale_col + scale_row gets M-paired CLC seeds.
+        a8, b8, _ = _empty_bf16_mm_args(8192, 8192, 8192)
+        sc8 = torch.empty((8192,), dtype=torch.bfloat16)
+        sr8 = torch.empty((8192,), dtype=torch.bfloat16)
+        bound8 = _scale_col_row_mm._bind_isolated((a8, b8, sc8, sr8))
+        state8 = bound8.config_spec._cute_tcgen05_config
+        deep8 = seeds._m_pair_deep_seed_configs(state8)
+        assert any(
+            s.config.get("block_sizes", [0])[0] == 512
+            and s.config.get("tcgen05_persistence_model") == "clc_persistent"
+            for s in deep8
+        )
+
+        # 4. 4096^3 bias + residual + colvec renders partial-N epi_tma on 512x224.
+        res4 = torch.empty((4096, 4096), dtype=torch.bfloat16)
+        sr4 = torch.empty((4096,), dtype=torch.bfloat16)
+        bound_res = _bias_res_colvec_mm._bind_isolated((a, b, bias, res4, sr4))
+        state_res = bound_res.config_spec._cute_tcgen05_config
+        res_seeds = seeds.dense_aligned_n_search_seed_configs(state_res)
+        epi_mpair = next(
+            s
+            for s in res_seeds
+            if s.config.get("tcgen05_tile_n") == 224
+            and s.config.get("block_sizes", [0])[0] == 512
+            and s.config.get("tcgen05_aux_load_mode") == "epi_tma"
+        )
+        code_res = bound_res.to_code(epi_mpair)
+        assert "CtaGroup.TWO, (256, 224)" in code_res
+        assert "_tcgen05_msub" in code_res
+        assert "tcgen05_aux_tma_atom_0" in code_res
+        assert "tcgen05_tma_store_atom" in code_res
+
+        # 5. 512x256 static epi_tma disables cross-tile aux lookahead so
+        # _tcgen05_msub is never referenced outside the subtile loop.
+        deep_res = [
+            s
+            for s in seeds._m_pair_deep_seed_configs(state_res)
+            if s.config.get("tcgen05_aux_load_mode") == "epi_tma"
+            and s.config.get("tcgen05_persistence_model", "static_persistent")
+            == "static_persistent"
+        ]
+        assert deep_res
+        code_deep_res = bound_res.to_code(deep_res[0])
+        assert "_tcgen05_msub" in code_deep_res
+        assert "tcgen05_aux_next_gmem_tile_0" not in code_deep_res
+
+        # 6. 4096^3 N-major B bias + silu admits swapped_dense_gemm_facts
+        # (256x224 swap_ab=True with hoisted colvec bias + elementwise silu).
+        b_kn = torch.empty((4096, 4096), dtype=torch.bfloat16)
+        bound_kn = _bias_silu_mm._bind_isolated((a, b_kn, bias))
+        state_kn = bound_kn.config_spec._cute_tcgen05_config
+        assert state_kn.swapped_dense_gemm_facts is not None
+        sw_seeds = seeds.swapped_dense_aligned_n_seed_configs(state_kn)
+        sw_224 = next(s for s in sw_seeds if s.config.get("tcgen05_tile_n") == 224)
+        code_sw = bound_kn.to_code(sw_224)
+        assert "CtaGroup.TWO, (256, 224)" in code_sw
+        assert "tcgen05_swapped_colvec_bvec" in code_sw
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _five_rowvec_mm(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    b0: torch.Tensor,
+    b1: torch.Tensor,
+    b2: torch.Tensor,
+    b3: torch.Tensor,
+    b4: torch.Tensor,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        v = torch.relu(acc + b0[tile_n].to(torch.float32))
+        v = torch.relu(v + b1[tile_n].to(torch.float32))
+        v = torch.relu(v + b2[tile_n].to(torch.float32))
+        v = torch.relu(v + b3[tile_n].to(torch.float32))
+        out[tile_m, tile_n] = (v + b4[tile_n].to(torch.float32)).to(x.dtype)
+    return out
+
+
+def test_aligned_n_pre_acc_wait_prices_staged_rowvec_smem() -> None:
+    """``dense_aligned_n_plan`` prices pre_acc_wait staged row buffers so
+    multiple promoted rowvec operands cannot overflow the SMEM budget."""
+    with patch_target_facts(num_sm=152):
+        a, b, _ = _empty_bf16_mm_args(4096, 3200, 4096)
+        rows = tuple(torch.empty((3200,), dtype=torch.bfloat16) for _ in range(5))
+        bound = _five_rowvec_mm._bind_isolated((a, b, *rows))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is not None
+        post_cfg = aligned_n_bf16_config(
+            tcgen05_tile_n=160,
+            tcgen05_ab_stages=8,
+            tcgen05_c_stages=2,
+            pid_type="persistent_interleaved",
+            tcgen05_aux_load_placement="post_acc_wait",
+        )
+        post_plan = facts._dense_aligned_n_plan(state, post_cfg.config)
+        assert post_plan is not None and post_plan.max_ab_stages == 8
+        pre_cfg = aligned_n_bf16_config(
+            tcgen05_tile_n=160,
+            tcgen05_ab_stages=8,
+            tcgen05_c_stages=2,
+            pid_type="persistent_interleaved",
+            tcgen05_aux_load_placement="pre_acc_wait",
+        )
+        pre_plan = facts._dense_aligned_n_plan(state, pre_cfg.config)
+        assert pre_plan is not None and pre_plan.max_ab_stages < 8
+        with pytest.raises(InvalidConfig, match="permits AB stages"):
+            bound.to_code(pre_cfg)
+        # Without complete SMEM facts (e.g. non-floating row aux operands),
+        # pre_acc_wait is refused rather than silently omitting row buffers.
+        assert (
+            dense_aligned_n_plan(
+                state.dense_gemm_facts,
+                pre_cfg.config,
+                (256, 256, 64),
+                bounds=((16, 256), (16, 256), (16, 128)),
+                sm_pairs=76,
+                sm_count=152,
+                smem_facts=None,
+            )
+            is None
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bf16_mm_fp32_out(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    _, n = b.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+    return out
+
+
+def test_single_group_one_c_stage_seeded_for_one_wave_deep_k_fp32_out() -> None:
+    """Single-output 1-wave deep-K 16-bit kernels admit tcgen05_c_stages=1 with
+    one epilogue warp group to unlock a deeper AB pipeline ring (e.g. ab=9 on
+    768x3072x16384 bf16->fp32), while multi-output fanout keeps c_stages>=2."""
+    a = torch.empty((16384, 768), dtype=torch.bfloat16).t()
+    b = torch.empty((16384, 3072), dtype=torch.bfloat16)
+    with patch_target_facts(num_sm=152):
+        bound = _bf16_mm_fp32_out._bind_isolated((a, b))
+        state = bound.config_spec._cute_tcgen05_config
+        all_seeds = seeds.autotune_seed_configs(state)
+        c1_seeds = [
+            s
+            for s in all_seeds
+            if s.config.get("block_sizes") == [256, 128, 64]
+            and s.config.get("tcgen05_c_stages") == 1
+            and s.config.get("tcgen05_ab_stages") == 9
+        ]
+        assert any(s.config.get("tcgen05_cluster_n") == 2 for s in c1_seeds)
+        assert any(s.config.get("tcgen05_cluster_n") == 1 for s in c1_seeds)
+        chosen = next(s for s in c1_seeds if s.config.get("tcgen05_cluster_n") == 2)
+        cfg = dict(chosen.config)
+        bound.config_spec.normalize(cfg, _fix_invalid=False)
+        # Default config (autotune_effort="none") must keep c_stages >= 2 so
+        # c_stages=1 remains a search-only seed and never shifts defaults.
+        assert bound.config_spec.default_config()["tcgen05_c_stages"] >= 2
+        assert cfg["tcgen05_c_stages"] == 1
+        assert cfg["tcgen05_ab_stages"] == 9
+        code = bound.to_code(helion.Config(**cfg))
+        assert "PipelineTmaStore.create(num_stages=1" in code
+
+
+def test_one_cta_aligned_n_prices_all_rowvec_stages() -> None:
+    """``one_cta_aligned_n_plan`` deducts actual row-stage SMEM across every
+    1-D rowvec operand, lookahead slot, and hoisted row-expression buffer."""
+    with patch_target_facts(num_sm=152):
+        a = torch.empty((128, 4096), dtype=torch.bfloat16)
+        b = torch.empty((14336, 4096), dtype=torch.bfloat16).t()
+        bias = torch.empty((14336,), dtype=torch.bfloat16)
+        bound = _bias_silu_mm._bind_isolated((a, b, bias))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is not None
+        assert state.pipeline_smem_facts is not None
+        cfg = {
+            **one_cta_aligned_n_defaults(acc_stages=2, store_mode="normal"),
+            "block_sizes": [128, 128, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_tile_n": 112,
+            "tcgen05_c_stages": 2,
+        }
+        plan_1 = dense_aligned_n_plan(
+            state.dense_gemm_facts,
+            cfg,
+            (128, 128, 64),
+            bounds=((16, 256), (16, 256), (16, 128)),
+            sm_pairs=76,
+            sm_count=152,
+            smem_facts=state.pipeline_smem_facts,
+            row_stage_itemsizes=(4,),
+            partial_output_row_slots=2,
+        )
+        plan_64 = dense_aligned_n_plan(
+            state.dense_gemm_facts,
+            cfg,
+            (128, 128, 64),
+            bounds=((16, 256), (16, 256), (16, 128)),
+            sm_pairs=76,
+            sm_count=152,
+            smem_facts=state.pipeline_smem_facts,
+            row_stage_itemsizes=(4,) * 64,
+            partial_output_row_slots=2,
+        )
+        hoisted_facts = Tcgen05PipelineSmemFacts(
+            input_dtype_bytes=2,
+            output_dtype_bytes=2,
+            capacity_bytes=state.dense_gemm_facts.capacity_bytes,
+            hoisted_rowvec_expr_count=32,
+        )
+        plan_hoisted = dense_aligned_n_plan(
+            state.dense_gemm_facts,
+            cfg,
+            (128, 128, 64),
+            bounds=((16, 256), (16, 256), (16, 128)),
+            sm_pairs=76,
+            sm_count=152,
+            smem_facts=hoisted_facts,
+        )
+        assert plan_1 is not None and plan_64 is not None and plan_hoisted is not None
+        assert plan_64.max_ab_stages < plan_1.max_ab_stages
+        assert plan_hoisted.max_ab_stages < plan_1.max_ab_stages
+        assert (
+            dense_aligned_n_plan(
+                state.dense_gemm_facts,
+                cfg,
+                (128, 128, 64),
+                bounds=((16, 256), (16, 256), (16, 128)),
+                sm_pairs=76,
+                sm_count=152,
+                smem_facts=None,
+            )
+            is None
+        )
+
+
+def test_aligned_n_prices_hoisted_rowvec_from_rowvec_facts_without_smem_facts() -> None:
+    """When ``pipeline_smem_facts`` is None (e.g. a boolean mask operand),
+    ``dense_aligned_n_plan`` still prices hoisted row-expression buffers from
+    ``rowvec_aux_facts`` under ``post_acc_wait``."""
+    with patch_target_facts(num_sm=152):
+        a, b, _ = _empty_bf16_mm_args(4096, 3200, 4096)
+        bias = torch.empty((3200,), dtype=torch.bfloat16)
+        bound = _bias_silu_mm._bind_isolated((a, b, bias))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.dense_gemm_facts is not None
+        post_cfg = aligned_n_bf16_config(
+            tcgen05_tile_n=160,
+            tcgen05_ab_stages=8,
+            tcgen05_c_stages=2,
+            pid_type="persistent_interleaved",
+            tcgen05_aux_load_placement="post_acc_wait",
+        )
+        base_plan = dense_aligned_n_plan(
+            state.dense_gemm_facts,
+            post_cfg.config,
+            (256, 256, 64),
+            bounds=((16, 256), (16, 256), (16, 128)),
+            sm_pairs=76,
+            sm_count=152,
+            smem_facts=None,
+            rowvec_facts=Tcgen05RowvecAuxFacts(
+                output_itemsize=2, rows=(), hoisted_rowvec_expr_count=0
+            ),
+        )
+        hoisted_plan = dense_aligned_n_plan(
+            state.dense_gemm_facts,
+            post_cfg.config,
+            (256, 256, 64),
+            bounds=((16, 256), (16, 256), (16, 128)),
+            sm_pairs=76,
+            sm_count=152,
+            smem_facts=None,
+            rowvec_facts=Tcgen05RowvecAuxFacts(
+                output_itemsize=2, rows=(), hoisted_rowvec_expr_count=6
+            ),
+        )
+        assert base_plan is not None and hoisted_plan is not None
+        assert base_plan.max_ab_stages == 8
+        assert hoisted_plan.max_ab_stages < 8
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bias_scalar_mm(
+    x: torch.Tensor, y: torch.Tensor, b: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = ((acc + b[tile_n].to(torch.float32)) * scale[()]).to(
+            x.dtype
+        )
+    return out
+
+
+def test_swapped_pointwise_keeps_silu_at_hybrid_width_and_binds_scalars() -> None:
+    """Swapped bias+pointwise never takes the bare-bias hybrid 32+16 shortcut
+    (so SiLU is never dropped at width 240, 240 % 32 == 16), and swapped bias
+    + 0-D device scalar still emits the scalar prelude before referencing it."""
+    with patch_target_facts(num_sm=152):
+        a = torch.empty((4096, 4096), dtype=torch.bfloat16)
+        b_kn = torch.empty((4096, 4096), dtype=torch.bfloat16)
+        bias = torch.empty((4096,), dtype=torch.bfloat16)
+
+        bound_silu = _bias_silu_mm._bind_isolated((a, b_kn, bias))
+        sw_silu = seeds.swapped_dense_aligned_n_seed_configs(
+            bound_silu.config_spec._cute_tcgen05_config
+        )
+        seed240 = next(s for s in sw_silu if s.config.get("tcgen05_tile_n") == 240)
+        code240 = bound_silu.to_code(seed240)
+        assert "tcgen05_tma_store_atom32" not in code240
+        assert "silu" in code240
+
+        scale = torch.empty((), dtype=torch.float32)
+        bound_sc = _bias_scalar_mm._bind_isolated((a, b_kn, bias, scale))
+        sw_sc = seeds.swapped_dense_aligned_n_seed_configs(
+            bound_sc.config_spec._cute_tcgen05_config
+        )
+        code_sc = bound_sc.to_code(sw_sc[0])
+        assert "tcgen05_swapped_colvec_bvec" in code_sc
+        assert "tcgen05_scalar = " in code_sc

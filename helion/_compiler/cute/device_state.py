@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from .register_producers import RegisterProducerRequest
     from .signed_bitfield import SignedBytePacket
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
+    from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .tcgen05_lifecycle import Tcgen05LifecycleContext
 
 
@@ -369,6 +370,7 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # The partial-output store's staged rows load one tile ahead
     # (``cute_mma``'s ``tcgen05_partial_output_row_lookahead``).
     partial_output_row_lookahead: bool = False
+    partial_output_row_lookahead_promote_f32: bool = False
     # The epilogue-issued aux ring refills across the role's tiles
     # (``cute_mma``'s ``tcgen05_epi_tma_cross_tile``).
     epi_tma_cross_tile: bool = False
@@ -458,6 +460,10 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # subtile and fragment placeholders), which the store renders after the
     # read; empty without a persistent split.
     split_k_addend: str = ""
+    # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): two contractions
+    # sharing A lowered into one ``2 * dual_b_source_bn``-wide UMMA.
+    dual_b: bool = False
+    dual_b_source_bn: int = 0
 
     @property
     def d_store_layout(self) -> str:
@@ -674,6 +680,15 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         )
 
     @property
+    def epi_tma_aux_tensor_descriptors(self) -> tuple[Tcgen05AuxTensorDescriptor, ...]:
+        """Aux descriptors staged by the epilogue-issued ``epi_tma`` ring
+        (``Tcgen05AuxTensorDescriptor.stages_through_epi_tma_ring``):
+        exact-shape rank-2 or rank-3 non-bool operands."""
+        return tuple(
+            d for d in self.aux_tensor_descriptors if d.stages_through_epi_tma_ring
+        )
+
+    @property
     def is_clc_persistent(self) -> bool:
         # Lazy import keeps this CuTe state module out of strategy import cycles
         # and compares against the enum value, so an enum rename does not leave a
@@ -809,9 +824,12 @@ class Tcgen05EpiRowPrefetch:
 class Tcgen05EpiAuxLookahead:
     """The next tile's partition of the epilogue-issued aux ring.
 
-    ``program_id``'s static role-local while renders, at the top of every
-    iteration and on a lookahead copy of the role's tile scheduler one step
-    ahead, ``valid = <the next work tile is a logical tile>`` and
+    ``scheduler_pids`` renders this at the top of each iteration — from a
+    lookahead copy of the tile scheduler one step ahead on the static
+    role-local walk, or by peeking the next scheduler-mailbox entry after
+    releasing the current tile on the scheduler-warp and CLC role-local walks
+    (``_build_role_local_while_with_scheduler``) — setting
+    ``valid = <the next work tile is a logical tile>`` and emitting
     ``bind(translate)``: the next tile's TMA partitions of the staged
     operands, ``translate`` mapping each of ``coordinates`` (the store
     lowering's expressions over the current tile's coordinates) onto the next
@@ -909,6 +927,10 @@ def is_deferred_tcgen05_fragment_epilogue(value: object) -> bool:
 # Stand-in codegen result for a node of a tcgen05 row-reduction sink, which
 # the sink's store emits (``tcgen05.row_reduction``).
 DEFERRED_TCGEN05_ROW_REDUCTION = object()
+
+# Stand-in codegen result for a node of a tcgen05 row-scatter sink, which the
+# sink's store or atomic emits (``tcgen05.row_scatter``).
+DEFERRED_TCGEN05_ROW_SCATTER = object()
 
 
 class CuteDeviceFunctionState:
@@ -1080,6 +1102,22 @@ class CuteDeviceFunctionState:
         self.tcgen05_row_reduction_sink(graphs, store)
         return tuple(self.tcgen05.row_reduction_riders.get(store, ()))
 
+    def tcgen05_row_scatter_sink(
+        self, graphs: Sequence[GraphInfo], node: Node
+    ) -> Tcgen05RowScatterSink | None:
+        """The row-scatter sink of a registered tcgen05 matmul whose store or
+        owned node ``node`` is (``tcgen05.row_scatter``)."""
+        from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
+
+        tcgen05 = self.tcgen05
+        for anchor in tcgen05.matmul_fx_nodes - tcgen05.row_scatter_sinks.keys():
+            sinks = tcgen05_row_scatter_sinks(graphs, anchor)
+            tcgen05.row_scatter_sinks[anchor] = sinks
+            for sink in sinks:
+                for owned in (sink.store, *sink.owned):
+                    tcgen05.row_scatter_sink_of[owned] = sink
+        return tcgen05.row_scatter_sink_of.get(node)
+
     def veto_collective_lane_loop_suppression(self) -> None:
         self.lanes.collective_lane_loop_suppression_vetoed = True
 
@@ -1179,24 +1217,39 @@ class CuteDeviceFunctionState:
     def register_paired_fanout_store(
         self, store: FanoutStore, post_loop_stmts: Sequence[ast.AST]
     ) -> bool:
-        """Keep the first marked body alive until its complete second store."""
+        """Collect all N fanout stores in graph order and splice once complete.
+
+        Returns ``False`` for store 0 (whose marked body receives the fused
+        loop) and ``True`` for every subsequent store (whose standalone body
+        and post-loop teardown are folded into store 0).
+        """
         from .epilogue_fanout import combine_stores
 
         tcgen05 = self.tcgen05
-        first, second = store.plan.stores
+        first = store.plan.stores[0]
         if store.site is first:
             if first in tcgen05.pending_paired_stores:
                 raise exc.BackendUnsupported("cute", "duplicate paired fanout store")
-            tcgen05.pending_paired_stores[first] = store
+            tcgen05.pending_paired_stores[first] = [store]
             return False
-        if store.site is not second or first not in tcgen05.pending_paired_stores:
+        pending = tcgen05.pending_paired_stores.get(first)
+        if pending is None:
             raise exc.BackendUnsupported("cute", "unordered paired fanout stores")
-        combine_stores(tcgen05.pending_paired_stores.pop(first), store)
+        expected_index = len(pending)
+        if (
+            expected_index >= len(store.plan.stores)
+            or store.site is not store.plan.stores[expected_index]
+        ):
+            raise exc.BackendUnsupported("cute", "unordered paired fanout stores")
+        pending.append(store)
         tcgen05.per_tile_stmt_ids.remove(id(store.main))
         tcgen05.epi_role_stmt_ids.remove(id(store.main))
         tcgen05.post_loop_stmt_ids.difference_update(
             id(stmt) for stmt in post_loop_stmts
         )
+        if len(pending) == len(store.plan.stores):
+            combine_stores(*tcgen05.pending_paired_stores.pop(first))
+            tcgen05.fanout_shared_rings.pop(first, None)
         return True
 
     def register_tcgen05_sched_pipeline_plan(

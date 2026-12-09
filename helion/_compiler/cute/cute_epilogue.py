@@ -10,51 +10,29 @@ is structurally an *identity-style* store the role-local tcgen05 epilogue
 register. The reachability check
 (``reach_tcgen05_matmul_anchors`` in :mod:`cute_fx_walk`) only proves
 *reachability* — that the value depends on a tcgen05-registered matmul
-fx_node — and is the loud-failure backstop. This module owns the
-*narrower* whitelist-based classifier that produces a renderable inline
-expression for these cases:
+fx_node — and is the loud-failure backstop. This module owns the epilogue
+classifier that produces a renderable inline expression over per-thread
+``cute.TensorSSA`` fragments:
 
-- Unary chains: ``matmul -> [whitelisted unary op]* ->
-  [convert_element_type] -> store``, where the terminal cast is omitted for
-  same-dtype stores and every op in the chain has
-  exactly one tensor input (the prior tensor result) and zero or more
-  compile-time scalar arguments.
-- Auxiliary-tensor binary ops: same shape as above, but one or more
-  steps are ``add/sub/mul/div`` with the chain carrier as one
-  operand and an elementwise expression rooted in one or more
-  ``helion.language.load(aux_tensor, [...])`` calls as the other.
-  Auxiliary expressions may use the same whitelisted unary and
-  scalar-binary operations as the carrier chain without flattening
-  their floating-point association. Explicit FP16/BF16/FP32 conversions are
-  explicit steps in auxiliary expressions and on the accumulator carrier;
-  each converts through the requested type and back to FP32 so every
-  rounding boundary is preserved.
-  Two aux load shapes are accepted: the
-  exact-shape rank-2 form (``residual[tile_m, tile_n]``) and the
-  rank-1 trailing-axis (rowvec) broadcast form (``bias[tile_n]``).
-  See :class:`_AuxiliaryTensorLoadExpr` for the canonical contract.
-- Tile-uniform scalars: a host scalar lifted into the kernel
-  (``alpha * acc`` with a captured Python float) or a rank-0 aux load
-  (``acc * scale[()]``) is a :class:`_RuntimeScalarExpr` leaf rendered
-  inline as one ``cutlass.Float32`` value. A 0-d constant (Inductor's FP32
-  ``hl.full([], c)``, or a traced ``aten.scalar_tensor`` at a select's 16-bit
-  or FP32 dtype) is the literal it holds, and a boolean mask converts to its
-  exact 0/1 promotion.
-- Selects: ``where(cond, literal, carrier)`` (either branch order) on an
-  auxiliary boolean condition, rendered as ``cute.where``; inside an
-  expression, ``where(cond, a, b)`` over expression or literal branches.
-- Steps that read the carrier more than once (GELU backward
-  ``acc * f(x) + acc * g(x)``, SELU backward ``where(c, acc * k1 * exp(x),
-  acc * k2)``): the expression down to the carrier paths' join is one step
-  (``_classify_carrier_dag``).
-
-Forms outside these — 3-D underlying tensors with a static collapse,
-mismatched indices, leading-axis rank-1 (``bias[tile_m]``), kwargs — are
-rejected to the loud-failure backstop.
-
-Any op outside the whitelist (reductions, shape changes,
-auxiliary-tensor loads with unsupported indexing, etc.) bails to
-``None`` so the loud-failure diagnostic keeps firing for those shapes.
+- Fast-path peephole matchers run first to preserve packed ``f32x2`` math
+  templates (``silu``, ``tanh``, ``gelu``, ``sigmoid``), promoted rowvec
+  staging, and fanout prefix sharing for common unary, scalar-binary,
+  auxiliary-binary, and ``where`` select forms.
+- General pure-pointwise FX DAG fallback (:mod:`tcgen05.pointwise_epilogue`):
+  any acyclic elementwise FX node whose ``meta["lowering"]`` is an Inductor
+  :class:`PointwiseLowering` — including arbitrary depth, multi-use carrier
+  diamonds, kwarg-bearing forms (``add(..., alpha=k)``), ``clamp`` / ``pow`` /
+  trig / rounding / ``expm1`` / ``log1p`` / ``rsqrt`` / ``isnan`` / ``isinf`` /
+  ``copysign`` / ``sign``, and intermediate ``int8`` / ``int32`` / FP8 casts —
+  lowers directly to verified ``cute.TensorSSA`` mini-SSA statements while
+  reusing all existing TMA/SIMT/rowvec auxiliary loaders and
+  :class:`_RuntimeScalarExpr` tile-uniform scalars.
+- Position-remapping ops (``flip``, ``transpose``, ``roll``, ``gather``),
+  coordinate-dependent ``index_expr`` (``mi.index``, ``ni.index``), RNG ops,
+  non-floating store destinations (``bool``, integer outputs), ``float64`` /
+  ``int64`` intermediates, and unsupported auxiliary load shapes still bail to
+  ``None`` so ``fragment_epilogue`` or the loud-failure diagnostic handles
+  them.
 
 The classifier is intentionally side-effect-free; the splice site in
 ``_codegen_cute_store_tcgen05_tile`` is responsible for substituting the
@@ -80,13 +58,14 @@ import torch
 
 from ...language import _tracing_ops
 from ...language import memory_ops
+from ...language import view_ops
 from ...language._gelu_tanh_approx import _gelu_erf
 from ...language._gelu_tanh_approx import _gelu_tanh_approx
-from ...language._gelu_tanh_approx import epilogue_unary_step_template
 from ...language._gelu_tanh_approx import gelu_erf_epilogue_unary_step_template
 from ...language._tracing_ops import _get_symnode
 from ...language.creation_ops import full as helion_full
 from ..compile_environment import CompileEnvironment
+from ..inductor_lowering import PointwiseLowering
 from .cute_fx_walk import aux_tensor_load_kind
 from .cute_fx_walk import build_inner_outputs_index
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
@@ -95,9 +74,11 @@ from .dtypes import narrow_common_dtype
 from .dtypes import round_scalar
 from .gelu_tanh_approx import FAST_MATH_UNARY_OPS
 from .gelu_tanh_approx import fast_math_unary_template
-from .math_templates import FAST_MATH_LOGISTIC_RECIPROCAL_TEMPLATE
+from .gelu_tanh_approx import gelu_tanh_cute_template
 from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import float_literal
+from .tcgen05.pointwise_epilogue import PointwiseInputSpec
+from .tcgen05.pointwise_epilogue import lower_pointwise_to_tensorssa
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 
 if TYPE_CHECKING:
@@ -152,15 +133,31 @@ def _round_epilogue_expression(template: str, dtype: torch.dtype | None) -> str:
     return f"({template}).to({_FLOAT_CAST_TYPES[dtype]}).to(cutlass.Float32)"
 
 
-def _unary_step_for(target: object) -> _UnaryOp | None:
+def _unary_step_for(target: object, *, carrier: bool = False) -> _UnaryOp | None:
     """The accepted zero-arg unary step for ``target``, in the current
     settings' math regime: under ``fast_math`` the DSL math calls and the
-    exact-GELU helper take ``fastmath=True`` (as the pointwise lowering of
-    the same ops does)."""
+    packed epilogue helpers take ``fastmath=True`` (as the pointwise lowering
+    of the same ops does).
+
+    Carrier-dependent ``exp`` uses ``_cute_exp_exact_f32x2``; aux-only ``exp``
+    (e.g. ``torch.exp(scale_m * scale_n)`` hoisted into an aux sub-expression
+    where the operand may be a scalar or per-subtile aux product) keeps
+    ``cute.math.exp`` so aux expressions preserve their inline form.
+    """
     step = _ZERO_ARG_TARGETS.get(target)
+    if step is None:
+        return None
     if (
-        step is not None
-        and step.op_name in FAST_MATH_UNARY_OPS
+        target is _gelu_tanh_approx
+        and not CompileEnvironment.current().settings.fp_contraction
+    ):
+        # ``_cute_gelu_tanh_exact_f32x2`` emits an explicit ``fma_packed_f32x2``
+        # that ``-fma=0`` does not split; fall back to the plain template.
+        return dataclasses.replace(step, template=gelu_tanh_cute_template())
+    if carrier and target is torch.ops.aten.exp.default:
+        step = dataclasses.replace(step, template=_EXP_PACKED_TEMPLATE)
+    if (
+        step.op_name in FAST_MATH_UNARY_OPS
         and CompileEnvironment.current().settings.fast_math
     ):
         return dataclasses.replace(
@@ -229,7 +226,21 @@ class _RuntimeScalarExpr:
 
 @dataclasses.dataclass(frozen=True)
 class _CurrentTensorExpr:
-    """The current accumulator-derived value at one chain step."""
+    """The current accumulator-derived value at one chain step.
+
+    ``actual_dtype`` is the CuTe ``TensorSSA`` element dtype of the carrier
+    entering the step (``torch.float32`` for all FP16/BF16/FP32 steps; native
+    ``bool`` / integer / FP8 dtype when a general ``_PointwiseTensorExpr`` step
+    produces a non-float-compute fragment).
+    """
+
+    actual_dtype: torch.dtype = torch.float32
+
+
+@dataclasses.dataclass(frozen=True)
+class _SecondCarrierTensorExpr:
+    """The second accumulator value of a dual-accumulator epilogue (e.g. the up
+    branch of ``act(acc_g) * acc_u``)."""
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -307,12 +318,34 @@ class _SelectTensorExpr:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class _PointwiseTensorExpr:
+    """An arbitrary pure-pointwise FX node lowered over ``cute.TensorSSA``
+    fragments via Helion's Inductor :class:`PointwiseLowering` IR."""
+
+    op_name: str
+    operands: tuple[_TensorExpr, ...]
+    program: tuple[tuple[str, str], ...]
+    result_expr: str
+    result_dtype: torch.dtype
+    actual_dtype: torch.dtype
+    is_tensor_ssa: bool
+    transcendental_count: int = 0
+    uses_tensor_only_ops: bool = False
+
+    @functools.cached_property
+    def contains_current(self) -> bool:
+        return any(_tensor_expr_contains_current(operand) for operand in self.operands)
+
+
 _TensorExpr = (
     _CurrentTensorExpr
+    | _SecondCarrierTensorExpr
     | _AuxiliaryTensorLoadExpr
     | _UnaryTensorExpr
     | _BinaryTensorExpr
     | _SelectTensorExpr
+    | _PointwiseTensorExpr
     | _RuntimeScalarExpr
 )
 
@@ -320,33 +353,74 @@ _TensorExpr = (
 # The aux-leaf template of an FP32 conversion of the loaded value
 # (``aux.to(torch.float32)``; ``_canonical_aux_load_operand``).
 _F32_CAST_AUX_TEMPLATE = "({aux}).to(cutlass.Float32)"
-# Leaf templates whose 16-bit operand reaches the FP32 root unrounded: the
-# bare load, which the DSL promotes, and Inductor's explicit FP32 conversion
-# (``bias.to(torch.float32) + acc``).
+# Leaf templates whose 16-bit operand reaches FP32 epilogue ops unrounded: the
+# bare load, which the DSL promotes in unrounded FP32 binary ops, and an
+# explicit FP32 conversion (``bias.to(torch.float32)``).
 _F32_PROMOTED_LEAF_TEMPLATES = ("{aux}", _F32_CAST_AUX_TEMPLATE)
+
+
+def _bare_leaf_only_in_unrounded_binary(
+    expr: _TensorExpr, leaf: _AuxiliaryTensorLoadExpr
+) -> tuple[bool, bool]:
+    """Return ``(found, safe)`` for a bare 16-bit ``leaf`` inside ``expr``.
+
+    ``safe`` is True only when every occurrence of ``leaf`` in ``expr`` is a
+    direct operand of an unrounded FP32 ``_BinaryTensorExpr`` (no ``.to(``
+    in ``op_template``), so pre-widening the staged row to FP32 is
+    bit-identical.
+    """
+    if expr is leaf:
+        return True, False
+    if isinstance(expr, _BinaryTensorExpr):
+        unrounded = ".to(" not in expr.op_template
+        found = False
+        for child in (expr.lhs, expr.rhs):
+            if child is leaf:
+                if not unrounded:
+                    return True, False
+                found = True
+            else:
+                c_found, c_safe = _bare_leaf_only_in_unrounded_binary(child, leaf)
+                if not c_safe:
+                    return True, False
+                found = found or c_found
+        return found, True
+    if isinstance(expr, _UnaryTensorExpr):
+        return _bare_leaf_only_in_unrounded_binary(expr.operand, leaf)
+    if isinstance(expr, _SelectTensorExpr):
+        found = False
+        for child in (expr.condition, *expr.branch_exprs):
+            c_found, c_safe = _bare_leaf_only_in_unrounded_binary(child, leaf)
+            if not c_safe:
+                return True, False
+            found = found or c_found
+        return found, True
+    return False, True
 
 
 def aux_leaf_promoted_by_f32_root(
     chain: Tcgen05UnaryEpilogueChain, leaf: _AuxiliaryTensorLoadExpr
 ) -> bool:
-    """Whether ``leaf`` is consumed only by the FP32 root ``acc <op> aux`` step.
+    """Whether ``leaf`` is always read as FP32 by ``chain``.
 
-    True when the chain is that single step, the leaf carries no cast wrapper
-    other than an explicit FP32 conversion and the step's result dtype is FP32
-    (``_round_epilogue_expression`` left the template unrounded), i.e. the
-    loaded operand reaches the op as FP32. A 16-bit leaf may then be staged
-    already converted: the fp16/bf16 -> fp32 conversion is exact, so the
-    result is bit-identical (the conversion of the staged FP32 value is the
-    identity).
+    True when ``leaf`` carries an explicit FP32 conversion wrapper
+    (``_F32_CAST_AUX_TEMPLATE``, e.g. ``bias[tile_n].to(torch.float32)``), or
+    when it is a bare 16-bit load consumed only as a direct operand of
+    unrounded FP32 binary ops in ``chain``. A 16-bit leaf may then be staged
+    already converted: fp16/bf16 -> fp32 is exact, and the explicit FP32 cast
+    on a staged FP32 value is the identity.
     """
-    if leaf.template not in _F32_PROMOTED_LEAF_TEMPLATES or len(chain.steps) != 1:
+    if leaf.template not in _F32_PROMOTED_LEAF_TEMPLATES or not chain.steps:
         return False
-    root = chain.steps[0].expr
-    if not isinstance(root, _BinaryTensorExpr) or ".to(" in root.op_template:
-        return False
-    return (isinstance(root.lhs, _CurrentTensorExpr) and root.rhs is leaf) or (
-        isinstance(root.rhs, _CurrentTensorExpr) and root.lhs is leaf
-    )
+    if leaf.template == _F32_CAST_AUX_TEMPLATE:
+        return True
+    saw_use = False
+    for step in chain.steps:
+        found, safe = _bare_leaf_only_in_unrounded_binary(step.expr, leaf)
+        if not safe:
+            return False
+        saw_use = saw_use or found
+    return saw_use
 
 
 def tcgen05_rowvec_aux_row(
@@ -354,7 +428,7 @@ def tcgen05_rowvec_aux_row(
 ) -> Tcgen05RowvecAuxRow:
     """The row stage an N-broadcast (``bias[tile_n]``) aux leaf of
     ``itemsize`` bytes takes: staged converted to FP32 when it is a 16-bit
-    leaf only the FP32 root reads (``aux_leaf_promoted_by_f32_root``)."""
+    leaf always read as FP32 by ``chain`` (``aux_leaf_promoted_by_f32_root``)."""
     return Tcgen05RowvecAuxRow(
         itemsize=itemsize,
         promoted=itemsize == 2 and aux_leaf_promoted_by_f32_root(chain, leaf),
@@ -376,7 +450,7 @@ def tcgen05_rowvec_stage_copy_shape(
     max_threads = epi_warp_count * 32
     if aux_extent is None or max_threads <= 0 or bn % 32 != 0:
         return None
-    copy_elems = max(1, bn // max_threads)
+    copy_elems = max(1, (bn + max_threads - 1) // max_threads)
     if bn % copy_elems != 0 or aux_extent % copy_elems != 0:
         return None
     threads = bn // copy_elems
@@ -398,7 +472,7 @@ def aux_leaf_takes_promoted_f32_stage(
 
     One predicate for the matmul plan (which picks the (128, 32) subtile for
     such epilogues) and the store lowering (which allocates the stage): a
-    16-bit N-broadcast row consumed only by the FP32 root op
+    16-bit N-broadcast row always read as FP32 by ``chain``
     (:func:`aux_leaf_promoted_by_f32_root`) whose width splits into whole
     cooperative copies (:func:`tcgen05_rowvec_stage_copy_shape`). The
     store-site conditions both sides also require -- ``pre_acc_wait``, a
@@ -590,6 +664,8 @@ class _AuxiliaryTensorExprStep:
         aux_locals_by_expr: _LeafBindings,
         local_name_factory: object,
         prelude_indent: str,
+        bound_locals: dict[int, str] | None = None,
+        second_carrier_name: str = "",
     ) -> tuple[str, str]:
         """Render this step with an explicit local binding for each load leaf."""
         assert all(operand in aux_locals_by_expr for operand in self.operands)
@@ -599,6 +675,8 @@ class _AuxiliaryTensorExprStep:
             aux_locals_by_expr,
             local_name_factory,
             prelude_indent,
+            bound_locals=bound_locals,
+            second_carrier_name=second_carrier_name,
         )
 
 
@@ -623,9 +701,12 @@ _RELU_TEMPLATE = (
 )
 _ABS_TEMPLATE = "cute.math.absf({inner})"
 _NEG_TEMPLATE = "(-({inner}))"
-_TANH_TEMPLATE = "cute.math.tanh({inner})"
+_TANH_TEMPLATE = "_cute_tanh_exact_f32x2({inner})"
 _EXP_TEMPLATE = "cute.math.exp({inner})"
+_EXP_PACKED_TEMPLATE = "_cute_exp_exact_f32x2({inner})"
+_GELU_TANH_TEMPLATE = "_cute_gelu_tanh_exact_f32x2({inner})"
 _LOG_TEMPLATE = "cute.math.log({inner})"
+_LOG1P_TEMPLATE = "_cute_log1p_exact_f32x2({inner})"
 _SQRT_TEMPLATE = "cute.math.sqrt({inner})"
 _ERF_TEMPLATE = "cute.math.erf({inner})"
 # Use the same FP32 expression as the default pointwise sigmoid lowering.
@@ -639,16 +720,16 @@ _SIGMOID_TEMPLATE = SIGMOID_TEMPLATE.format(x="{inner}")
 # resolves to a single SSA name (no source-size blowup).
 # ``x * sigmoid(x)``: the sigmoid contract, with or without ``fast_math``.
 _SILU_SIGMOID_TEMPLATE = f"(({{inner}}) * {_SIGMOID_TEMPLATE})"
-# ``x / (1 + exp(-x))`` without ``fast_math``: the quotient of the exactly
-# reduced ``cute.math.exp`` as the launch divides (no
-# reciprocal-then-multiply, which rounds twice).
-_SILU_DIVISION_TEMPLATE = "(({inner}) / (1.0 + cute.math.exp(-({inner}))))"
+# ``x / (1 + exp(-x))`` without ``fast_math``: packed ``_exp_f32x2_parts_ptx``
+# plus conditional ``d > 2**126`` scaling and ``rcp.approx.ftz`` matching
+# ``div.full.f32`` bit for bit (or ``x / d`` under ``exact_div=True`` for
+# ``Settings.cute_exact_division`` / ``div.rn.f32``).
+_SILU_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner})"
+_SILU_EXACT_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, exact_div=True)"
 # ``x / (1 + exp(-x))`` under ``fast_math``: the pointwise quotient is
 # ``div.approx.ftz``, the product with ``rcp.approx.ftz`` of the
 # ``ex2.approx.ftz`` denominator (``_silu_step``).
-_SILU_FAST_DIVISION_TEMPLATE = (
-    "(({inner}) * " + FAST_MATH_LOGISTIC_RECIPROCAL_TEMPLATE.format(x="{inner}") + ")"
-)
+_SILU_FAST_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, fastmath=True)"
 
 
 def _add_const_template(scalar: float) -> str:
@@ -712,12 +793,11 @@ def _scalar_binary_template(
 # (the FX target the ``aten.gelu.default`` decomp materializes for
 # the ``approximate="tanh"`` overload), not an aten op. The wrapper
 # is the same object every FX traced kernel sees, so identity-keying
-# off it is stable across kernels. The template renders the standard
-# tanh-approximation GELU polynomial inline (``0.5 * x * (1 +
-# cute.math.tanh(kappa * (x + 0.044715 * (x * x * x))))``); see
-# ``helion/language/_gelu_tanh_approx.py`` for constants and
-# motivation. The renderer always passes a bound local for ``{inner}``,
-# so the five occurrences of ``x`` do not duplicate a complex expression.
+# off it is stable across kernels. The template routes through the
+# op-major packed f32x2 helper ``_cute_gelu_tanh_exact_f32x2`` using
+# PyTorch's exact grouping ``0.5 * x * (1 + tanh(kappa * (x +
+# 0.044715 * (x * x * x))))``; see ``helion/language/_gelu_tanh_approx.py``
+# for constants and motivation.
 _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
     torch.ops.aten.relu.default: _UnaryOp(
         op_name="relu",
@@ -733,6 +813,9 @@ _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
     ),
     torch.ops.aten.log.default: _UnaryOp(
         op_name="log", template=_LOG_TEMPLATE, transcendental=True
+    ),
+    torch.ops.aten.log1p.default: _UnaryOp(
+        op_name="log1p", template=_LOG1P_TEMPLATE, transcendental=True
     ),
     torch.ops.aten.sqrt.default: _UnaryOp(
         op_name="sqrt", template=_SQRT_TEMPLATE, transcendental=True
@@ -755,12 +838,11 @@ _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
         transcendental=True,
     ),
     # ``F.gelu(x, approximate="tanh")`` (mapped to ``_gelu_tanh_approx``
-    # by the device_ir decomp) — single FX node folding the polynomial
-    # which references ``x`` 4 times. The chain renderer already has a
-    # bound carrier local, so the polynomial can reuse that local directly.
+    # by the device_ir decomp) — single FX node routed through the packed
+    # f32x2 helper ``_cute_gelu_tanh_exact_f32x2``.
     _gelu_tanh_approx: _UnaryOp(
         op_name="gelu_tanh_approx",
-        template=epilogue_unary_step_template(),
+        template=_GELU_TANH_TEMPLATE,
         transcendental=True,
     ),
     # Conversions require their dtype argument and are handled separately by
@@ -923,6 +1005,17 @@ def _fold_scalar_literal(arg: object) -> object:
     ):
         value = arg.args[1]
     elif (
+        arg.target is torch.ops.aten.full.default
+        and len(arg.args) >= 2
+        and arg.args[0] == []
+        and isinstance(val, torch.Tensor)
+        and val.ndim == 0
+        and val.dtype in _FLOAT_CAST_TYPES
+    ):
+        value = arg.args[1]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = _round_literal(value, val.dtype, finite=False)
+    elif (
         arg.target is torch.ops.aten.scalar_tensor.default
         and len(arg.args) == 1
         and arg.kwargs.get("dtype") in _FLOAT_CAST_TYPES
@@ -1084,7 +1177,10 @@ def _column_broadcast_operand(
     (``b[tile_n].to(torch.float32)[:, None]``). Any other operand comes
     back unchanged with ``"{aux}"``, so callers check that it is a load."""
     column = _mask_base_from_broadcast(node, data_axis=0)
-    return None if column is None else _canonical_aux_load_operand(column)
+    if column is None:
+        return None
+    load, template, _ = _canonical_aux_load_operand(column)
+    return load, template
 
 
 def _rank1_column_vector_load(
@@ -1140,31 +1236,68 @@ def _rank1_column_vector_load(
     return load, template
 
 
-def _canonical_aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
-    """Return the underlying aux load plus its local-value template.
+def _unwrap_broadcast_aux_subscript(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, int | None]:
+    """Unwrap a rank-3 singleton-axis broadcast subscript around an aux operand.
+
+    Recognizes ``x[None, :, :]`` (insert axis 0: batch-broadcast of a 2-D
+    exact mask ``mask[tile_m, tile_n]``) and ``x[:, None, :]`` (insert axis 1:
+    row-broadcast of a per-batch row vector ``alibi[tile_l, 0, tile_n]``).
+    Every other subscript (colvec ``[:, None]`` / ``[:, :, None]``, non-full
+    slices, gathers) stays unstripped so the caller rejects it.
+    """
+    if (
+        node.op == "call_function"
+        and node.target is view_ops.subscript
+        and not node.kwargs
+        and len(node.args) == 2
+        and isinstance(node.args[0], torch.fx.Node)
+        and isinstance(node.args[1], (list, tuple))
+        and len(node.args[1]) == 3
+    ):
+        inner = node.args[0]
+        inner_val = inner.meta.get("val")
+        sub = node.args[1]
+        full = slice(None, None, None)
+        if isinstance(inner_val, torch.Tensor) and inner_val.ndim == 2:
+            if sub[0] is None and sub[1] == full and sub[2] == full:
+                return inner, 0
+            if sub[0] == full and sub[1] is None and sub[2] == full:
+                return inner, 1
+    return node, None
+
+
+def _canonical_aux_load_operand(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, str, int | None]:
+    """Return ``(load_node, aux_template, broadcast_insert_axis)``.
 
     Preserve the existing raw-load/fp32-load source and hoisting fast paths.
     Other supported conversions are explicit nodes in the auxiliary tree.
     """
-    if _is_helion_load_node(node):
-        return node, "{aux}"
+    unwrapped, insert_axis = _unwrap_broadcast_aux_subscript(node)
+    if _is_helion_load_node(unwrapped):
+        return unwrapped, "{aux}", insert_axis
     if (
-        node.op == "call_function"
-        and node.target is torch.ops.prims.convert_element_type.default
-        and not node.kwargs
-        and len(node.args) == 2
-        and node.args[1] is torch.float32
-        and isinstance(node.args[0], torch.fx.Node)
-        and _auxiliary_cast_operand(node) is not None
+        unwrapped.op == "call_function"
+        and unwrapped.target is torch.ops.prims.convert_element_type.default
+        and not unwrapped.kwargs
+        and len(unwrapped.args) == 2
+        and unwrapped.args[1] is torch.float32
+        and isinstance(unwrapped.args[0], torch.fx.Node)
+        and _auxiliary_cast_operand(unwrapped) is not None
     ):
-        inner = node.args[0]
+        inner = unwrapped.args[0]
         if _is_helion_load_node(inner):
-            return inner, _F32_CAST_AUX_TEMPLATE
-    return node, "{aux}"
+            return inner, _F32_CAST_AUX_TEMPLATE, insert_axis
+    return node, "{aux}", None
 
 
-def _aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
-    """Return ``(load_node, aux_template)`` for accepted aux operands.
+def _aux_load_operand(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, str, int | None]:
+    """Return ``(load_node, aux_template, broadcast_insert_axis)`` for accepted aux operands.
 
     ``aux_template`` is a ``{aux}``-keyed expression applied to the loaded
     per-thread aux local before the outer binary op. This covers wrapped
@@ -1172,13 +1305,13 @@ def _aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
     without broadening the general chain model to arbitrary non-scalar binary
     reuse.
     """
-    load_node, aux_template = _canonical_aux_load_operand(node)
+    load_node, aux_template, insert_axis = _canonical_aux_load_operand(node)
     if load_node is not node:
-        return load_node, aux_template
+        return load_node, aux_template, insert_axis
     if node.op != "call_function" or node.target is not torch.ops.aten.mul.Tensor:
-        return node, "{aux}"
+        return node, "{aux}", None
     if node.kwargs or len(node.args) < 2:
-        return node, "{aux}"
+        return node, "{aux}", None
     lhs, rhs = _binary_operands(node)
     if isinstance(lhs, torch.fx.Node):
         scalar = _extract_scalar(rhs)
@@ -1187,21 +1320,25 @@ def _aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
         scalar = _extract_scalar(lhs)
         inner = rhs
     else:
-        return node, "{aux}"
+        return node, "{aux}", None
     if scalar is None:
-        return node, "{aux}"
-    load_node, inner_template = _canonical_aux_load_operand(inner)
+        return node, "{aux}", None
+    load_node, inner_template, insert_axis = _canonical_aux_load_operand(inner)
     if load_node is inner and not _is_helion_load_node(load_node):
-        return node, "{aux}"
+        return node, "{aux}", None
     if len(inner.users) > 1 or len(load_node.users) > 1:
         # The load's other uses (GELU backward reads ``x`` bare and as
         # ``x * 0.5``) read the same leaf: one load, the scale a separate step.
-        return node, "{aux}"
+        return node, "{aux}", None
     load_dtype = _node_tensor_dtype(load_node)
     if load_dtype is None or not load_dtype.is_floating_point:
-        return node, "{aux}"
-    return load_node, _round_epilogue_expression(
-        f"(({inner_template}) * {scalar!r})", _node_tensor_dtype(node)
+        return node, "{aux}", None
+    return (
+        load_node,
+        _round_epilogue_expression(
+            f"(({inner_template}) * {scalar!r})", _node_tensor_dtype(node)
+        ),
+        insert_axis,
     )
 
 
@@ -1229,7 +1366,7 @@ def _is_auxiliary_tensor_expr_node(node: torch.fx.Node, depth: int = 0) -> bool:
         return False
     if _runtime_scalar(node) is not None:
         return True
-    load_node, _ = _aux_load_operand(node)
+    load_node, _, _ = _aux_load_operand(node)
     if _is_helion_load_node(load_node):
         return True
     # a rank-1 column vector (``_rank1_column_vector_load``), so the carrier
@@ -1300,7 +1437,13 @@ _LeafExpr = TypeVar("_LeafExpr", _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
 
 def _tensor_expr_children(expr: _TensorExpr) -> tuple[_TensorExpr, ...]:
     if isinstance(
-        expr, (_CurrentTensorExpr, _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
+        expr,
+        (
+            _CurrentTensorExpr,
+            _SecondCarrierTensorExpr,
+            _AuxiliaryTensorLoadExpr,
+            _RuntimeScalarExpr,
+        ),
     ):
         return ()
     if isinstance(expr, _UnaryTensorExpr):
@@ -1309,6 +1452,8 @@ def _tensor_expr_children(expr: _TensorExpr) -> tuple[_TensorExpr, ...]:
         return (expr.lhs, expr.rhs)
     if isinstance(expr, _SelectTensorExpr):
         return (expr.condition, *expr.branch_exprs)
+    if isinstance(expr, _PointwiseTensorExpr):
+        return expr.operands
     raise AssertionError(f"unexpected tensor expression: {type(expr).__name__}")
 
 
@@ -1350,14 +1495,100 @@ def _auxiliary_tensor_expr_operands(
     return _tensor_expr_leaves(expr, _AuxiliaryTensorLoadExpr)
 
 
+def _contains_colvec_leaf(expr: _TensorExpr) -> bool:
+    """Whether ``expr`` reads any column-vector (``broadcast_axis == 2``) leaf.
+
+    ``store_epilogue`` materializes column vectors either as a per-row scalar
+    or as a full ``TensorSSA`` fragment depending on the config's epilogue tile
+    geometry, so forms that require a fixed scalar-vs-fragment representation
+    must decline expressions containing a column-vector leaf.
+    """
+    return any(
+        leaf.broadcast_axis == 2 for leaf in _auxiliary_tensor_expr_operands(expr)
+    )
+
+
+def _select_has_tensor_branch(expr: _SelectTensorExpr) -> bool:
+    """Whether at least one branch of ``expr`` renders as a ``TensorSSA``."""
+    return any(
+        not isinstance(branch, float)
+        and (_tensor_expr_contains_current(branch) or _has_tensor_leaf(branch))
+        for branch in (expr.on_true, expr.on_false)
+    )
+
+
 def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
-    if isinstance(expr, _CurrentTensorExpr):
+    """Whether ``expr`` references the accumulator carrier, evaluated
+    iteratively so deep epilogue DAGs never hit Python's recursion limit."""
+    if isinstance(expr, (_CurrentTensorExpr, _SecondCarrierTensorExpr)):
         return True
     if isinstance(expr, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)):
         return False
-    if isinstance(expr, (_UnaryTensorExpr, _BinaryTensorExpr, _SelectTensorExpr)):
-        return expr.contains_current
-    raise AssertionError(f"unexpected tensor expression: {type(expr).__name__}")
+    if not isinstance(
+        expr,
+        (
+            _UnaryTensorExpr,
+            _BinaryTensorExpr,
+            _SelectTensorExpr,
+            _PointwiseTensorExpr,
+        ),
+    ):
+        raise AssertionError(f"unexpected tensor expression: {type(expr).__name__}")
+    cached = expr.__dict__.get("contains_current")
+    if cached is not None:
+        return bool(cached)
+    stack: list[tuple[_TensorExpr, bool]] = [(expr, False)]
+    while stack:
+        node, expanded = stack.pop()
+        if (
+            isinstance(
+                node,
+                (
+                    _CurrentTensorExpr,
+                    _SecondCarrierTensorExpr,
+                    _AuxiliaryTensorLoadExpr,
+                    _RuntimeScalarExpr,
+                ),
+            )
+            or "contains_current" in node.__dict__
+        ):
+            continue
+        if expanded:
+            val = any(
+                True
+                if isinstance(c, (_CurrentTensorExpr, _SecondCarrierTensorExpr))
+                else (
+                    False
+                    if isinstance(c, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr))
+                    else bool(c.__dict__["contains_current"])
+                )
+                for c in _tensor_expr_children(node)
+            )
+            object.__setattr__(node, "contains_current", val)
+        else:
+            stack.append((node, True))
+            for child in _tensor_expr_children(node):
+                if (
+                    not isinstance(
+                        child,
+                        (
+                            _CurrentTensorExpr,
+                            _SecondCarrierTensorExpr,
+                            _AuxiliaryTensorLoadExpr,
+                            _RuntimeScalarExpr,
+                        ),
+                    )
+                    and "contains_current" not in child.__dict__
+                ):
+                    stack.append((child, False))
+    return bool(expr.__dict__["contains_current"])
+
+
+def _tensor_expr_uses_second_carrier(expr: _TensorExpr) -> bool:
+    return any(
+        isinstance(node, _SecondCarrierTensorExpr)
+        for node in _distinct_tensor_expr_nodes((expr,))
+    )
 
 
 def _render_runtime_scalar(expr: _RuntimeScalarExpr) -> str:
@@ -1389,6 +1620,8 @@ def _render_auxiliary_tensor_expr(
     local_name_factory: object,
     prelude_indent: str,
     bound_locals: dict[int, str] | None = None,
+    *,
+    second_carrier_name: str = "",
 ) -> tuple[str, str]:
     """Render an expression tree into bound TensorSSA locals.
 
@@ -1399,16 +1632,32 @@ def _render_auxiliary_tensor_expr(
         bound_locals = {}
     if id(expr) in bound_locals:
         return "", bound_locals[id(expr)]
-    prelude, local = _render_auxiliary_tensor_expr_node(
-        expr,
-        carrier_name,
-        aux_locals_by_expr,
-        local_name_factory,
-        prelude_indent,
-        bound_locals,
-    )
-    bound_locals[id(expr)] = local
-    return prelude, local
+    # Iterative left-to-right DFS post-order matches recursive rendering order
+    # while handling arbitrarily deep expression DAGs without RecursionError.
+    stack: list[tuple[_TensorExpr, bool]] = [(expr, False)]
+    parts: list[str] = []
+    while stack:
+        current, ready = stack.pop()
+        if id(current) in bound_locals:
+            continue
+        if ready:
+            prelude, local = _render_auxiliary_tensor_expr_node(
+                current,
+                carrier_name,
+                aux_locals_by_expr,
+                local_name_factory,
+                prelude_indent,
+                bound_locals,
+                second_carrier_name=second_carrier_name,
+            )
+            bound_locals[id(current)] = local
+            parts.append(prelude)
+            continue
+        stack.append((current, True))
+        for child in reversed(_tensor_expr_children(current)):
+            if id(child) not in bound_locals:
+                stack.append((child, False))
+    return "".join(parts), bound_locals[id(expr)]
 
 
 def _render_auxiliary_tensor_expr_node(
@@ -1418,6 +1667,8 @@ def _render_auxiliary_tensor_expr_node(
     local_name_factory: object,
     prelude_indent: str,
     bound_locals: dict[int, str],
+    *,
+    second_carrier_name: str = "",
 ) -> tuple[str, str]:
     if isinstance(expr, _RuntimeScalarExpr):
         # A splice site that bound the scalar once per output tile (ahead of
@@ -1427,6 +1678,11 @@ def _render_auxiliary_tensor_expr_node(
         return "", bound if bound is not None else _render_runtime_scalar(expr)
     if isinstance(expr, _CurrentTensorExpr):
         return "", carrier_name
+    if isinstance(expr, _SecondCarrierTensorExpr):
+        assert second_carrier_name, (
+            "dual-accumulator epilogue expression requires second_carrier_name"
+        )
+        return "", second_carrier_name
     if isinstance(expr, _AuxiliaryTensorLoadExpr):
         assert expr in aux_locals_by_expr, "auxiliary load leaf has no local binding"
         aux_local = aux_locals_by_expr[expr]
@@ -1444,6 +1700,7 @@ def _render_auxiliary_tensor_expr_node(
             local_name_factory,
             prelude_indent,
             bound_locals,
+            second_carrier_name=second_carrier_name,
         )
         local_prefix = (
             "tcgen05_chain_step"
@@ -1462,6 +1719,7 @@ def _render_auxiliary_tensor_expr_node(
             local_name_factory,
             prelude_indent,
             bound_locals,
+            second_carrier_name=second_carrier_name,
         )
         rhs_prelude, rhs = _render_auxiliary_tensor_expr(
             expr.rhs,
@@ -1470,6 +1728,7 @@ def _render_auxiliary_tensor_expr_node(
             local_name_factory,
             prelude_indent,
             bound_locals,
+            second_carrier_name=second_carrier_name,
         )
         if _tensor_expr_contains_current(expr):
             local_prefix = "tcgen05_chain_step"
@@ -1498,6 +1757,7 @@ def _render_auxiliary_tensor_expr_node(
                 local_name_factory,
                 prelude_indent,
                 bound_locals,
+                second_carrier_name=second_carrier_name,
             )
             prelude += child_prelude
             operands.append(name)
@@ -1508,11 +1768,47 @@ def _render_auxiliary_tensor_expr_node(
         )
         assert isinstance(local, str)
         condition, on_true, on_false = operands
+        if not _select_has_tensor_branch(expr):
+            # ``cute.where`` requires at least one tensor branch; broadcast the
+            # first scalar branch to match ``condition``'s fragment shape.
+            on_true = f"cute.full({condition}.shape, {on_true}, cutlass.Float32)"
         return (
             prelude + f"{prelude_indent}{local} = cute.where({condition}, {on_true}, "
             f"{on_false})\n",
             local,
         )
+    if isinstance(expr, _PointwiseTensorExpr):
+        prelude = ""
+        env_map: dict[str, str] = {}
+        for idx, child in enumerate(expr.operands):
+            child_prelude, child_name = _render_auxiliary_tensor_expr(
+                child,
+                carrier_name,
+                aux_locals_by_expr,
+                local_name_factory,
+                prelude_indent,
+                bound_locals,
+            )
+            prelude += child_prelude
+            env_map[f"arg{idx}"] = child_name
+        prefix = (
+            "tcgen05_chain_step"
+            if _tensor_expr_contains_current(expr)
+            else "tcgen05_aux_expr"
+        )
+        for stmt_var, template in expr.program:
+            local = local_name_factory(prefix)  # type: ignore[operator]
+            assert isinstance(local, str)
+            rendered = template.format_map(env_map)
+            prelude += f"{prelude_indent}{local} = {rendered}\n"
+            env_map[stmt_var] = local
+        result = expr.result_expr.format_map(env_map)
+        if not expr.program:
+            local = local_name_factory(prefix)  # type: ignore[operator]
+            assert isinstance(local, str)
+            prelude += f"{prelude_indent}{local} = {result}\n"
+            return prelude, local
+        return prelude, result
     raise AssertionError(f"unexpected tensor expression: {type(expr).__name__}")
 
 
@@ -1578,15 +1874,32 @@ class Tcgen05UnaryEpilogueChain:
 
     @property
     def transcendental_op_count(self) -> int:
-        """The distinct transcendental unary ops the chain applies per
-        element (``exp``, ``erf``, ``tanh``, ...; ``_UnaryOp.transcendental``:
-        GELU backward's ``erf`` and ``exp`` two, a sigmoid or a ``tanh`` one),
-        each shared subtree counted once (``_distinct_tensor_expr_nodes``)."""
-        return sum(
-            1
-            for node in _distinct_tensor_expr_nodes([step.expr for step in self.steps])
-            if isinstance(node, _UnaryTensorExpr) and node.step.transcendental
-        )
+        """The distinct transcendental ops the chain applies per element
+        (``exp``, ``erf``, ``tanh``, ...; both fast-path ``_UnaryOp`` steps and
+        general ``_PointwiseTensorExpr`` programs), each shared subtree counted
+        once (``_distinct_tensor_expr_nodes``)."""
+        total = 0
+        for node in _distinct_tensor_expr_nodes([step.expr for step in self.steps]):
+            if isinstance(node, _UnaryTensorExpr) and node.step.transcendental:
+                total += 1
+            elif isinstance(node, _PointwiseTensorExpr):
+                total += node.transcendental_count
+        return total
+
+    @property
+    def uses_tensor_only_ops(self) -> bool:
+        """Whether any step emits ``cute.TensorSSA``-only syntax (``cute.full``,
+        ``.to(...)`` casts, or ``bitcast``) that scalar-element callers
+        (``row_resident``, ``cute_warp_mma_gemm``) cannot run via
+        ``_scalar_epilogue``."""
+        for node in _distinct_tensor_expr_nodes([step.expr for step in self.steps]):
+            if isinstance(node, _PointwiseTensorExpr) and node.uses_tensor_only_ops:
+                return True
+            if isinstance(node, _SelectTensorExpr) and not _select_has_tensor_branch(
+                node
+            ):
+                return True
+        return False
 
     @property
     def runtime_scalars(self) -> tuple[_RuntimeScalarExpr, ...]:
@@ -1630,12 +1943,20 @@ class Tcgen05UnaryEpilogueChain:
             bindings[leaf] = local
         return "".join(lines), bindings
 
+    @property
+    def uses_second_carrier(self) -> bool:
+        """Whether any step references the second accumulator of a dual-B pair."""
+        return any(_tensor_expr_uses_second_carrier(step.expr) for step in self.steps)
+
     def render_prelude_and_expr(
         self,
         carrier_name: str,
         local_name_factory: object,
         prelude_indent: str,
         aux_locals_by_expr: _LeafBindings | None = None,
+        hoisted_expr_locals: dict[int, str] | None = None,
+        *,
+        second_carrier_name: str = "",
     ) -> tuple[str, str]:
         """Return ``(prelude, final_expr)``.
 
@@ -1652,6 +1973,11 @@ class Tcgen05UnaryEpilogueChain:
         ``aux_locals_by_expr`` is required when the chain has auxiliary-load
         leaves and maps each identity-keyed leaf to the splice-side pre-bound
         local carrying its per-thread value. Pure unary chains pass ``None``.
+
+        ``hoisted_expr_locals`` optionally maps ``id(expr)`` of any subtree
+        inside a step's expression tree that was precomputed once per tile
+        (e.g. a pure 1D row-vector subexpression staged into SMEM) to the
+        pre-bound per-subtile local carrying its value.
 
         Identity epilogues do not reach this method: the analyzer returns an
         empty chain for that case, and the splice site leaves it to the
@@ -1682,15 +2008,159 @@ class Tcgen05UnaryEpilogueChain:
         cur_expr = carrier_name
         local = carrier_name
         for step in self.steps:
+            bound_locals = dict(hoisted_expr_locals) if hoisted_expr_locals else None
             step_prelude, local = step.render_prelude_and_expr(
                 cur_expr,
                 local_bindings,
                 local_name_factory,
                 prelude_indent,
+                bound_locals=bound_locals,
+                second_carrier_name=second_carrier_name,
             )
             prelude_lines.append(step_prelude)
             cur_expr = local
         return ("".join(prelude_lines), local)
+
+
+# Single-op polynomial / library transcendentals whose per-element expansion
+# overflows the SM L1 instruction cache when replicated across fully unrolled
+# epilogue subtiles. Chains with >= 2 transcendentals (e.g. softplus, mish,
+# multi-exp2) or >= _ROLLED_SUBTILE_MIN_STEPS steps (e.g. deep FMA chains) are
+# also kept rolled; lighter single-op chains (relu, bias, silu) stay unrolled.
+_HEAVY_SINGLE_UNARY_OPS = frozenset({"gelu_erf", "gelu_tanh_approx", "erf"})
+_ROLLED_SUBTILE_MIN_STEPS = 8
+_ROWVEC_HOIST_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32})
+_COMPARISON_BINARY_OPS = frozenset({"gt", "ge", "lt", "le", "eq", "ne"})
+
+
+def epilogue_chain_prefers_rolled_subtile_loop(
+    chain: Tcgen05UnaryEpilogueChain | None,
+) -> bool:
+    """Whether a tcgen05 TMA-store subtile loop should use ``unroll=1`` instead
+    of ``unroll_full=True`` to avoid instruction-cache thrashing on heavy
+    epilogue chains."""
+    if chain is None or not chain.steps:
+        return False
+    if (
+        chain.transcendental_op_count >= 2
+        or len(chain.steps) >= _ROLLED_SUBTILE_MIN_STEPS
+    ):
+        return True
+    return any(
+        isinstance(node, _UnaryTensorExpr)
+        and node.step.op_name in _HEAVY_SINGLE_UNARY_OPS
+        for node in _distinct_tensor_expr_nodes([step.expr for step in chain.steps])
+    )
+
+
+def _expr_is_float_valued(expr: _TensorExpr) -> bool:
+    """Whether ``expr`` produces a floating-point value (safe to stage in FP32 SMEM)."""
+    if isinstance(expr, _UnaryTensorExpr):
+        return expr.step.op_name not in _COMPARISON_BINARY_OPS
+    if isinstance(expr, _BinaryTensorExpr):
+        return expr.op_name not in _COMPARISON_BINARY_OPS
+    if isinstance(expr, _PointwiseTensorExpr):
+        return expr.result_dtype in _ROWVEC_HOIST_FLOAT_DTYPES
+    if isinstance(expr, _SelectTensorExpr):
+        return (
+            not isinstance(expr.on_true, bool)
+            and not isinstance(expr.on_false, bool)
+            and (
+                not isinstance(expr.on_true, _TensorExpr)
+                or _expr_is_float_valued(expr.on_true)
+            )
+            and (
+                not isinstance(expr.on_false, _TensorExpr)
+                or _expr_is_float_valued(expr.on_false)
+            )
+        )
+    return True
+
+
+def _is_hoistable_pure_rowvec_expr(expr: _TensorExpr) -> bool:
+    """Whether ``expr`` is a nontrivial pure-1D-rowvec float subexpression."""
+    if isinstance(
+        expr, (_CurrentTensorExpr, _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
+    ):
+        return False
+    if _tensor_expr_contains_current(expr):
+        return False
+    if not _expr_is_float_valued(expr):
+        return False
+    leaves = _auxiliary_tensor_expr_operands(expr)
+    if not leaves:
+        return False
+    for leaf in leaves:
+        if leaf.broadcast_axis != 1:
+            return False
+        src_node = leaf.load_node.args[0]
+        tensor = (
+            src_node.meta.get("val") if isinstance(src_node, torch.fx.Node) else None
+        )
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.ndim != 1
+            or tensor.dtype not in _ROWVEC_HOIST_FLOAT_DTYPES
+            or type(tensor.shape[0]) is not int
+        ):
+            return False
+    has_transcendental = any(
+        isinstance(node, _UnaryTensorExpr) and node.step.transcendental
+        for node in _distinct_tensor_expr_nodes([expr])
+    )
+    return has_transcendental or len(leaves) >= 2
+
+
+def hoistable_rowvec_subexprs(
+    chain: Tcgen05UnaryEpilogueChain,
+) -> tuple[_TensorExpr, ...]:
+    """Maximal pure 1D row-vector subexpressions in ``chain`` (deduplicated by
+    node identity) that can be evaluated once per column per tile into
+    CTA-shared FP32 SMEM."""
+    found: list[_TensorExpr] = []
+    visited: set[int] = set()
+    stack: list[_TensorExpr] = [step.expr for step in reversed(chain.steps)]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in visited:
+            continue
+        visited.add(nid)
+        if _is_hoistable_pure_rowvec_expr(node):
+            found.append(node)
+            continue
+        stack.extend(reversed(_tensor_expr_children(node)))
+    return tuple(found)
+
+
+def hoistable_rowvec_exclusive_leaves(
+    chain: Tcgen05UnaryEpilogueChain,
+    *,
+    hoisted: tuple[_TensorExpr, ...] | None = None,
+) -> frozenset[_AuxiliaryTensorLoadExpr]:
+    """Row-vector leaves referenced solely inside :func:`hoistable_rowvec_subexprs`."""
+    if hoisted is None:
+        hoisted = hoistable_rowvec_subexprs(chain)
+    if not hoisted:
+        return frozenset()
+    hoisted_ids = {id(expr) for expr in hoisted}
+    hoisted_leaves: set[_AuxiliaryTensorLoadExpr] = set()
+    for expr in hoisted:
+        hoisted_leaves.update(_auxiliary_tensor_expr_operands(expr))
+    outside_leaves: set[_AuxiliaryTensorLoadExpr] = set()
+    visited: set[int] = set()
+    stack: list[_TensorExpr] = [step.expr for step in reversed(chain.steps)]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in hoisted_ids or nid in visited:
+            continue
+        visited.add(nid)
+        if isinstance(node, _AuxiliaryTensorLoadExpr):
+            outside_leaves.add(node)
+            continue
+        stack.extend(reversed(_tensor_expr_children(node)))
+    return frozenset(hoisted_leaves - outside_leaves)
 
 
 def _is_sigmoid_of(node: object, carrier: torch.fx.Node) -> bool:
@@ -1784,10 +2254,22 @@ def _silu_step(*, division: bool) -> _UnaryOp:
     the two differ only where the quotient flushes a denormal product
     (``|x|`` below ``2**-125``).
     """
+    settings = CompileEnvironment.current().settings
     if not division:
         template = _SILU_SIGMOID_TEMPLATE
-    elif CompileEnvironment.current().settings.fast_math:
+    elif settings.fast_math:
+        # ``_cute_silu_exact_f32x2(..., fastmath=True)`` uses mul/ex2/add/rcp/mul
+        # with no explicit FMA, so it already obeys ``fp_contraction=False`` and
+        # matches pointwise ``div.approx.ftz``.
         template = _SILU_FAST_DIVISION_TEMPLATE
+    elif not settings.fp_contraction:
+        # Non-fast ``_cute_silu_exact_f32x2`` emits an explicit
+        # ``fma_packed_f32x2`` for ``1 + exp(-x)`` that ``-fma=0`` does not
+        # split; keep plain separate ops so ``fp_contraction=False`` matches
+        # the pointwise lowering.
+        template = "(({inner}) / (1.0 + cute.math.exp(-({inner}))))"
+    elif settings.cute_exact_division:
+        template = _SILU_EXACT_DIVISION_TEMPLATE
     else:
         template = _SILU_DIVISION_TEMPLATE
     return _UnaryOp(op_name="silu", template=template, transcendental=True)
@@ -1873,18 +2355,17 @@ def _classify_binary(
     pass ``None`` when no carrier tile shape is known (e.g. the
     chain entry point) and the auxiliary branch will be skipped.
 
-    Reject any non-empty kwargs: ``aten.add.Tensor`` and
-    ``aten.sub.Tensor`` accept an ``alpha`` kwarg whose default is ``1``
-    and that scales the second argument; silently rendering
-    ``carrier + other`` when the FX node is ``add(carrier, other,
-    alpha=2.0)`` would emit incorrect arithmetic. The conservative
-    response is to bail to ``None`` so the loud-failure backstop
-    fires. Pinned for both scalar and auxiliary-tensor forms by
-    ``test_tcgen05_fused_chain_rejects_alpha_kwarg``.
+    Reject any non-empty kwargs (e.g. ``aten.add.Tensor(..., alpha=k)``) and
+    non-floating carrier/result dtypes here so those forms fall through to the
+    general :class:`PointwiseLowering` DAG classifier instead of emitting
+    ``carrier + other`` with dropped kwargs or wrong integer promotion.
     """
     if cur.kwargs:
         return None
     if len(cur.args) < 2:
+        return None
+    cur_dtype = _node_tensor_dtype(cur)
+    if cur_dtype is not None and cur_dtype not in _FLOAT_CAST_TYPES:
         return None
     target = cur.target
     lhs, rhs = _binary_operands(cur)
@@ -1925,6 +2406,9 @@ def _classify_binary(
             return None
         if aux_expr is None:
             return None
+        carrier_dtype = _node_tensor_dtype(carrier)
+        if carrier_dtype is not None and carrier_dtype not in _FLOAT_CAST_TYPES:
+            return None
         aux_expr = _common_dtype_operand(
             aux_expr, rhs if forward_form else lhs, carrier
         )
@@ -1964,6 +2448,12 @@ def _classify_binary(
         return None
     if scalar is None:
         return None
+    scalar_carrier_dtype = _node_tensor_dtype(scalar_carrier)
+    if (
+        scalar_carrier_dtype is not None
+        and scalar_carrier_dtype not in _FLOAT_CAST_TYPES
+    ):
+        return None
     template = _scalar_binary_template(
         target,
         scalar,
@@ -1999,11 +2489,10 @@ def _has_tensor_leaf(expr: _TensorExpr) -> bool:
 
 
 def _is_tensor_condition(expr: _TensorExpr) -> bool:
-    """Whether ``expr`` is a condition ``cute.where`` can select on: it takes
-    a tensor condition and broadcasts only its values (``_has_tensor_leaf``).
-    A condition on the carrier (``where(acc >= 0, acc, 0)``) is the fragment
-    epilogue's (``tcgen05_epi_where``)."""
-    return not _tensor_expr_contains_current(expr) and _has_tensor_leaf(expr)
+    """Whether ``expr`` is a condition ``cute.where`` can select on: any
+    boolean expression carrying a ``TensorSSA`` (either the accumulator carrier
+    or a tensor-valued auxiliary leaf)."""
+    return _tensor_expr_contains_current(expr) or _has_tensor_leaf(expr)
 
 
 def _classify_select(
@@ -2014,6 +2503,7 @@ def _classify_select(
     carrier_global_shape: tuple[object, ...] | None,
     depth: int,
     memo: dict[torch.fx.Node, _TensorExpr | None],
+    max_depth: int | None = 32,
 ) -> _TensorExpr | None:
     """``where(cond, a, b)`` inside an expression: ``cond`` a boolean tensor
     condition (``_is_tensor_condition``), each branch an expression of the
@@ -2026,8 +2516,7 @@ def _classify_select(
     if (
         not isinstance(cond, torch.fx.Node)
         or _node_tensor_dtype(cond) is not torch.bool
-        or result_dtype is None
-        or not result_dtype.is_floating_point
+        or result_dtype not in _FLOAT_CAST_TYPES
     ):
         return None
 
@@ -2039,6 +2528,7 @@ def _classify_select(
             carrier_global_shape=carrier_global_shape,
             depth=depth + 1,
             memo=memo,
+            max_depth=max_depth,
         )
 
     cond_expr = classify(cond)
@@ -2071,56 +2561,70 @@ def _classify_select(
             branches.append(literal)
         else:
             return None
-    if not any(
-        not isinstance(branch, float)
-        and (_tensor_expr_contains_current(branch) or _has_tensor_leaf(branch))
-        for branch in branches
-    ):
-        # ``cute.where`` takes at least one tensor branch (``acc * where(m,
-        # 1.25, 0.0)`` would select between two numbers)
-        return None
     on_true, on_false = branches
-    return _SelectTensorExpr(condition=cond_expr, on_true=on_true, on_false=on_false)
+    select = _SelectTensorExpr(condition=cond_expr, on_true=on_true, on_false=on_false)
+    if not _select_has_tensor_branch(select) and any(
+        not isinstance(branch, float) and _contains_colvec_leaf(branch)
+        for branch in (on_true, on_false)
+    ):
+        # Broadcasting a column-vector branch via ``cute.full`` fails when the
+        # config loads that column vector as a TensorSSA fragment.
+        return None
+    return select
 
 
-def _carrier_join(
+def _carrier_join_and_nodes(
     node: torch.fx.Node,
     target_fx_nodes: set[torch.fx.Node],
     inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]],
-) -> torch.fx.Node | None:
-    """The nearest node every path from ``node`` to the carrier passes through.
+) -> tuple[torch.fx.Node, set[torch.fx.Node]] | None:
+    """Return ``(join, carrier_nodes)`` where ``join`` is the nearest node
+    every path from ``node`` to the carrier passes through and
+    ``carrier_nodes`` is the set of carrier-dependent nodes between ``join``
+    and ``node``.
 
-    The operands of ``node`` that depend on the matmul result form a DAG
-    ending at the carrier (the accumulator, reached by
-    ``walk_carrier_to_tcgen05_matmul``); its nearest dominator below
-    ``node`` is the value the step's expression reads as the current
-    carrier: GELU backward ``acc * a + acc * b`` joins at ``acc``, Hardswish
-    backward ``where(c, g * k, g)`` at ``g``. ``None`` when ``node`` does not
+    The operands of ``node`` that depend on the matmul result form a DAG ending
+    at the carrier (the accumulator, reached by
+    ``walk_carrier_to_tcgen05_matmul``); its nearest dominator below ``node``
+    is the value the step's expression reads as the current carrier: GELU
+    backward ``acc * a + acc * b`` joins at ``acc``, Hardswish backward
+    ``where(c, g * k, g)`` at ``g``. Returns ``None`` when ``node`` does not
     depend on the carrier or no node lies on all of its carrier paths (a join
     above two carriers, ``t = acc1 + acc2``, is refused by the walk from it)."""
     depends: dict[torch.fx.Node, bool] = {}
     roots: set[torch.fx.Node] = set()
 
-    def carrier_dependent(current: torch.fx.Node) -> bool:
+    # Iterative post-order traversal so arbitrarily deep graphs never hit
+    # Python's recursion limit.
+    stack: list[tuple[torch.fx.Node, bool]] = [(node, False)]
+    while stack:
+        current, expanded = stack.pop()
         if current in depends:
-            return depends[current]
-        depends[current] = False
+            continue
+        if expanded:
+            depends[current] = any(
+                depends.get(arg, False) for arg in current.all_input_nodes
+            )
+            continue
         if (
-            walk_carrier_to_tcgen05_matmul(
+            current.target is not _tracing_ops._new_var
+            and walk_carrier_to_tcgen05_matmul(
                 current, target_fx_nodes, inner_outputs_by_graph_id
             )
             is not None
         ):
             roots.add(current)
             depends[current] = True
-        elif current.op == "call_function":
-            # a list, not a generator: the edges below read every input's entry
-            depends[current] = any(
-                [carrier_dependent(arg) for arg in current.all_input_nodes]
-            )
-        return depends[current]
+            continue
+        if current.op != "call_function":
+            depends[current] = False
+            continue
+        stack.append((current, True))
+        for arg in current.all_input_nodes:
+            if arg not in depends:
+                stack.append((arg, False))
 
-    if not carrier_dependent(node) or node in roots:
+    if not depends.get(node) or node in roots:
         return None
     edges: dict[torch.fx.Node, tuple[torch.fx.Node, ...]] = {}
     pending = [node]
@@ -2156,7 +2660,8 @@ def _carrier_join(
         return None
     # The dominators lie on every path, one below the other: the nearest one
     # reaches all the others.
-    return max(dominators, key=lambda candidate: len(reachable(candidate, None)))
+    join = max(dominators, key=lambda candidate: len(reachable(candidate, None)))
+    return join, reachable(node, join)
 
 
 def _classify_carrier_dag(
@@ -2173,20 +2678,62 @@ def _classify_carrier_dag(
     GELU (tanh) backward stores ``acc * f(x) + acc * g(x)``, SELU backward
     ``where(x <= 0, acc * k1 * exp(x), acc * k2)``: both operands depend on
     the carrier, so no single one continues the chain. The expression from
-    ``node`` down to the carriers' join (``_carrier_join``) is one step over
-    the join, which the walk continues from; the renderer reads the carrier
-    at each use."""
-    join = _carrier_join(node, target_fx_nodes, inner_outputs_by_graph_id)
-    if join is None:
+    ``node`` down to the carriers' join (``_carrier_join_and_nodes``) is one
+    step over the join, which the walk continues from; the renderer reads the
+    carrier at each use."""
+    joined = _carrier_join_and_nodes(node, target_fx_nodes, inner_outputs_by_graph_id)
+    if joined is None:
         return None
-    expr = _classify_auxiliary_tensor_expr_impl(
-        node,
-        carrier_tile_shape=carrier_tile_shape,
-        carrier_tile_index_nodes=carrier_tile_index_nodes,
-        carrier_global_shape=carrier_global_shape,
-        depth=0,
-        memo={join: _CurrentTensorExpr()},
+    join, carrier_nodes = joined
+    join_dtype = _node_tensor_dtype(join)
+    carrier_actual_dtype = (
+        torch.float32
+        if (join_dtype is None or join_dtype in _FLOAT_CAST_TYPES)
+        else join_dtype
     )
+    memo: dict[torch.fx.Node, _TensorExpr | None] = {
+        join: _CurrentTensorExpr(actual_dtype=carrier_actual_dtype)
+    }
+    # Classify only carrier-dependent nodes strictly bottom-up (children before
+    # parents) using an explicit stack so arbitrarily deep carrier DAGs never
+    # hit Python's recursion limit, while aux-only operands classify on demand
+    # (keeping folded leaves like ``load.to(f32)`` unvisited and their
+    # ``max_depth=32`` guard intact).
+    topo_order: list[torch.fx.Node] = []
+    seen_topo: set[torch.fx.Node] = set()
+    walk_stack: list[tuple[torch.fx.Node, bool]] = [(node, False)]
+    while walk_stack:
+        cur_node, ready = walk_stack.pop()
+        if cur_node in memo or cur_node in seen_topo:
+            continue
+        if ready:
+            seen_topo.add(cur_node)
+            topo_order.append(cur_node)
+            continue
+        walk_stack.append((cur_node, True))
+        for arg in reversed(cur_node.all_input_nodes):
+            if arg in carrier_nodes and arg not in memo and arg not in seen_topo:
+                walk_stack.append((arg, False))
+
+    for fx_node in topo_order:
+        if fx_node in memo:
+            continue
+        memo[fx_node] = None
+        classified = _classify_auxiliary_tensor_expr_node(
+            fx_node,
+            carrier_tile_shape=carrier_tile_shape,
+            carrier_tile_index_nodes=carrier_tile_index_nodes,
+            carrier_global_shape=carrier_global_shape,
+            depth=0,
+            memo=memo,
+            max_depth=32,
+        )
+        if classified is not None:
+            # Populate ``contains_current`` bottom-up so later queries stay O(1).
+            _tensor_expr_contains_current(classified)
+        memo[fx_node] = classified
+
+    expr = memo.get(node)
     if expr is None or not _tensor_expr_contains_current(expr):
         return None
     return _AuxiliaryTensorExprStep(expr=expr), join
@@ -2206,12 +2753,142 @@ def _classify_auxiliary_tensor_expr(
         carrier_tile_index_nodes=carrier_tile_index_nodes,
         carrier_global_shape=carrier_global_shape,
         depth=0,
+        max_depth=32,
     )
 
 
 def _node_tensor_dtype(node: torch.fx.Node) -> torch.dtype | None:
     val = node.meta.get("val")
     return val.dtype if isinstance(val, torch.Tensor) else None
+
+
+def _expr_runtime_dtype(
+    expr: _TensorExpr, node: torch.fx.Node
+) -> tuple[torch.dtype, bool] | None:
+    """Return ``(actual_cute_dtype, is_tensor_ssa)`` for a classified child
+    ``expr`` of FX ``node``, or ``None`` if its dtype or scalar/fragment form
+    cannot be statically fixed at bind time."""
+    if _contains_colvec_leaf(expr):
+        # ``store_epilogue`` materializes column vectors either as a per-row
+        # scalar or as a full TensorSSA fragment depending on the config's
+        # epilogue tile geometry, so general PointwiseLowering declines any
+        # expression containing a column-vector leaf (fast-path float colvec
+        # ops remain supported).
+        return None
+    if isinstance(expr, _CurrentTensorExpr):
+        return expr.actual_dtype, True
+    if isinstance(expr, _RuntimeScalarExpr):
+        return torch.float32, False
+    if isinstance(expr, _AuxiliaryTensorLoadExpr):
+        if expr.template != "{aux}":
+            return torch.float32, True
+        dtype = _node_tensor_dtype(node)
+        return (dtype, True) if dtype is not None else None
+    if isinstance(expr, _PointwiseTensorExpr):
+        return expr.actual_dtype, expr.is_tensor_ssa
+    fx_dtype = _node_tensor_dtype(node)
+    if fx_dtype is None:
+        return None
+    is_tensor = _tensor_expr_contains_current(expr) or _has_tensor_leaf(expr)
+    return (torch.bool if fx_dtype is torch.bool else torch.float32), is_tensor
+
+
+def _shape_broadcasts_to(shape: tuple[object, ...], target: tuple[object, ...]) -> bool:
+    """Whether ``shape`` is right-aligned broadcast-compatible with ``target``."""
+    if len(shape) > len(target):
+        return False
+    offset = len(target) - len(shape)
+    return all(dim == 1 or dim == target[offset + i] for i, dim in enumerate(shape))
+
+
+def _classify_pointwise_lowering_node(
+    node: torch.fx.Node,
+    *,
+    carrier_tile_shape: tuple[object, ...] | None,
+    carrier_tile_index_nodes: tuple[torch.fx.Node, ...] | None,
+    carrier_global_shape: tuple[object, ...] | None,
+    depth: int,
+    memo: dict[torch.fx.Node, _TensorExpr | None],
+    max_depth: int | None,
+) -> _TensorExpr | None:
+    """General fallback: lower any pure-pointwise FX node carrying an Inductor
+    :class:`PointwiseLowering` directly to a :class:`_PointwiseTensorExpr`."""
+    lowering = node.meta.get("lowering")
+    if not isinstance(lowering, PointwiseLowering):
+        return None
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return None
+    if carrier_tile_shape is not None and not _shape_broadcasts_to(
+        tuple(val.shape), carrier_tile_shape
+    ):
+        return None
+    inp_nodes = lowering.input_nodes(node)
+    if len(inp_nodes) != len(lowering.input_names):
+        return None
+    operands: list[_TensorExpr] = []
+    input_specs: list[PointwiseInputSpec] = []
+    for inp_name, inp_node in zip(lowering.input_names, inp_nodes, strict=True):
+        folded = _fold_scalar_literal(inp_node)
+        inp_dtype = _node_tensor_dtype(inp_node)
+        if isinstance(folded, (int, float, bool)):
+            dt = inp_dtype or (
+                torch.bool
+                if isinstance(folded, bool)
+                else (torch.int32 if isinstance(folded, int) else torch.float32)
+            )
+            input_specs.append(
+                PointwiseInputSpec(
+                    name=inp_name,
+                    fx_dtype=dt,
+                    actual_dtype=dt,
+                    is_tensor=False,
+                    constant_value=folded,
+                )
+            )
+            continue
+        if inp_dtype is None:
+            return None
+        child_expr = _classify_auxiliary_tensor_expr_impl(
+            inp_node,
+            carrier_tile_shape=carrier_tile_shape,
+            carrier_tile_index_nodes=carrier_tile_index_nodes,
+            carrier_global_shape=carrier_global_shape,
+            depth=depth + 1,
+            memo=memo,
+            max_depth=max_depth,
+        )
+        if child_expr is None:
+            return None
+        rt = _expr_runtime_dtype(child_expr, inp_node)
+        if rt is None:
+            return None
+        actual_dtype, is_tensor = rt
+        op_idx = len(operands)
+        operands.append(child_expr)
+        input_specs.append(
+            PointwiseInputSpec(
+                name=inp_name,
+                fx_dtype=inp_dtype,
+                actual_dtype=actual_dtype,
+                is_tensor=is_tensor,
+                operand_index=op_idx,
+            )
+        )
+    lowered = lower_pointwise_to_tensorssa(node, input_specs)
+    if lowered is None:
+        return None
+    return _PointwiseTensorExpr(
+        op_name=lowered.op_name,
+        operands=tuple(operands),
+        program=lowered.program,
+        result_expr=lowered.result_expr,
+        result_dtype=lowered.result_dtype,
+        actual_dtype=lowered.actual_dtype,
+        is_tensor_ssa=lowered.is_tensor_ssa,
+        transcendental_count=lowered.transcendental_count,
+        uses_tensor_only_ops=lowered.uses_tensor_only_ops,
+    )
 
 
 def _classify_auxiliary_tensor_expr_impl(
@@ -2222,6 +2899,7 @@ def _classify_auxiliary_tensor_expr_impl(
     carrier_global_shape: tuple[object, ...] | None,
     depth: int,
     memo: dict[torch.fx.Node, _TensorExpr | None] | None = None,
+    max_depth: int | None = 32,
 ) -> _TensorExpr | None:
     """``_classify_auxiliary_tensor_expr_node`` once per FX node: every use of
     a node within one expression (``y * y``, ``y * (1 - y)``) is the same
@@ -2229,6 +2907,9 @@ def _classify_auxiliary_tensor_expr_impl(
     if memo is None:
         memo = {}
     if node not in memo:
+        # Sentinel guards against cyclic graphs; ``max_depth`` bounds pure-aux
+        # trees while carrier DAGs allow arbitrary depth.
+        memo[node] = None
         memo[node] = _classify_auxiliary_tensor_expr_node(
             node,
             carrier_tile_shape=carrier_tile_shape,
@@ -2236,6 +2917,7 @@ def _classify_auxiliary_tensor_expr_impl(
             carrier_global_shape=carrier_global_shape,
             depth=depth,
             memo=memo,
+            max_depth=max_depth,
         )
     return memo[node]
 
@@ -2248,8 +2930,9 @@ def _classify_auxiliary_tensor_expr_node(
     carrier_global_shape: tuple[object, ...] | None,
     depth: int,
     memo: dict[torch.fx.Node, _TensorExpr | None],
+    max_depth: int | None,
 ) -> _TensorExpr | None:
-    if depth >= 32:
+    if max_depth is not None and depth >= max_depth:
         return None
     if (scalar := _runtime_scalar(node)) is not None:
         return scalar
@@ -2265,12 +2948,13 @@ def _classify_auxiliary_tensor_expr_node(
         return _AuxiliaryTensorLoadExpr(
             load_node=colvec_load, broadcast_axis=2, template=colvec_template
         )
-    load_node, aux_template = _aux_load_operand(node)
+    load_node, aux_template, broadcast_insert_axis = _aux_load_operand(node)
     kind = aux_tensor_load_kind(
         load_node,
         carrier_tile_shape=carrier_tile_shape,
         carrier_tile_index_nodes=carrier_tile_index_nodes,
         carrier_global_shape=carrier_global_shape,
+        broadcast_insert_axis=broadcast_insert_axis,
     )
     if kind == ("scalar", None):
         # Rank-0 aux (``scale[()]``) is one tile-uniform device scalar. Only
@@ -2287,8 +2971,55 @@ def _classify_auxiliary_tensor_expr_node(
             template=aux_template,
         )
 
-    if node.op != "call_function" or node.kwargs:
+    if node.op != "call_function":
         return None
+    if not node.kwargs:
+        fast = _classify_auxiliary_tensor_expr_fast(
+            node,
+            carrier_tile_shape=carrier_tile_shape,
+            carrier_tile_index_nodes=carrier_tile_index_nodes,
+            carrier_global_shape=carrier_global_shape,
+            depth=depth,
+            memo=memo,
+            max_depth=max_depth,
+        )
+        if fast is not None:
+            return fast
+    return _classify_pointwise_lowering_node(
+        node,
+        carrier_tile_shape=carrier_tile_shape,
+        carrier_tile_index_nodes=carrier_tile_index_nodes,
+        carrier_global_shape=carrier_global_shape,
+        depth=depth,
+        memo=memo,
+        max_depth=max_depth,
+    )
+
+
+def _classify_auxiliary_tensor_expr_fast(
+    node: torch.fx.Node,
+    *,
+    carrier_tile_shape: tuple[object, ...] | None,
+    carrier_tile_index_nodes: tuple[torch.fx.Node, ...] | None,
+    carrier_global_shape: tuple[object, ...] | None,
+    depth: int,
+    memo: dict[torch.fx.Node, _TensorExpr | None],
+    max_depth: int | None,
+) -> _TensorExpr | None:
+    if (
+        node.target is _tracing_ops._new_var
+        and len(node.args) == 1
+        and isinstance(node.args[0], torch.fx.Node)
+    ):
+        return _classify_auxiliary_tensor_expr_impl(
+            node.args[0],
+            carrier_tile_shape=carrier_tile_shape,
+            carrier_tile_index_nodes=carrier_tile_index_nodes,
+            carrier_global_shape=carrier_global_shape,
+            depth=depth + 1,
+            memo=memo,
+            max_depth=max_depth,
+        )
     if (mask := _boolean_mask_cast(node)) is not None:
         # A boolean mask (dropout): ``mask.to(torch.bool)`` is the mask, and
         # its floating conversion the exact 0/1 promotion.
@@ -2299,6 +3030,7 @@ def _classify_auxiliary_tensor_expr_node(
             carrier_global_shape=carrier_global_shape,
             depth=depth + 1,
             memo=memo,
+            max_depth=max_depth,
         )
         if operand_expr is None or node.args[1] is torch.bool:
             return operand_expr
@@ -2313,6 +3045,7 @@ def _classify_auxiliary_tensor_expr_node(
             carrier_global_shape=carrier_global_shape,
             depth=depth + 1,
             memo=memo,
+            max_depth=max_depth,
         )
         if operand_expr is None:
             return None
@@ -2330,8 +3063,7 @@ def _classify_auxiliary_tensor_expr_node(
     if unary_step is not None and unary_operand is not None:
         operand_dtype = _node_tensor_dtype(unary_operand)
         if (
-            operand_dtype is None
-            or not operand_dtype.is_floating_point
+            operand_dtype not in _FLOAT_CAST_TYPES
             or _node_tensor_dtype(node) != operand_dtype
         ):
             return None
@@ -2342,9 +3074,16 @@ def _classify_auxiliary_tensor_expr_node(
             carrier_global_shape=carrier_global_shape,
             depth=depth + 1,
             memo=memo,
+            max_depth=max_depth,
         )
         if operand_expr is None:
             return None
+        if node.target is torch.ops.aten.exp.default and _tensor_expr_contains_current(
+            operand_expr
+        ):
+            packed = _unary_step_for(node.target, carrier=True)
+            assert packed is not None
+            unary_step = packed
         return _UnaryTensorExpr(
             step=_round_unary_step(unary_step, node), operand=operand_expr
         )
@@ -2357,6 +3096,7 @@ def _classify_auxiliary_tensor_expr_node(
             carrier_global_shape=carrier_global_shape,
             depth=depth,
             memo=memo,
+            max_depth=max_depth,
         )
     if (
         node.target not in _SCALAR_BINARY_TARGETS
@@ -2372,6 +3112,7 @@ def _classify_auxiliary_tensor_expr_node(
             carrier_global_shape=carrier_global_shape,
             depth=depth + 1,
             memo=memo,
+            max_depth=max_depth,
         )
         if isinstance(lhs, torch.fx.Node)
         else None
@@ -2386,6 +3127,7 @@ def _classify_auxiliary_tensor_expr_node(
             carrier_global_shape=carrier_global_shape,
             depth=depth + 1,
             memo=memo,
+            max_depth=max_depth,
         )
         if isinstance(rhs, torch.fx.Node)
         else None
@@ -2398,7 +3140,7 @@ def _classify_auxiliary_tensor_expr_node(
     if lhs_expr is not None and rhs_expr is not None:
         assert isinstance(lhs, torch.fx.Node) and isinstance(rhs, torch.fx.Node)
         result_dtype = _node_tensor_dtype(node)
-        if result_dtype is None:
+        if result_dtype not in _FLOAT_CAST_TYPES:
             return None
         lhs_expr = _promote_bool_operand(lhs_expr, lhs, result_dtype)
         rhs_expr = _promote_bool_operand(rhs_expr, rhs, result_dtype)
@@ -2425,8 +3167,7 @@ def _classify_auxiliary_tensor_expr_node(
         if (
             scalar is None
             or lhs_expr is None
-            or result_dtype is None
-            or not result_dtype.is_floating_point
+            or result_dtype not in _FLOAT_CAST_TYPES
             or not _operand_dtype_matches(lhs_expr, lhs, result_dtype)
         ):
             return None
@@ -2447,8 +3188,7 @@ def _classify_auxiliary_tensor_expr_node(
         if (
             scalar is None
             or rhs_expr is None
-            or result_dtype is None
-            or not result_dtype.is_floating_point
+            or result_dtype not in _FLOAT_CAST_TYPES
             or not _operand_dtype_matches(rhs_expr, rhs, result_dtype)
         ):
             return None
@@ -2494,8 +3234,7 @@ def _classify_comparison(
     def floating(operand: object) -> bool:
         return (
             isinstance(operand, torch.fx.Node)
-            and (dtype := _node_tensor_dtype(operand)) is not None
-            and dtype.is_floating_point
+            and _node_tensor_dtype(operand) in _FLOAT_CAST_TYPES
         )
 
     def rounded(scalar: float, operand: torch.fx.Node) -> float | None:
@@ -2562,6 +3301,10 @@ def _carrier_tile_shape(node: torch.fx.Node) -> tuple[object, ...] | None:
 
 def _carrier_tile_index_nodes(
     cast_input: torch.fx.Node,
+    *,
+    target_fx_nodes: set[torch.fx.Node] | None = None,
+    inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]]
+    | None = None,
 ) -> tuple[torch.fx.Node, ...] | None:
     """Extract the tile-id symbol FX nodes that index the chain carrier.
 
@@ -2571,36 +3314,52 @@ def _carrier_tile_index_nodes(
     the walk cannot recover them — the classifier then falls back
     to the looser shape-only check.
 
-    For binary chain steps the walk picks the first
-    ``all_input_nodes`` entry that is not an accepted aux-load
-    operand. The chain analyzer accepts both ``add(carrier,
-    aux_load)`` and ``add(aux_load, carrier)``; descending into the
-    aux load side breaks the walk-back to ``hl.zeros``. Skipping the
-    same wrapped/scaled aux operands accepted by the classifier keeps
-    the walk on the carrier side regardless of operand order, so the
-    reverse-form chain recovers the tile index symbols just like the
-    forward form.
-
-    Invariant: any ``hl.load`` input encountered during the walk is
-    necessarily an aux load (never a carrier passthrough), because
-    the carrier always originates at ``hl.zeros`` and is propagated
-    through ``_phi`` / ``_new_var`` / ``getitem`` plus the accepted
-    chain ops — none of which produces a load node along the
-    carrier side.
+    When ``target_fx_nodes`` and ``inner_outputs_by_graph_id`` are supplied,
+    the search traverses every non-load input edge in DFS order until it finds
+    the ``_phi`` carrying ``target_fx_nodes`` — making tile-index recovery
+    independent of epilogue op types or operand ordering.
     """
-    cur: torch.fx.Node | None = cast_input
+    if target_fx_nodes is not None and inner_outputs_by_graph_id is not None:
+        seen: set[torch.fx.Node] = set()
+        pending: list[torch.fx.Node] = [cast_input]
+        while pending:
+            cur = pending.pop()
+            if cur in seen or cur.op != "call_function":
+                continue
+            seen.add(cur)
+            if cur.target is memory_ops.load:
+                continue
+            if cur.target is _tracing_ops._phi:
+                if (
+                    walk_carrier_to_tcgen05_matmul(
+                        cur, target_fx_nodes, inner_outputs_by_graph_id
+                    )
+                    is None
+                ):
+                    continue
+                init = cur.args[0] if cur.args else None
+                if not isinstance(init, torch.fx.Node):
+                    continue
+                shape_arg = init.args[0] if init.args else None
+                if not isinstance(shape_arg, (list, tuple)):
+                    continue
+                nodes = tuple(e for e in shape_arg if isinstance(e, torch.fx.Node))
+                if len(nodes) == len(shape_arg):
+                    return nodes
+                continue
+            pending.extend(reversed(cur.all_input_nodes))
+        return None
+
+    cur_opt: torch.fx.Node | None = cast_input
     visited: set[torch.fx.Node] = set()
-    # Walk through identity-shape passthroughs to the loop entry,
-    # then take the ``_phi`` initial-value branch to the
-    # ``hl.zeros`` (``full``) node whose ``args[0]`` is the tile-
-    # shape list.
-    while cur is not None and cur not in visited:
-        visited.add(cur)
-        if cur.op != "call_function":
+    # Fallback walk when callers do not pass matmul anchor targets.
+    while cur_opt is not None and cur_opt not in visited:
+        visited.add(cur_opt)
+        if cur_opt.op != "call_function":
             return None
-        target = cur.target
+        target = cur_opt.target
         if target is _tracing_ops._phi:
-            init = cur.args[0] if cur.args else None
+            init = cur_opt.args[0] if cur_opt.args else None
             if not isinstance(init, torch.fx.Node):
                 return None
             shape_arg = init.args[0] if init.args else None
@@ -2609,30 +3368,22 @@ def _carrier_tile_index_nodes(
             nodes = tuple(e for e in shape_arg if isinstance(e, torch.fx.Node))
             return nodes if len(nodes) == len(shape_arg) else None
         if target is _tracing_ops._new_var or target is operator.getitem:
-            arg = cur.args[0] if cur.args else None
+            arg = cur_opt.args[0] if cur_opt.args else None
             if not isinstance(arg, torch.fx.Node):
                 return None
-            cur = arg
+            cur_opt = arg
             continue
-        # The chain may carry a binary op whose carrier we want to
-        # follow back. Pick the first ``all_input_nodes`` entry that
-        # is not an accepted aux-load operand so we descend into
-        # the carrier side regardless of operand order. Reverse-form
-        # binaries (``aux_load <op> carrier``) put the aux load
-        # first; without this skip the walk would descend into the
-        # aux tensor and never find ``hl.zeros``.
         chosen: torch.fx.Node | None = None
-        for inp in cur.all_input_nodes:
+        for inp in cur_opt.all_input_nodes:
             if _is_auxiliary_tensor_expr_node(inp) or not isinstance(
                 _fold_scalar_literal(inp), torch.fx.Node
             ):
-                # an aux operand, or a 0-d constant (``hl.full([], c)``)
                 continue
             chosen = inp
             break
         if chosen is None:
             return None
-        cur = chosen
+        cur_opt = chosen
     return None
 
 
@@ -2645,35 +3396,52 @@ def _chain_of(steps: list[_AuxiliaryTensorExprStep]) -> Tcgen05UnaryEpilogueChai
     leaves: dict[tuple[object, ...], _AuxiliaryTensorLoadExpr] = {}
     rebuilt: dict[int, _TensorExpr] = {}
 
-    def canonical(expr: _TensorExpr) -> _TensorExpr:
-        if id(expr) in rebuilt:
-            return rebuilt[id(expr)]
-        result: _TensorExpr
-        if isinstance(expr, _AuxiliaryTensorLoadExpr):
-            result = leaves.setdefault(
-                (expr.load_node, expr.broadcast_axis, expr.template), expr
-            )
-        elif isinstance(expr, _UnaryTensorExpr):
-            result = dataclasses.replace(expr, operand=canonical(expr.operand))
-        elif isinstance(expr, _BinaryTensorExpr):
-            result = dataclasses.replace(
-                expr, lhs=canonical(expr.lhs), rhs=canonical(expr.rhs)
-            )
-        elif isinstance(expr, _SelectTensorExpr):
-            result = dataclasses.replace(
-                expr,
-                condition=canonical(expr.condition),
-                on_true=expr.on_true
-                if isinstance(expr.on_true, float)
-                else canonical(expr.on_true),
-                on_false=expr.on_false
-                if isinstance(expr.on_false, float)
-                else canonical(expr.on_false),
-            )
-        else:
-            result = expr
-        rebuilt[id(expr)] = result
-        return result
+    def canonical(root: _TensorExpr) -> _TensorExpr:
+        # Iterative bottom-up canonicalization avoids RecursionError on deep DAGs.
+        stack: list[tuple[_TensorExpr, bool]] = [(root, False)]
+        while stack:
+            expr, ready = stack.pop()
+            if id(expr) in rebuilt:
+                continue
+            if not ready:
+                stack.append((expr, True))
+                for child in reversed(_tensor_expr_children(expr)):
+                    if id(child) not in rebuilt:
+                        stack.append((child, False))
+                continue
+            result: _TensorExpr
+            if isinstance(expr, _AuxiliaryTensorLoadExpr):
+                result = leaves.setdefault(
+                    (expr.load_node, expr.broadcast_axis, expr.template), expr
+                )
+            elif isinstance(expr, _UnaryTensorExpr):
+                result = dataclasses.replace(expr, operand=rebuilt[id(expr.operand)])
+            elif isinstance(expr, _BinaryTensorExpr):
+                result = dataclasses.replace(
+                    expr, lhs=rebuilt[id(expr.lhs)], rhs=rebuilt[id(expr.rhs)]
+                )
+            elif isinstance(expr, _SelectTensorExpr):
+                result = dataclasses.replace(
+                    expr,
+                    condition=rebuilt[id(expr.condition)],
+                    on_true=expr.on_true
+                    if isinstance(expr.on_true, float)
+                    else rebuilt[id(expr.on_true)],
+                    on_false=expr.on_false
+                    if isinstance(expr.on_false, float)
+                    else rebuilt[id(expr.on_false)],
+                )
+            elif isinstance(expr, _PointwiseTensorExpr):
+                result = dataclasses.replace(
+                    expr,
+                    operands=tuple(rebuilt[id(operand)] for operand in expr.operands),
+                )
+            else:
+                result = expr
+            # Populate ``contains_current`` bottom-up so later queries stay O(1).
+            _tensor_expr_contains_current(result)
+            rebuilt[id(expr)] = result
+        return rebuilt[id(root)]
 
     return Tcgen05UnaryEpilogueChain(
         steps=tuple(
@@ -2688,58 +3456,50 @@ def analyze_tcgen05_unary_epilogue_chain(
     value_node: torch.fx.Node,
     *,
     output_global_shape: tuple[object, ...] | None = None,
+    store_index_nodes: tuple[torch.fx.Node, ...] | None = None,
     target_fx_nodes: set[torch.fx.Node] | None = None,
     inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]]
     | None = None,
 ) -> tuple[Tcgen05UnaryEpilogueChain, torch.fx.Node] | None:
-    """Classify ``value_node``'s producer chain as a whitelisted
-    epilogue rooted at a tcgen05 matmul.
+    """Classify ``value_node``'s producer DAG as a fused epilogue chain rooted
+    at a tcgen05 matmul.
 
     ``value_node`` is the user-side store value. Helion normally wraps it in an
     implicit ``convert_element_type`` to the store-target dtype, but elides that
-    no-op when the value already has the target dtype. The chain we accept is,
-    walking upstream from ``value_node``:
+    no-op when the value already has the target dtype. Walking upstream from
+    ``value_node``:
 
-        [convert_element_type (the optional implicit cast)] ->
-        [whitelisted op]* ->
+        [convert_element_type (optional terminal cast)] ->
+        [fast-path peephole steps or general PointwiseLowering DAG steps]* ->
         accumulator carrier (phi / getitem on for_loop output ->
         registered tcgen05 matmul fx_node).
 
-    Whitelisted ops are zero-arg unary (``relu`` / ``tanh`` / ``exp``
-    / ``log`` / ``sqrt`` / ``abs`` / ``neg``), scalar binary
-    (``add`` / ``sub`` / ``mul`` / ``div`` against a compile-time
-    Python literal or 0-d FP32 constant), carrier binary ops whose other
-    operand is a whitelisted elementwise expression over auxiliary loads
-    and tile-uniform scalars (lifted ``SymFloat`` / ``SymInt`` kernel
-    arguments and rank-0 ``scale[()]`` loads), ``where`` selects
-    between the carrier and a literal on an auxiliary boolean
-    condition, and steps whose expression reads the carrier more than
-    once (``_classify_carrier_dag``). The
-    auxiliary leaves accept exact-shape
-    (``residual[tile_m, tile_n]``, rank-2 matching the carrier tile)
-    and rank-1 trailing-axis (rowvec) broadcast forms
-    (``bias[tile_n]``, where the single load index symbol matches
-    the carrier's trailing tile-id symbol). Other
-    shapes — 3-D collapsed loads, indices that are not exactly the
-    carrier trailing tile-id symbol, leading-axis rank-1
-    (``bias[tile_m]``), kwargs — are rejected so the loud-failure
-    backstop fires.
+    Fast-path matchers run first for common floating unary, scalar-binary,
+    auxiliary-binary, ``silu``, and ``where`` forms (preserving packed
+    ``f32x2`` math templates, promoted rowvec staging, and fanout prefix
+    sharing). Any other pure-pointwise acyclic subgraph carrying Inductor's
+    :class:`PointwiseLowering` — including kwarg-bearing ops such as
+    ``add(..., alpha=k)``, multi-use carrier diamonds, and intermediate
+    integer/bool/FP8 casts — lowers through :func:`_classify_carrier_dag` and
+    :mod:`tcgen05.pointwise_epilogue`. Unsupported aux load shapes (3-D
+    collapsed loads, mismatched indices, leading-axis rank-1 ``bias[tile_m]``),
+    index-remapping ops, coordinate-dependent ops, non-floating store
+    destinations, and unsupported dtypes (``float64``/``int64``) return
+    ``None`` so ``fragment_epilogue`` or the loud-failure backstop handles them.
 
-    Intermediate FP16/BF16/FP32 casts remain explicit steps. The rendered
-    value converts through the requested type and back to FP32; later
-    low-precision arithmetic also rounds after each FX step. The final
-    store conversion is separate, including stores with a different dtype.
+    Intermediate FP16/BF16/FP32 casts remain explicit steps whose rendered value
+    converts through the requested type and back to FP32 so every rounding
+    boundary is preserved; intermediate integer/bool/FP8 casts retain their
+    native ``TensorSSA`` dtype on the carrier and force subsequent steps
+    through the typed general lowerer.
 
     Returns ``(chain, matmul_anchor)`` on success — the rendered chain
     excludes the optional trailing ``convert_element_type`` (the splice site
     emits ``.to(target_dtype)`` where ``target_dtype`` is the store-target
-    tensor's dtype), and the anchor is the unique
-    tcgen05 matmul fx_node whose ``result_var`` the splice should
-    target. Returns ``None`` if the chain is not in the whitelist or
-    multiple matmul anchors are reachable along the carrier path
-    (multi-input epilogues are deferred). The caller falls back
-    to the loud-failure ``BackendUnsupported`` raise on ``None`` so
-    the diagnostic keeps firing for non-whitelisted shapes.
+    tensor's dtype), and the anchor is the unique tcgen05 matmul fx_node whose
+    ``result_var`` the splice should target. Returns ``None`` if the epilogue
+    is unsupported or multiple matmul anchors are reachable along the carrier
+    path (multi-input epilogues are deferred).
 
     The chain may have ``steps == ()`` — i.e. ``out[tile] = acc`` or
     ``out[tile] = acc.to(x.dtype)`` — in which case the splice site emits the
@@ -2761,7 +3521,9 @@ def analyze_tcgen05_unary_epilogue_chain(
     if not target_fx_nodes:
         return None
 
+    value_dtype = _node_tensor_dtype(value_node)
     chain_input: object = value_node
+    stripped_terminal_cast = False
     if (
         value_node.op == "call_function"
         and value_node.target is torch.ops.prims.convert_element_type.default
@@ -2771,8 +3533,22 @@ def analyze_tcgen05_unary_epilogue_chain(
             # the FX forms we trace; reject anything unexpected.
             return None
         chain_input = value_node.args[0] if value_node.args else None
+        stripped_terminal_cast = True
     if not isinstance(chain_input, torch.fx.Node):
         return None
+
+    # Reject non-floating final store destinations (e.g., bare boolean
+    # comparisons or integer outputs), except explicit floating -> torch.bool
+    # terminal casts supported by tcgen05 uint8/bool TMA store staging.
+    if value_dtype is not None and not value_dtype.is_floating_point:
+        chain_src_dtype = _node_tensor_dtype(chain_input)
+        if not (
+            value_dtype is torch.bool
+            and stripped_terminal_cast
+            and chain_src_dtype is not None
+            and chain_src_dtype.is_floating_point
+        ):
+            return None
 
     if inner_outputs_by_graph_id is None:
         if state is None:
@@ -2791,21 +3567,75 @@ def analyze_tcgen05_unary_epilogue_chain(
     # The chain carrier's expected tile shape and tile-id symbol
     # nodes, used to validate auxiliary-tensor loads. Read once at
     # the top — both are invariant along the chain because every
-    # accepted op preserves shape (zero-arg unary, scalar-binary,
-    # and exact-shape aux-binary all produce the same shape as
-    # their input).
+    # accepted op preserves shape.
     carrier_tile_shape = _carrier_tile_shape(chain_input)
-    carrier_tile_index_nodes = _carrier_tile_index_nodes(chain_input)
+    carrier_tile_index_nodes = _carrier_tile_index_nodes(
+        chain_input,
+        target_fx_nodes=target_fx_nodes,
+        inner_outputs_by_graph_id=inner_outputs_by_graph_id,
+    )
+    if (
+        carrier_tile_shape is not None
+        and len(carrier_tile_shape) == 2
+        and carrier_tile_index_nodes is not None
+        and len(carrier_tile_index_nodes) == 2
+        and output_global_shape is not None
+        and len(output_global_shape) == 3
+        and store_index_nodes is not None
+        and len(store_index_nodes) == 3
+        and store_index_nodes[1:] == carrier_tile_index_nodes
+    ):
+        # Slice-tiled rank-3 output store (e.g. ``out[tile_l.begin, tile_m, tile_n]``):
+        # keep the 2-D carrier tile shape while passing the leading scalar index
+        # node at position 0 so ``aux_tensor_load_kind`` validates both shared
+        # 1-D biases (``b[tile_n]``) and per-batch rowvec biases
+        # (``b3[tile_l.begin, tile_n]``).
+        carrier_tile_index_nodes = store_index_nodes
 
     steps: list[_AuxiliaryTensorExprStep] = []
+    # When a trailing float cast converted a bool, integer, or FP8 TensorSSA to
+    # a different floating destination dtype, widen to Float32 first so
+    # ``store_epilogue`` always casts from Float32 to ``target_dtype``.
+    chain_input_dtype = _node_tensor_dtype(chain_input)
+    if (
+        stripped_terminal_cast
+        and chain_input_dtype is not None
+        and chain_input_dtype not in _FLOAT_CAST_TYPES
+        and chain_input_dtype is not value_dtype
+    ):
+        widen_step = (
+            _BOOL_TO_FLOAT_STEP if chain_input_dtype is torch.bool else _TO_FLOAT32_STEP
+        )
+        steps.append(
+            _AuxiliaryTensorExprStep(
+                expr=_UnaryTensorExpr(
+                    step=widen_step,
+                    operand=_CurrentTensorExpr(actual_dtype=chain_input_dtype),
+                )
+            )
+        )
+
     cur: torch.fx.Node = chain_input
-    # Bound the walk so a pathological FX graph cannot loop forever.
-    # 32 unary ops between the matmul and the store is an absurd upper
-    # bound for any realistic activation chain.
-    for _ in range(32):
+    visited_chain: set[torch.fx.Node] = set()
+    while cur not in visited_chain:
+        visited_chain.add(cur)
         if cur.op != "call_function":
             return None
         target = cur.target
+        if (
+            target is _tracing_ops._new_var
+            and not cur.kwargs
+            and len(cur.args) == 1
+            and isinstance(cur.args[0], torch.fx.Node)
+        ):
+            arg = cur.args[0]
+            anchor = walk_carrier_to_tcgen05_matmul(
+                arg, target_fx_nodes, inner_outputs_by_graph_id
+            )
+            if anchor is not None:
+                return _chain_of(steps), anchor
+            cur = arg
+            continue
         cast_step = _floating_cast_step(cur)
         if cast_step is not None:
             step, arg = cast_step
@@ -2821,94 +3651,169 @@ def analyze_tcgen05_unary_epilogue_chain(
                 return _chain_of(steps), anchor
             cur = arg
             continue
-        # Zero-arg unary ops.
-        zero_arg_step = _unary_step_for(target)
-        if zero_arg_step is not None:
-            if cur.kwargs:
-                return None  # Reject unexpected kwargs.
+        # Zero-arg unary fast-path ops (preserving packed f32x2 peepholes).
+        # Require a float-compute carrier input so integer/bool/FP8 carriers
+        # route through the typed general lowerer instead.
+        zero_arg_step = _unary_step_for(target, carrier=True)
+        if zero_arg_step is not None and not cur.kwargs:
             arg = cur.args[0] if cur.args else None
             if not isinstance(arg, torch.fx.Node):
                 return None
-            steps.append(
-                _AuxiliaryTensorExprStep(
-                    expr=_UnaryTensorExpr(
-                        step=_round_unary_step(zero_arg_step, cur),
-                        operand=_CurrentTensorExpr(),
+            arg_dtype = _node_tensor_dtype(arg)
+            cur_dtype = _node_tensor_dtype(cur)
+            if (arg_dtype is None or arg_dtype in _FLOAT_CAST_TYPES) and (
+                cur_dtype is None or cur_dtype in _FLOAT_CAST_TYPES
+            ):
+                steps.append(
+                    _AuxiliaryTensorExprStep(
+                        expr=_UnaryTensorExpr(
+                            step=_round_unary_step(zero_arg_step, cur),
+                            operand=_CurrentTensorExpr(),
+                        )
                     )
                 )
-            )
-            anchor = walk_carrier_to_tcgen05_matmul(
-                arg, target_fx_nodes, inner_outputs_by_graph_id
-            )
-            if anchor is not None:
-                return _chain_of(steps), anchor
-            cur = arg
-            continue
-        # Decomposed silu — collapse multi-node silu shapes
-        # (``mul(x, sigmoid(x))`` and the inductor-form
-        # ``div(x, 1 + exp(-x))``) into a single chain step. Run before
-        # the generic binary classifier: the silu shape's two operands
-        # both reach back to the same carrier, neither is a scalar
-        # literal nor an aux-tensor load, so the generic classifier
-        # would reject it. See :func:`_classify_silu` for the accepted
-        # FX shapes and the rationale for matching the inductor form.
+                anchor = walk_carrier_to_tcgen05_matmul(
+                    arg, target_fx_nodes, inner_outputs_by_graph_id
+                )
+                if anchor is not None:
+                    return _chain_of(steps), anchor
+                cur = arg
+                continue
+        # Decomposed silu fast-path peephole.
         silu = _classify_silu(cur)
         if silu is not None:
             unary_op, carrier = silu
-            steps.append(
-                _AuxiliaryTensorExprStep(
-                    expr=_UnaryTensorExpr(
-                        step=unary_op,
-                        operand=_CurrentTensorExpr(),
+            carrier_dtype = _node_tensor_dtype(carrier)
+            if carrier_dtype is None or carrier_dtype in _FLOAT_CAST_TYPES:
+                steps.append(
+                    _AuxiliaryTensorExprStep(
+                        expr=_UnaryTensorExpr(
+                            step=unary_op,
+                            operand=_CurrentTensorExpr(),
+                        )
                     )
                 )
-            )
-            anchor = walk_carrier_to_tcgen05_matmul(
-                carrier, target_fx_nodes, inner_outputs_by_graph_id
-            )
-            if anchor is not None:
-                return _chain_of(steps), anchor
-            cur = carrier
-            continue
-        # Binary ops (scalar literal *or* aux-tensor load on the
-        # other side; no kwarg-bearing form such as ``alpha=k``) and selects
-        # (Inductor's ReLU / threshold backward ``where(x <= 0, 0, grad)``).
-        # An op whose operands all read the carrier, and every select, is one
-        # step down to the carrier paths' join (``_classify_carrier_dag``).
-        if target in _SCALAR_BINARY_TARGETS or target is torch.ops.aten.where.self:
-            classified = (
-                _classify_binary(
-                    cur,
-                    carrier_tile_shape=carrier_tile_shape,
-                    carrier_tile_index_nodes=carrier_tile_index_nodes,
-                    carrier_global_shape=output_global_shape,
+                anchor = walk_carrier_to_tcgen05_matmul(
+                    carrier, target_fx_nodes, inner_outputs_by_graph_id
                 )
-                if target in _SCALAR_BINARY_TARGETS
-                else None
-            ) or _classify_carrier_dag(
+                if anchor is not None:
+                    return _chain_of(steps), anchor
+                cur = carrier
+                continue
+        # Binary fast path (for promoted rowvec staging & pre-acc-wait aux
+        # hoisting), followed by general pure-pointwise carrier-DAG lowering
+        # over any acyclic FX subgraph (arbitrary ops, diamonds, multi-use acc).
+        classified = (
+            _classify_binary(
                 cur,
                 carrier_tile_shape=carrier_tile_shape,
                 carrier_tile_index_nodes=carrier_tile_index_nodes,
                 carrier_global_shape=output_global_shape,
-                target_fx_nodes=target_fx_nodes,
-                inner_outputs_by_graph_id=inner_outputs_by_graph_id,
             )
-            if classified is None:
-                return None
-            step, carrier = classified
-            steps.append(step)
-            anchor = walk_carrier_to_tcgen05_matmul(
-                carrier, target_fx_nodes, inner_outputs_by_graph_id
-            )
-            if anchor is not None:
-                return _chain_of(steps), anchor
-            cur = carrier
-            continue
-        # Op not on the whitelist. Surfacing None lets the
-        # loud-failure diagnostic raise so the user sees the
-        # actionable message.
-        return None
+            if target in _SCALAR_BINARY_TARGETS
+            else None
+        ) or _classify_carrier_dag(
+            cur,
+            carrier_tile_shape=carrier_tile_shape,
+            carrier_tile_index_nodes=carrier_tile_index_nodes,
+            carrier_global_shape=output_global_shape,
+            target_fx_nodes=target_fx_nodes,
+            inner_outputs_by_graph_id=inner_outputs_by_graph_id,
+        )
+        if classified is None:
+            return None
+        step, carrier = classified
+        steps.append(step)
+        anchor = walk_carrier_to_tcgen05_matmul(
+            carrier, target_fx_nodes, inner_outputs_by_graph_id
+        )
+        if anchor is not None:
+            return _chain_of(steps), anchor
+        cur = carrier
     return None
+
+
+def analyze_tcgen05_dual_acc_epilogue_chain(
+    value_node: torch.fx.Node,
+    *,
+    primary_anchor: torch.fx.Node,
+    secondary_anchor: torch.fx.Node,
+    inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]],
+    output_global_shape: tuple[object, ...] | None = None,
+) -> Tcgen05UnaryEpilogueChain | None:
+    """Classify an elementwise epilogue expression rooted at TWO tcgen05
+    accumulators ``(primary_anchor, secondary_anchor)`` of a dual-B pair
+    (e.g. ``act(acc_g) * acc_u``).
+
+    Returns a ``Tcgen05UnaryEpilogueChain`` whose steps read ``_CurrentTensorExpr``
+    for ``primary_anchor`` and ``_SecondCarrierTensorExpr`` for
+    ``secondary_anchor``, or ``None`` if any op is unsupported or neither
+    accumulator is read.
+    """
+    chain_input: object = value_node
+    if (
+        value_node.op == "call_function"
+        and value_node.target is torch.ops.prims.convert_element_type.default
+    ):
+        if value_node.kwargs:
+            return None
+        chain_input = value_node.args[0] if value_node.args else None
+    if not isinstance(chain_input, torch.fx.Node):
+        return None
+
+    # Identify every carrier node (``_phi`` / ``getitem``) in ``chain_input``'s
+    # graph that directly resolves to primary_anchor or secondary_anchor.
+    primary_set = {primary_anchor}
+    secondary_set = {secondary_anchor}
+    memo: dict[torch.fx.Node, _TensorExpr | None] = {}
+    visited: set[torch.fx.Node] = set()
+    stack: list[torch.fx.Node] = [chain_input]
+    while stack:
+        node = stack.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        if (
+            walk_carrier_to_tcgen05_matmul(node, primary_set, inner_outputs_by_graph_id)
+            is not None
+        ):
+            memo[node] = _CurrentTensorExpr()
+            continue
+        if (
+            walk_carrier_to_tcgen05_matmul(
+                node, secondary_set, inner_outputs_by_graph_id
+            )
+            is not None
+        ):
+            memo[node] = _SecondCarrierTensorExpr()
+            continue
+        for inp in node.all_input_nodes:
+            if inp not in visited:
+                stack.append(inp)
+
+    if chain_input in memo:
+        leaf = memo[chain_input]
+        if isinstance(leaf, _CurrentTensorExpr):
+            return Tcgen05UnaryEpilogueChain(steps=())
+        if isinstance(leaf, _SecondCarrierTensorExpr):
+            return Tcgen05UnaryEpilogueChain(
+                steps=(_AuxiliaryTensorExprStep(expr=leaf),)
+            )
+        return None
+
+    carrier_tile_shape = _carrier_tile_shape(chain_input)
+    carrier_tile_index_nodes = _carrier_tile_index_nodes(chain_input)
+    expr = _classify_auxiliary_tensor_expr_impl(
+        chain_input,
+        carrier_tile_shape=carrier_tile_shape,
+        carrier_tile_index_nodes=carrier_tile_index_nodes,
+        carrier_global_shape=output_global_shape,
+        depth=0,
+        memo=memo,
+    )
+    if expr is None or not _tensor_expr_contains_current(expr):
+        return None
+    return _chain_of([_AuxiliaryTensorExprStep(expr=expr)])
 
 
 def store_tile_index_nodes(

@@ -104,6 +104,7 @@ from ..ast_extension import statement_from_string
 from ..aten_lowering import addmm_lowering
 from ..aten_lowering import baddbmm_lowering
 from ..aten_lowering import bmm_lowering
+from ..aten_lowering import is_full_slice
 from ..aten_lowering import mm_lowering
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
@@ -116,6 +117,8 @@ from ..variable_origin import TileBeginOrigin
 from ..variable_origin import TileIdOrigin
 from . import positional_rebind
 from ._constants import DTYPE_TO_METAL
+from ._constants import NIBBLE_PAD
+from ._constants import SIMD_WIDTH
 from .factored_dims import FactoredValue
 from .factored_dims import factored_size
 from .factored_dims import widened_iota
@@ -142,6 +145,10 @@ from .msl_expr import float_selects
 from .msl_reduction import REDUCTION_NAMESPACE
 from .random_ops import _philox_uniform
 from .reduction import alloc_threadgroup_buffer
+from .search_surface import STEP_COLUMNS
+from .search_surface import STEP_HALF
+from .search_surface import STEP_K
+from .search_surface import STEP_ROWS
 from .search_surface import op_dim
 
 _T = TypeVar("_T")
@@ -249,6 +256,10 @@ _ELEMENT_LOOPS = (
 )
 BIND = f"{MARKER_PREFIX}bind"
 STAGE = f"{MARKER_PREFIX}stage"
+#: Name prefix of the threadgroup tile a 4-bit view's codes are staged in
+#: (:func:`stages_nibbles`), as int8 codes or as the bytes; a pipelined copy's
+#: second tile and its registers take the same prefix.
+NIBBLE_TILE = "_mpp_nib"
 MAT = f"{MARKER_PREFIX}materialize"
 #: A barrier that makes this threadgroup's earlier device writes visible.
 FENCE = f"{MARKER_PREFIX}fence"
@@ -550,6 +561,11 @@ class _Operand:
     #: the op takes instead (:func:`_invariant_view`), on a staged operand,
     #: or, on a view, the view such a pass takes.
     invariant: View | None = None
+    #: The 4-bit view that an odd (or unknown) K extent alone declines
+    #: (:func:`_nibble_view`), the codes computed instead: beside an int8
+    #: left the op they leave is int8 x int8, which :func:`_int8_sum_exact`
+    #: bounds.
+    odd_codes: View | None = None
 
     @property
     def staged(self) -> bool:
@@ -767,6 +783,15 @@ class MppPlan:
     #: threadgroup tiles (``metal_fragment_stage``,
     #: ``fragment_mma.tile_side``).
     stage: bool = False
+    #: How an MPP op stages a 4-bit view (``metal_mpp_stage_nibbles``,
+    #: :func:`stages_nibbles`): 0 reads the view in place, 1 stages its codes
+    #: as int8, 2 its bytes as they are, 3 its codes as int8 in an even-odd K
+    #: order, which each SIMD group's op steps over (:func:`steps_nibbles`).
+    stage_nibbles: int = 0
+    #: The threadgroup tiles a staged 4-bit view's K loop alternates
+    #: (``metal_mpp_stage_buffers``): 2 copies the next K tile's codes (or the
+    #: stepped form's next half) into one while the op reads the other.
+    stage_buffers: int = 1
     #: Whether the plan's fragment runs take the M5's 16x16 atom, decided
     #: at codegen's first fragment group (``fragment_mma.plan_atom``).
     nax: bool | None = None
@@ -1293,10 +1318,12 @@ def _operand(
     except _NotAView as not_a_view:
         val = node.meta["val"]
         assert isinstance(val, torch.Tensor)
+        odd_codes = None
         if nibbles and batch is None and left is not None:
             nibble_view = _nibble_view(node, dims, graphs, left)
             if nibble_view is not None:
                 return _Operand(val.dtype, nibble_view)
+            odd_codes = _nibble_view(node, dims, graphs, left, odd_k=True)
         widened = _widened_view(node, dims, batch, graphs)
         if widened is not None and widen and _few_rows(widened):
             return _Operand(val.dtype, widened, few_rows=True)
@@ -1312,7 +1339,9 @@ def _operand(
         if not_a_view.strides is not None and seen is not None:
             name, strided = not_a_view.strides
             seen[name] = tuple(sorted({*seen.get(name, ()), *strided}))
-        return _Operand(val.dtype, widened=widened, invariant=invariant)
+        return _Operand(
+            val.dtype, widened=widened, invariant=invariant, odd_codes=odd_codes
+        )
     return _Operand(view.tensor.dtype, view)
 
 
@@ -1431,11 +1460,46 @@ _NIBBLE_LEFTS = {
 }
 
 
+#: The largest int32 sum an int8 MPP op keeps exact on every GPU measured:
+#: an M4 Pro rounds past 2**24 (KNOWN_GAPS.md,
+#: ``metal-mpp-int8-accumulates-through-float-before-m5``).
+_INT8_EXACT = 1 << 24
+
+
+def _int8_sum_exact(group: MppGroup) -> bool:
+    """Whether an int8 x int8 op over 4-bit codes, each product at most
+    128 x 8 in magnitude, keeps its int32 sum below :data:`_INT8_EXACT`,
+    past which GPUs before the M5 round it: a product the op starts afresh
+    at each K tile (no seed) sums the tile, a static block's or at most an
+    op's; an accumulator the op carries across the K loop from a
+    constant fill sums the fill and the K loop's codes.  A staged seed, an
+    update of the accumulator before each op and a carry across an
+    enclosing loop add what this doesn't count."""
+    from .backend import static_extent
+
+    codes = static_extent(CompileEnvironment.current().block_sizes[group.k_block].size)
+    start = 0
+    if group.seed is None:
+        # A product the op starts afresh sums one K tile: a static block's
+        # codes, else at most an op's widest K (``MAX_OP_TILE``), which
+        # ``_codegen_matmul`` refuses a larger op tile past.
+        tile = _static_tile(group.k_block)
+        codes = tile if tile is not None else MAX_OP_TILE[2]
+    else:
+        if group.seed.target is not full or group.update or len(group.levels) > 1:
+            return False
+        fill = group.seed.args[1]
+        assert isinstance(fill, (int, float))
+        start = abs(int(fill))
+    return codes is not None and start + codes * 128 * 8 < _INT8_EXACT
+
+
 def _nibble_view(
     node: Node,
     dims: tuple[tuple[int, int], tuple[int, int]],
     graphs: Graphs,
     left: _Operand,
+    odd_k: bool = False,
 ) -> View | None:
     """The 4-bit view (``View.nibbles``) of a right operand that unpacks
     4-bit codes from bytes packed two to a byte along K, or None.
@@ -1458,7 +1522,10 @@ def _nibble_view(
     the bytes itself, two codes to a byte with the even k in the low nibble,
     as the expression unpacks them, so the codes need no unpacking or
     staging.  The K loop must start at an even k, so that each tile's
-    first code is a low nibble, the bytes' extents must be static, and
+    first code is a low nibble, and end at an even one (``odd_k`` drops
+    that condition alone, for :func:`_operand` to tell codes that an odd K
+    extent alone keeps computed), the bytes' and the loop's extents must be
+    static, and
     their codes must span fewer than 2**31 elements at the widest op tile,
     which an MPP handle indexes in int32.
     Bytes with a dim of size 1 stay a computed operand: Helion's loads
@@ -1568,11 +1635,16 @@ def _nibble_view(
     n_stride = env.known_stride(tensor, n_pos)
     k_size = static_extent(tensor.size(k_pos))
     n_size = static_extent(tensor.size(n_pos))
+    codes = static_extent(env.block_sizes[k_block].size)
     if (
         k_stride != 1
         or n_stride is None
         or k_size is None
         or n_size is None
+        # A view whose K ends in an odd code multiplies the last byte's
+        # other code by the left operand's next element (M5 Max, macOS 27:
+        # 92% of the elements wrong at K = 271): the codes stay computed.
+        or (not odd_k and (codes is None or codes % 2 == 1))
         # The codes' span at the widest op tile, which can pass the
         # tensor's extents (``view_span``, which codegen checks): an MPP
         # handle indexes in int32, while the bytes' loads compute 64-bit
@@ -1605,6 +1677,56 @@ def _nibble_view(
         outer,
         nibbles=fmt,
     )
+
+
+def nibble_stageable(group: MppGroup) -> bool:
+    """Whether ``metal_mpp_stage_nibbles`` can stage the group's rhs: the
+    4-bit view of signed codes (:func:`_nibble_view`) beside an int8 lhs,
+    which the staged tile holds as int8 codes, in an op of its own (no
+    chained ops share its accumulator)."""
+    rhs = group.rhs
+    return (
+        rhs.view is not None
+        and rhs.view.nibbles == NIBBLE_FORMATS[0]
+        and group.lhs.dtype == torch.int8
+        and not group.links
+    )
+
+
+def stages_nibbles(group: MppGroup, operand: _Operand) -> bool:
+    """Whether the op stages ``operand``, its rhs, in a threadgroup tile of
+    int8 codes rather than reading its 4-bit view in place
+    (``metal_mpp_stage_nibbles``): every thread of the threadgroup copies its
+    share of each K tile's bytes into the tile (:func:`_stage_nibbles`),
+    which all the op's SIMD groups read, so the codes leave device memory
+    once per threadgroup rather than once per SIMD group's rows.  Only on
+    MPP's own ops (not a fragment or register run)."""
+    plan = current_plan()
+    return (
+        plan.stage_nibbles > 0
+        and operand is group.rhs
+        and plan.fragment is None
+        and plan.register_specs.get(group.gid) is None
+        and nibble_stageable(group)
+    )
+
+
+def steps_nibbles(group: MppGroup) -> bool:
+    """Whether the group's op steps K over its staged int8 codes, a SIMD
+    group at a time (``metal_mpp_stage_nibbles=3``).  The tile holds each
+    32 codes' even K positions, then the odd ones, which the threads expand
+    from the packed bytes with three operations per four codes (the low
+    nibbles of a 16-byte word, then the high ones), rather than the
+    interleave that puts them in K order.  Each SIMD group runs its own op
+    over :data:`STEP_ROWS` rows of the tile, :data:`STEP_K` codes a step,
+    its left input built in registers from the activation's K positions in
+    the tile's order, each lane's elements of a row a few aligned words of
+    the row (``msl_ast_walker._StepGather``): the integer dot over a step,
+    and so the run, is that of the two operands in K order.  The steps run
+    four at a time in a loop the compiler keeps rolled, whose unrolled body
+    of eight steps ran 1.4 to 2.6 times as long (M5 Max, the int8 x 4-bit
+    GEMMs of MG1.5 at 128 rows)."""
+    return current_plan().stage_nibbles == 3 and stages_nibbles(group, group.rhs)
 
 
 def _local_tile_index(node: object, block: int, graphs: Graphs) -> bool:
@@ -1667,16 +1789,14 @@ def _is_tile_index(node: object, block: int, graphs: Graphs) -> bool:
 def _parity_shift(node: Node, k_block: int, k_axis: int, graphs: Graphs) -> bool:
     """Whether ``node`` is ``(k % 2) * 4`` of the K tile's index ``k``,
     broadcast along the value's K axis ``k_axis`` (``[None, :]`` for 1,
-    ``[:, None]`` for 0; a 1-D value broadcasts along the last axis)."""
-    node = graphs.origin(node)
-    val = node.meta["val"]
-    if node.target is view_ops.subscript:
-        entries = list(_seq(node.args[1]))
-        k_entry = [None, slice(None)] if k_axis == 1 else [slice(None), None]
-        if entries != k_entry or not isinstance(node.args[0], Node):
-            return False
-        node = graphs.origin(node.args[0])
-    elif not (isinstance(val, torch.Tensor) and val.ndim == 1 and k_axis == 1):
+    ``[:, None]`` for 0, as :func:`_broadcast_source` reads them; a 1-D
+    value broadcasts along the last axis)."""
+    node, entries = _broadcast_source(node, graphs)
+    if k_axis == 1:
+        k_entries: tuple[list[object], ...] = ([None, slice(None)], [slice(None)])
+    else:
+        k_entries = ([slice(None), None],)
+    if entries not in k_entries:
         return False
     if node.target is not torch.ops.aten.mul.Tensor:
         return False
@@ -1705,9 +1825,11 @@ def _few_rows(view: View) -> bool:
 def _view_mask(extra_mask: object, dims: Sequence[Dim], graphs: Graphs) -> None:
     assert isinstance(extra_mask, Node)
     mask = graphs.origin(extra_mask)
-    if mask.target is not view_ops.subscript:
+    if not _broadcast_view(mask):
         raise _NotAView("an MPP view mask that is not a broadcast of a 1-D mask")
-    inner, sub = _node(mask.args[0]), _seq(mask.args[1])
+    inner, sub = _broadcast_source(mask, graphs)
+    if len(sub) != len(dims):
+        raise _NotAView("an MPP view mask whose dims are not the load's")
     positions = [i for i, s in enumerate(sub) if s is not None]
     if len(positions) != 1:
         raise _NotAView("an MPP view mask over more than one dim")
@@ -2009,6 +2131,22 @@ def _plan_matmuls(
             # ``mpp_lines.publish_lines`` checks.
             lines.plan_holds(plan, known)
         for group in plan.groups():
+            odd = group.rhs.odd_codes
+            if (
+                odd is not None
+                # A fold has no op of its own (its product's group is
+                # checked), and bytes the kernel writes stay computed at any
+                # K (:func:`_order_memory`), as they did before.
+                and group.product is None
+                and group.lhs.dtype == torch.int8
+                and StorageWeakRef(odd.tensor.untyped_storage()) not in plan.written
+                and not _int8_sum_exact(group)
+            ):
+                raise metal_unsupported(
+                    "an int8 x 4-bit MPP matmul whose K loop ends in an odd code "
+                    "keeps its codes an int8 operand, and the int8 op's sum could "
+                    "pass 2**24, which GPUs before the M5 round"
+                )
             _stage_epilogue_vecs(group, plan, known)
             _finalize(group, plan, known)
             if fragment is not None:
@@ -3200,10 +3338,11 @@ def _stage_in_float(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
 
 
 _CONVERT = torch.ops.prims.convert_element_type.default
-#: Nodes that pass bfloat values on without computing new ones.  The other
+#: Nodes that pass bfloat values on without computing new ones, besides the
+#: views that only add size-1 dims (:func:`_broadcast_view`).  The other
 #: value of a ``_mask_to`` is a Python constant (its signature), emitted as a
 #: bfloat literal: no conversion runs, and it is the same as a float.
-_BF16_MOVES = (_tracing_ops._new_var, _tracing_ops._mask_to, view_ops.subscript)
+_BF16_MOVES = (_tracing_ops._new_var, _tracing_ops._mask_to)
 #: Inputs that can't hold a bfloat value or a conversion: sizes, block
 #: sizes, offsets, indices and scalar kernel arguments.  Following a size of
 #: the acc would reach its carry.
@@ -3294,7 +3433,7 @@ def _round_conversions(matmul: Node, node: Node, plan: MppPlan, graphs: Graphs) 
                         "the loop, in the matmul's own block"
                     )
                 converts.append(n)
-            elif n.target not in _BF16_MOVES:
+            elif n.target not in _BF16_MOVES and not _broadcast_view(n):
                 raise metal_unsupported(
                     "a bfloat MPP operand staged inside a loop from a bfloat value "
                     f"computed by {_op_name(n)} that the loop does not reload, which "
@@ -3598,16 +3737,78 @@ def _storage(group: MppGroup, acc: Node | None, result: Node | None = None) -> N
         plumbing |= {(node, u) for u in node.users if u.target is _tracing_ops._new_var}
 
 
+def _broadcast_view(node: Node) -> bool:
+    """Whether ``node`` only adds size-1 dims to its input: an
+    ``hl.subscript`` of ``None`` and ``:`` entries, as ``x[None, :]`` lowers
+    in the kernel body, or one of the ops the same subscript traces as in a
+    helper function the kernel calls, an ``aten.unsqueeze`` and a full
+    ``aten.slice.Tensor`` (``aten_lowering.is_full_slice``, which lowers as
+    an alias)."""
+    if node.target is view_ops.subscript:
+        return all(x is None or x == slice(None) for x in _seq(node.args[1]))
+    return node.target is torch.ops.aten.unsqueeze.default or is_full_slice(node)
+
+
+def _broadcast_source(node: Node, graphs: Graphs) -> tuple[Node, list[object]]:
+    """``node`` as a subscript of the value a chain of :func:`_broadcast_view`
+    ops starts from: that value and the entries, one per dim of ``node``,
+    ``None`` for a size-1 dim the chain added and ``slice(None)`` for each
+    of the value's dims, in order.  A helper function's ``x[None, :]`` is
+    an unsqueeze then a full slice, the kernel body's one subscript.  A node
+    that is no such view is its own value, under ``slice(None)`` entries."""
+    node = graphs.origin(node)
+    entries: list[object] | None = None
+    while _broadcast_view(node) and isinstance(node.args[0], Node):
+        source = node.args[0]
+        rank = source.meta["val"].ndim
+        if node.target is view_ops.subscript:
+            own = list(_seq(node.args[1]))
+        elif node.target is torch.ops.aten.unsqueeze.default:
+            dim = cast("int", node.args[1])
+            dim = dim + rank + 1 if dim < 0 else dim
+            own = [slice(None)] * dim + [None] + [slice(None)] * (rank - dim)
+        else:
+            own = [slice(None)] * rank
+        if entries is None:
+            entries = own
+        else:
+            # Compose with the outer view: each dim the outer view keeps is,
+            # in order, one dim of this view's result, which this view's own
+            # entry says it adds (``None``) or keeps from its source (``:``).
+            kept = iter(own)
+            entries = [None if e is None else next(kept) for e in entries]
+        node = graphs.origin(source)
+    if entries is None:
+        val = node.meta.get("val")
+        entries = [slice(None)] * (val.ndim if isinstance(val, torch.Tensor) else 0)
+    return node, entries
+
+
 def _pointwise(node: Node) -> bool:
     target = node.target
-    if target is view_ops.subscript:
-        return all(x is None or x == slice(None) for x in _seq(node.args[1]))
+    if _broadcast_view(node):
+        return True
     if target is _philox_uniform:
         # Element-wise over its offsets, with a 0-d seed (``random_ops``).
         return True
     return isinstance(target, torch._ops.OpOverload) and (
         torch.Tag.pointwise in target.tags
         or target is torch.ops.prims.convert_element_type.default
+    )
+
+
+def _moves_elements(node: Node) -> bool:
+    """Whether ``node`` hands each element of its input on in place: an alias,
+    or a bitcast to a type of the same width (``x.view(dtype)`` traces as
+    both; ``codegen_view_dtype_metal`` refuses another width).  A value
+    computed through one is recomputable where its input is, but no
+    cooperative value's update: an alias of the carry names its storage."""
+    if node.target is torch.ops.aten.alias.default:
+        return True
+    return (
+        node.target is torch.ops.aten.view.dtype
+        and _node(node.args[0]).meta["val"].dtype.itemsize
+        == node.meta["val"].dtype.itemsize
     )
 
 
@@ -3618,9 +3819,10 @@ class Recomputable:
     A 0-d tensor is admitted without looking inside it: it has no block dim,
     so every thread holds the same value, and :func:`elementize` reads it by
     name.  It may hold a threadgroup reduction, whose collective stays at its
-    own statement.  Every other admitted value is an iota, a fill, a load or
-    an element-wise op, none of which exchanges data between threads, so
-    every collective statement an element loop can reach computes a 0-d
+    own statement.  Every other admitted value is an iota, a fill, a load,
+    an element-wise op, an alias or a same-width bitcast
+    (:func:`_moves_elements`), none of which exchanges data between threads,
+    so every collective statement an element loop can reach computes a 0-d
     value.
     """
 
@@ -3674,7 +3876,7 @@ class Recomputable:
             ok = isinstance(node.args[1], (int, float))
         elif node.target is load:
             ok = all(map(self, _seq(node.args[1]))) and self(node.args[2])
-        elif _pointwise(node):
+        elif _pointwise(node) or _moves_elements(node):
             ok = all(map(self, node.all_input_nodes))
         else:
             ok = False
@@ -4862,6 +5064,38 @@ def _acc_expr(
         keywords = registers.acc_keywords(spec)
         m, n, k = spec.atom.m, spec.atom.n, spec.atom.k
         current_plan().register_groups[group.gid] = launch_thread_count(cg)
+    elif steps_nibbles(group):
+        # Each SIMD group's op over its rows of the tile, stepping K
+        # (:func:`steps_nibbles`): a register run's grid of ops, whose left
+        # input is cooperative and whose right is the staged tile.
+        if group.lhs.view is None or group.lhs.staged:
+            raise metal_unsupported(
+                "metal_mpp_stage_nibbles=3 gathers the activation's codes from "
+                "memory: it needs the activation as a device view, which this "
+                "matmul computes"
+            )
+        groups = launch_thread_count(cg) // SIMD_WIDTH
+        if m != STEP_ROWS * groups or n not in STEP_COLUMNS or k % STEP_HALF:
+            raise metal_unsupported(
+                f"metal_mpp_stage_nibbles=3 over a {m}x{n}x{k} tile on {groups} "
+                f"SIMD groups: it takes {STEP_ROWS} rows per SIMD group, "
+                f"{STEP_COLUMNS} columns and whole {STEP_HALF}-code halves of K"
+            )
+        atom = (
+            STEP_ROWS,
+            n,
+            STEP_K,
+            "int8_t",
+            "int8_t",
+            "int",
+            False,
+            True,
+            False,
+            True,
+        )
+        keywords = f", registers={atom!r}, grid=({groups}, 1)"
+        m, k = STEP_ROWS, STEP_K
+        current_plan().register_groups[group.gid] = launch_thread_count(cg)
     else:
         if m > MAX_OP_TILE[0] or n > MAX_OP_TILE[1]:
             current_plan().wide[group.gid] = (m, n)
@@ -4880,28 +5114,38 @@ def _acc_expr(
     dtype_str = CompileEnvironment.current().backend.dtype_str
     # MSL's char is not int8_t (signed char), the only 8-bit integer type
     # matmul2d takes; the walker casts each char pointer to it.
+    # A 4-bit view staged as int8 codes (:func:`stages_nibbles`) is an int8
+    # threadgroup tile to the op; staged as its bytes, a 4-bit one.
+    expand = [stages_nibbles(group, o) for o in (group.lhs, group.rhs)]
+    int8_tile = current_plan().stage_nibbles in (1, 3)
+    if any(expand) and int8_tile and not fresh and group.product is None:
+        _check_int8_chain(group)
     lhs_dtype, rhs_dtype = (
-        o.view.nibbles
+        "int8_t"
+        if e and int8_tile
+        else o.view.nibbles
         if o.view is not None and o.view.nibbles is not None
         else "int8_t"
         if o.dtype == torch.int8
         else dtype_str(torch.float32 if o.float_tile else o.dtype)
-        for o in (group.lhs, group.rhs)
+        for o, e in zip((group.lhs, group.rhs), expand, strict=True)
     )
     dtypes = (lhs_dtype, rhs_dtype, dtype_str(group.acc_dtype))
-    staged = [int(o.staged) for o in (group.lhs, group.rhs)]
+    staged = [
+        int(o.staged or e) for o, e in zip((group.lhs, group.rhs), expand, strict=True)
+    ]
     # Imported here: coop_layout builds on affine_fold, which imports this
     # module.
     from .coop_layout import DestinationOp
 
     current_plan().dest_ops[group.gid] = (
         None
-        if lowering is not None or spec is not None
+        if lowering is not None or spec is not None or steps_nibbles(group)
         else DestinationOp.of_acc(
             (m, n, k),
             dtypes,
             (_transposed(group.lhs), _transposed(group.rhs)),
-            (group.lhs.staged, group.rhs.staged),
+            (bool(staged[0]), bool(staged[1])),
             _op_mode(group),
         )
     )
@@ -4919,6 +5163,21 @@ def _acc_expr(
         f"{fill}, [{', '.join(binds)}], {staged[0]}, {staged[1]}, "
         f"{block_m}, {block_n}, {seed!r}{keywords})"
     )
+
+
+def _check_int8_chain(group: MppGroup) -> None:
+    """Refuse staging a 4-bit view's codes as int8 (``metal_mpp_stage_nibbles``
+    1 or 3) for an accumulator the op carries across the K loop whose sum
+    :func:`_int8_sum_exact` can't keep below 2**24: the int8 x int8 op that
+    results rounds there before the M5, which the view's int8 x int4b op
+    isn't known to.  A fold's products (``group.product``) are the op's per
+    K tile, which its element loops add."""
+    if not _int8_sum_exact(group):
+        raise metal_unsupported(
+            "metal_mpp_stage_nibbles 1 or 3 over an int8 accumulator the op "
+            "carries across the K loop, whose sum could pass 2**24, which an "
+            "int8 op rounds before the M5"
+        )
 
 
 def _op_mode(group: MppGroup) -> str:
@@ -5960,21 +6219,47 @@ def _codegen_matmul(
     # ast.Name nodes after codegen) reach them.
     anchor_list = ", ".join(f"({p}, {a})" for p, a in anchors)
     spaces = f"[{int(lhs.staged)}, {int(rhs.staged)}]"
+    # A 4-bit view staged as int8 codes (:func:`stages_nibbles`): the run
+    # names its operand, the threadgroup tile and the tile's row pitch, and
+    # the walker copies the view into the tile before the run.
+    expanded = [stages_nibbles(group, o) for o in (lhs, rhs)]
+    nibbles = ""
+    if any(expanded):
+        side = expanded.index(True)
+        k_pos = sides[side][2]
+        codes, rows = tiles[2 * side + k_pos], tiles[2 * side + 1 - k_pos]
+        # A row of int8 codes, or (2) of the packed bytes, then the pad; a
+        # half K tile's codes where the steps alternate two tiles by half
+        # (:func:`steps_nibbles`).
+        form = current_plan().stage_nibbles
+        buffers = current_plan().stage_buffers
+        if form == 3 and buffers == 2:
+            codes = STEP_HALF
+        pitch = (codes // 2 if form == 2 else codes) + NIBBLE_PAD
+        # 4-byte slots, stored 16 bytes at a time (the walker aligns the
+        # tile); two tiles where the K loop alternates them
+        # (``metal_mpp_stage_buffers``).
+        buf = alloc_threadgroup_buffer(
+            "uint", buffers * rows * pitch // 4, prefix=NIBBLE_TILE
+        )
+        nibbles = f", nibbles=[{side}, {buf}, {pitch}, {form}, {buffers}]"
     outer_list = ", ".join(
         "[" + "".join(f"({e}, {s}, {st}, {a}), " for e, s, st, a in o) + "]"
         for o in outers
     )
-    staged = [o for o in (lhs, rhs) if o.staged]
+    staged = [o for o, e in zip((lhs, rhs), expanded, strict=True) if o.staged or e]
     # Every staged tile is staged once, before the op's loop
     # (:func:`_hoist_invariant`): the walker orders its writes with
-    # barriers around that loop instead of around each run.
+    # barriers around that loop instead of around each run.  A 4-bit view's
+    # tile is staged at each run.
     invariant = ", invariant=True" if staged and all(o.tile for o in staged) else ""
     # Dims whose tiles are all whole take static extents (:func:`whole_dims`).
     whole = f", whole={wholes}" if any(wholes) else ""
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts[0])}, {', '.join(parts[1])}, "
         f"{', '.join(tile_dims)}, {', '.join(map(str, tiles))}, "
-        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant}{whole})"
+        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant}{whole}"
+        f"{nibbles})"
     )
 
 

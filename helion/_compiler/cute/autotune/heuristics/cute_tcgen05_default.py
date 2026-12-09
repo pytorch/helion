@@ -218,6 +218,7 @@ def _promotable_seed_view(
         != "static_persistent"
         or values.get("tcgen05_strategy", "role_local_monolithic")
         != "role_local_monolithic"
+        or values.get("tcgen05_c_stages", 2) < 2
         or values.get("pid_type") not in state.allowed_pid_types
     ):
         return None
@@ -376,6 +377,8 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        if env.config_spec.tcgen05.dual_b_count > 1:
+            return False
         return cls._pick(env, device_ir) is not None
 
     @classmethod
@@ -542,8 +545,9 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         """
         spec = env.config_spec
         state = spec._cute_tcgen05_config
-        view = facts._matmul_config_view(state, values)
-        assert view is not None
+        view = facts._matmul_config_view(state, values, writable=True)
+        if view is None:
+            return None
         blocks, m_index, n_index, k_index = view
         bm, bn, bk = (
             cast("int", blocks[m_index]),
@@ -1342,6 +1346,9 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # tile per CTA), as the FFI direct-entry seed does
             # (``full_tile_direct_entry_seed_eligible``).
             return None
+        if state.has_col_reduction_sink:
+            col_seeds = seeds._col_reduction_seed_configs(state)
+            return col_seeds[0] if col_seeds else None
         extents = state.matmul_compile_time_static_extents
         if extents is None or not all(isinstance(v, int) and v > 0 for v in extents):
             return None

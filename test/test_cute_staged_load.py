@@ -20,6 +20,8 @@ import torch
 import helion
 from helion._compiler.cute import staged_loads
 from helion._compiler.cute._ast_pass_utils import deep_clone
+from helion._compiler.cute.address_maps import AddressMaps
+from helion._compiler.cute.address_maps import thread_symbol
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
 )
@@ -570,3 +572,405 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
         ]
         assert floor0 > 1 and len(staged6) == 1
         assert staged6[0]["block_sizes"][0] == floor0
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _dual_layout_add(
+    a: torch.Tensor, b: torch.Tensor, out_nchw: torch.Tensor, out_nhwc: torch.Tensor
+) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out_nchw.size()):
+        val = (
+            a[tile_z, tile_y, tile_x].to(torch.float32)
+            + b[tile_z, tile_y, tile_x].to(torch.float32)
+        ).to(out_nchw.dtype)
+        out_nchw[tile_z, tile_y, tile_x] = val
+        out_nhwc[tile_z, tile_y, tile_x] = val
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_shuffle_two_outputs(
+    a: torch.Tensor, b_nhwc: torch.Tensor, out: torch.Tensor
+) -> None:
+    n, c, hw = a.size()
+    for tile_z, tile_y, tile_x in hl.tile([n, c, hw]):
+        v0 = a[tile_z, tile_y, tile_x]
+        v1 = b_nhwc[tile_z, tile_y, tile_x]
+        base = (
+            tile_x.index
+            + hw * (tile_y.index.reshape([tile_y, 1]) // 2)
+            + (hw * c) * (tile_y.index.reshape([tile_y, 1]) % 2)
+            + (2 * hw * c) * tile_z.index.reshape([tile_z, 1, 1])
+        )
+        out[base] = v0
+        out[(hw * (c // 2)) + base] = v1
+
+
+def test_transposed_store_stages_alongside_staged_loads_and_before_pdl() -> None:
+    """In a dual-layout kernel writing one NCHW and one NHWC output,
+    ``cute_staged_load`` stages both the NHWC loads and the transposed NHWC
+    store into shared memory, flushes the store with coalesced packets before
+    any trailing PDL release, and leaves zero scalar global stores."""
+    a = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    b = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    out_nchw = torch.empty(16, 40, 784, dtype=torch.bfloat16)
+    out_nhwc = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    config = {
+        "block_sizes": [1, 32, 64],
+        "num_threads": [1, 16, 8],
+        "cute_vector_widths": [1, 1, 8],
+        "cute_staged_load": True,
+        "cute_pdl": True,
+    }
+    code = _code(_dual_layout_add, (a, b, out_nchw, out_nhwc), config)
+    assert "_cta_image = cute.arch.alloc_smem(" in code
+    assert "_cta_store = cute.arch.alloc_smem(" in code
+    assert "_cute_store_u16_vec(" in code
+    assert "cute.arch.store(out_nhwc.iterator" in code
+    assert not re.search(r"out_nhwc\.iterator.*?\.store\(", code)
+
+
+def test_flat_row_shifted_disjoint_stores_vectorize_and_stage_transposed_load() -> None:
+    """Two disjoint 1-D flat-row shifted stores into one output beside a
+    transposed NHWC input prove disjoint in ``address_maps`` (zero inner-loop
+    barriers), vectorize both stores into ``_cute_store_u16_vec``, open
+    ``cute_staged_load`` + its compiler seed, stage the NHWC input, and
+    relabel threads for coalesced stores."""
+    a = torch.empty(128, 58, 784, dtype=torch.bfloat16)
+    b_nhwc = torch.empty(128, 784, 58, dtype=torch.bfloat16).transpose(1, 2)
+    out = torch.empty(128 * 116 * 784, dtype=torch.bfloat16)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = _bound(_flat_shuffle_two_outputs, (a, b_nhwc, out))
+        assert bound.config_spec.cute_transposed_load_sites
+        staged = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load")
+        ]
+        assert len(staged) == 1
+        code = bound.to_code(bound.config_spec.normalized_config(staged[0]))
+    assert "_cta_image = cute.arch.alloc_smem(" in code
+    assert "_cta_thread_" in code
+    assert code.count("_cute_store_u16_vec(") == 2
+    assert not re.search(r"out\.iterator.*?\.store\(", code)
+    # Verify via AST that zero ``sync_threads()`` barriers sit inside the
+    # inner tile loops (``lane_1``, ``lane_2``); only the 2 outer ``lane_0``
+    # batch-loop SMEM fill/trailing barriers remain.
+    mod = ast.parse(code)
+    kfn = next(
+        node
+        for node in mod.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+    inner_barriers = sum(
+        1
+        for node in ast.walk(kfn)
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id in ("lane_1", "lane_2")
+        for sub in ast.walk(node)
+        if isinstance(sub, ast.Call)
+        and ast.unparse(sub.func) == "cute.arch.sync_threads"
+    )
+    total_barriers = sum(
+        1
+        for node in ast.walk(kfn)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "cute.arch.sync_threads"
+    )
+    assert inner_barriers == 0
+    assert total_barriers == 2
+
+
+def test_flat_row_shifted_partial_packet_store_stays_scalar() -> None:
+    """A 1-D shifted or flat-row store whose destination length is not a
+    multiple of V is rejected by tile-unroll flat-row vectorization so the
+    partial trailing packet keeps scalar stores instead of dropping writes."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def _shifted_store(x: torch.Tensor, out: torch.Tensor) -> None:
+        (n,) = x.size()
+        for t in hl.tile(n):
+            out[t.index + 8] = x[t]
+
+    x = torch.empty(128, dtype=torch.float32)
+    out = torch.empty(133, dtype=torch.float32)
+    code = _code(
+        _shifted_store,
+        (x, out),
+        {"block_sizes": [128], "num_threads": [32], "cute_vector_widths": [4]},
+    )
+    assert "_tile_store_vals_" not in code
+    assert "out.iterator" in code and ".store(" in code
+
+    # Multi-dim flat-row shifted store with partial destination length (261 % 4 != 0)
+    # bypasses affine_vector_io and directly exercises ``for_store=True`` rejection.
+    @helion.kernel(backend="cute", static_shapes=True)
+    def _flat_row_partial(x2: torch.Tensor, out2: torch.Tensor) -> None:
+        r, c = x2.size()
+        for ty, tx in hl.tile([r, c]):
+            out2[ty.index.reshape([ty, 1]) * c + tx.index + 8] = x2[ty, tx]
+
+    x2 = torch.empty(2, 128, dtype=torch.float32)
+    out2 = torch.empty(261, dtype=torch.float32)
+    code2 = _code(
+        _flat_row_partial,
+        (x2, out2),
+        {
+            "block_sizes": [1, 128],
+            "num_threads": [1, 32],
+            "cute_vector_widths": [1, 4],
+        },
+    )
+    assert "_tile_store_vals_" not in code2
+    assert "out2.iterator" in code2 and ".store(" in code2
+
+
+def test_batch_loop_store_staging_and_late_load_barrier() -> None:
+    """Batch-loop store staging emits 2 barriers when every staged load
+    precedes the store flush, keeps a 3rd trailing barrier when a staged load
+    follows the last staged store, and 8-byte seeds plant pure batch tiles at
+    ``min_size`` below the search floor."""
+    a = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    b = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    out_nchw = torch.empty(16, 40, 784, dtype=torch.bfloat16)
+    out_nhwc = torch.empty(16, 784, 40, dtype=torch.bfloat16).transpose(1, 2)
+    # Batch loop (block_sizes[0] = 2) with both staged loads and staged store:
+    # loads and store share the same loop site so 2 barriers suffice.
+    batch_cfg = {
+        "block_sizes": [2, 32, 64],
+        "num_threads": [1, 16, 8],
+        "cute_vector_widths": [1, 1, 8],
+        "cute_staged_load": True,
+    }
+    code = _code(_dual_layout_add, (a, b, out_nchw, out_nhwc), batch_cfg)
+    assert "_cta_image = cute.arch.alloc_smem(" in code
+    assert "_cta_store = cute.arch.alloc_smem(" in code
+    assert code.count("cute.arch.sync_threads()") == 2
+
+    # Construct a batch-loop body where a staged load (of ``b``) sits in a
+    # second top-level statement AFTER the last staged store (of ``out_nhwc``):
+    # ``stage_cta_loads`` must keep a 3rd trailing barrier protecting ``_cta_image``.
+    seen: dict[str, Any] = {}
+    original = staged_loads.stage_cta_loads
+
+    def capture(body: list[ast.stmt], **kwargs: Any) -> bool:
+        seen["body"] = [deep_clone(s) for s in body]
+        seen["kwargs"] = kwargs
+        return original(body, **kwargs)
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def _two_separate_nests(
+        x_nhwc: torch.Tensor,
+        y_nhwc: torch.Tensor,
+        out_nhwc_a: torch.Tensor,
+        out_nchw_b: torch.Tensor,
+    ) -> None:
+        n, c, hw = x_nhwc.size()
+        for tile_z, tile_y, tile_x in hl.tile([n, c, hw]):
+            out_nhwc_a[tile_z, tile_y, tile_x] = x_nhwc[tile_z, tile_y, tile_x]
+            out_nchw_b[tile_z, tile_y, tile_x] = y_nhwc[tile_z, tile_y, tile_x]
+
+    with patch.object(staged_loads, "stage_cta_loads", capture):
+        _code(_two_separate_nests, (a, b, out_nhwc, out_nchw), batch_cfg)
+    stmts = [deep_clone(s) for s in seen["body"]]
+    # Split the single inner loop inside the batch loop into two top-level
+    # loops: loop 1 writes ``out_nhwc_a`` (reads ``x_nhwc``), loop 2 reads
+    # ``y_nhwc`` (a staged load AFTER the last staged store!) and writes ``out_nchw_b``.
+    batch_loop = next(s for s in stmts if isinstance(s, ast.For))
+    inner_idx = next(i for i, s in enumerate(batch_loop.body) if isinstance(s, ast.For))
+    loop_first = deep_clone(batch_loop.body[inner_idx])
+    loop_second = deep_clone(batch_loop.body[inner_idx])
+    assert isinstance(loop_first, ast.For) and isinstance(loop_second, ast.For)
+    # Remove y_nhwc/out_nchw_b stmts from loop_first, and x_nhwc/out_nhwc_a from loop_second.
+
+    def _filter_loop(node: ast.AST, drop_tokens: tuple[str, ...]) -> None:
+        for child in ast.walk(node):
+            body_list = getattr(child, "body", None)
+            if isinstance(body_list, list):
+                body_list[:] = [
+                    s
+                    for s in body_list
+                    if isinstance(s, ast.For)
+                    or not any(tok in ast.unparse(s) for tok in drop_tokens)
+                ]
+
+    _filter_loop(loop_first, ("y_nhwc", "out_nchw_b", "_tile_store_vals_"))
+    _filter_loop(loop_second, ("x_nhwc", "out_nhwc_a"))
+    batch_loop.body[inner_idx : inner_idx + 1] = [loop_first, loop_second]
+    names = itertools.count()
+    late_kwargs = {**seen["kwargs"], "new_var": lambda n: f"{n}_{next(names)}"}
+    assert staged_loads.stage_cta_loads(stmts, **late_kwargs)
+    late_src = ast.unparse(ast.Module(body=stmts, type_ignores=[]))
+    assert "_cta_image_" in late_src and "alloc_smem(" in late_src
+    assert "_cta_store_" in late_src
+    assert late_src.count("cute.arch.sync_threads()") == 3
+
+    # 8-byte staged-load seed (196 % 4 == 0, 196 % 8 == 4 -> 8B bf16 packets)
+    # plants pure batch tile at natural min (1) strictly below the search floor.
+    a8 = torch.empty(512, 196, 48, dtype=torch.bfloat16).transpose(1, 2)
+    b8 = torch.empty(512, 48, 196, dtype=torch.bfloat16)
+    o8_nchw = torch.empty(512, 48, 196, dtype=torch.bfloat16)
+    o8_nhwc = torch.empty(512, 196, 48, dtype=torch.bfloat16).transpose(1, 2)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        b_seed = _bound(_dual_layout_add, (a8, b8, o8_nchw, o8_nhwc))
+        floor0 = b_seed.config_spec.block_sizes[0]._fragment(b_seed.config_spec).low
+        staged8 = [
+            s
+            for s in b_seed.config_spec.compiler_seed_configs
+            if s.config.get("cute_staged_load")
+        ]
+    assert floor0 > 1
+    assert any(s.config["block_sizes"][0] == 1 for s in staged8)
+
+
+def test_address_maps_python_mod_and_floor_div_decomposition() -> None:
+    """``AddressMaps`` proves disjointness through ``_cute_python_mod``,
+    divisible-coefficient ``//``/``%`` extraction, and ``_floor_divide_bound``,
+    while keeping overlap conservative when remainders can collide."""
+    defs = ast.parse(
+        "tx = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "ty = cutlass.Int32(cute.arch.thread_idx()[1])\n"
+        "base = tx + 784 * (ty // 2) + 45472 * _cute_python_mod(ty, 2)\n"
+        "shifted = 22736 + base\n"
+        "div_pull = (32 * tx + ty) // 2\n"
+        "mod_pull = _cute_python_mod(32 * tx + ty, 2)\n"
+        "overlap_a = _cute_python_mod(ty, 4)\n"
+        "overlap_b = _cute_python_mod(ty + 1, 4)\n"
+    ).body
+    leaf = ast.parse("pass").body[0]
+    amaps = AddressMaps(
+        axis_sizes={0: 8, 1: 16},
+        loop_counts={},
+        leaves=[leaf],
+        definitions=defs,
+        renames={},
+        loaded=(),
+        constants={},
+    )
+    e_base = ast.parse("base", mode="eval").body
+    e_shifted = ast.parse("shifted", mode="eval").body
+    e_div = ast.parse("div_pull", mode="eval").body
+    e_mod = ast.parse("mod_pull", mode="eval").body
+    e_a = ast.parse("overlap_a", mode="eval").body
+    e_b = ast.parse("overlap_b", mode="eval").body
+    t_base = amaps.translate(e_base, leaf)
+    t_shifted = amaps.translate(e_shifted, leaf)
+    assert t_base is not None and t_shifted is not None
+    ranges = amaps.pair_ranges({}, {})
+    # Disjoint across all threads: ``same_thread`` returns both thread symbols.
+    forced = amaps.same_thread([t_base], [t_shifted], ranges=ranges)
+    assert {thread_symbol(0), thread_symbol(1)} <= forced
+
+    # Divisible-coefficient extraction pulls ``32 * tx`` out of ``// 2`` and ``% 2``.
+    t_div = amaps.translate(e_div, leaf)
+    t_mod = amaps.translate(e_mod, leaf)
+    assert t_div is not None and t_mod is not None
+    assert thread_symbol(0) in t_div.free_symbols
+    assert thread_symbol(0) not in t_mod.free_symbols
+
+    # Overlapping ``_cute_python_mod(ty, 4)`` vs ``_cute_python_mod(ty + 1, 4)``
+    # must NOT force ``ty`` equal across threads (so a barrier stays).
+    t_a = amaps.translate(e_a, leaf)
+    t_b = amaps.translate(e_b, leaf)
+    assert t_a is not None and t_b is not None
+    forced_overlap = amaps.same_thread([t_a], [t_b], ranges=ranges)
+    assert thread_symbol(1) not in forced_overlap
+
+    # Modular floor-divide recombination: ``(t % 128) // 32`` + ``t % 32`` +
+    # ``t // 128`` uniquely determines ``t`` (as in MXFP8 scale-factor swizzle).
+    swiz_defs = ast.parse(
+        "t = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "swiz = 1024 * (t // 128) + 4 * (_cute_python_mod(t, 128) // 32) + 16 * _cute_python_mod(t, 32)\n"
+    ).body
+    leaf_swiz = ast.parse("pass").body[0]
+    amaps_swiz = AddressMaps(
+        axis_sizes={0: 256},
+        loop_counts={},
+        leaves=[leaf_swiz],
+        definitions=swiz_defs,
+        renames={},
+        loaded=(),
+        constants={},
+    )
+    e_swiz = ast.parse("swiz", mode="eval").body
+    t_swiz = amaps_swiz.translate(e_swiz, leaf_swiz)
+    assert t_swiz is not None
+    assert thread_symbol(0) in amaps_swiz.same_thread(
+        [t_swiz], [t_swiz], ranges=amaps_swiz.pair_ranges({}, {})
+    )
+
+    # Non-linear non-negative mask ``(ty - tx + 1) * (ty - tx + 1) < 1`` has
+    # negative terms in its expansion, so ``ty`` must NOT be tightened to ``< 1``
+    # and ``x[ty]`` vs ``x[ty + 1]`` must keep its cross-thread overlap.
+    sq_defs = ast.parse(
+        "tx = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "ty = cutlass.Int32(cute.arch.thread_idx()[1])\n"
+        "m = (ty - tx + 1) * (ty - tx + 1) < 1\n"
+    ).body
+    leaf_sq = ast.parse("pass").body[0]
+    amaps_sq = AddressMaps(
+        axis_sizes={0: 32, 1: 32},
+        loop_counts={},
+        leaves=[leaf_sq],
+        definitions=sq_defs,
+        renames={},
+        loaded=(),
+        constants={},
+    )
+    sq_bounds = amaps_sq.bounds(leaf_sq, around=("m",))
+    assert thread_symbol(1) not in sq_bounds
+    e_ty = ast.parse("ty", mode="eval").body
+    e_ty1 = ast.parse("ty + 1", mode="eval").body
+    t_ty = amaps_sq.translate(e_ty, leaf_sq)
+    t_ty1 = amaps_sq.translate(e_ty1, leaf_sq)
+    assert t_ty is not None and t_ty1 is not None
+    sq_ranges = amaps_sq.pair_ranges(sq_bounds, sq_bounds)
+    assert sq_ranges[thread_symbol(1)] == 32
+    assert thread_symbol(1) not in amaps_sq.same_thread(
+        [t_ty], [t_ty1], ranges=sq_ranges
+    )
+
+
+def test_store_staging_requires_at_least_8_byte_flush_packets() -> None:
+    """Transposed scalar stores stage through shared memory only when the flush
+    width is at least 8 bytes: an 8-byte-aligned channels-last bf16 output
+    (``C=44``, 4 x bf16) stages, while narrower 4-byte (``C=58``, 2 x bf16) or
+    scalar (``C=49``) outputs decline store staging so they avoid the extra
+    barrier and SMEM round-trip."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def dual_copy(
+        x: torch.Tensor,
+        out_nchw: torch.Tensor,
+        out_nhwc: torch.Tensor,
+    ) -> None:
+        n, c, hw = x.size()
+        for z, y, w in hl.tile([n, c, hw]):
+            val = x[z, y, w]
+            out_nchw[z, y, w] = val
+            out_nhwc[z, y, w] = val
+
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        for channels, expect_staged in ((44, True), (58, False), (49, False)):
+            x = torch.empty(4, 64, channels, dtype=torch.bfloat16).transpose(1, 2)
+            out_nchw = torch.empty(4, channels, 64, dtype=torch.bfloat16)
+            out_nhwc = torch.empty(4, 64, channels, dtype=torch.bfloat16).transpose(
+                1, 2
+            )
+            bound = cpu_bind(dual_copy, (x, out_nchw, out_nhwc))
+            cfg = helion.Config.from_dict(
+                {
+                    "block_sizes": [1, 32, 32],
+                    "num_threads": [1, 16, 4],
+                    "cute_vector_widths": [1, 1, 8],
+                    "cute_staged_load": True,
+                }
+            )
+            code = bound.to_code(bound.config_spec.normalized_config(cfg))
+            assert "_cta_image = cute.arch.alloc_smem(" in code
+            if expect_staged:
+                assert "_cta_store = cute.arch.alloc_smem(" in code
+                assert code.count("cute.arch.sync_threads()") == 2
+            else:
+                assert "_cta_store = " not in code
+                assert code.count("cute.arch.sync_threads()") == 1

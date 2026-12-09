@@ -18,6 +18,11 @@ from ...epilogue_fanout import FANOUT_CONFIG_KEY
 from ...epilogue_fanout import FANOUT_MODES
 from ...epilogue_fanout import prove_paired_fanout
 from ...epilogue_fanout import schedule_supported
+from ...strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
+from ...strategies import TCGEN05_STRATEGY_CONFIG_KEY
+from ...strategies import TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY
+from ...strategies import Tcgen05PersistenceModel
+from ...strategies import Tcgen05Strategy
 from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import smem
@@ -26,12 +31,20 @@ from ...tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENTS
 from ...tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_BEFORE_STORE
+from ...tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENT_PRE_LOOP
+from ...tcgen05_constants import TCGEN05_C_ACQUIRE_PLACEMENTS
+from ...tcgen05_constants import TCGEN05_CLC_MAX_GRID_CLUSTERS
+from ...tcgen05_constants import TCGEN05_CLUSTER_N2_SEED_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
 from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_N
 from ...tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
+from ...tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from ...tcgen05_constants import TCGEN05_TWO_CTA_PAIR_BLOCK_NS
+from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -119,8 +132,8 @@ def register_epilogue_fanout_coverage(
         # admitted pair geometry (``_synthesized_pair_fanout_carriers``) and
         # reads this group's witnesses for its one-CTA slot; a machine-filling
         # 256x256 pair seed that the pair admission accepts (a 64-deep K tile
-        # beside two C rings) would otherwise displace this group's one-CTA
-        # geometry -- and the hoist group's -- with the pair's shallow twin.
+        # beside the shared C ring) would otherwise displace this group's
+        # one-CTA geometry -- and the hoist group's -- with the pair's twin.
         if candidate.config.get("tcgen05_cluster_m", 1) != 1:
             continue
         ordinary.append(candidate)
@@ -134,8 +147,16 @@ def register_epilogue_fanout_coverage(
             )
             if not repair.epilogue_fanout_config_supported(state, trial.config):
                 continue
+            off_trial = Config.from_dict(
+                deepcopy(candidate.config)
+                | {
+                    "tcgen05_c_stages": stages,
+                    FANOUT_CONFIG_KEY: "off",
+                }
+            )
             try:
                 spec.normalize(trial)
+                spec.normalize(off_trial)
             except InvalidConfig:
                 continue
             trial.config.pop(FANOUT_CONFIG_KEY)
@@ -206,6 +227,164 @@ def register_epilogue_fanout_coverage(
         )
     )
     _register_materialized_aux_coverage(env)
+    _register_pair_fanout_clc_coverage(env)
+
+
+def _register_pair_fanout_clc_coverage(env: CompileEnvironment) -> None:
+    """Register a 2-CTA CLC shared-fanout pair witness on ``c_acquire_placement``.
+
+    ``cute.epilogue_fanout`` witnesses one-CTA carriers so the pair's deeper
+    rings never displace them; ``register_aux_fragment_hoist_coverage`` and
+    ``register_epi_warp_groups_coverage`` only run for exact-shape 2-D aux or
+    few-tile epilogue-bound grids. Large multi-output GEMMs without 2-D aux
+    (e.g. ``(pre, act)`` or ``(raw, pre, act)``) need a 2-CTA CLC pair carrier
+    with ``tcgen05_epilogue_fanout='shared'`` so the shared C ring unlocks the
+    deepest fitting ``256x256x64`` AB pipeline on ``2x2`` CLC without fallback-
+    cluster body duplication.
+    """
+    fanout_acquire_modes = (
+        TCGEN05_C_ACQUIRE_PLACEMENT_PRE_LOOP,
+        TCGEN05_C_ACQUIRE_PLACEMENT_BEFORE_STORE,
+    )
+
+    spec = env.config_spec
+    state = spec._cute_tcgen05_config
+    if (
+        state.materialized_matmul_block_ids
+        or not state.epilogue_fanout_plans
+        or not state.epilogue_fanout_search_enabled
+        or state.matmul_has_leading_passthrough
+        or not surface._plain_clc_persistence_search_enabled(state)
+        or not surface._clc_persistence_search_enabled(state)
+        or state.cluster_m2_search_constraints is None
+        or state.cluster_m2_search_constraints.one_wave_only
+        or "persistent_interleaved" not in state.allowed_pid_types
+    ):
+        return
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if (
+        extents is None
+        or fragments is None
+        or any(value is None or value <= 0 for value in extents)
+    ):
+        return
+    m, n, k = extents
+    assert m is not None and n is not None and k is not None
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    bm, bn, bk = TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N, 64
+    if (
+        m % bm
+        or n % bn
+        or k % bk
+        or not (
+            bm_fragment.low <= bm <= bm_fragment.high
+            and bn_fragment.low <= bn <= bn_fragment.high
+            and bk_fragment.low <= bk <= bk_fragment.high
+        )
+    ):
+        return
+    blocks = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+    if blocks is None:
+        return
+    ceiling = min(
+        k // bk,
+        smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=2),
+    )
+    ab_stages = next(
+        (
+            depth
+            for depth in range(ceiling, 0, -1)
+            if smem.default_layout_smem_fits(
+                state,
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                cluster_m=2,
+                ab_stages=depth,
+                c_stages=2,
+                stage_rows=False,
+                shared_fanout=True,
+            )
+        ),
+        None,
+    )
+    if ab_stages is None:
+        return
+    values: dict[str, object] = {
+        "block_sizes": blocks,
+        "pid_type": "persistent_interleaved",
+        "l2_groupings": [TCGEN05_TWO_CTA_SEED_L2_GROUPING],
+        "tcgen05_cta_group": "auto",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": ab_stages,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        "tcgen05_num_epi_warps": 4,
+        "tcgen05_layout_strategy": "default",
+        "tcgen05_flat_role_coordinates": False,
+        "tcgen05_tvm_ffi_launch": False,
+        TCGEN05_STRATEGY_CONFIG_KEY: (Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value),
+        TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+            Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        ),
+        TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
+        FANOUT_CONFIG_KEY: "shared",
+    }
+    if surface.fallback_cluster_search_enabled(state):
+        values["tcgen05_fallback_cluster"] = False
+    if surface._pdl_searched(state):
+        values["cute_pdl"] = True
+    if spec.supports_config_key("indexing"):
+        values["indexing"] = ["tensor_descriptor"] * spec.indexing.length
+    cn2_probe = dict(values)
+    cn2_probe["tcgen05_cluster_n"] = 2
+    cn2_probe["l2_groupings"] = [TCGEN05_CLUSTER_N2_SEED_L2_GROUPING]
+    if repair._cluster_n2_n_tile_refusal(state, cn2_probe) is None:
+        values = cn2_probe
+    launched = repair._standalone_clc_launched_clusters(state, values)
+    if launched is not None and launched > TCGEN05_CLC_MAX_GRID_CLUSTERS:
+        return
+    carrier: Config | None = None
+    try:
+        for mode in fanout_acquire_modes:
+            trial = Config.from_dict(
+                deepcopy(values) | {TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY: mode}
+            )
+            if not repair.epilogue_fanout_config_supported(state, trial.config):
+                return
+            spec.normalize(trial)
+            if (
+                trial.config.get(FANOUT_CONFIG_KEY) != "shared"
+                or trial.config.get(
+                    TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY,
+                    fanout_acquire_modes[0],
+                )
+                != mode
+            ):
+                return
+            if mode == fanout_acquire_modes[0]:
+                carrier = trial
+    except InvalidConfig:
+        return
+    assert carrier is not None
+    carrier.config.pop(TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY, None)
+    spec.register_compiler_coverage_group(
+        CompilerCoverageGroup(
+            mechanism="cute.epilogue_fanout_pair_clc",
+            version=1,
+            key=TCGEN05_C_ACQUIRE_PLACEMENT_CONFIG_KEY,
+            domain=TCGEN05_C_ACQUIRE_PLACEMENTS,
+            legacy=fanout_acquire_modes[0],
+            witnesses=tuple(
+                CoverageWitness(carrier, mode) for mode in fanout_acquire_modes
+            ),
+            dependencies=(
+                CoverageDependency("cute.epilogue_fanout", FANOUT_CONFIG_KEY, "shared"),
+            ),
+        )
+    )
 
 
 def _register_materialized_aux_coverage(env: CompileEnvironment) -> None:
@@ -364,10 +543,10 @@ def _synthesized_fanout_carriers(
     Geometry only: the 128x128 one-CTA tile (whole tiles of the fanout's
     output), the narrowest 16-bit-friendly K tile the search admits (64, then
     128), persistent interleaved role-local warps, and the deepest AB ring
-    the whole static arena -- both outputs' C rings -- fits next to the deep
-    C ring; the shallow-C twin keeps that depth so the pair differs in
-    ``tcgen05_c_stages`` alone, as the seed-derived carriers do. Each carrier
-    passes the same schedule, fanout-admission and strict-normalization
+    the whole static arena -- including the shared C ring (and every output's
+    C ring for the off witness) -- fits next to the deep C ring; the shallow-C
+    twin keeps that depth so the pair differs in ``tcgen05_c_stages`` alone,
+    as the seed-derived carriers do. Each carrier passes the same schedule, fanout-admission and strict-normalization
     checks as a seed-derived one.
     """
     extents = state.matmul_compile_time_static_extents
@@ -452,8 +631,13 @@ def _synthesized_fanout_carriers(
         )
         if not repair.epilogue_fanout_config_supported(state, trial.config):
             continue
+        off_trial = Config.from_dict(
+            deepcopy(candidate.config)
+            | {"tcgen05_c_stages": stages, FANOUT_CONFIG_KEY: "off"}
+        )
         try:
             spec.normalize(trial)
+            spec.normalize(off_trial)
         except InvalidConfig:
             continue
         trial.config.pop(FANOUT_CONFIG_KEY)
@@ -473,7 +657,7 @@ def _synthesized_pair_fanout_carriers(
     geometry that walks whole tiles of the output, the widest N tile first
     (the fanout group's own rank: native tile work), and per K tile the
     search admits (128, then 64), each with the deepest AB ring the whole
-    static arena -- both outputs' C rings -- fits; the pair halves the B
+    static arena -- with the shared C ring -- fits; the pair halves the B
     operand's L2 feed per CTA, so its ring holds more K steps than the
     one-CTA 128x128 carrier's in the same SMEM. Each carrier passes the same
     schedule, fanout-admission and strict-normalization checks as the
@@ -524,6 +708,7 @@ def _synthesized_pair_fanout_carriers(
                     ab_stages=depth,
                     c_stages=2,
                     stage_rows=False,
+                    shared_fanout=True,
                 )
             ),
             None,
@@ -543,25 +728,19 @@ def _synthesized_pair_fanout_carriers(
             tcgen05_persistence_model="static_persistent",
             tcgen05_strategy="role_local_monolithic",
             tcgen05_layout_strategy="default",
+            tcgen05_epilogue_fanout="shared",
         )
+        if not schedule_supported(candidate.config):
+            continue
+        if not repair.epilogue_fanout_config_supported(state, candidate.config):
+            continue
         try:
             spec.normalize(candidate)
         except InvalidConfig:
             continue
-        if not schedule_supported(candidate.config):
-            continue
-        trial = Config.from_dict(
-            deepcopy(candidate.config) | {FANOUT_CONFIG_KEY: "shared"}
-        )
-        if not repair.epilogue_fanout_config_supported(state, trial.config):
-            continue
-        try:
-            spec.normalize(trial)
-        except InvalidConfig:
-            continue
-        trial.config.pop(FANOUT_CONFIG_KEY)
-        if trial not in carriers:
-            carriers.append(trial)
+        candidate.config.pop(FANOUT_CONFIG_KEY)
+        if candidate not in carriers:
+            carriers.append(candidate)
     return carriers
 
 
