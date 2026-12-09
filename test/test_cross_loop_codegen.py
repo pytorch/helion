@@ -5303,7 +5303,9 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
-    def test_repeated_join_waits_once_on_a_coalesced_key(self) -> None:
+    def test_repeated_join_waits_on_a_coalesced_key_per_allocation(self) -> None:
+        # Each consumer task waits for its head's key once per allocation it
+        # reads (the 4 tasks of its row of left, then the 1 of right).
         x = torch.arange(8 * 4, device=DEVICE, dtype=torch.float32).reshape(8, 4)
         y = torch.arange(8, device=DEVICE, dtype=torch.float32)
         code, out = code_and_output(
@@ -5318,7 +5320,9 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         expected = torch.stack([x + 1 + (y * 2)[:, None] + split for split in range(4)])
         torch.testing.assert_close(out, expected)
         self.assertIn("tile_dependency_readiness_wait", code)
-        self.assertIn("tl.cast(5, tl.uint32)", code)
+        self.assertIn("tl.cast(4, tl.uint32)", code)
+        self.assertIn("tl.cast(1, tl.uint32)", code)
+        self.assertNotIn("tl.cast(5, tl.uint32)", code)
         wait_lines = [
             line
             for line in code.splitlines()
