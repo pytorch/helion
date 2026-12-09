@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from pathlib import Path
 import unittest
 
@@ -13,6 +14,9 @@ from helion._testing import code_and_output
 from helion._testing import import_path
 from helion._testing import onlyBackends
 import helion.language as hl
+from helion.language import atomic_add
+from helion.language._decorators import is_api_func
+from helion.language._decorators import is_api_func_itself
 
 basic_kernels = import_path(Path(__file__).parent / "data/basic_kernels.py")
 
@@ -36,6 +40,119 @@ def sin_func_arg_static(a, fn) -> torch.Tensor:
     for tile in hl.tile(a.size()):
         out[tile] = fn(torch.sin(a[tile]), tile)
     return out
+
+
+# Helion API functions that the kernels below take out of a module's containers
+_UPDATES = {"add": hl.atomic_add, "store": hl.store, "load": hl.load}
+_EXTREMA = [hl.atomic_max, (hl.atomic_min,)]
+
+
+@helion.kernel
+def api_functions_from_containers(
+    x: torch.Tensor,
+    total: torch.Tensor,
+    largest: torch.Tensor,
+    smallest: torch.Tensor,
+    copy: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    for tile in hl.tile(x.size(0)):
+        _UPDATES["add"](total, [tile], x[tile])
+        _EXTREMA[0](largest, [tile], x[tile])
+        _EXTREMA[1][0](smallest, [tile], x[tile])
+        _UPDATES["store"](copy, [tile], x[tile])
+    return total, largest, smallest, copy
+
+
+@helion.kernel
+def api_function_from_a_dict_beside_a_store(
+    x: torch.Tensor, total: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        _UPDATES["add"](total, [tile], x[tile])
+        out[tile] = x[tile] * 2
+    return out, total
+
+
+@helion.kernel
+def api_function_from_a_dict_in_two_dims(
+    x: torch.Tensor, total: torch.Tensor
+) -> torch.Tensor:
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        _UPDATES["add"](total, [tile_r, tile_c], x[tile_r, tile_c])
+    return total
+
+
+@helion.kernel
+def api_function_from_a_dict_with_its_result(
+    x: torch.Tensor, total: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    old = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        old[tile] = _UPDATES["add"](total, [tile], x[tile])
+    return old, total
+
+
+@helion.kernel
+def api_load_from_a_dict(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = _UPDATES["load"](x, [tile]) + 1
+    return out
+
+
+def add_by_an_imported_name(total, tile, value):
+    atomic_add(total, [tile], value)
+
+
+def _adding_through_a_cell(update):
+    def add(total, tile, value):
+        update(total, [tile], value)
+
+    return add
+
+
+# Helpers that a kernel takes out of a module's dict are lifted, as a helper
+# passed as an argument is: their globals and closure cells become values of
+# the trace
+_HELPERS = {
+    "imported": add_by_an_imported_name,
+    "cell": _adding_through_a_cell(hl.atomic_add),
+}
+
+
+@helion.kernel
+def api_function_in_a_fn_arg(
+    x: torch.Tensor, total: torch.Tensor, fn
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        fn(total, tile, x[tile])
+        out[tile] = x[tile] * 2
+    return out, total
+
+
+@helion.kernel
+def api_function_in_helpers_from_a_dict(
+    x: torch.Tensor, first: torch.Tensor, second: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        _HELPERS["imported"](first, tile, x[tile])
+        _HELPERS["cell"](second, tile, x[tile])
+        out[tile] = x[tile] * 2
+    return out, first, second
+
+
+@helion.kernel
+def update_in_a_fn_arg(
+    x: torch.Tensor, total: torch.Tensor, fn
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        fn(total, [tile], x[tile])
+        out[tile] = x[tile] * 2
+    return out, total
 
 
 @onlyBackends(["triton", "cute"])
@@ -341,6 +458,122 @@ class TestClosures(RefEagerTestBase, TestCase):
         x = torch.randn(128, device=DEVICE)
         _, result = code_and_output(fn, (x,))
         torch.testing.assert_close(result, x * 2.0)
+
+    def test_api_functions_from_containers_keep_their_side_effects(self):
+        # A Helion API function that a kernel takes out of a module's dict,
+        # list or tuple is the function ``helion.language`` exports, and not a
+        # lifted copy of it: the device graph keeps a call whose result is
+        # not used for the function that ``has_side_effect`` registered.
+        # With a copy the first kernel had no statement left
+        # (EmptyDeviceLoopAfterDCE), and the second and the third compiled
+        # without their atomic.
+        x = torch.arange(-40, 88, dtype=torch.int32, device=DEVICE)
+        _, (total, largest, smallest, copy) = code_and_output(
+            api_functions_from_containers,
+            (
+                x,
+                torch.full_like(x, 100),
+                torch.full_like(x, 7),
+                torch.full_like(x, 7),
+                torch.zeros_like(x),
+            ),
+        )
+        torch.testing.assert_close(total, x + 100)
+        torch.testing.assert_close(largest, x.clamp(min=7))
+        torch.testing.assert_close(smallest, x.clamp(max=7))
+        torch.testing.assert_close(copy, x)
+
+        _, (out, total) = code_and_output(
+            api_function_from_a_dict_beside_a_store, (x, torch.full_like(x, 100))
+        )
+        torch.testing.assert_close(out, x * 2)
+        torch.testing.assert_close(total, x + 100)
+
+        grid = x.reshape(16, 8)
+        _, total = code_and_output(
+            api_function_from_a_dict_in_two_dims, (grid, torch.full_like(grid, 100))
+        )
+        torch.testing.assert_close(total, grid + 100)
+
+        # A result that is used kept the call; the atomic is the same.
+        _, (old, total) = code_and_output(
+            api_function_from_a_dict_with_its_result, (x, torch.full_like(x, 100))
+        )
+        torch.testing.assert_close(old, torch.full_like(x, 100))
+        torch.testing.assert_close(total, x + 100)
+
+        # ``hl.load`` out of the dict: its node had no ``indexing`` slot, and
+        # Triton's default config failed for it.
+        _, out = code_and_output(api_load_from_a_dict, (x,))
+        torch.testing.assert_close(out, x + 1)
+
+    def test_api_functions_in_lifted_helpers_keep_their_side_effects(self):
+        # A helper that is passed as an argument or taken out of a module's
+        # dict is lifted: the globals it reads and its closure cells become
+        # values of the trace. An API function among them is the function
+        # itself there too. As a lifted copy, an atomic that a helper
+        # reached by an imported name or through a cell was dropped, and
+        # the kernels below stored ``out`` and left the totals as they were.
+        x = torch.arange(-40, 88, dtype=torch.int32, device=DEVICE)
+        _, (out, total) = code_and_output(
+            api_function_in_a_fn_arg,
+            (x, torch.full_like(x, 100), add_by_an_imported_name),
+        )
+        torch.testing.assert_close(out, x * 2)
+        torch.testing.assert_close(total, x + 100)
+
+        _, (out, first, second) = code_and_output(
+            api_function_in_helpers_from_a_dict,
+            (x, torch.full_like(x, 100), torch.full_like(x, 200)),
+        )
+        torch.testing.assert_close(out, x * 2)
+        torch.testing.assert_close(first, x + 100)
+        torch.testing.assert_close(second, x + 200)
+
+    def test_a_wrapper_of_an_api_function_is_lifted_as_a_helper(self):
+        # ``functools.wraps`` copies an API function's attributes, its mark
+        # among them, to a user's wrapper. The wrapper is a helper with a
+        # body and closure cells of its own, not the function the compiler
+        # knows: it is lifted, so a cell it reads is a value of the call.
+        # Taken for the API function, it was traced as it stood, and the
+        # kernel kept the first call's cell.
+        def scaled_add(scale):
+            @functools.wraps(hl.atomic_add)
+            def add(total, index, value):
+                hl.atomic_add(total, index, value * scale)
+
+            def rescale(value):
+                nonlocal scale
+                scale = value
+
+            return add, rescale
+
+        def through(add):
+            def fn(total, index, value):
+                add(total, index, value)
+
+            return fn
+
+        add, _ = scaled_add(2)
+        self.assertTrue(is_api_func(add))
+        self.assertFalse(is_api_func_itself(add))
+        self.assertTrue(is_api_func_itself(hl.atomic_add))
+        # Neither is None, nor an object without the mark.
+        self.assertFalse(is_api_func_itself(None))
+        self.assertFalse(is_api_func_itself(object()))
+
+        x = torch.arange(-40, 88, dtype=torch.int32, device=DEVICE)
+        for held in (False, True):
+            add, rescale = scaled_add(2)
+            fn = through(add) if held else add
+            for scale in (2, 3):
+                rescale(scale)
+                with self.subTest(held=held, scale=scale):
+                    _, (out, total) = code_and_output(
+                        update_in_a_fn_arg, (x, torch.full_like(x, 100), fn)
+                    )
+                    torch.testing.assert_close(out, x * 2)
+                    torch.testing.assert_close(total, x * scale + 100)
 
 
 if __name__ == "__main__":

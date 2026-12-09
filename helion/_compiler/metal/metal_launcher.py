@@ -6,6 +6,7 @@ import torch
 from torch._guards import detect_fake_mode
 
 from ... import exc
+from ..host_tensor_placeholders import raise_unloaded_host_tensor
 
 if TYPE_CHECKING:
     from .metal_jit import _MetalKernel
@@ -32,7 +33,13 @@ def default_metal_launcher(
     """
     check_launcher_kwargs(kwargs)
     metal_kernel.lay_out(_thread_layout)
-    metal_kernel.launch(grid, _block_dims, args, _by_value)
+    try:
+        metal_kernel.launch(grid, _block_dims, args, _by_value)
+    except Exception as error:
+        # The MSL is compiled here: a use of an unloaded host tensor fails on
+        # the placeholder that names the tensor.
+        raise_unloaded_host_tensor(error, lambda: metal_kernel.fn_globals)
+        raise
 
 
 def check_launcher_kwargs(kwargs: dict[str, object]) -> None:

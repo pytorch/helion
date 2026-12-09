@@ -14,6 +14,7 @@ import ast
 from contextlib import contextmanager
 from contextlib import nullcontext
 from dataclasses import dataclass
+from dataclasses import field
 import math
 import operator
 from types import MappingProxyType
@@ -107,7 +108,16 @@ def _loop_carry_slots(node: Node) -> dict[int, int]:
     captured = cast("list[Node]", node.args[3])
     slots: dict[int, int] = {}
     for getitem in node.users:
-        assert getitem.target is operator.getitem
+        if getitem.target is not operator.getitem:
+            # The loop's results are handed on whole: the call stands in the
+            # graph of a rolled reduction, whose sweep the roller put around
+            # a loop that binds the reduction to the variable it carries
+            # (``KNOWN_GAPS.md``,
+            # ``rolled-reduction-bound-by-a-for-loop-or-a-branch``).
+            raise exc.BackendUnsupported(
+                "cute",
+                "a loop that binds a reduction whose sweep would enclose the loop",
+            )
         output_index = cast("int", getitem.args[1])
         for user in getitem.users:
             if user.target is _tracing_ops._phi and user.args[1] is getitem:
@@ -183,6 +193,9 @@ class Fragment:
 class HostTensor:
     name: str
     value: torch.Tensor
+    # The ``_host_tensor`` node: its host expression and its uses name the
+    # tensor where its placeholder is printed (``FragmentContext.sym``).
+    node: Node | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -827,12 +840,24 @@ class FragmentContext:
                 for symbol in value.free_symbols
             }
             return self.env.backend.sympy_printer_expr(value.xreplace(substitutions))
+        if isinstance(value, HostTensor):
+            # A tensor of the host as an operand that the computed fragment
+            # prints: the placeholder that names it, under its host
+            # expression and the operation of its node
+            # (``host_tensor_placeholders``).
+            node = value.node
+            assert node is not None, value.name
+            return self.df.codegen.unloaded_host_tensor_placeholder(
+                cast("str", node.args[0]),
+                _tracing_ops.unloaded_host_tensor_operation(node, self.graphs)
+                or "a computed fragment",
+            )
         return self.df.literal_expr(value)
 
     def host_tensor(self, node: Node) -> HostTensor:
         value = cast("torch.Tensor", node.meta["val"])
         name = self.df.tensor_arg(value, prefer_name=cast("str", node.args[0])).name
-        return HostTensor(name, value)
+        return HostTensor(name, value, node)
 
     def scalar(self, value: object, *, wide: bool = False) -> str:
         if isinstance(value, Fragment):

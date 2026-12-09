@@ -793,6 +793,12 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def device_code_in_strings(self) -> bool:
+        """Whether the generated module holds device code as the text of a
+        string (Metal's MSL), where the names it reads are no Python names."""
+        return False
+
+    @property
     def compiler_pipelines_ranges(self) -> bool:
         """Whether the compiler software-pipelines ``tl.range`` loops by their
         ``num_stages`` (Triton's), issuing an iteration's loads ahead of the

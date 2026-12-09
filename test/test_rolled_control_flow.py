@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import ForLoopGraphInfo
@@ -28,6 +29,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.rolled_control_flow import carried_reduction
 from helion._testing.rolled_control_flow import else_only_carried_reduction
 from helion._testing.rolled_control_flow import two_axis_carried_reductions
+import helion.language as hl
 from helion.language import _tracing_ops
 
 pytestmark = pytest.mark.cpu_only
@@ -281,3 +283,28 @@ def test_topk_rolls_where_the_backend_merges_chunks(rolls_topk: bool) -> None:
             assert not roller.is_reduction(node)
             with pytest.raises(NotImplementedError, match="selection axes"):
                 roller.should_go_in_inner_graph(node)
+
+
+@helion.kernel(autotune_effort="none")
+def _for_loop_binds_a_reduction(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros([x.shape[0]], dtype=x.dtype, device=x.device)
+    for rows in hl.tile(x.shape[0]):
+        last = hl.zeros([rows], dtype=x.dtype)
+        for step in hl.grid(x.shape[1]):
+            last = x[rows, step, :].amax(-1)
+        out[rows] = last
+    return out
+
+
+@onlyBackends(["cute"])
+@skipIfRefEager("binds for code generation, which ref mode does not do")
+def test_a_for_loop_that_binds_a_reduction_is_refused_by_name() -> None:
+    """The roller puts the reduction's sweep around a ``for`` loop that binds
+    the reduction to the variable it carries (``KNOWN_GAPS.md``,
+    ``rolled-reduction-bound-by-a-for-loop-or-a-branch``), and CuTe meets the
+    loop's call in that graph, its results handed on whole.  It refuses the
+    kernel by name where it failed an assertion."""
+    with pytest.raises(
+        exc.BackendUnsupported, match="binds a reduction whose sweep would enclose"
+    ):
+        cpu_bind(_for_loop_binds_a_reduction, (torch.empty(8, 3, 64),))

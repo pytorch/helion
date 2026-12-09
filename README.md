@@ -290,7 +290,12 @@ Specifies the memory indexing strategy for load and store operations. Can be:
   - A single strategy (applies to all loads and stores): `indexing="block_ptr"`
   - A list of strategies (one per load/store in execution order): `indexing=["pointer", "pointer", "block_ptr"]`
   - Empty/omitted (defaults to `"pointer"` for all operations)
-  - When using a list, provide strategies in order: `[load1, load2, ..., store1, store2, ...]`
+  - When using a list, provide one strategy per load and store, numbered together in the
+    order the kernel has them: `[load x, store a, load y, store b]` for a kernel that
+    loads `x`, stores `a`, then loads `y` and stores `b`. A load of a `tile.index`
+    value or of a stack tensor is not counted in its place (its entry is the list's
+    last, which is not read), and a config that rolls a reduction numbers the loads
+    that the reduction's loop does not need ahead of the loop's
 
   The `"tensor_descriptor"` option uses Tensor Memory Accelerators (TMAs) but
   requires a Hopper or newer GPU and the latest development version of Triton.

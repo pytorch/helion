@@ -769,6 +769,10 @@ class MetalBackend(Backend):
     def falls_back_from_refused_default(self) -> bool:
         return True
 
+    @property
+    def device_code_in_strings(self) -> bool:
+        return True
+
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic
