@@ -15,6 +15,7 @@ from ...language._tracing_ops import _get_symnode
 from ...language._tracing_ops import symnode_value
 from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
+from ..device_function import find_block_size_symbols
 from ..host_function import HostFunction
 from ..inductor_lowering_extra import keeps_negative_nan_literal
 
@@ -32,10 +33,21 @@ _NON_NEGATIVE_TILE_FUNCS = frozenset(
 
 
 def _static_integer(value: object) -> int | None:
+    """The integer the code computes for ``value`` under the config: a
+    constant, or a symbolic value that ``config_value`` evaluates, such as
+    ``tile.block_size * 64``. None when it stays dynamic."""
     if isinstance(value, torch.fx.Node):
-        if value.target is not _get_symnode:
-            return None
-        value = symnode_value(value)
+        if value.target is _get_symnode:
+            value = symnode_value(value)
+        else:
+            value = value.meta.get("val")
+            # Another scalar prints a reduction dim's symbol as the dim's
+            # extent (``user_sympy_expr``), not its chunk or padded size.
+            if isinstance(value, torch.SymInt) and any(
+                CompileEnvironment.current().block_sizes[block_id].reduction
+                for block_id in find_block_size_symbols(value._sympy_())[0].values()
+            ):
+                return None
     if isinstance(value, int):
         return value
     if isinstance(value, torch.SymInt):
