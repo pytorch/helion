@@ -4507,6 +4507,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_nvfp4_attention_sm120",
     "cute_ragged_k_gemm",
     "cute_companion_pipeline",
+    "cute_coalesced_transpose_copy",
 )
 
 

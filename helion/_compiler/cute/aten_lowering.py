@@ -86,6 +86,7 @@ from .matmul_utils import cute_synthetic_lane_k_extent
 from .matmul_utils import emit_cute_serial_mm_from_load_views
 from .matmul_utils import emit_cute_serial_scalar_mm_from_loads
 from .matmul_utils import emit_cute_synthetic_lane_fold_mm
+from .memory_ops import is_raw_e4m3fn_load_value
 from .state import cute_codegen_state
 from .synthetic_axes import allocate_arange_coord
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
@@ -211,6 +212,10 @@ def codegen_where_cute(ctx: LoweringContext, node: Node) -> object:
             )
             if carrier is not None:
                 expr = expr_from_string(f"{carrier}({{value}})", value=expr)
+            if output.dtype is torch.float8_e4m3fn and is_raw_e4m3fn_load_value(source):
+                return expr_from_string(
+                    "({value}).bitcast(cutlass.Float8E4M3FN)", value=expr
+                )
             return env.backend.cast_ast(expr, output.dtype)
 
         x_ast = arm(x_ast, node.args[1])
