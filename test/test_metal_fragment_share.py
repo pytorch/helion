@@ -3,7 +3,8 @@
 groups that split a fragment grid's rows each build some of a K tile's B
 fragments, a dequantized weight, into one of two alternating tiles, and all
 read them back, so each weight element is built once per threadgroup and the
-group keeps x as the MMA's A.  Renders on CPU tensors
+group keeps x as the MMA's A (an attention's matmuls, their queries and P).
+Renders on CPU tensors
 (``helion._testing.metal.render_msl``), with no Apple GPU;
 ``test_metal_fragment_mma.py`` runs the kernels."""
 
@@ -22,11 +23,14 @@ from helion._compiler.metal.search_surface import kernel_facts
 from helion._testing import TestCase
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
+from helion._testing.metal_fragment import GROUPED_KINDS
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm_f16
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
+from helion._testing.metal_fragment import grouped_scale_args
+from helion._testing.metal_fragment import grouped_scale_attention_2d
 from helion._testing.metal_fragment import two_shared_rhs
 from helion._testing.metal_fragment import views_epilogue
 import helion.language as hl
@@ -48,6 +52,28 @@ def invariant_rhs(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
             out[tile_m, tile_n] = torch.addmm(acc, x[tile_m, :], w * 2)
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def nested_shared_run(
+    x: torch.Tensor, y: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A K loop's shared run and, under an ``if`` in its body, a second one
+    over a ``:`` K, which flips the shared tiles' phase too."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    side = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n] * 2)
+            if tile_k.begin == 0:
+                side[tile_m, tile_n] = hl.dot(
+                    w[tile_m, :], z[:, tile_n] * 4, out_dtype=torch.float32
+                )
+        out[tile_m, tile_n] = acc
+    return out, side
 
 
 def _share(block_sizes: list[int], split: int, **knobs: object) -> helion.Config:
@@ -217,9 +243,62 @@ class TestFragmentShare(TestCase):
         self.assertEqual(msl.count("_frag_phase ^= 1;"), 2)
         self.assertEqual(msl.count("threadgroup_barrier("), 2)
         self.assertNotIn("(_frag_phase ^ 1)", msl)
+        # The runs alternate the halves of one pair of tiles.
+        self.assertEqual(
+            re.findall(r"threadgroup \w+ \w+\[\d+\];", msl),
+            ["threadgroup half _frag_share[5120];"],
+        )
         # Each run reads its tile through a pointer of its own.
         pointers = re.findall(r"threadgroup const half\* (_frag_sb_\w+) = ", msl)
         self.assertEqual(len(set(pointers)), 2)
+
+    def test_nested_run(self) -> None:
+        """A K loop loading a tile ahead whose body holds a second shared run
+        under an ``if``: the loop's run builds its tiles at its own K tile, as
+        beside a second run in the body itself (``test_two_shared_runs``),
+        or the nested run would build over the tile it built ahead."""
+        x = torch.randn(128, 96, dtype=torch.float16)
+        y = torch.randn(96, 64, dtype=torch.float16)
+        w = torch.randn(128, 32, dtype=torch.float16)
+        z = torch.randn(32, 64, dtype=torch.float16)
+        config = _share([64, 64, 32], 4, range_num_stages=[2])
+        msl = render_msl(nested_shared_run, (x, y, w, z), config)
+        self.assertEqual(msl.count("_frag_phase ^= 1;"), 2)
+        self.assertNotIn("(_frag_phase ^ 1)", msl)
+        self.assertEqual(
+            re.findall(r"threadgroup \w+ \w+\[\d+\];", msl),
+            ["threadgroup half _frag_share[5120];"],
+        )
+
+    def test_attention(self) -> None:
+        """A flash-decoding partial over 4-bit keys and values with a scale
+        and bias per 32 head-dim elements (``grouped_scale_attention_2d``),
+        64 query rows split over 4 SIMD groups: both matmuls share their
+        dequantized rhs, the scores' beside the queries loaded before the key
+        loop and P @ V's beside P, chained from the scores' fragments, so
+        each key's elements are built once per threadgroup.  Neither is
+        transposed; the runs alternate the halves of one pair of tiles, a
+        half the larger run's tile (P @ V's 128 head-dim rows of 32 keys,
+        padded to 40, beside the scores' 32 key rows of 128 padded to 136),
+        each behind one barrier; the row max and sum stay lines, folded
+        across a row's lanes, and nothing else is staged.  The search offers
+        sharing to the kernel."""
+        args, _ = grouped_scale_args(256, "pairs", False, rows=64)
+        args = (*args, 2, GROUPED_KINDS.index("pairs"))
+        msl = render_msl(grouped_scale_attention_2d, args, _share([64, 32], 4))
+        self.assertFalse(fragment_transposed(msl))
+        self.assertEqual(
+            re.findall(r"threadgroup \w+ \w+\[\d+\];", msl),
+            ["threadgroup bfloat _frag_share[10240];"],
+        )
+        self.assertEqual(msl.count("const short _frag_br = "), 2)
+        self.assertEqual(msl.count("ushort _frag_phase = 0;"), 1)
+        self.assertEqual(msl.count("_frag_phase ^= 1;"), 2)
+        self.assertEqual(msl.count("threadgroup_barrier("), 2)
+        self.assertIn("simd_shuffle_xor(", msl)
+        spec = grouped_scale_attention_2d.bind(args).config_spec
+        self.assertTrue(kernel_facts(spec).fragment_sharing)
+        self.assertIn(METAL_FRAGMENT_SHARE, spec._flat_fields())
 
     def test_invariant_rhs(self) -> None:
         """A shared rhs its loop doesn't change, over a ``:`` K: hoisting on,

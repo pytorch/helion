@@ -717,6 +717,10 @@ class MppPlan:
     frag_tiles: dict[str, tuple[tuple[str, int], list[Node]]] = dataclasses.field(
         default_factory=dict
     )
+    #: The threadgroup tiles shared fragment rhs runs build into
+    #: (``fragment_mma._share_tile``): each element type's pair, by its MSL
+    #: name, to the buffer and the elements of each half.
+    share_bufs: dict[str, tuple[str, int]] = dataclasses.field(default_factory=dict)
     #: The kernel's graphs as the planner read them.
     graphs: Graphs | None = None
     #: Threadgroup tiles staged at codegen, by the value they hold and how
