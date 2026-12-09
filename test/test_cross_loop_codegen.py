@@ -6480,6 +6480,9 @@ _ORACLE_UNCHECKED = {
 # The relations a case does not get exact: (exact, superset, failed); a failed
 # relation is all to all.  Every other case gets every relation exact.
 _ORACLE_INEXACT = {
+    # The payload read's child index is what the while loop carries (data).
+    "conditional_payload_completion_chain/dynamic": (1, 1, 0),
+    "conditional_payload_completion_chain/static": (1, 1, 0),
     "counter_read_before_barrier/dynamic": (3, 0, 1),
     "counter_read_before_barrier/static": (3, 0, 1),
     "fan_in_and_split_keyed_consumers/dynamic": (2, 0, 2),
