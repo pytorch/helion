@@ -581,6 +581,7 @@ class ReductionKernelFact(NamedTuple):
     grid_axis_block_ids: tuple[int, ...] = ()
     live_tile_steps: tuple[tuple[LiveTile, ...], ...] = ()
     coalescing_sensitive_block_ids: tuple[int, ...] = ()
+    strided_reduction_coalescing_block_ids: tuple[int, ...] = ()
     reduction_operands: tuple[ReductionOperand, ...] = ()
     # A value or a global memory access has no known per-program size under a
     # candidate (``GraphAnalysis.has_unsized_value_or_access``).

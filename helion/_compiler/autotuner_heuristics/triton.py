@@ -4907,6 +4907,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     MAX_BLOCK_ADJUSTMENT_PASSES = 20
     ROW_PACK_WORKING_SET = 4096
     MIN_ROW_PACK_WAVES = 8
+    STRIDED_REDUCTION_GRID_FLOOR = 32
     # Grow a small grid tile until a reduction segment fits one warp (see
     # ``_pack_segments_into_warps``), while every load that grows averages at
     # most this many bytes a thread. Measured on H100 and B200 with a load that
@@ -5053,6 +5054,15 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         return peak_bytes
 
     @classmethod
+    def _reduction_grid_roots(
+        cls, env: CompileEnvironment
+    ) -> tuple[tuple[int, ...], ...]:
+        spec = env.config_spec
+        grid_fact = spec.kernel_grid_fact
+        roots = grid_fact.grid_groups if grid_fact is not None else ()
+        return roots or (tuple(spec.grid_block_ids),)
+
+    @classmethod
     def _reduction_launch_waves(
         cls,
         env: CompileEnvironment,
@@ -5060,11 +5070,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         num_sm: int,
     ) -> tuple[float | None, ...]:
         """Fractional launch supply for each independently executing root."""
-        spec = env.config_spec
-        grid_fact = spec.kernel_grid_fact
-        roots = grid_fact.grid_groups if grid_fact is not None else ()
-        if not roots:
-            roots = (tuple(spec.grid_block_ids),)
+        roots = cls._reduction_grid_roots(env)
         block_of = cls._reduction_candidate_block_map(env, candidate)
         waves: list[float | None] = []
         for root in roots:
@@ -5590,9 +5596,40 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 tier = 2
             return tier, -raw_reduction_extents[block_id], block_id
 
-        for block_id in sorted(descriptors_by_block, key=reduction_order_key):
-            if block_id not in fixed_reduction_ids:
-                grow(block_id, reduction_maximums[block_id])
+        strided_ids = set(kf.strided_reduction_coalescing_block_ids) & set(slot_of)
+        strided_floors: dict[int, int] = {}
+        for root, waves in zip(
+            cls._reduction_grid_roots(env),
+            cls._reduction_launch_waves(env, candidate, num_sm),
+            strict=True,
+        ):
+            per_sm = round((waves or 0) * num_sm) // num_sm
+            for b in sorted(strided_ids.intersection(root)):
+                floor = min(
+                    maximums[b],
+                    cls.STRIDED_REDUCTION_GRID_FLOOR,
+                    prev_power_of_2(max(1, per_sm)),
+                )
+                strided_floors[b] = min(floor, strided_floors.get(b, floor))
+                per_sm //= floor
+
+        def grow_reductions() -> dict[int, int]:
+            for block_id in sorted(descriptors_by_block, key=reduction_order_key):
+                if block_id not in fixed_reduction_ids:
+                    grow(block_id, reduction_maximums[block_id])
+            return {
+                b: candidate.reduction_width(b)
+                for b in slot_of.keys() & descriptors_by_block.keys()
+            }
+
+        start = candidate
+        tile_widths = grow_reductions()
+        if strided_floors:
+            unfloored, candidate = candidate, start
+            for block_id, floor in strided_floors.items():
+                grow(block_id, floor)
+            if any(w < tile_widths[b] for b, w in grow_reductions().items()):
+                candidate, strided_floors = unfloored, {}
 
         grid_ids = tuple(
             block_id
@@ -5662,7 +5699,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             return current.block_sizes[slot_of[block_id]]
 
         def adjustment_floor(block_id: int) -> int:
-            floor = axis_floors[block_id]
+            floor = max(axis_floors[block_id], strided_floors.get(block_id, 0))
             if block_id in coalescing and block_id not in grid_ids:
                 floor = max(
                     floor,
