@@ -27,7 +27,11 @@ BARRIER_PID_TYPE_REASON = (
     signature=inspect.signature(lambda: None),
 )
 def barrier() -> None:
-    """Grid-wide barrier separating top-level `hl.tile` / `hl.grid` loops."""
+    """Grid-wide barrier separating top-level `hl.tile` / `hl.grid` loops.
+
+    In a megakernel (loops scheduled by their tile dependencies), every
+    same-rank dependency it separates is synchronized as a whole-root barrier;
+    independent loops are not ordered."""
     raise exc.NotInsideKernel
 
 

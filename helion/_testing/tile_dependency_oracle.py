@@ -1146,8 +1146,9 @@ def check(
         )
         for relation in relations:
             oracle.check_relation(relation)
-        # Implicit dependency stages run as one schedule; only explicit
-        # hl.barrier() phases (which cannot mix with them) order roots.
+        # A megakernel's graph is built without phases (it keeps what an
+        # hl.barrier() separates), so it is checked as one phase; otherwise
+        # explicit hl.barrier() phases order roots.
         phases = (
             (0,) * len(root_domains)
             if host.device_ir.implicit_dependency_starts
