@@ -9,6 +9,7 @@ from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ...emitters.lane_packets import _CUTE_VECTOR_DTYPES
 from ...flat_gather_lane import _packet_layout_aligned
+from ...staged_stores import _MAX_BLOCKS
 from ...target_facts import static_smem_budget
 from ...target_facts import widest_packet_bytes
 from ...transposed_stores import BatchedLayoutStore
@@ -199,14 +200,15 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
     # A batched layout change whose loads ``cute_staged_load`` stages: 16- or
     # 8-byte packets of the store's contiguous tile on
     # ``STAGED_PACKET_THREADS`` threads with ``STAGED_ROW_THREADS`` threads
-    # along the load's contiguous tile and pure batch tiles at their search
-    # floor, or, for 4-byte store packets, a full ``STAGED_ROW_BYTES`` store
-    # row of column threads with CTA threads capped at
-    # ``STAGED_4B_CTA_THREADS`` and pure batch tiles planted at their natural
-    # minimum (``min_size``, typically 1) even below
-    # ``raise_grid_block_minimums``, with ``STAGED_ROW_BYTES`` of the load per
-    # CTA (a 128-byte image row).  On 35b8's [32, 512, 768] bf16 copy:
-    # 5.98 us, against 7.70 us for the best unstaged search result and
+    # along the load's contiguous tile (for 16-byte packets, pure batch tiles
+    # stay at their search floor; for 8- and 4-byte store packets, pure batch
+    # tiles are planted at their natural minimum ``min_size`` even below
+    # ``raise_grid_block_minimums``, falling back to the search minimum if the
+    # resulting grid would exceed ``_MAX_BLOCKS``), or, for 4-byte store
+    # packets, a full ``STAGED_ROW_BYTES`` store row of column threads with CTA
+    # threads capped at ``STAGED_4B_CTA_THREADS``, with ``STAGED_ROW_BYTES`` of
+    # the load per CTA (a 128-byte image row).  On 35b8's [32, 512, 768] bf16
+    # copy: 5.98 us, against 7.70 us for the best unstaged search result and
     # 5.4-6.0 us for inductor_cd's.
     STAGED_PACKET_THREADS = 8
     STAGED_ROW_THREADS = 16
@@ -240,9 +242,13 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 store.masked,
                 store.shifted,
             )
-            if packet is not None:
+            if packet is not None and (
+                store.flat_row_shift_gcd is None
+                or store.flat_row_shift_gcd % packet == 0
+            ):
                 packet_bytes = cand_bytes
                 break
+            packet = None
         if packet is None:
             return None
         load_itemsize = store.load_tensor.dtype.itemsize
@@ -349,20 +355,27 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             threads[outer_block] = row_threads
         else:
             threads[store.other] = row_threads
-        for block_id in store.batch:
-            if block_id == outer_block:
-                continue
-            if packet_bytes == 4:
-                # Plant pure batch tiles at their natural minimum (typically 1)
-                # even below ``raise_grid_block_minimums`` to avoid extra
-                # batch-loop barriers on the wider 128B store tile.
-                sizes[block_id] = max(
-                    1, spec.block_sizes.block_id_lookup(block_id).min_size
-                )
-            else:
-                sizes[block_id] = cls._block_size(spec, block_id, 1)
+        pure_batch_ids = [b for b in store.batch if b != outer_block]
+        for block_id in pure_batch_ids:
+            sizes[block_id] = max(
+                1, spec.block_sizes.block_id_lookup(block_id).min_size
+            )
             threads[block_id] = 1
         blocks = {store.other, store.contiguous, *store.batch}
+        # Plant pure batch tiles at their natural minimum (typically 1) even
+        # below ``raise_grid_block_minimums`` so staged SMEM transposes avoid
+        # extra per-slice barriers and grid starvation; fall back to the search
+        # minimum if the grid would exceed ``staged_loads``'s CTA ceiling.
+        if packet_bytes not in (4, 8) or (
+            pure_batch_ids
+            and math.prod(
+                -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
+                for b in blocks
+            )
+            > _MAX_BLOCKS
+        ):
+            for block_id in pure_batch_ids:
+                sizes[block_id] = cls._block_size(spec, block_id, 1)
         # Put pure batch tiles outermost (so a multi-slice batch loop wraps the
         # 2D SMEM transpose cleanly), then the load's contiguous tile(s), then
         # the store's contiguous tile innermost so its packet store vectorizes.
@@ -424,18 +437,19 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             return None
         if not spec.cute_transposed_load_sites:
             return None
-        if (
-            cls._packet(
-                env,
-                device_ir,
-                store.tensor,
-                store.lane_dim,
-                store.contiguous,
-                16,
-                store.masked,
-                store.shifted,
-            )
-            is not None
+        store_packet_16 = cls._packet(
+            env,
+            device_ir,
+            store.tensor,
+            store.lane_dim,
+            store.contiguous,
+            16,
+            store.masked,
+            store.shifted,
+        )
+        if store_packet_16 is not None and (
+            store.flat_row_shift_gcd is None
+            or store.flat_row_shift_gcd % store_packet_16 == 0
         ):
             return None
         packet = cls._packet(
@@ -658,7 +672,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         packet = cls._packet(
             env, device_ir, tensor, lane_dim, packet_tile, packet_bytes, masked, shifted
         )
-        if packet is None:
+        if packet is None or (
+            stored
+            and store.flat_row_shift_gcd is not None
+            and store.flat_row_shift_gcd % packet != 0
+        ):
             return None
         # A larger smallest block takes more threads: every thread keeps one
         # packet of the one tile and one element of the other.
@@ -744,11 +762,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         keeps its packet only where the mask is uniform over it
         (``memory_ops._cute_lane_uniform_mask``), which a seed does not
         prove: neither gets packets of its own.  The same for a subscript
-        that adds a scalar to a tile's index (``tile_c.index + 3``), a
-        coordinate that lowering admits for loads only: a store with one
-        on any dim keeps its lanes scalar whatever the scalar, and a load
-        with one on its contiguous dim keeps the packets the scalar leaves
-        aligned.
+        that adds a scalar to a tile's index (``tile_c.index + 3``): N-D stores
+        with one on any dim keep their lanes scalar (1-D flat-row shifted
+        stores carry ``shifted=False`` and check ``flat_row_shift_gcd``
+        separately), while a load with one on its contiguous dim keeps the
+        packets the scalar leaves aligned.
         """
         spec = env.config_spec
         packet = packet_bytes // tensor.dtype.itemsize

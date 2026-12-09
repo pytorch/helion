@@ -65,6 +65,7 @@ from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import names_read
+from ._ast_pass_utils import names_stored_or_deleted
 from .cache_policy_loads import CachePolicy
 from .cache_policy_loads import element_load_hint
 from .cache_policy_loads import hint_wide_packets
@@ -134,6 +135,7 @@ from .indexing import CUTE_SCALAR_LOAD_SITE_META
 from .indexing import CuteScalarLoadSite
 from .indexing import is_cute_direct_iota_index
 from .indexing import is_cute_unit_stride_iota_index
+from .indexing import match_cute_flat_row_tile_index
 from .indexing import match_cute_lane_remainder
 from .indexing import match_cute_shifted_tile_index
 from .indexing import unwrap_cute_broadcast_index
@@ -4765,13 +4767,20 @@ def _(state: CodegenState) -> ast.AST:
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         vec_ctx = _cute_vector_load_ctx(
-            state, tensor, subscript, site.index_exprs, None, allow_flat_rows=True
+            state,
+            tensor,
+            subscript,
+            site.index_exprs,
+            None,
+            for_store=True,
+            allow_flat_rows=True,
         )
         if vec_ctx is not None and vec_ctx.mode == "tile_unroll":
             from ..tile_strategy import BlockSizeTileStrategy
 
             _vec_width, vec_block_id = vec_ctx.vec_width, vec_ctx.block_id
             flat_rows = vec_ctx.flat_rows
+            flat_row_shifted = vec_ctx.flat_row_shifted
             strategy = _cute_lane_strategy(state, vec_block_id)
             assert isinstance(strategy, BlockSizeTileStrategy)
             context = lane_context(state, vec_block_id)
@@ -4785,6 +4794,13 @@ def _(state: CodegenState) -> ast.AST:
             # packed value then, but prove scope with this store's own site.
             store_site = signed_byte_site(state)
             scalar_store = _cute_masked_scalar_store(site, value)
+            vloop_scope = (
+                _cute_tile_unroll_vloop_scope(state, strategy, vec_block_id)
+                if flat_rows is None
+                and site.index_exprs[lane_axis_pos]
+                != _cute_active_index_var(state, vec_block_id)
+                else None
+            )
 
             def emit_tile_store() -> ast.AST | None:
                 packed_values = packed_store_value(
@@ -4796,6 +4812,51 @@ def _(state: CodegenState) -> ast.AST:
                     site.mask_expr,
                     site=store_site,
                 )
+                base_ptr_override: str | None = None
+                if flat_rows is None and site.index_exprs[
+                    lane_axis_pos
+                ] != _cute_active_index_var(state, vec_block_id):
+                    if vloop_scope is None:
+                        return None
+                    definitions = _cute_scope_definitions(vloop_scope)
+                    lane_coord = _cute_lane_base_coordinate(
+                        vloop_scope, site.index_exprs[lane_axis_pos], definitions
+                    )
+                    if (
+                        lane_coord is None
+                        and flat_row_shifted
+                        and vloop_scope.lane is not None
+                        and vloop_scope.lane.aligned
+                    ):
+                        # ``_cute_vector_load_ctx`` already proved every term
+                        # in ``lane_shift_terms`` is a multiple of ``vec_width``,
+                        # so ``form[0] == 1`` preserves packet alignment at the
+                        # lane base without re-checking ``form[1] % V``.
+                        expanded = _cute_expanded(
+                            site.index_exprs[lane_axis_pos], definitions
+                        )
+                        form = _cute_lane_affine_alignment(expanded, vloop_scope.lane)
+                        if form is not None and form[0] == 1:
+                            lane_coord = _cute_at_lane_base(expanded, vloop_scope.lane)
+                    if lane_coord is None:
+                        return None
+                    vloop_writes = {
+                        name
+                        for stmt in vloop_scope.body
+                        for name in names_stored_or_deleted(stmt)
+                    }
+                    if (
+                        names_read(ast.parse(lane_coord, mode="eval").body)
+                        & vloop_writes
+                    ):
+                        return None
+                    rebased = [
+                        lane_coord if pos == lane_axis_pos else expr
+                        for pos, expr in enumerate(site.index_exprs)
+                    ]
+                    base_ptr_override = _cute_scalar_pointer_expr(
+                        site.tensor_name, rebased
+                    )
                 return _cute_register_tile_unroll_vec_store(
                     state,
                     context,
@@ -4808,6 +4869,7 @@ def _(state: CodegenState) -> ast.AST:
                     lane_axis_pos=lane_axis_pos,
                     packed_values=packed_values,
                     flat_rows=flat_rows,
+                    base_ptr_override=base_ptr_override,
                 )
 
             if _cute_defer_grid_vector_op(
@@ -7379,6 +7441,9 @@ class CuteVectorAccess(NamedTuple):
     block_id: int
     mode: str
     flat_rows: FlatRowPacket | None = None
+    # True when a 1-D tile store uses a flat-row shifted index
+    # (``match_cute_flat_row_tile_index``) whose shift terms are V-multiples.
+    flat_row_shifted: bool = False
 
 
 def _masked_vector_row(state: CodegenState, strategy: object) -> bool:
@@ -7456,8 +7521,9 @@ def _cute_vector_load_ctx(
     ``_cute_lane_uniform_mask``), and falls back to scalar loads otherwise.
 
     ``for_store`` (store sites only) also admits the
-    ``_CUTE_PACKET_STORE_DTYPES`` of a persistent reduction; the
-    branch-local persistent vectorizer flushes those packets.
+    ``_CUTE_PACKET_STORE_DTYPES`` of a persistent reduction (which the
+    branch-local persistent vectorizer flushes) and gates the unmasked
+    destination-multiple check for 1-D flat-row shifted tile stores.
 
     ``allow_flat_rows`` (callers that pass the returned ``flat_rows`` to the
     packet emitters) also admits a flattened multi-dim tile's access of a
@@ -7529,6 +7595,7 @@ def _cute_vector_load_ctx(
     # The lane coordinate is a remainder ``e % d`` of a de-linearized
     # subscript; its packet must be proved on the lowered expression.
     lane_remainder = False
+    flat_row_shifted = False
     expr_pos = -1
     tensor_dim = 0
     for subscript_pos, idx in enumerate(subscript):
@@ -7586,6 +7653,25 @@ def _cute_vector_load_ctx(
             inner_block_id = row_bid
             lane_axis_pos = expr_pos
             lane_on_stride1 = True
+        elif (
+            isinstance(idx, torch.Tensor)
+            and tensor.ndim == 1
+            and tensor_dim == stride1_tensor_dim
+            and (
+                flat_row_match := match_cute_flat_row_tile_index(
+                    env, _cute_raw_subscript_index(state, subscript_pos)
+                )
+            )
+            is not None
+        ):
+            tile_index_node, lane_shift_terms = flat_row_match
+            shift_bid = _cute_tile_index_block_id(env, tile_index_node)
+            if shift_bid is None or _cute_lane_strategy(state, shift_bid) is None:
+                return None
+            inner_block_id = shift_bid
+            lane_axis_pos = expr_pos
+            lane_on_stride1 = True
+            flat_row_shifted = True
         elif isinstance(idx, torch.Tensor) and (
             idx.ndim == 1
             or sum(not env.known_equal(size, 1) for size in idx.shape) == 1
@@ -7852,10 +7938,21 @@ def _cute_vector_load_ctx(
                 env.known_multiple(_to_sympy(term), vec_width)
                 for term in lane_shift_terms or ()
             )
+            or (
+                flat_row_shifted
+                and for_store
+                and (
+                    user_masked
+                    or not env.known_multiple(_to_sympy(tensor.size(0)), vec_width)
+                )
+            )
         ):
-            # A shifted packet is 16-byte aligned only when the shift is a
+            # A shifted packet is aligned only when every shift term is a
             # multiple of V; signed-byte packets and flat bases place the
             # canonical lane base and carry neither a shift nor a remainder.
+            # For 1-D shifted stores, also require an unmasked store whose
+            # destination extent is a multiple of V so the destination bound
+            # mask is identical across all V lanes (no partial-packet drop).
             return None
         if (
             context.base_index_var is None
@@ -7876,7 +7973,7 @@ def _cute_vector_load_ctx(
             # load codegen does so when it emits the packet.
             scope = (
                 _cute_tile_unroll_vloop_scope(state, strategy, inner_block_id)
-                if allow_gathered_index
+                if allow_gathered_index or flat_row_shifted
                 else None
             )
             if (
@@ -7984,7 +8081,9 @@ def _cute_vector_load_ctx(
         # use the last position; a column-major rhs (K-major ``y``) uses
         # position 0.
         context.lane_axis_pos = lane_axis_pos
-        return CuteVectorAccess(vec_width, inner_block_id, "tile_unroll", flat_rows)
+        return CuteVectorAccess(
+            vec_width, inner_block_id, "tile_unroll", flat_rows, flat_row_shifted
+        )
     return None
 
 
@@ -9182,7 +9281,10 @@ def _(state: CodegenState) -> object:
                 branch_vec_candidate = (vec_block_id, vec_width)
             vec_ctx = None
     if vec_ctx is not None:
-        vec_width, vec_block_id, vec_mode, flat_rows = vec_ctx
+        vec_width = vec_ctx.vec_width
+        vec_block_id = vec_ctx.block_id
+        vec_mode = vec_ctx.mode
+        flat_rows = vec_ctx.flat_rows
         from ..reduction_strategy import LoopedReductionStrategy
         from ..reduction_strategy import PersistentReductionStrategy
 

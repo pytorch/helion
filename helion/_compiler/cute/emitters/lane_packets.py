@@ -772,6 +772,7 @@ def _cute_register_tile_unroll_vec_store(
     lane_axis_pos: int | None = None,
     packed_values: PackedStoreValue | None = None,
     flat_rows: FlatRowPacket | None = None,
+    base_ptr_override: str | None = None,
 ) -> ast.stmt | None:
     """Vector-store counterpart of ``_cute_register_tile_unroll_vec_hoist``.
 
@@ -798,8 +799,12 @@ def _cute_register_tile_unroll_vec_store(
     return emitter.flush_store(
         state,
         tensor_name=tensor_name,
-        base_ptr_expr=emitter.base_pointer(
-            tensor_name, index_exprs, lane_pos, flat_rows=flat_rows
+        base_ptr_expr=(
+            base_ptr_override
+            if base_ptr_override is not None
+            else emitter.base_pointer(
+                tensor_name, index_exprs, lane_pos, flat_rows=flat_rows
+            )
         ),
         value_expr=value_expr,
         mask_expr=mask_expr,

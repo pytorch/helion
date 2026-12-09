@@ -33,8 +33,10 @@ smaller than its coefficient.  This proves the tile's per-thread index
 contiguous ``offset + tid * lanes + lane`` with ``lane < lanes``, a
 flattened ``tid_x + tid_y * 32`` with ``tid_x < 32``, and a swizzled
 shared-memory address whose dimensions ``a % m`` and ``a // m`` together
-determine ``a``.  The ranges come from the launch thread counts (refined by
-a conjunct ``thread_idx()[axis] < c`` of the branches enclosing both
+determine ``a`` (and ``(x % m) // d`` alongside ``x % d`` when ``d | m``
+determines ``x % m``).  The ranges come from the launch thread counts (refined
+by a conjunct ``thread_idx()[axis] < c`` or a termwise non-negative sum mask
+``... + c * thread_idx()[axis] < bound`` of the branches enclosing both
 accesses), the lane loops' trip counts and the literal bounds of the loops
 (a block-size constant included).  A conjunct bounding an index by a
 literal (a tile mask's ``indices < end`` with the end a literal) bounds
@@ -130,6 +132,7 @@ _OPERATORS: dict[str, type[ast.operator | ast.unaryop]] = {
     "operator.floordiv": ast.FloorDiv,
     "operator.mod": ast.Mod,
     "operator.neg": ast.USub,
+    "_cute_python_mod": ast.Mod,
 }
 _LOOP_CALLS = ("range", "cutlass.range", "cutlass.range_constexpr")
 
@@ -157,6 +160,90 @@ def iteration_symbol(name: str) -> sympy.Symbol:
 def _other_side(symbol: sympy.Symbol) -> sympy.Symbol:
     """``symbol`` as evaluated by the second access of a pair."""
     return sympy.Symbol(f"{symbol.name}__other", **symbol.assumptions0)
+
+
+def _is_known_nonnegative(expr: sympy.Expr) -> bool:
+    """Whether ``expr`` is provably >= 0 for all valid grid/thread/loop values."""
+    if expr.is_nonnegative is True:  # pyrefly: ignore[missing-attribute]
+        return True
+    if isinstance(expr, sympy.Symbol):
+        return expr.name.startswith(
+            (
+                "_helion_thread_",
+                "_helion_loop_",
+                "_helion_iteration_",
+                "_helion_uniform_cute.arch.block_idx()",
+            )
+        )
+    if isinstance(expr, (sympy.Add, sympy.Mul)):
+        return all(_is_known_nonnegative(cast("sympy.Expr", a)) for a in expr.args)
+    if expr.func in (_FLOOR_DIVIDE, _MODULO) and len(expr.args) == 2:
+        divisor = cast("sympy.Expr", expr.args[1])
+        return (
+            bool(divisor.is_Integer)
+            and int(divisor) > 0  # pyrefly: ignore [bad-argument-type]
+            and _is_known_nonnegative(cast("sympy.Expr", expr.args[0]))
+        )
+    return False
+
+
+def _simplify_divmod_op(
+    op: type[ast.FloorDiv | ast.Mod], left: sympy.Expr, right: sympy.Expr
+) -> sympy.Expr:
+    """Pull exact integer multiples of a positive literal divisor ``d`` out of
+    ``left // d`` or ``left % d``."""
+    expanded_left = sympy.expand(left)
+    expanded_right = sympy.expand(right)
+    if (
+        expanded_left.is_Integer
+        and expanded_right.is_Integer
+        and int(expanded_right) != 0
+    ):
+        return sympy.Integer(
+            int(expanded_left) // int(expanded_right)
+            if op is ast.FloorDiv
+            else int(expanded_left) % int(expanded_right)
+        )
+    if expanded_right.is_Integer and int(expanded_right) > 0:
+        divisor = int(expanded_right)
+        quot_terms: list[sympy.Expr] = []
+        rem_terms: list[sympy.Expr] = []
+        for term in sympy.Add.make_args(expanded_left):
+            coeff, rest = cast("sympy.Expr", term).as_coeff_Mul()
+            if coeff.is_Integer and int(coeff) % divisor == 0:
+                quot_terms.append(sympy.Mul(sympy.Integer(int(coeff) // divisor), rest))
+            else:
+                rem_terms.append(cast("sympy.Expr", term))
+        if quot_terms:
+            rem_expr = sympy.Add(*rem_terms) if rem_terms else sympy.Integer(0)
+            if op is ast.Mod:
+                if rem_expr.is_Integer:
+                    return sympy.Integer(int(rem_expr) % divisor)
+                return cast("sympy.Expr", _MODULO(rem_expr, expanded_right))
+            quot_expr = sympy.Add(*quot_terms)
+            if rem_expr.is_Integer:
+                return sympy.Add(quot_expr, sympy.Integer(int(rem_expr) // divisor))
+            return sympy.Add(
+                quot_expr,
+                cast("sympy.Expr", _FLOOR_DIVIDE(rem_expr, expanded_right)),
+            )
+    function = _FLOOR_DIVIDE if op is ast.FloorDiv else _MODULO
+    return cast("sympy.Expr", function(expanded_left, expanded_right))
+
+
+def _simplify_divmod(expr: sympy.Expr) -> sympy.Expr:
+    """Re-apply ``_simplify_divmod_op`` bottom-up after unwrapping ``_BOUNDED``
+    atoms so both sides of a pair share the same canonical div/mod form."""
+    if not expr.args:
+        return expr
+    new_args = tuple(_simplify_divmod(cast("sympy.Expr", a)) for a in expr.args)
+    if expr.func is _FLOOR_DIVIDE and len(new_args) == 2:
+        return _simplify_divmod_op(ast.FloorDiv, new_args[0], new_args[1])
+    if expr.func is _MODULO and len(new_args) == 2:
+        return _simplify_divmod_op(ast.Mod, new_args[0], new_args[1])
+    if new_args == expr.args:
+        return expr
+    return cast("sympy.Expr", expr.func(*new_args))
 
 
 def _bounded(value: sympy.Expr) -> sympy.Expr:
@@ -632,14 +719,11 @@ class AddressMaps:
         if isinstance(op, ast.Mult):
             return sympy.Mul(left, right)
         if isinstance(op, (ast.FloorDiv, ast.Mod)):
-            if left.is_Integer and right.is_Integer and right != 0:
-                return sympy.Integer(
-                    int(left) // int(right)
-                    if isinstance(op, ast.FloorDiv)
-                    else int(left) % int(right)
-                )
-            function = _FLOOR_DIVIDE if isinstance(op, ast.FloorDiv) else _MODULO
-            return cast("sympy.Expr", function(sympy.expand(left), sympy.expand(right)))
+            return _simplify_divmod_op(
+                ast.FloorDiv if isinstance(op, ast.FloorDiv) else ast.Mod,
+                left,
+                right,
+            )
         return None
 
     def _call(
@@ -911,11 +995,18 @@ class AddressMaps:
             else:
                 return {}
             return {left: bound} if bound >= 1 else {}
+        replaced = left.xreplace(self.iteration_values)
+        expanded = sympy.expand(replaced)
+        termwise = _is_known_nonnegative(expanded)
+        nonnegative = (
+            replaced.is_nonnegative is True  # pyrefly: ignore[missing-attribute]
+            or termwise
+        )
         if (
             isinstance(left, sympy.Symbol)
             or left.is_Integer
             or left.free_symbols & self.unknowns
-            or left.xreplace(self.iteration_values).is_nonnegative is not True  # pyrefly: ignore[missing-attribute]
+            or not nonnegative
         ):
             # A lone variable is bounded by its range; a value the proof
             # does not know, or one it cannot tell from a negative (a
@@ -929,7 +1020,26 @@ class AddressMaps:
             bound = int(right) + 1
         else:
             return {}
-        return {_bounded(left): bound} if bound >= 1 else {}
+        if bound < 1:
+            return {}
+        out: dict[sympy.Expr, Bound] = {_bounded(left): bound}
+        # Only tighten individual thread bounds when EVERY expanded term is
+        # provably non-negative (e.g. ``32 * (bid // 512) + tid < 8``), never
+        # when non-negativity came only from an even square such as
+        # ``(ty - tx + 1)**2 < 1`` whose expansion contains negative terms.
+        if termwise:
+            for term in sympy.Add.make_args(expanded):
+                coeff, rest = cast("sympy.Expr", term).as_coeff_Mul()
+                if (
+                    coeff.is_Integer
+                    and int(coeff) > 0
+                    and isinstance(rest, sympy.Symbol)
+                    and rest in self.ranges
+                    and rest.name.startswith("_helion_thread_")
+                ):
+                    t_bound = (bound - 1) // int(coeff) + 1
+                    out[rest] = _tighter(out.get(rest, t_bound), t_bound)
+        return out
 
     def pair_ranges(
         self, first: Mapping[sympy.Expr, Bound], second: Mapping[sympy.Expr, Bound]
@@ -1150,8 +1260,8 @@ class AddressMaps:
         # modulus the equation holds under; zero for equality).
         equations: list[_Equation] = [
             (
-                a.xreplace(unwrap).xreplace(modelled),
-                b.xreplace(unwrap).xreplace(modelled),
+                _simplify_divmod(a.xreplace(unwrap).xreplace(modelled)),
+                _simplify_divmod(b.xreplace(unwrap).xreplace(modelled)),
                 0,
             )
             for a, b in zip(first, second, strict=True)
@@ -1193,6 +1303,49 @@ class AddressMaps:
                     in known
                 ):
                     derived.append((dividend, other_dividend, 0))
+                # ``(x % m) // d == (y % m) // d`` and ``x % d == y % d``
+                # (when ``d | m``) together give ``x % m == y % m``.
+                if (
+                    modulus == 0 and divisor.is_Integer and int(divisor) > 0  # pyrefly: ignore[bad-argument-type]
+                ):
+                    if (
+                        a.func is _FLOOR_DIVIDE
+                        and dividend.func is _MODULO
+                        and other_dividend.func is _MODULO
+                        and dividend.args[1] == other_dividend.args[1]
+                        and dividend.args[1].is_Integer
+                        and int(dividend.args[1]) % int(divisor) == 0  # pyrefly: ignore[bad-argument-type]
+                        and (
+                            _MODULO(dividend.args[0], divisor),
+                            _MODULO(other_dividend.args[0], divisor),
+                            0,
+                        )
+                        in known
+                    ):
+                        derived.append((dividend, other_dividend, 0))
+                    elif a.func is _MODULO:
+                        for ka, kb, kmod in known:
+                            if (
+                                kmod == 0
+                                and ka.func is _FLOOR_DIVIDE
+                                and kb.func is _FLOOR_DIVIDE
+                                and ka.args[1] == divisor
+                                and kb.args[1] == divisor
+                                and ka.args[0].func is _MODULO
+                                and kb.args[0].func is _MODULO
+                                and ka.args[0].args[0] == dividend
+                                and kb.args[0].args[0] == other_dividend
+                                and ka.args[0].args[1] == kb.args[0].args[1]
+                                and ka.args[0].args[1].is_Integer
+                                and int(ka.args[0].args[1]) % int(divisor) == 0  # pyrefly: ignore[bad-argument-type]
+                            ):
+                                derived.append(
+                                    (
+                                        cast("sympy.Expr", ka.args[0]),
+                                        cast("sympy.Expr", kb.args[0]),
+                                        0,
+                                    )
+                                )
                 # ``p % m == q % m`` alone gives ``p == q (mod m)``.
                 if (
                     modulus == 0
@@ -1216,6 +1369,47 @@ class AddressMaps:
                     known.add(equation)
                     equations.append(equation)
         return frozenset(proven)
+
+    @staticmethod
+    def _floor_divide_bound(
+        dividend: sympy.Expr,
+        divisor: int,
+        ranges: Mapping[sympy.Expr, Bound | None],
+    ) -> int | None:
+        """Upper bound ``max(dividend) // divisor + 1`` when ``dividend`` is a
+        non-negative integer linear combination of bounded quantities; None
+        otherwise."""
+        max_val = 0
+        for term in sympy.Add.make_args(sympy.expand(dividend)):
+            coeff, rest = cast("sympy.Expr", term).as_coeff_Mul()
+            if not coeff.is_Integer:
+                return None
+            c = int(coeff)
+            if rest == 1:
+                if c < 0:
+                    return None
+                max_val += c
+                continue
+            if c < 0:
+                return None
+            sub_bound = (
+                ranges.get(rest)
+                if isinstance(rest, sympy.Symbol) or rest.func is _BOUNDED
+                else None
+            )
+            if not isinstance(sub_bound, int):
+                sub_bound = None
+            if (
+                sub_bound is None
+                and rest.func is _MODULO
+                and rest.args[1].is_Integer
+                and int(rest.args[1]) > 0  # pyrefly: ignore [bad-argument-type]
+            ):
+                sub_bound = int(rest.args[1])  # pyrefly: ignore [bad-argument-type]
+            if sub_bound is None or sub_bound <= 0:
+                return None
+            max_val += c * (sub_bound - 1)
+        return max_val // divisor + 1
 
     @staticmethod
     def _forced_equal(
@@ -1315,6 +1509,17 @@ class AddressMaps:
                 and int(plain.args[1]) > 0  # pyrefly: ignore [bad-argument-type]
             ):
                 bound = int(plain.args[1])  # pyrefly: ignore [bad-argument-type]
+            if (
+                bound is None
+                and plain.func is _FLOOR_DIVIDE
+                and plain.args[1].is_Integer
+                and int(plain.args[1]) > 0  # pyrefly: ignore [bad-argument-type]
+            ):
+                bound = AddressMaps._floor_divide_bound(
+                    cast("sympy.Expr", plain.args[0]),
+                    int(plain.args[1]),  # pyrefly: ignore [bad-argument-type]
+                    ranges,
+                )
             if here and there:
                 both_sides.add(plain)
             if bound == 1:

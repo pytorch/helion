@@ -681,29 +681,35 @@ class Config(Mapping[str, object]):
                 another (bf16, fp16, fp32, int16 or int32 tensors), without
                 a matmul, and elsewhere rejected (an explicit False is
                 dropped).
-            cute_staged_load: Read one or more tensors of a pointwise kernel
-                through shared-memory images of each block's footprint: the
-                block copies each staged box into shared memory with coalesced
-                16-, 8-, or 4-byte packets (or bank-padded scalars when the
-                row stride or masked extent is narrower), batching packet
-                loads ahead of shared-memory stores (up to 64 bytes in flight)
-                for masked, multi-tensor, and batch-loop fills, meets at a
-                barrier, and each load reads its element from the image (with
-                XOR swizzling on vector fills and optional thread relabeling
-                and CTA reordering so stores coalesce).  For a kernel whose
-                stores are contiguous along one tile and whose loads run along
-                another (a transposing copy) this lets both sides coalesce.
-                The values loaded and computed match the knob-off code.
-                Applied where the generated kernel is proven to read an exact
-                rectangular box (unmasked, or with proven upper-bound masks
-                for predicated fills) of each staged input with no store into
-                that input; single-row boxes stage only with unmasked 16-byte
-                packets, and loads inside a single static outer batch loop
-                allocate shared memory once above the loop and add a trailing
-                barrier per iteration.  Where the proof fails, the code is the
-                knob-off code.  Costs one barrier (two per iteration in batch-
-                loop mode) and the aligned shared-memory image bytes per
-                staged tensor (including scalar row padding when applied).
+            cute_staged_load: Stage transposed loads and uncoalesced scalar
+                stores of a pointwise kernel through shared-memory images of
+                each block's footprint: for staged inputs, the block copies
+                each box into shared memory with coalesced 16-, 8-, or 4-byte
+                packets (or bank-padded scalars when the row stride or masked
+                extent is narrower), batching packet loads ahead of
+                shared-memory stores (up to 64 bytes in flight) for masked,
+                multi-tensor, and batch-loop fills, meets at a barrier, and
+                each load reads its element from the image (with XOR swizzling
+                on vector fills and optional thread relabeling and CTA
+                reordering so stores coalesce).  For dual-layout kernels that
+                also emit uncoalesced scalar stores to a disjoint output tensor
+                never read by the kernel (or when only such stores qualify),
+                each thread writes into a shared-memory store image, meets at a
+                flush barrier, and flushes coalesced 16- or 8-byte packets back
+                to global memory (narrower flushes are declined).  The values
+                loaded, computed, and stored match the knob-off code.  Applied
+                where the generated kernel is proven to read or bijectively
+                write an exact rectangular box (unmasked, or with proven
+                upper-bound masks) of each staged tensor with no alias
+                conflicts; single-row boxes stage only with unmasked 16-byte
+                packets, and batch-loop staging allocates shared memory once
+                above the loop and inserts the required per-iteration barriers.
+                Where the proof fails, the code is the knob-off code.  Costs
+                one barrier for load-only staging plus a flush barrier when
+                stores are staged (two per iteration in batch-loop mode, or
+                three if a staged load follows the last staged store), and the
+                aligned shared-memory image bytes per staged tensor (including
+                scalar row padding when applied).
                 Off by default; offered to the autotuner on kernels with
                 static shapes that load a tensor contiguous along another tile
                 than a store (bf16, fp16, fp32, int16 or int32 loads), without
