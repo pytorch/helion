@@ -44,12 +44,15 @@ from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
 from helion._testing.gluon_kernels import wx_then_scaled_vx
+from helion._testing.render_workers import render_all
 from helion._testing.timeline_checks import check_written
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as RING
 from helion._testing.triton_codegen import gluon_tail_ring_config
+from helion.autotuner import render_pool
 import helion.language as hl
 from helion.runtime import timeline
 from helion.runtime.triton import dist_utils
+from helion.runtime.triton import launcher
 from helion.runtime.triton.launcher import get_cluster_capacity
 
 
@@ -2267,6 +2270,42 @@ class TestGluonRing(TestCase):
                 atol=1e-3,
                 rtol=1e-3,
             )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_dsmem_source_of_render_workers(self) -> None:
+        """Forked render workers, which cannot ask the driver how many SMs
+        clusters keep resident, answer as this process does: a dsmem
+        config's source is the one rendered here, with its transport."""
+        blocks = _one_wave(2, 16, self)
+        x = torch.randn([16, 1024], device=DEVICE, dtype=torch.bfloat16)
+        w4 = torch.randn([blocks, 8, 64, 128], device=DEVICE, dtype=torch.bfloat16)
+        part = torch.zeros([2, 16, 64 * blocks], device=DEVICE, dtype=torch.float32)
+        bound = split_k_parts.bind((x, w4, part))
+        self.assertTrue(bound.env.backend.supports_parallel_render())
+        ring = {**RING, "num_warps": 4, "cross_loop_pipeline": "static"}
+        configs = [
+            helion.Config(**ring, cross_loop_dsmem=[True]),
+            helion.Config(**ring),
+            helion.Config(**{**ring, "num_warps": 8}, cross_loop_dsmem=[True]),
+        ]
+        expected = [bound.to_triton_code(config) for config in configs]
+        self.assertIn("cluster_send(", expected[0])
+        self.assertNotIn("cluster_send(", expected[1])
+        # The renders above left the capacity in the launcher's cache, which
+        # the workers would inherit: they are to answer from what the pool
+        # asks this device's driver before it forks them (the CPU tests of
+        # test_render_worker_sources.py model that query).
+        launcher._cluster_capacity.cache_clear()
+        results: list[tuple[str, str | None]] = []
+        render_all(
+            bound,
+            configs,
+            timeout=120,
+            each=lambda index, future: results.append((future.status, future.code)),
+            shape_state=render_pool.shape_env_state,
+        )
+        self.assertEqual(results, [("ok", source) for source in expected])
 
     @skipUnlessGluon()
     def test_cluster_flag_value_is_a_hash(self) -> None:
