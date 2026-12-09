@@ -41,7 +41,6 @@ from .cross_loop_scheduler import CrossLoopDispatchMode
 from .cross_loop_scheduler import ReadinessConsumer
 from .cross_loop_scheduler import ReadinessCounterPlan
 from .cross_loop_scheduler import ReadinessProducer
-from .cross_loop_scheduler import _root_barrier_reachability
 from .cross_loop_scheduler import build_static_pipeline_plan
 from .cross_loop_scheduler import nested_wait_placement
 from .cross_loop_timeline import Timeline
@@ -4198,7 +4197,7 @@ def emit_cross_loop_schedule(
     # scope orders (barrier_covers).  A launch's barrier stays complete, so a
     # later wait ordering no more is redundant.
     kernel_barrier_waits: dict[int, list[tuple[frozenset[int] | None, bool]]] = {}
-    root_barrier_reachability = _root_barrier_reachability(root_barrier_edges)
+    cover_sources = dict(static_pipeline_plan.barrier_cover_sources)
     # Per consumer root: the obligations its readiness counters' waits order.
     counter_ordered_obligations: dict[int, set[DependencyObligation]] = {}
     for plan in all_readiness_counter_plans:
@@ -4221,20 +4220,19 @@ def emit_cross_loop_schedule(
         orders (None: every access), and whether it also orders root's own
         barrier publication."""
         assert dependency_graph is not None
-        # The barrier orders root's edges from producer and (barrier edges
-        # being transitively reduced) from every root producer's barrier waits
-        # for, except the dependencies root's readiness counters order at all
-        # site pairs: their waits precede those reads, so the barrier's need not
-        # (a read of an earlier root's output ordered by a counter runs ahead
-        # of a later root's barrier).  One with an allocation unknown to the
-        # partitions orders every access, as does one no edge explains.  In a
+        # The barrier orders root's edges from producer and from the producers
+        # the plan assigns to this wait (barrier_cover_sources: transitive
+        # pairs whose first reads it precedes), except the dependencies root's
+        # readiness counters order at all site pairs: their waits precede those
+        # reads, so the barrier's need not (a read of an earlier root's output
+        # ordered by a counter runs ahead of a later root's barrier).  One with
+        # an allocation unknown to the partitions orders every access, as does
+        # one no edge explains.  In a
         # root publishing a barrier it also orders that publication: its
         # waiters rely on it transitively (without ring partitions, which keep
         # waits by what they order, it orders every access, so that later
         # waits on producer are redundant).
-        sources = {producer} | {
-            source for source, target in root_barrier_reachability if target == producer
-        }
+        sources = {producer, *cover_sources.get((producer, root), ())}
         edges = [
             edge
             for edge in dependency_graph.edges
