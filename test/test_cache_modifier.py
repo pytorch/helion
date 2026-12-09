@@ -77,7 +77,6 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
         self.assertEqual(fragment.inner.choices, ("", ".cs", ".wt"))
 
     @skipIfRefEager("Config spec inspection not applicable in ref eager mode")
-    @skipIfTileIR("tileir backend will ignore `cache_modifier` hint")
     def test_load_cache_modifier_not_registered_without_backend_choices(self):
         @helion.kernel
         def kernel_with_loads(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -97,7 +96,6 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
 
         self.assertEqual(bound_kernel.config_spec.load_cache_modifiers.length, 0)
 
-    @skipIfTileIR("tileir backend will ignore `cache_modifier` hint")
     def test_configured_load_cache_modifier_emitted(self):
         @helion.kernel(
             config={
@@ -130,7 +128,6 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
         self.assertIn(".cg", code)
         self.assertNotIn("cache_modifier=''", code)
 
-    @skipIfTileIR("tileir backend will ignore `cache_modifier` hint")
     def test_configured_store_cache_modifier_emitted(self):
         @helion.kernel(
             config={
@@ -162,7 +159,6 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
         self.assertIn(".wt", code)
         self.assertNotIn("cache_modifier=''", code)
 
-    @skipIfTileIR("tileir backend will ignore `cache_modifier` hint")
     def test_default_load_cache_modifier_config_is_elided(self):
         @helion.kernel(config={"block_size": 16, "indexing": "pointer"})
         def kernel_with_default_modifiers(

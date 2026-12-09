@@ -20,7 +20,6 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfMTIA
 from helion._testing import skipIfRocm
-from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 from helion._testing.autodiff_shapes import ALIAS_SHAPE_CASES
 from helion._testing.autodiff_shapes import TRITON_ONLY_ALIAS_SHAPE_CASES
@@ -48,7 +47,6 @@ for _utf8_locale in ("C.UTF-8", "en_US.UTF-8", "C.utf8", "en_US.utf8"):
 
 @skipIfMTIA("autodiff not tested on MTIA")
 @onlyBackends(["triton", "cute"])
-@skipIfTileIR("autodiff not tested on TileIR")
 class TestAutodiff(RefEagerTestDisabled, TestCase):
     def test_aliased_shape_branches_replay(self):
         self._check_alias_shape_replay(ALIAS_SHAPE_CASES)

@@ -598,7 +598,6 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @onlyBackends(["pallas", "cute", "triton"])
-    @skipIfTileIR("TileIR's atomic_rmw addf takes only f16, f32 and f64")
     def test_atomic_add_f32_into_bf16(self):
         """atomic_add of a float32 value into a bfloat16 output tensor."""
         x = torch.ones(64, 128, device=DEVICE, dtype=torch.bfloat16)

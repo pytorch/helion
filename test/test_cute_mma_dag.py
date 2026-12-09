@@ -8798,8 +8798,8 @@ def test_a_ragged_axis_on_a_contiguous_dim_keeps_whole_tiles() -> None:
 
 def test_the_matmul_block_size_overshoot_is_a_backend_capability() -> None:
     # The frontend asks the backend whether its matmul lowering pads a
-    # small output dim instead of testing the backend's name: Triton pads
-    # (``tl.dot`` over a masked tile), TileIR never had the overshoot, and
+    # small output dim instead of testing the backend's name: Triton and
+    # TileIR pad (``tl.dot`` over a masked tile), and
     # cute does not pad wholesale -- its ordinary lowerings read and write
     # exactly the extent, and a backend-wide ceiling moved the seeds of
     # kernels the ragged warp path never covers (the gdn recurrence's
@@ -8812,7 +8812,7 @@ def test_the_matmul_block_size_overshoot_is_a_backend_capability() -> None:
 
     assert not CuteBackend().pads_small_matmul_dims
     assert TritonBackend().pads_small_matmul_dims
-    assert not TileIRBackend().pads_small_matmul_dims
+    assert TileIRBackend().pads_small_matmul_dims
     spec = _bind_fn(_head_sum_logits, _head_sum_inputs(m=8)).config_spec
     m_spec, n_spec = spec.block_sizes
     assert (m_spec.dim_max_size, m_spec.max_size) == (8, 16)

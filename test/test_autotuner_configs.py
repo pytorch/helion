@@ -156,7 +156,6 @@ class TestAutotunerConfigs(AutotunerTestCase):
     @patch.object(loops, "_supports_warp_specialize", lambda: True)
     @skipIfRocm("config space differs on ROCm")
     @skipIfXPU("maxnreg uses CUDA-specific register query")
-    @skipIfTileIR("block-size overshoot is gated to the triton backend")
     @skipIfCute("block-size overshoot is gated to the triton backend")
     def test_small_dim_block_size_overshoot(self):
         # All dims are 16, smaller than SMALL_DIM_BLOCK_SIZE_OVERSHOOT, so the

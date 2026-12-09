@@ -1400,7 +1400,6 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
         "the tiles kernel scans each 32-wide tile, so the result depends on"
         " block_sizes, which ref mode does not apply"
     )
-    @skipIfTileIR("TileIR does not legalize this kernel's tt.scan")
     def test_reverse_scans_skip_lanes_without_elements(self):
         """A reverse scan folds the lanes after each element. Lanes that hold
         no element (a 17-wide row padded to 32, the 16-element last tile of a
@@ -1490,7 +1489,6 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
             torch.testing.assert_close(x.gather(1, argmaxes.long()), expected_maxes)
 
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
-    @skipIfTileIR("TileIR does not legalize this kernel's tt.scan")
     def test_reverse_scans_skip_jagged_lanes(self):
         """The lanes of a jagged tile past each row's length hold no element:
         a reverse running maximum or product of negative values may not fold
@@ -1530,7 +1528,6 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
         "CuTe's reverse scans fold the lanes between a jagged column's elements "
         "(pre-existing, left for a follow-up)"
     )
-    @skipIfTileIR("TileIR does not legalize this kernel's tt.scan")
     def test_scans_across_jagged_rows_skip_lanes_without_elements(self):
         """Across the rows of a jagged tile, the lanes past each row's length
         sit between the elements of a column, so a scan along the rows skips

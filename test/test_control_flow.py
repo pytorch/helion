@@ -17,7 +17,6 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfTileIR
 from helion._testing import xfailIfPallas
 from helion._testing.constant_membership import filtered_collection_predicate
 from helion._testing.constant_membership import filtered_collection_reduction
@@ -91,7 +90,6 @@ class TestControlFlow(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, torch.sin(x))
         self.assertEqual(code0, code1)
 
-    @skipIfTileIR("result tensor mismatch in tileIR")
     def test_if_branch_modifies_nonlocal_var(self):
         @helion.kernel()
         def fn(x, v):
@@ -222,7 +220,6 @@ class TestControlFlow(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, torch.sigmoid(x))
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_constant_false(self):
         @helion.kernel(config={"block_size": [32, 32], "indexing": "block_ptr"})
         def fn(x):
@@ -695,7 +692,6 @@ class TestControlFlow(RefEagerTestBase, TestCase):
 @onlyBackends(["triton", "cute"])
 class TestUniformBranchBarriers(RefEagerTestBase, TestCase):
     @skipIfRefEager("checks the barrier placement in the generated code")
-    @skipIfTileIR("TileIR emits no tl.debug_barrier to order the racing accesses")
     def test_uniform_branch_orders_racing_accesses(self):
         # Inside the branch, the full-row store and the per-column update
         # address ``out`` through different threads.  The condition (a grid
@@ -801,7 +797,6 @@ class TestControlFlowJoins(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x.float() @ y.float(), rtol=1e-2, atol=1e-2)
         self.assertNotIn("_cute_join_cast", code)
 
-    @skipIfTileIR("TileIR's mul keeps x_bf16 * 0.5 in fp32, changing the carry's type")
     def test_loop_carries_half_precision_value(self):
         # The body's ``value * 0.5`` is Float32 in CuTe DSL; the carried value
         # keeps the type it had before the loop.
