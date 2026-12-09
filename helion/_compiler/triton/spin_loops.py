@@ -182,14 +182,8 @@ def pin_spin_loops(
             stages = _stages(call, num_stages)
             if stages is not None and stages <= 1:
                 continue
-            if any(
-                k.arg == "warp_specialize"
-                and not (isinstance(k.value, ast.Constant) and not k.value.value)
-                for k in call.keywords
-            ):
-                # Warp specialization rejects a loop in its body: its waits
-                # are token spins the task's addresses depend on.
-                continue
+            # A warp-specialized loop too: Triton does not specialize a loop
+            # holding a wait below its top level, but still pipelines it.
             if any(
                 (isinstance(s, ast.While) and _is_wait(s, waits)) or _runtime_spin(s)
                 for s in _top_level(node.body, helpers)

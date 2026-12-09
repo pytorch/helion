@@ -1990,6 +1990,9 @@ class TestCrossLoopCodegenHelpers(TestCase):
             ]
 
         self.assertEqual(stages(loop(guarded_spin, ", num_stages=3")), ["1"])
+        # A warp-specialized one too: Triton does not specialize it (a wait
+        # below its top level) but still pipelines it.
+        self.assertEqual(stages(loop(guarded_spin, ", warp_specialize=True")), ["1"])
         # A loop running one stage needs no pin.
         self.assertEqual(stages(loop(guarded_spin), num_stages=1), [None])
         self.assertEqual(stages(loop(guarded_spin, ", num_stages=1")), ["1"])
