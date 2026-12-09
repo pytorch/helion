@@ -2100,6 +2100,45 @@ these labelled lines.
 - Pinned by: the store's tuples, in
   `test/test_cute_packet_store_policy.py::test_a_store_under_a_new_axis_keeps_the_policy`.
 
+## linear-attention-delta-rule-bf16-backward
+
+- Area: the backward of `helion.experimental.linear_attention`'s
+  `LinearAttentionVariant.DELTA_RULE` for bfloat16 inputs (Triton backend;
+  measured on MI350), as FLA's `DeltaNet` reaches it in
+  `test/test_examples.py::TestExamples::test_linear_monkeypatch_delta_rule`.
+- What is wrong: build FLA's `DeltaNet(hidden_size=256, num_heads=4,
+  expand_k=1.0, expand_v=1.0, use_short_conv=True, qk_norm="l2",
+  use_gate=False, use_beta=True)` with the CPU generator seeded to `s`, cast
+  it to bfloat16, draw `hidden = torch.randn(2, 128, 256, device="cuda",
+  dtype=torch.bfloat16)` after `torch.manual_seed(42)`, and replace
+  `fla.layers.delta_net.chunk_delta_rule` by the engine's forward as that
+  test's adapter does (it L2-normalizes q and k itself, as
+  `use_qk_l2norm_in_kernel` asks). The float32 reference is the same layer
+  (the bf16-rounded weights in float32) on the same input in float32, with
+  `helion._testing.linear_attention_utils.chunked_linear_attn_reference` in
+  place of `chunk_delta_rule` (q and k L2-normalized and q multiplied by the
+  layer's scale first: the reference does neither). Against it, the input
+  gradient of `out.sum()` is 0.070-0.113 off (relative norm) for s = 0..15
+  and 42, where FLA's own bf16 kernels are 0.0073-0.0077 off; the forward of
+  both is 0.0067-0.0070 off. With the adapter normalizing q and k in float32
+  and rounding them back to bfloat16, as FLA's l2norm kernels do, the
+  gradient is still 0.069-0.113 off (the forward 0.0064-0.0066). In float32
+  the engine is 4.5e-7 from the reference, so the recurrence is right and
+  the engine's bf16 chunk backward rounds where FLA's does not. Against
+  FLA's bf16 kernels, the test's measure, the gradient error exceeds the
+  test's bound of 0.10 for s = 2, 6, 7 and 8 (0.102-0.113) and is 0.070 for
+  s = 42, the weights the test draws. The same on origin/main at `4c10a917f`
+  (s = 2, 7, 8, 42: 0.071-0.114 off the reference, FLA 0.0073-0.0075).
+- Since: on `main` when this entry was added.
+- Why deferred: finding and widening the intermediate that rounds changes
+  the engine's backward kernels (their dtypes, register and shared-memory
+  use, and so their configs and timing) in an experimental subsystem that
+  the change adding this entry does not otherwise touch; judging it takes
+  accuracy and timing runs on the NVIDIA GPUs the engine is tuned for.
+- Pinned by: the bound of 0.10 against FLA's bf16 kernels, at the seed-42
+  weights, of
+  `test/test_examples.py::TestExamples::test_linear_monkeypatch_delta_rule`.
+
 ## softmax-two-pass-inf-tiles
 
 - Area: `examples/softmax.py`, `softmax_two_pass`: a property of its

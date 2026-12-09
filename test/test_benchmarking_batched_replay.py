@@ -2855,6 +2855,13 @@ def test_do_bench_drains_the_launch_queue_on_hip(monkeypatch, hip: bool) -> None
         synchronize(*args, **kwargs)
 
     monkeypatch.setattr(torch.cuda, "synchronize", traced_synchronize)
+    # The loops run int(20 / estimate) calls each, from a five-call estimate
+    # that a GPU shared with other work (a test lane's other workers) can
+    # stretch past 0.4 ms, below the counts checked here: pin it to 0.25 ms,
+    # 80 calls per loop. The estimate is this path's only sync_object call.
+    monkeypatch.setattr(
+        benchmarking, "sync_object", lambda value, process_group_name=None: 0.25
+    )
     x = torch.zeros(1024, device=DEVICE)
 
     def fn() -> None:

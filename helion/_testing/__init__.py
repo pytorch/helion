@@ -37,6 +37,7 @@ import torch.nn.functional
 from torch.utils._pytree import tree_map
 
 from .._compat import GLUON_REQUIREMENT
+from .._compat import _supported_launch_options
 from .._compat import get_mtia_tunable_fragments
 from .._compat import get_tensor_descriptor_fn_name
 from .._compat import requires_torch_version
@@ -730,8 +731,10 @@ def patch_target_facts(
       is returned as is, a callable replaces the probe); ``facts`` with a
       ``hardware_name`` contributes ``facts.hardware_info()``. A concrete CUDA/ROCm
       record and explicit ``is_hip`` also model the matching ``torch.version``
-      runtime and clear the other runtime, independently of the installed wheel.
-      Inconsistent CUDA/ROCm records and ``is_hip`` values are rejected.
+      runtime and clear the other runtime, independently of the installed wheel,
+      and probe the launch options that follow it
+      (``helion._compat._supported_launch_options``) uncached. Inconsistent
+      CUDA/ROCm records and ``is_hip`` values are rejected.
     * ``is_hip`` -> ``helion._compat._is_hip``
     """
     from .._hardware import HardwareInfo
@@ -809,6 +812,16 @@ def patch_target_facts(
                 )
                 stack.enter_context(
                     patch("torch.version.hip", probe.runtime_version if hip else None)
+                )
+                # The launch options follow torch.version: probed uncached
+                # under the model, so that it neither reads the host's cached
+                # options nor leaves its own (a B200's on a ROCm host, say) to
+                # the process's later kernels.
+                stack.enter_context(
+                    patch(
+                        "helion._compat._supported_launch_options",
+                        new=_supported_launch_options.__wrapped__,
+                    )
                 )
         elif not isinstance(probe, _Unset):
             stack.enter_context(patch("helion._hardware.get_hardware_info", new=probe))

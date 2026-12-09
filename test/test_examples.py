@@ -3754,7 +3754,7 @@ class TestExamples(RefEagerTestBase, TestCase):
     def _linear_attn_monkeypatch_test(
         self,
         variant,
-        layer,
+        make_layer,
         seq_len,
         fla_mod,
         fla_attr,
@@ -3766,10 +3766,12 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._skip_linear_engine_autotune()
         helion_fwd = get_helion_fwd_kernel(variant)
+        engine_calls = [0]
 
         def _our_chunk(
             q, k, v, g=None, beta=None, scale=None, use_qk_l2norm_in_kernel=False, **kw
         ):
+            engine_calls[0] += 1
             if scale is None:
                 scale = q.shape[-1] ** -0.5
             if use_qk_l2norm_in_kernel:
@@ -3786,8 +3788,10 @@ class TestExamples(RefEagerTestBase, TestCase):
             assert isinstance(o_hf, torch.Tensor)
             return _tf(o_hf), None
 
+        # Seed before the layer initializes its weights, so that the
+        # tolerances below do not depend on what ran before this test.
         torch.manual_seed(42)
-        layer = layer.cuda().to(dtype)
+        layer = make_layer().cuda().to(dtype)
         hidden = torch.randn(2, seq_len, 256, device=DEVICE, dtype=dtype)
 
         # Reference
@@ -3808,20 +3812,32 @@ class TestExamples(RefEagerTestBase, TestCase):
             setattr(fla_mod, fla_attr, orig)
 
         label = variant.name
+        # FLA's layers pick their kernel by mode and sequence length (GLA's
+        # takes fused_recurrent for 64 tokens or fewer): the comparison
+        # below only tests the engine if the layer called the patched chunk
+        # function.
+        self.assertGreater(
+            engine_calls[0], 0, f"{label}: the layer did not call {fla_attr}"
+        )
         fwd_err = (
             out_ours.float() - out_ref.float()
         ).norm() / out_ref.float().norm().clamp(min=1e-8)
         bwd_err = (
             grad_ours.float() - grad_ref.float()
         ).norm() / grad_ref.float().norm().clamp(min=1e-8)
-        self.assertLess(
-            fwd_err.item(), 0.05, f"{label} monkeypatch fwd error: {fwd_err}"
+        # (assertGreater: ref-eager mode counts it, not assertLess)
+        self.assertGreater(
+            0.05, fwd_err.item(), f"{label} monkeypatch fwd error: {fwd_err}"
         )
-        self.assertLess(
-            bwd_err.item(), 0.10, f"{label} monkeypatch bwd error: {bwd_err}"
+        self.assertGreater(
+            0.10, bwd_err.item(), f"{label} monkeypatch bwd error: {bwd_err}"
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_gla(self):
         """Monkey-patch FLA's GatedLinearAttention to use our engine, verify fwd+bwd."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -3834,7 +3850,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.FULL_GLA,
-            GatedLinearAttention(
+            lambda: GatedLinearAttention(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=0.5,
@@ -3850,6 +3866,10 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_delta_rule(self):
         """Monkey-patch FLA's DeltaNet to use our engine, verify fwd+bwd."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -3867,7 +3887,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.DELTA_RULE,
-            DeltaNet(
+            lambda: DeltaNet(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=1.0,
@@ -3884,6 +3904,10 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_gated_delta_rule(self):
         """Monkey-patch FLA's GatedDeltaNet to use our engine, verify fwd+bwd."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -3916,7 +3940,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.GATED_DELTA_RULE,
-            GatedDeltaNet(
+            lambda: GatedDeltaNet(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=1.0,
@@ -3933,6 +3957,10 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @pytest.mark.timeout(600)
+    @skipIfFn(
+        lambda: DEVICE.type != "cuda",
+        "the FLA layer is moved to a CUDA device (make_layer().cuda())",
+    )
     def test_linear_monkeypatch_simple_gla(self):
         """Monkey-patch FLA's SimpleGatedLinearAttention to use our engine."""
         from helion.experimental.linear_attention import LinearAttentionVariant
@@ -3945,7 +3973,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         self._linear_attn_monkeypatch_test(
             LinearAttentionVariant.SIMPLE_GLA,
-            SimpleGatedLinearAttention(
+            lambda: SimpleGatedLinearAttention(
                 hidden_size=256,
                 num_heads=4,
                 expand_k=1.0,
