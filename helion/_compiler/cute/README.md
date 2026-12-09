@@ -180,7 +180,7 @@ rank-1 -> split rank-1 -> fixed-token rank-1; a kernel nobody claims gets
 root asks for fragments), `nvfp4_attention_sm120`, `bf16_kv_attention`, `block_scaled`, `topk`, `register_region`,
 `chunk_prepare`, `chunk_recurrence`, `gdn_recurrence`, `mma_dag`,
 `single_token_rank1`, `split_single_token_rank1`, `fixed_token_rank1`,
-`warp_mma_gemm`, `attention_flash`, `computed_fragment`.  The order is pinned by
+`warp_mma_gemm`, `simt_gemv`, `attention_flash`, `blocked_scan`, `computed_fragment`.  The order is pinned by
 `test/test_cute_root_emitters.py`.
 
 | family | planner | emitter | host side |
@@ -198,6 +198,7 @@ root asks for fragments), `nvfp4_attention_sm120`, `bf16_kv_attention`, `block_s
 | SM120 block scaled (warp `mma.sync ... block_scale`; the `block_scaled` root, kind `block_scaled_warp_mma_sm120`) | `sm120_block_scaled_plan.py` (what every format shares) and the formats' planners: `mxfp8_sm120.py`, `nvfp4_sm120.py`, `w4a8_sm120.py` | `sm120_block_scaled_entry.py` (the host entry per format: scale preparation, then the GEMM), `sm120_block_scaled_runtime.py` (the warp-MMA GEMM and its epilogue modes) | `host_wrappers/block_scaled_sm120.py` |
 | SM120 NVFP4-KV prefill attention (root `nvfp4_attention_sm120`) | `nvfp4_attention_sm120.py` (a structural FX matcher of the source: the KV-cache attention form of `kv_attention_proof.py`, with `fx_matcher`'s helpers, and the NVFP4 decodes) | `sm120_nvfp4_attention_runtime.py` | `host_wrappers/nvfp4_attention_sm120.py` |
 | BF16-KV pool prefill attention (root `bf16_kv_attention`) | `bf16_kv_attention.py` (the same form, with the pool's BF16 rows) | `bf16_kv_attention_runtime.py` | `host_wrappers/bf16_kv_attention.py` |
+| contiguous int32 prefix sums | `blocked_scan.py` checks the full-axis load, additive scan and store, including an optional subtraction of the same input | `device/blocked_prefix.py` scans adjacent runs inside each lane, then lane totals and warp totals; `num_threads` seeds 128 and 256 threads and `cute_vector_widths` permits aligned packets | -- |
 | host-sum tails | `host_sums.py` | `host_single_sum.py`, `host_paired_sum.py`, `host_full_sum.py`, `host_remainder_fills.py` | `runtime/cute/single_sum.py`, `paired_sum.py`, `full_sum.py` |
 
 A kernel with one CTA-local fragment root can check a scalar Boolean it computed,

@@ -570,6 +570,7 @@ def postprocess_seed_configs(
     unsupported schedules, and move eligible companion worklists up in
     the initial population while keeping the first seed in place.
     """
+    from ...blocked_scan import add_blocked_scan_seeds
     from ..indexed_row_epilogue import pointwise_epilogue_carrier
     from ..indexed_row_epilogue import reusable_row_axes
     from ..indexed_row_epilogue import supports_row_epilogue
@@ -581,6 +582,7 @@ def postprocess_seed_configs(
     from .cute_warp_row_partition import add_singleton_row_seed
     from .cute_warp_row_partition import insert_warp_row_seed
 
+    configs = add_blocked_scan_seeds(env, device_ir, configs)
     configs = insert_warp_row_seed(env, device_ir, configs)
     configs = add_indexed_row_seed(env, configs)
     configs = add_host_sum_seeds(env, configs)

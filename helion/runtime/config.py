@@ -847,7 +847,7 @@ class Config(Mapping[str, object]):
                 an AOT bundle without versions may hold keeps the single
                 elements under the option: the bundle runs the code for
                 inputs at any address, and the packets need an aligned one.
-            cute_scan_warp_totals: How a scan over more than one warp of
+            cute_scan_warp_totals: Controls how a scan over more than one warp of
                 threads (``torch.cumsum`` / ``hl.associative_scan`` along a
                 tile axis) carries between its warps. Each warp scans its own
                 elements with shuffles and publishes its total; a thread then
@@ -856,17 +856,18 @@ class Config(Mapping[str, object]):
                 read and ``log2(warps)`` merges per thread). Off, every
                 thread folds them itself, one shared-memory read and merge
                 per warp of the scan: work that grows with the square of the
-                warps. Every merge keeps its operands in scan order, so an
-                associative combine gives the same result either way
-                (integers exactly); a floating-point scan may round
-                differently between the two, because the warp scan groups
-                the totals as a tree instead of left to right. A config that
-                does not name the option therefore takes the warp scan for a
-                scan that computes in integers, where the choice changes no
-                bit, and the fold for a scan with a floating-point value
-                (a stream of it, or a value its combine function computes
-                on the way), which keeps the rounding of a config written
-                before the option existed. The default config and every
+                warps. Off also keeps complete integer rows on the ordinary
+                lowering instead of the blocked prefix. Every merge keeps its
+                operands in scan order, so an associative combine gives the
+                same result either way (integers exactly); a floating-point
+                scan may round differently between the two, because the warp
+                scan groups the totals as a tree instead of left to right. A
+                config that does not name the option therefore takes the warp
+                scan for a scan that computes in integers, where the choice
+                changes no bit, and the fold for a scan with a floating-point
+                value (a stream of it, or a value its combine function
+                computes on the way), which keeps the rounding of a config
+                written before the option existed. The default config and every
                 config the autotuner tries name the warp scan, whatever the
                 elements, for a kernel with a scan and no matrix multiply,
                 unless ``autotune_config_overrides`` name the option, which
