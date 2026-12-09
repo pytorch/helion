@@ -754,7 +754,9 @@ class TestPipelinedLoads:
             (textwrap.dedent(self._NEST_A) + textwrap.dedent(again), False),
             (scaled, True),
         ):
-            out = mpp_matmul._pipeline_loop(self._two_nests(first), set(), frozenset())
+            out = mpp_matmul._pipeline_loop(
+                self._two_nests(first), set(), frozenset(), None
+            )
             assert (out is not None) is piped, first
 
     def test_a_load_stays_behind_a_read_that_stays(self) -> None:
@@ -769,7 +771,7 @@ class TestPipelinedLoads:
             _helion_mpp_stage(tile_a, lane_0, keep + w + v, True, ())
         """
         loop = self._two_nests(first)
-        assert mpp_matmul._pipeline_loop(loop, set(), frozenset()) is None
+        assert mpp_matmul._pipeline_loop(loop, set(), frozenset(), None) is None
 
     def test_a_load_keeps_its_place_behind_what_stays(self) -> None:
         # v = 0.0 is in no slice and stays: moved ahead of it, the load of c
@@ -794,7 +796,9 @@ class TestPipelinedLoads:
             """,
         ):
             loop = self._two_nests(first)
-            assert mpp_matmul._pipeline_loop(loop, set(), frozenset()) is None, first
+            assert mpp_matmul._pipeline_loop(loop, set(), frozenset(), None) is None, (
+                first
+            )
 
     def test_the_prologue_reads_a_literal_as_its_value(self) -> None:
         # flag is declared in the K body's block: the first tile's loads
@@ -806,7 +810,7 @@ class TestPipelinedLoads:
         """
         loop = self._two_nests(first)
         loop.body.insert(0, ast.parse("flag = 1").body[0])
-        out = mpp_matmul._pipeline_loop(loop, set(), frozenset())
+        out = mpp_matmul._pipeline_loop(loop, set(), frozenset(), None)
         assert out is not None
         *prologue, rolled = out
         assert rolled is loop
@@ -818,7 +822,7 @@ class TestPipelinedLoads:
         loop.body.insert(0, ast.parse("flag = 1").body[0])
         assert isinstance(loop.iter, ast.Call)
         loop.iter.args[0] = ast.Name("flag", ast.Load())
-        out = mpp_matmul._pipeline_loop(loop, set(), frozenset())
+        out = mpp_matmul._pipeline_loop(loop, set(), frozenset(), None)
         assert out is not None
         text = ast.unparse(ast.fix_missing_locations(ast.Module(out[:-1], [])))
         assert "i__p0u0 = flag + lane_0__p0u0" in text and "1 > 0" in text, text
@@ -826,14 +830,14 @@ class TestPipelinedLoads:
         # counter: the nest keeps its loads.
         loop = self._two_nests(self._NEST_A)
         loop.body.insert(0, ast.parse("offset_1 = 1").body[0])
-        assert mpp_matmul._pipeline_loop(loop, set(), frozenset()) is None
+        assert mpp_matmul._pipeline_loop(loop, set(), frozenset(), None) is None
         # Declared before the K loop, flag takes the body's value in its own
         # type in the rolled loop (and may be the loop's start): no literal,
         # so the nest keeps its loads.
         loop = self._two_nests(first)
         loop.body.insert(0, ast.parse("flag = 1").body[0])
         out = mpp_matmul._pipeline_loads(
-            [ast.parse("flag = False").body[0], loop], frozenset()
+            [ast.parse("flag = False").body[0], loop], frozenset(), None
         )
         assert "__p0u" not in "\n".join(map(ast.unparse, out)), out
 
@@ -843,13 +847,13 @@ class TestPipelinedLoads:
         # the last lane's value.
         loop = self._two_nests(self._NEST_A)
         out = mpp_matmul._pipeline_loads(
-            [ast.parse("v = 0").body[0], loop], frozenset()
+            [ast.parse("v = 0").body[0], loop], frozenset(), None
         )
         assert "__p0u" not in "\n".join(map(ast.unparse, out)), out
         outer = ast.parse("for v in range(2):\n    pass").body[0]
         assert isinstance(outer, ast.For)
         outer.body = [self._two_nests(self._NEST_A)]
-        out = mpp_matmul._pipeline_loads([outer], frozenset())
+        out = mpp_matmul._pipeline_loads([outer], frozenset(), None)
         assert "__p0u" not in "\n".join(map(ast.unparse, out)), out
         # Nests that read only lane indices, the first assigning the K index.
         loop = ast.parse(
@@ -865,7 +869,7 @@ class TestPipelinedLoads:
             "    acc = _helion_mpp_run(acc)\n"
         ).body[0]
         assert isinstance(loop, ast.For)
-        assert mpp_matmul._pipeline_loop(loop, set(), frozenset()) is None
+        assert mpp_matmul._pipeline_loop(loop, set(), frozenset(), None) is None
 
     def test_a_statement_that_runs_again_keeps_its_nest(self) -> None:
         # A slice's statements that aren't loads are copied ahead and run
@@ -898,7 +902,7 @@ class TestPipelinedLoads:
             """,
         ):
             loop = self._two_nests(first)
-            out = mpp_matmul._pipeline_loop(loop, set(), frozenset())
+            out = mpp_matmul._pipeline_loop(loop, set(), frozenset(), None)
             assert out is None, first
 
     def test_a_value_carried_out_of_its_lane_loop_keeps_its_nest(self) -> None:
@@ -927,7 +931,34 @@ class TestPipelinedLoads:
         # A name the K body assigns before the nest, reassigned in it.
         loop = self._two_nests(self._NEST_A)
         loop.body.insert(0, ast.parse("v = 0.0").body[0])
-        assert mpp_matmul._pipeline_loop(loop, set(), frozenset()) is None
+        assert mpp_matmul._pipeline_loop(loop, set(), frozenset(), None) is None
+
+    def test_pipelined_copies_keep_apart_from_the_kernels_names(self) -> None:
+        # The kernel's v__p0u0 keeps its binding: the first nest's copies,
+        # their loads moved ahead of the loop and the staging writes that
+        # read them, take the tag p0_0u.
+        out = mpp_matmul._pipeline_loop(
+            self._two_nests(self._NEST_A), set(), frozenset(), {"v__p0u0"}
+        )
+        assert out is not None
+        stmts = [x for s in out for x in ast.walk(s) if isinstance(x, ast.stmt)]
+        targets = {t.id for x in stmts if isinstance(x, ast.Assign) for t in x.targets}
+        assert "v__p0u0" not in targets, targets
+        assert {"v__p0_0u0", "v__p0_0u1", "w__p1u0"} <= targets, targets
+        stages = [ast.unparse(x.value) for x in stmts if isinstance(x, ast.Expr)]
+        assert any("tile_a, lane_0__p0_0u0, v__p0_0u0" in x for x in stages), stages
+
+    def test_a_later_k_loops_copies_keep_apart(self) -> None:
+        # Two pipelined K loops with the same nests: the second's copies take
+        # p0_0u where the first's (declared at the same scope) take p0u.  A
+        # kernel name spelled like no copy keeps the tag.
+        taken = {"v__p0u9"}
+        loops = [self._two_nests(self._NEST_A), self._two_nests(self._NEST_A)]
+        out = mpp_matmul._pipeline_loads(loops, frozenset(), taken)
+        text = ast.unparse(ast.fix_missing_locations(ast.Module(out, [])))
+        assert "v__p0u0 =" in text and "v__p0_0u0 =" in text, text
+        # The lane passes after it see only the kernel's names.
+        assert taken == {"v__p0u9"}, taken
 
     def test_next_tile_loads_need_a_bound(self) -> None:
         # A mask that reads the K index but doesn't bound it below the loop's

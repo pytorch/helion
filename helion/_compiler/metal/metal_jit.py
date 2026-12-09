@@ -1180,6 +1180,9 @@ def _generate_msl_kernel(
         tx, ty, tz = layout
         assert tz % simdgroups == 0, (layout, simdgroups)
         layout = (tx, ty, tz // simdgroups)
+    # The kernel's names, which the lane passes' copies keep apart from: a
+    # copy ``n__lane<l>`` would otherwise overwrite a local spelled so.
+    taken = {*names_in(body_stmts), *param_names, *fn_globals, *LAUNCH_DIM_VARS}
     body_stmts = elementize(
         body_stmts,
         tensor_dtypes,
@@ -1192,6 +1195,7 @@ def _generate_msl_kernel(
         FRAGMENT_LOWERING,
         REGISTER_LOWERING,
         _runtime_strides(fn_globals),
+        taken,
     )
     topk_inits = frozenset(
         f"{fn_globals[name][0]}_init"  # type: ignore[index]
@@ -1200,7 +1204,9 @@ def _generate_msl_kernel(
     )
     body_stmts = widen_bfloat_lane_arrays(
         jam_lanes_into_loops(
-            unroll_lane_folds(body_stmts, names_read), selections=topk_inits
+            unroll_lane_folds(body_stmts, names_read, taken),
+            selections=topk_inits,
+            taken=taken,
         )
     )
     body_stmts = round_bf16_scalar_casts(

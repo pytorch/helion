@@ -13,6 +13,7 @@ import torch
 
 import helion
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import lane_named_local
 from helion._testing.metal import norm_add_norm
 from helion._testing.metal import norm_add_norm_reference
 from helion._testing.metal import run_with_msl
@@ -32,6 +33,16 @@ _requires_mps = unittest.skipUnless(
 
 @_requires_mps
 class TestLaneWalkMPS(unittest.TestCase):
+    def test_lane_copies_keep_apart_from_a_local_spelled_like_one(self) -> None:
+        """lane_named_local's local keeps column 0 while the slice's lane
+        copies run beside it."""
+        x = torch.randn(16, 128, device=DEVICE)
+        out, _, _ = run_with_msl(
+            lane_named_local, (x,), helion.Config(block_sizes=[16])
+        )
+        expected = (x + x[:, :1]).sum(-1) + x[:, 0]
+        torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-4)
+
     def test_norm_add_norm(self) -> None:
         """7 whole lanes on 1024 threads, 26 on 256, and 3 on 1024 with the
         last one all but one element masked; one row and several.  The walk

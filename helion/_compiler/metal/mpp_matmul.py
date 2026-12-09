@@ -6725,6 +6725,7 @@ def elementize(
     fragment: FragmentLowering,
     registers: RegisterLowering,
     runtime_strides: Mapping[str, tuple[int, ...]] | None = None,
+    taken: set[str] | None = None,
 ) -> list[ast.stmt]:
     """Move each store of a cooperative value into a loop over the
     cooperative tensor's elements; ``tensor_dtypes`` are the kernel's tensor
@@ -6732,7 +6733,8 @@ def elementize(
     ``tg_size`` its threadgroup's threads per axis.  ``fragment`` lowers
     fragment groups' ops, and ``registers`` ops that take operands in
     registers.  ``runtime_strides`` (``RUNTIME_STRIDES_GLOBAL``) feeds a
-    refusal's :func:`stride_hint`.
+    refusal's :func:`stride_hint`, and ``taken``, the kernel's names, keeps a
+    lane loop's copies apart from them (``lane_fold.LaneJam``).
 
     The loop binds the Scalar layout's thread of each element and re-runs the
     recomputed statements the store reads, in body order.  A collective's
@@ -7268,9 +7270,11 @@ def elementize(
                 tg_buffers,
                 tg_size,
                 runtime_strides,
+                taken,
             )
         ),
         tg_buffers,
+        taken,
     )
     # The planner gives a staged vector only update and kept derived nodes
     # as readers, which run in element loops, between their barriers.
@@ -7373,7 +7377,9 @@ def _is_elements(s: ast.AST) -> TypeGuard[ast.For]:
     return isinstance(s, ast.For) and call_name(s.iter) in _ELEMENT_LOOPS
 
 
-def _jam_lane_loop(loop: ast.For, coop: set[str]) -> LaneJam:
+def _jam_lane_loop(
+    loop: ast.For, coop: set[str], taken: set[str] | None = None
+) -> LaneJam:
     """``lane_fold``'s jam of a lane loop around a cooperative op: each
     cooperative statement, an element loop included, runs once where it
     stands, and the Scalar work beside it runs per lane in body order."""
@@ -7383,7 +7389,7 @@ def _jam_lane_loop(loop: ast.For, coop: set[str]) -> LaneJam:
             return None
         return names_read(s) if _is_coop_stmt(s, coop) else None
 
-    jam = LaneJam(loop, run_once)
+    jam = LaneJam(loop, run_once, taken)
     if (why := jam.blocked()) is not None:
         raise metal_unsupported(
             f"a lane loop around an MPP op {why}, which a copy of it per lane "
@@ -7532,7 +7538,7 @@ _PIPELINE_COPIES = 16
 
 
 def _pipeline_loads(
-    stmts: list[ast.stmt], tg_buffers: frozenset[str]
+    stmts: list[ast.stmt], tg_buffers: frozenset[str], taken: set[str] | None
 ) -> list[ast.stmt]:
     """Issue the device loads of an MPP K loop's staging nests early, so
     each overlaps the ops and register work before its staging writes
@@ -7550,15 +7556,20 @@ def _pipeline_loads(
     index, the copy's own lane arithmetic, names assigned before the loop
     or a literal the body assigns once, not a threadgroup or cross-thread
     value; the first nest's only when each load at the K index is masked
-    below the loop's end (:func:`_bounded_on`)."""
+    below the loop's end (:func:`_bounded_on`).  A copy's names keep apart
+    from *taken*, the kernel's names (:func:`_unroll_nest_apart`)."""
     stored = {_store_tensor(x) for s in stmts for x in _stmts(s) if _is_store(x)}
-    return _pipeline_body(stmts, stored, tg_buffers, frozenset())
+    # The copies' names a later K loop keeps apart from, besides *taken*: a
+    # set of its own, so the lane passes after this one don't see them.
+    apart = None if taken is None else set(taken)
+    return _pipeline_body(stmts, stored, tg_buffers, apart, frozenset())
 
 
 def _pipeline_body(
     stmts: list[ast.stmt],
     stored: set[str],
     tg_buffers: frozenset[str],
+    taken: set[str] | None,
     declared: frozenset[str],
 ) -> list[ast.stmt]:
     """*stmts* with their K loops pipelined; *declared*, the names declared
@@ -7570,11 +7581,12 @@ def _pipeline_body(
             inner = (
                 declared | _defines(s.target) if isinstance(s, ast.For) else declared
             )
-            s.body = _pipeline_body(s.body, stored, tg_buffers, inner)
-            s.orelse = _pipeline_body(s.orelse, stored, tg_buffers, declared)
+            s.body = _pipeline_body(s.body, stored, tg_buffers, taken, inner)
+            s.orelse = _pipeline_body(s.orelse, stored, tg_buffers, taken, declared)
         if (
             isinstance(s, ast.For)
-            and (piped := _pipeline_loop(s, stored, tg_buffers, declared)) is not None
+            and (piped := _pipeline_loop(s, stored, tg_buffers, taken, declared))
+            is not None
         ):
             out.extend(piped)
         else:
@@ -7631,6 +7643,26 @@ class _Renamer(ast.NodeTransformer):
     def visit_Name(self, node: ast.Name) -> ast.Name:
         new = self.names.get(node.id)
         return ast.Name(new, node.ctx) if new is not None else node
+
+
+def _unroll_nest_apart(
+    nest: ast.For, j: int, taken: set[str] | None
+) -> list[ast.stmt] | None:
+    """:func:`_unroll_nest` of a K loop's ``j``-th staging nest, tagged
+    ``p<j>u``, or ``p<j>_<k>u`` for the first ``k`` whose copies assign no
+    name in *taken*: the kernel's names and the copies of the K loops
+    pipelined before."""
+    tags = itertools.chain([f"p{j}u"], (f"p{j}_{k}u" for k in itertools.count()))
+    for tag in tags:
+        flat = _unroll_nest(nest, tag, {})
+        if flat is None or not _stored_names_of(flat) & (taken or set()):
+            return flat
+    raise AssertionError("unreachable")
+
+
+def _stored_names_of(stmts: list[ast.stmt]) -> set[str]:
+    """The names *stmts* assign."""
+    return set().union(*(_stored_names(x) for x in stmts))
 
 
 def _unroll_nest(
@@ -7856,6 +7888,7 @@ def _pipeline_loop(
     loop: ast.For,
     stored: set[str],
     tg_buffers: frozenset[str],
+    taken: set[str] | None,
     declared: frozenset[str] = frozenset(),
 ) -> list[ast.stmt] | None:
     """:func:`_pipeline_loads` of one K loop: the statements that replace
@@ -7923,7 +7956,7 @@ def _pipeline_loop(
     load_ids: dict[int, set[int]] = {}
     consts: dict[int, list[ast.stmt]] = {}
     for j, i in enumerate(nests):
-        flat = _unroll_nest(cast("ast.For", loop.body[i]), f"p{j}u", {})
+        flat = _unroll_nest_apart(cast("ast.For", loop.body[i]), j, taken)
         if flat is None:
             return None
         found = _load_slices(flat, stored, tg_buffers)
@@ -7991,6 +8024,10 @@ def _pipeline_loop(
             for x in first_tile
         ]
     prologue = at(first_tile, _plain_copy(start))
+    if taken is not None:
+        # A later K loop's copies keep apart from these (its prologue
+        # declares them at this loop's scope).
+        taken |= set().union(*map(_stored_names_of, unrolled.values()))
     return [*prologue, loop]
 
 
@@ -9434,6 +9471,7 @@ def _run_lane_loops_once(
     tg_buffers: frozenset[str],
     tg_size: Sequence[int] | None,
     runtime_strides: Mapping[str, tuple[int, ...]] | None = None,
+    taken: set[str] | None = None,
 ) -> list[ast.stmt]:
     """Splice in the body of each lane loop that holds a cooperative
     statement: the op reads its whole tile from memory, so the loop's lanes
@@ -9566,7 +9604,7 @@ def _run_lane_loops_once(
                                 f"of its Scalar work per thread (max {MAX_LANE_COPIES})"
                                 + stride_hint(runtime_strides)
                             )
-                        jam = _jam_lane_loop(s, coop)
+                        jam = _jam_lane_loop(s, coop, taken)
                         body = jam.jam()
                         jammed.update(jam.dependent - {lane})
                         copies_of.update((id(x), n) for x in body)
