@@ -16211,7 +16211,7 @@ class TestCuteBackend(TestCase):
         facts = tcgen05.rowvec_aux_facts
         assert facts is not None
         self.assertEqual(facts.output_itemsize, 2)
-        self.assertEqual([tuple(row) for row in facts.rows], [(4, False)])
+        self.assertEqual([tuple(row) for row in facts.rows], [(4, False, True)])
 
         def fits(bk: int, ab_stages: int) -> bool:
             return smem.rowvec_aux_stage_fits(
@@ -16235,7 +16235,7 @@ class TestCuteBackend(TestCase):
         ).config_spec._cute_tcgen05_config
         facts = bias_tcgen05.rowvec_aux_facts
         assert facts is not None
-        self.assertEqual([tuple(row) for row in facts.rows], [(2, True)])
+        self.assertEqual([tuple(row) for row in facts.rows], [(2, True, True)])
         self.assertTrue(
             smem.rowvec_aux_stage_fits(
                 bias_tcgen05,
@@ -16256,7 +16256,7 @@ class TestCuteBackend(TestCase):
         chain_tcgen05 = chain_spec._cute_tcgen05_config
         facts = chain_tcgen05.rowvec_aux_facts
         assert facts is not None
-        self.assertEqual([tuple(row) for row in facts.rows], [(2, True)])
+        self.assertEqual([tuple(row) for row in facts.rows], [(2, True, True)])
         self.assertEqual(
             tcgen05_rowvec_stage_smem_bytes(rows=facts.rows, bn=256, epi_warps=4),
             1024,

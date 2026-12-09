@@ -1063,6 +1063,7 @@ class _Tcgen05AuxPerDescriptorRingNames:
     smem: str
     tma_atom: str | None
     tma_tensor: str | None
+    has_leading_passthrough: bool = False
 
 
 @dataclass(frozen=True)
@@ -2819,9 +2820,10 @@ def host_function_exact_aux_tma_provable(
     """Return False when a staged auxiliary operand fails the aux TMA proof.
 
     The aux rings of ``tcgen05_aux_load_mode`` ``"tma"`` / ``"epi_tma"`` are
-    filled through a row-major TensorMap over every exact-shape rank-2
-    auxiliary operand of the analyzed store chains (the descriptors
-    ``c_input_aux_tensor_descriptors`` stages); codegen refuses either mode
+    filled through a row-major TensorMap over every exact-shape rank-2 or
+    rank-3 auxiliary operand of the analyzed store chains (the descriptors
+    ``epi_tma_aux_tensor_descriptors`` / ``c_input_aux_tensor_descriptors``
+    stage); codegen refuses either mode
     unless each passes ``_tcgen05_tma_aux_tensor_is_legal``. Evaluated at
     bind time (``CuteTcgen05ClusterM2FfiHeuristic.register_facts``) under
     the same proof scope as the operand proof, so the search surface, the
@@ -5674,12 +5676,40 @@ def _analyze_mma_operand(
             env, block_id, source_fake.size(dim), dtype=source_fake.dtype
         ):
             return None
-    if source_to_logical_order is not None:
-        block_ids = tuple(block_ids[dim] for dim in source_to_logical_order)
     if source_fake.ndim not in (2, 3):
         return None
-    if source_to_logical_order is not None and source_fake.ndim == 3:
-        return None
+    from ...language import tile_ops
+
+    if source_to_logical_order is not None:
+        if source_fake.ndim == 3:
+            # Slice-tiled 3-D operand with an in-kernel 2-D transpose
+            # (e.g. ``w3[tile_h.begin, tile_d, tile_k].T``): require dim 0 to
+            # be the sole scalar ``tile_begin`` slice so lifting the 2-D
+            # transpose permutes only the trailing matrix axes.
+            if (
+                value_fake.ndim != 2
+                or len(source_to_logical_order) != 2
+                or not isinstance(load_value.meta.get("val"), torch.Tensor)
+                or load_value.meta["val"].ndim != 2
+                or not (
+                    isinstance(subscript[0], Node)
+                    and subscript[0].op == "call_function"
+                    and subscript[0].target is tile_ops.tile_begin
+                )
+                or any(
+                    isinstance(idx, Node)
+                    and idx.op == "call_function"
+                    and idx.target is tile_ops.tile_begin
+                    for idx in subscript[1:]
+                )
+            ):
+                return None
+            source_to_logical_order = (
+                0,
+                1 + source_to_logical_order[0],
+                1 + source_to_logical_order[1],
+            )
+        block_ids = tuple(block_ids[dim] for dim in source_to_logical_order)
     if value_fake.ndim not in (2, source_fake.ndim):
         return None
     return _MmaOperandInfo(
@@ -21489,7 +21519,10 @@ def _ab_tma_wrapper_plan(
         if plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2:
             ab_tma_plan["dynamic_ab_tensormap_rank"] = 2
     if plan.lhs_operand.is_leading_passthrough:
-        ab_tma_plan["lhs_tma_order"] = (1, 2, 0)
+        order = plan.lhs_operand.source_to_logical_order
+        ab_tma_plan["lhs_tma_order"] = (
+            _compose_axis_orders(order, (1, 2, 0)) if order is not None else (1, 2, 0)
+        )
     elif plan.lhs_operand.source_to_logical_order is not None:
         # A TensorMaps use logical (M, K) order. Compose that order
         # with the program's source-to-logical permutation.
@@ -21497,7 +21530,10 @@ def _ab_tma_wrapper_plan(
             plan.lhs_operand.source_to_logical_order, (0, 1)
         )
     if plan.rhs_operand.is_leading_passthrough:
-        ab_tma_plan["rhs_tma_order"] = (2, 1, 0)
+        order = plan.rhs_operand.source_to_logical_order
+        ab_tma_plan["rhs_tma_order"] = (
+            _compose_axis_orders(order, (2, 1, 0)) if order is not None else (2, 1, 0)
+        )
     elif plan.rhs_operand.source_to_logical_order is not None:
         # B TensorMaps use logical (N, K) order. For B=x.T, composing
         # that swap with x's source-to-logical swap produces identity.
@@ -22821,6 +22857,9 @@ def _emit_mma_pipeline(
         c_input_aux_tensor_descriptors_value = tuple(
             d for d in aux_tensor_descriptors_value if d.stages_through_smem_ring
         )
+        epi_tma_aux_tensor_descriptors_value = tuple(
+            d for d in aux_tensor_descriptors_value if d.stages_through_epi_tma_ring
+        )
         # The SMEM rings carry the epilogue's staged operands of one store.
         aux_ring_staged_one_store = (
             bool(c_input_aux_tensor_descriptors_value)
@@ -22834,6 +22873,11 @@ def _emit_mma_pipeline(
                 "dedicated c_input producer warp (use tcgen05_aux_load_mode='epi_tma' "
                 "or 'simt' with tcgen05_warp_spec_c_input_warps=0)",
             )
+        epi_tma_ring_staged_one_store = (
+            bool(epi_tma_aux_tensor_descriptors_value)
+            and len({d.store_value_node for d in epi_tma_aux_tensor_descriptors_value})
+            <= 1
+        )
         aux_tma_productive_body_gate_open = (
             tcgen05_warp_spec.c_input_warps > 0 and aux_ring_staged_one_store
         )
@@ -22891,9 +22935,9 @@ def _emit_mma_pipeline(
                 # rides the ring.
                 or (
                     plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
-                    and aux_ring_staged_one_store
+                    and epi_tma_ring_staged_one_store
                     and all(
-                        d.stages_through_smem_ring
+                        d.stages_through_epi_tma_ring
                         or (
                             d.broadcast_axis == 1
                             and plan.tcgen05_aligned_n_plan is not None
@@ -25468,7 +25512,7 @@ def _emit_mma_pipeline(
             # also needs the output's TMA legality; the staging asserts on it)
             # and the descriptors' own TMA legality (the bind-time
             # ``exact_aux_tma_provable`` fact mirrors it).
-            epi_tma_descriptors = tcgen05_matmul_plan.c_input_aux_tensor_descriptors
+            epi_tma_descriptors = tcgen05_matmul_plan.epi_tma_aux_tensor_descriptors
             epi_tma_reason: str | None = None
             if not plan.tcgen05_use_tma_store_epilogue:
                 epi_tma_reason = "requires the TMA-store epilogue"
@@ -25519,6 +25563,9 @@ def _emit_mma_pipeline(
                 stage_count=epi_tma_stage_count,
                 stage_split=epi_tma_stage_split,
                 epilogue_issued=True,
+                ring_leading_passthrough=tuple(
+                    desc.host_tensor_val.ndim == 3 for desc in epi_tma_descriptors
+                ),
             )
             for desc, ring, aux_dtype_str in zip(
                 epi_tma_descriptors,
@@ -25539,6 +25586,11 @@ def _emit_mma_pipeline(
                         "c_name": aux_tensor_name,
                         "bm": plan.bm,
                         "bn": plan.bn,
+                        **(
+                            {"c_leading_passthrough": True}
+                            if ring.has_leading_passthrough
+                            else {}
+                        ),
                         # the explicit subtile the ring stages, whenever the
                         # plan took one (``tcgen05_multi_aux_subtile``)
                         **(
@@ -29682,37 +29734,36 @@ def _emit_mma_pipeline(
                 )
             )
         )
-        # The epilogue-issued aux ring (``epi_tma``) runs one ring across
-        # the role's tiles on the plain static role-local walk: the refills
-        # of a tile's last subtiles load the next tile's first ones, whose
-        # coordinates a second scheduler one step ahead names (``scheduler_pids``'
-        # aux lookahead), and that tile skips its own prefetch. Elsewhere
-        # (CLC, a scheduler or C-input warp, grouped or row-union walks, the
-        # partial-output store, one tile per CTA) each tile fills the ring
-        # itself. bf16 16384x768x768 + bias + residual on the 256x256 pair,
-        # four (128, 32) stages, gfb capture+measure on a GB300: 22.19 ->
-        # 20.67 us burst, 21.68 -> 20.61 sustained (the residual alone on
-        # two (128, 64) stages: 18.96 -> 18.90). Only over static full output
-        # tiles: a grid with partial tiles either takes the partial-output
-        # store (each tile fills its own ring there) or splits its store into
-        # a full-tile body, which reads the ring, and a predicated body for
-        # the partial tiles, which does not; a full tile's last refills would
-        # then load the first stages of a partial tile that never reads them,
-        # and the full tile after it would read those as its own.
+        # The epilogue-issued aux ring (``epi_tma``) streams one ring across
+        # the role's tiles on the static, scheduler-warp, and CLC persistent
+        # role-local walks (rank-2 and batched rank-3): the refills of a tile's
+        # last subtiles load the next tile's first ones, whose coordinates come
+        # from a second scheduler one step ahead on the static walk or from
+        # peeking the next scheduler-mailbox entry on the scheduler-warp and
+        # CLC walks (``scheduler_pids``' aux lookahead; ``epi_tma_refusal``
+        # currently reaches CLC only for batched 256x256 2x1 pairs), and that
+        # tile skips its own prefetch. Elsewhere (C-input or store warps,
+        # grouped or row-union walks, the partial-output store, last-tile
+        # staging, one-shot schedulers, several epilogue warp groups, or
+        # non-normal C stores) each tile fills the ring itself. Only over
+        # static full output tiles: a grid with partial tiles either takes the
+        # partial-output store (each tile fills its own ring there) or splits
+        # its store into a full-tile body, which reads the ring, and a
+        # predicated body for the partial tiles, which does not; a full tile's
+        # last refills would then load the first stages of a partial tile that
+        # never reads them, and the full tile after it would read those as its
+        # own.
         tcgen05_epi_tma_cross_tile = (
             plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
             and plan.tcgen05_subtile_count == 1
-            and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
             and plan.tcgen05_static_output_tiles
             and not tcgen05_partial_output_tma_store
             and not tcgen05_last_tile_staging
             and plan.tcgen05_use_role_local_epi
             and plan.tcgen05_pid_is_persistent
             and not tcgen05_matmul_plan.one_shot_role_scheduler
-            and not tcgen05_matmul_plan.is_clc_persistent
             and tcgen05_matmul_plan.grouped is None
             and tcgen05_matmul_plan.row_union is None
-            and tcgen05_matmul_plan.scheduler_warp_count == 0
             and tcgen05_matmul_plan.c_input_warp_count == 0
             and tcgen05_matmul_plan.store_warp_count == 0
             and tcgen05_epi_warp_groups_value == 1
@@ -31075,6 +31126,7 @@ def _new_tcgen05_aux_pipeline_plan(
     stage_count: int = TCGEN05_AUX_STAGE_COUNT_DEFAULT,
     stage_split: int = 1,
     epilogue_issued: bool = False,
+    ring_leading_passthrough: tuple[bool, ...] = (),
 ) -> _Tcgen05AuxPipelinePlan:
     """Allocate variable names for the C-input warp's aux-tensor
     SMEM-ring pipeline (``cute_plan.md`` §7.5.3.2).
@@ -31115,6 +31167,9 @@ def _new_tcgen05_aux_pipeline_plan(
     assert stage_split >= 1 and (stage_split == 1 or epilogue_issued), (
         "only the epilogue-issued ring splits its stages"
     )
+    assert not ring_leading_passthrough or len(ring_leading_passthrough) == num_rings, (
+        "ring_leading_passthrough must be empty or match num_rings"
+    )
     rings = tuple(
         _Tcgen05AuxPerDescriptorRingNames(
             smem_layout=df.new_var(f"tcgen05_aux_smem_layout_{idx}"),
@@ -31125,6 +31180,9 @@ def _new_tcgen05_aux_pipeline_plan(
             ),
             tma_tensor=(
                 df.new_var(f"tcgen05_aux_tma_tensor_{idx}") if use_tma_load else None
+            ),
+            has_leading_passthrough=(
+                ring_leading_passthrough[idx] if ring_leading_passthrough else False
             ),
         )
         for idx in range(num_rings)

@@ -3075,9 +3075,13 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             if role_block.role_predicate == self._tcgen05_epi_role_predicate()
             else None
         )
-        assert aux_lookahead is None or family is SchedulerFamily.STATIC, (
-            "the epilogue-issued aux ring's lookahead needs the static "
-            "role-local scheduler"
+        assert aux_lookahead is None or family in (
+            SchedulerFamily.STATIC,
+            SchedulerFamily.SCHEDULER_WARP,
+            SchedulerFamily.CLC,
+        ), (
+            "the epilogue-issued aux ring's lookahead needs a static, "
+            "scheduler-warp, or CLC role-local scheduler"
         )
         if family.uses_worklist:
             return self._build_grouped_worklist_nm_role_local_while(
@@ -3111,6 +3115,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 initialize_tile_counter=initialize_tile_counter,
                 store_aux_per_tile_stmts=store_aux_per_tile_stmts,
                 store_aux_predicate=store_aux_predicate,
+                aux_lookahead=aux_lookahead,
             )
         if family is SchedulerFamily.GROUPED_STATIC:
             return self._build_generic_grouped_static_role_local_while(
@@ -3624,6 +3629,50 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         ]
         return prelude, per_tile
 
+    def _tcgen05_aux_lookahead_bind_stmts(
+        self,
+        device_function: DeviceFunction,
+        lookahead: Tcgen05EpiAuxLookahead,
+        *,
+        dependency_stmts: list[ast.stmt],
+        next_linear_pid_expr: str,
+    ) -> list[ast.stmt]:
+        """Compute renamed next-tile coordinates from ``next_linear_pid_expr``
+        and bind the lookahead TMA partitions."""
+        selected = self._role_local_dependency_stmts(
+            dependency_stmts,
+            [statement_from_string(coordinate) for coordinate in lookahead.coordinates],
+        )
+        mapping = {
+            self.virtual_pid_var: device_function.new_var(
+                f"{self.virtual_pid_var}_aux_lookahead"
+            )
+        }
+        for stmt in selected:
+            mapping.update(
+                {
+                    name: device_function.new_var(f"{name}_aux_lookahead")
+                    for name in _stmt_name_uses(stmt)[1]
+                }
+            )
+
+        def translate(expr: str) -> str:
+            parsed = ast.parse(expr, mode="eval")
+            renamed = ast.unparse(ast_rename(parsed, mapping))
+            assert renamed != ast.unparse(ast.parse(expr, mode="eval")), (
+                f"aux lookahead coordinate {expr!r} was not renamed from "
+                "dependency_stmts"
+            )
+            return renamed
+
+        return [
+            statement_from_string(
+                f"{mapping[self.virtual_pid_var]} = {next_linear_pid_expr}"
+            ),
+            *(ast_rename(_clone_stmt(stmt), mapping) for stmt in selected),
+            *ast.parse(lookahead.bind(translate)).body,
+        ]
+
     def _tcgen05_aux_lookahead_stmts(
         self,
         device_function: DeviceFunction,
@@ -3665,26 +3714,6 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         """
         sched = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_sched")
         work = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_work")
-        selected = self._role_local_dependency_stmts(
-            dependency_stmts,
-            [statement_from_string(coordinate) for coordinate in lookahead.coordinates],
-        )
-        mapping = {
-            self.virtual_pid_var: device_function.new_var(
-                f"{self.virtual_pid_var}_aux_lookahead"
-            )
-        }
-        for stmt in selected:
-            mapping.update(
-                {
-                    name: device_function.new_var(f"{name}_aux_lookahead")
-                    for name in _stmt_name_uses(stmt)[1]
-                }
-            )
-
-        def translate(expr: str) -> str:
-            return ast.unparse(ast_rename(ast.parse(expr, mode="eval"), mapping))
-
         padding = self._tcgen05_work_tile_padding_predicate(work)
         logical = f"{work}.is_valid_tile" + (f" and ({padding})" if padding else "")
         prelude = [
@@ -3697,11 +3726,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         per_tile = [
             statement_from_string(f"{work} = {sched}.get_current_work()"),
             statement_from_string(f"{lookahead.valid} = {logical}"),
-            statement_from_string(
-                f"{mapping[self.virtual_pid_var]} = {linear_pid_expr_for(work)}"
+            *self._tcgen05_aux_lookahead_bind_stmts(
+                device_function,
+                lookahead,
+                dependency_stmts=dependency_stmts,
+                next_linear_pid_expr=linear_pid_expr_for(work),
             ),
-            *(ast_rename(_clone_stmt(stmt), mapping) for stmt in selected),
-            *ast.parse(lookahead.bind(translate)).body,
             statement_from_string(f"{sched}.advance_to_next_work()"),
         ]
         return prelude, per_tile
@@ -4513,6 +4543,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         initialize_tile_counter: bool = True,
         store_aux_per_tile_stmts: list[ast.stmt] | None = None,
         store_aux_predicate: str | None = None,
+        aux_lookahead: Tcgen05EpiAuxLookahead | None = None,
     ) -> ast.stmt:
         """``ROLE_LOCAL_WITH_SCHEDULER`` consumer-side role-local while.
 
@@ -4625,24 +4656,64 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             *handshake.release(),
         ]
         body: list[ast.stmt] = [*(dependency_stmts or ())]
-        # Cycle-94 merge: inject the store warp's aux GMEM->SMEM residual
-        # producer body AFTER the tile coords are materialized and BEFORE the
-        # store body (whose epi-warp consumers read the freshly staged aux),
-        # gated on the store-warp predicate so only the single producer warp
-        # issues the loads. The epi loop already owns the per-warp sched
-        # handshake, so the injected body carries no sched wait/release.
-        if store_aux_per_tile_stmts is not None:
-            assert store_aux_predicate is not None
-            body.append(
-                create(
-                    ast.If,
-                    test=expr_from_string(store_aux_predicate),
-                    body=[_clone_stmt(stmt) for stmt in store_aux_per_tile_stmts],
-                    orelse=[],
+        if aux_lookahead is not None:
+            assert store_aux_per_tile_stmts is None
+            # Cross-tile aux-ring lookahead over the scheduler mailbox: after
+            # decoding the current tile's coordinates and releasing its
+            # scheduler stage in ``item_head``, wait for the next published
+            # tile (or sentinel) so this tile's trailing aux refills can
+            # prefetch the next tile's initial subtiles while the current
+            # epilogue and next MMA run. Liveness (static scheduler warp and
+            # CLC, for any acc_stages >= 1 and sched_stage_count >= 1):
+            # publishing tile t+1 depends only on the TMA-load warp's CLC
+            # throttle credit (issued at the start of tile t, before its
+            # K-loop; CLC only) and on every consumer releasing the mailbox
+            # stage reused for t+1. The epilogue already released tile t in
+            # ``item_head``, and neither condition waits on this epilogue's
+            # tile-t work after the wait, so there is no cycle.
+            prelude.append(
+                statement_from_string(
+                    f"{aux_lookahead.issued} = cutlass.Boolean(False)"
                 )
             )
-        body.extend(role_block.stmts)
-        body.extend(tile_counter.increment_stmts())
+            body.extend(handshake.wait())
+            body.append(statement_from_string(f"{aux_lookahead.valid} = {valid_var}"))
+            body.extend(
+                self._tcgen05_aux_lookahead_bind_stmts(
+                    device_function,
+                    aux_lookahead,
+                    dependency_stmts=dependency_stmts or [],
+                    next_linear_pid_expr=linear_pid_expr,
+                )
+            )
+            body.extend(role_block.stmts)
+            body.append(
+                statement_from_string(f"{aux_lookahead.issued} = {aux_lookahead.valid}")
+            )
+            body.extend(tile_counter.increment_stmts())
+            device_function.cute_state.tcgen05.epi_aux_lookahead = None
+            item_tail: list[ast.stmt] = []
+        else:
+            # Cycle-94 merge: inject the store warp's aux GMEM->SMEM residual
+            # producer body AFTER the tile coords are materialized and BEFORE
+            # the store body (whose epi-warp consumers read the freshly staged
+            # aux), gated on the store-warp predicate so only the single
+            # producer warp issues the loads. The epi loop already owns the
+            # per-warp sched handshake, so the injected body carries no sched
+            # wait/release.
+            if store_aux_per_tile_stmts is not None:
+                assert store_aux_predicate is not None
+                body.append(
+                    create(
+                        ast.If,
+                        test=expr_from_string(store_aux_predicate),
+                        body=[_clone_stmt(stmt) for stmt in store_aux_per_tile_stmts],
+                        orelse=[],
+                    )
+                )
+            body.extend(role_block.stmts)
+            body.extend(tile_counter.increment_stmts())
+            item_tail = handshake.wait()
         # Every lane releases the sentinel, matching the per-tile handshake.
         # Cycle-94 merge: no post-loop aux producer tail is injected. The store
         # warp's aux producer_state advance lives inside the per-tile store-warp
@@ -4657,7 +4728,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             valid_var,
             item_head=item_head,
             body=body,
-            item_tail=handshake.wait(),
+            item_tail=item_tail,
             tail=handshake.release(),
         ).build()
 

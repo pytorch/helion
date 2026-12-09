@@ -919,6 +919,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 ),
                 lhs_source=candidate.operands.lhs.source_fake,
                 rhs_source=candidate.operands.rhs.source_fake,
+                rhs_is_grouped=(
+                    candidate.operands.rhs.rhs_is_grouped
+                    or candidate.operands.rhs.rhs_segment_group is not None
+                ),
                 operands_permuted=(
                     candidate.operands.lhs.source_to_logical_order is not None
                     or candidate.operands.rhs.source_to_logical_order is not None

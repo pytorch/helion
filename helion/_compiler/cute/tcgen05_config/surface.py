@@ -684,6 +684,7 @@ def _aux_tma_edge_search_enabled(state: CuteTcgen05Config) -> bool:
     return (
         state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
+        and not state.matmul_has_leading_passthrough
         # an operand the producer's ring carries (not only a boolean mask)
         and not facts.exact_aux_mask_only(state)
         and constraints is not None
@@ -712,13 +713,39 @@ def _aux_tma_full_tile_search_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
+def _batched_aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Short-K batched exact-shape aux kernels (e.g. attention scores with
+    K <= 256 and a rank-2 producer-ring aux operand) may use the dedicated
+    producer-warp ``tma`` ring alongside CLC."""
+    constraints = state.cluster_m2_search_constraints
+    extents = state.matmul_compile_time_static_extents
+    k = extents[2] if extents is not None and len(extents) == 3 else None
+    rowvec_facts = state.rowvec_aux_facts
+    return (
+        state.matmul_has_leading_passthrough
+        and state.exact_shape_aux_kernel_detected
+        and state.exact_aux_tma_provable
+        and not facts.exact_aux_mask_only(state)
+        and rowvec_facts is not None
+        and bool(rowvec_facts.producer_ring_aux_itemsizes)
+        and constraints is not None
+        and not constraints.allow_edge_k_tail_family
+        and not constraints.one_wave_only
+        and isinstance(k, int)
+        and 0 < k <= 256
+    )
+
+
 def _aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
-    # The TMA aux producer is admitted on either the edge+K-tail family or
-    # the full-tile cluster_m=2 family. Exact-shape aux tensors use the
-    # aux-TMA producer on both full and partial-output tiles; non-staged
-    # aux operands remain on the direct guarded load path.
-    return _aux_tma_edge_search_enabled(state) or _aux_tma_full_tile_search_enabled(
-        state
+    # The TMA aux producer is admitted on either the edge+K-tail family, the
+    # full-tile cluster_m=2 family, or short-K batched exact-shape aux kernels.
+    # Exact-shape aux tensors use the aux-TMA producer on both full and
+    # partial-output tiles; non-staged aux operands remain on the direct
+    # guarded load path.
+    return (
+        _aux_tma_edge_search_enabled(state)
+        or _aux_tma_full_tile_search_enabled(state)
+        or _batched_aux_tma_search_enabled(state)
     )
 
 
@@ -1266,7 +1293,7 @@ def allow_ab_stages_three_search(
     output_stores: int = 1,
 ) -> None:
     assert dtype_bytes > 0, "dtype_bytes must be positive"
-    if facts._matmul_block_indices(state) is None:
+    if facts._matmul_axis_specs(state) is None:
         state.ab_stages_three_search_constraints = None
         return
     budget_bytes = target_facts.per_cta_ab_smem_budget_bytes(device)
@@ -1330,7 +1357,8 @@ def _clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
 
 
 def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
-    """Full-tile cluster_m=2 CLC for matmuls without aux operands.
+    """Full-tile cluster_m=2 CLC for plain matmuls and batched aux epilogues
+    over whole pair tiles (``c_input_warps=0``).
 
     The CLC scheduler warp replaces the static tile sweep with the
     hardware tile scheduler, which keeps CTAs fed as tiles finish at
@@ -1346,7 +1374,8 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     aux regimes keep their own aux-TMA/CLC path.
 
     Batched GEMMs (a leading batch axis that only offsets each tile's TMA
-    source) over whole 256x256 pair tiles take it too, with a staged
+    source) over whole 256x256 pair tiles take it too — both plain and
+    aux-fused with ``c_input_warps=0`` (``epi_tma`` or rowvec) — with a staged
     work-tile mailbox (``TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT``): their
     output-bound tiles finish at uneven rates as well (GB300, of QuACK in
     one process: bf16 32 x 4096x4096x128 on the 256x256 pair 1.006 / 0.994
@@ -1364,8 +1393,13 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
         and constraints is not None
         and not constraints.allow_edge_k_tail_family
     )
+    batched_aux_clc = (
+        state.matmul_has_leading_passthrough
+        and _batched_whole_pair_tiles(state)
+        and not state.materialized_matmul_block_ids
+    )
     return (
-        (not state.aux_kernel_detected or rank2_aux_clc)
+        (not state.aux_kernel_detected or rank2_aux_clc or batched_aux_clc)
         and (
             not state.matmul_has_leading_passthrough or _batched_whole_pair_tiles(state)
         )
@@ -2281,17 +2315,16 @@ def aux_load_mode_autotune_fragments(
 def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
     """Whether ``tcgen05_aux_load_mode="epi_tma"`` is on the search surface.
 
-    The epilogue-issued aux ring needs an exact-shape rank-2 auxiliary
-    operand of any dtype (``exact_shape_aux_kernel_detected``)
-    on a rank-2 matmul; every per-config condition (static full tiles,
-    the standard TMA-store epilogue, the SMEM budget) is judged by
-    ``_normalize_epi_tma`` on the sample.
+    The epilogue-issued aux ring needs an exact-shape rank-2 or rank-3
+    auxiliary operand of any non-bool dtype (``exact_shape_aux_kernel_detected``);
+    every per-config condition (static full tiles, the standard TMA-store
+    epilogue, the SMEM budget) is judged by ``_normalize_epi_tma`` on the
+    sample.
     """
     return (
         state.search_enabled
         and state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
-        and not state.matmul_has_leading_passthrough
         # an operand the ring carries (not only a boolean mask)
         and not facts.exact_aux_mask_only(state)
     )

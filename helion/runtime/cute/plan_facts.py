@@ -385,8 +385,13 @@ def tcgen05_static_tensor_maps(
             ),
         )
     if kind == "tcgen05_aux_tma":
-        # ``emit_aux_tma`` takes the auxiliary input as laid out, a rank-2
-        # (M, N) tensor, and stages it row-major: along N.
+        # ``emit_aux_tma`` stages a rank-2 (M, N) or leading-passthrough
+        # rank-3 (L, M, N) auxiliary input row-major: along its last axis N.
         c_idx = _plan_argument(plan, "c_idx")
-        return () if c_idx is None else (Tcgen05StaticTensorMap("aux", c_idx, 1, 2),)
+        rank = 3 if plan.get("c_leading_passthrough") else 2
+        return (
+            ()
+            if c_idx is None
+            else (Tcgen05StaticTensorMap("aux", c_idx, rank - 1, rank),)
+        )
     return ()

@@ -979,15 +979,21 @@ def default_layout_smem_bytes(
     # the C ring's tile is (``cute_mma``: ``tcgen05_epi_tile``).
     aux_ring_bytes = 0
     if facts is not None and aux_load_mode in TCGEN05_AUX_LOAD_MODES_STAGED:
-        ring_tile_m, ring_tile_n = tcgen05_default_epilogue_tile_size(
-            bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
+        ring_itemsizes = (
+            facts.ring_aux_itemsizes
+            if aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            else facts.producer_ring_aux_itemsizes
         )
-        aux_ring_bytes = tcgen05_aux_ring_smem_bytes_per_cta(
-            epi_tile_m=ring_tile_m,
-            epi_tile_n=ring_tile_n,
-            aux_stages=aux_stages,
-            ring_itemsizes=facts.ring_aux_itemsizes,
-        )
+        if ring_itemsizes:
+            ring_tile_m, ring_tile_n = tcgen05_default_epilogue_tile_size(
+                bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
+            )
+            aux_ring_bytes = tcgen05_aux_ring_smem_bytes_per_cta(
+                epi_tile_m=ring_tile_m,
+                epi_tile_n=ring_tile_n,
+                aux_stages=aux_stages,
+                ring_itemsizes=ring_itemsizes,
+            )
     mailbox_bytes = (
         max(0, sched_stage_count - TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES)
         * TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES
@@ -2391,8 +2397,9 @@ def epilogue_subtile(
             and rowvec_facts.output_itemsize == 2
             and (
                 stage_rows
+                and rowvec_facts.output_count == 1
                 and bool(rowvec_facts.rows)
-                and all(row.promoted for row in rowvec_facts.rows)
+                and all(row.promoted and row.stageable for row in rowvec_facts.rows)
             )
             and tcgen05_explicit_epilogue_tile_supported(
                 is_two_cta=cluster_m in (2, 4),
@@ -2715,6 +2722,9 @@ def epi_tma_ab_stage_limit(
         for value in (bm, bn, bk, cluster_m, ab_stages, c_stages)
     ) or cluster_m not in (1, 2, 4):
         return None
+    sched_stages = positive_int_knob(
+        config, TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, default=1
+    )
     if (
         default_layout_smem_bytes(
             state,
@@ -2725,6 +2735,7 @@ def epi_tma_ab_stage_limit(
             ab_stages=1,
             c_stages=cast("int", c_stages),
             stage_rows=_store_lowering_stages_rows(config),
+            sched_stage_count=sched_stages,
             shared_fanout=bool(state.epilogue_fanout_plans)
             and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
         )
@@ -2748,6 +2759,7 @@ def epi_tma_ab_stage_limit(
             aux_stages=aux_stages_knob(config),
             epi_subtile_n=epi_subtile_n_knob(config),
             epi_warp_groups=epi_warp_groups_knob(config),
+            sched_stage_count=sched_stages,
             shared_fanout=bool(state.epilogue_fanout_plans)
             and config.get(FANOUT_CONFIG_KEY, "off") == "shared",
         ):

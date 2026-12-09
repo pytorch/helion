@@ -76,6 +76,7 @@ from .chunk_lanes import reads_name
 from .cute_epilogue import _ZERO_ARG_TARGETS
 from .cute_epilogue import analyze_tcgen05_aux_only_store_chain
 from .cute_epilogue import analyze_tcgen05_unary_epilogue_chain
+from .cute_epilogue import store_tile_index_nodes
 from .cute_fx_walk import build_inner_outputs_index
 from .cute_fx_walk import reach_matmul_anchors
 from .cute_fx_walk import reach_tcgen05_matmul_anchors
@@ -3856,7 +3857,12 @@ def _try_splice_tcgen05_unary_epilogue(
     if not isinstance(tensor, torch.Tensor):
         return None
     analyzed = analyze_tcgen05_unary_epilogue_chain(
-        state, value_node, output_global_shape=tuple(tensor.shape)
+        state,
+        value_node,
+        output_global_shape=tuple(tensor.shape),
+        store_index_nodes=(
+            store_tile_index_nodes(state.fx_node) if state.fx_node is not None else None
+        ),
     )
     if analyzed is None:
         return None

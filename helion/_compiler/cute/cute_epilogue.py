@@ -58,6 +58,7 @@ import torch
 
 from ...language import _tracing_ops
 from ...language import memory_ops
+from ...language import view_ops
 from ...language._gelu_tanh_approx import _gelu_erf
 from ...language._gelu_tanh_approx import _gelu_tanh_approx
 from ...language._gelu_tanh_approx import gelu_erf_epilogue_unary_step_template
@@ -1167,7 +1168,10 @@ def _column_broadcast_operand(
     (``b[tile_n].to(torch.float32)[:, None]``). Any other operand comes
     back unchanged with ``"{aux}"``, so callers check that it is a load."""
     column = _mask_base_from_broadcast(node, data_axis=0)
-    return None if column is None else _canonical_aux_load_operand(column)
+    if column is None:
+        return None
+    load, template, _ = _canonical_aux_load_operand(column)
+    return load, template
 
 
 def _rank1_column_vector_load(
@@ -1223,31 +1227,68 @@ def _rank1_column_vector_load(
     return load, template
 
 
-def _canonical_aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
-    """Return the underlying aux load plus its local-value template.
+def _unwrap_broadcast_aux_subscript(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, int | None]:
+    """Unwrap a rank-3 singleton-axis broadcast subscript around an aux operand.
+
+    Recognizes ``x[None, :, :]`` (insert axis 0: batch-broadcast of a 2-D
+    exact mask ``mask[tile_m, tile_n]``) and ``x[:, None, :]`` (insert axis 1:
+    row-broadcast of a per-batch row vector ``alibi[tile_l, 0, tile_n]``).
+    Every other subscript (colvec ``[:, None]`` / ``[:, :, None]``, non-full
+    slices, gathers) stays unstripped so the caller rejects it.
+    """
+    if (
+        node.op == "call_function"
+        and node.target is view_ops.subscript
+        and not node.kwargs
+        and len(node.args) == 2
+        and isinstance(node.args[0], torch.fx.Node)
+        and isinstance(node.args[1], (list, tuple))
+        and len(node.args[1]) == 3
+    ):
+        inner = node.args[0]
+        inner_val = inner.meta.get("val")
+        sub = node.args[1]
+        full = slice(None, None, None)
+        if isinstance(inner_val, torch.Tensor) and inner_val.ndim == 2:
+            if sub[0] is None and sub[1] == full and sub[2] == full:
+                return inner, 0
+            if sub[0] == full and sub[1] is None and sub[2] == full:
+                return inner, 1
+    return node, None
+
+
+def _canonical_aux_load_operand(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, str, int | None]:
+    """Return ``(load_node, aux_template, broadcast_insert_axis)``.
 
     Preserve the existing raw-load/fp32-load source and hoisting fast paths.
     Other supported conversions are explicit nodes in the auxiliary tree.
     """
-    if _is_helion_load_node(node):
-        return node, "{aux}"
+    unwrapped, insert_axis = _unwrap_broadcast_aux_subscript(node)
+    if _is_helion_load_node(unwrapped):
+        return unwrapped, "{aux}", insert_axis
     if (
-        node.op == "call_function"
-        and node.target is torch.ops.prims.convert_element_type.default
-        and not node.kwargs
-        and len(node.args) == 2
-        and node.args[1] is torch.float32
-        and isinstance(node.args[0], torch.fx.Node)
-        and _auxiliary_cast_operand(node) is not None
+        unwrapped.op == "call_function"
+        and unwrapped.target is torch.ops.prims.convert_element_type.default
+        and not unwrapped.kwargs
+        and len(unwrapped.args) == 2
+        and unwrapped.args[1] is torch.float32
+        and isinstance(unwrapped.args[0], torch.fx.Node)
+        and _auxiliary_cast_operand(unwrapped) is not None
     ):
-        inner = node.args[0]
+        inner = unwrapped.args[0]
         if _is_helion_load_node(inner):
-            return inner, _F32_CAST_AUX_TEMPLATE
-    return node, "{aux}"
+            return inner, _F32_CAST_AUX_TEMPLATE, insert_axis
+    return node, "{aux}", None
 
 
-def _aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
-    """Return ``(load_node, aux_template)`` for accepted aux operands.
+def _aux_load_operand(
+    node: torch.fx.Node,
+) -> tuple[torch.fx.Node, str, int | None]:
+    """Return ``(load_node, aux_template, broadcast_insert_axis)`` for accepted aux operands.
 
     ``aux_template`` is a ``{aux}``-keyed expression applied to the loaded
     per-thread aux local before the outer binary op. This covers wrapped
@@ -1255,13 +1296,13 @@ def _aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
     without broadening the general chain model to arbitrary non-scalar binary
     reuse.
     """
-    load_node, aux_template = _canonical_aux_load_operand(node)
+    load_node, aux_template, insert_axis = _canonical_aux_load_operand(node)
     if load_node is not node:
-        return load_node, aux_template
+        return load_node, aux_template, insert_axis
     if node.op != "call_function" or node.target is not torch.ops.aten.mul.Tensor:
-        return node, "{aux}"
+        return node, "{aux}", None
     if node.kwargs or len(node.args) < 2:
-        return node, "{aux}"
+        return node, "{aux}", None
     lhs, rhs = _binary_operands(node)
     if isinstance(lhs, torch.fx.Node):
         scalar = _extract_scalar(rhs)
@@ -1270,21 +1311,25 @@ def _aux_load_operand(node: torch.fx.Node) -> tuple[torch.fx.Node, str]:
         scalar = _extract_scalar(lhs)
         inner = rhs
     else:
-        return node, "{aux}"
+        return node, "{aux}", None
     if scalar is None:
-        return node, "{aux}"
-    load_node, inner_template = _canonical_aux_load_operand(inner)
+        return node, "{aux}", None
+    load_node, inner_template, insert_axis = _canonical_aux_load_operand(inner)
     if load_node is inner and not _is_helion_load_node(load_node):
-        return node, "{aux}"
+        return node, "{aux}", None
     if len(inner.users) > 1 or len(load_node.users) > 1:
         # The load's other uses (GELU backward reads ``x`` bare and as
         # ``x * 0.5``) read the same leaf: one load, the scale a separate step.
-        return node, "{aux}"
+        return node, "{aux}", None
     load_dtype = _node_tensor_dtype(load_node)
     if load_dtype is None or not load_dtype.is_floating_point:
-        return node, "{aux}"
-    return load_node, _round_epilogue_expression(
-        f"(({inner_template}) * {scalar!r})", _node_tensor_dtype(node)
+        return node, "{aux}", None
+    return (
+        load_node,
+        _round_epilogue_expression(
+            f"(({inner_template}) * {scalar!r})", _node_tensor_dtype(node)
+        ),
+        insert_axis,
     )
 
 
@@ -1312,7 +1357,7 @@ def _is_auxiliary_tensor_expr_node(node: torch.fx.Node, depth: int = 0) -> bool:
         return False
     if _runtime_scalar(node) is not None:
         return True
-    load_node, _ = _aux_load_operand(node)
+    load_node, _, _ = _aux_load_operand(node)
     if _is_helion_load_node(load_node):
         return True
     # a rank-1 column vector (``_rank1_column_vector_load``), so the carrier
@@ -2852,12 +2897,13 @@ def _classify_auxiliary_tensor_expr_node(
         return _AuxiliaryTensorLoadExpr(
             load_node=colvec_load, broadcast_axis=2, template=colvec_template
         )
-    load_node, aux_template = _aux_load_operand(node)
+    load_node, aux_template, broadcast_insert_axis = _aux_load_operand(node)
     kind = aux_tensor_load_kind(
         load_node,
         carrier_tile_shape=carrier_tile_shape,
         carrier_tile_index_nodes=carrier_tile_index_nodes,
         carrier_global_shape=carrier_global_shape,
+        broadcast_insert_axis=broadcast_insert_axis,
     )
     if kind == ("scalar", None):
         # Rank-0 aux (``scale[()]``) is one tile-uniform device scalar. Only
@@ -3359,6 +3405,7 @@ def analyze_tcgen05_unary_epilogue_chain(
     value_node: torch.fx.Node,
     *,
     output_global_shape: tuple[object, ...] | None = None,
+    store_index_nodes: tuple[torch.fx.Node, ...] | None = None,
     target_fx_nodes: set[torch.fx.Node] | None = None,
     inner_outputs_by_graph_id: dict[int, tuple[torch.fx.Node | None, ...]]
     | None = None,
@@ -3476,6 +3523,23 @@ def analyze_tcgen05_unary_epilogue_chain(
         target_fx_nodes=target_fx_nodes,
         inner_outputs_by_graph_id=inner_outputs_by_graph_id,
     )
+    if (
+        carrier_tile_shape is not None
+        and len(carrier_tile_shape) == 2
+        and carrier_tile_index_nodes is not None
+        and len(carrier_tile_index_nodes) == 2
+        and output_global_shape is not None
+        and len(output_global_shape) == 3
+        and store_index_nodes is not None
+        and len(store_index_nodes) == 3
+        and store_index_nodes[1:] == carrier_tile_index_nodes
+    ):
+        # Slice-tiled rank-3 output store (e.g. ``out[tile_l.begin, tile_m, tile_n]``):
+        # keep the 2-D carrier tile shape while passing the leading scalar index
+        # node at position 0 so ``aux_tensor_load_kind`` validates both shared
+        # 1-D biases (``b[tile_n]``) and per-batch rowvec biases
+        # (``b3[tile_l.begin, tile_n]``).
+        carrier_tile_index_nodes = store_index_nodes
 
     steps: list[_AuxiliaryTensorExprStep] = []
     # When a trailing float cast converted a bool, integer, or FP8 TensorSSA to

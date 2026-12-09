@@ -114,11 +114,11 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     chain (exact-shape tiles, broadcast rows; FP8 columns): register-resident
     SIMT loads under ``post_acc_wait`` that offer the aux-placement seeds.
     ``exact_aux_itemsizes`` holds the element size of each exact-shape rank-2
-    auxiliary operand: the staged aux load modes (``tcgen05_aux_load_mode`` in
-    ``TCGEN05_AUX_LOAD_MODES_STAGED``) keep one ``tcgen05_aux_stages``-deep
+    or rank-3 auxiliary operand: the staged aux load modes (``tcgen05_aux_load_mode``
+    in ``TCGEN05_AUX_LOAD_MODES_STAGED``) keep one ``tcgen05_aux_stages``-deep
     ring of epilogue subtiles per operand in its own dtype, which the AB ring
     must leave room for; ``ring_aux_itemsizes`` lists the operands those rings
-    carry (``stages_through_smem_ring``: a boolean mask stays on the direct
+    carry (``stages_through_epi_tma_ring``: a boolean mask stays on the direct
     read, which the register mechanisms still prefetch and hoist).
     ``epilogue_transcendental_ops`` counts the distinct transcendental unary
     ops the chain applies (``Tcgen05UnaryEpilogueChain.transcendental_op_count``).
@@ -258,7 +258,8 @@ def analyze_pipeline_smem_facts(
     it was measured with, which these facts would deepen).
     """
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
-    from .aux_tensor import stages_through_smem_ring
+    from .aux_tensor import batched_rowvec_stride_aligned
+    from .aux_tensor import stages_through_epi_tma_ring
     from .cute_epilogue import hoistable_rowvec_exclusive_leaves
     from .cute_epilogue import hoistable_rowvec_subexprs
     from .cute_epilogue import tcgen05_rowvec_aux_row
@@ -269,11 +270,17 @@ def analyze_pipeline_smem_facts(
 
     operands = candidate.operands
     rank = 3 if operands.has_leading_passthrough else 2
+    allowed_operand_ranks = (2, 3) if operands.has_leading_passthrough else (2,)
     if (
         capacity_bytes <= 0
         or (operands.has_leading_passthrough and not allow_leading_passthrough)
-        or operands.lhs.source_fake.ndim != rank
-        or operands.rhs.source_fake.ndim != rank
+        or operands.lhs.source_fake.ndim not in allowed_operand_ranks
+        or operands.rhs.source_fake.ndim not in allowed_operand_ranks
+        or (
+            operands.has_leading_passthrough
+            and operands.lhs.source_fake.ndim != 3
+            and operands.rhs.source_fake.ndim != 3
+        )
         or operands.lhs.source_fake.dtype
         not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
         or operands.rhs.source_fake.dtype != operands.lhs.source_fake.dtype
@@ -355,19 +362,42 @@ def analyze_pipeline_smem_facts(
             continue
         source = leaf.load_node.args[0]
         tensor = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+        is_batched_rowvec = (
+            isinstance(tensor, torch.Tensor)
+            and leaf.broadcast_axis == 1
+            and operands.has_leading_passthrough
+            and tensor.ndim in (2, 3)
+        )
+        # Per-batch rowvec auxiliaries (``b3[tile_h.begin, tile_d]`` of shape
+        # ``(H, D)`` or ``alibi[tile_l, 0, tile_n]`` of shape ``(L, 1, N)``)
+        # carry a batch stride on dim 0; those satisfying
+        # ``batched_rowvec_stride_aligned`` stage their sliced 1-D row in SMEM
+        # under ``pre_acc_wait``, while unaligned rows stay unstaged
+        # (``stageable=False``).
+        if isinstance(tensor, torch.Tensor):
+            stride_pairs = (
+                tuple(zip(tensor.shape[1:], tensor.stride()[1:], strict=True))
+                if is_batched_rowvec
+                else tuple(zip(tensor.shape, tensor.stride(), strict=True))
+            )
+        else:
+            stride_pairs = ()
         if (
             not allow_broadcasts
             or leaf.broadcast_axis not in axes
             or not isinstance(tensor, torch.Tensor)
             or tensor.dtype not in dtypes
             or any(
-                extent != 1 and stride not in (0, 1)
-                for extent, stride in zip(tensor.shape, tensor.stride(), strict=True)
+                extent != 1 and stride not in (0, 1) for extent, stride in stride_pairs
             )
         ):
             return None
         if leaf.broadcast_axis == 1:
             row = tcgen05_rowvec_aux_row(chain, leaf, tensor.dtype.itemsize)
+            if is_batched_rowvec and not batched_rowvec_stride_aligned(tensor):
+                row = Tcgen05RowvecAuxRow(
+                    itemsize=row.itemsize, promoted=False, stageable=False
+                )
             rows.append(row)
             if leaf not in hoisted_exclusive:
                 hoisted_remaining_rows.append(row)
@@ -431,10 +461,10 @@ def analyze_pipeline_smem_facts(
         if (
             leaf.broadcast_axis is None
             and isinstance(tensor, torch.Tensor)
-            and tensor.ndim == 2
+            and tensor.ndim in (2, 3)
         ):
             exact_aux_itemsizes.append(tensor.dtype.itemsize)
-            if stages_through_smem_ring(leaf.broadcast_axis, tensor):
+            if stages_through_epi_tma_ring(leaf.broadcast_axis, tensor):
                 ring_aux_itemsizes.append(tensor.dtype.itemsize)
     return Tcgen05PipelineSmemFacts(
         operands.lhs.source_fake.dtype.itemsize,

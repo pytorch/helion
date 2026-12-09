@@ -1596,7 +1596,7 @@ def _normalize_warp_mma_family(
             )
         config[WARP_MMA_FAMILY_KEY] = MATMUL_FAMILY_WARP_MMA
         family = MATMUL_FAMILY_WARP_MMA
-    view = facts._matmul_config_view(state, config)
+    view = facts._matmul_config_view(state, config, writable=True)
     if family == MATMUL_FAMILY_WARP_MMA:
         problem = facts._warp_mma_problem(state)
         if problem is None or view is None:
@@ -2161,7 +2161,7 @@ def _project_one_cta_sample_onto_batched_pair128(
     0.978 / 0.962 of cuBLAS. The AB ring is refitted beside the C ring
     (``_validate_direct_entry_ab_stage_envelope``)."""
     config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "two"
-    view = facts._matmul_config_view(state, config)
+    view = facts._matmul_config_view(state, config, writable=True)
     extents = state.matmul_compile_time_static_extents
     if view is None or extents is None:
         return
@@ -2304,9 +2304,9 @@ def plain_pair128_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
         return ()
     m, n, _k = cast("tuple[int, int, int]", extents)
     bm_fragment, bn_fragment, _bk_fragment = fragments
-    if bm_fragment.low > 128 or -(-m // 256) * -(-n // 256) >= (
-        state.device_sm_count // 2
-    ):
+    if not (bm_fragment.low <= 128 <= bm_fragment.high) or -(-m // 256) * -(
+        -n // 256
+    ) >= (state.device_sm_count // 2):
         # Enough 256-row pairs to put one CTA on every SM: the plain seed
         # and the 256x256 projection cover it.
         return ()
@@ -2423,7 +2423,7 @@ def _project_pair128_search_config(
     widths = plain_pair128_widths(state)
     if not widths:
         return False
-    view = facts._matmul_config_view(state, config)
+    view = facts._matmul_config_view(state, config, writable=True)
     if view is None:
         return False
     block_sizes, m_index, n_index, k_index = view
@@ -3366,7 +3366,7 @@ def _fix_cluster_m2_search_config(
         # measured by the search.
         config.pop("epilogue_subtile", None)
         return
-    config_view = facts._matmul_config_view(state, config)
+    config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
         config["tcgen05_cluster_m"] = 1
         return
@@ -3955,7 +3955,7 @@ def _fix_grouped_worklist_search_config(
         or source_m_tile not in TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CHOICES
     ):
         return
-    config_view = facts._matmul_config_view(state, config)
+    config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
         return
     block_sizes, m_index, n_index, k_index = config_view
@@ -5243,7 +5243,7 @@ def _normalize_dense_aligned_n(
         # (a 64-row M).
         _fix_one_cta_aligned_n(state, config, width)
     elif fix_invalid:
-        view = facts._matmul_config_view(state, config)
+        view = facts._matmul_config_view(state, config, writable=True)
         block_ms = (
             facts._swapped_dense_aligned_n_block_ms(state)
             if swapped
@@ -5547,7 +5547,7 @@ def _fix_one_cta_aligned_n(
     pinned schedule and a persistent pid type; the AB depth is clamped by
     the caller."""
     dense = state.dense_gemm_facts
-    view = facts._matmul_config_view(state, config)
+    view = facts._matmul_config_view(state, config, writable=True)
     block_m = facts._one_cta_aligned_n_block_m(state)
     bounds = facts._dense_aligned_n_bounds(state)
     if view is not None and block_m is not None and dense is not None and bounds:
@@ -6148,12 +6148,13 @@ def _fix_c_stages_search_config(
         and _is_validated_clc_persistence_search_candidate(state, config)
         and smem.batched_clc_c_ring_priced(state, bk=bk)
     ):
-        # A batched CLC candidate of the plain family (whole pair tiles, no
-        # aux operand) whose C subtile the arena model prices
+        # A batched CLC candidate (plain or ``c_input_warps=0`` aux over whole
+        # pair tiles) whose C subtile the arena model prices
         # (``smem.batched_clc_c_ring_priced``: a row-major output over whole
         # K tiles) keeps its four-deep C ring wherever the arena holds it
-        # beside the AB ring and the four-record mailbox
-        # (``seeds._batched_clc_seed_config``). ``c_stages_fits`` charges
+        # beside the AB ring, any staged aux/row rings, and the four-record
+        # mailbox (``seeds._batched_clc_seed_config``,
+        # ``seeds._batched_aux_clc_seed_configs``). ``c_stages_fits`` charges
         # the C ring against the AB-gate budget, which already holds back
         # room for it, and would drop the ring the CLC schedule needs: the
         # 256x256 pair at six 32 KiB AB stages renders
@@ -6176,7 +6177,9 @@ def _fix_c_stages_search_config(
             cluster_m=cluster_m,
             ab_stages=ab_stages,
             c_stages=TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES,
-            stage_rows=False,
+            stage_rows=smem._store_lowering_stages_rows(config),
+            aux_load_mode=aux_load_mode_knob(config),
+            aux_stages=aux_stages_knob(config),
             sched_stage_count=TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT,
         ):
             config["tcgen05_c_stages"] = 2
@@ -6377,7 +6380,8 @@ def aux_fragment_hoist_admissible(
 
     The hoist reads an exact-shape auxiliary tile into registers before
     the accumulator wait, so it needs such an operand
-    (``exact_shape_aux_kernel_detected``: rank-2, the output's shape),
+    (``exact_shape_aux_kernel_detected``: exact output shape or
+    batch-broadcast trailing matrix),
     the ``pre_acc_wait`` placement, the SIMT aux load path and
     the normal TMA-store epilogue, and a per-thread fragment within
     ``TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD`` (a CTA pair's
@@ -7646,13 +7650,27 @@ def _aux_producer_config_fits(
     )
 
 
+def _is_batched_clc_tma_candidate(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    return (
+        surface._batched_aux_tma_search_enabled(state)
+        and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+    )
+
+
 def _fix_aux_tma_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
     if config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY) != TCGEN05_AUX_LOAD_MODE_TMA:
         return
-    if not surface._aux_tma_search_enabled(state):
+    if not surface._aux_tma_search_enabled(state) or (
+        state.matmul_has_leading_passthrough
+        and not _is_batched_clc_tma_candidate(state, config)
+    ):
         config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
+        _reset_epi_tma_aux_stages(state, config)
         return
     # Aux-TMA is kept when the projected cluster_m=2 candidate matches either
     # the validated edge+K-tail shape or the validated full-tile shape
@@ -7661,12 +7679,14 @@ def _fix_aux_tma_search_config(
     # producer warp requires.
     if not _is_with_scheduler_c_input_config(config):
         config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
+        _reset_epi_tma_aux_stages(state, config)
         return
     if not (
         _is_validated_cluster_m2_edge_search_candidate(state, config)
         or _is_validated_cluster_m2_full_tile_search_candidate(state, config)
     ):
         config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
+        _reset_epi_tma_aux_stages(state, config)
 
 
 def _fix_aux_tma_full_tile_search_config(
@@ -7804,7 +7824,7 @@ def _aux_producer_rings_modeled(state: CuteTcgen05Config) -> bool:
     return (
         state.ab_stages_three_search_constraints is not None
         and rowvec_facts is not None
-        and bool(rowvec_facts.ring_aux_itemsizes)
+        and bool(rowvec_facts.producer_ring_aux_itemsizes)
     )
 
 
@@ -7837,7 +7857,7 @@ def _is_clc_aux_tma_config(state: CuteTcgen05Config, config: dict[str, object]) 
 def _is_clc_aux_tma_narrow_n_request(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> bool:
-    view = facts._matmul_config_view(state, config)
+    view = facts._matmul_config_view(state, config, writable=True)
     if view is None:
         return False
     block_sizes, m_index, n_index, k_index = view
@@ -8031,12 +8051,9 @@ def _is_validated_clc_persistence_search_candidate(
 ) -> bool:
     if not surface._clc_persistence_search_enabled(state):
         return False
-    if (
-        surface._plain_clc_persistence_search_enabled(state)
-        and config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) == 0
-    ):
-        # Plain (no-aux) families: scheduler warp only, no C-input warp
-        # (there is no source-C / aux producer to feed). Accept the
+    if surface._plain_clc_persistence_search_enabled(state):
+        # Plain / batched-aux families: scheduler warp only, with c_input_warps=0
+        # unless short-K batched producer-warp ``tma`` aux is active. Accept the
         # full-tile candidate shape or the edge family's projected
         # cluster_m=2 shape (bm/bn are forced to the 256x256 tile and bk
         # to a valid edge bk by _fix_cluster_m2_search_config).
@@ -8056,11 +8073,18 @@ def _is_validated_clc_persistence_search_candidate(
             (1,) if state.matmul_has_leading_passthrough else (1, 2)
         ):
             return False
+        c_in = config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0)
+        allow_batched_tma_c_in = (
+            c_in == 1
+            and surface._batched_aux_tma_search_enabled(state)
+            and config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+            == TCGEN05_AUX_LOAD_MODE_TMA
+        )
         if (
             config.get(TCGEN05_STRATEGY_CONFIG_KEY)
             != Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
             or config.get(TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY) != 1
-            or config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) != 0
+            or (c_in != 0 and not allow_batched_tma_c_in)
         ):
             return False
         if state.config_spec.supports_config_key("indexing"):
@@ -8411,7 +8435,7 @@ def _fix_cp_async_a_search_config(
     pass left A in place), a kernel ~18x slower."""
     if not state.cp_async_a_provable or cp_async_a_config_ok(state, config):
         return
-    view = facts._matmul_config_view(state, config)
+    view = facts._matmul_config_view(state, config, writable=True)
     if view is None:
         return
     blocks, m_index, _n_index, k_index = view
@@ -8593,7 +8617,7 @@ def _fix_cluster_m1_persistent_search_config(
         and config.get(WORKSPACE_KEY) is not True
     ):
         return
-    config_view = facts._matmul_config_view(state, config)
+    config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
         return
     block_sizes, m_index, n_index, k_index = config_view
@@ -8745,7 +8769,7 @@ def _fix_cluster_m1_flat_block_m_search_config(
         and config.get(WORKSPACE_KEY) is not True
     ):
         return
-    view = facts._matmul_config_view(state, config)
+    view = facts._matmul_config_view(state, config, writable=True)
     if view is None:
         return
     block_sizes, m_index, _n_index, _k_index = view
@@ -8852,19 +8876,17 @@ def epi_tma_refusal(
     of the config's blocks (an aligned-N width's clipped last N tile over
     whole carrier tiles included), the default-layout normal TMA-store
     epilogue, no producer warp, the CtaGroup.TWO pair for a clustered
-    config (not its ``bm=128`` tile), a rank-2 row-major output and the
-    plain K loop.
+    config (not its ``bm=128`` tile), a row-major output (rank-2 or batched
+    rank-3) and the plain K loop.
     On a materialized chain the ring renders on every GEMM launch with an
     operand it carries (``chain_launches``), each judged as
     ``region_launch_config`` projects it; its AB ring is priced beside
     the aux rings by the region budgets.
     """
     if not state.exact_shape_aux_kernel_detected:
-        return "requires an exact-shape rank-2 auxiliary operand in the epilogue chain"
+        return "requires an exact-shape auxiliary operand in the epilogue chain"
     if not state.exact_aux_tma_provable:
         return TCGEN05_AUX_TMA_ILLEGAL_TENSOR_REASON
-    if state.matmul_has_leading_passthrough:
-        return "requires a rank-2 matmul"
     if region is None and state.materialized_matmul_block_ids:
         # The ring renders on the launches with an operand it carries; a
         # mask-only launch takes the register reads
@@ -8882,7 +8904,7 @@ def epi_tma_refusal(
     # (``chain_launches(ring_only=True)`` above).
     if region is None and facts.exact_aux_mask_only(state):
         # A boolean mask stays on the direct read
-        # (``stages_through_smem_ring``): codegen finds nothing to stage.
+        # (``stages_through_epi_tma_ring``): codegen finds nothing to stage.
         return (
             "requires an exact-shape operand the ring carries (a boolean "
             "mask stays on the direct read)"
@@ -9006,6 +9028,7 @@ def _normalize_epi_tma(
         # staged aux reads are the epilogue-issued ring.
         if fix_invalid:
             config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
+            _reset_epi_tma_aux_stages(state, config)
             return
         raise InvalidConfig(
             f"{TCGEN05_AUX_LOAD_MODE_CONFIG_KEY}={TCGEN05_AUX_LOAD_MODE_TMA!r} "
@@ -9020,6 +9043,7 @@ def _normalize_epi_tma(
         # nothing, which codegen refuses.
         if fix_invalid:
             config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
+            _reset_epi_tma_aux_stages(state, config)
             return
         raise InvalidConfig(
             f"{TCGEN05_AUX_LOAD_MODE_CONFIG_KEY}={TCGEN05_AUX_LOAD_MODE_TMA!r} "
@@ -9071,11 +9095,10 @@ def _producer_aux_stage_count(state: CuteTcgen05Config) -> int:
 def _reset_epi_tma_aux_stages(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
-    """Repair an epilogue-issued ring's depth past the producer ring's
-    choices once a repair moves the config off ``epi_tma``: the depth
-    check ran while the mode was still ``epi_tma``, so the deeper count
-    would otherwise survive this pass and be refused by the next (a
-    search neighbour of the four-stage ``epi_tma`` default)."""
+    """Repair an auxiliary ring's depth past ``TCGEN05_AUX_STAGE_COUNT_CHOICES``
+    once a repair moves the config off ``epi_tma`` or short-K batched CLC
+    ``tma``: the depth check ran while that mode was still active, so the
+    deeper count would otherwise survive this pass and be refused by the next."""
     if config.get(TCGEN05_AUX_STAGES_CONFIG_KEY) not in (
         None,
         *TCGEN05_AUX_STAGE_COUNT_CHOICES,
@@ -9139,6 +9162,10 @@ def _normalize_aux_producer_ab_stages(
     )
     if not (
         state.exact_shape_aux_kernel_detected
+        and (
+            state.rowvec_aux_facts is None
+            or bool(state.rowvec_aux_facts.producer_ring_aux_itemsizes)
+        )
         # a mask-only kernel's producer stages nothing (codegen counts the
         # ring descriptors, and a mask has none): any AB depth renders
         and not facts.exact_aux_mask_only(state)
@@ -9807,27 +9834,86 @@ def normalize_pre_pid_type(
         TCGEN05_AUX_STAGE_COUNT_VALIDATION_CHOICES,
         fix_invalid=fix_invalid,
     )
-    # Only the epilogue-issued ring prices the deeper stage counts; the
-    # producer-warp ring keeps its validated depths.
+    # ``epi_tma`` and short-K batched CLC producer-warp ``tma`` rings may use
+    # deeper aux stage counts when SMEM fits; all other modes keep the default
+    # choices.
     aux_stages = config.get(TCGEN05_AUX_STAGES_CONFIG_KEY)
+    aux_mode = config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+    allow_batched_tma_deep = aux_mode == TCGEN05_AUX_LOAD_MODE_TMA and (
+        _is_batched_clc_tma_candidate(state, config)
+    )
     if (
         type(aux_stages) is int
         and aux_stages not in TCGEN05_AUX_STAGE_COUNT_CHOICES
-        and config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
-        != TCGEN05_AUX_LOAD_MODE_EPI_TMA
+        and aux_mode != TCGEN05_AUX_LOAD_MODE_EPI_TMA
+        and not allow_batched_tma_deep
     ):
         if fix_invalid:
             # Only the edge family searches the producer ring's depths;
             # elsewhere it keeps the default (a search move off a promoted
-            # ``epi_tma`` default's four stages).
+            # ``epi_tma`` or short-K batched CLC ``tma`` four-stage depth).
             config[TCGEN05_AUX_STAGES_CONFIG_KEY] = _producer_aux_stage_count(state)
         else:
             raise InvalidConfig(
                 f"{TCGEN05_AUX_STAGES_CONFIG_KEY}={aux_stages} is only "
                 f"available with {TCGEN05_AUX_LOAD_MODE_CONFIG_KEY}="
-                f"{TCGEN05_AUX_LOAD_MODE_EPI_TMA!r}; the producer-warp ring "
-                f"takes {TCGEN05_AUX_STAGE_COUNT_CHOICES!r}"
+                f"{TCGEN05_AUX_LOAD_MODE_EPI_TMA!r} or short-K batched CLC "
+                f"{TCGEN05_AUX_LOAD_MODE_TMA!r}; other modes "
+                f"take {TCGEN05_AUX_STAGE_COUNT_CHOICES!r}"
             )
+    if (
+        type(aux_stages) is int
+        and aux_stages not in TCGEN05_AUX_STAGE_COUNT_CHOICES
+        and allow_batched_tma_deep
+    ):
+        view = facts._matmul_config_view(state, config)
+        if view is not None:
+            blocks, mi, ni, ki = view
+            bm_v, bn_v, bk_v = blocks[mi], blocks[ni], blocks[ki]
+            cm_v = config.get("tcgen05_cluster_m", 1)
+            ab_v = config.get("tcgen05_ab_stages", 2)
+            cs_v = config.get("tcgen05_c_stages", 2)
+            sched_raw = config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
+            sched_v = sched_raw if type(sched_raw) is int and sched_raw > 0 else 1
+            is_direct_store = (
+                config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+                == TCGEN05_C_STORE_MODE_DIRECT
+            )
+            priced_c_stages = 0 if is_direct_store else cast("int", cs_v)
+            if (
+                all(
+                    type(v) is int and v > 0
+                    for v in (bm_v, bn_v, bk_v, cm_v, ab_v, cs_v)
+                )
+                and cm_v in (1, 2)
+                and not smem.default_layout_smem_fits(
+                    state,
+                    bm=cast("int", bm_v),
+                    bn=cast("int", bn_v),
+                    bk=cast("int", bk_v),
+                    cluster_m=cast("int", cm_v),
+                    ab_stages=cast("int", ab_v),
+                    c_stages=priced_c_stages,
+                    stage_rows=smem._store_lowering_stages_rows(config),
+                    epi_warps=epi_warps_knob(config),
+                    acc_stages=acc_stages_knob(config),
+                    aux_load_mode=TCGEN05_AUX_LOAD_MODE_TMA,
+                    aux_stages=aux_stages,
+                    epi_subtile_n=epi_subtile_n_knob(config),
+                    epi_warp_groups=epi_warp_groups_knob(config),
+                    sched_stage_count=sched_v,
+                )
+            ):
+                if fix_invalid:
+                    config[TCGEN05_AUX_STAGES_CONFIG_KEY] = _producer_aux_stage_count(
+                        state
+                    )
+                else:
+                    raise InvalidConfig(
+                        f"{TCGEN05_AUX_STAGES_CONFIG_KEY}={aux_stages} with "
+                        f"{TCGEN05_AUX_LOAD_MODE_CONFIG_KEY}={TCGEN05_AUX_LOAD_MODE_TMA!r} "
+                        "exceeds per-CTA shared memory"
+                    )
     _normalize_epi_tma(state, config, fix_invalid=fix_invalid)
     _validate_int_enum_config(
         state,

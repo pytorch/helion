@@ -676,6 +676,15 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         )
 
     @property
+    def epi_tma_aux_tensor_descriptors(self) -> tuple[Tcgen05AuxTensorDescriptor, ...]:
+        """Aux descriptors staged by the epilogue-issued ``epi_tma`` ring
+        (``Tcgen05AuxTensorDescriptor.stages_through_epi_tma_ring``):
+        exact-shape rank-2 or rank-3 non-bool operands."""
+        return tuple(
+            d for d in self.aux_tensor_descriptors if d.stages_through_epi_tma_ring
+        )
+
+    @property
     def is_clc_persistent(self) -> bool:
         # Lazy import keeps this CuTe state module out of strategy import cycles
         # and compares against the enum value, so an enum rename does not leave a
@@ -811,9 +820,12 @@ class Tcgen05EpiRowPrefetch:
 class Tcgen05EpiAuxLookahead:
     """The next tile's partition of the epilogue-issued aux ring.
 
-    ``program_id``'s static role-local while renders, at the top of every
-    iteration and on a lookahead copy of the role's tile scheduler one step
-    ahead, ``valid = <the next work tile is a logical tile>`` and
+    ``scheduler_pids`` renders this at the top of each iteration — from a
+    lookahead copy of the tile scheduler one step ahead on the static
+    role-local walk, or by peeking the next scheduler-mailbox entry after
+    releasing the current tile on the scheduler-warp and CLC role-local walks
+    (``_build_role_local_while_with_scheduler``) — setting
+    ``valid = <the next work tile is a logical tile>`` and emitting
     ``bind(translate)``: the next tile's TMA partitions of the staged
     operands, ``translate`` mapping each of ``coordinates`` (the store
     lowering's expressions over the current tile's coordinates) onto the next

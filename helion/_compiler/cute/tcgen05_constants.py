@@ -1716,6 +1716,10 @@ class Tcgen05RowvecAuxRow(NamedTuple):
     # (``store_epilogue`` ``rowvec_stage_promotes_to_f32``): a 16-bit row that
     # the epilogue chain always reads as FP32.
     promoted: bool
+    # Whether the store lowering can stage this row in SMEM (False for
+    # per-batch rows whose trailing N axis is non-contiguous or whose leading
+    # batch stride is not statically 16-byte aligned).
+    stageable: bool = True
 
 
 class Tcgen05RowvecAuxFacts(NamedTuple):
@@ -1734,14 +1738,14 @@ class Tcgen05RowvecAuxFacts(NamedTuple):
     output_itemsize: int
     rows: tuple[Tcgen05RowvecAuxRow, ...]
     output_count: int = 1
-    # Element sizes of the exact-shape rank-2 auxiliary operands on the store
-    # that reads the most bytes of them (whose presence keeps the plan's
-    # with-source epilogue subtile).
+    # Element sizes of the exact-shape rank-2 or rank-3 auxiliary operands on
+    # the store that reads the most bytes of them (whose presence keeps the
+    # plan's with-source epilogue subtile).
     exact_aux_itemsizes: tuple[int, ...] = ()
-    # Those the staged aux load modes carry (``stages_through_smem_ring``: not
-    # a boolean mask), on the store that stages the most bytes: one
-    # ``tcgen05_aux_stages``-deep ring of epilogue subtiles per operand, in
-    # its own dtype.
+    # Those the epilogue-issued ``epi_tma`` ring carries
+    # (``stages_through_epi_tma_ring``: rank-2 or rank-3, not a boolean mask),
+    # on the store that stages the most bytes: one ``tcgen05_aux_stages``-deep
+    # ring of epilogue subtiles per operand, in its own dtype.
     ring_aux_itemsizes: tuple[int, ...] = ()
     # Pure 1D row-vector subexpressions cooperatively evaluated once per column
     # into CTA-shared FP32 SMEM (``tcgen05.rowvec_hoist``), regardless of
@@ -1756,6 +1760,9 @@ class Tcgen05RowvecAuxFacts(NamedTuple):
     # ``cute_mma``'s ``tcgen05_multi_aux_subtile`` (128, 32) narrowing.
     multi_aux_operands: bool = False
     output_column_major: bool = False
+    # Those the producer-warp aux ring carries (``stages_through_smem_ring``:
+    # rank-2 only, not a boolean mask), priced by ``aux_producer_ring_smem``.
+    producer_ring_aux_itemsizes: tuple[int, ...] = ()
 
 
 def tcgen05_rowvec_stage_smem_bytes(
@@ -1772,6 +1779,8 @@ def tcgen05_rowvec_stage_smem_bytes(
     """
     total = 0
     for row in rows:
+        if not row.stageable:
+            continue
         if row.promoted and bn % 32 == 0:
             total += bn * 4
         elif row.itemsize == 4 and bn % 128 == 0 and bn >= 64:
@@ -1977,8 +1986,9 @@ TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY = "tcgen05_tvm_ffi_launch"
 # (``aux_stages_autotune_fragments`` in ``tcgen05_config/surface.py``)
 # searches the knob only for the ``_aux_tma_edge_search_enabled`` family so
 # other paths stay byte-identical at the default; elsewhere it only encodes a
-# compiler seed's other depth (search-only; the ``epi_tma`` default's
-# deeper ring). (Cycle 46 widened ``_aux_tma_search_enabled`` to also admit
+# compiler seed's other depth (search-only; the ``epi_tma`` default's or
+# short-K batched CLC ``tma`` seed's deeper ring).
+# (Cycle 46 widened ``_aux_tma_search_enabled`` to also admit
 # the full-tile cluster_m=2 family, but this stage-count knob remains scoped
 # to the edge gate because its choices were measured only on the T8/CLC
 # edge rows.)
