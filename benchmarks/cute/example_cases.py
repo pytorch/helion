@@ -154,6 +154,7 @@ CUSTOM = [
     "jagged_sum",
     "jagged_hstu_attn_2",
     "layer_norm",
+    "mla_attention",
     "rope",
     "segment_reduction",
     "low_mem_dropout",
@@ -858,6 +859,18 @@ def collect(module: str, shape_index: int) -> list[Case]:
                         bwd=mode,
                         rtol=1e-2,
                         atol=1e-2,
+                    )
+            elif module == "mla_attention":
+                t, n_heads = [(20, 2), (36, 4), (52, 8)][i]
+                q, k, v, _dh = m._make_mla_inputs(t=t, n_heads=n_heads)
+                description = f"mla_attention(t={t}, heads={n_heads})"
+                for causal in (False, True):
+                    record(
+                        m.mla_attention,
+                        m._oracle,
+                        (q, k, v, causal),
+                        rtol=2e-3,
+                        atol=2e-4,
                     )
             elif module == "rope":
                 batch, qh, kh, seq, d = [
