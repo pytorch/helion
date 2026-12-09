@@ -12029,13 +12029,32 @@ class TestCuteBackend(TestCase):
         expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
         torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
+    def test_flash_attention_fires_on_unscaled_qk(self) -> None:
+        q, k, v = (
+            torch.randn(2, 8, 256, 64, dtype=torch.float16, device=DEVICE)
+            for _ in range(3)
+        )
+        # Unscaled ``exp2(qk - m)`` now fires flash with ``qk_scale_log2 = 1.0``
+        # (equivalent to ``softmax(qk * ln(2))``).
+        code_unscaled, out_unscaled = code_and_output(
+            cute_dense_attention_unscaled_qk,
+            (q, k, v),
+            block_sizes=[1, 128, 128],
+        )
+        self.assertTrue(_flash_fired(code_unscaled))
+        expected_unscaled = torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, scale=math.log(2.0)
+        )
+        torch.testing.assert_close(
+            out_unscaled, expected_unscaled, atol=2e-2, rtol=2e-2
+        )
+
     def test_flash_attention_declines_noncanonical_score_dataflow(self) -> None:
         q, k, v = (
             torch.randn(2, 8, 256, 64, dtype=torch.float16, device=DEVICE)
             for _ in range(3)
         )
         for kernel in (
-            cute_dense_attention_unscaled_qk,
             cute_dense_attention_fp16_qk,
             cute_dense_attention_post_center_scale,
             cute_dense_attention_shifted_q,

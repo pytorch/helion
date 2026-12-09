@@ -9093,6 +9093,8 @@ def epi_tma_refusal(
     ``region_launch_config`` projects it; its AB ring is priced beside
     the aux rings by the region budgets.
     """
+    if state.member_count > 1:
+        return "requires a single-member matmul"
     if not state.exact_shape_aux_kernel_detected:
         return "requires an exact-shape auxiliary operand in the epilogue chain"
     if not state.exact_aux_tma_provable:
@@ -9741,6 +9743,8 @@ def _normalize_member_group(
         TCGEN05_STRATEGY_CONFIG_KEY: "role_local_monolithic",
         TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: "static_persistent",
         TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 0,
+        TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY: 0,
+        TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: "simt",
         "tcgen05_cluster_n": 1,
         TCGEN05_SPLIT_K_CONFIG_KEY: 1,
         TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 1,

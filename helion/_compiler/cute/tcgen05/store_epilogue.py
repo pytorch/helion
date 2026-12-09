@@ -1919,7 +1919,7 @@ def _codegen_cute_store_tcgen05_tile(
             rec.expr,
             aux_dtype_bits=rec.aux_dtype_bits,
             epi_warp_count=tcgen05_value.epi_warp_count,
-            bn=tcgen05_value.bn,
+            bn=tcgen05_value.bn if tcgen05_nm_store else tcgen05_source_bn,
             aux_extent=rec.aux_extent,
         )
 
@@ -1931,7 +1931,7 @@ def _codegen_cute_store_tcgen05_tile(
 
         return tcgen05_rowvec_stage_copy_shape(
             epi_warp_count=tcgen05_value.epi_warp_count,
-            bn=tcgen05_value.bn,
+            bn=tcgen05_value.bn if tcgen05_nm_store else tcgen05_source_bn,
             aux_extent=rec.aux_extent,
         )
 
@@ -1973,9 +1973,12 @@ def _codegen_cute_store_tcgen05_tile(
     # block_m=128 1-CTA and block_m=256 2-CTA, but 2 at epi_tile_m=64). An
     # M-major store of a 16-bit (or narrower) D uses the 16-row 16x256b atom
     # whose threads hold rows r, r+8, r+16, r+24 and therefore disables the
-    # single-row fast path.
+    # single-row fast path. Under ``transposed_output``, program colvecs vary
+    # along MMA N (multiple columns per thread even for fp32 D), so disable
+    # the scalar fast-path there too.
     tcgen05_colvec_fragment_single_m_row = (
         tcgen05_epi_tile_m >= _TCGEN05_TMEM_DATAPATH_M
+        and not tcgen05_value.transposed_output
         and not (tcgen05_value.output_column_major and tensor.dtype.itemsize < 4)
     )
     # Widen ``colvec_scalar_full`` beyond ``use_full_tile_bm256_broadcast_aux``
@@ -2208,11 +2211,19 @@ def _codegen_cute_store_tcgen05_tile(
         and tcgen05_value.use_tma_store_epilogue
         and aux_step_records
         and swapped_colvec_bias_rec is None
+        and not (
+            tcgen05_value.member_count > 1
+            and all(
+                rec.broadcast_axis in (0, 1, 2) and not rec.has_leading_passthrough
+                for rec in aux_step_records
+            )
+        )
     ):
         raise exc.BackendUnsupported(
             "cute",
-            "tcgen05_swap_ab=True with auxiliary epilogue operands requires a single "
-            "1-D rowvec bias on the swapped column-major TMA-store epilogue",
+            "tcgen05_swap_ab=True with auxiliary epilogue operands requires either "
+            "a single 1-D rowvec bias on the CtaGroup.TWO column-major TMA-store "
+            "epilogue or 1-D broadcast aux operands on swapped decode members",
         )
     swapped_colvec_bvec_std = (
         df.new_var("tcgen05_swapped_colvec_bvec")
@@ -2223,8 +2234,8 @@ def _codegen_cute_store_tcgen05_tile(
     # Pyrefly does not preserve the non-None ``tcgen05_value`` narrowing
     # inside the nested source-formatter closures, so keep local
     # string aliases for attributes the closures read.
-    tcgen05_aux_bm = tcgen05_value.bm
-    tcgen05_aux_bn = tcgen05_value.bn
+    tcgen05_aux_bm = tcgen05_value.bm if tcgen05_nm_store else tcgen05_source_bm
+    tcgen05_aux_bn = tcgen05_value.bn if tcgen05_nm_store else tcgen05_source_bn
     tcgen05_aux_thr_mma = tcgen05_value.thr_mma
     tcgen05_aux_epi_tidx = tcgen05_value.epi_tidx
     tcgen05_aux_epi_active = tcgen05_lifecycle.epi_active
@@ -3817,7 +3828,7 @@ def _codegen_cute_store_tcgen05_tile(
                 lines.append(
                     f"{rec.aux_view2d} = cute.make_tensor("
                     f"{rowvec_smem_iterator}, "
-                    f"cute.make_layout(({tcgen05_bm}, {tcgen05_bn}), "
+                    f"cute.make_layout(({tcgen05_aux_bm}, {tcgen05_aux_bn}), "
                     f"stride=(0, 1)))"
                 )
                 source_for_local_tile = rec.aux_view2d
@@ -3873,7 +3884,7 @@ def _codegen_cute_store_tcgen05_tile(
             else:
                 lines.append(
                     f"{rec.aux_tile} = cute.local_tile("
-                    f"{source_for_local_tile}, ({tcgen05_bm}, {tcgen05_bn}), "
+                    f"{source_for_local_tile}, ({tcgen05_aux_bm}, {tcgen05_aux_bn}), "
                     f"({tile_coord_m}, {tile_coord_n}))"
                 )
             lines.extend(
