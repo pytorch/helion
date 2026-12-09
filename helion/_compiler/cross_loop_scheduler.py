@@ -412,26 +412,25 @@ class ReadinessCounterPlan:
         if (
             self.continuation_consumer_index is not None
             or self.readiness_key_domain.size != 1
-            or len(self.producers) != 1
         ):
             return False
-        producer = self.producers[0]
-        producer_domain = root_domains[producer.producer_root]
-        count = producer.incidence.count_by_key
-        if (
-            producer.producer_site_id is not None
-            or producer.incidence.items_by_key.target_domain != producer_domain
-            or count is None
-            or count.value_bounds() != (producer_domain.size, producer_domain.size)
-            or any(
-                consumer.consumer_site_id is not None
-                or consumer.consumer_root <= producer.producer_root
-                or consumer.incidence.items_by_key.target_domain
-                != root_domains[consumer.consumer_root]
-                for consumer in self.consumers
-            )
-        ):
-            return False
+        for producer in self.producers:
+            producer_domain = root_domains[producer.producer_root]
+            count = producer.incidence.count_by_key
+            if (
+                producer.producer_site_id is not None
+                or producer.incidence.items_by_key.target_domain != producer_domain
+                or count is None
+                or count.value_bounds() != (producer_domain.size, producer_domain.size)
+                or any(
+                    consumer.consumer_site_id is not None
+                    or consumer.consumer_root <= producer.producer_root
+                    or consumer.incidence.items_by_key.target_domain
+                    != root_domains[consumer.consumer_root]
+                    for consumer in self.consumers
+                )
+            ):
+                return False
         return charge(
             sum(
                 len(consumer.keys_by_consumer.pieces) ** 2
