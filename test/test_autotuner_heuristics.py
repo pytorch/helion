@@ -9,9 +9,11 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 from typing import Any
+from typing import Callable
 from typing import Iterator
 from typing import cast
 from unittest.mock import MagicMock
@@ -48,6 +50,7 @@ from helion._compiler.autotuner_heuristics.triton import TritonPointwiseSeedHeur
 from helion._compiler.autotuner_heuristics.triton import TritonReductionHeuristic
 from helion._compiler.autotuner_heuristics.triton import TritonSkinnyGemmHeuristic
 from helion._compiler.autotuner_heuristics.triton import _h100_matmul_tile
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.compile_environment import _symint_free_symbols
 from helion._compiler.cute import cute_flash
 from helion._compiler.cute import target_facts
@@ -321,6 +324,7 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from helion._compiler.cute.tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from helion._compiler.cute.tcgen05_constants import tcgen05_default_epilogue_tile_size
+from helion._compiler.device_ir_analysis import _extra_mask_keeps_vectors
 from helion._compiler.metal.backend import MetalBackend
 from helion._compiler.pallas.backend import PallasBackend
 from helion._compiler.triton.backend import TileIRBackend
@@ -7175,8 +7179,6 @@ class TestPointwiseArchConstants(TestCase):
 
     @onlyBackends(["triton"])
     def test_tile_bytes_and_waves_are_arch_keyed(self) -> None:
-        from helion._compiler.compile_environment import CompileEnvironment
-
         env = MagicMock(spec=CompileEnvironment)
         env.device = torch.device(DEVICE)
         with patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE):
@@ -7225,6 +7227,1398 @@ class TestPointwiseArchConstants(TestCase):
                     TritonPointwiseSeedHeuristic.min_waves_for(env),
                     TritonPointwiseSeedHeuristic.MIN_WAVES,
                 )
+
+
+def _reduction_seed(
+    bound: BoundKernel, hardware: HardwareInfo, num_sm: int, *, pack: bool = True
+) -> tuple[list[int], int | None]:
+    """The Triton reduction seed's ``(block_sizes, num_warps)`` on ``hardware``,
+    with or without packing small-M reduction segments into one warp."""
+    heuristic = TritonReductionHeuristic
+    assert bound.host_function is not None
+    with ExitStack() as stack:
+        stack.enter_context(bound.env)
+        stack.enter_context(
+            patch("helion._hardware.get_hardware_info", return_value=hardware)
+        )
+        stack.enter_context(patch("helion.runtime.get_num_sm", return_value=num_sm))
+        if not pack:
+            stack.enter_context(
+                patch.object(
+                    heuristic,
+                    "_pack_segments_into_warps",
+                    classmethod(lambda cls, env, candidate, *args, **kwargs: candidate),
+                )
+            )
+        seed = heuristic.get_seed_config(bound.env, bound.host_function.device_ir)
+    assert seed is not None
+    return list(seed.block_sizes), seed.config.get("num_warps")
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("Compiler seeds are not used in ref eager mode")
+class TestSmallMReductionGrid(TestCase):
+    """A reduction segment a small tile spreads over several warps pays a
+    shared-memory round trip and a barrier per segment: the seed grows the grid
+    tile until a segment fits in one warp, while each load that grows reads at
+    most 32 bytes a thread.
+
+    Sized for parallelism alone, a short row gets a one-row tile: ``rms_norm``
+    over 96 columns spreads each row over 128 threads.
+    """
+
+    TARGETS = ((HOPPER_HARDWARE, 132), (BLACKWELL_HARDWARE, 148))
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Binding raises grid floors from the live device's SM count; pin it so
+        # the unpacked seeds below do not depend on the GPU running the test.
+        patcher = patch(
+            "helion.autotuner.config_spec.num_compute_units", return_value=132
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _bind(body: Callable[..., torch.Tensor], *args: object) -> BoundKernel:
+        return helion.kernel(body, backend="triton", static_shapes=True).bind(args)
+
+    @staticmethod
+    def _rms_norm(rows: int, cols: int, *, static_shapes: bool = True) -> BoundKernel:
+        rms_norm_fwd = import_example("rms_norm").rms_norm_fwd
+        kernel = helion.kernel(
+            rms_norm_fwd.fn, backend="triton", static_shapes=static_shapes
+        )
+        x = torch.randn(rows, cols, device=DEVICE, dtype=torch.float16)
+        w = torch.randn(cols, device=DEVICE, dtype=torch.float16)
+        return kernel.bind((x, w, 1e-5))
+
+    def assertPacks(self, bound: BoundKernel, packed: list[int]) -> None:
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(_reduction_seed(bound, hardware, num_sm), (packed, 4))
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                    ([1] * len(packed), 4),
+                )
+
+    def assertUnchanged(self, bound: BoundKernel) -> None:
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm),
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                )
+
+    def test_short_rows_get_several_rows_per_program(self) -> None:
+        sum_kernel = import_example("sum").sum_kernel
+        sum_bound = helion.kernel(sum_kernel.fn, backend="triton").bind(
+            (torch.randn(1024, 128, device=DEVICE, dtype=torch.float16),)
+        )
+        # 96 to 256 fp16 columns: four rows put a row in one warp (a 256-wide
+        # row at eight elements, one 16-byte load, a thread; rms_norm's fp32
+        # upcast lives in registers); without packing each program gets one row.
+        for name, bound in (
+            ("rms_norm 2048x96", self._rms_norm(2048, 96)),
+            ("rms_norm 1024x128", self._rms_norm(1024, 128)),
+            ("rms_norm 1024x256", self._rms_norm(1024, 256)),
+            ("sum 1024x128", sum_bound),
+        ):
+            with self.subTest(case=name):
+                self.assertPacks(bound, [4])
+
+    def test_rows_that_cannot_fit_a_warp_keep_their_tile(self) -> None:
+        # A 512-wide row spans two warps even at one vector per thread, and two
+        # 128-wide rows are all there is: growing either tile keeps the
+        # cross-warp reduction and costs parallelism, so the seed is unchanged.
+        # A 4096-wide row over eight warps already has 16 elements a thread.
+        for name, bound in (
+            ("512 columns", self._rms_norm(1024, 512)),
+            ("two rows", self._rms_norm(2, 128)),
+            ("wide rows", self._rms_norm(8, 4096)),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+
+    def test_rows_pack_only_past_one_element_a_lane(self) -> None:
+        # 32 columns already fit one warp's lanes: no cross-warp reduction to
+        # remove, so the grid keeps its programs. 64 columns, past one element
+        # a lane, pack: the rule's lower edge from both sides.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(row_sum, torch.randn(1024, 32, device=DEVICE, dtype=HALF_DTYPE))
+        )
+        self.assertPacks(
+            self._bind(row_sum, torch.randn(1024, 64, device=DEVICE, dtype=HALF_DTYPE)),
+            [4],
+        )
+
+    @staticmethod
+    def _group_amax(tokens: int, hidden: int) -> BoundKernel:
+        # vLLM's per_token_group_fp8_quant shape: the segment is one 128-element
+        # group, and the tunable grid tile counts groups.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def group_amax(x: torch.Tensor, group: int) -> torch.Tensor:
+            m, n = x.shape
+            hl.specialize(n)
+            hl.specialize(group)
+            x = x.view(m, -1, group)
+            out = torch.empty([m, x.size(1)], device=x.device, dtype=torch.float32)
+            for tile_m, tile_g, tile_n in hl.tile(
+                [m, x.size(1), group], block_size=[1, None, group]
+            ):
+                out[tile_m, tile_g] = torch.amax(
+                    torch.abs(x[tile_m, tile_g, tile_n]).to(torch.float32), dim=-1
+                )
+            return out
+
+        x = torch.randn(tokens, hidden, device=DEVICE, dtype=torch.bfloat16)
+        return group_amax.bind((x, 128))
+
+    def test_quant_groups_fit_one_warp(self) -> None:
+        # At 16 tokens, without packing, a program gets one group over 4 warps;
+        # four groups put a group in one warp.
+        self.assertPacks(self._group_amax(16, 5120), [4])
+
+    def test_masks_constant_along_a_group_keep_packing(self) -> None:
+        # vLLM's silu_and_mul_per_block_quant reads its second half with an
+        # extra_mask over the group axis, broadcast along each 128-element
+        # group: it does not split a group's vectors, so the seed packs four
+        # groups as without the mask (sm89 TTGIR: warps [1, 4, 1]).
+        @helion.kernel(backend="triton", static_shapes=True)
+        def gated_group_amax(x: torch.Tensor, group: int) -> torch.Tensor:
+            m, n = x.shape
+            hl.specialize(n)
+            hl.specialize(group)
+            groups = n // (2 * group)
+            hl.specialize(groups)
+            x = x.view(m, -1, group)
+            out = torch.empty([m, groups], device=x.device, dtype=torch.float32)
+            for tile_m, tile_g, tile_n in hl.tile(
+                [m, groups, group], block_size=[1, None, group]
+            ):
+                a = x[tile_m, tile_g, tile_n].to(torch.float32)
+                b = hl.load(
+                    x,
+                    [tile_m, tile_g.index + groups, tile_n],
+                    extra_mask=(tile_g.index + groups < 2 * groups)[None, :, None],
+                ).to(torch.float32)
+                out[tile_m, tile_g] = torch.amax(torch.abs(a * b), dim=-1)
+            return out
+
+        x = torch.randn(16, 10240, device=DEVICE, dtype=torch.bfloat16)
+        self.assertPacks(gated_group_amax.bind((x, 128)), [4])
+
+    def test_mask_check_leaves_the_shape_env_alone(self) -> None:
+        # A mask's last extent hinted at 1 but not proven 1 (an unbacked size)
+        # does not count as broadcast, and checking it adds no guard and
+        # replaces nothing; a literal 1 does count.
+        env = CompileEnvironment(torch.device("cpu"), helion.Settings(backend="triton"))
+        with env:
+            size = env.create_unbacked_symint(hint=1)
+            symbolic = torch.empty([4, size], dtype=torch.bool)
+            literal = torch.empty([4, 1], dtype=torch.bool)
+            guards = len(env.shape_env.guards)
+            replacements = dict(env.shape_env.replacements)
+            self.assertFalse(_extra_mask_keeps_vectors(symbolic, env))
+            self.assertTrue(_extra_mask_keeps_vectors(literal, env))
+            self.assertEqual(len(env.shape_env.guards), guards)
+            self.assertEqual(dict(env.shape_env.replacements), replacements)
+
+    def test_fixed_rows_count_toward_the_warps(self) -> None:
+        # A fixed 4-token block already holds four groups for four warps.
+        def group_amax_4(x: torch.Tensor, group: int) -> torch.Tensor:
+            m, n = x.shape
+            hl.specialize(n)
+            hl.specialize(group)
+            x = x.view(m, -1, group)
+            out = torch.empty([m, x.size(1)], device=x.device, dtype=torch.float32)
+            for tile_m, tile_g, tile_n in hl.tile(
+                [m, x.size(1), group], block_size=[4, None, group]
+            ):
+                out[tile_m, tile_g] = torch.amax(
+                    torch.abs(x[tile_m, tile_g, tile_n]).to(torch.float32), dim=-1
+                )
+            return out
+
+        x = torch.randn(16, 5120, device=DEVICE, dtype=torch.bfloat16)
+        self.assertUnchanged(self._bind(group_amax_4, x, 128))
+
+    def test_other_arches_keep_their_seed(self) -> None:
+        # The user-tiled track also seeds older arches (A100 here); packing is
+        # measured on sm90 and sm100 only.
+        def tiled_sum(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(n):
+                    acc = acc + x[tile_m, tile_n].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        bound = self._bind(
+            tiled_sum, torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        )
+        assert bound.host_function is not None
+        with (
+            bound.env,
+            patch("helion._hardware.get_hardware_info", return_value=A100_HARDWARE),
+            patch("helion.runtime.get_num_sm", return_value=108),
+        ):
+            self.assertTrue(
+                TritonReductionHeuristic.is_eligible(
+                    bound.env, bound.host_function.device_ir
+                )
+            )
+        unpacked = _reduction_seed(bound, A100_HARDWARE, 108, pack=False)
+        self.assertEqual(unpacked[0][0], 1)
+        self.assertEqual(_reduction_seed(bound, A100_HARDWARE, 108), unpacked)
+
+    def test_block_size_maximum_caps_growth(self) -> None:
+        # hl.register_block_size(1, 2) caps the row tile below the four rows
+        # that would put a row in one warp: the seed keeps its tile.
+        def capped_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            block_m = hl.register_block_size(1, 2)
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m, block_size=block_m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(
+                capped_sum, torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+            )
+        )
+
+    def test_each_reduction_counts_its_own_graph(self) -> None:
+        # The second root copies rows as wide as the first root's reduction, in
+        # a row tile capped at two. Its full-row slice shares the reduction's
+        # block id but is not reduced: it neither counts as a segment nor holds
+        # the reduction back, so the reducing root packs four rows and the
+        # copy keeps two.
+        def sum_and_copy(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            block_k = hl.register_block_size(1, 2)
+            sums = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=block_k):
+                y[tile_k, :] = y[tile_k, :] * 2
+            return sums
+
+        bound = self._bind(
+            sum_and_copy,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                    ([2, 2], 4),
+                )
+                self.assertEqual(_reduction_seed(bound, hardware, num_sm), ([2, 4], 4))
+
+    def test_each_reduction_reaches_the_warps_on_its_own(self) -> None:
+        # Two reducing roots: the second's row tile is capped at two, below the
+        # four rows that put a row in one warp. Rows are counted per reduction,
+        # never multiplied across roots (2 x 2 would look like four), and the
+        # capped root does not hold the other back: it packs four rows.
+        def two_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            block_k = hl.register_block_size(1, 2)
+            out = torch.empty([2, m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[0, tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(m, block_size=block_k):
+                out[1, tile_k] = y[tile_k, :].sum(-1)
+            return out
+
+        x = torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        # The capped root's rows may also be read strided: that load never
+        # grows, so it does not veto the other root either.
+        strided = torch.randn(1024, 1024, device=DEVICE, dtype=HALF_DTYPE)[:, ::8]
+        for name, y in (("contiguous", x), ("strided", strided)):
+            bound = self._bind(two_sums, x, y)
+            for hardware, num_sm in self.TARGETS:
+                with self.subTest(y=name, hardware=hardware.compute_capability):
+                    self.assertEqual(
+                        _reduction_seed(bound, hardware, num_sm, pack=False),
+                        ([2, 2], 4),
+                    )
+                    self.assertEqual(
+                        _reduction_seed(bound, hardware, num_sm), ([2, 4], 4)
+                    )
+
+    def test_segment_is_what_the_reduction_reads(self) -> None:
+        # x[tile_m, :, :] of a 16 x 16 row reduces 16 elements at a time, 16
+        # segments a row: each fits one warp, whatever block id the two equal
+        # dimensions resolve to.
+        def square_rows(x: torch.Tensor) -> torch.Tensor:
+            m, _, _ = x.shape
+            out = torch.empty([m, 16], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = x[tile_m, :, :].sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(
+                square_rows, torch.randn(1024, 16, 16, device=DEVICE, dtype=HALF_DTYPE)
+            )
+        )
+
+    def test_merged_dimensions_are_not_guessed(self) -> None:
+        # reshape(tile0, -1) merges two block dimensions into one whose extent
+        # resolves to no block: the reduction is not recorded rather than read
+        # at a generic size hint, and the seed is unchanged.
+        def reshape_sum(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0)])
+            for tile0 in hl.tile(x.size(0)):
+                acc = hl.zeros([tile0], dtype=x.dtype)
+                for tile1, tile2 in hl.tile([x.size(1), x.size(2)]):
+                    acc += x[tile0, tile1, tile2].reshape(tile0, -1).sum(-1)
+                out[tile0] = acc
+            return out
+
+        bound = self._bind(
+            reshape_sum, torch.randn(1024, 4, 4, device=DEVICE, dtype=HALF_DTYPE)
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertEqual(kf.reduction_operands, ())
+        self.assertUnchanged(bound)
+
+    def test_loads_of_unknown_size_keep_their_tile(self) -> None:
+        # A flat gather of 512 elements a row loads a tile whose extent
+        # (512 * block) resolves to no block: the byte bound cannot size it,
+        # so the row sum beside it keeps its tile.
+        def sum_and_gather(
+            x: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+        ) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+                idx = (tile_m.index[:, None] * 512 + hl.arange(512)[None, :]).reshape(
+                    -1
+                )
+                dst[idx] = src[idx]
+            return out
+
+        bound = self._bind(
+            sum_and_gather,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024 * 512, device=DEVICE, dtype=HALF_DTYPE),
+            torch.empty(1024 * 512, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_quantized_loads_keep_their_tile(self) -> None:
+        # hl.load_float4_e2m1fn_x16_to_float16 reads 8 bytes per group offset,
+        # an access no tile records: the byte bound cannot size it, so the
+        # row sum beside it keeps its tile.
+        def fp4_and_sum(x: torch.Tensor, packed: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            groups = packed.size(1) // 8
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                offsets = tile_m.index[:, None] * groups + hl.arange(groups)[None, :]
+                lanes = hl.load_float4_e2m1fn_x16_to_float16(packed, offsets)
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1) + lanes[0].to(
+                    torch.float32
+                ).sum(-1)
+            return out
+
+        bound = self._bind(
+            fp4_and_sum,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randint(0, 256, (1024, 256), dtype=torch.uint8, device=DEVICE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_rows_pack_only_where_lanes_cover_a_segment(self) -> None:
+        # Triton hands lanes, then warps, to the contiguous last dimension:
+        # four rows get a warp each only when 32 lanes of one vector each cover
+        # a row. Compiled on sm89 with four rows and four warps, a contiguous
+        # 256 row reads [1, 8] a thread with warps [4, 1], and a 100 row (8-byte
+        # aligned) [1, 4] with warps [4, 1]; x[:, ::8] passed in or written in
+        # the kernel, and a transposed x, read [1, 1] with warps [1, 4], every
+        # warp still on each row. Those keep their tile.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        def stepped_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, ::8].sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        for name, bound in (
+            ("contiguous 256", self._bind(row_sum, half(1024, 256))),
+            ("aligned 100", self._bind(row_sum, half(1024, 100))),
+        ):
+            with self.subTest(case=name):
+                self.assertPacks(bound, [4])
+        for name, bound in (
+            ("strided view", self._bind(row_sum, half(1024, 2048)[:, ::8])),
+            ("stepped slice", self._bind(stepped_sum, half(1024, 2048))),
+            ("transposed", self._bind(row_sum, half(256, 1024).t())),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+                self.assertEqual(
+                    _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False)[0],
+                    [1],
+                )
+
+    def test_unprovable_vectors_keep_their_tile(self) -> None:
+        # Packing needs a load's vector width proven at bind time. Each case
+        # below is a one-row seed without packing and keeps it: an index
+        # expression, a loop starting at column 1, an hl.grid index on the
+        # stride-1 axis, a symbolic slice start, a 132-column slice or tile
+        # loop (mask constancy 4), an extra_mask, a wrapper view displaced 8
+        # bytes from its input, a loop extent that is an expression of a
+        # launch argument, a runtime stride of 8 (not contiguous), runtime
+        # strides of 264 and 200
+        # (no divisibility by 16 for Triton),
+        # strides Triton is told not to specialize, two reduced axes in one
+        # load, and a row gather (Triton reads a 256-byte-aligned fp16 row
+        # gather 8 bytes a lane). A runtime stride of 256 packs.
+        def shifted_sum(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(n - 8):
+                    acc = acc + x[tile_m, tile_n.index + 1].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def from_column_one(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(1, 257, block_size=256):
+                    acc = acc + x[tile_m, tile_c].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def grid_sum(x: torch.Tensor) -> torch.Tensor:
+            b, _, k = x.shape
+            out = torch.empty([b, k], device=x.device, dtype=x.dtype)
+            for tile_b in hl.tile(b):
+                for col in hl.grid(k):
+                    out[tile_b, col] = x[tile_b, :, col].sum(-1)
+            return out
+
+        def window_sum(x: torch.Tensor, start: int) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, start : start + 128].sum(-1)
+            return out
+
+        def head_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :132].sum(-1)
+            return out
+
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+            return out
+
+        def two_axis_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :, :].to(torch.float32).sum(1).square().sum(-1)
+            return out
+
+        def gathered_sum(table: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+            m = ids.size(0)
+            out = torch.empty([m], device=table.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = table[ids[tile_m], :].to(torch.float32).sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        def dynamic(x: torch.Tensor, **settings: object) -> BoundKernel:
+            return helion.kernel(
+                row_sum, backend="triton", static_shapes=False, **settings
+            ).bind((x,))
+
+        def partial_tile_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(0, 132, block_size=256):
+                    acc = acc + x[tile_m, tile_c].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def masked_sum(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(n, block_size=256):
+                    v = hl.load(
+                        x, [tile_m, tile_c], extra_mask=(tile_c.index % 2 == 0)[None, :]
+                    )
+                    acc = acc + v.to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def valid_sum(x: torch.Tensor, valid: int) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_c in hl.tile(valid - 4, block_size=256):
+                    acc = acc + x[tile_m, tile_c].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        def wrapper_view_sum(x: torch.Tensor) -> torch.Tensor:
+            head = x[:, :128]
+            m = head.size(0)
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = head[tile_m, :].sum(-1)
+            return out
+
+        def as_strided_sum(x: torch.Tensor) -> torch.Tensor:
+            head = torch.as_strided(x, (1024, 128), (x.stride(0), 1), 4)
+            out = torch.empty([1024], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(1024):
+                out[tile_m] = head[tile_m, :].sum(-1)
+            return out
+
+        rows_of_264 = torch.empty_strided(
+            (1024, 256), (264, 1), device=DEVICE, dtype=HALF_DTYPE
+        )
+        ids = torch.randint(0, 5000, (1024,), device=DEVICE)
+        for name, bound in (
+            ("index expression", self._bind(shifted_sum, half(1024, 256))),
+            ("loop from column one", self._bind(from_column_one, half(1024, 264))),
+            ("grid index", self._bind(grid_sum, half(1024, 128, 8))),
+            ("symbolic start", self._bind(window_sum, half(1024, 512), 8)),
+            ("132-column slice", self._bind(head_sum, half(1024, 256))),
+            (
+                "tile loop over 132 of 256",
+                self._bind(partial_tile_sum, half(1024, 256)),
+            ),
+            ("extra mask", self._bind(masked_sum, half(1024, 256))),
+            ("loop extent expression", self._bind(valid_sum, half(1024, 256), 260)),
+            (
+                "absolute as_strided offset",
+                self._bind(as_strided_sum, half(1024, 144)[:, 4:140]),
+            ),
+            ("runtime stride 8", dynamic(half(1024, 2048)[:, ::8])),
+            ("runtime stride 264", dynamic(rows_of_264)),
+            ("runtime rows of 200", dynamic(half(1024, 200))),
+            (
+                "unspecialized strides",
+                dynamic(half(1024, 256), triton_do_not_specialize=True),
+            ),
+            ("two reduced axes", self._bind(two_axis_sum, half(1024, 128, 2))),
+            ("row gather", self._bind(gathered_sum, half(5000, 128), ids)),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+                self.assertEqual(
+                    _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False)[0][0],
+                    1,
+                )
+        with self.subTest(case="runtime stride 256"):
+            self.assertPacks(dynamic(half(1024, 256)), [4])
+        with self.subTest(case="input views, whatever their pointers"):
+            # The binding is keyed on sizes and strides, not pointers, so the
+            # seed assumes an aligned input base and reads no pointer: views
+            # 16 and 2 bytes into their rows pack alike.
+            for view in (half(1024, 264)[:, 8:264], half(1024, 264)[:, 1:257]):
+                self.assertPacks(self._bind(row_sum, view), [4])
+        with self.subTest(case="wrapper view of an input at its storage start"):
+            self.assertPacks(self._bind(wrapper_view_sum, half(1024, 256)), [4])
+
+    def test_reductions_need_a_load_reading_their_segments(self) -> None:
+        # sin(x[tile_m][:, None] + w[None, :]).sum(-1) reads its 256-wide axis
+        # only from w, broadcast across the rows: no load feeding the sum reads
+        # its segments across the packed rows, so nothing shows each row would
+        # get its own warp and the seed keeps its tile. A row copy beside it
+        # reads 256-wide rows across the packed rows, but does not feed the
+        # sum, so it is no evidence either; nor is a load feeding another sum
+        # over the same axis, or one spanning a grid axis that did not grow.
+        def broadcast_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                v = x[tile_m].to(torch.float32)[:, None] + w[None, :].to(torch.float32)
+                out[tile_m] = torch.sin(v).sum(-1)
+            return out
+
+        def sum_beside_copy(
+            x: torch.Tensor, w: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+        ) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                v = x[tile_m].to(torch.float32)[:, None] + w[None, :].to(torch.float32)
+                out[tile_m] = torch.sin(v).sum(-1)
+                dst[tile_m, :] = src[tile_m, :]
+            return out
+
+        def beside_another_sum(
+            x: torch.Tensor, w: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+        ) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                v = x[tile_m].to(torch.float32)[:, None] + w[None, :].to(torch.float32)
+                out[tile_m] = torch.sin(v).sum(-1)
+                dst[tile_m] = src[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        def two_axis_broadcast(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            a, b = x.size(0), w.size(0)
+            out = torch.empty([a, b], device=x.device, dtype=torch.float32)
+            for tile_a, tile_b in hl.tile([a, b]):
+                v = (
+                    x[tile_a].to(torch.float32)[:, None, None]
+                    + w[tile_b, :].to(torch.float32)[None, :, :]
+                )
+                out[tile_a, tile_b] = torch.sin(v).sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        for name, bound in (
+            ("broadcast only", self._bind(broadcast_sum, half(1024), half(256))),
+            (
+                # src feeds the other sum over the same axis, not this one.
+                "beside another sum",
+                self._bind(
+                    beside_another_sum,
+                    half(1024),
+                    half(256),
+                    half(1024, 256),
+                    torch.empty(1024, device=DEVICE),
+                ),
+            ),
+            (
+                # w[tile_b, :] feeds the sum but spans only tile_b, while the
+                # rows packing adds are tile_a's.
+                "reader beside the grown axis",
+                self._bind(two_axis_broadcast, half(32), half(32, 256)),
+            ),
+            (
+                "beside a row copy",
+                self._bind(
+                    sum_beside_copy,
+                    half(1024),
+                    half(256),
+                    half(1024, 256),
+                    half(1024, 256),
+                ),
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(bound)
+                unpacked, _ = _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False)
+                self.assertEqual(set(unpacked), {1})
+
+    def test_unowned_views_need_a_fresh_allocation(self) -> None:
+        # With dynamic shapes a wrapper view of an input can have no owning
+        # input; its traced storage offset says nothing of the input's own
+        # storage, so it counts as unaligned (a fresh allocation would count).
+        # A row view keeps a plain last extent, so only this rule decides: its
+        # 8-row offset is 16-byte aligned and reads 8 without the rule.
+        def head_sum(x: torch.Tensor) -> torch.Tensor:
+            head = x[8:]
+            m = head.size(0)
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = head[tile_m, :].sum(-1)
+            return out
+
+        bound = helion.kernel(head_sum, backend="triton", static_shapes=False).bind(
+            (torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE),)
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertEqual(
+            [vector for _graph, _tile, vector, _fed in kf.load_vectors], [1]
+        )
+
+    def test_loads_beside_the_reduced_tile_do_not_block_packing(self) -> None:
+        # rms_norm's fp32 weight[:] reads 4 elements a lane, too few for its
+        # 256 columns, but spans no grid axis: packing does not grow it, and
+        # the row load that does grow reads 8.
+        rms_norm_fwd = import_example("rms_norm").rms_norm_fwd
+        bound = helion.kernel(
+            rms_norm_fwd.fn, backend="triton", static_shapes=True
+        ).bind(
+            (
+                torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE),
+                torch.randn(256, device=DEVICE),
+                1e-5,
+            )
+        )
+        self.assertPacks(bound, [4])
+
+    def test_values_of_unknown_size_keep_their_tile(self) -> None:
+        # hl.arange(16384 * block) grows with the row tile but resolves to no
+        # block, so no live tile records it: the row sum beside it keeps its
+        # tile rather than grow a value the live budget cannot see.
+        def sum_and_fill(x: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+                i = hl.arange(16384 * tile_m.block_size)
+                dst[tile_m.begin * 16384 + i] = torch.sin(i.to(torch.float32))
+            return out
+
+        bound = self._bind(
+            sum_and_fill,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.empty(1024 * 16384, device=DEVICE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_packing_stays_within_the_live_budget(self) -> None:
+        # The grown tile's live bytes must stay within the larger of the normal
+        # budget and the unpacked tile's: rms_norm 1024x128, which packs to
+        # [4], keeps [1] once the grown tile's estimate reads above both.
+        heuristic = TritonReductionHeuristic
+        bound = self._rms_norm(1024, 128)
+        pack = heuristic._pack_segments_into_warps.__func__
+        live_bytes = heuristic._reduction_peak_live_bytes.__func__
+        packing = [False]
+        calls = []
+
+        def packing_seed(cls: type, *args: object, **kwargs: object) -> object:
+            packing[0] = True
+            try:
+                return pack(cls, *args, **kwargs)
+            finally:
+                packing[0] = False
+
+        def over_budget_when_grown(cls: type, env: object, candidate: object) -> int:
+            value = live_bytes(cls, env, candidate)
+            # Only the live check itself, not the estimates the spill check
+            # makes through _reduction_resources.
+            caller = sys._getframe(1).f_code.co_name
+            if packing[0] and caller == "_pack_segments_into_warps":
+                calls.append(value)
+                if len(calls) == 1:  # the grown candidate's estimate
+                    return heuristic.NORMAL_LIVE_BUDGET + 1
+            return value
+
+        self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([4], 4))
+        with (
+            patch.object(
+                heuristic, "_pack_segments_into_warps", classmethod(packing_seed)
+            ),
+            patch.object(
+                heuristic,
+                "_reduction_peak_live_bytes",
+                classmethod(over_budget_when_grown),
+            ),
+        ):
+            self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([1], 4))
+        # The live check read the grown tile, then the unpacked one, whose own
+        # estimate is under the budget.
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[1], heuristic.NORMAL_LIVE_BUDGET)
+
+    def test_packing_does_not_spill_at_the_chosen_warps(self) -> None:
+        # num_warps is chosen for the unpacked tile's registers. When the
+        # spill estimate of the grown tile at that count passes the limit,
+        # packing is declined: rms_norm 1024x128, which packs to [4], keeps [1]
+        # once that one estimate reads above it.
+        heuristic = TritonReductionHeuristic
+        bound = self._rms_norm(1024, 128)
+        pack = heuristic._pack_segments_into_warps.__func__
+        spill_pressure = heuristic._reduction_spill_pressure.__func__
+        estimates: list[Any] = []
+        packing = [False]
+
+        def packing_seed(cls: type, *args: object, **kwargs: object) -> object:
+            packing[0] = True
+            try:
+                return pack(cls, *args, **kwargs)
+            finally:
+                packing[0] = False
+
+        def spilling_when_grown(cls: type, resources: object) -> float:
+            value = spill_pressure(cls, resources)
+            if packing[0]:
+                estimates.append(resources)
+                if len(estimates) == 1:  # the grown candidate's estimate
+                    return heuristic.SPILL_PRESSURE_THRESHOLD * 2
+            return value
+
+        self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([4], 4))
+        with (
+            patch.object(
+                heuristic, "_pack_segments_into_warps", classmethod(packing_seed)
+            ),
+            patch.object(
+                heuristic, "_reduction_spill_pressure", classmethod(spilling_when_grown)
+            ),
+        ):
+            self.assertEqual(_reduction_seed(bound, HOPPER_HARDWARE, 132), ([1], 4))
+        # Both estimates are at the chosen four warps, the grown tile's first.
+        grown, unpacked = estimates
+        self.assertEqual((grown.num_warps, unpacked.num_warps), (4, 4))
+        self.assertGreater(grown.peak_live_bytes, unpacked.peak_live_bytes)
+
+    def test_aliased_atomic_keeps_its_tile(self) -> None:
+        # An atomic through a device-side alias of its tensor accesses global
+        # memory no tile records: the row sum beside it keeps its tile.
+        def sum_and_accumulate(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].sum(-1)
+                alias = counts
+                hl.atomic_add(alias, [tile_m], x[tile_m, 0].to(torch.float32))
+            return out
+
+        bound = self._bind(
+            sum_and_accumulate,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.zeros(1024, device=DEVICE),
+        )
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_inline_asm_keeps_its_tile(self) -> None:
+        # Inline asm may read global memory through addresses it computes,
+        # which no tile records: the row sum it feeds keeps its tile.
+        def asm_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                bits = x[tile_m, :].view(torch.int32)
+                moved = hl.inline_asm_elementwise(
+                    "mov.b32 $0, $1;",
+                    "=r,r",
+                    [bits],
+                    dtype=torch.int32,
+                    is_pure=False,
+                    pack=1,
+                )
+                out[tile_m] = moved.view(torch.float32).sum(-1)
+            return out
+
+        bound = self._bind(asm_sum, torch.randn(1024, 128, device=DEVICE))
+        kf = bound.config_spec.reduction_kernel_fact
+        assert kf is not None
+        self.assertTrue(kf.has_unsized_value_or_access)
+        self.assertUnchanged(bound)
+
+    def test_only_reduced_axes_grow(self) -> None:
+        # s = x[b, :].sum(-1) is broadcast against y[a, :]: only b gives the
+        # reduction its segments, so a keeps its tile.
+        def broadcast_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            a, b = y.size(0), x.size(0)
+            z = torch.empty([a, b, 128], device=x.device, dtype=x.dtype)
+            for tile_a, tile_b in hl.tile([a, b]):
+                s = x[tile_b, :].sum(-1)
+                z[tile_a, tile_b, :] = y[tile_a, :][:, None, :] + s[None, :, None]
+            return z
+
+        x = torch.randn(64, 128, device=DEVICE, dtype=HALF_DTYPE)
+        bound = self._bind(broadcast_sum, x, x)
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                unpacked, _ = _reduction_seed(bound, hardware, num_sm, pack=False)
+                packed, _ = _reduction_seed(bound, hardware, num_sm)
+                self.assertLess(unpacked[0], 4)
+                self.assertEqual(packed[0], unpacked[0])
+                self.assertEqual(packed[1], 4)
+
+    def test_each_reduced_axis_is_its_own_segment(self) -> None:
+        # Two reductions over 16 and then 8 elements: each segment fits one
+        # warp, so the 128 elements they cover together do not ask for packing.
+        def nested_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :, :].to(torch.float32).sum(-1).square().sum(-1)
+            return out
+
+        self.assertUnchanged(
+            self._bind(
+                nested_sum, torch.randn(1024, 8, 16, device=DEVICE, dtype=HALF_DTYPE)
+            )
+        )
+
+    def test_shared_axis_grows_in_any_load_order(self) -> None:
+        # x[a, b, :] and y[b, :] both reduce 128 columns: growing b alone puts
+        # four segments of each in a program, whichever load comes first.
+        def x_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            a, b, _ = x.shape
+            out = torch.empty([a, b], device=x.device, dtype=torch.float32)
+            for tile_a, tile_b in hl.tile([a, b]):
+                xs = x[tile_a, tile_b, :].to(torch.float32).sum(-1)
+                ys = y[tile_b, :].to(torch.float32).sum(-1)
+                out[tile_a, tile_b] = xs + ys[None, :]
+            return out
+
+        def y_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            a, b, _ = x.shape
+            out = torch.empty([a, b], device=x.device, dtype=torch.float32)
+            for tile_a, tile_b in hl.tile([a, b]):
+                ys = y[tile_b, :].to(torch.float32).sum(-1)
+                xs = x[tile_a, tile_b, :].to(torch.float32).sum(-1)
+                out[tile_a, tile_b] = xs + ys[None, :]
+            return out
+
+        x = torch.randn(32, 32, 128, device=DEVICE, dtype=HALF_DTYPE)
+        y = torch.randn(32, 128, device=DEVICE, dtype=HALF_DTYPE)
+        for body in (x_first, y_first):
+            with self.subTest(order=body.__name__):
+                self.assertPacks(self._bind(body, x, y), [1, 4])
+
+    def test_bounded_slice_counts_the_slice(self) -> None:
+        # x[tile_m, :128] of a 256-wide tensor reduces 128 elements a row, not
+        # the tensor's 256: four rows put a row in one warp.
+        def head_sum(x: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            out = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :128].sum(-1)
+            return out
+
+        self.assertPacks(
+            self._bind(
+                head_sum, torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE)
+            ),
+            [4],
+        )
+
+    def test_widest_load_bounds_growth_in_any_load_order(self) -> None:
+        # 32 lanes of one 4-element fp32 vector cover 128 columns: a 256-wide
+        # row keeps warps on each segment, so the seed is unchanged whichever
+        # load comes first. At 128 columns both orders pack four rows.
+        def fp16_first(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, _ = a.shape
+            out = torch.empty([m], device=a.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                x = a[tile_m, :].to(torch.float32)
+                y = b[tile_m, :]
+                out[tile_m] = (x * y).sum(-1)
+            return out
+
+        def fp32_first(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, _ = a.shape
+            out = torch.empty([m], device=a.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                y = b[tile_m, :]
+                x = a[tile_m, :].to(torch.float32)
+                out[tile_m] = (x * y).sum(-1)
+            return out
+
+        for cols, packed in ((256, False), (128, True)):
+            a = torch.randn(1024, cols, device=DEVICE, dtype=torch.float16)
+            b = torch.randn(1024, cols, device=DEVICE, dtype=torch.float32)
+            for body in (fp16_first, fp32_first):
+                with self.subTest(cols=cols, order=body.__name__):
+                    bound = self._bind(body, a, b)
+                    if packed:
+                        self.assertPacks(bound, [4])
+                    else:
+                        self.assertUnchanged(bound)
+                        self.assertEqual(
+                            _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False),
+                            ([1], 4),
+                        )
+
+    def test_growing_loads_stay_within_the_byte_bound(self) -> None:
+        # y[tile_m, :] grows with the rows and reads no reduced axis, so only the
+        # byte bound holds it: four rows of a 512-wide fp16 y read 32 bytes a
+        # thread and pack; of a 1024-wide one, 64 bytes, and keep one row.
+        def scale_by_row_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty_like(y)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = y[tile_m, :] * x[tile_m, :].sum(-1)[:, None]
+            return out
+
+        x = torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        self.assertPacks(
+            self._bind(
+                scale_by_row_sum,
+                x,
+                torch.randn(1024, 512, device=DEVICE, dtype=HALF_DTYPE),
+            ),
+            [4],
+        )
+        wide = self._bind(
+            scale_by_row_sum,
+            x,
+            torch.randn(1024, 1024, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        self.assertUnchanged(wide)
+        self.assertEqual(
+            _reduction_seed(wide, HOPPER_HARDWARE, 132, pack=False), ([1], 4)
+        )
+
+    def test_each_vector_rule_decides_its_own_pair(self) -> None:
+        # Each pair differs in the one property its rule reads; the first keeps
+        # its one-row tile, the second packs.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        def slice4_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 4:260].to(torch.float32).sum(-1)
+            return out
+
+        def slice8_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 8:264].to(torch.float32).sum(-1)
+            return out
+
+        def unit_dim_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 0, :].to(torch.float32).sum(-1)
+            return out
+
+        def half(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, dtype=HALF_DTYPE)
+
+        def dynamic(x: torch.Tensor) -> BoundKernel:
+            return helion.kernel(row_sum, backend="triton", static_shapes=False).bind(
+                (x,)
+            )
+
+        for name, keeps, packs in (
+            # A slice start moves the base: 8 bytes in, a vector of 4 covers 128
+            # of the 256 columns; 16 bytes in, a vector of 8 covers them all.
+            (
+                "slice start",
+                self._bind(slice4_sum, half(1024, 264)),
+                self._bind(slice8_sum, half(1024, 264)),
+            ),
+            # A symbolic extent counts when its hint is a multiple of 16: 200
+            # and 192 columns over rows 256 apart.
+            (
+                "symbolic extent",
+                dynamic(half(1024, 256)[:, :200]),
+                dynamic(half(1024, 256)[:, :192]),
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertUnchanged(keeps)
+                self.assertEqual(
+                    _reduction_seed(keeps, HOPPER_HARDWARE, 132, pack=False), ([1], 4)
+                )
+                self.assertPacks(packs, [4])
+        with self.subTest(case="size-1 dim"):
+            # A size-1 dim's stride is never stepped: an odd one does not count.
+            odd = torch.empty_strided(
+                (1024, 1, 256), (256, 3, 1), device=DEVICE, dtype=HALF_DTYPE
+            )
+            self.assertPacks(self._bind(unit_dim_sum, odd), [4])
+
+    def test_vector_width_is_one_16_byte_access(self) -> None:
+        # A lane reads one 16-byte vector: 8 fp16 or 4 fp32 elements.
+        def row_sum(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        for dtype, vector in ((torch.float16, 8), (torch.float32, 4)):
+            with self.subTest(dtype=dtype):
+                kf = self._bind(
+                    row_sum, torch.randn(1024, 128, device=DEVICE, dtype=dtype)
+                ).config_spec.reduction_kernel_fact
+                assert kf is not None
+                self.assertEqual(
+                    [width for _graph, _tile, width, _fed in kf.load_vectors],
+                    [vector],
+                )
+
+    def test_a_view_of_a_fresh_allocation_counts_its_offset(self) -> None:
+        # A wrapper-allocated buffer read through a view 8 bytes into each row
+        # is not 16-byte aligned (a vector of 1); 16 bytes in, it is (8).
+        def view_sum_at_4(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            buf = torch.empty([m, n + 8], device=x.device, dtype=x.dtype)
+            view = buf[:, 4 : 4 + n]
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                view[tile_m, :] = x[tile_m, :]
+            hl.barrier()
+            for tile_m in hl.tile(m):
+                out[tile_m] = view[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        def view_sum_at_8(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            buf = torch.empty([m, n + 8], device=x.device, dtype=x.dtype)
+            view = buf[:, 8 : 8 + n]
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                view[tile_m, :] = x[tile_m, :]
+            hl.barrier()
+            for tile_m in hl.tile(m):
+                out[tile_m] = view[tile_m, :].to(torch.float32).sum(-1)
+            return out
+
+        x = torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE)
+        for body, vector in ((view_sum_at_4, 1), (view_sum_at_8, 8)):
+            with self.subTest(view=body.__name__):
+                kf = self._bind(body, x).config_spec.reduction_kernel_fact
+                assert kf is not None
+                self.assertEqual(
+                    [width for _graph, _tile, width, _fed in kf.load_vectors],
+                    [8, vector],
+                )
+
+    def test_a_0d_extra_mask_keeps_vectors(self) -> None:
+        # A 0-d mask is the same for the whole row: the load keeps its vector.
+        def flag_masked_sum(x: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            m, n = x.shape
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                on = flags[0] > 0
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(n, block_size=128):
+                    v = hl.load(x, [tile_m, tile_n], extra_mask=on)
+                    acc = acc + v.to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        self.assertPacks(
+            self._bind(
+                flag_masked_sum,
+                torch.randn(1024, 256, device=DEVICE, dtype=HALF_DTYPE),
+                torch.ones(4, device=DEVICE, dtype=torch.int32),
+            ),
+            [4],
+        )
+
+    def test_readers_come_from_the_reductions_own_graph(self) -> None:
+        # The root's sum reads only broadcasts (x by row, w by column), so it has
+        # no load that reads its segments; the sum in the inner loop has one,
+        # but in another graph. The seed keeps one row.
+        def broadcast_and_inner_sum(
+            x: torch.Tensor, w: torch.Tensor, y: torch.Tensor
+        ) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = (x[tile_m][:, None] + w[None, :]).to(torch.float32).sum(-1)
+                for _tile_k in hl.tile(4, block_size=1):
+                    acc = acc + y[tile_m, :].to(torch.float32).sum(-1)
+                out[tile_m] = acc
+            return out
+
+        bound = self._bind(
+            broadcast_and_inner_sum,
+            torch.randn(1024, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        self.assertUnchanged(bound)
+        self.assertEqual(
+            _reduction_seed(bound, HOPPER_HARDWARE, 132, pack=False), ([1], 4)
+        )
+
+    def test_an_axis_bounding_an_inner_tile_does_not_grow(self) -> None:
+        # tile_m bounds the inner hl.tile(tile_m.begin, tile_m.end): growing it
+        # would also grow that tile, which the bounds cannot see, so the row
+        # sum keeps its one-row tile.
+        def bounded_rows_sum(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            out2 = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :].to(torch.float32).sum(-1)
+                for tile_i in hl.tile(tile_m.begin, tile_m.end):
+                    out2[tile_i] = y[tile_i].to(torch.float32) * 2
+            return out, out2
+
+        bound = self._bind(
+            bounded_rows_sum,
+            torch.randn(1024, 128, device=DEVICE, dtype=HALF_DTYPE),
+            torch.randn(1024, device=DEVICE, dtype=HALF_DTYPE),
+        )
+        for hardware, num_sm in self.TARGETS:
+            with self.subTest(hardware=hardware.compute_capability):
+                self.assertEqual(_reduction_seed(bound, hardware, num_sm), ([1, 1], 4))
+                self.assertEqual(
+                    _reduction_seed(bound, hardware, num_sm, pack=False),
+                    ([1, 1], 4),
+                )
+
+    def test_symbolic_slice_bounds_keep_their_tile(self) -> None:
+        # A dynamic row read from column 8 has the extent n - 8, an expression
+        # Triton does not specialize (its hint, 256, is a multiple of 16; the
+        # rows are 272 apart). A slice stop that is a launch argument (:k) may
+        # be clamped. Both read 1 element a lane and keep their tile.
+        def from_column_8(x: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, 8:].to(torch.float32).sum(-1)
+            return out
+
+        def up_to_k(x: torch.Tensor, k: int) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                out[tile_m] = x[tile_m, :k].to(torch.float32).sum(-1)
+            return out
+
+        half = functools.partial(torch.randn, device=DEVICE, dtype=HALF_DTYPE)
+        for name, bound in (
+            (
+                "expression extent",
+                helion.kernel(
+                    from_column_8, backend="triton", static_shapes=False
+                ).bind((half(1024, 272)[:, :264],)),
+            ),
+            ("symbolic stop", self._bind(up_to_k, half(1024, 256), 128)),
+        ):
+            with self.subTest(case=name):
+                kf = bound.config_spec.reduction_kernel_fact
+                assert kf is not None
+                self.assertEqual(
+                    [width for _graph, _tile, width, _fed in kf.load_vectors], [1]
+                )
+                self.assertUnchanged(bound)
+
+    def test_dynamic_shapes_count_the_full_row(self) -> None:
+        # With dynamic shapes the row is still a 96-element (128 padded)
+        # segment: four rows, as with static shapes.
+        self.assertPacks(self._rms_norm(2048, 96, static_shapes=False), [4])
+
+    def test_stride_read_leaves_the_shape_env_alone(self) -> None:
+        # A dynamic-shape kernel that specializes its strides: x.stride(0) is a
+        # product of size symbols, and evaluating it to an int at bind would add
+        # a guard and replace those symbols. The vector analysis reads such a
+        # stride by its hint, so bind leaves the shape env as it does without it.
+        def row_sums(x: torch.Tensor) -> torch.Tensor:
+            hl.specialize(x.stride())
+            m, n, _ = x.shape
+            out = torch.empty([m, n], device=x.device, dtype=torch.float32)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = x[tile_m, tile_n, :].to(torch.float32).sum(-1)
+            return out
+
+        x = torch.randn(64, 8, 128, device=DEVICE, dtype=HALF_DTYPE)
+        states = []
+        for analyzed in (True, False):
+            with ExitStack() as stack:
+                if not analyzed:
+                    stack.enter_context(
+                        patch(
+                            "helion._compiler.device_ir_analysis._load_vector_elements",
+                            return_value=1,
+                        )
+                    )
+                bound = helion.kernel(
+                    row_sums, backend="triton", static_shapes=False
+                ).bind((x,))
+            shape_env = bound.env.shape_env
+            states.append((len(shape_env.guards), dict(shape_env.replacements)))
+        self.assertEqual(states[0], states[1])
+
+    @skipIfNotCUDA()
+    def test_packed_rows_get_a_warp_each_in_ttgir(self) -> None:
+        # The packing rule rests on Triton's layout: with the reduced axis
+        # contiguous and covered by 32 lanes of one vector, four rows over four
+        # warps give each row its own warp. Compile the packed seed and the
+        # one-row seed and read the reduction operand's warpsPerCTA, so a
+        # Triton release that hands out warps another way fails here.
+        # Imported here: the module also runs where Triton is not installed.
+        from triton.runtime.jit import JITFunction
+
+        sum_kernel = import_example("sum").sum_kernel
+        x = torch.randn(1024, 128, device=DEVICE, dtype=torch.float16)
+        warps = {}
+        for pack in (True, False):
+            bound = helion.kernel(sum_kernel.fn, backend="triton").bind((x,))
+            block_sizes, num_warps = _reduction_seed(
+                bound, HOPPER_HARDWARE, 132, pack=pack
+            )
+            fn = bound.compile_config(
+                helion.Config(block_sizes=block_sizes, num_warps=num_warps)
+            )
+            torch.testing.assert_close(fn(x), x.sum(-1), rtol=1e-2, atol=1e-1)
+            jit = next(v for v in fn.__globals__.values() if isinstance(v, JITFunction))
+            (compiled,) = jit.device_caches[x.device.index][0].values()
+            ttgir = compiled.asm["ttgir"]
+            layouts = dict(
+                re.findall(
+                    r"^(#\w+) = #ttg\.blocked<\{.*?warpsPerCTA = \[([^\]]*)\]",
+                    ttgir,
+                    re.MULTILINE,
+                )
+            )
+            (operand,) = re.findall(
+                r'"tt\.reduce"\(.*?\}\) : \(tensor<[^>]*?, (#\w+)>\)', ttgir, re.DOTALL
+            )
+            warps[pack] = (block_sizes, layouts[operand])
+        self.assertEqual(warps[True], ([4], "4, 1"))
+        self.assertEqual(warps[False], ([1], "1, 4"))
 
 
 class TestTritonReductionHeuristicUnit(TestCase):
