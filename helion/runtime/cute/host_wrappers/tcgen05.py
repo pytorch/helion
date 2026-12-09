@@ -94,6 +94,7 @@ def append_epilogue_tma_wrapper(
     transposed: bool = False,
     bounded_output_shift: bool = False,
     extents: tuple[int, int] | None = None,
+    bool_storage: bool = False,
 ) -> None:
     assert len(kernel_args) == 2
     assert orientation in ("mn", "nm")
@@ -167,7 +168,11 @@ def append_epilogue_tma_wrapper(
         if swap_view
         else f"(arg{tensor_idx}_stride0, arg{tensor_idx}_stride1, 0)"
     )
-    gmem_pointer = f"arg{tensor_idx}.iterator"
+    gmem_pointer = (
+        f"cute.recast_ptr(arg{tensor_idx}.iterator, dtype=cutlass.Uint8)"
+        if bool_storage
+        else f"arg{tensor_idx}.iterator"
+    )
     if bounded_output_shift:
         if not rank3_mnl_tensor or column_major or ctx.descriptors is not None:
             raise exc.BackendUnsupported(
@@ -184,8 +189,13 @@ def append_epilogue_tma_wrapper(
             if worklist_nm_store
             else f"(arg{tensor_idx}_stride0, arg{tensor_idx}_stride1, arg{tensor_idx}_stride0)"
         )
+        base_ptr = (
+            f"cute.recast_ptr(arg{tensor_idx}.iterator, dtype=cutlass.Uint8)"
+            if bool_storage
+            else f"arg{tensor_idx}.iterator"
+        )
         gmem_pointer = (
-            f"(arg{tensor_idx}.iterator - cutlass.Int64(arg{tensor_idx}_shape0) "
+            f"({base_ptr} - cutlass.Int64(arg{tensor_idx}_shape0) "
             f"* cutlass.Int64(arg{tensor_idx}_stride0))"
         )
     if extents is not None and not worklist_nm_store and not bounded_output_shift:
@@ -245,6 +255,15 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     c_stage_count = ctx.plan_int("c_stage_count")
     output_dtype = str(plan["output_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
+    d_bool_storage = bool(plan.get("d_bool_storage"))
+    # PyTorch stores ``torch.bool`` as 1-byte values (0/1), whereas CuTe DSL
+    # treats ``cutlass.Boolean`` as 1-bit; recast the GMEM pointer to
+    # ``cutlass.Uint8`` so TMA stores write 1-byte entries matching PyTorch.
+    d_ptr_expr = (
+        f"cute.recast_ptr(arg{d_idx}.iterator, dtype=cutlass.Uint8)"
+        if d_bool_storage
+        else f"arg{d_idx}.iterator"
+    )
     d_tensor_name = None
     hier_layout = plan.get("d_hier_layout")
     if hier_layout is not None:
@@ -254,13 +273,22 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         hier_shape, hier_stride = cast("list[str]", hier_layout)
         d_tensor_name = f"{kernel_args[0]}_d_hier"
         ctx.body.append(
-            f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
             f"layout=cute.make_layout({hier_shape}, stride={hier_stride}))"
         )
     elif bool(plan.get("d_leading_passthrough")):
         d_tensor_name = f"{kernel_args[0]}_d_tma"
         if (d_extents := plan.get("d_extents")) is None:
-            ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, (1, 2, 0))
+            if d_bool_storage:
+                ctx.body.append(
+                    f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
+                    f"layout=cute.make_layout("
+                    f"(arg{d_idx}_shape1, arg{d_idx}_shape2, arg{d_idx}_shape0), "
+                    f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
+                    f"arg{d_idx}_stride0)))"
+                )
+            else:
+                ctx.append_permuted_cute_tensor_view(d_tensor_name, d_idx, (1, 2, 0))
         else:
             # A batched destination larger than the GEMM: its (M, N, L) view
             # stops at the GEMM's (M, N), as a rank-2 one's does below. Keep
@@ -270,7 +298,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             rows_expr = _dynamic_size_one_extent(rows)
             cols_expr = _dynamic_size_one_extent(cols)
             ctx.body.append(
-                f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+                f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
                 f"layout=cute.make_layout(({rows_expr}, {cols_expr}, "
                 f"arg{d_idx}_shape0), "
                 f"stride=(arg{d_idx}_stride1, arg{d_idx}_stride2, "
@@ -286,9 +314,15 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         cols_expr = _dynamic_size_one_extent(cols)
         d_tensor_name = f"{kernel_args[0]}_d_view"
         ctx.body.append(
-            f"    {d_tensor_name} = cute.make_tensor(arg{d_idx}.iterator, "
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
             f"layout=cute.make_layout(({rows_expr}, {cols_expr}), "
             f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride1)))"
+        )
+    elif d_bool_storage and not bool(plan.get("rank3_mnl_tensor")):
+        d_tensor_name = f"{kernel_args[0]}_d_u8"
+        ctx.body.append(
+            f"    {d_tensor_name} = cute.make_tensor({d_ptr_expr}, "
+            f"layout=arg{d_idx}.layout)"
         )
     _refuse_layouts_off_their_tensor_maps(ctx)
     append_epilogue_tma_wrapper(
@@ -315,6 +349,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             if (d_extents := plan.get("d_extents")) is None
             else cast("tuple[int, int]", tuple(cast("list[int]", d_extents)))
         ),
+        bool_storage=d_bool_storage,
     )
 
 

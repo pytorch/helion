@@ -217,7 +217,6 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
                 (a, w, torch.empty((), dtype=torch.float32)),
             ),
             ("bare_bool", mm_bool_out, (a, w, False)),
-            ("cast_to_bool", mm_bool_out, (a, w, True)),
         ):
             with (
                 self.subTest(case=label),
@@ -231,6 +230,20 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
                 self.assertTrue(seeds_refused)
                 with self.assertRaises(exc.BackendUnsupported):
                     bound_refused.to_code(seeds_refused[0].config)
+
+        # Explicit float -> torch.bool terminal cast is now supported via uint8 TMA store.
+        with (
+            self.subTest(case="cast_to_bool"),
+            tcgen05_target(),
+            patch_target_facts(num_sm=152),
+        ):
+            bound_bool = helion.kernel(
+                mm_bool_out, backend="cute", static_shapes=True
+            )._bind_isolated((a, w, True))
+            seeds_bool = bound_bool.config_spec.autotune_seed_configs()
+            self.assertTrue(seeds_bool)
+            code_bool = bound_bool.to_code(seeds_bool[0].config)
+            self.assertIn("cutlass.Uint8", code_bool)
 
     @onlyBackends(["cute"])
     def test_tcgen05_cluster_n2_seed_guard_odd_n_and_n_edge(self) -> None:

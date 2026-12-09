@@ -983,6 +983,12 @@ def full_slice_target() -> Generator[None, None, None]:
         yield
 
 
+def epilogue_role(code: str) -> str:
+    """Slice rendered CuTe tcgen05 kernel source from the epilogue role's C tile."""
+    start = code.index("tcgen05_gC = cute.local_tile(")
+    return code[start:]
+
+
 def bind_full_slice_matmul(
     function: Callable[..., object],
     args: tuple[torch.Tensor, ...],

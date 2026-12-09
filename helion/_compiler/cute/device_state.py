@@ -1201,24 +1201,39 @@ class CuteDeviceFunctionState:
     def register_paired_fanout_store(
         self, store: FanoutStore, post_loop_stmts: Sequence[ast.AST]
     ) -> bool:
-        """Keep the first marked body alive until its complete second store."""
+        """Collect all N fanout stores in graph order and splice once complete.
+
+        Returns ``False`` for store 0 (whose marked body receives the fused
+        loop) and ``True`` for every subsequent store (whose standalone body
+        and post-loop teardown are folded into store 0).
+        """
         from .epilogue_fanout import combine_stores
 
         tcgen05 = self.tcgen05
-        first, second = store.plan.stores
+        first = store.plan.stores[0]
         if store.site is first:
             if first in tcgen05.pending_paired_stores:
                 raise exc.BackendUnsupported("cute", "duplicate paired fanout store")
-            tcgen05.pending_paired_stores[first] = store
+            tcgen05.pending_paired_stores[first] = [store]
             return False
-        if store.site is not second or first not in tcgen05.pending_paired_stores:
+        pending = tcgen05.pending_paired_stores.get(first)
+        if pending is None:
             raise exc.BackendUnsupported("cute", "unordered paired fanout stores")
-        combine_stores(tcgen05.pending_paired_stores.pop(first), store)
+        expected_index = len(pending)
+        if (
+            expected_index >= len(store.plan.stores)
+            or store.site is not store.plan.stores[expected_index]
+        ):
+            raise exc.BackendUnsupported("cute", "unordered paired fanout stores")
+        pending.append(store)
         tcgen05.per_tile_stmt_ids.remove(id(store.main))
         tcgen05.epi_role_stmt_ids.remove(id(store.main))
         tcgen05.post_loop_stmt_ids.difference_update(
             id(stmt) for stmt in post_loop_stmts
         )
+        if len(pending) == len(store.plan.stores):
+            combine_stores(*tcgen05.pending_paired_stores.pop(first))
+            tcgen05.fanout_shared_rings.pop(first, None)
         return True
 
     def register_tcgen05_sched_pipeline_plan(

@@ -558,8 +558,8 @@ def test_tma_illegal_aux_views_keep_the_staged_modes_off(view: str) -> None:
 
 def test_shared_fanout_takes_the_ring() -> None:
     """The two-output fanout family (``se_block_fwd``) keeps the shared
-    schedule with the epilogue-issued ring; its one ``x`` ring costs the
-    pair's fourth AB stage at bk=128 (two C rings beside it)."""
+    schedule with the epilogue-issued ring; sharing one C ring across both
+    outputs preserves all four AB stages at bk=128 beside the ``x`` ring."""
     args = (
         torch.empty((4096, 1024), dtype=torch.float16),
         torch.empty((1024, 1024), dtype=torch.float16),
@@ -579,8 +579,8 @@ def test_shared_fanout_takes_the_ring() -> None:
     }
     fixed = _normalize(_gated_pair, args, config, fix=True)
     assert fixed["tcgen05_epilogue_fanout"] == "shared"
-    assert fixed[MODE] == EPI_TMA and fixed["tcgen05_ab_stages"] == 3
-    code = _render(_gated_pair, args, dict(config, tcgen05_ab_stages=3))
+    assert fixed[MODE] == EPI_TMA and fixed["tcgen05_ab_stages"] == 4
+    code = _render(_gated_pair, args, dict(config, tcgen05_ab_stages=4))
     epilogue = _epilogue(code)
     assert code.count("'kind': 'tcgen05_aux_tma'") == 1
     prefetch = epilogue.index("for _tcgen05_aux_prefetch in cutlass.range(")

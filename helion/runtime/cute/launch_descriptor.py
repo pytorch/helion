@@ -427,7 +427,12 @@ def _compiled_dtypes(
                 for index in cast("Sequence[int]", plan.get(key) or ())
             ]
         elif kind == "tcgen05_d_tma":
-            named = [(plan.get("d_idx"), plan.get("output_dtype"))]
+            output = (
+                "cutlass.Boolean"
+                if bool(plan.get("d_bool_storage"))
+                else plan.get("output_dtype")
+            )
+            named = [(plan.get("d_idx"), output)]
         elif kind == "tcgen05_aux_tma":
             named = [(plan.get("c_idx"), plan.get("input_dtype"))]
         elif kind in ATTENTION_PLAN_KINDS:

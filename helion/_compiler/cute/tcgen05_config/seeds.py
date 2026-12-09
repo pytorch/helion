@@ -3731,6 +3731,14 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
     # fp32 SMEM-staged MMA path).
     if state.matmul_input_dtype not in (torch.bfloat16, torch.float16):
         return False
+    if (
+        state.rowvec_aux_facts is not None
+        and state.rowvec_aux_facts.output_itemsize != 2
+    ):
+        return False
+    ab3 = state.ab_stages_three_search_constraints
+    if ab3 is not None and ab3.output_dtype_bytes not in (None, 2):
+        return False
     if state.matmul_explicit_epi_tile_compatible is not True:
         return False
     fragments = facts._matmul_block_fragments(state)

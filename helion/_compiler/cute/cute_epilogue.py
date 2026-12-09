@@ -3423,13 +3423,7 @@ def analyze_tcgen05_unary_epilogue_chain(
     if not target_fx_nodes:
         return None
 
-    # Reject non-floating final store destinations (e.g., bare boolean
-    # comparisons or integer outputs that tcgen05 output staging does not yet
-    # support).
     value_dtype = _node_tensor_dtype(value_node)
-    if value_dtype is not None and not value_dtype.is_floating_point:
-        return None
-
     chain_input: object = value_node
     stripped_terminal_cast = False
     if (
@@ -3444,6 +3438,19 @@ def analyze_tcgen05_unary_epilogue_chain(
         stripped_terminal_cast = True
     if not isinstance(chain_input, torch.fx.Node):
         return None
+
+    # Reject non-floating final store destinations (e.g., bare boolean
+    # comparisons or integer outputs), except explicit floating -> torch.bool
+    # terminal casts supported by tcgen05 uint8/bool TMA store staging.
+    if value_dtype is not None and not value_dtype.is_floating_point:
+        chain_src_dtype = _node_tensor_dtype(chain_input)
+        if not (
+            value_dtype is torch.bool
+            and stripped_terminal_cast
+            and chain_src_dtype is not None
+            and chain_src_dtype.is_floating_point
+        ):
+            return None
 
     if inner_outputs_by_graph_id is None:
         if state is None:
