@@ -158,6 +158,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CHOICES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_SEARCH_CHOICES
+from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -511,6 +512,35 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
             and _tile_in_fragments(fragments, (128, 128, 64))
         )
     m, n, k = cast("tuple[int, int, int]", extents)
+
+    def _tile_ok() -> bool:
+        if _tile_in_fragments(fragments, (128, 64, 64)):
+            return True
+        tf = state.tile_factor
+        if tf is None and not state.staged_epilogue:
+            return False
+
+        def _axis_reaches(axis: int, value: int) -> bool:
+            frag = fragments[axis]
+            if frag.low <= value <= frag.high:
+                return True
+            if tf is not None and (
+                (axis == 0 and tf.axis == "m") or (axis == 1 and tf.axis == "n")
+            ):
+                unit = tf.logical_size * tf.paired_scale
+                return any(unit * f == value for f in tf.allowed_factors)
+            if tf is not None and axis == 1 and tf.secondary_block_id is not None:
+                return any(
+                    tf.secondary_logical_size * f == value for f in tf.allowed_factors
+                )
+            return False
+
+        return (
+            (_axis_reaches(0, 128) or _axis_reaches(0, 256))
+            and any(_axis_reaches(1, bn) for bn in (64, 128, 256))
+            and _axis_reaches(2, 64)
+        )
+
     return (
         # a batch of matrices over an M edge, an N edge or a K tail, which the
         # batched pair's TMA loads zero-fill and its 3-D TMA store clips
@@ -522,7 +552,7 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
             or unbatched_pair128_m_edge_admitted(state)
             or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0)
         )
-        and _tile_in_fragments(fragments, (128, 64, 64))
+        and _tile_ok()
     )
 
 
@@ -1862,6 +1892,10 @@ def optional_fragments(
         "tcgen05_num_epi_warps": num_epi_warps_fragment,
         TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: EnumFragment(l2_swizzle_choices),
     }
+    if state.tile_factor is not None:
+        fragments[TCGEN05_TILE_FACTOR_CONFIG_KEY] = EnumFragment(
+            state.tile_factor.allowed_factors
+        )
     split_k_choices = split_k_search_choices(state)
     if not for_search or split_k_choices:
         # Run each output tile's K loop on this many CTAs (the flat

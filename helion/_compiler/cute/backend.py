@@ -102,6 +102,7 @@ from .state import new_env_state
 from .target_facts import validate_grid_yz
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from .tcgen05_prologue import ALTERNATE_PROLOGUE_IMPORT
 from .tcgen05_prologue import PROLOGUE_RUNTIME_IMPORT
@@ -970,17 +971,47 @@ def _detect_specialized_mma_loop(
         candidates[0][1], config, inactive_root_block_ids=inactive_root_block_ids
     )
     assert root_mn_block_ids is not None
-    root_layout = _specialized_mma_root_thread_layout(root_mn_block_ids, config)
-    if root_layout is None:
-        return False
-    (
-        bm,
-        bn,
-        root_m_threads,
-        root_n_threads,
-        root_m_threads_explicit,
-        root_n_threads_explicit,
-    ) = root_layout
+    fixed_n = candidates[0][1].operands.rhs.rhs_fixed_n
+    if fixed_n is not None:
+        from .cute_mma import _tcgen05_root_m_threads
+        from .cute_mma import _tcgen05_root_n_threads
+
+        bm_raw = env.block_sizes[root_mn_block_ids[0]].from_config(config)
+        if not isinstance(bm_raw, int):
+            return False
+        if fixed_n.tiled_n_block_id is not None:
+            bn_raw = env.block_sizes[fixed_n.tiled_n_block_id].from_config(config)
+            if not isinstance(bn_raw, int):
+                return False
+            bm, bn = bm_raw, 2 * bn_raw
+        else:
+            bm, bn = bm_raw, fixed_n.width
+        m_req = env.config_spec.num_threads.config_get(
+            config.num_threads, root_mn_block_ids[0], 0
+        )
+        n_req = (
+            env.config_spec.num_threads.config_get(
+                config.num_threads, root_mn_block_ids[1], 0
+            )
+            if root_mn_block_ids[1] >= 0
+            else 0
+        )
+        root_m_threads_explicit = m_req > 0
+        root_n_threads_explicit = n_req > 0
+        root_m_threads = m_req if m_req > 0 else _tcgen05_root_m_threads(bm, bn)
+        root_n_threads = n_req if n_req > 0 else _tcgen05_root_n_threads(bn)
+    else:
+        root_layout = _specialized_mma_root_thread_layout(root_mn_block_ids, config)
+        if root_layout is None:
+            return False
+        (
+            bm,
+            bn,
+            root_m_threads,
+            root_n_threads,
+            root_m_threads_explicit,
+            root_n_threads_explicit,
+        ) = root_layout
     (bk,) = block_sizes
     if not isinstance(bk, int):
         return False
@@ -1957,6 +1988,18 @@ class CuteBackend(Backend):
                 f"{TCGEN05_SPLIT_K_CONFIG_KEY} > 1 requires the flat one-CTA "
                 "tcgen05 GEMM pipeline, which this kernel did not take"
             )
+        tile_factor_val = fn.config.get(TCGEN05_TILE_FACTOR_CONFIG_KEY, 1)
+        if (
+            isinstance(tile_factor_val, int)
+            and not isinstance(tile_factor_val, bool)
+            and tile_factor_val > 1
+            and not fn.cute_state.tcgen05.tile_factor_applied
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{TCGEN05_TILE_FACTOR_CONFIG_KEY} > 1 requires a tcgen05 staged "
+                "or reduction-sink epilogue, which this config did not take",
+            )
         grid_multiplier = fn.cute_state.lanes.launch_grid_multiplier
         item_group = fn.cute_state.lanes.attention_item_group
         if item_group != 1:
@@ -2866,9 +2909,17 @@ class CuteBackend(Backend):
 
         env = CompileEnvironment.current()
         m_axis = block_ids.index(specialized_mma_plan.m_block_id)
-        n_axis = block_ids.index(specialized_mma_plan.n_block_id)
+        n_axis = (
+            block_ids.index(specialized_mma_plan.n_block_id)
+            if specialized_mma_plan.n_block_id >= 0
+            else None
+        )
         m_block_size = block_sizes[m_axis]
-        n_block_size = block_sizes[n_axis]
+        n_block_size = (
+            specialized_mma_plan.fixed_n_width
+            if specialized_mma_plan.fixed_n_width is not None
+            else (block_sizes[n_axis] if n_axis is not None else None)
+        )
         # The generic SIMT budget above can resolve an automatic
         # M axis before this specialized plan is known. Preserve
         # the original auto setting: that temporary width is not
@@ -2885,18 +2936,19 @@ class CuteBackend(Backend):
             and isinstance(n_block_size, int)
             else num_threads_config[m_axis]
         )
-        root_n_threads = (
-            _tcgen05_root_n_threads(
-                int(n_block_size),
-                epi_warp_groups=launch_epi_warp_groups_knob(config),
-            )
-            if original_num_threads_config[n_axis] == 0
-            and isinstance(n_block_size, int)
-            else num_threads_config[n_axis]
-        )
         result = list(num_threads_config)
         result[m_axis] = root_m_threads
-        result[n_axis] = root_n_threads
+        if n_axis is not None:
+            root_n_threads = (
+                _tcgen05_root_n_threads(
+                    int(n_block_size),
+                    epi_warp_groups=launch_epi_warp_groups_knob(config),
+                )
+                if original_num_threads_config[n_axis] == 0
+                and isinstance(n_block_size, int)
+                else num_threads_config[n_axis]
+            )
+            result[n_axis] = root_n_threads
         return result
 
     def free_iota_reductions(

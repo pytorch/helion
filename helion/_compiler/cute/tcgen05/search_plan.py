@@ -41,6 +41,7 @@ from ..tcgen05_config import surface
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
 from ..tcgen05_constants import TCGEN05_EPILOGUE_BOUND_MIN_WAVES
+from ..tcgen05_constants import TCGEN05_FIXED_N_TWO_CTA_TILES
 from ..tcgen05_constants import TCGEN05_K_TAIL_PERSISTENT_MIN_N
 from ..tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
 from ..tcgen05_constants import TCGEN05_N_MAJOR_B_ONE_WAVE_MAX_K_BLOCKS
@@ -1747,6 +1748,7 @@ def _plan_cute_tcgen05_search_candidate(
     batched_ab_tma: bool = False,
     contraction_under_device_if: bool = False,
     dual_b_count: int = 1,
+    override_static_n: int | None = None,
 ) -> _CuteTcgen05SearchPlanningResult:
     """Plan one candidate and retain guards even when the candidate is rejected.
 
@@ -1772,6 +1774,8 @@ def _plan_cute_tcgen05_search_candidate(
         None if problem_extent is None else _static_dim_value(env, problem_extent)
         for problem_extent in problem_extents
     )
+    if override_static_n is not None:
+        static_n = override_static_n
     required_specialized_vars: set[sympy.Symbol] = set()
     guards_complete = True
     if allow_dynamic_hints:
@@ -2398,6 +2402,7 @@ def enable_cute_tcgen05_search(
     dual_b_preact_dtype_bytes: int = 0,
     dual_b_interleaved_only: bool = False,
     has_col_reduction_sink: bool = False,
+    fixed_n_width: int | None = None,
 ) -> None:
     """Apply one preflighted tcgen05 search plan to the shared config.
 
@@ -2443,9 +2448,15 @@ def enable_cute_tcgen05_search(
                 _fixed_matmul_block_size(n_block_id),
                 _fixed_matmul_block_size(k_block_id),
             )
-            if has_leading_passthrough or has_col_reduction_sink
+            if (
+                has_leading_passthrough
+                or has_col_reduction_sink
+                or spec.tcgen05.staged_epilogue
+                or spec.tcgen05.tile_factor is not None
+            )
             else (None, None, None)
         ),
+        fixed_n_width=fixed_n_width,
     )
     static_m = plan.static_m
     static_n = plan.static_n
@@ -2681,6 +2692,13 @@ def enable_cute_tcgen05_search(
             max_search_k = whole_k_tile
     cluster_m2_max_k_tiles = tcgen05_two_cta_max_k_tiles(input_dtype.itemsize)
     max_cluster_m2_search_k = cluster_m2_max_k_tiles * max_search_k
+    fixed_n_tile = spec.tcgen05.matmul_fixed_block_sizes[1]
+    fixed_n_two_cta_tile = (
+        fixed_n_tile
+        if (spec.tcgen05.staged_epilogue or has_col_reduction_sink)
+        and fixed_n_tile in TCGEN05_FIXED_N_TWO_CTA_TILES
+        else None
+    )
     if static_m is None or static_n is None or static_k is None:
         allow_whole_k_persistent_pid_types = False
         allow_small_n_persistent_pid_types = False
@@ -2798,6 +2816,10 @@ def enable_cute_tcgen05_search(
                 # a GEMM one narrow N tile wide runs the 256 x N pair, unless
                 # a registered block size leaves its 256 x 128 tile out
                 or facts.narrow_n_pair_gemm(spec.tcgen05)
+                or (
+                    fixed_n_two_cta_tile is not None
+                    and static_n % fixed_n_two_cta_tile == 0
+                )
             )
             and static_k <= max_cluster_m2_search_k
         )
@@ -2905,7 +2927,11 @@ def enable_cute_tcgen05_search(
                 cluster_n = TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
             else:
                 cluster_m = TCGEN05_TWO_CTA_BLOCK_M
-                cluster_n = TCGEN05_TWO_CTA_BLOCK_N // dual_b_count
+                cluster_n = (
+                    fixed_n_two_cta_tile
+                    if fixed_n_two_cta_tile is not None
+                    else TCGEN05_TWO_CTA_BLOCK_N // dual_b_count
+                )
             # Partial last tiles run too (the persistent pair schedules clip
             # them): a 1000x2560 GEMM is 40 256x256 pairs, not 30.
             work_clusters = (

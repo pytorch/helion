@@ -631,6 +631,7 @@ class CuteTcgen05State:
     # codegen rejects the config otherwise.
     program_id_divisor: int = 1
     split_k_applied: bool = False
+    tile_factor_applied: bool = False
 
 
 @dataclasses.dataclass

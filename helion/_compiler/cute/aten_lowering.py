@@ -599,7 +599,20 @@ def _codegen_fused_mm_add_cute(
     """Shared ``aten.addmm`` / ``aten.baddbmm`` lowering (``batched`` selects
     the baddbmm-only N-collapse fold and its error text)."""
     from .cute_mma import codegen_cute_mma
+    from .tcgen05.fixed_n import is_suppressed_interleaved_partner
 
+    cute_state = ctx.cg.device_function.cute_state
+    if (
+        not batched
+        and cute_state.tcgen05.matmul_fx_nodes
+        and isinstance(node.args[0], Node)
+        and is_suppressed_interleaved_partner(
+            ctx.cg.device_function.codegen.codegen_graphs,
+            node,
+            committed_anchors=cute_state.tcgen05.matmul_fx_nodes,
+        )
+    ):
+        return cast("ast.AST", _env_arg(ctx, node.args[0]))
     result = codegen_cute_mma(ctx, node, with_acc=True)
     if result is not None:
         return result
@@ -1823,6 +1836,18 @@ def _topk_args(node: Node) -> tuple[int, int, bool]:
 def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
     from .selection.ordered_selection import topk_outputs_keep_sort_lanes
 
+    cute_state = ctx.cg.device_function.cute_state
+    if cute_state.tcgen05.matmul_fx_nodes:
+        staged = cute_state.tcgen05_staged_epilogue(
+            ctx.cg.device_function.codegen.codegen_graphs, node
+        )
+        if staged is not None and node in staged.owned_nodes:
+            from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
+
+            return (
+                cast("ast.AST", DEFERRED_TCGEN05_ROW_REDUCTION),
+                cast("ast.AST", DEFERRED_TCGEN05_ROW_REDUCTION),
+            )
     k, _, largest = _topk_args(node)
     input_node = node.args[0]
     assert isinstance(input_node, Node)

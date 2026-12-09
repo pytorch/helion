@@ -240,6 +240,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
+from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -3408,6 +3409,85 @@ def _fix_cluster_m2_search_config(
         return
     config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
+        is_clc = (
+            state.tile_factor is not None
+            and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+            == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+            and surface._clc_persistence_search_enabled(state)
+        )
+        if (
+            (state.tile_factor is not None or state.staged_epilogue)
+            and config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+            and surface.paired_pipeline_search_enabled(state)
+        ) or is_clc:
+            ro_view = facts._matmul_config_view(state, config)
+            specs = facts._matmul_axis_specs(state)
+            raw_blocks = config.get("block_sizes")
+            if (
+                ro_view is not None
+                and specs is not None
+                and isinstance(raw_blocks, list)
+            ):
+                v_blocks, mi, ni, ki = ro_view
+                bm_cur = v_blocks[mi]
+                bn_cur = v_blocks[ni]
+                bk_cur = v_blocks[ki]
+                tf = state.tile_factor
+                if specs[0][0] is not None:
+                    bm_cur = 256 if bm_cur == 256 else 128
+                    raw_blocks[specs[0][0]] = bm_cur
+                elif tf is not None and tf.axis == "m" and bm_cur not in (128, 256):
+                    unit_m = tf.logical_size * tf.paired_scale
+                    valid_mf = [
+                        f for f in tf.allowed_factors if unit_m * f in (128, 256)
+                    ]
+                    if valid_mf:
+                        f_pick = max(valid_mf)
+                        config[TCGEN05_TILE_FACTOR_CONFIG_KEY] = f_pick
+                        bm_cur = unit_m * f_pick
+                        if tf.secondary_block_id is not None:
+                            bn_cur = tf.secondary_logical_size * f_pick
+                if specs[1][0] is not None:
+                    if bn_cur not in (64, 128, 256):
+                        bn_cur = 128
+                        raw_blocks[specs[1][0]] = bn_cur
+                elif tf is not None and tf.axis == "n" and bn_cur not in (64, 128, 256):
+                    unit_n = tf.logical_size * tf.paired_scale
+                    valid_nf = [
+                        f for f in tf.allowed_factors if unit_n * f in (64, 128, 256)
+                    ]
+                    if valid_nf:
+                        f_pick = max(valid_nf)
+                        config[TCGEN05_TILE_FACTOR_CONFIG_KEY] = f_pick
+                        bn_cur = unit_n * f_pick
+                if specs[2][0] is not None and bk_cur not in (64, 128, 256):
+                    bk_cur = 64
+                    raw_blocks[specs[2][0]] = bk_cur
+                if (
+                    bm_cur in (128, 256)
+                    and bn_cur in (64, 128, 256)
+                    and bk_cur in (64, 128, 256)
+                    and (
+                        config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two"
+                        or (
+                            bm_cur == TCGEN05_TWO_CTA_BLOCK_M
+                            and bn_cur == TCGEN05_TWO_CTA_BLOCK_N
+                        )
+                    )
+                ):
+                    if (
+                        config.get("tcgen05_cluster_n", 1) == 2
+                        and not state.matmul_has_leading_passthrough
+                        and not _one_wave_cluster_n2_is_valid(state, bn_cur)
+                        and tcgen05_cluster_split_k(config) == 1
+                    ):
+                        config["tcgen05_cluster_n"] = 1
+                    if not is_clc:
+                        config["pid_type"] = "persistent_blocked"
+                    else:
+                        config["pid_type"] = TCGEN05_TWO_CTA_SEED_PID_TYPE
+                    config.pop("epilogue_subtile", None)
+                    return
         config["tcgen05_cluster_m"] = 1
         return
     block_sizes, m_index, n_index, k_index = config_view
@@ -9723,7 +9803,12 @@ def _normalize_col_reduction_sink(
             raise InvalidConfig(
                 "tcgen05 column-reduction sinks require tcgen05_cluster_m in (1, 2)"
             )
-    m_fixed = state.matmul_fixed_block_sizes[0]
+    m_fixed_raw = state.matmul_fixed_block_sizes[0]
+    m_fixed = (
+        facts._widened_fixed_tile(state, config, 0, m_fixed_raw)
+        if isinstance(m_fixed_raw, int)
+        else m_fixed_raw
+    )
     m_index: int | None = None
     m_frag: object = None
     if state.matmul_block_ids is not None:
@@ -10833,6 +10918,13 @@ def _fix_search_config_body(
     _fix_grouped_worklist_search_config(state, config)
     _fix_aux_edge_search_config(state, config)
     _fix_cluster_m2_search_config(state, config)
+    if (
+        state.tile_factor is not None
+        and state.tile_factor.mode in ("per_cta_128", "per_cta_and_strip_128")
+        and config.get(TCGEN05_TILE_FACTOR_CONFIG_KEY, 1) == 2
+        and config.get("tcgen05_cluster_m", 1) != 2
+    ):
+        config[TCGEN05_TILE_FACTOR_CONFIG_KEY] = 1
     _fix_cluster_m1_persistent_search_config(state, config)
     _fix_cluster_m1_flat_block_m_search_config(state, config)
     if (

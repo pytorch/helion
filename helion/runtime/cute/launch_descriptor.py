@@ -433,7 +433,11 @@ def _compiled_dtypes(
             output = (
                 "cutlass.Boolean"
                 if bool(plan.get("d_bool_storage"))
-                else plan.get("output_dtype")
+                else (
+                    "cutlass.Uint8"
+                    if bool(plan.get("d_fp4_storage"))
+                    else plan.get("output_dtype")
+                )
             )
             named = [(plan.get("d_idx"), output)]
         elif kind == "tcgen05_aux_tma":

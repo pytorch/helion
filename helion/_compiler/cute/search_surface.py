@@ -42,6 +42,8 @@ from .state import CuteSearchFacts
 from .state import cute_env_state
 from .tcgen05.row_reduction import sink_uses_col_exchange
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+from .tcgen05.tile_factor import analyze_tcgen05_tile_factor
+from .tcgen05.tile_factor import bind_tile_factor_to_block_source
 from .tcgen05_config import facts
 
 if TYPE_CHECKING:
@@ -809,7 +811,31 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     is not None
                 ):
                     continue
-                if candidate.operands.grid_block_ids not in root_grid_block_ids:
+                fixed_n = candidate.operands.rhs.rhs_fixed_n
+                fixed_n_grid_ok = fixed_n is not None and (
+                    (
+                        fixed_n.tiled_n_block_id is not None
+                        and (candidate.operands.m_block_id, fixed_n.tiled_n_block_id)
+                        in root_grid_block_ids
+                    )
+                    or (
+                        fixed_n.head_block_id is not None
+                        and any(
+                            set(g)
+                            == {candidate.operands.m_block_id, fixed_n.head_block_id}
+                            for g in root_grid_block_ids
+                        )
+                    )
+                    or (
+                        fixed_n.tiled_n_block_id is None
+                        and fixed_n.head_block_id is None
+                        and (candidate.operands.m_block_id,) in root_grid_block_ids
+                    )
+                )
+                if (
+                    not fixed_n_grid_ok
+                    and candidate.operands.grid_block_ids not in root_grid_block_ids
+                ):
                     if not candidate.operands.rhs.rhs_is_grouped:
                         continue
                     grouped_axes = _rank3_grouped_root_axes(
@@ -870,6 +896,18 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 is None
             )
 
+        # Drop slot-1 partner addmm nodes owned by a fused interleaved fixed-N
+        # anchor so pipeline_smem_facts sees the fused single-GEMM candidate.
+        interleaved_partners = {
+            c.operands.rhs.rhs_fixed_n.interleaved_partner_addmm
+            for c, _lhs, _rhs, _node in mma_candidates
+            if c.operands.rhs.rhs_fixed_n is not None
+            and c.operands.rhs.rhs_fixed_n.interleaved_partner_addmm is not None
+        }
+        if interleaved_partners:
+            mma_candidates = [
+                item for item in mma_candidates if item[3] not in interleaved_partners
+            ]
         gemm_body = one_gemm_body()
         if cast_candidates and not gemm_body:
             # Only the register-MMA family lowers a cast operand, and only
@@ -921,7 +959,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     or candidate.operands.rhs.rhs_packed_group is not None
                 ),
                 lhs_source=candidate.operands.lhs.source_fake,
-                rhs_source=candidate.operands.rhs.source_fake,
+                rhs_source=(
+                    candidate.operands.rhs.logical_fake
+                    if candidate.operands.rhs.rhs_fixed_n is not None
+                    else candidate.operands.rhs.source_fake
+                ),
                 rhs_is_grouped=(
                     candidate.operands.rhs.rhs_is_grouped
                     or candidate.operands.rhs.rhs_segment_group is not None
@@ -942,6 +984,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     and batched_ab_tma_provable(env, candidate.operands)
                 ),
                 dual_b_count=2 if candidate.dual_b is not None else 1,
+                override_static_n=(
+                    candidate.operands.rhs.rhs_fixed_n.total_n
+                    if candidate.operands.rhs.rhs_fixed_n is not None
+                    else None
+                ),
             )
 
         one_swap_group = (
@@ -997,6 +1044,23 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             planning_result = plan_candidate(candidate, lhs, rhs, flags)
             planning_results.append(planning_result)
             search_plan = planning_result.plan
+            if (
+                candidate.operands.rhs.rhs_fixed_n is not None
+                and search_plan is not None
+            ):
+                fn = candidate.operands.rhs.rhs_fixed_n
+                max_m = (
+                    256
+                    if search_plan.static_m is None or search_plan.static_m >= 256
+                    else search_plan.max_search_m
+                )
+                search_plan = dataclasses.replace(
+                    search_plan,
+                    static_n=fn.total_n,
+                    min_search_n=fn.width,
+                    max_search_n=fn.width,
+                    max_search_m=max(search_plan.max_search_m, max_m),
+                )
             if search_plan is None or not candidate.supports_tcgen05_search_plan(
                 search_plan
             ):
@@ -1108,6 +1172,39 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             config_spec._cute_tcgen05_config.staged_epilogue = (
                 candidate.staged_epilogue is not None
             )
+            pending_tile_factor = None
+            if config_spec.tcgen05.tile_factor is None:
+                pending_tile_factor = analyze_tcgen05_tile_factor(
+                    device_ir,
+                    mma_node,
+                    m_block_id=candidate.operands.m_block_id,
+                    n_block_id=candidate.operands.n_block_id,
+                )
+                if pending_tile_factor is not None:
+                    config_spec.tcgen05.tile_factor = pending_tile_factor
+                    max_widened = (
+                        pending_tile_factor.logical_size
+                        * pending_tile_factor.paired_scale
+                        * max(pending_tile_factor.allowed_factors)
+                    )
+                    if pending_tile_factor.axis == "m":
+                        max_n = search_plan.max_search_n
+                        if pending_tile_factor.secondary_block_id is not None:
+                            max_n = max(
+                                max_n,
+                                pending_tile_factor.secondary_logical_size
+                                * max(pending_tile_factor.allowed_factors),
+                            )
+                        search_plan = dataclasses.replace(
+                            search_plan,
+                            max_search_m=max(search_plan.max_search_m, max_widened),
+                            max_search_n=max_n,
+                        )
+                    else:
+                        search_plan = dataclasses.replace(
+                            search_plan,
+                            max_search_n=max(search_plan.max_search_n, max_widened),
+                        )
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1153,9 +1250,24 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     sink_uses_col_exchange(sink)
                     for sink in tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
                 ),
+                fixed_n_width=(
+                    candidate.operands.rhs.rhs_fixed_n.width
+                    if candidate.operands.rhs.rhs_fixed_n is not None
+                    else None
+                ),
             )
             if config_spec.tcgen05.dense_swap_ab_eligible:
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name
+            if pending_tile_factor is not None:
+                bind_tile_factor_to_block_source(env, pending_tile_factor)
+            if config_spec.tcgen05.tile_factor is not None:
+                tf = config_spec.tcgen05.tile_factor
+                m_f, n_f, k_f = config_spec.tcgen05.matmul_fixed_block_sizes
+                if tf.axis == "m" and m_f is None:
+                    m_f = tf.logical_size
+                elif tf.axis == "n" and n_f is None:
+                    n_f = tf.logical_size
+                config_spec.tcgen05.matmul_fixed_block_sizes = (m_f, n_f, k_f)
             col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             per_cta_col_red_block_ids: set[int] = set()
             if candidate.staged_epilogue is not None or any(

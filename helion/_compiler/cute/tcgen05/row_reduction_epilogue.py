@@ -734,6 +734,8 @@ class Tcgen05RowReductionRiders:
         tile_indices = [i for i, s in enumerate(self.sinks) if s.axis == 2]
         row_sinks = [self.sinks[i] for i in row_indices]
         tile_sinks = [self.sinks[i] for i in tile_indices]
+        if any(s.per_cta_128 or s.per_strip_128 for s in self.sinks):
+            df.cute_state.tcgen05.tile_factor_applied = True
         partials = [df.new_var("tcgen05_red") for _ in row_sinks]
         strip_hi_partials: list[str | None] = [
             df.new_var("tcgen05_red_hi") if (s.per_strip_128 and bn == 256) else None
@@ -1090,6 +1092,8 @@ def codegen_tcgen05_row_reductions(
     row_sinks = [s for s in sinks if s.axis == 1]
     col_sinks = [s for s in sinks if s.axis == 0]
     tile_sinks = [s for s in sinks if s.axis == 2]
+    if any(s.per_cta_128 or s.per_strip_128 for s in sinks):
+        df.cute_state.tcgen05.tile_factor_applied = True
     partials = [df.new_var("tcgen05_red") for _ in row_sinks]
     strip_hi_partials: list[str | None] = [
         df.new_var("tcgen05_red_hi") if (s.per_strip_128 and bn == 256) else None

@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from ..materialized_pdl import MaterializedOperandPdl
     from ..one_cta_pipeline import Tcgen05OneCtaPipelineFacts
     from ..pipeline_smem import Tcgen05PipelineSmemFacts
+    from ..tcgen05.tile_factor import Tcgen05TileFactor
     from ..tcgen05_constants import Tcgen05RowvecAuxFacts
     from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 
@@ -282,6 +283,8 @@ class CuteTcgen05Config:
         self.has_col_reduction_sink: bool = False
         self.staged_epilogue: bool = False
         self.col_reduction_sink_count: int = 0
+        # IR-level tile-factor widening descriptor (``tcgen05/tile_factor.py``).
+        self.tile_factor: Tcgen05TileFactor | None = None
         # True when the kernel feeds a matmul an operand sourced from a load
         # whose dtype is not a tcgen05-native MMA dtype (e.g. an int16 tensor
         # cast to bf16, ``w.to(bfloat16)``). Such an operand cannot be TMA-staged
