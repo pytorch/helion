@@ -75,6 +75,30 @@ def test_proven_nonnegative_tile_divmod_uses_plain_integer_instructions():
     assert "div_floor_integer" not in ast.unparse(device)
 
 
+@skipUnlessBackends(["triton"])
+def test_iota_over_a_block_size_product_divmod_uses_plain_integer_instructions():
+    @helion.kernel(backend="triton", static_shapes=True)
+    def split(out, width: hl.constexpr):
+        for t in hl.tile(out.size(1) // width):
+            flat = hl.arange(t.block_size * width)
+            out[0, t.begin * width + flat] = flat // width
+            out[1, t.begin * width + flat] = flat % width
+
+    with cpu_render_target():
+        bound = cpu_bind(split, (torch.empty((2, 256), dtype=torch.int32), 8))
+        code = bound.to_code(helion.Config(block_sizes=[4]), output_origin_lines=False)
+    device = next(
+        fn
+        for fn in ast.parse(code).body
+        if isinstance(fn, ast.FunctionDef) and fn.name.startswith("_helion_")
+    )
+    operations = [n.op for n in ast.walk(device) if isinstance(n, ast.BinOp)]
+    assert sum(isinstance(op, ast.FloorDiv) for op in operations) == 1
+    assert sum(isinstance(op, ast.Mod) for op in operations) == 1
+    assert not any(isinstance(n, ast.Invert) for n in ast.walk(device))
+    assert "signbit" not in ast.unparse(device)
+
+
 def _persistent_count(source: str) -> CodeType:
     (count,) = [
         n.value
