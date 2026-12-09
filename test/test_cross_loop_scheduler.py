@@ -253,6 +253,123 @@ def test_views_with_another_element_size_order_their_roots() -> None:
     assert "grid_barrier(" in code, code
 
 
+def _slabs_and_rows_apart(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    tokens, slabs, width = x.size()
+    wide = torch.empty_like(x)
+    view = wide.view(tokens, 2, 16, 4)
+    narrow = torch.empty_like(y)
+    out = torch.empty([tokens, 16, 4], dtype=x.dtype, device=x.device)
+    for r_t, r_s in hl.tile([tokens, slabs], block_size=[1, 1]):
+        wide[r_t.begin, r_s.begin, :] = x[r_t.begin, r_s.begin, :] * 2
+    for n_b in hl.tile(16, block_size=1):
+        narrow[n_b.begin, :] = y[n_b.begin, :] + 1
+    for c_t, c_b in hl.tile([tokens, 16], block_size=[tokens, 1]):
+        out[c_t, c_b.begin, :] = view[c_t, 0, c_b.begin, :] + narrow[c_b.begin, :]
+    return out
+
+
+def _slabs_and_rows_together(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    tokens, slabs, width = x.size()
+    wide = torch.empty([tokens + 1, slabs, width], dtype=x.dtype, device=x.device)
+    view = wide.view(tokens + 1, 2, 16, 4)
+    out = torch.empty([tokens, 16, 4], dtype=x.dtype, device=x.device)
+    for r_t, r_s in hl.tile([tokens, slabs], block_size=[1, 1]):
+        wide[r_t.begin, r_s.begin, :] = x[r_t.begin, r_s.begin, :] * 2
+    for n_b in hl.tile(16, block_size=1):
+        view[tokens, 0, n_b.begin, :] = y[n_b.begin, :] + 1
+    for c_t, c_b in hl.tile([tokens, 16], block_size=[tokens, 1]):
+        out[c_t, c_b.begin, :] = (
+            view[c_t, 0, c_b.begin, :] + view[tokens, 0, c_b.begin, :]
+        )
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_splitting_by_covers_keeps_each_producers_keys() -> None:
+    """The two kernels differ only in whether the consumer's two reads share
+    an allocation, so only in the cover sets that split the consumer's event.
+    The slab producer's tasks each feed several consumer keys, so it keeps
+    keys of its own; splitting it from the row producer must not re-key it on
+    its own reads (one key for all 16 slabs it feeds)."""
+
+    def counter_keys(
+        fn: Callable[..., torch.Tensor],
+    ) -> list[tuple[tuple[int, ...], int, int | None]]:
+        plans: list[StaticPipelinePlan] = []
+
+        def plan(**kwargs: Any) -> StaticPipelinePlan:
+            plans.append(build_static_pipeline_plan(**kwargs))
+            return plans[-1]
+
+        config = helion.Config(
+            pid_type="persistent_blocked", cross_loop_pipeline="static"
+        )
+        with (
+            mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+            cuda_metadata_trace(),
+        ):
+            kernel = helion.kernel(fn, static_shapes=True)
+            kernel.bind((torch.empty(8, 4, 32), torch.empty(16, 4))).to_triton_code(
+                config
+            )
+        return sorted(
+            (
+                tuple(producer.producer_root for producer in counter.producers),
+                counter.readiness_key_domain.size,
+                counter.uniform_arrival_count(),
+            )
+            for counter in plans[0].readiness_counters
+        )
+
+    together = counter_keys(_slabs_and_rows_together)
+    assert together == counter_keys(_slabs_and_rows_apart), together
+
+
+def _nested_site_join(x: torch.Tensor) -> torch.Tensor:
+    rows, cols = x.size()
+    left = torch.empty_like(x)
+    right = torch.empty_like(x)
+    out = torch.empty([rows], dtype=x.dtype, device=x.device)
+    for tile_lc in hl.tile(cols, block_size=16):
+        left[:, tile_lc] = x[:, tile_lc] + 1
+    for tile_rc in hl.tile(cols, block_size=16):
+        right[:, tile_rc] = x[:, tile_rc] * 2
+    for tile_r in hl.tile(rows, block_size=16):
+        acc = hl.zeros([tile_r], dtype=torch.float32)
+        for tile_k in hl.tile(cols, block_size=16):
+            acc = acc + torch.sum(left[tile_r, tile_k] + right[tile_r, tile_k], dim=1)
+        out[tile_r] = acc
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_nested_site_join_keeps_one_wait() -> None:
+    """The consumer's inner loop reads both producers' allocations: its wait
+    is placed by its site, not by what it covers, so the two producers keep
+    one counter and the loop one wait."""
+    plans: list[StaticPipelinePlan] = []
+
+    def plan(**kwargs: Any) -> StaticPipelinePlan:
+        plans.append(build_static_pipeline_plan(**kwargs))
+        return plans[-1]
+
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with (
+        mock.patch.object(cross_loop_codegen, "build_static_pipeline_plan", plan),
+        cuda_metadata_trace(),
+    ):
+        kernel = helion.kernel(_nested_site_join, static_shapes=True)
+        code = kernel.bind((torch.empty(64, 64),)).to_triton_code(config)
+    (counter,) = plans[0].readiness_counters
+    assert [p.producer_root for p in counter.producers] == [0, 1], counter
+    assert all(c.consumer_site_id is not None for c in counter.consumers), counter
+    assert code.count("while tile_dependency_nested_loop_wait") == 1, code
+
+
 def _chunked_down(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     batch, k = x.size()
     n = w.size(0)
