@@ -21,7 +21,7 @@ import helion
 from helion import exc
 from helion._compiler import cross_loop_codegen
 from helion._compiler import cross_loop_scheduler
-from helion._compiler import footprint
+from helion._compiler import tile_dependency
 from helion._compiler.cross_loop_scheduler import ReadinessConsumer
 from helion._compiler.cross_loop_scheduler import ReadinessCounterPlan
 from helion._compiler.cross_loop_scheduler import ReadinessEvent
@@ -1068,8 +1068,8 @@ def test_a_mixed_radix_needs_a_chain_of_divisors() -> None:
     x = coordinate_axis_symbol(0)
 
     def unknowns(*indices: sympy.Expr) -> Any:
-        return footprint._Unknowns.of(
-            domain, tuple(footprint.Range(i, i + 1) for i in indices)
+        return tile_dependency._Unknowns.of(
+            domain, tuple(tile_dependency.Range(i, i + 1) for i in indices)
         )
 
     chain = unknowns(FloorDiv(x, 24), PythonMod(x, 8), PythonMod(x, 4))
@@ -1593,7 +1593,7 @@ def _access(
     )
 
 
-_engine_incidence = footprint.incidence
+_engine_incidence = tile_dependency.incidence
 
 
 def _tile_incidence(
@@ -1684,7 +1684,7 @@ def _configured_readiness_graph(
 class TestCrossLoopScheduler(TestCase):
     def setUp(self) -> None:
         super().setUp()
-        patcher = mock.patch.object(footprint, "incidence", _tile_incidence)
+        patcher = mock.patch.object(tile_dependency, "incidence", _tile_incidence)
         patcher.start()
         self.addCleanup(patcher.stop)
 
