@@ -42,6 +42,7 @@ from .persistent_branch_vec import _plain_scalar_load_pointer
 from .persistent_branch_vec import _plain_scalar_store_pointer
 from .persistent_branch_vec import _pointer_integer_affine_form
 from .persistent_branch_vec import _single_tensor_iterator_root
+from .persistent_branch_vec import _tensor_stride_reference
 from .pure_lane_packets import is_pure_inline_asm_call
 from .tile_bounds import SerialRangeFacts
 from .tile_bounds import clipped_tile_width
@@ -1402,6 +1403,366 @@ def _one_element_store_pointer(call: ast.Call) -> ast.expr | None:
     return _plain_scalar_store_pointer(call)
 
 
+def _expr_int32_status(
+    node: ast.expr, proven_int32_names: frozenset[str]
+) -> tuple[bool, bool, int | None]:
+    """Classify ``node`` as ``(is_valid_int32, is_dsl_int32, folded_const)``.
+
+    ``is_valid_int32`` holds iff every subexpression evaluates within signed
+    32-bit integers without widening to ``Int64`` on any intermediate step.
+    ``is_dsl_int32`` distinguishes runtime CuTe DSL ``Int32`` values (from
+    ``cutlass.Int32(...)`` calls or already-proven DSL ``Int32`` names) from
+    plain Python ``int`` literals/expressions that Python would constant-fold
+    at trace time before meeting a DSL value.
+    """
+    int32_min, int32_max = -(1 << 31), (1 << 31) - 1
+
+    if isinstance(node, ast.Constant):
+        if type(node.value) is int and int32_min <= node.value <= int32_max:
+            return True, False, node.value
+        return False, False, None
+    if isinstance(node, ast.Name):
+        if node.id in proven_int32_names:
+            return True, True, None
+        return False, False, None
+    if (
+        isinstance(node, ast.Call)
+        and not node.keywords
+        and len(node.args) == 1
+        and call_path_str(node.func) == "cutlass.Int32"
+    ):
+        return True, True, None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        ok, is_dsl, val = _expr_int32_status(node.operand, proven_int32_names)
+        if not ok:
+            return False, False, None
+        if val is not None:
+            folded = -val if isinstance(node.op, ast.USub) else val
+            if not int32_min <= folded <= int32_max:
+                return False, False, None
+            return True, False, folded
+        return True, is_dsl, None
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv)
+    ):
+        ok_l, is_dsl_l, val_l = _expr_int32_status(node.left, proven_int32_names)
+        if not ok_l:
+            return False, False, None
+        ok_r, is_dsl_r, val_r = _expr_int32_status(node.right, proven_int32_names)
+        if not ok_r:
+            return False, False, None
+        if val_l is not None and val_r is not None:
+            if isinstance(node.op, ast.Add):
+                folded = val_l + val_r
+            elif isinstance(node.op, ast.Sub):
+                folded = val_l - val_r
+            elif isinstance(node.op, ast.Mult):
+                folded = val_l * val_r
+            else:
+                if val_r == 0:
+                    return False, False, None
+                folded = val_l // val_r
+            if not int32_min <= folded <= int32_max:
+                return False, False, None
+            return True, False, folded
+        return True, is_dsl_l or is_dsl_r, None
+    return False, False, None
+
+
+def _is_int32_expr(node: ast.expr, proven_int32_names: frozenset[str]) -> bool:
+    return _expr_int32_status(node, proven_int32_names)[0]
+
+
+def _range_iter_is_int32(
+    iter_expr: ast.expr, proven_int32_names: frozenset[str]
+) -> bool:
+    """Whether ``iter_expr`` is a dynamic ``range(...)`` call (never
+    ``cutlass.range_constexpr``, whose target stays a Python ``int`` at trace
+    time) whose bounds are all valid signed 32-bit integers."""
+    return (
+        isinstance(iter_expr, ast.Call)
+        and not iter_expr.keywords
+        and 1 <= len(iter_expr.args) <= 3
+        and call_path_str(iter_expr.func) == "range"
+        and all(_is_int32_expr(arg, proven_int32_names) for arg in iter_expr.args)
+    )
+
+
+def update_proven_int32_names(stmt: ast.AST, current: set[str]) -> None:
+    """Track single-assignment runtime DSL ``Int32`` bindings across a
+    statement list.  Plain Python ``int`` bindings (e.g. ``k = 3``) are left
+    unproven so constant folding through them is never skipped; any other
+    statement conservatively invalidates every name it writes."""
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        name = stmt.targets[0].id
+        ok, is_dsl, _ = _expr_int32_status(stmt.value, frozenset(current))
+        if ok and is_dsl:
+            current.add(name)
+        else:
+            current.discard(name)
+        return
+    current.difference_update(_binding_write_roots(stmt))
+
+
+def _serial_mixed_radix_never_meets(
+    address: ast.expr,
+    serial_var: str,
+    serial_span: int,
+    proven_tensor_stride_values: Mapping[tuple[str, int], int],
+    lane_var: str = "",
+    lane_coeff: int = 0,
+    lane_extent: int = 1,
+    proven_int32_names: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether a store address of the mixed-radix strided/transposed form
+    ``base + lane_coeff * lane + sum_i S_i * d_i(u) + S_k * (u // P_k)``
+    (where ``d_i(u) = _cute_python_mod(u // P_i, D_i)`` with ``P_0 = 1``,
+    ``P_{i+1} = P_i * D_i``, and ``u`` lane-invariant and affine in
+    ``serial_var``) maps every distinct ``serial_var`` iteration in
+    ``[0, serial_span]`` (for any pair of lanes in ``[0, lane_extent)``) to a
+    distinct element modulo ``_OFFSET_MODULUS``.
+
+    Floored ``//`` (``floordivsi``) and ``_cute_python_mod`` decompose every
+    integer ``u`` bijectively into ``(u // P_k, d_{k-1}(u), ..., d_0(u))``
+    with ``0 <= d_i(u) < D_i``.  When all strides ``S_j`` share a sign and,
+    sorted by ascending magnitude, each stride strictly exceeds the combined
+    range of all lower digits plus the lane spread
+    ``|lane_coeff| * (lane_extent - 1)``, distinct ``u`` values produce
+    strictly distinct integer offsets; bounding both the non-wrapping span and
+    any 32-bit wrap of ``u`` proves no two instances collide modulo
+    ``_OFFSET_MODULUS``.
+    """
+    if serial_span == 0:
+        return True
+
+    lane_step = min(lane_coeff % _OFFSET_MODULUS, (-lane_coeff) % _OFFSET_MODULUS)
+    delta_lane = lane_step * max(lane_extent - 1, 0)
+    if delta_lane >= _OFFSET_MODULUS:
+        return False
+
+    def unwrap_int_cast(node: ast.expr) -> ast.expr:
+        while (
+            isinstance(node, ast.Call)
+            and not node.keywords
+            and len(node.args) == 1
+            and call_path_str(node.func) in {"int", "cutlass.Int32", "cutlass.Int64"}
+        ):
+            node = node.args[0]
+        return node
+
+    def unwrap_int32_cast(node: ast.expr) -> ast.expr:
+        while (
+            isinstance(node, ast.Call)
+            and not node.keywords
+            and len(node.args) == 1
+            and call_path_str(node.func) == "cutlass.Int32"
+        ):
+            node = node.args[0]
+        return node
+
+    def canonical_int32(raw: ast.expr) -> ast.expr:
+        # Strip outer ``cutlass.Int32(...)`` wrappers only when every operand
+        # and constant subexpression inside is proven 32-bit signed integer
+        # (``_cute_python_mod`` wraps its already-Int32 argument in
+        # ``cutlass.Int32(...)`` while ``//`` does not).  Otherwise keep the
+        # raw AST so a narrowed ``cutlass.Int32(u)`` never matches a wider
+        # dividend ``u``.
+        stripped = unwrap_int32_cast(raw)
+        return stripped if _is_int32_expr(stripped, proven_int32_names) else raw
+
+    def dividend_key(raw: ast.expr) -> tuple[str, ast.expr]:
+        canonical = canonical_int32(raw)
+        return ast.dump(canonical, include_attributes=False), canonical
+
+    def int_const(node: ast.expr) -> int | None:
+        inner = unwrap_int_cast(node)
+        stride = _tensor_stride_reference(inner)
+        if stride is not None:
+            return proven_tensor_stride_values.get(stride)
+        if isinstance(inner, ast.Constant) and type(inner.value) is int:
+            return inner.value
+        if isinstance(inner, ast.UnaryOp) and isinstance(
+            inner.op, (ast.UAdd, ast.USub)
+        ):
+            operand = int_const(inner.operand)
+            if operand is None:
+                return None
+            return -operand if isinstance(inner.op, ast.USub) else operand
+        return None
+
+    serial_terms: list[tuple[int, ast.expr]] = []
+
+    def collect(node: ast.expr, scale: int) -> bool:
+        inner = unwrap_int_cast(node)
+        reads = _reads(inner)
+        if serial_var not in reads:
+            return True
+        if isinstance(inner, ast.UnaryOp) and isinstance(
+            inner.op, (ast.UAdd, ast.USub)
+        ):
+            return collect(
+                inner.operand, -scale if isinstance(inner.op, ast.USub) else scale
+            )
+        if isinstance(inner, ast.BinOp) and isinstance(inner.op, (ast.Add, ast.Sub)):
+            right_scale = -scale if isinstance(inner.op, ast.Sub) else scale
+            return collect(inner.left, scale) and collect(inner.right, right_scale)
+        if isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.Mult):
+            left_const = int_const(inner.left)
+            if left_const is not None:
+                return collect(inner.right, scale * left_const)
+            right_const = int_const(inner.right)
+            if right_const is not None:
+                return collect(inner.left, scale * right_const)
+            return False
+        if lane_var and lane_var in reads:
+            return False
+        serial_terms.append((scale, inner))
+        return True
+
+    if not collect(address, 1) or not serial_terms:
+        return False
+
+    quot_terms: dict[tuple[str, int], tuple[int, ast.expr]] = {}
+    digit_terms: dict[tuple[str, int, int], tuple[int, ast.expr]] = {}
+    for coeff, term in serial_terms:
+        if coeff == 0:
+            continue
+        if isinstance(term, ast.BinOp) and isinstance(term.op, ast.FloorDiv):
+            divisor = int_const(term.right)
+            if divisor is None or divisor <= 0:
+                return False
+            div_dump, dividend = dividend_key(term.left)
+            key = (div_dump, divisor)
+            prev = quot_terms.get(key)
+            quot_terms[key] = ((prev[0] if prev else 0) + coeff, dividend)
+        elif (
+            isinstance(term, ast.Call)
+            and not term.keywords
+            and len(term.args) == 2
+            and call_path_str(term.func) == "_cute_python_mod"
+        ):
+            radix = int_const(term.args[1])
+            if radix is None or radix <= 1:
+                return False
+            arg0 = canonical_int32(term.args[0])
+            if isinstance(arg0, ast.BinOp) and isinstance(arg0.op, ast.FloorDiv):
+                prefix = int_const(arg0.right)
+                if prefix is None or prefix <= 0:
+                    return False
+                div_dump, dividend = dividend_key(arg0.left)
+            else:
+                prefix = 1
+                div_dump, dividend = dividend_key(term.args[0])
+            dkey = (div_dump, prefix, radix)
+            prev_d = digit_terms.get(dkey)
+            digit_terms[dkey] = ((prev_d[0] if prev_d else 0) + coeff, dividend)
+        else:
+            return False
+
+    quot_terms = {k: v for k, v in quot_terms.items() if v[0] != 0}
+    digit_terms = {k: v for k, v in digit_terms.items() if v[0] != 0}
+    if len(quot_terms) != 1 or not digit_terms:
+        return False
+    (q_dump, top_prefix), (top_coeff, dividend) = next(iter(quot_terms.items()))
+    digits: list[tuple[int, int, int]] = []
+    for (d_dump, prefix, radix), (d_coeff, _) in digit_terms.items():
+        if d_dump != q_dump:
+            return False
+        digits.append((prefix, radix, d_coeff))
+    digits.sort()
+
+    # Verify the digits form an exact complete radix chain 1 -> P_1 -> ... -> top_prefix.
+    expected_prefix = 1
+    for prefix, radix, _ in digits:
+        if prefix != expected_prefix:
+            return False
+        expected_prefix *= radix
+    if expected_prefix != top_prefix:
+        return False
+
+    # Verify all strides share a sign and strictly separate distinct (u, lane) pairs.
+    all_coeffs = [top_coeff, *(d_coeff for _, _, d_coeff in digits)]
+    if not (all(c > 0 for c in all_coeffs) or all(c < 0 for c in all_coeffs)):
+        return False
+    abs_top = abs(top_coeff)
+    gap = delta_lane
+    for _, radix, d_coeff in sorted(digits, key=lambda item: abs(item[2])):
+        abs_d = abs(d_coeff)
+        if abs_d <= gap:
+            return False
+        gap += abs_d * (radix - 1)
+    if abs_top <= gap:
+        return False
+
+    if lane_var and lane_var in _reads(dividend):
+        return False
+    ok_div, is_dsl_div, _ = _expr_int32_status(dividend, proven_int32_names)
+    if not (ok_div and is_dsl_div):
+        return False
+    dividend_form = _pointer_integer_affine_form(
+        dividend, serial_var, proven_tensor_stride_values, set(), "store"
+    )
+    if dividend_form is None:
+        return False
+    step_u = dividend_form[0]
+    if step_u == 0:
+        return False
+    abs_step_u = abs(step_u)
+    max_du = abs_step_u * serial_span
+    if max_du >= 1 << 31:
+        return False
+
+    # Non-wrapping 32-bit bound: without a 32-bit wrap of ``u``, the total
+    # integer offset difference across ``serial_span`` steps and all lanes
+    # stays strictly below ``_OFFSET_MODULUS``.
+    q_span = (max_du + top_prefix - 1) // top_prefix + 1
+    if abs_top * q_span + gap >= _OFFSET_MODULUS:
+        return False
+
+    # Wrapping 32-bit bound: ``u`` is proven uniformly DSL Int32 above, so it
+    # can wrap at most once across ``serial_span`` steps at the signed 32-bit
+    # boundary ``2**31 - 1 <-> -2**31``.  First check the universal algebraic
+    # bound on the wrapped quotient jump; when ``max_du <= 4096``, fall back to
+    # the exact two-pointer circular distance across that boundary.
+    wrap_q = (-(1 << 32)) // top_prefix if step_u > 0 else (1 << 32) // top_prefix
+    dq_lo, dq_hi = (
+        (wrap_q - 1, wrap_q + q_span) if step_u > 0 else (wrap_q - q_span, wrap_q + 1)
+    )
+    if dq_hi - dq_lo <= 1024 and all(
+        min((abs_top * dq) % _OFFSET_MODULUS, (-abs_top * dq) % _OFFSET_MODULUS) > gap
+        for dq in range(dq_lo, dq_hi + 1)
+    ):
+        return True
+
+    if max_du <= 4096:
+
+        def eval_offset(u: int) -> int:
+            val = top_coeff * (u // top_prefix)
+            for prefix, radix, d_coeff in digits:
+                val += d_coeff * ((u // prefix) % radix)
+            return val % _OFFSET_MODULUS
+
+        pre = sorted(eval_offset(u) for u in range((1 << 31) - max_du, 1 << 31))
+        post = sorted(eval_offset(u) for u in range(-(1 << 31), -(1 << 31) + max_du))
+        j = 0
+        n_post = len(post)
+        for a in pre:
+            while j < n_post and post[j] < a:
+                j += 1
+            for k in (j - 1, j, 0, n_post - 1):
+                b = post[k % n_post]
+                dist = (a - b) % _OFFSET_MODULUS
+                if min(dist, _OFFSET_MODULUS - dist) <= delta_lane:
+                    return False
+        return True
+
+    return False
+
+
 def serial_loop_outside_lanes_keeps_memory(
     lane_loop: ast.For,
     serial_loop: ast.For,
@@ -1409,6 +1770,7 @@ def serial_loop_outside_lanes_keeps_memory(
     protected_names: set[str],
     proven_tensor_stride_values: Mapping[tuple[str, int], int],
     range_facts: SerialRangeFacts | None = None,
+    proven_int32_names: frozenset[str] = frozenset(),
 ) -> str | None:
     """Why running ``serial_loop`` outside ``lane_loop`` may change what the
     nest loads or leaves in memory, ``None`` when it provably does not.
@@ -1432,10 +1794,12 @@ def serial_loop_outside_lanes_keeps_memory(
       serial body that writes holds one store, of one element
       (``_one_element_store_pointer``), whose address, with the definitions
       reaching it inlined, is one expression over a single tensor, immutable
-      values and the two loop variables, integer-affine in each, so that two
-      instances differing in both variables never share an element
-      (``_reordered_instances_never_meet``).  A store that writes a span
-      from its address (a packet flush) is declined: only start addresses
+      values and the two loop variables, either integer-affine in each so that
+      two instances differing in both variables never share an element
+      (``_reordered_instances_never_meet``), or affine in the lane variable
+      and injective in the serial variable via a mixed-radix strided/transposed
+      address (``_serial_mixed_radix_never_meets``).  A store that writes a
+      span from its address (a packet flush) is declined: only start addresses
       are compared.
 
     Atomics are the caller's to exclude.  This is one thread's program: the
@@ -1500,6 +1864,21 @@ def serial_loop_outside_lanes_keeps_memory(
     ):
         return "the serial loop's stores have no known addresses"
     loop_names = {lane_loop.target.id, serial_loop.target.id}
+    serial_int32_names = set(proven_int32_names)
+    if isinstance(lane_loop.target, ast.Name):
+        if _range_iter_is_int32(lane_loop.iter, frozenset(serial_int32_names)):
+            serial_int32_names.add(lane_loop.target.id)
+        else:
+            serial_int32_names.discard(lane_loop.target.id)
+    for prefix_stmt in lane_loop.body[:prefix_size]:
+        update_proven_int32_names(prefix_stmt, serial_int32_names)
+    if _range_iter_is_int32(serial_loop.iter, frozenset(serial_int32_names)):
+        serial_int32_names.add(serial_loop.target.id)
+    else:
+        serial_int32_names.discard(serial_loop.target.id)
+    serial_body_writes = _binding_write_roots(serial_loop) - {serial_loop.target.id}
+    serial_int32_names.difference_update(serial_body_writes)
+    proven_serial_int32 = frozenset(serial_int32_names)
     for index, statement in enumerate(body):
         if not body_writes[index]:
             continue
@@ -1530,7 +1909,20 @@ def serial_loop_outside_lanes_keeps_memory(
         serial_form = _pointer_integer_affine_form(
             address, serial_loop.target.id, proven_tensor_stride_values, set(), "store"
         )
-        if lane_form is None or serial_form is None:
+        if lane_form is None:
+            return "a store of the serial loop has no affine address"
+        if serial_form is None:
+            if _serial_mixed_radix_never_meets(
+                address,
+                serial_loop.target.id,
+                serial_span,
+                proven_tensor_stride_values,
+                lane_var=lane_loop.target.id,
+                lane_coeff=lane_form[0],
+                lane_extent=lane_extent,
+                proven_int32_names=proven_serial_int32,
+            ):
+                continue
             return "a store of the serial loop has no affine address"
         if not _reordered_instances_never_meet(
             serial_form[0], serial_span, lane_form[0], lane_extent - 1

@@ -14,6 +14,7 @@ from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fits_row_packets
+from ...reduction_lanes import unrolled_masked_row_lanes
 from ..search_surface import cute_lane_carry_row
 from .cute import _cute_static_block_extent
 from .cute import _seq_config_list
@@ -52,8 +53,12 @@ class _CarryRowPlan:
     layouts: tuple[tuple[int, int], ...]
     # The rows a thread may walk per trip of the device loop
     # (``lane_loops/tile_trips.py``), most first; empty where the tile's
-    # reductions feed more than the carried values.
+    # reductions feed more than the carried values or for warp-rounded layouts.
     trips: tuple[int, ...]
+    # Whether the planted layouts need ``cute_unpadded_rows=True`` (exact
+    # whole-warp non-power-of-two rows; false for power-of-two and warp-rounded
+    # masked layouts).
+    unpadded: bool
 
 
 def _nest_facts(
@@ -73,8 +78,8 @@ def _nest_facts(
     * The kernel is a grid tile around one device loop over
       ``loop_block_id`` and nothing else: no branch, no further loop.
     * Its operations are plain ones (``_PLAIN_LANGUAGE_MODULES``).
-    * The loop carries values, none computed from a reduction along the
-      row, and stores something that is.
+    * The loop carries values (which may read a row reduction) and stores
+      something computed from a reduction along the row.
     * Every tensor it loads is proven apart from every one it stores, and
       so are the tensors of two stores of the loop and of one of the loop
       and one after it, by the storage rule the lowering applies
@@ -139,11 +144,7 @@ def _nest_facts(
         if isinstance(value, torch.fx.Node)
     ]
     stores = [node for node in nodes if node.target is language_store]
-    if (
-        not carried
-        or any(inputs(value) & reductions for value in carried)
-        or not any(inputs(node) & reductions for node in stores)
-    ):
+    if not carried or not any(inputs(node) & reductions for node in stores):
         return None
     return not any(inputs(node) & folds for node in stores)
 
@@ -167,8 +168,11 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
     rewrites every element on the widest packets), so each is planted.  A
     row whose length is not a power of two runs unpadded
     (``cute_unpadded_rows``), as the lone row of
-    ``CutePersistentUnpaddedRowsHeuristic`` does; a row no whole warps of
-    vectors tile gets no seed.
+    ``CutePersistentUnpaddedRowsHeuristic`` does; when no whole warps of
+    vectors tile the row exactly (for example, 144 = 18 * 8), the heuristic
+    falls back to warp-rounded ``trip=1`` masked layouts (such as 32 x 8,
+    64 x 4, and 96 x 2 for 144) with active-element masks on the trailing
+    threads.
 
     Behind the one-row seeds come the same layouts at several rows per trip
     of the device loop: its tile of ``U`` rows on the one thread, a lane
@@ -177,12 +181,12 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
     A small grid leaves few warps per SM, and a row's loads then wait behind
     the previous row's barriers: four rows per trip ran a 512-CTA LayerNorm
     backward 15% faster than one.  ``U`` is 4 and 2 where it divides the
-    loop's static extent.
+    loop's static extent (exact whole-warp layouts only).
 
     The seeds are planted where the device IR shows what the lowering
-    proves (``_nest_facts``): where it declines (the partials read a row
-    reduction, the kernel updates a tensor in place, an output may alias
-    an input) there is none.
+    proves (``_nest_facts``): carried partials may also read a finalized row
+    reduction (updating in the consume pass), while nests that update a tensor
+    in place or whose output may alias an input get none.
     """
 
     name = "cute_lane_carry_row"
@@ -209,12 +213,10 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
             return None
         (grid_block_id, loop_block_id), reduction_block_id = blocks
         size = spec.cute_static_reduction_extents[reduction_block_id]
-        unpadded = size & (size - 1) != 0
-        if unpadded and not spec.supports_config_key("cute_unpadded_rows"):
-            return None
+        non_pow2 = size & (size - 1) != 0
         itemsize = spec.cute_row_itemsizes.get(reduction_block_id)
         maximum = min(cls.MAX_THREADS, cast("int", spec.max_reduction_threads))
-        layouts = tuple(
+        exact_layouts = tuple(
             (size // vec, vec)
             for vec in cls.VECTORS
             if size % vec == 0
@@ -222,6 +224,26 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
             and size // vec <= maximum
             and fits_row_packets(itemsize, vec, spec.target_device_capability)
         )
+        warp_rounded = not exact_layouts
+        if not warp_rounded:
+            if non_pow2 and not spec.supports_config_key("cute_unpadded_rows"):
+                return None
+            layouts = exact_layouts
+        else:
+            rounded: list[tuple[int, int]] = []
+            for vec in cls.VECTORS:
+                if size % vec != 0:
+                    continue
+                threads = (
+                    (size // vec + WARP_THREADS - 1) // WARP_THREADS
+                ) * WARP_THREADS
+                if (
+                    threads <= maximum
+                    and fits_row_packets(itemsize, vec, spec.target_device_capability)
+                    and unrolled_masked_row_lanes(size, threads, vec) is not None
+                ):
+                    rounded.append((threads, vec))
+            layouts = tuple(rounded)
         if not layouts:
             return None
         folds_feed_carries = _nest_facts(
@@ -231,17 +253,27 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
             return None
         rows = _cute_static_block_extent(env, loop_block_id)
         loop = spec.block_sizes.block_id_lookup(loop_block_id)
-        trips = tuple(
-            trip
-            for trip in cls.TRIPS
-            if folds_feed_carries
-            and rows is not None
-            and rows % trip == 0
-            and loop.max_size >= trip
-            and spec.supports_config_key("cute_lane_unroll")
+        trips = (
+            ()
+            if warp_rounded
+            else tuple(
+                trip
+                for trip in cls.TRIPS
+                if folds_feed_carries
+                and rows is not None
+                and rows % trip == 0
+                and loop.max_size >= trip
+                and spec.supports_config_key("cute_lane_unroll")
+            )
         )
         return _CarryRowPlan(
-            grid_block_id, loop_block_id, reduction_block_id, size, layouts, trips
+            grid_block_id,
+            loop_block_id,
+            reduction_block_id,
+            size,
+            layouts,
+            trips,
+            unpadded=not warp_rounded and non_pow2,
         )
 
     @classmethod
@@ -280,7 +312,7 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
                         spec.cute_vector_widths, {plan.reduction_block_id: vec}
                     ),
                 }
-                if plan.size & (plan.size - 1):
+                if plan.unpadded:
                     seed["cute_unpadded_rows"] = True
                 if spec.cute_sequence_reduction_blocks:
                     seed["cute_reduction_sequence"] = "scalar"
