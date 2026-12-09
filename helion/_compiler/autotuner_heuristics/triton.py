@@ -5596,20 +5596,15 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 tier = 2
             return tier, -raw_reduction_extents[block_id], block_id
 
-        strided_ids = set(kf.strided_reduction_coalescing_block_ids) & set(slot_of)
+        strided_ids = slot_of.keys() & kf.strided_reduction_coalescing_block_ids
         strided_floors: dict[int, int] = {}
-        for root, waves in zip(
-            cls._reduction_grid_roots(env),
-            cls._reduction_launch_waves(env, candidate, num_sm),
-            strict=True,
-        ):
+        roots = cls._reduction_grid_roots(env)
+        launch_waves = cls._reduction_launch_waves(env, candidate, num_sm)
+        for root, waves in zip(roots, launch_waves, strict=True):
             per_sm = round((waves or 0) * num_sm) // num_sm
             for b in sorted(strided_ids.intersection(root)):
-                floor = min(
-                    maximums[b],
-                    cls.STRIDED_REDUCTION_GRID_FLOOR,
-                    prev_power_of_2(max(1, per_sm)),
-                )
+                cap = prev_power_of_2(per_sm, cls.STRIDED_REDUCTION_GRID_FLOOR)
+                floor = min(maximums[b], cap)
                 strided_floors[b] = min(floor, strided_floors.get(b, floor))
                 per_sm //= floor
 
@@ -5622,8 +5617,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 for b in slot_of.keys() & descriptors_by_block.keys()
             }
 
-        start = candidate
-        tile_widths = grow_reductions()
+        start, tile_widths = candidate, grow_reductions()
         if strided_floors:
             unfloored, candidate = candidate, start
             for block_id, floor in strided_floors.items():

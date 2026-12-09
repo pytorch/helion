@@ -1995,7 +1995,7 @@ class DeviceIR:
         grid_axis_block_ids = tuple(sorted(grid_ids - sized_bids))
 
         coalescing_sensitive: set[int] = set()
-        strided_reduction_coalescing: set[int] = set()
+        strided: set[int] = set()
         reduction_extents = {d.block_id: d.size_hint for d in descriptors}
         rollable_ids = spec.rollable_reduction_block_ids()
         nested_roll = any(
@@ -2009,16 +2009,10 @@ class DeviceIR:
                 or memory.indexed_block_ids
             )
             fed_reduction_ids = tuple(axis for axis, _ in memory.reductions_fed)
-            lone_extent = (
-                reduction_extents.get(fed_reduction_ids[0])
-                if len(fed_reduction_ids) == 1
-                else None
-            )
-            reads_reduced_axis = any(
-                axis in fed_reduction_ids or (axis is None and extent == lone_extent)
-                for axis, extent in zip(
-                    axis_ids, memory.subscript_extents, strict=False
-                )
+            fed_extents = tuple(map(reduction_extents.get, fed_reduction_ids))
+            widens_grid = not nested_roll and any(
+                axis in fed_reduction_ids or (axis is None and fed_extents == (size,))
+                for axis, size in zip(axis_ids, memory.subscript_extents, strict=False)
             )
             for index, block_id in enumerate(axis_ids):
                 stride = (
@@ -2035,8 +2029,8 @@ class DeviceIR:
                     continue
                 if block_id is not None:
                     coalescing_sensitive.add(block_id)
-                    if reads_reduced_axis and block_id not in fed_reduction_ids:
-                        strided_reduction_coalescing.add(block_id)
+                    if widens_grid and block_id not in fed_reduction_ids:
+                        strided.add(block_id)
                 elif len(fed_reduction_ids) == 1:
                     # A plain ``:`` slice has no tile-index block id even
                     # though the compiler later rolls that contiguous axis as
@@ -2050,9 +2044,7 @@ class DeviceIR:
             grid_axis_block_ids=grid_axis_block_ids,
             live_tile_steps=analysis.kernel_live_tile_steps(),
             coalescing_sensitive_block_ids=tuple(sorted(coalescing_sensitive)),
-            strided_reduction_coalescing_block_ids=()
-            if nested_roll
-            else tuple(sorted(strided_reduction_coalescing)),
+            strided_reduction_coalescing_block_ids=tuple(sorted(strided)),
             reduction_operands=analysis.kernel_reduction_operands(),
             has_unsized_value_or_access=analysis.kernel_has_unsized_value_or_access(),
             load_vectors=analysis.kernel_load_vectors(),
