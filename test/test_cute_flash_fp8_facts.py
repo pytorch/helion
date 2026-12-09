@@ -3,9 +3,9 @@
 The attention matcher (``attention_match._attention_softmax_pattern_head_dim``)
 reads
 two source forms: the 3-D ``bmm`` / ``baddbmm`` pair of ``examples/attention.py``
-and the 2-D ``hl.dot`` pair over a scalar batch-head index (the form
-``examples/fp8_attention.py`` takes once its query-tile loop is a launch
-axis). It records the softmax scale from either Q or the scores, V's index
+and the 2-D ``hl.dot`` pair over a scalar batch-head index (the form of
+``examples/fp8_attention.py``, whose root tiles the batch heads and the
+query rows). It records the softmax scale from either Q or the scores, V's index
 form (``AttentionScorePlan.v_k_major``) and fp8 operands; the output plan
 reads V's storage from its strides and the 4-D ``out[bh // H, bh % H, tile_m,
 :]`` store. The fa4 pair body hosts every fact; fp8 runs on it where it fits
@@ -97,8 +97,9 @@ def dot_attention_wrong_scale(
 def dot_attention_grid(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:
-    """The example's own loop shape (``hl.grid`` + a serial query-tile loop):
-    the KV body matches, the 1-axis root gives it no flash surface."""
+    """The earlier loop shape of ``examples/fp8_attention.py`` (``hl.grid`` +
+    a serial query-tile loop): the KV body matches, the 1-axis root gives it
+    no flash surface."""
     batch_heads = q.size(0)
     seq_len = q.size(1)
     head_dim = q.size(2)
@@ -366,7 +367,7 @@ def _standard_example() -> Kernel:
 # Matcher facts.
 # ---------------------------------------------------------------------------
 def test_fp8_dot_form_facts() -> None:
-    """The promoted fp8 example: 2-D ``hl.dot`` scores, the scale on the
+    """The fp8 example's form: 2-D ``hl.dot`` scores, the scale on the
     scores, a pre-transposed V, fp8 operands and a 4-D fp8 output."""
     q, k, v = _qkv(torch.float8_e4m3fn)
     v = v.transpose(1, 2).contiguous()
@@ -454,11 +455,12 @@ def test_wrong_post_dot_scale_declines() -> None:
 
 
 def test_grid_form_promotes_to_a_flash_root() -> None:
-    """The example's own ``hl.grid`` + serial query-tile shape: the query
-    tile loop partitions a fresh output, so ``promote_output_axis`` makes it a
-    launch axis (a 2-axis root whose batch block is the unit grid axis), the KV
-    body is the attention body with the pre-transposed V, and the surface is
-    built (the fused bodies host the 2-D root and either V layout)."""
+    """The ``hl.grid`` + serial query-tile shape (the earlier form of
+    ``examples/fp8_attention.py``): the query tile loop partitions a fresh
+    output, so ``promote_output_axis`` makes it a launch axis (a 2-axis root
+    whose batch block is the unit grid axis), the KV body is the attention
+    body with the pre-transposed V, and the surface is built (the fused
+    bodies host the 2-D root and either V layout)."""
     q, k, v = _qkv(torch.bfloat16)
     v = v.transpose(1, 2).contiguous()
     bound = _bind(dot_attention_grid, (q, k, v))
@@ -894,12 +896,12 @@ def test_v_storage_facts() -> None:
         assert storage(canonical[:, ::2], v_k_major=False) is None
 
 
-def test_example_promoted_form_surfaces() -> None:
-    """``examples/fp8_attention.py`` as the campaign runs it: the serial query
-    tile loop promoted to a launch axis, the ``hl.grid`` batch index, the 4-D
-    output and the transposed-view V. The surface is built, the spec enables
-    the flash search, and the default config is the fa4 pair body over
-    ``[128, 128]`` tiles."""
+def test_example_form_surfaces() -> None:
+    """``examples/fp8_attention.py`` as the campaign runs it: a root over a
+    unit batch-head tile and the query tiles, ``tile_bh.begin`` as the batch
+    index, the 4-D output and the transposed-view V. The surface is built,
+    the spec enables the flash search, and the default config is the fa4
+    pair body over ``[128, 128]`` tiles."""
     module = import_path(EXAMPLES_DIR / "fp8_attention.py")
     kernel = Kernel(
         module.fp8_attention_kernel.fn,

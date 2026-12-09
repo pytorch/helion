@@ -4,9 +4,9 @@ CPU render pins of the fa4 body's per-dtype text (the ``kind::f8f6f4`` MMA
 arguments, the 8-bit TMEM P store repetition, the P stage stride, the V
 descriptor's major mode, the byte-sized shared storage and schedule specs)
 and of the single-tile bodies an odd KV tile count takes, and GPU numerics
-of ``examples/fp8_attention.py`` (its promoted root, 4-D output and
-transposed view V) on both families and of the 2-D ``hl.dot`` forms with a
-dense K-major V buffer on the pair, the single-tile and the
+of ``examples/fp8_attention.py`` (its batch-head and query-tile root, 4-D
+output and transposed view V) on both families and of the 2-D ``hl.dot``
+forms with a dense K-major V buffer on the pair, the single-tile and the
 alternating-warpgroup bodies. Everything but the ``cuda``-marked tests
 renders on the CPU.
 """

@@ -722,20 +722,58 @@ def test_gather_before_the_promoted_tile_still_promotes() -> None:
     ast.parse(bound.to_code(bound.config_spec.default_config()))
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fp8_attention_grid_form(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    batch: int,
+    heads: int,
+) -> torch.Tensor:
+    """The earlier form of ``examples/fp8_attention.py``: an ``hl.grid``
+    batch-head index around a serial query-tile loop."""
+    batch_heads = q.size(0)
+    seq_len = q.size(1)
+    head_dim = q.size(2)
+    out = torch.empty(
+        [batch, heads, seq_len, head_dim], dtype=torch.float8_e4m3fn, device=q.device
+    )
+    sm_scale = 1.0 / math.sqrt(float(head_dim))
+    sm_scale = sm_scale * 1.44269504
+    for bh in hl.grid(batch_heads):
+        b = bh // heads
+        h = bh % heads
+        for tile_m in hl.tile(seq_len):
+            m_i = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+            l_i = hl.full([tile_m], 0.0, dtype=torch.float32)
+            acc = hl.zeros([tile_m, head_dim], dtype=torch.float32)
+            q_tile = q[bh, tile_m, :]
+            for tile_n in hl.tile(seq_len):
+                k_tile = k[bh, tile_n, :]
+                qk = hl.dot(q_tile, k_tile.transpose(0, 1))
+                qk_scaled = qk * sm_scale
+                qk_max = torch.amax(qk_scaled, dim=-1)
+                m_new = torch.maximum(m_i, qk_max)
+                p = torch.exp2(qk_scaled - m_new[:, None])
+                l_ij = torch.sum(p, dim=-1)
+                alpha = torch.exp2(m_i - m_new)
+                l_i = l_i * alpha + l_ij
+                acc = acc * alpha[:, None]
+                v_tile = v[bh, :, tile_n]
+                acc = hl.dot(p.to(v.dtype), v_tile.t(), acc=acc)
+                m_i = m_new
+            acc = acc / l_i[:, None]
+            out[b, h, tile_m, :] = acc.to(torch.float8_e4m3fn)
+    return out
+
+
 def test_fp8_attention_promotes_its_query_tile() -> None:
     """``hl.grid(bh) { hl.tile(m) {...} }`` with a ``math.sqrt``/``float``
     prelude, ``hl.dot`` bodies and a 4-D fp8 store ``out[b, h, tile_m, :]``
     (the promoted tile at position 2 of a contiguous allocation whose
     unbacked strides are spelled ``Max(1, u)``) launches one CTA per
     (batch-head, query tile)."""
-    fp8_attention_kernel = import_example("fp8_attention").fp8_attention_kernel
-
-    kernel = helion.kernel(
-        fp8_attention_kernel.fn,
-        backend="cute",
-        static_shapes=True,
-        autotune_effort="none",
-    )
+    kernel = _fp8_attention_grid_form
     batch, heads, seq_len, head_dim = 1, 4, 256, 64
     q = torch.empty(
         (batch * heads, seq_len, head_dim), dtype=torch.float8_e4m3fn, device=CPU_DEVICE
