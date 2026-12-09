@@ -283,6 +283,7 @@ from .tcgen05_constants import TCGEN05_MIXED_MAJOR_PAIR_L2_PREFETCH_MAX_BN
 from .tcgen05_constants import TCGEN05_ODD_WIDTH_SUBTILE_N
 from .tcgen05_constants import TCGEN05_ONE_CTA_L2_PREFETCH_EARLY_GRID_MAX_LINES
 from .tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+from .tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from .tcgen05_constants import TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES
 from .tcgen05_constants import TCGEN05_PDL_L2_WARMUP_CTAS
 from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
@@ -299,6 +300,7 @@ from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
+from .tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
@@ -326,6 +328,8 @@ from .tcgen05_constants import tcgen05_pdl_l2_warmup_cta_rows
 from .tcgen05_constants import tcgen05_pdl_l2_warmup_kblocks
 from .tcgen05_constants import tcgen05_plain_narrow_subtile_covers_n
 from .tcgen05_constants import tcgen05_role_launch_n_width
+from .tcgen05_constants import tcgen05_swap_ab_block_ks
+from .tcgen05_constants import tcgen05_swap_ab_block_ms
 from .tcgen05_constants import tcgen05_tma_l2_prefetch_kblocks
 from .tcgen05_constants import tcgen05_two_cta_max_k_tiles
 from .tcgen05_lifecycle import Tcgen05LifecycleContext
@@ -6741,6 +6745,12 @@ class _CuteMmaTarget:
     is_dot: bool
     requires_accumulator_seed: bool
 
+    @property
+    def accumulates_into_acc(self) -> bool:
+        """Whether this target accumulates into an explicit accumulator operand
+        (``aten.addmm``/``baddbmm`` or ``hl.dot(..., acc=acc)``)."""
+        return self.with_acc or (self.is_dot and self.acc is not None)
+
 
 @dataclass(frozen=True)
 class _CuteMmaNode(_CuteMmaTarget):
@@ -7229,10 +7239,17 @@ def analyze_cute_mma_node(
             except NoCurrentFunction:
                 active_config = None
         if active_config is not None and active_config.get(SWAP_AB_KEY) is True:
-            if not _tcgen05_swap_ab_pair_admissible(candidate, node, graph_list):
+            if not (
+                _tcgen05_swap_ab_pair_admissible(candidate, node, graph_list)
+                or (
+                    tcgen05.dense_swap_ab_eligible
+                    and _tcgen05_swap_ab_skinny_admissible(candidate, node, graph_list)
+                )
+            ):
                 raise exc.BackendUnsupported(
                     "cute",
-                    "tcgen05_swap_ab=True requires an admissible plain 16-bit GEMM",
+                    "tcgen05_swap_ab=True requires an admissible 16-bit or FP8 e4m3 "
+                    "rank-2 GEMM",
                 )
             return _tcgen05_swapped_candidate(candidate)
     return candidate
@@ -7402,6 +7419,84 @@ def _tcgen05_swap_ab_pair_admissible(
             allow_single_rowvec_bias=True,
         )
     )
+
+
+def _tcgen05_swap_ab_skinny_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``candidate`` may run swapped under one-CTA skinny-M
+    ``tcgen05_swap_ab=True`` (1 <= M < 64): a static 16-bit or FP8 e4m3
+    rank-2 single GEMM without batch, grouped operands, casts, or
+    row-reduction/scatter sinks, with logical row-major A (and K-major B for
+    FP8), N multiple of 64, and K multiple of 64 (16-bit) or 128 (FP8). Fused
+    epilogues, column-major outputs, and multi-output stores are admitted via
+    transposed views in ``store_epilogue.py``."""
+    operands = candidate.operands
+    if (
+        operands.swapped
+        or operands.has_leading_passthrough
+        or operands.lhs.source_fake.ndim != 2
+        or operands.rhs.source_fake.ndim != 2
+        or operands.lhs.logical_fake.ndim != 2
+        or operands.rhs.logical_fake.ndim != 2
+        or operands.rhs.rhs_is_grouped
+        or operands.lhs.cast_dtype is not None
+        or operands.rhs.cast_dtype is not None
+        or operands.lhs.mma_dtype
+        not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+        or operands.rhs.mma_dtype != operands.lhs.mma_dtype
+        or candidate.output_store_analysis is None
+        or candidate.requires_fragment_epilogue
+        or not candidate.accumulates_into_acc
+        or candidate.requires_accumulator_seed
+        or bool(candidate.member_chains)
+    ):
+        return False
+    is_fp8 = operands.lhs.mma_dtype == torch.float8_e4m3fn
+    swapped = operands.swapped_view()
+    if (
+        swapped.lhs.matrix_major not in (("row",) if is_fp8 else ("row", "col"))
+        or swapped.rhs.matrix_major != "col"
+    ):
+        return False
+    m, n, k = (
+        operands.lhs.matrix_rows,
+        operands.rhs.matrix_cols,
+        operands.lhs.matrix_cols,
+    )
+    n_granularity = min(TCGEN05_SWAP_AB_BLOCK_NKS)
+    k_granularity = min(tcgen05_swap_ab_block_ks(is_fp8))
+    if not (
+        isinstance(m, int)
+        and 1 <= m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and isinstance(n, int)
+        and n >= n_granularity
+        and n % n_granularity == 0
+        and isinstance(k, int)
+        and k >= k_granularity
+        and k % k_granularity == 0
+    ):
+        return False
+    graph_list = list(graphs)
+    if not graph_list or tcgen05_row_reduction_sinks(graph_list, node):
+        return False
+    # Every output destination must have exact shape ``(M, N)``: its transposed
+    # view is the whole tensor (no out-of-bounds write past M into a taller
+    # destination buffer).
+    stores = _trace_mma_to_stores(node, graph_list)
+    if not stores:
+        return False
+    extents = (m, n)
+    for store in stores:
+        destination = store.args[0]
+        output = destination.meta.get("val") if isinstance(destination, Node) else None
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.ndim != 2
+            or tuple(output.shape) != extents
+        ):
+            return False
+    return True
 
 
 def _tcgen05_swapped_candidate(candidate: _CuteMmaNode) -> _CuteMmaNode:
@@ -17409,6 +17504,42 @@ def plan_tcgen05_pipeline(
     )
     if tcgen05_flat_edge_tma:
         tcgen05_mixed_tma_scalar_fallback = False
+    tcgen05_skinny_swap_ab = (
+        analysis is not None
+        and analysis.swapped
+        and env.config_spec.tcgen05.dense_swap_ab_eligible
+    )
+    if tcgen05_skinny_swap_ab:
+        is_fp8_skinny_swap = input_dtype == torch.float8_e4m3fn
+        skinny_swap_ms = tcgen05_swap_ab_block_ms(is_fp8_skinny_swap)
+        skinny_swap_ks = tcgen05_swap_ab_block_ks(is_fp8_skinny_swap)
+        if (
+            tcgen05_cluster_m != 1
+            or bm not in TCGEN05_SWAP_AB_BLOCK_NKS
+            or bn not in skinny_swap_ms
+            or bk not in skinny_swap_ks
+            or not isinstance(m_size, int)
+            or not isinstance(n_size, int)
+            or not isinstance(k_total_size, int)
+            or m_size % bm != 0
+            or k_total_size % bk != 0
+        ):
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_swap_ab=True on skinny-M requires one-CTA tiles "
+                    f"bm in {set(skinny_swap_ms)}, bn in {{64, 128}} dividing N, "
+                    f"and bk in {set(skinny_swap_ks)} dividing K",
+                )
+            )
+        if tcgen05_mixed_tma_scalar_fallback:
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_swap_ab=True with flat partial-M tiles requires "
+                    "cute_flat_edge_tma=True",
+                )
+            )
     tcgen05_edge_scalar_fallback_needs_inter_smem_a = (
         tcgen05_mixed_tma_scalar_fallback
         and bk >= 128
@@ -18367,6 +18498,48 @@ def plan_tcgen05_pipeline(
     tcgen05_sinks_only_value = fx_node is not None and tcgen05_sinks_only(
         cg.codegen_graphs, fx_node
     )
+    tcgen05_skinny_tma_store_ok = False
+    if (
+        tcgen05_skinny_swap_ab
+        and bm == 128
+        and bn >= 16
+        and output_column_major
+        and tcgen05_traced_output_stores is not None
+        and len(tcgen05_traced_output_stores) == 1
+        and isinstance(tcgen05_traced_output_stores[0].args[0], torch.fx.Node)
+        and isinstance(
+            tcgen05_traced_output_stores[0].args[0].meta.get("val"),
+            torch.Tensor,
+        )
+        and tcgen05_traced_output_stores[0].args[0].meta["val"].dtype
+        in (torch.bfloat16, torch.float16)
+    ):
+        if not env.config_spec.tcgen05.aux_kernel_detected:
+            tcgen05_skinny_tma_store_ok = True
+        elif (
+            not env.config_spec.tcgen05.exact_shape_aux_kernel_detected
+            and env.config_spec.tcgen05.rowvec_aux_facts is not None
+            and len(env.config_spec.tcgen05.rowvec_aux_facts.rows) == 1
+            and fx_node is not None
+            and isinstance(n_size, int)
+            and isinstance(m_size, int)
+            and isinstance(k_total_size, int)
+        ):
+            # Only admit 1-CTA skinny TMA store when the single aux operand is
+            # a hoisted 1-D rowvec bias (no colvec/2-D aux); mixed colvec +
+            # rowvec epilogues (e.g. rowwise FP8 scaling ``acc * sa * sb``)
+            # must stay on direct transposed SIMT store so ``store_epilogue``
+            # never rejects a multi-aux TMA store.
+            skinny_store_chains = analyze_tcgen05_matmul_store_chains(
+                cg.codegen_graphs, fx_node
+            )
+            tcgen05_skinny_tma_store_ok = (
+                skinny_store_chains is not None
+                and len(skinny_store_chains) == 1
+                and is_swapped_pointwise_or_rowvec_epilogue(
+                    skinny_store_chains[0][1], (n_size, m_size, k_total_size)
+                )
+            )
     tcgen05_use_tma_store_epilogue = (
         mma_impl == "tcgen05"
         and not tcgen05_sinks_only_value
@@ -18375,6 +18548,7 @@ def plan_tcgen05_pipeline(
         and not prefer_simt_narrow_store
         and not tcgen05_direct_store_requested
         and not tcgen05_cluster_split_k_thread_owned
+        and (not tcgen05_skinny_swap_ab or tcgen05_skinny_tma_store_ok)
         and tcgen05_output_tma_store_proven
         and (
             not tcgen05_merged_shapes

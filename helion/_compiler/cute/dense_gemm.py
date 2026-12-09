@@ -177,23 +177,11 @@ def _additive_aux_supported(
     )
 
 
-def is_swapped_pointwise_or_rowvec_epilogue(
-    chain: Tcgen05UnaryEpilogueChain, shape: tuple[int, int, int]
+def _is_contiguous_1d_rowvec_bias_leaf(
+    leaf: _AuxiliaryTensorLoadExpr | None, shape: tuple[int, int, int]
 ) -> bool:
-    """Whether ``chain`` can run on the swapped (``tcgen05_swap_ab=True``)
-    column-major CTA-pair epilogue: a non-empty elementwise chain reading at
-    most one contiguous 1-D length-N row-vector operand (``broadcast_axis == 1``)
-    in fp16/bf16/fp32 (which lowers as hoisted per-thread scalar colvec loads
-    with zero SMEM, followed by any elementwise pointwise ops)."""
-    if not chain.steps:
-        return False
-    aux_loads = chain.auxiliary_tensor_loads
-    if not aux_loads:
-        return True
-    if len(aux_loads) != 1:
-        return False
-    leaf = aux_loads[0]
-    if leaf.broadcast_axis != 1:
+    """Whether ``leaf`` loads a contiguous 1-D length-N fp16/bf16/fp32 rowvec."""
+    if leaf is None or leaf.broadcast_axis != 1:
         return False
     if leaf.template not in ("{aux}", "({aux}).to(cutlass.Float32)"):
         return False
@@ -211,6 +199,34 @@ def is_swapped_pointwise_or_rowvec_epilogue(
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and _static_extents(tensor)
     )
+
+
+def is_swapped_pointwise_or_rowvec_epilogue(
+    chain: Tcgen05UnaryEpilogueChain, shape: tuple[int, int, int]
+) -> bool:
+    """Whether ``chain`` can run on a swapped (``tcgen05_swap_ab=True``)
+    column-major TMA-store epilogue: a non-empty elementwise chain reading at
+    most one contiguous 1-D length-N row-vector operand (``broadcast_axis == 1``)
+    in fp16/bf16/fp32 (which lowers as hoisted per-thread scalar colvec loads
+    with zero SMEM, followed by any elementwise pointwise ops)."""
+    if not chain.steps:
+        return False
+    aux_loads = chain.auxiliary_tensor_loads
+    if not aux_loads:
+        return True
+    return len(aux_loads) == 1 and _is_contiguous_1d_rowvec_bias_leaf(
+        aux_loads[0], shape
+    )
+
+
+def is_single_rowvec_bias_epilogue(
+    chain: Tcgen05UnaryEpilogueChain, shape: tuple[int, int, int]
+) -> bool:
+    """Whether ``chain`` consists solely of adding one contiguous 1-D length-N
+    row-vector bias (``broadcast_axis == 1``) in fp16/bf16/fp32."""
+    if len(chain.steps) != 1:
+        return False
+    return _is_contiguous_1d_rowvec_bias_leaf(_additive_aux(chain.steps[0].expr), shape)
 
 
 _GENERAL_AUX_DTYPES: frozenset[torch.dtype] = frozenset(

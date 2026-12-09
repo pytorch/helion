@@ -50,6 +50,7 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
+from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
 from ..tcgen05_constants import TCGEN05_TMA_ROW_ALIGN_BYTES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_BATCH_MIN_WAVES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
@@ -67,6 +68,8 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
 from ..tcgen05_constants import tcgen05_edge_pair128_narrow_width_fits
 from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
+from ..tcgen05_constants import tcgen05_swap_ab_block_ks
+from ..tcgen05_constants import tcgen05_swap_ab_block_ms
 from ..tcgen05_constants import tcgen05_transposed_pair_prefetch_fits
 from ..tcgen05_constants import tcgen05_two_cta_max_k_tiles
 
@@ -1706,6 +1709,10 @@ class CuteTcgen05SearchPlan:
     # A batched GEMM's N of one runs as one zero-filled
     # ``RAGGED_BATCHED_MIN_BLOCK_N``-column tile (``batched_unit_n``).
     batched_unit_n: bool = False
+    # Skinny-M (1 <= M < 64) 16-bit or K-major FP8 e4m3 rank-2 dense GEMM over
+    # whole 64-wide N and 64-wide (16-bit) / 128-wide (FP8) K tiles: eligible
+    # for one-CTA ``tcgen05_swap_ab``.
+    dense_swap_ab_eligible: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1733,6 +1740,9 @@ def _plan_cute_tcgen05_search_candidate(
     lhs_source: torch.Tensor | None = None,
     rhs_source: torch.Tensor | None = None,
     operands_permuted: bool = False,
+    lhs_permuted: bool = False,
+    rhs_permuted: bool = False,
+    rhs_is_grouped: bool = False,
     operand_casts: bool = False,
     batched_ab_tma: bool = False,
     contraction_under_device_if: bool = False,
@@ -2216,6 +2226,12 @@ def _plan_cute_tcgen05_search_candidate(
             return None
         return tuple(cast("list[int]", strides))
 
+    lhs_source_major = _tcgen05_tma_matrix_major(
+        lhs if lhs_source is None else lhs_source
+    )
+    rhs_source_major = _tcgen05_tma_matrix_major(
+        rhs if rhs_source is None else rhs_source
+    )
     warp_mma_admitted = (
         warp_mma_admission_reason(
             static_m=static_m,
@@ -2223,12 +2239,8 @@ def _plan_cute_tcgen05_search_candidate(
             static_k=static_k,
             leading=leading_work_multiplier,
             dtype=lhs.dtype,
-            lhs_major=_tcgen05_tma_matrix_major(
-                lhs if lhs_source is None else lhs_source
-            ),
-            rhs_major=_tcgen05_tma_matrix_major(
-                rhs if rhs_source is None else rhs_source
-            ),
+            lhs_major=lhs_source_major,
+            rhs_major=rhs_source_major,
             num_sms=_cuda_num_sms_or_zero(lhs.device),
             lhs_strides=static_strides(lhs_source),
             rhs_strides=static_strides(rhs_source),
@@ -2238,6 +2250,39 @@ def _plan_cute_tcgen05_search_candidate(
     )
     if operand_casts and not warp_mma_admitted:
         return reject()
+
+    def _logical_major(source_major: str | None, permuted: bool) -> str | None:
+        if not permuted:
+            return source_major
+        if source_major == "row":
+            return "col"
+        if source_major == "col":
+            return "row"
+        return None
+
+    lhs_logical_major = _logical_major(lhs_source_major, lhs_permuted)
+    rhs_logical_major = _logical_major(rhs_source_major, rhs_permuted)
+    swap_n_granularity = min(TCGEN05_SWAP_AB_BLOCK_NKS)
+    swap_k_granularity = min(tcgen05_swap_ab_block_ks(is_fp8))
+    dense_swap_ab_eligible = (
+        not has_leading_passthrough
+        and not contraction_under_device_if
+        and not rhs_is_grouped
+        and not operand_casts
+        and not is_tf32
+        and lhs.dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+        and rhs.dtype == lhs.dtype
+        and lhs_logical_major == "row"
+        and (not is_fp8 or rhs_logical_major == "col")
+        and static_m is not None
+        and 1 <= static_m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and static_n is not None
+        and static_n >= swap_n_granularity
+        and static_n % swap_n_granularity == 0
+        and static_k is not None
+        and static_k >= swap_k_granularity
+        and static_k % swap_k_granularity == 0
+    )
     return _CuteTcgen05SearchPlanningResult(
         plan=CuteTcgen05SearchPlan(
             m=m,
@@ -2267,6 +2312,7 @@ def _plan_cute_tcgen05_search_candidate(
             batched_pair128_matrix=pair128_matrix,
             contraction_under_device_if=contraction_under_device_if,
             batched_unit_n=batched_unit_n,
+            dense_swap_ab_eligible=dense_swap_ab_eligible,
         ),
         required_specialized_vars=frozen_required_specialized_vars,
         guards_complete=True,
@@ -2305,6 +2351,7 @@ def enable_cute_tcgen05_search(
     explicit_epi_tile_compatible: bool,
     leading_block_id: int | None = None,
     warp_mma_plain_kernel: bool = True,
+    dense_swap_ab_plain_kernel: bool = False,
     output_dtype_bytes: int | None = None,
     output_stores: int = 1,
     plain_epilogue: bool = False,
@@ -2735,9 +2782,15 @@ def enable_cute_tcgen05_search(
     spec._cute_tcgen05_config.warp_mma_admitted = warp_mma_admitted
     spec._cute_tcgen05_config.tcgen05_family_admitted = plan.tcgen05_family_admitted
     spec._cute_tcgen05_config.tcgen05_min_search_m = plan.min_search_m
+    dense_swap_ab_admitted = (
+        plan.dense_swap_ab_eligible
+        and dense_swap_ab_plain_kernel
+        and not spec._cute_tcgen05_config.swap_ab
+    )
     spec._cute_tcgen05_config.output_edge_persistent_admitted = output_edge_shape and (
         allow_whole_k_persistent_pid_types or batched_pair128
     )
+    spec._cute_tcgen05_config.dense_swap_ab_eligible = dense_swap_ab_admitted
     spec._cute_tcgen05_config.batched_pair128_matrix = batched_pair128
     spec._cute_tcgen05_config.unbatched_pair128_m_edge = unbatched_pair128_m_edge
     if unbatched_pair128_m_edge:
@@ -2927,6 +2980,7 @@ def enable_cute_tcgen05_search(
             or allow_single_k_tile_two_cta_search
             # (the 128-row pairs' own schedules: ``batched_pair128_matrix``)
             or batched_pair128
+            or dense_swap_ab_admitted
         ),
         enable_cluster_m2_search=allow_cluster_m2_search,
         cluster_m2_static_k=static_k if allow_cluster_m2_search else None,
@@ -2981,6 +3035,8 @@ def enable_cute_tcgen05_search(
             # ``tcgen05_config.repair._normalize_warp_mma_family``.
             floor = plan.min_search_m
             min_size = WARP_MMA_MIN_BM if warp_mma_admitted else floor
+            if dense_swap_ab_admitted:
+                min_size = min(min_size, *tcgen05_swap_ab_block_ms(plan.is_fp8))
         else:
             floor = plan.min_search_n
             min_size = min(WARP_MMA_MIN_BN, floor) if warp_mma_admitted else floor

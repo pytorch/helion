@@ -115,6 +115,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
 from ..tcgen05_constants import TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
 from ..tcgen05_constants import TCGEN05_STRADDLED_ROW_ROUND_SUBTILES
 from ..tcgen05_constants import TCGEN05_STRADDLED_ROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_SWAP_AB_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -5433,6 +5434,83 @@ def _small_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Swapped N,M one-CTA seeds for skinny-M (1 <= M < 64) 16-bit and FP8
+    e4m3 dense GEMMs.
+
+    Places logical N on the 64/128-row MMA A operand and logical M on the
+    8..32-col (16-bit) or 16..32-col (FP8) MMA B operand, avoiding zero-filled
+    64-row A TMA boxes and split-K overhead on decode M=1..32 fused epilogues.
+    """
+    if not surface.dense_swap_ab_search_enabled(state):
+        return []
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if extents is None or fragments is None:
+        return []
+    m, n, k = extents
+    if not (isinstance(m, int) and isinstance(n, int) and isinstance(k, int)):
+        return []
+    bm_frag, bn_frag, bk_frag = fragments
+    is_fp8 = state.matmul_input_dtype == torch.float8_e4m3fn
+    if is_fp8:
+        if m <= 16:
+            bm_choices: tuple[int, ...] = (16,)
+        elif m <= 32:
+            bm_choices = (16, 32)
+        else:
+            bm_choices = (32,)
+        bn_bk_pairs: tuple[tuple[int, int], ...] = ((128, 128), (64, 128))
+    else:
+        if m <= 8:
+            bm_choices = (8,)
+        elif m <= 16:
+            bm_choices = (8, 16)
+        elif m <= 32:
+            bm_choices = (16, 32)
+        else:
+            bm_choices = (32,)
+        bn_bk_pairs = ((64, 128), (128, 64), (128, 128), (64, 64))
+    seeds: list[Config] = []
+    for bm in bm_choices:
+        if not (bm_frag.low <= bm <= bm_frag.high):
+            continue
+        for bn, bk in bn_bk_pairs:
+            if not (
+                bn_frag.low <= bn <= bn_frag.high and bk_frag.low <= bk <= bk_frag.high
+            ):
+                continue
+            if n % bn != 0 or k % bk != 0:
+                continue
+            fit = smem.max_ab_stages_that_fit(state, bm=bn, bn=bm, bk=bk, cluster_m=1)
+            if fit <= 0:
+                continue
+            block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+            if block_sizes is None:
+                continue
+            seeds.append(
+                Config.from_dict(
+                    {
+                        "block_sizes": block_sizes,
+                        "pid_type": "persistent_interleaved",
+                        "tcgen05_persistence_model": "static_persistent",
+                        "tcgen05_cluster_m": 1,
+                        "tcgen05_cluster_n": 1,
+                        "tcgen05_ab_stages": fit,
+                        "tcgen05_acc_stages": 2,
+                        "tcgen05_c_stages": 2,
+                        **(
+                            {"tcgen05_split_k": 1}
+                            if surface.split_k_search_choices(state)
+                            else {}
+                        ),
+                        TCGEN05_SWAP_AB_CONFIG_KEY: True,
+                    }
+                )
+            )
+    return seeds
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
@@ -5443,6 +5521,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     deferred_seeds.extend(_narrow_n_stream_pair128_seed_configs(state))
     deferred_seeds.extend(odd_row_tall_seed_configs(state))
     deferred_seeds.extend(_small_grid_seed_configs(state))
+    deferred_seeds.extend(_dense_swap_ab_seed_configs(state))
     deferred_seeds.extend(_one_cta_cluster_split_k_seed_configs(state))
     deferred_seeds.extend(_small_k_seed_configs(state))
     deferred_seeds.extend(_split_k_seed_configs(state))

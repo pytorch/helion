@@ -1603,6 +1603,25 @@ TCGEN05_SPLIT_K_EXCHANGE_CHOICES: tuple[str, ...] = (
 #             _helion_mm_body(..., tma_atom_a_fb, ..., True)
 #     ...launch(grid=..., cluster=[2, 2, 1], fallback_cluster=[2, 1, 1], smem_merge_branch_allocs=True)
 TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY = "tcgen05_fallback_cluster"
+TCGEN05_SWAP_AB_CONFIG_KEY = "tcgen05_swap_ab"
+TCGEN05_SWAP_AB_BLOCK_MS: tuple[int, ...] = (8, 16, 32, 64)
+# FP8 tcgen05 requires MMA N >= 16 (swapped logical M >= 16) and a full
+# 128-byte K-major swizzle atom (128 FP8 elements along K).
+TCGEN05_SWAP_AB_FP8_BLOCK_MS: tuple[int, ...] = (16, 32, 64)
+TCGEN05_SWAP_AB_BLOCK_NKS: tuple[int, ...] = (64, 128)
+TCGEN05_SWAP_AB_FP8_BLOCK_KS: tuple[int, ...] = (128,)
+
+
+def tcgen05_swap_ab_block_ms(is_fp8: bool) -> tuple[int, ...]:
+    """Valid logical M (swapped MMA N) tiles for one-CTA skinny ``tcgen05_swap_ab``."""
+    return TCGEN05_SWAP_AB_FP8_BLOCK_MS if is_fp8 else TCGEN05_SWAP_AB_BLOCK_MS
+
+
+def tcgen05_swap_ab_block_ks(is_fp8: bool) -> tuple[int, ...]:
+    """Valid K tiles for one-CTA skinny ``tcgen05_swap_ab``."""
+    return TCGEN05_SWAP_AB_FP8_BLOCK_KS if is_fp8 else TCGEN05_SWAP_AB_BLOCK_NKS
+
+
 # Upper wave bound (in 2x2 cluster slots) where static_persistent twins of 2x2
 # seeds are also emitted under ``tcgen05_fallback_cluster``: on moderate grids
 # (1..8 waves of 2x2 slots, e.g. bf16 1000x28672x4096: 224 slots = 5.89 waves

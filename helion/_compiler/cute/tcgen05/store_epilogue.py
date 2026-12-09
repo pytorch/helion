@@ -158,6 +158,7 @@ class _AuxStepRecord:
     # Full-tile bm=256 four-CTA path: the per-row value is invariant across
     # every N subtile, so retain it in a scalar register for the whole tile.
     colvec_scalar_full: str | None = None
+    aux_strides: tuple[str, str] | None = None
 
     @property
     def is_boolean_mask(self) -> bool:
@@ -1881,8 +1882,26 @@ def _codegen_cute_store_tcgen05_tile(
             if aux_step.broadcast_axis in (0, 1)
             or aux_torch_tensor.ndim == 3
             or (aux_step.broadcast_axis == 2 and aux_torch_tensor.ndim == 1)
+            or tcgen05_value.transposed_output
             else None
         )
+        aux_strides_2d: tuple[str, str] | None = None
+        if tcgen05_value.transposed_output and aux_torch_tensor.ndim in (1, 2):
+            raw_strides = aux_torch_tensor.stride()
+            s0 = (
+                str(raw_strides[0])
+                if isinstance(raw_strides[0], int)
+                else f"{aux_tensor_name}.stride[0]"
+            )
+            if aux_torch_tensor.ndim == 2:
+                s1 = (
+                    str(raw_strides[1])
+                    if isinstance(raw_strides[1], int)
+                    else f"{aux_tensor_name}.stride[1]"
+                )
+            else:
+                s1 = "0"
+            aux_strides_2d = (s0, s1)
         aux_step_records.append(
             _AuxStepRecord(
                 expr=aux_step,
@@ -1910,6 +1929,7 @@ def _codegen_cute_store_tcgen05_tile(
                 aux_rmem=df.new_var(f"tcgen05_aux_rmem_{aux_idx}"),
                 aux_loaded=df.new_var(f"tcgen05_aux_loaded_{aux_idx}"),
                 aux_view2d=aux_view2d,
+                aux_strides=aux_strides_2d,
                 # Pre-wait whole-fragment register hoist of N-broadcast
                 # (rowvec) aux on 64-row-per-CTA full-tile TMA-store paths
                 # (2-CTA bm=128 and 1-CTA bm=64, bn<=128).
@@ -1966,8 +1986,18 @@ def _codegen_cute_store_tcgen05_tile(
         if (
             tcgen05_value.transposed_output
             and tcgen05_value.output_column_major
-            and tcgen05_lifecycle.is_two_cta
-            and tcgen05_value.bm == 256
+            and (
+                (
+                    tcgen05_lifecycle.is_two_cta
+                    and tcgen05_value.bm == 256
+                    and bool(tcgen05_value.mma_slice_tidx)
+                )
+                or (
+                    not tcgen05_lifecycle.is_two_cta
+                    and tcgen05_value.bm == 128
+                    and tcgen05_value.bn >= 16
+                )
+            )
             and tcgen05_value.use_tma_store_epilogue
             and tcgen05_value.use_role_local_epi
             and tcgen05_value.epi_warp_groups == 1
@@ -1979,7 +2009,6 @@ def _codegen_cute_store_tcgen05_tile(
             in ("cutlass.BFloat16", "cutlass.Float16", "cutlass.Float32")
             and target_dtype in ("cutlass.BFloat16", "cutlass.Float16")
             and epi_tile_dtype == target_dtype
-            and bool(tcgen05_value.mma_slice_tidx)
             and fragment_epilogue is None
             and not has_store_fanout
         )
@@ -1987,13 +2016,14 @@ def _codegen_cute_store_tcgen05_tile(
     )
     if (
         tcgen05_value.transposed_output
+        and tcgen05_value.use_tma_store_epilogue
         and aux_step_records
         and swapped_colvec_bias_rec is None
     ):
         raise exc.BackendUnsupported(
             "cute",
             "tcgen05_swap_ab=True with auxiliary epilogue operands requires a single "
-            "1-D rowvec bias on the CtaGroup.TWO column-major TMA-store epilogue",
+            "1-D rowvec bias on the swapped column-major TMA-store epilogue",
         )
     swapped_colvec_bvec_std = (
         df.new_var("tcgen05_swapped_colvec_bvec")
@@ -2531,7 +2561,8 @@ def _codegen_cute_store_tcgen05_tile(
     rowvec_aux_stage_records: list[_RowvecAuxStageRecord | None] = []
     for aux_idx, rec in enumerate(aux_step_records):
         if (
-            swapped_colvec_bias_rec is not None
+            tcgen05_value.transposed_output
+            or swapped_colvec_bias_rec is not None
             or aux_idx in suppressed_aux_indices
             or (
                 fanout_secondary_live_aux is not None
@@ -3413,6 +3444,20 @@ def _codegen_cute_store_tcgen05_tile(
                         )
                     )
                     source_for_local_tile = rec.aux_view2d
+                elif tcgen05_value.transposed_output:
+                    assert rec.aux_view2d is not None
+                    assert rec.aux_strides is not None
+                    s0, s1 = rec.aux_strides
+                    stride_expr = (
+                        f"(0, {s0})" if rec.broadcast_axis == 2 else f"({s1}, {s0})"
+                    )
+                    lines.append(
+                        f"{rec.aux_view2d} = cute.make_tensor("
+                        f"{rec.aux_tensor_name}.iterator, "
+                        f"cute.make_layout(({m_size}, {n_size}), "
+                        f"stride={stride_expr}))"
+                    )
+                    source_for_local_tile = rec.aux_view2d
                 elif rec.broadcast_axis == 2 and rec.aux_view2d is not None:
                     # A rank-1 column vector (``bias[tile_m][:, None]``):
                     # the host-expanded form's stride-(1, 0) view, so row m
@@ -3484,11 +3529,14 @@ def _codegen_cute_store_tcgen05_tile(
                 # loud-failure backstop.
                 assert rec.broadcast_axis in (0, 1)
                 assert rec.aux_view2d is not None
+                aux_stride_expr = (
+                    "(1, 0)" if tcgen05_value.transposed_output else "(0, 1)"
+                )
                 lines.append(
                     f"{rec.aux_view2d} = cute.make_tensor("
                     f"{rec.aux_tensor_name}.iterator, "
                     f"cute.make_layout(({m_size}, {n_size}), "
-                    f"stride=(0, 1)))"
+                    f"stride={aux_stride_expr}))"
                 )
                 source_for_local_tile = rec.aux_view2d
                 aux_tile_is_local = False
@@ -4890,7 +4938,11 @@ def _codegen_cute_store_tcgen05_tile(
         and not grouped_tail_store
         and row_union is None
     ):
-        strides = tuple(tensor.stride())
+        strides = (
+            tuple(reversed(tensor.stride()))
+            if tcgen05_value.transposed_output
+            else tuple(tensor.stride())
+        )
         if (
             all(isinstance(value, int) for value in (*strides, *tensor.shape))
             and strides[-1] == 1
@@ -4919,7 +4971,11 @@ def _codegen_cute_store_tcgen05_tile(
     direct_store_align_bytes: int | None = None
     if direct_full_tile_store or simt_mixed_store:
         elem_bytes = tensor.element_size()
-        strides = tuple(tensor.stride())
+        strides = (
+            tuple(reversed(tensor.stride()))
+            if tcgen05_value.transposed_output
+            else tuple(tensor.stride())
+        )
         if (
             all(isinstance(stride, int) for stride in strides)
             and strides[-1] == 1
@@ -4986,6 +5042,7 @@ def _codegen_cute_store_tcgen05_tile(
         and not has_store_fanout
         and staged_plan is not None
         and unaligned_rows
+        and not tcgen05_value.transposed_output
         and not segment_store
         and not grouped_tail_store
         and row_union is None
@@ -7840,10 +7897,16 @@ def _codegen_cute_store_tcgen05_tile(
         bias_name = swapped_colvec_bias_rec.aux_tensor_name
         bias_extent = swapped_colvec_bias_rec.aux_extent
         assert bias_extent is not None
-        needs_row_clamp = bias_extent % (256 * tcgen05_m_subtile_count) != 0
+        per_tile_rows = 256 if tcgen05_lifecycle.is_two_cta else 128
+        needs_row_clamp = bias_extent % (per_tile_rows * tcgen05_m_subtile_count) != 0
+        slice_off = (
+            f"{tcgen05_value.mma_slice_tidx} * cutlass.Int32(128) + "
+            if tcgen05_lifecycle.is_two_cta
+            else ""
+        )
         swapped_colvec_hoist_lines.append(
             f"{bias_base} = ({m_index_before_msub}) + "
-            f"{tcgen05_value.mma_slice_tidx} * cutlass.Int32(128) + "
+            f"{slice_off}"
             f"{tcgen05_value.warp_idx} * cutlass.Int32(32) + "
             "(cute.arch.lane_idx() >> cutlass.Int32(2))"
         )

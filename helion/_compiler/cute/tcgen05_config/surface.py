@@ -785,6 +785,24 @@ def split_k_exchange_search_enabled(state: CuteTcgen05Config) -> bool:
     return split_k_exchange_admitted(state) and 2 in split_k_search_choices(state)
 
 
+def dense_swap_ab_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether one-CTA skinny-M ``tcgen05_swap_ab=True`` (1 <= M < 64) is
+    exposed on the search surface."""
+    return (
+        state.search_enabled
+        and state.dense_swap_ab_eligible
+        and not state.swap_ab
+        and state.swapped_dense_gemm_facts is None
+        and len(state.config_spec.matmul_facts) == 1
+        and state.matmul_inputs_tma_provable
+        and not state.matmul_has_leading_passthrough
+        and not state.kernel_has_atomics
+        and not state.materialized_matmul_block_ids
+        and state.grouped_worklist_smem_facts is None
+        and not state.grouped_row_union_eligible
+    )
+
+
 def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     """``tcgen05_fallback_cluster`` on the search surface (beside a
     searched ``tcgen05_cluster_n=2``): an unbatched GEMM whose analyzed stores
@@ -1991,7 +2009,7 @@ def optional_fragments(
         # (a merged launch of independent roots reads its ring depth from
         # ``tcgen05_region_ab_stages``, which its widths leave alone)
         fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
-    if for_search and swapped_aligned_widths:
+    if for_search and (swapped_aligned_widths or dense_swap_ab_search_enabled(state)):
         fragments[SWAP_AB_KEY] = EnumFragment((False, True))
     # The register-MMA GEMM family and its warp count are searched only
     # where the plan admitted the family (``warp_mma_admitted``); every
