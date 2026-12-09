@@ -98,6 +98,11 @@ def test_a_discarded_pure_call_needs_no_owner():
         code = bound.to_code(bound.config_spec.default_config())
     assert "_cute_grouped_reduce_shared_two_stage(" in code
     assert "cutlass.Int32(cute.arch.thread_idx()[1]) == 0" in code
+
+
+@pytest.mark.usefixtures("cute_compile_env")
+def test_an_unknown_call_beside_a_pure_one_is_refused():
+    """A pure call does not excuse an unproven one beside it."""
     stmt = ast.parse("if c:\n    cutlass.Float32(0.0)\n    unknown_effect(x)\n").body[0]
     with pytest.raises(helion.exc.BackendUnsupported, match="standalone call"):
         _store_thread_axes(stmt, {}, {})
