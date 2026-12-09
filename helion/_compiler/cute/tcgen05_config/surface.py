@@ -1746,9 +1746,24 @@ def optional_fragments(
     # shape) and, with the generalized 4-CTA CLC broadcast, closes the
     # edge-family gap too (bf16 5000^3: 907 vs 852 TFLOP/s, matching
     # quack's dynamic-persistent 2x2 within 1%).
+    region_cn2_searchable = (
+        region_chain
+        and two_cta_regions
+        and all(b == 1 for b in state.materialized_matmul_batches)
+        and not any(state.materialized_matmul_has_leading_passthrough)
+        and all(state.materialized_output_tma_legal)
+        and all(
+            pf is not None
+            and not pf.has_auxiliary_loads
+            and not pf.rows
+            and not pf.exact_aux_itemsizes
+            for pf in state.materialized_pipeline_facts
+        )
+    )
     cluster_n_searchable = (
         state.cluster_m2_search_constraints is not None
         or state.n_edge_cluster_schedule_facts is not None
+        or region_cn2_searchable
     )
     cluster_n_choices: tuple[int, ...] = (
         (1, 2) if not for_search or cluster_n_searchable else (1,)
@@ -1964,7 +1979,8 @@ def optional_fragments(
             TCGEN05_BATCH_RASTER_CHOICES
         )
     if not state.matmul_has_leading_passthrough and (
-        not for_search or 2 in cluster_n_choices
+        not for_search
+        or (2 in cluster_n_choices and not state.materialized_matmul_block_ids)
     ):
         # How a plain static-persistent ``cluster_n=2`` grid caps its
         # launch (see ``TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY``); batched

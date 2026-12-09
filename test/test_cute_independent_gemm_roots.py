@@ -1089,6 +1089,166 @@ def test_barrier_phases_merge_with_proved_deps_and_refuse_unproved() -> None:
         assert pf_state.region_phase_deps == ()
 
 
+def test_barrier_lora_dep_part_and_swap_ab_merge() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _lora_one_launch(
+        x: torch.Tensor,
+        w: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        m, k = x.size()
+        n = w.size(0)
+        r = a.size(0)
+        t = torch.empty([m, r], dtype=x.dtype, device=x.device)
+        y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tr in hl.tile([m, r]):
+            acc = hl.zeros([tm, tr], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], a[tr, tk].T)
+            t[tm, tr] = (acc.to(x.dtype).to(torch.float32) * scale).to(x.dtype)
+        hl.barrier()
+        for tm2, tn in hl.tile([m, n]):
+            acc2 = hl.zeros([tm2, tn], dtype=torch.float32)
+            for tk2 in hl.tile(k):
+                acc2 = torch.addmm(acc2, x[tm2, tk2], w[tn, tk2].T)
+            for tq in hl.tile(r):
+                acc2 = torch.addmm(acc2, t[tm2, tq], b[tn, tq].T)
+            y[tm2, tn] = acc2.to(x.dtype)
+        return y
+
+    with cpu_target():
+        # Large-M 2-CTA: dep_part=1 overlaps part 0 (x @ w.T) with phase 0,
+        # polling directly ahead of part 1, with TMA store and cooperative launch.
+        bound_2cta = _lora_one_launch._bind_isolated(
+            (
+                torch.empty((1024, 512), dtype=torch.bfloat16),
+                torch.empty((512, 512), dtype=torch.bfloat16),
+                torch.empty((64, 512), dtype=torch.bfloat16),
+                torch.empty((512, 64), dtype=torch.bfloat16),
+                2.0,
+            )
+        )
+        st = bound_2cta.config_spec._cute_tcgen05_config
+        assert st.region_merge_search_enabled
+        assert st.region_phase_deps == ((0, 1, 1),)
+        assert st.materialized_output_tma_legal == (True, True)
+        code_2cta = _render(bound_2cta, _merged_seed(bound_2cta))
+        src_2cta = stage_sources(code_2cta)[0]
+        assert "helion_tcgen05_merged_sync" in code_2cta
+        assert "_helion_cute_cooperative = True" in code_2cta
+        assert "tcgen05_c_pipeline" in src_2cta
+        assert "cp_async_bulk_wait_group" in src_2cta
+        kp0_pos = src_2cta.index("for _tcgen05_kp0 ")
+        poll_pos = src_2cta.index("if not _tcgen05_dep_ready_p0:")
+        kp1_pos = src_2cta.index("for _tcgen05_kp1 ")
+        assert kp0_pos < poll_pos < kp1_pos
+
+        # Skinny-M (M=16, r=16): multi-phase swap_ab swaps both phases and
+        # seeds a 1-CTA merged launch with SIMT barrier sync.
+        bound_16 = _lora_one_launch._bind_isolated(
+            (
+                torch.empty((16, 512), dtype=torch.bfloat16),
+                torch.empty((512, 512), dtype=torch.bfloat16),
+                torch.empty((16, 512), dtype=torch.bfloat16),
+                torch.empty((512, 16), dtype=torch.bfloat16),
+                2.0,
+            )
+        )
+        st16 = bound_16.config_spec._cute_tcgen05_config
+        assert len(st16.swap_ab_nodes) == 2
+        assert st16.region_merge_search_enabled
+        assert st16.region_phase_deps == ((0, 1, 1),)
+        assert st16.materialized_output_tma_legal == (True, True)
+        one_cta_seeds = [
+            s
+            for s in _seeds(bound_16)
+            if s.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+            and s.config.get("tcgen05_cluster_m") == 1
+        ]
+        assert one_cta_seeds
+        code_16 = _render(bound_16, one_cta_seeds[0])
+        src_16 = stage_sources(code_16)[0]
+        assert "helion_tcgen05_merged_sync" in code_16
+        assert "_helion_cute_cooperative = True" in code_16
+        assert "CopyR2GOp" in src_16
+        assert "cute.arch.barrier(barrier_id=2, number_of_threads=128)" in src_16
+        assert (
+            src_16.index("for _tcgen05_kp0 ")
+            < src_16.index("if not _tcgen05_dep_ready_p0:")
+            < src_16.index("for _tcgen05_kp1 ")
+        )
+
+        # Single-root skinny-M GEMM with a scalar epilogue stays unswapped.
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def _single_scaled(
+            x: torch.Tensor, w: torch.Tensor, scale: float
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], w[tn, tk].T)
+                y[tm, tn] = (acc * scale).to(x.dtype)
+            return y
+
+        b_single = _single_scaled._bind_isolated(
+            (
+                torch.empty((16, 512), dtype=torch.bfloat16),
+                torch.empty((512, 512), dtype=torch.bfloat16),
+                2.0,
+            )
+        )
+        assert not b_single.config_spec._cute_tcgen05_config.swap_ab_nodes
+
+        # Multi-phase skinny-M kernel with an extra side store declines swap_ab.
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def _lora_with_side_store(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            a: torch.Tensor,
+            b: torch.Tensor,
+            side_in: torch.Tensor,
+            scale: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m, k = x.size()
+            n = w.size(0)
+            r = a.size(0)
+            t = torch.empty([m, r], dtype=x.dtype, device=x.device)
+            side_out = torch.empty([m, r], dtype=x.dtype, device=x.device)
+            y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tr in hl.tile([m, r]):
+                acc = hl.zeros([tm, tr], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    acc = torch.addmm(acc, x[tm, tk], a[tr, tk].T)
+                t[tm, tr] = (acc * scale).to(x.dtype)
+                side_out[tm, tr] = side_in[tm, tr]
+            hl.barrier()
+            for tm2, tn in hl.tile([m, n]):
+                acc2 = hl.zeros([tm2, tn], dtype=torch.float32)
+                for tk2 in hl.tile(k):
+                    acc2 = torch.addmm(acc2, x[tm2, tk2], w[tn, tk2].T)
+                for tq in hl.tile(r):
+                    acc2 = torch.addmm(acc2, t[tm2, tq], b[tn, tq].T)
+                y[tm2, tn] = acc2.to(x.dtype)
+            return y, side_out
+
+        b_side = _lora_with_side_store._bind_isolated(
+            (
+                torch.empty((16, 512), dtype=torch.bfloat16),
+                torch.empty((512, 512), dtype=torch.bfloat16),
+                torch.empty((16, 512), dtype=torch.bfloat16),
+                torch.empty((512, 16), dtype=torch.bfloat16),
+                torch.empty((16, 16), dtype=torch.bfloat16),
+                2.0,
+            )
+        )
+        assert not b_side.config_spec._cute_tcgen05_config.swap_ab_nodes
+
+
 def test_repair_ties_the_launches_to_the_first_root() -> None:
     bound = _bound("two", 1024, 512, (1024, 1024))
     spec = bound.config_spec
@@ -2251,7 +2411,7 @@ def test_merged_clc_launch_deals_the_longest_k_first() -> None:
 
 def test_skewed_roots_seed_a_clc_merged_launch() -> None:
     # A CLC twin of the merged seed joins where the tile-cost model
-    # (``seeds._merged_dealing_gain``) finishes greedy dealing at least 1.3x
+    # (``seeds._merged_dealing_stats``) finishes greedy dealing at least 1.3x
     # sooner than the static sweep: roots of K 4096 and 384 do (1.4x on
     # 128x64 pairs); roots of one K deal alike under either schedule and get
     # none.

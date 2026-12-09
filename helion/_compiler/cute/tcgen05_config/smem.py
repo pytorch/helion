@@ -438,11 +438,15 @@ def _materialized_paired_stage_limits(
 
     The persistent GEMM launches of a fission plan or ordered chain (barrier
     phases, independent GEMM roots) run the persistent CtaGroup.TWO
-    schedule (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``; its tiles
+    schedule (``tcgen05_cta_group="two"``, ``tcgen05_cluster_m=2``,
+    ``tcgen05_cluster_n in (1, 2)``; its tiles
     dealt statically, or by the hardware tile scheduler under
     ``persistent_clc``) on
-    128/256-row tiles, whole for a fission plan's launches and partial at
-    the M / N edges for an ordered chain's (below); each such region's
+    128/256/512-row tiles, whole for a fission plan's launches and partial at
+    the M / N edges for an ordered chain's (below); ``tcgen05_cluster_n=2``
+    (the 2x2 multicast cluster) is admitted on unmerged, fanout-free,
+    unbatched plain-epilogue persistent regions with whole M tiles and whole
+    N-cluster pairs (``n % (2 * bn) == 0``).  Each such region's
     budget is its complete
     single-output allocation proof (``materialized_pipeline_facts``),
     or, for a region whose two outputs the shared fanout merges, the
@@ -454,10 +458,18 @@ def _materialized_paired_stage_limits(
     if not state.materialized_matmul_block_ids:
         return None
     pid_types = surface._region_pid_types(state, config)
+    cluster_n = config.get("tcgen05_cluster_n", 1)
     if (
         config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) != "two"
         or config.get("tcgen05_cluster_m", 1) != 2
-        or config.get("tcgen05_cluster_n", 1) != 1
+        or cluster_n not in (1, 2)
+        or (
+            cluster_n == 2
+            and (
+                config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+                or config.get(FANOUT_CONFIG_KEY, "off") != "off"
+            )
+        )
         or not all(
             pid_type
             in (
@@ -561,6 +573,24 @@ def _materialized_paired_stage_limits(
             return None
         assert pipeline_facts is not None
         if edge and (pairs or pipeline_facts.exact_aux_itemsizes):
+            return None
+        if cluster_n == 2 and (
+            edge
+            or stored_bn != bn
+            or shape[1] % (2 * bn) != 0
+            or (region < len(batches) and batches[region] != 1)
+            or (
+                region < len(state.materialized_matmul_has_leading_passthrough)
+                and state.materialized_matmul_has_leading_passthrough[region]
+            )
+            or (
+                region < len(state.materialized_output_tma_legal)
+                and not state.materialized_output_tma_legal[region]
+            )
+            or pipeline_facts.has_auxiliary_loads
+            or bool(pipeline_facts.rows)
+            or bool(pipeline_facts.exact_aux_itemsizes)
+        ):
             return None
         if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M and not region_m_pair_eligible(
             state,
@@ -717,9 +747,15 @@ def _materialized_one_cta_stage_limits(
             and bn > 0
             and any(rn % bn != 0 for _rm, rn, _rk in state.materialized_matmul_shapes)
         )
-        n_edge_allowed = (
-            merged_n_edge
-            and len(state.materialized_pipeline_facts)
+        merged_m_edge = (
+            config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+            and all(pid_type != "flat" for pid_type in pid_types)
+            and type(bm) is int
+            and bm > 0
+            and any(rm % bm != 0 for rm, _rn, _rk in state.materialized_matmul_shapes)
+        )
+        plain_16bit_unbatched = (
+            len(state.materialized_pipeline_facts)
             == len(state.materialized_matmul_shapes)
             and all(
                 pf is not None
@@ -735,10 +771,20 @@ def _materialized_one_cta_stage_limits(
                 )
             )
         )
+        n_edge_allowed = merged_n_edge and plain_16bit_unbatched
+        m_edge_allowed = (
+            merged_m_edge
+            and plain_16bit_unbatched
+            and not state.region_is_k_parts(region)
+            and all(
+                pf is not None and pf.output_column_major
+                for pf in state.materialized_pipeline_facts
+            )
+        )
         if (
             not all(type(value) is int and value > 0 for value in (bm, bn, bk))
             or type(c_count) is not int
-            or shape[0] % bm
+            or (shape[0] % bm and not m_edge_allowed)
             or (shape[1] % bn and not n_edge_allowed)
             or shape[2] % bk
             or not one_cta_pipeline_tile_modeled(

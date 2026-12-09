@@ -232,7 +232,11 @@ def _generate_ordered_phases(
     ) is True and _mergeable_gemm_roots(func)
     phase_deps = state.region_phase_deps if merging else ()
     sync_plans = (
-        build_stage_sync_plans(len(func.device_ir.root_ids), phase_deps)
+        build_stage_sync_plans(
+            len(func.device_ir.root_ids),
+            phase_deps,
+            part_counts=state.materialized_matmul_k_parts or None,
+        )
         if phase_deps
         else None
     )

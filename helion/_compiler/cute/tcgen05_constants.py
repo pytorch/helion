@@ -1168,14 +1168,21 @@ TCGEN05_REGION_PID_TYPE_CHOICES: tuple[str, ...] = (
 # depths and pid type (``repair._normalize_region_merge``).
 TCGEN05_MERGE_ROOTS_CONFIG_KEY = "tcgen05_merge_roots"
 # The merged seed's CLC twin (``persistent_clc``) is seeded where the
-# tile-cost model (``seeds._merged_dealing_gain``) finishes the greedy
+# tile-cost model (``seeds._merged_dealing_stats``) finishes the greedy
 # dealing this much sooner than the static round-robin sweep; a tile costs
 # its K blocks plus ``TCGEN05_MERGED_TILE_FIXED_BLOCKS``.  The model
 # overstates the gain: on GB300 a modelled 1.39-1.44 measured 1.05-1.07
 # (on imbalanced multi-root GEMMs) and a modelled 1.0 lost 5-10% to
 # the CLC queries and the one-cluster-per-tile launch (on balanced roots),
-# so the twin pays from about 1.25.
+# so on short launches the twin pays from about 1.25.
 TCGEN05_MERGED_CLC_MIN_GAIN = 1.3
+# On long multi-wave merged independent-root launches, CLC's fixed launch and
+# query overhead is negligible compared to the K-elements saved per CTA pair,
+# so a ~5% makespan reduction pays off once greedy dealing saves at least
+# ``TCGEN05_MERGED_CLC_LONG_MIN_SAVED_K`` K-elements per pair (e.g.
+# dual_glu_bwd 8192x2048x8192: 710 -> 685 us; 4096x4096x14336: 1234 -> 1183 us).
+TCGEN05_MERGED_CLC_LONG_MIN_GAIN = 1.05
+TCGEN05_MERGED_CLC_LONG_MIN_SAVED_K = 4096
 TCGEN05_MERGED_TILE_FIXED_BLOCKS = 3
 # The tile-cost model's price of a split unit's partial exchange
 # (``seeds._merged_makespans``), in K blocks of a 128x256x64 pair (~0.15 us
@@ -1624,6 +1631,14 @@ def tcgen05_swap_ab_block_ks(is_fp8: bool) -> tuple[int, ...]:
     return TCGEN05_SWAP_AB_FP8_BLOCK_KS if is_fp8 else TCGEN05_SWAP_AB_BLOCK_NKS
 
 
+# Pipeline coordinates required by the sequential K-parts TMA producer
+# (``tcgen05/k_parts.py``): single A/B-load warp, no split-K, no cp.async A.
+# Shared by single-root repair and per-region launch projection.
+TCGEN05_K_PARTS_FIXED_COORDS: tuple[tuple[str, object], ...] = (
+    (TCGEN05_SPLIT_K_CONFIG_KEY, 1),
+    ("tcgen05_cp_async_a", False),
+    ("tcgen05_warp_spec_ab_load_warps", 1),
+)
 # Upper wave bound (in 2x2 cluster slots) where static_persistent twins of 2x2
 # seeds are also emitted under ``tcgen05_fallback_cluster``: on moderate grids
 # (1..8 waves of 2x2 slots, e.g. bf16 1000x28672x4096: 224 slots = 5.89 waves

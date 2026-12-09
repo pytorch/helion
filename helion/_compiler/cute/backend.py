@@ -924,6 +924,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
     from .cute_mma import _tcgen05_dual_b_planned
     from .cute_mma import _tcgen05_fp32_lowering_blocked
+    from .cute_mma import _tcgen05_k_parts_planned
     from .cute_mma import _tcgen05_member_group_planned
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
@@ -1060,6 +1061,18 @@ def _detect_specialized_mma_loop(
     fp32_exact = not cute_fp32_dot_uses_tf32()
     for node, candidate in candidates:
         lhs_val = candidate.operands.lhs.source_fake
+        cand_bk = bk
+        k_parts_planned = False
+        if candidate.k_parts is not None:
+            primary_bk = fn.resolved_block_size(candidate.k_parts.primary_k_block_id)
+            if isinstance(primary_bk, int) and _tcgen05_k_parts_planned(
+                fn, candidate, bm=bm, bn=bn, bk=primary_bk
+            ):
+                if node in candidate.k_parts.absorbed_dots:
+                    continue
+                if candidate.k_parts.is_anchor_for_k_loop(node, block_ids[0]):
+                    k_parts_planned = True
+                    cand_bk = primary_bk
         mma_impl = _choose_mma_impl(
             lhs_val.dtype,
             # the cp.async-A kernel's 256-row tile runs 128-row subtiles
@@ -1067,19 +1080,30 @@ def _detect_specialized_mma_loop(
                 env, config, candidate.operands.lhs, candidate.operands.rhs, bm=bm
             ),
             bn=2 * bn if candidate.dual_b is not None else bn,
-            bk=bk,
+            bk=cand_bk,
             config=config,
             input_device=lhs_val.device,
         )
+        if (
+            candidate.k_parts is not None
+            and not k_parts_planned
+            and candidate.operands.swapped
+        ):
+            mma_impl = "universal"
+        if mma_impl == "tcgen05" and (
+            (candidate.k_parts is not None and not k_parts_planned)
+            or candidate.has_later_seeded_mma_loop
+        ):
+            mma_impl = "universal"
         if candidate.member_chains and not _tcgen05_member_group_planned(
-            fn, candidate, bm=bm, bn=bn, bk=bk
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             # A members loop runs lane-free only through its tcgen05 plan:
             # declined, its chains take the lowering they had before, over
             # the K loop's lanes.
             continue
         if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
-            fn, candidate, bm=bm, bn=bn, bk=bk
+            fn, candidate, bm=bm, bn=bn, bk=cand_bk
         ):
             continue
         if lhs_val.dtype == torch.int8 and (
@@ -1088,7 +1112,7 @@ def _detect_specialized_mma_loop(
             # ``plan_tcgen05_pipeline`` declines it to the scalar path (a
             # seeded accumulator would move it to the universal atom).
             continue
-        if candidate.requires_accumulator_seed:
+        if candidate.requires_accumulator_seed and not k_parts_planned:
             if not k_loop_is_subrange and _specialized_mma_root_threads_support_impl(
                 "universal",
                 bm=bm,
@@ -1157,7 +1181,7 @@ def _detect_specialized_mma_loop(
                 candidate,
                 bm=bm,
                 bn=bn,
-                bk=bk,
+                bk=cand_bk,
                 config=config,
             ):
                 continue

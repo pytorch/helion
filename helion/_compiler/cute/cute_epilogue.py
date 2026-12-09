@@ -3594,6 +3594,13 @@ def _carrier_tile_index_nodes(
                 ):
                     continue
                 init = cur.args[0] if cur.args else None
+                while (
+                    isinstance(init, torch.fx.Node)
+                    and init.op == "call_function"
+                    and init.target is _tracing_ops._phi
+                    and init.args
+                ):
+                    init = init.args[0]
                 if not isinstance(init, torch.fx.Node):
                     continue
                 shape_arg = init.args[0] if init.args else None
@@ -3616,6 +3623,13 @@ def _carrier_tile_index_nodes(
         target = cur_opt.target
         if target is _tracing_ops._phi:
             init = cur_opt.args[0] if cur_opt.args else None
+            while (
+                isinstance(init, torch.fx.Node)
+                and init.op == "call_function"
+                and init.target is _tracing_ops._phi
+                and init.args
+            ):
+                init = init.args[0]
             if not isinstance(init, torch.fx.Node):
                 return None
             shape_arg = init.args[0] if init.args else None
