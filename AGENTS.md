@@ -473,7 +473,19 @@ only, because every rebase re-runs CI for the whole stack.
   that fixes a gap removes its entry; a commit that narrows one updates it.
   A defect that your change, or a commit of your stack below it, introduces
   or makes worse (more programs or configs reach it, or more of its results
-  are wrong) is never deferred.
+  are wrong) is never deferred. Two cases do not count as making a listed
+  gap worse. The first is a pair of kernel and config that did not compile
+  before the commit and that the commit makes compile: such a pair may
+  reach a listed gap whose code the commit does not touch. The commit is
+  not held for that gap; its message names the gap that the new pairs can
+  reach, and it updates the entry where the entry's Area does not name
+  them. A pair that compiled before the commit and reaches the gap only
+  after it is no such case: for that pair the commit makes the gap worse.
+  The second is a commit that removes one defect: it is not held for a
+  separate, listed defect that the removed one happened to cancel for some
+  inputs. That gap stays deferred when it is reproduced on `origin/main`
+  with general inputs, the commit changes nothing on its code path, and
+  the commit message names the inputs that were right by cancellation.
 - CI failures on `main`: check whether a fix is already landing (`git log
   origin/main`, `gh pr list --search`), reproduce locally, and fix at the bottom
   of the stack. In a submitted stack a new bottom commit means a new pull
@@ -564,12 +576,12 @@ that a reviewer called a suggestion is a defect all the same.
   in the code. That takes four conditions: the defect is on `origin/main`
   as it is here, which is the base of the stack and not only the commit's
   parent (reproduce it there); the change neither introduces it nor makes
-  it worse; its fix is too large by the criteria of Fix What You Find; and
-  `KNOWN_GAPS.md` holds, at this commit, an entry that describes the defect
-  as the code has it. This is the answer for such a defect in code the
-  change touches as well as in code it leaves alone. When one of the first
-  three fails, the defect is fixed; an entry that is missing or wrong is
-  written first.
+  it worse (Fix What You Find names two cases that do not count); its fix
+  is too large by the criteria of Fix What You Find; and `KNOWN_GAPS.md`
+  holds, at this commit, an entry that describes the defect as the code
+  has it. This is the answer for such a defect in code the change touches
+  as well as in code it leaves alone. When one of the first three fails,
+  the defect is fixed; an entry that is missing or wrong is written first.
 
 Record each invalid or deferred finding in the commit message, in a
 `Review notes:` paragraph above the review line, one item per finding: the

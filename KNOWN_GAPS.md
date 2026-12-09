@@ -3312,7 +3312,8 @@ these labelled lines.
 
 - Area: a loop over several dimensions inside another device loop
   (`hl.grid` or `hl.tile`) whose begin or end is written as a tuple or is a
-  tensor's size, under Triton, CuTe and Metal. The trace hands the loop's
+  tensor's size, under Triton, CuTe and Metal, or whose end is written as
+  an explicit `None` (under Triton and CuTe). The trace hands the loop's
   operands to its call as the program wrote them
   (`WalkDeviceAST.visit_For`, `helion/_compiler/device_ir.py`), and the
   shared code generation of a device loop reads them
@@ -3356,27 +3357,39 @@ these labelled lines.
   `backend="metal"`, the kernel above and the matmul kernel's bind, with an
   8 x 64 `x`, a 32 x 64 `w` and a 4 x 4 `c`. Nothing was launched.
 - Since: on `main` when the entry was added.
-- Why deferred: too large by the third meaning in `AGENTS.md` (Fix What You
-  Find): a project of its own, a change of the loop forms the language
-  accepts. Handing a tuple begin or end to the call as a list where
-  `visit_For` builds it makes each tuple form above compile, to the text of
-  its list twin (measured with that change made in the process, under both
-  backends). The programs then are the list form's, with its listed gaps:
-  where they end in an error today, they would compile to texts that this
-  file lists as wrong. Under Triton with `index_dtype=torch.int32` the loop
-  over two Python integers renders the list form's header,
+- Why deferred: no longer by the size of a fix: each form of this entry
+  has a local fix, for a commit of its own, and the entry goes with them.
+  It was written when a change that made these forms compile was held for
+  the listed gaps that its programs would then reach; `AGENTS.md` (Fix
+  What You Find) now names that as the first of two cases that do not make
+  a listed gap worse. Handing a tuple begin or end to the call as a list
+  where `visit_For` builds it makes each tuple form above compile, to the
+  text of its list twin (measured with that change made, under both
+  backends, for the default config). The programs then are the list
+  form's, with its three listed gaps. Under Triton with
+  `index_dtype=torch.int32` the loop over two Python integers renders the
+  list form's header,
   `for offset_1 in tl.range(tl.cast(lo, tl.int32), tl.cast(hi, tl.int32))`,
   the narrowed bounds of `triton-native-nested-range-width`, and a nested
   `hl.tile((lo, 0), (hi, n))` whose `count` is read renders the list form's
-  text, the loop of `observed-tile-count-arithmetic`. And the trace reads
-  a neighbouring spelling in a way of its own: an explicit `None` end is
-  taken for the end (`WalkDeviceAST._extract_tile_range`), so
-  `hl.grid((m, n), None)` ends in the assertion with the tuple handed
-  over as a list too.
-  A fix gives a tuple and a `None` end one reading in the
-  trace and in the code generation that reads the loop's call; with the
-  trace alone changed, the programs above go from this error to the list
-  form's two gaps.
+  text, the loop of `observed-tile-count-arithmetic`. Under CuTe with
+  `index_dtype=torch.int32`, `hl.grid((lo, 0), (hi, 1))` renders the list
+  form's
+  `range(cutlass.Int32(cutlass.Int32(lo)), cutlass.Int32(cutlass.Int32(hi)))`,
+  the narrowed bounds of `cute-nested-loop-narrows-runtime-bounds`. The
+  change leaves the code of the three gaps alone, and a config that ends
+  in this error today does not compile, so it does not make them worse;
+  its message names the three.
+  An explicit `None` end is a neighbouring spelling that the trace reads
+  in a way of its own: the positional branch of
+  `WalkDeviceAST._extract_tile_range` takes a second argument for the end
+  even where it is the constant `None`, which reference mode reads as an
+  end that was left out (`_normalize_begin_end_ref` in
+  `helion/language/loops.py`). So `hl.grid([m, n], None)` ends in the
+  assertion, and `hl.grid((m, n), None)` does with the tuple handed over
+  as a list too. Reading a `None` end in the trace as reference mode does
+  is the local fix of that form; its programs are the list form's as
+  well, with the same three gaps for its message.
   A tuple of steps is no part of this deferral: the trace leaves it out
   of the loop's call (`visit_For`), so that beside list bounds
   `hl.grid([0, 0], [m, n], (2, 1))` compiles and steps by a block size
@@ -5413,29 +5426,64 @@ these labelled lines.
   entry, and the rewrite is not taught the other casts
   (`_owned_scalar_statement_expr_rewrite_plan`, which
   `plan_tcgen05_pipeline` calls with its `cast_then_expr_nodes` and the
-  name of the one cast it may take). Either cure, applied to every kernel
-  of a pair, makes other gaps worse, and by the same section a defect that
-  a change "makes worse (more programs or configs reach it, or more of its
-  results are wrong) is never deferred": a change that declines, or that
-  takes a pair's cast, has to cure the gaps that its kernels then reach,
-  each in other code and judged on a device. That is claimed for a decline
-  and for every cast that the rewrite does not take, and among those casts
-  for one that is held to conditions under which a kernel reaches none of
-  the gaps that the list below names by an entry: a host worklist over a
-  table of the other signed width than its row indices, or under uint64
-  row indices, whose root covers the rows of its records and which stores
-  into a tensor of its own under a mask of its own (`_host` of
-  `test/test_cute_grouped_index_width.py` is one). The list's last item
-  says what such a cast has to change besides the rewrite and its
-  conditions.
+  name of the one cast it may take). What is deferred is those casts. The
+  list below says, pair by pair, what the kernels of a cast would compile
+  into, and two kinds of item hold a cast. One is a defect that no entry
+  of this file has under a heading of its own: the prologue's assertion
+  under unsigned row indices, the worklist that loads what it has stored,
+  the int32 counts of the scheduler, and the two things of the list's
+  last item. By the same section a defect that a change "makes worse
+  (more programs or configs reach it, or more of its results are wrong)
+  is never deferred", so the change that takes such a cast cures what its
+  kernels then reach, in other code and judged on a device. The other is
+  a bind that compiles today and would change (the plain tile of the
+  one-mask form). A gap that this file lists under a heading of its own
+  does not hold a cast: the worklist configs of these kernels do not
+  compile today, a cast leaves the gap's code alone, and the section
+  names that as the first of two cases that do not make a listed gap
+  worse. The list names such gaps for the message of the change that
+  takes the cast. A cast stays held as well where it is held to
+  conditions under which a kernel reaches none of the listed gaps: a host
+  worklist over a table of the other signed width than its row indices,
+  or under uint64 row indices, whose root covers the rows of its records
+  and which stores into a tensor of its own under a mask of its own
+  (`_host` of `test/test_cute_grouped_index_width.py` is one). The list's
+  last item says what such a cast has to change besides the rewrite and
+  its conditions.
 
-  Declined (no worklist planned), the kernel's default would be the generic
-  lowering, which follows a layout out of the tensors for a negative start
-  (`index-tensor-out-of-bounds`) and, under 32-bit row indices, addresses a
-  tensor past their reach (`index-type-chosen-from-element-count`). Today a
-  plain config that a caller names or a search samples has those accesses,
-  and the default is refused: a decline makes both gaps reach the default
-  of every such kernel.
+  A decline is no part of this deferral where the condition that fails is
+  the kernel's own (its types, its store): none of such a kernel's
+  worklist configs compiles today, its default among them where that is a
+  worklist. Declined (no worklist planned), the kernel's default would be
+  the generic lowering, which follows a layout out of the tensors for a
+  negative start (`index-tensor-out-of-bounds`) and, under 32-bit row
+  indices, addresses a tensor past their reach
+  (`index-type-chosen-from-element-count`). Today a plain config that a
+  caller names or a search samples has those accesses. Both gaps are
+  listed, a decline leaves the code of both alone, and the configs that
+  it changes do not compile today: by that first case a decline does not
+  make them worse. Planning no worklist is the whole decline for the
+  kernels over offsets or split sizes and for a host worklist whose store
+  has a mask of its own: their plain configs render the generic lowering
+  today, and a kernel that is planned no worklist has a default without
+  one (`_offsets_over_its_layout`). The one-mask form of a host worklist
+  needs its plain tile left to the generic lowering as well, over a table
+  of another type than the row indices: that tile is a tcgen05 pipeline
+  through the same rewrite without a worklist config, and is refused (the
+  list's item of the plain tile). Where the condition that fails is a
+  config's (an int32 layout under int64 row indices with a config that
+  names the shift or full coverage, or whose tile takes the counts past
+  the bound), the kernel keeps its worklist wherever one of its worklist
+  configs compiles today; its default is one of them where the default's
+  tile keeps the counts within the bound. A decline would move those
+  configs to the generic lowering, which under these 64-bit row indices
+  reaches `index-tensor-out-of-bounds` alone, and that makes the gap
+  worse. (Where every tile takes the counts past the bound, no worklist
+  config compiles, and the kernel is as one whose own condition fails.)
+  Neither change has been made or measured for this entry; each is for a
+  commit of its own whose message names the gaps that its kernels reach:
+  both under 32-bit row indices, `index-tensor-out-of-bounds` under 64-bit
+  ones.
 
   With a pair's cast taken in the rewrite:
   - offsets or split sizes of int32 under signed 64-bit row indices, where
@@ -5527,7 +5575,8 @@ these labelled lines.
     the generic lowering, and would render a tcgen05 tile); and leaving the
     tile to the generic lowering under static shapes as well gives such a
     bind the default with the accesses above
-    (`index-tensor-out-of-bounds`, `index-type-chosen-from-element-count`);
+    (`index-tensor-out-of-bounds`, `index-type-chosen-from-element-count`),
+    a decline, of which the paragraph above speaks;
   - a cast of a host table for only the kernels that reach none of the
     items above. Every host worklist that it takes stores under a mask of
     its own, and such a worklist has two things on `main` over a table of
@@ -5545,9 +5594,12 @@ these labelled lines.
     beyond its rows to load (`cute.where(..., 0.0)` in
     `helion/_compiler/cute/tcgen05/store_epilogue.py`), where the source
     loads those rows as zeros and multiplies them by the weights: PyTorch
-    computes NaN there for a weight that is not finite. A cast makes more
-    kernels reach both, so it has to cure both, in code that the worklists
-    that compile today run. The same two defects prevent relaxing the
+    computes NaN there for a weight that is not finite. Neither has an
+    entry under a heading of its own (the second is not
+    `cute-segment-worklist-zero-fills-unloaded-rows`, whose store has the
+    load's mask). A cast makes more kernels reach both, so it has to cure
+    both, in code that the worklists that compile today run. The same two
+    defects prevent relaxing the
     whole-storage write check just for a disjoint scratch row. For four
     records followed by four scratch integers in one allocation,
     `scratch[w] = 0` cannot change any record. A bounded trial with a
