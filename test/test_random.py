@@ -36,6 +36,9 @@ except ModuleNotFoundError:
 def _assert_uses_philox(testcase: TestCase, code: str) -> None:
     if in_ref_eager_mode():
         return
+    if "tl.randint4x(" in code:
+        # Triton's own Philox4x32-10 (``TritonBackend.lowers_philox_words``).
+        return
     testcase.assertTrue(
         ("3528531795" in code and "3449720151" in code)
         or ("36183" in code and "52638" in code and "8019" in code and "53841" in code)
@@ -1012,6 +1015,41 @@ class TestRandomPhiloxParity(TestCase):
         # Ref eager mode should match the compiled kernel bit-for-bit
         ref_out = rand4x_kernel_ref(x, seed)
         _assert_bitwise_equal_float(self, out, ref_out)
+
+    def test_hl_rand_rand4x_wide_offsets_and_seeds_match_reference(self):
+        """Offsets and seeds whose high 32 bits are set (the counter's and the
+        key's second words) give the bits of the int64 reference."""
+
+        @helion.kernel(
+            static_shapes=False, autotune_effort="none", cute_rng_stream="word0"
+        )
+        def rand_from_offsets(offsets: torch.Tensor, seed: int) -> torch.Tensor:
+            (n,) = offsets.shape
+            out = torch.empty((5, n), device=offsets.device, dtype=torch.float32)
+            for tile in hl.tile(n):
+                o = offsets[tile]
+                out[0, tile] = hl.rand([], seed=seed, offsets=o)
+                r0, r1, r2, r3 = hl.rand4x(seed, o)
+                out[1, tile] = r0
+                out[2, tile] = r1
+                out[3, tile] = r2
+                out[4, tile] = r3
+            return out
+
+        edges = [0, 1, 2**31 - 1, 2**31, 2**32 - 1, 2**32, 2**32 + 1, 3 << 40]
+        edges += [2**62 + 12345, 2**63 - 1, -1, -(2**31), -(2**32) - 7, -(2**63)]
+        generator = torch.Generator().manual_seed(0)
+        wide = torch.randint(-(2**63), 2**63 - 1, (50,), generator=generator)
+        offsets = torch.cat([torch.tensor(edges, dtype=torch.int64), wide]).to(DEVICE)
+        bound = rand_from_offsets.bind((offsets, 1337))
+        compiled = bound.compile_config(Config(block_sizes=[32]))
+        for seed in (1337, -(2**40) - 3):
+            out = compiled(offsets, seed)
+            _assert_bitwise_equal_float(self, out[0], philox_rand_ref(seed, offsets))
+            for actual, expected in zip(
+                out[1:], philox_rand4x_ref(seed, offsets), strict=True
+            ):
+                _assert_bitwise_equal_float(self, actual, expected)
 
     def test_hl_rand4x_ref_matches_triton(self):
         seed = 54321

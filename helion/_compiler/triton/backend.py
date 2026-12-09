@@ -168,6 +168,21 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def lowers_philox_words(self) -> bool:
+        # ``tl.randint4x`` (``random_ops.py``): Triton's own Philox4x32-10,
+        # the generator ``tl.rand`` draws from. Its codegen is registered for
+        # ``"triton"`` only, so a subclass with a codegen name of its own
+        # keeps the portable words. MTIA's Triton draws other bits
+        # (test_random.py skips its ``tl.rand`` parity tests there), so MTIA
+        # keeps the portable words and the results it gives today.
+        from ..compile_environment import CompileEnvironment
+
+        return (
+            self.codegen_name == "triton"
+            and CompileEnvironment.current().device.type != "mtia"
+        )
+
+    @property
     def supports_inter_loop_barriers(self) -> bool:
         return True
 
@@ -1082,6 +1097,12 @@ class GluonBackend(TritonBackend):
         return False
 
     @property
+    def lowers_philox_words(self) -> bool:
+        # Gluon traces ``tl.randint4x`` with its own semantics and layouts,
+        # untested there: keep the portable words.
+        return False
+
+    @property
     def tiles_exceed_extents(self) -> bool:
         # The ring's MMAs and TMA boxes take hardware-sized tiles.
         return True
@@ -1334,6 +1355,12 @@ class TileIRBackend(TritonBackend):
     def llm_prompt_profile(self) -> LlmPromptProfile:
         # The prompts name this backend by its registry name.
         return Backend.llm_prompt_profile(self)
+
+    @property
+    def lowers_philox_words(self) -> bool:
+        # Whether the TileIR pass pipeline legalizes ``tl.randint4x``'s
+        # ``tt.mulhiui`` is untested: keep the portable words.
+        return False
 
     @property
     def supports_inter_loop_barriers(self) -> bool:

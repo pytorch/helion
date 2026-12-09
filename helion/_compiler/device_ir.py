@@ -4841,7 +4841,10 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         backend = CompileEnvironment.current().backend
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_RANDOM_OPS, func, device_ir)
         for graph in device_ir.graphs:
-            rewrite_implicit_random_ops(graph.graph)
+            rewrite_implicit_random_ops(
+                graph.graph,
+                native_words=not isinstance(graph, HelperFunctionGraphInfo),
+            )
         fast_math_ops = fast_math_unused_ops(device_ir)
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
         # After the backend's rewrites: a native plan they prove may ignore the setting.
