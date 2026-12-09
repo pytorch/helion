@@ -56,11 +56,13 @@ from helion._testing.metal import folded_rms_rotary
 from helion._testing.metal import grid_softmax
 from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import mpp_only
+from helion._testing.metal import previous_rows
 from helion._testing.metal import render_msl
 from helion._testing.metal import row_sums_of_float2
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
+from helion._testing.metal import slice_row_sums
 from helion._testing.metal import two_column_sums
 from helion._testing.metal_multi_root import lane_rows_3
 from helion._testing.metal_multi_root import scale_beside_update_then_read
@@ -11631,6 +11633,20 @@ class TestMetalMaskedLoads(unittest.TestCase):
         self.assertIn("_helion_masked(x[(mask_0 ? indices_0 : 0)], mask_0, 0)", msl)
         torch.testing.assert_close(out, x + y, atol=0, rtol=0)
 
+    def test_keeps_the_unmasked_positions(self) -> None:
+        """A masked-off row loads row 0 at its own column: the mask bounds
+        the rows, not the columns its threads hold."""
+        x = torch.randn(100, 128, device=DEVICE)
+        out, _, msl = run_with_msl(
+            slice_row_sums, (x,), helion.Config(block_sizes=[16])
+        )
+        self.assertIn(
+            "_helion_masked(x[((mask_0 ? (indices_0 * 128) : 0) + "
+            "(0 + indices_1__lane0))], mask_0, 0)",
+            msl,
+        )
+        torch.testing.assert_close(out, x.sum(-1))
+
     def test_written_tensor_loads_conditionally(self) -> None:
         """A tensor the kernel also stores to keeps its loads under their
         mask: a masked-off lane reading element 0 would race the thread
@@ -11697,22 +11713,6 @@ def index_minus_three(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@helion.kernel(
-    backend="metal", static_shapes=True, config=helion.Config(block_sizes=[128])
-)
-def previous_row(x: torch.Tensor) -> torch.Tensor:
-    """Row t is x's row t - 1, 0 for t = 0: a load whose row goes negative,
-    masked off by a condition on ``tile.index``."""
-    t_len, n = x.shape
-    out = torch.empty_like(x)
-    for tile_n, tile_t in hl.tile([n, t_len], block_size=[None, 1]):
-        t = tile_t.begin
-        out[t, tile_n] = hl.load(
-            x, [t - 1, tile_n], extra_mask=tile_n.index * 0 + t - 1 >= 0
-        )
-    return out
-
-
 @_requires_darwin
 class TestMetalTileIndexIsSigned(unittest.TestCase):
     """``tile.index`` has the signed index dtype although Metal's loop
@@ -11732,7 +11732,9 @@ class TestMetalTileIndexIsSigned(unittest.TestCase):
                 x = torch.randn(t_len, 128, device=DEVICE)
                 expected = torch.zeros_like(x)
                 expected[1:] = x[:-1]
-                out = previous_row(x)
+                out, _, _ = run_with_msl(
+                    previous_rows, (x,), helion.Config(block_sizes=[128])
+                )
                 torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 

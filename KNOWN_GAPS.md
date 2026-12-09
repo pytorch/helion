@@ -6975,3 +6975,30 @@ these labelled lines.
   process runs one search at a time, or which of the above the autotuner
   does, is a rule for searches as a whole and the user's decision.
 - Pinned by: none.
+
+## metal-copy-names-take-kernel-names
+
+- Area: the Metal MSL passes that copy statements and name each copy after
+  the name it copies: lane loops' `n__lane<l>` (`lane_fold._RenameLane`,
+  also run by `mpp_matmul`'s element jam) and unrolled nests' `n__p<j>u<t>`,
+  `_<s>` appended per level (`mpp_matmul._unroll_nest`).
+- What is wrong: a copy's name is not checked against the kernel's own
+  names, so a local or parameter named that way is overwritten or
+  shadowed by the copy. A row sum over `x` of shape (16, 128) with
+  `Config(block_sizes=[16])`, whose 128-wide `:` slice runs on 16 threads
+  (so the slice index `indices_1` is copied for 8 lanes), that keeps
+  `indices_1__lane0 = x[tile, 0]` and reads it after the slice,
+  `out[tile] = (x[tile, :] + indices_1__lane0[:, None]).sum(-1) +
+  indices_1__lane0`, renders the jam's copy as `indices_1__lane0 = (tid[0]
+  + (0 * 16));`, an assignment to the user's variable, and the final term
+  reads the slice position: wrong sums on MPS.
+- Since: on `main` when the entry was added.
+- Why deferred: renaming the kernel's names apart before the passes does
+  not cover it: codegen records some kernel names as strings in module
+  globals (`fragment_lines.codegen_slot`'s `_METAL_SLOT_TYPE_<name>`), the
+  coherent prologue renames parameters to aliases, and a parameter keeps
+  its name. A fix makes every copy-naming pass pick names no other name
+  has, parameters, globals and launch constants included, and teaches the
+  passes that find copies by their spelling (`msl_phases`' run detection,
+  `lane_fold._copies_made`) the names it picks.
+- Pinned by: none.

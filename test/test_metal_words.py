@@ -97,7 +97,8 @@ class TestColonArange:
         msl = render_msl(word_scales, args, helion.Config(block_sizes=[16]))
         index = _slice_index(msl, "wi")
         assert re.search(
-            rf"words\[\(mask_0 \? \(\(indices_0 \* 16\) \+ \(0 \+ {index}\)\)", msl
+            rf"words\[\(\(mask_0 \? \(indices_0 \* 16\) : 0\) \+ \(0 \+ {index}\)\)\]",
+            msl,
         ), msl
 
     def test_masked_positions(self) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -206,6 +207,110 @@ def run_with_msl(
     result = getattr(module, kernel.fn.__name__)(*args)
     torch.mps.synchronize()
     return result, code, _compiled_msl(module)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def elementwise_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``x + y`` over one tiled dim: a tail tile masks every position of
+    its loads, and the kernel has no reduction dim."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def previous_rows(x: torch.Tensor) -> torch.Tensor:
+    """Row t is x's row t - 1, 0 for t = 0: a load of a column tile under
+    a user's condition on the row (``extra_mask``)."""
+    t_len, n = x.shape
+    out = torch.empty_like(x)
+    for tile_n, tile_t in hl.tile([n, t_len], block_size=[None, 1]):
+        t = tile_t.begin
+        out[t, tile_n] = hl.load(
+            x, [t - 1, tile_n], extra_mask=tile_n.index * 0 + t - 1 >= 0
+        )
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def slice_row_sums(x: torch.Tensor) -> torch.Tensor:
+    """Each row's sum over its ``:`` slice: a row tile whose last tile is
+    partial masks the rows, not the slice, whose lanes each thread walks
+    when the slice is wider than its threads."""
+    out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile, :].sum(-1)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chunk_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, chunk: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Each query row's attention over each ``chunk`` of keys, as a
+    one-token decode splits it: the unnormalized output, the running max and
+    the sum of exponentials of base 2 (merged by :func:`merge_chunks`).  q
+    is [heads, rows, D], k and v [heads, S, D].  The keys of a chunk are
+    dealt to ``block_w`` slots, each with its own softmax state, merged at
+    the chunk's end; each key's score reduces over the head dim."""
+    heads, rows, d = q.size()
+    s = k.size(1)
+    nchunks = (s + chunk - 1) // chunk
+    acc_out = torch.empty(
+        [nchunks, heads, rows, d], dtype=torch.float32, device=q.device
+    )
+    m_out = torch.empty([nchunks, heads, rows], dtype=torch.float32, device=q.device)
+    l_out = torch.empty([nchunks, heads, rows], dtype=torch.float32, device=q.device)
+    block_w = hl.register_block_size(1, 64)
+    for tile_c, tile_b, tile_m in hl.tile(
+        [nchunks, heads, rows], block_size=[1, 1, None]
+    ):
+        qq = q[tile_b, tile_m, :].to(torch.float32)
+        m_i = hl.full([tile_b, tile_m, block_w], -1e30, dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m, block_w], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, block_w, d], dtype=torch.float32)
+        for tile_n in hl.tile(  # pyrefly: ignore[no-matching-overload]
+            tile_c.begin * chunk,
+            torch.sym_min(s, (tile_c.begin + 1) * chunk),
+            block_size=block_w,
+        ):
+            kk = k[tile_b, tile_n, :].to(torch.float32)
+            vv = v[tile_b, tile_n, :].to(torch.float32)
+            qk = torch.sum(qq[:, :, None, :] * kk[:, None, :, :], -1)
+            m_new = torch.maximum(m_i, qk)
+            p = torch.exp2(qk - m_new)
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + p
+            acc = acc * alpha[:, :, :, None] + p[:, :, :, None] * vv[:, None, :, :]
+            m_i = m_new
+        mx = torch.amax(m_i, -1)
+        corr = torch.exp2(m_i - mx[:, :, None])
+        acc_out[tile_c, tile_b, tile_m, :] = torch.sum(acc * corr[:, :, :, None], 2)[
+            None, :, :, :
+        ]
+        m_out[tile_c, tile_b, tile_m] = mx[None, :, :]
+        l_out[tile_c, tile_b, tile_m] = torch.sum(l_i * corr, -1)[None, :, :]
+    return acc_out, m_out, l_out
+
+
+def merge_chunks(
+    acc: torch.Tensor, peaks: torch.Tensor, sums: torch.Tensor
+) -> torch.Tensor:
+    """The attention :func:`chunk_attention`'s chunks make up: [heads, rows,
+    D]."""
+    w = torch.exp2(peaks - peaks.amax(0))
+    return (acc * w[..., None]).sum(0) / (sums * w).sum(0)[..., None]
+
+
+def chunk_attention_reference(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """:func:`merge_chunks` of :func:`chunk_attention` in float64 on the
+    CPU: a softmax of base 2 over every key."""
+    scores = torch.einsum("brd,bsd->brs", q.cpu().double(), k.cpu().double())
+    weights = torch.softmax(scores * math.log(2), -1)
+    return torch.einsum("brs,bsd->brd", weights, v.cpu().double())
 
 
 @helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
