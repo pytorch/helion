@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import inspect
+from typing import TYPE_CHECKING
 from typing import Callable
 from typing import ClassVar
 
@@ -14,6 +17,10 @@ from torch.utils._pytree import tree_map
 
 from .._utils import next_power_of_2
 from .compile_environment import CompileEnvironment
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from collections.abc import Sequence
 
 # Dispatch modes Helion pushes around host code (fake tensors and peer-view
 # capture while binding, its CPU codegen harness's CUDA guard), each with the
@@ -236,7 +243,7 @@ class _PadTensorFactoryMode(TorchDispatchMode):
 
             return tree_map(_pad_dim, shape)
 
-        size_index = self._SIZE_ARG_INDEX.get(func)
+        size_index = None if _EXACT_SIZES.get() else self._SIZE_ARG_INDEX.get(func)
         if size_index is not None:
             if "size" in kwargs:
                 kwargs["size"] = _pad_shape(kwargs["size"])
@@ -255,5 +262,40 @@ class _PadTensorFactoryMode(TorchDispatchMode):
 
 patch_tensor_factories = _PadTensorFactoryMode
 
+# Set inside ``exact_tensor_factories``.
+_EXACT_SIZES: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_EXACT_SIZES", default=False
+)
 
-__all__ = ["patch_tensor_factories"]
+
+@contextlib.contextmanager
+def exact_tensor_factories() -> Iterator[None]:
+    """Inside the block tensor factories take their sizes as given, also
+    while ``patch_tensor_factories`` pads them.  The padding is for the
+    factories that a kernel calls.  A fake value that the compiler makes for
+    a buffer it computed has the buffer's own size."""
+    token = _EXACT_SIZES.set(True)
+    try:
+        yield
+    finally:
+        _EXACT_SIZES.reset(token)
+
+
+def sizes_tell_dims_apart(sizes: Sequence[object]) -> bool:
+    """Whether no literal size above one stands at two dims of a shape.
+
+    The block of a literal dim is found by the dim's size, a power of two
+    or not.  Two dims of one size are therefore one block's, and an operand
+    of lower rank that broadcasting aligns with the last of them is placed
+    at the first (KNOWN_GAPS.md,
+    ``lower-rank-operand-placed-at-the-first-dim-of-its-size``): a value of
+    such a shape may not be what its sizes say."""
+    literal = [size for size in sizes if isinstance(size, int) and size > 1]
+    return len(literal) == len(set(literal))
+
+
+__all__ = [
+    "exact_tensor_factories",
+    "patch_tensor_factories",
+    "sizes_tell_dims_apart",
+]

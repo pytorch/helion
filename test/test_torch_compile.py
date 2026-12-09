@@ -216,6 +216,21 @@ def k_nested_reloads(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def k_nested_reloads_at_a_grid_index(x: torch.Tensor, begin: int) -> torch.Tensor:
+    """Reloads ``x[i, tile]`` in a branch inside its first load's block.
+    ``i`` is the index of a grid that begins at an int argument: its sign is
+    known only when the kernel runs."""
+    out = torch.zeros_like(x)
+    for i in hl.grid(begin, x.size(0)):
+        for tile in hl.tile(x.size(1)):
+            a = x[i, tile]
+            if tile.begin == 0:
+                a = a + x[i, tile]
+            out[i, tile] = a
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def k_sum_merged_dims(x: torch.Tensor) -> torch.Tensor:
     """Sums dims 1 and 2, which merge_reduction_dims loads through
     ``x.flatten(1, 2)``."""
@@ -5929,6 +5944,23 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             kernels=[k_nested_reloads],
             allow_torch_compile_fusion=True,
             expected_num_kernels=1,
+        )
+
+    @skipUnlessBackendFuses
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_prologue_into_nested_reloads_at_an_index_that_may_be_negative(self):
+        """The loads of a fused input are checked to have one subscript by the
+        text of their indexes.  The index of a grid that begins at an int
+        argument may be negative and is counted from the end of its dim by a
+        select: written as a statement, the select had another name at each
+        load, and the reload was taken for another subscript (an error at
+        compile time).  The fusion asks for the select as an expression."""
+        x = torch.randn(8, 64, device=DEVICE, dtype=torch.float32)
+        self._run_compile_test(
+            lambda x, begin: k_nested_reloads_at_a_grid_index(x * 2, begin),
+            (x, 0),
+            kernels=[k_nested_reloads_at_a_grid_index],
+            allow_torch_compile_fusion=True,
         )
 
     @skipUnlessBackendFuses

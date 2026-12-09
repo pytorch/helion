@@ -60,6 +60,7 @@ from ..fx_load_trace import trace_to_load_tensor
 from ..host_function import HostFunction
 from ..indexing_strategy import exact_tile_block_ids
 from ..indexing_strategy import is_block_size_index
+from ..indexing_strategy import is_tile_subscript
 from ..indexing_strategy import subscript_tile_info
 from ..inductor_lowering import PointwiseLowering
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
@@ -5824,6 +5825,12 @@ def _analyze_mma_operand(
         return None
     block_ids = exact_tile_block_ids(env, subscript)
     if block_ids is None:
+        return None
+    if source_fake.ndim == 3 and not all(map(is_tile_subscript, subscript[1:])):
+        # ``exact_tile_block_ids`` takes a scalar of a tile for the tile.  A
+        # 3-D operand read as a matrix keeps such a scalar in dim 0, its
+        # batch; one of the matrix's own tiles (``a[b, tile_m.begin, k]``)
+        # reads one row of that tile, not the tile.
         return None
     for dim, block_id in enumerate(block_ids):
         if not _operand_dim_tiled_by_block(

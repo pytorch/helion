@@ -9,6 +9,7 @@ from torch.fx import has_side_effect
 
 from .. import exc
 from .._compiler.ast_extension import expr_from_string
+from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.indexing_strategy import SubscriptIndexing
 from .._compiler.utils import normalize_index_slices
 from .._compiler.utils import refuse_bool_index_entry
@@ -417,7 +418,7 @@ def _ref_lane_coords(
     entry that is no tile).  A float number in the index raises, as a float
     index tensor does and as compiled code refuses it."""
     tensors = [idx for idx in index if isinstance(idx, torch.Tensor)]
-    cartesian = len(tensors) > 1 and all(t.ndim == 1 for t in tensors)
+    cartesian = CompileEnvironment.tensor_indexers_are_cartesian(tensors)
     group = () if cartesian else torch.broadcast_shapes(*(t.shape for t in tensors))
     indexed = sum(idx is not None for idx in index)
     if indexed > target.ndim:
@@ -547,15 +548,16 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    from .._compiler.compile_environment import CompileEnvironment
-
     # Ahead of the backend's own shape, which does not read the entries as
     # ``compute_shape`` does.
     for entry in index:
         refuse_bool_index_entry(entry)
-    local = CompileEnvironment.current().backend.local_fetch_add_fake_shape(
-        target, index
-    )
+    env = CompileEnvironment.current()
+    # ``SubscriptIndexing.result_shape``'s refusals, ahead of the backend's
+    # own shape as well.
+    env.refuse_repeated_first_indexer_beside_a_zero_dim_index(index)
+    env.refuse_repeated_first_indexer_beside_one_tile_at_two_dims(index)
+    local = env.backend.local_fetch_add_fake_shape(target, index)
     if local is not None:
         return local
     target_shape = SubscriptIndexing.compute_shape(target, index)
@@ -625,7 +627,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -679,7 +681,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -730,7 +732,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -781,7 +783,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -836,7 +838,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -888,7 +890,7 @@ def _(
 def _(
     target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 
@@ -964,7 +966,7 @@ def _(
     value: torch.Tensor,
     sem: str = "relaxed",
 ) -> torch.Tensor:
-    target_shape = SubscriptIndexing.compute_shape(target, index)
+    target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
 
 

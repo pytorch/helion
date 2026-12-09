@@ -118,6 +118,13 @@ def _(
         # hands over, the subscript raises ``NotInsideKernel``.
         target = tensor[0]
     assert isinstance(target, torch.Tensor)
+    # A store has no result, and what a subscript's lanes make of it is
+    # each lowering's, config by config.  Not where two 1-D index tensors
+    # are one tile's behind a first one that stands again: the tile's block
+    # indexes against itself at every block size, in a store as in a load.
+    CompileEnvironment.current().refuse_repeated_first_indexer_beside_one_tile_at_two_dims(
+        index
+    )
     SubscriptIndexing.compute_shape(target, index)
     return None
 
@@ -307,19 +314,40 @@ def _(
     from ..runtime.ref_mode import refuse_none_beside_zero_dim_index_tensor
     from ..runtime.ref_mode import slice_indices
     from ..runtime.ref_mode import without_new_axes
+    from ..runtime.ref_mode import zero_dim_indices_as_integers
+    from ..runtime.ref_mode import zero_dim_indices_under_a_mask
     from .ref_tile import RefTile
 
     if is_device_load(tensor):
         raise exc.DeviceTensorSubscriptAssignmentNotAllowed(DEVICE_LOAD_NAME)
 
     refuse_none_beside_zero_dim_index_tensor(tensor, list(index))
+    index = list(index)
+    # A 0-d index tensor beside tiles, slices and integers is the integer it
+    # holds, ahead of the layout of the index tensors: it takes no dim.
+    masked_out = False
+    if extra_mask is None:
+        index = zero_dim_indices_as_integers(tensor, index)
+    else:
+        # Under a mask a 0-d index outside its dim is an element out of
+        # range: the masked store leaves it out, as the masked load reads it
+        # as masked.
+        index, masked_out = zero_dim_indices_under_a_mask(tensor, index)
     # What follows matches an entry with the dim at its position: a None
     # leaves the index, and its dim the value and the mask.
-    index, new_axes, rank = positional_index(tensor, list(index))
+    index, new_axes, rank = positional_index(tensor, index)
     if isinstance(value, torch.Tensor):
         value = without_new_axes(value, new_axes, rank, refuse=True)
     if extra_mask is not None:
         extra_mask = without_new_axes(extra_mask, new_axes, rank)
+        # A mask with dims of one element ahead of the stored elements' is
+        # taken without them, as an assignment takes its value and as
+        # compiled code takes the mask.
+        region_rank = rank - len(new_axes)
+        while extra_mask.dim() > region_rank and extra_mask.size(0) == 1:
+            extra_mask = extra_mask.squeeze(0)
+        if masked_out:
+            extra_mask = torch.zeros_like(extra_mask)
 
     # Normalize indices and identify tensor indices
     indices = [idx.index if isinstance(idx, RefTile) else idx for idx in index]
@@ -438,7 +466,7 @@ def _(
     eviction_policy: str | None = None,
 ) -> torch.Tensor:
     if isinstance(tensor, torch.Tensor):
-        target_shape = SubscriptIndexing.compute_shape(tensor, index)
+        target_shape = SubscriptIndexing.result_shape(tensor, index)
         env = CompileEnvironment.current()
         env.backend.process_fake_tensor_load(tensor, index)
         return env.new_index_result(tensor, target_shape)
@@ -446,7 +474,7 @@ def _(
         tensor_like, dev_ptrs = tensor
         assert isinstance(tensor_like, torch.Tensor)
         assert isinstance(dev_ptrs, torch.Tensor)
-        tensor_shape = SubscriptIndexing.compute_shape(tensor_like, index)
+        tensor_shape = SubscriptIndexing.result_shape(tensor_like, index)
         target_shape = list(dev_ptrs.size()) + tensor_shape
         return tensor_like.new_empty(target_shape)
     raise NotImplementedError(f"Unsupported tensor type: {type(tensor)}")
@@ -537,11 +565,26 @@ def _(
     from ..runtime.ref_mode import slice_indices
     from ..runtime.ref_mode import with_new_axes
     from ..runtime.ref_mode import without_new_axes
+    from ..runtime.ref_mode import zero_dim_indices_as_integers
+    from ..runtime.ref_mode import zero_dim_indices_under_a_mask
     from .ref_tile import RefTile
 
+    index = list(index)
+    # A 0-d index tensor beside tiles, slices and integers is the integer it
+    # holds, ahead of the layout of the index tensors: it takes no dim.
+    masked_out = False
+    if extra_mask is None:
+        index = zero_dim_indices_as_integers(tensor, index)
+    else:
+        # Under a mask a 0-d index outside its dim is an element out of range,
+        # which the masked load reads as masked: CuTe's code is held to that
+        # where a masked load reads a tensor the body has filled, through a
+        # 0-d tensor the body makes (``test_atomic_ops.py``,
+        # ``test_negative_tensor_scalar_and_mask_semantics_match_load_reference``).
+        index, masked_out = zero_dim_indices_under_a_mask(tensor, index)
     # What follows matches an entry with the dim at its position: a None
     # leaves the index and the mask, and the result gets its dim back.
-    index, new_axes, rank = positional_index(tensor, list(index))
+    index, new_axes, rank = positional_index(tensor, index)
 
     if extra_mask is None:
         # Tiles, and slices that lie between index tensors, become index tensors
@@ -557,6 +600,8 @@ def _(
         )
 
     extra_mask = without_new_axes(extra_mask, new_axes, rank)
+    if masked_out:
+        extra_mask = torch.zeros_like(extra_mask)
     # Create zero result matching mask shape
     result = torch.zeros(extra_mask.shape, dtype=tensor.dtype, device=tensor.device)
 

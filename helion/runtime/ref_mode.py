@@ -472,6 +472,104 @@ def entry_dims(tensor: torch.Tensor, indices: list[Any]) -> list[int | None]:
     return [dims[position] for position in first]
 
 
+def _zero_dim_index(idx: object) -> bool:
+    return type(idx) is torch.Tensor and idx.ndim == 0 and is_integer_dtype(idx.dtype)
+
+
+def zero_dim_indices_as_integers(tensor: torch.Tensor, indices: list[Any]) -> list[Any]:
+    """``indices``, as written, with its 0-d index tensors as the integers
+    they hold, where each of them is an int32 or int64 one inside its dim and
+    every other entry is a tile, a slice, an integer, a ``None`` or an
+    ``...``; any other index is returned as it is.
+
+    The reference implementations of ``hl.load`` and ``hl.store`` lay their
+    index tensors out as a product, one dim of the indexed elements for each.
+    A 0-d index tensor got a dim of one element there.  Ahead of a tile that
+    dim broadcast away; behind a tile, beside a slice and beside a ``None``
+    the elements had another shape than the value stored into them or the
+    target the load is assigned to, and the statement raised.  Compiled code
+    indexes through a 0-d index tensor as through an integer, which takes no
+    dim; the handlers of a subscript leave it to PyTorch's indexing, which
+    gives it none either.
+
+    Left as they are: an index with an index tensor that has dims (beside
+    two or more one-dimensional ones compiled code counts a 0-d index among
+    the index tensors it broadcasts: ``KNOWN_GAPS.md``,
+    ``zero-dim-index-counts-among-index-tensors``); a 0-d index outside its
+    dim, one below zero too, an element out of range of an index tensor
+    (``index-tensor-out-of-bounds``; under a mask
+    ``zero_dim_indices_under_a_mask`` masks the access); and one of another
+    dtype, which eager PyTorch does not index with as an integer (a uint8
+    index tensor is a mask to it).
+    """
+    found = _zero_dim_index_values(tensor, indices)
+    if not found or any(not 0 <= value < size for _, value, size in found):
+        return indices
+    integers = [*indices]
+    for position, value, _ in found:
+        integers[position] = value
+    return integers
+
+
+def _zero_dim_index_values(
+    tensor: torch.Tensor, indices: list[Any]
+) -> list[tuple[int, int, int]] | None:
+    """The position, the value and the size of its dim for each 0-d index
+    tensor of ``indices``, where each of them is an int32 or int64 one that
+    indexes a dim and every other entry is a tile, a slice, an integer, a
+    ``None`` or an ``...``; None for any other index."""
+    from ..language.ref_tile import RefTile
+
+    dims = entry_dims(tensor, indices)
+    found = []
+    for position, idx in enumerate(indices):
+        if not isinstance(idx, torch.Tensor) or isinstance(idx, RefTile):
+            continue
+        dim = dims[position]
+        if not (
+            _zero_dim_index(idx)
+            and idx.dtype in (torch.int32, torch.int64)
+            and dim is not None
+        ):
+            return None
+        found.append((position, int(idx), tensor.size(dim)))
+    return found
+
+
+def zero_dim_indices_under_a_mask(
+    tensor: torch.Tensor, indices: list[Any]
+) -> tuple[list[Any], bool]:
+    """For an ``hl.load`` or an ``hl.store`` with an ``extra_mask``:
+    ``indices``, as written, with its 0-d index tensors as integers, and
+    whether one of them lies outside its dim, which masks the whole access.
+
+    Under a mask an element of an index tensor outside ``[0, size)`` is out
+    of range, one below zero too: the load reads it as masked and the store
+    leaves it out.  For a 0-d index
+    tensor that is every element of the access.  Left an index tensor, it
+    would take a dim in the layouts of the masked paths, whose shapes agree
+    with the mask's only where that dim of one element broadcasts away,
+    ahead of a tile; not behind a tile, beside a slice or beside a ``None``.
+    So a 0-d index outside its dim becomes the integer 0, which addresses
+    elements that exist, and the caller masks every element; one inside its
+    dim becomes the integer it holds (``zero_dim_indices_as_integers``).
+
+    The indexes taken are those of ``zero_dim_indices_as_integers``; any
+    other index is returned as it is, and so is one into a dim without
+    elements.
+    """
+    found = _zero_dim_index_values(tensor, indices)
+    if not found or any(size == 0 for _, _, size in found):
+        return indices, False
+    integers = [*indices]
+    masked_out = False
+    for position, value, size in found:
+        inside = 0 <= value < size
+        masked_out = masked_out or not inside
+        integers[position] = value if inside else 0
+    return integers, masked_out
+
+
 def with_new_axes(result: torch.Tensor, new_axes: list[int]) -> torch.Tensor:
     """``result``, indexed without the ``None`` entries of an index, with the
     dims of size one that they add (``positional_index``)."""

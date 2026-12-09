@@ -1108,6 +1108,16 @@ def _constant_pad_neg_inf_pallas_kernel(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _first_true_of(a: object, b: object) -> object:
+    """Python's ``or``, called from a kernel."""
+    return a or b
+
+
+# The code of an ``or`` of two symbolic bools: a helper that asks its
+# operands, when the code runs, whether Python can decide them.
+_OR_OF_BOOLS = r"_or\w* = _helion_or\(\S+, lambda: \S+\)"
+
+
 @onlyBackends(["triton", "pallas"])
 @skipUnlessPallas("JAX/Pallas TPU not available")
 class TestPallas(TestCase):
@@ -4494,6 +4504,507 @@ class TestPallas(TestCase):
         code, out = code_and_output(pallas_affine_scalar_args, args, block_size=256)
         x, scale, bias = args
         torch.testing.assert_close(out, x * scale + bias, rtol=1e-5, atol=1e-5)
+
+    def test_and_of_two_numbers_is_refused(self) -> None:
+        """Python's ``n and m`` is one of its operands (``5 and 7`` is 7); the
+        ``&`` that ``and`` becomes here is right for two bools only (5).  A
+        Python value on the left keeps Python's ``and``."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def and_of_numbers(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (n and m)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def and_after_a_block_size(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = x[tile] + (tile.block_size and n)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def and_of_ors_of_numbers(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + ((n or m) and (m or n))
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def and_of_bools(x: torch.Tensor, p: bool, q: bool) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (p and q)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def and_after_a_python_value(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (True and x[tile]) + (True and (x[tile] > 0))
+            return out
+
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        # (7, 5) is refused with the rest: ``7 & 5`` happens to be Python's 5,
+        # by the bits of the two values, in the kernel that is wrong for (5, 7).
+        # A block size on the left is an int while the kernel is traced, and
+        # ``256 & 7`` is 0 all the same.  The ``or`` of two numbers has a bool
+        # for its fake value and is a number.
+        for kernel, n, m in (
+            (and_of_numbers, 5, 7),
+            (and_of_numbers, 7, 5),
+            (and_after_a_block_size, 7, 4),
+            (and_of_ors_of_numbers, 2, 4),
+        ):
+            with self.assertRaisesRegex(
+                helion.exc.BackendUnsupported, "`and` of numbers in device code"
+            ):
+                code_and_output(kernel, (x, n, m), block_size=256)
+        for p, q in ((True, True), (True, False), (False, True)):
+            _code, out = code_and_output(and_of_bools, (x, p, q), block_size=256)
+            torch.testing.assert_close(out, x + (p and q))
+        # ``True and`` a float tile is the tile (``&`` does not take a float);
+        # beside a bool tensor the code stays ``True & ...``.
+        code, out = code_and_output(and_after_a_python_value, (x,), block_size=256)
+        torch.testing.assert_close(out, x + x + (x > 0))
+        self.assertEqual(len(re.findall(r"_and\w* = True and ", code)), 1)
+        self.assertEqual(len(re.findall(r"_and\w* = True & ", code)), 1)
+
+    def test_and_of_shared_bools_is_judged_once(self) -> None:
+        """Whether an ``and`` has two bools is asked of its operands' own
+        operands.  Below, both operands of each line's last ``and`` reach the
+        line before it.  Asked again on every path, the 36 ``and`` of these 12
+        lines take 98,112 questions, and twice that with every further line;
+        asked once per node, 1,308."""
+        from unittest.mock import patch
+
+        from helion._compiler.pallas import tracing_ops
+
+        def shared_operands(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                v = n > 0
+                v = (v and n > 1) and (v and m > 1)
+                v = (v and n > 2) and (v and m > 2)
+                v = (v and n > 3) and (v and m > 3)
+                v = (v and n > 4) and (v and m > 4)
+                v = (v and n > 5) and (v and m > 5)
+                v = (v and n > 6) and (v and m > 6)
+                v = (v and n > 7) and (v and m > 7)
+                v = (v and n > 8) and (v and m > 8)
+                v = (v and n > 9) and (v and m > 9)
+                v = (v and n > 10) and (v and m > 10)
+                v = (v and n > 11) and (v and m > 11)
+                v = (v and n > 12) and (v and m > 12)
+                out[tile] = x[tile] + v
+            return out
+
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        kernel = helion.kernel(shared_operands, backend="pallas", static_shapes=True)
+        for n, m in ((30, 40), (30, 7)):
+            code, out = code_and_output(kernel, (x, n, m), block_size=256)
+            torch.testing.assert_close(out, x + (n > 12 and m > 12))
+            self.assertEqual(code.count(" & "), 36)
+        # Counted while a second kernel of the function is bound: a process's
+        # first bind loads the backend's code generators again, which would
+        # undo the patch.
+        again = helion.kernel(shared_operands, backend="pallas", static_shapes=True)
+        with patch.object(
+            tracing_ops, "_is_symbolic_bool", wraps=tracing_ops._is_symbolic_bool
+        ) as judge:
+            bound = again.bind((x, 30, 40))
+            code = bound.to_triton_code(_bound_test_config(bound, block_size=256))
+        self.assertEqual(code.count(" & "), 36)
+        self.assertGreater(judge.call_count, 0)
+        self.assertLess(judge.call_count, 5000)
+
+    def test_or_of_two_bools_takes_a_traced_bool(self) -> None:
+        """``p or q`` of two bools calls the helper that asks its left operand
+        when the code runs: Python's own ``or`` asks a traced bool for its
+        truth, which it does not give, and the helper takes ``|`` for it.
+        Numbers and a Python value on the left keep Python's ``or``, which
+        hands back an operand."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_of_bools(
+            x: torch.Tensor, p: bool, q: bool, n: int, m: int
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (p or q) + (n > 1 or m > 9)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_in_a_test(x: torch.Tensor, p: bool, q: bool, n: int) -> torch.Tensor:
+            # The body's ``or`` reads its bools from the graph around it.
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                above = n > 5
+                if p or q:
+                    out[tile] = x[tile] + (p or n > 1) + (above or q)
+                else:
+                    out[tile] = x[tile] - 1
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_of_nested_bools(
+            x: torch.Tensor, p: bool, q: bool, n: int, m: int
+        ) -> torch.Tensor:
+            # An ``or`` and an ``and`` of bools are bools, and so is a ``not``,
+            # of a number as well: of a traced one and of one that Python
+            # decides (the block size).
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = (
+                    x[tile]
+                    + ((p or q) or (n > 1))
+                    + ((p and q) or (m > 9))
+                    + ((not n) or p)
+                    + ((not (tile.block_size or n)) or q)
+                )
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_of_python_bools(x: torch.Tensor, p: bool) -> torch.Tensor:
+            # A comparison of a block size or of a tunable is a Python bool
+            # while the kernel is traced.
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = (
+                    x[tile]
+                    + ((tile.block_size > 4) or p)
+                    + ((width > 2) or p)
+                    + ((width > 2) or (tile.block_size > 4))
+                )
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_of_a_python_bool_in_a_test(x: torch.Tensor, p: bool) -> torch.Tensor:
+            # Python decides the left operand of the first test, which is
+            # Python's ``True`` as it was with Python's ``or``; the second
+            # test's left operand is traced.
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                if (tile.block_size > 4) or p:
+                    out[tile] = x[tile] + 1
+                else:
+                    out[tile] = x[tile] - 1
+                if p or (tile.block_size > 999):
+                    out[tile] = out[tile] + 2
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_of_a_bool_and_a_number(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + ((n > 1) or m)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_after_a_block_size(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = x[tile] + (tile.block_size or n)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_of_traced_numbers(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (n or m)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def or_after_a_python_value(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (False or x[tile]) + (False or (x[tile] > 0))
+            return out
+
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        for p, q, n, m in (
+            (True, False, 5, 7),
+            (False, False, 0, 7),
+            (False, True, 0, 10),
+            (True, True, 0, 7),
+        ):
+            code, out = code_and_output(or_of_bools, (x, p, q, n, m), block_size=256)
+            torch.testing.assert_close(out, x + (p or q) + (n > 1 or m > 9))
+            self.assertEqual(len(re.findall(_OR_OF_BOOLS, code)), 2)
+            _code, out = code_and_output(or_in_a_test, (x, p, q, n), block_size=256)
+            torch.testing.assert_close(
+                out, x + ((p or n > 1) + (n > 5 or q) if (p or q) else -1)
+            )
+            code, out = code_and_output(
+                or_of_nested_bools, (x, p, q, n, m), block_size=256
+            )
+            torch.testing.assert_close(
+                out,
+                x
+                + ((p or q) or (n > 1))
+                + ((p and q) or (m > 9))
+                + ((not n) or p)
+                + q,  # the block size is true, so its ``not`` is False
+            )
+            self.assertEqual(len(re.findall(_OR_OF_BOOLS, code)), 5)
+            self.assertIn("= _BLOCK_SIZE_0 or n", code)
+            _code, out = code_and_output(or_of_python_bools, (x, p), block_size=256)
+            torch.testing.assert_close(out, x + True + p + True)
+            _code, out = code_and_output(
+                or_of_a_python_bool_in_a_test, (x, p), block_size=256
+            )
+            torch.testing.assert_close(out, x + 1 + (2 if p else 0))
+        # A comparison beside a number is refused before any backend sees it.
+        with self.assertRaisesRegex(helion.exc.TypeInferenceError, "Or not supported"):
+            code_and_output(or_of_a_bool_and_a_number, (x, 5, 7), block_size=256)
+        code, out = code_and_output(or_after_a_block_size, (x, 7), block_size=256)
+        torch.testing.assert_close(out, x + 256)
+        self.assertIn("_BLOCK_SIZE_0 or n", code)
+        code, out = code_and_output(or_after_a_python_value, (x,), block_size=256)
+        torch.testing.assert_close(out, x + x + (x > 0))
+        self.assertEqual(len(re.findall(r"_or\w* = False or ", code)), 2)
+        # Rendered only: two traced numbers keep Python's ``or``, which raises
+        # JAX's error when the kernel is traced (KNOWN_GAPS.md,
+        # and-or-of-symbolic-numbers-in-device-code).  Through the helper,
+        # whose form for a traced operand is ``|``, it would be 7 for (5, 7),
+        # where Python has 5.
+        bound = or_of_traced_numbers.bind((x, 5, 7))
+        code = bound.to_triton_code(_bound_test_config(bound, block_size=256))
+        self.assertIn("= n or m", code)
+
+    def test_or_of_numbers_is_not_handed_on_as_a_bool(self) -> None:
+        """The fake value of an ``or`` of two symbolic numbers is a bool, and
+        Python's value is one of the numbers: ``(tile.block_size - 256) or n``
+        is the traced ``n`` at the block size of 256 below, and
+        ``(width - 2) or m`` the traced ``m`` for the tunable 2.  The lowering
+        of ``or`` judges such a node by its operands and believes the fake
+        value of every other node, so no other node may hand that fake on:
+        the helper of an ``or`` of two bools takes ``|`` for a traced left
+        operand, and ``n | m`` is 7 for (5, 7), where Python's ``n or m`` is
+        5.  (A number that Python decides, as the block size in
+        ``tile.block_size or n``, would come out right: for it the helper is
+        Python's ``or``.)
+
+        Every way to hand it on is refused ahead of the ``or`` that would
+        read it: while the device IR is built, or when the code of the nested
+        graph's own copy of the value is generated.  A tuple hands on the
+        nodes themselves, which keep Python's ``or``.  A change that makes one
+        of the refused kernels compile has to give an ``or`` of numbers a
+        number for its fake value first (KNOWN_GAPS.md,
+        and-or-of-symbolic-numbers-in-device-code)."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def merged_by_an_if(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                a = (tile.block_size - 256) or n
+                b = (width - 2) or m
+                if m > 0:
+                    c = a
+                    d = b
+                else:
+                    c = a
+                    d = b
+                out[tile] = x[tile] + (c or d)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def carried_around_a_loop(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                a = (tile.block_size - 256) or n
+                b = (width - 2) or m
+                for _ in hl.grid(2):
+                    a = a or b
+                out[tile] = x[tile] + (a or b)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def read_after_its_loop(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                for _ in hl.grid(2):
+                    a = (tile.block_size - 256) or n
+                    b = (width - 2) or m
+                out[tile] = x[tile] + (a or b)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def read_after_its_if(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                if m > 0:
+                    a = (tile.block_size - 256) or n
+                    b = (width - 2) or m
+                out[tile] = x[tile] + (a or b)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def read_in_a_nested_if(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                a = (tile.block_size - 256) or n
+                b = (width - 2) or m
+                if m > 0:
+                    out[tile] = x[tile] + (a or b)
+                else:
+                    out[tile] = x[tile]
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def read_in_a_nested_loop(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                a = (tile.block_size - 256) or n
+                b = (width - 2) or m
+                for _ in hl.grid(2):
+                    out[tile] = x[tile] + (a or b)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def beside_a_bool(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = x[tile] + (((tile.block_size - 256) or n) or (m > 9))
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def a_traced_number_alone(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = x[tile] + ((tile.block_size - 256) or n)
+            return out
+
+        # The two below hand on numbers that Python decides, the block size
+        # (256) and the tunable (2): that is what makes them right.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def through_a_tuple(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                pair = (tile.block_size or n, width or m)
+                out[tile] = x[tile] + (pair[0] or pair[1])
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def through_a_called_function(x: torch.Tensor, n: int, m: int) -> torch.Tensor:
+            width = hl.register_tunable("width", EnumFragment((2, 4)))
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = x[tile] + _first_true_of(
+                    _first_true_of(tile.block_size, n), _first_true_of(width, m)
+                )
+            return out
+
+        x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
+        for kernel, error, text in (
+            # Two symbolic bools do not merge, even one value in both arms.
+            (
+                merged_by_an_if,
+                helion.exc.CantCombineTypesInControlFlow,
+                "Cannot combine types for 'c' in control flow",
+            ),
+            (
+                carried_around_a_loop,
+                helion.exc.CantCombineTypesInControlFlow,
+                "Cannot combine types for 'a' in control flow",
+            ),
+            (
+                read_after_its_loop,
+                helion.exc.CrossRootDeviceValue,
+                "Device value 'a' cannot be carried",
+            ),
+            (
+                read_after_its_if,
+                helion.exc.CrossRootDeviceValue,
+                "Device value 'a' cannot be carried",
+            ),
+            # The nested graph asks for the origin of the fake's symbol, and an
+            # unbacked symbol has none.
+            (read_in_a_nested_if, helion.exc.InductorLoweringError, "no origin"),
+            (read_in_a_nested_loop, helion.exc.InductorLoweringError, "no origin"),
+            # The type of an ``or`` of numbers is a number, which does not
+            # combine with a bool.
+            (beside_a_bool, helion.exc.TypeInferenceError, "Or not supported"),
+        ):
+            with self.assertRaisesRegex(error, text):
+                code_and_output(kernel, (x, 7, 4), block_size=256)
+        # The value that these kernels hand on is the traced ``n``: Python
+        # decides the left operand, 0, while the kernel is traced.
+        code, out = code_and_output(a_traced_number_alone, (x, 7, 4), block_size=256)
+        torch.testing.assert_close(out, x + 7)
+        self.assertRegex(code, r"_or\w* = \S+ or n\n")
+        # A tuple hands on the nodes themselves: three times Python's ``or``.
+        code, out = code_and_output(through_a_tuple, (x, 7, 4), block_size=256)
+        torch.testing.assert_close(out, x + 256)
+        self.assertEqual(len(re.findall(r"_or\w* = \S+ or \S+", code)), 3)
+        self.assertNotIn(" | ", code)
+        # A called function's ``or`` is Python's, on the values the kernel is
+        # compiled with: it makes no node.
+        code, out = code_and_output(
+            through_a_called_function, (x, 7, 4), block_size=256
+        )
+        torch.testing.assert_close(out, x + 256)
+        self.assertEqual(re.findall(r"_or\w* = ", code), [])
+
+    def test_or_of_bools_that_python_decides_is_pythons(self) -> None:
+        """In a statically unrolled loop that buffers its loads, an ``if``
+        without outputs whose test names only the loop's own positions is a
+        plain Python ``if``: Python decides its test while the kernel is
+        traced, and the test has to be a Python bool.  Where Python decides
+        the left operand of an ``or``, the code computes what Python's ``or``
+        does: ``True or y`` is ``True`` whatever ``y`` is."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def two_comparisons(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    if cols.begin == 0 or cols.begin == 128:
+                        out[rows, cols] = x[rows, cols] + 1
+                    else:
+                        out[rows, cols] = x[rows, cols] - 1
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def true_or_a_not(x: torch.Tensor) -> torch.Tensor:
+            # As ``True | <the not>`` the test was a JAX value while the code
+            # of a ``not`` was ``jnp.logical_not``, a JAX value also for
+            # Python's bools.  The ``not`` of such a bool is a Python bool now
+            # (``_helion_not``), and the helper never reaches it here.
+            out = torch.empty_like(x)
+            for rows in hl.tile(x.size(0)):
+                for cols in hl.tile(x.size(1)):
+                    if cols.block_size >= 128 or not (cols.begin == 0):  # noqa: SIM201
+                        out[rows, cols] = x[rows, cols] + 1
+                    else:
+                        out[rows, cols] = x[rows, cols] - 1
+            return out
+
+        x = torch.randn(16, 384, device=DEVICE, dtype=torch.float32)
+        begin = (torch.arange(384, device=DEVICE) // 128 * 128).expand(16, 384)
+        for kernel, selected in (
+            (two_comparisons, (begin == 0) | (begin == 128)),
+            (true_or_a_not, begin >= 0),
+        ):
+            code, out = code_and_output(
+                kernel,
+                (x,),
+                block_sizes=[8, 128],
+                pallas_loop_type="unroll",
+                pallas_load_buffer_count=[2],
+            )
+            torch.testing.assert_close(out, torch.where(selected, x + 1, x - 1))
+            self.assertRegex(code, _OR_OF_BOOLS)
+            self.assertRegex(code, r"\n\s+if _or\w*:\n")
 
     def test_sum_reduction(self) -> None:
         x = torch.randn(32, 64, device=DEVICE, dtype=torch.float32)

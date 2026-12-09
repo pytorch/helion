@@ -1491,6 +1491,42 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
             torch.stack(tensor_list), torch.where(keep > 0, x, -1.0)
         )
 
+    @onlyBackends(["cute"])
+    def test_stack_store_function(self):
+        """``hl.store`` to a stack tensor is the assignment of the test
+        above, where the backend takes the call
+        (``Backend.takes_stack_tensor_store_calls``)."""
+
+        @helion.kernel
+        def stack_store_kernel(
+            x: torch.Tensor,
+            dev_ptrs: torch.Tensor,
+            example_tensor: torch.Tensor,
+        ) -> None:
+            N = x.size(0)
+            hl.specialize(dev_ptrs.size(0))
+
+            for tile in hl.tile(N, block_size=4):
+                ptr_tile = dev_ptrs[:]
+                tensors = hl.stacktensor_like(example_tensor, ptr_tile)
+                x_tile = x[tile]
+                hl.store(tensors, [tile], x_tile[None, :])
+
+        tensor_list = [
+            torch.empty(15, device=DEVICE, dtype=torch.bfloat16) for _ in range(3)
+        ]
+        tensor_ptrs = torch.as_tensor(
+            [p.data_ptr() for p in tensor_list], device=DEVICE, dtype=torch.uint64
+        )
+
+        x = torch.randn(15, device=DEVICE, dtype=torch.bfloat16)
+        code, result = code_and_output(
+            stack_store_kernel, (x, tensor_ptrs, tensor_list[0])
+        )
+
+        for tensor in tensor_list:
+            torch.testing.assert_close(tensor, x)
+
     def test_stack_store_augmented(self):
         """``tensors[tile] += v`` stores what its plain assignment stores,
         and neither writes outside its tensors: each tensor is a window of

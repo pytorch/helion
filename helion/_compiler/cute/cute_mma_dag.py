@@ -1570,7 +1570,14 @@ class Subscript:
     may carry a loop-invariant uniform ``offset`` over the leading tile ids
     (``x[tile_k.index + tile_c.begin * C]``): the tile's elements sit at
     ``offset`` plus the axis position, proven in bounds by the matcher; or
-    a ``window`` (an rdim tile at a runtime offset, predicated per row)."""
+    a ``window`` (an rdim tile at a runtime offset, predicated per row).
+
+    A scalar subscript that can be negative counts from the end of its dim,
+    as a Python int in that place does: ``end`` is that dim's size, and the
+    emitters render the entry as the generic lowering's select
+    (``MmaDagEmitterBase.scalar``).  ``expr`` stays the entry as written,
+    which the matchers compare, and ``end`` takes no part in a comparison
+    of two subscripts."""
 
     kind: str  # "axis" | "scalar"
     axis: Axis | None = None
@@ -1582,6 +1589,7 @@ class Subscript:
     # A grouped read uses floor(global_axis_index / divisor). Its value
     # retains the logical axis, while its physical tensor dim is smaller.
     divisor: int | None = None
+    end: sympy.Expr | None = dataclasses.field(default=None, compare=False)
 
     @property
     def loop_set(self) -> frozenset[int]:
@@ -6648,6 +6656,85 @@ class _Matcher:
         self.mapped_accesses[node] = access
         return access
 
+    def scalar_end(self, index: object, size: int | torch.SymInt) -> sympy.Expr | None:
+        """The size of its dim, for a scalar subscript entry ``index`` that
+        counts from the dim's end where it is negative (``Subscript.end``);
+        None for an entry that cannot be negative.
+
+        A Python int in a subscript counts from the end, and so does a
+        symbolic one: an int argument, a host statement's arithmetic on one,
+        the coordinate of a loop that may start below zero.  The generic
+        lowering gives such an entry a select
+        (``scalar_index_from_the_end``); this one addressed the tile ahead
+        of the tensor, for a negative literal too.  The symbolic entries
+        that get the select are the generic lowering's
+        (``scalar_index_may_be_negative``), but for one that the ranges of
+        its grid loops prove non-negative (``grid_entry_is_nonnegative``):
+        the reversed index ``n - 1 - i`` of ``hl.grid(n)`` keeps its code.
+        An element that the body loads keeps its value, as an index
+        tensor's elements do (``KNOWN_GAPS.md``,
+        ``index-tensor-out-of-bounds``)."""
+        from ..indexing_strategy import scalar_index_may_be_negative
+
+        val = index.meta.get("val") if isinstance(index, torch.fx.Node) else index
+        if isinstance(val, torch.SymInt):
+            if not scalar_index_may_be_negative(val) or self.grid_entry_is_nonnegative(
+                val
+            ):
+                return None
+        elif not isinstance(val, int) or val >= 0:
+            return None
+        static = self.static_int(size)
+        if static is not None:
+            return sympy.Integer(static)
+        if not isinstance(size, torch.SymInt):
+            raise _NotMine
+        end, loops = self.uniform_sym(size._sympy_())
+        if loops:
+            raise _NotMine
+        return end
+
+    def grid_entry_is_nonnegative(self, val: torch.SymInt) -> bool:
+        """Whether the scalar entry ``val`` is an expression of ``hl.grid``
+        indices alone that is non-negative over the loops' whole ranges.
+
+        A grid loop with a static begin, a step of one and a static count
+        walks ``[begin, begin + count)``, which bounds the entry from both
+        sides; the generic lowering's sign rule knows where a loop starts
+        and not where it ends.  Any other symbol (an int argument, a tile's
+        coordinate, a loop whose bounds are not static) leaves the entry
+        unproven."""
+        from torch.utils._sympy.value_ranges import ValueRanges
+        from torch.utils._sympy.value_ranges import bound_sympy
+
+        from ..host_function import HostFunction
+        from ..variable_origin import GridOrigin
+
+        expr = cast("sympy.Expr", val._sympy_())
+        origins = HostFunction.current().expr_to_origin
+        ranges: dict[sympy.Symbol, ValueRanges] = {}
+        for symbol in expr.free_symbols:
+            info = origins.get(cast("sympy.Symbol", symbol))
+            if info is None or type(info.origin) is not GridOrigin:
+                return False
+            block_id = info.origin.block_id
+            starts = self.env.loop_starts.get(block_id)
+            count = self.static_int(self.env.block_sizes[block_id].size)
+            if (
+                not starts
+                or count is None
+                or count < 1
+                or any(type(begin) is not int or step != 1 for begin, step in starts)
+            ):
+                return False
+            begins = [cast("int", begin) for begin, _step in starts]
+            ranges[cast("sympy.Symbol", symbol)] = ValueRanges(
+                min(begins), max(begins) + count - 1
+            )
+        if not ranges:
+            return False
+        return bool(bound_sympy(expr, ranges).lower >= 0)
+
     def _ordinary_access(self, node: Node) -> Access:
         """Decode a load / store site; ``_NotMine`` for unsupported indexing."""
         from ...language import memory_ops
@@ -6775,7 +6862,16 @@ class _Matcher:
                 dim_strides.append(strides[dim])
                 continue
             expr, loops = self.uniform_expr(index)
-            subscripts.append(Subscript("scalar", None, expr, bool(loops), loops))
+            subscripts.append(
+                Subscript(
+                    "scalar",
+                    None,
+                    expr,
+                    bool(loops),
+                    loops,
+                    end=self.scalar_end(index, fake.shape[dim]),
+                )
+            )
         if value_sizes or limits:
             # (A mask over a dim that is not a window is not mine.)
             raise _NotMine

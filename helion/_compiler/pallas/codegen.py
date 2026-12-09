@@ -116,7 +116,13 @@ def load_expr(
         indexing_patterns=patterns,
         tensor_name=arg_name,
     )
-    scalar_load = classify_vmem_scalar_load(state, tensor, parts, patterns)
+    scalar_load = classify_vmem_scalar_load(
+        state,
+        tensor,
+        parts,
+        patterns,
+        [entry for entry in subscript if entry is not None],
+    )
     if scalar_load is None:
         result = expr_from_string(f"{active_name}[{', '.join(parts)}]")
         result = _padded_value_for_load(

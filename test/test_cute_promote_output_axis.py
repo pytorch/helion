@@ -21,6 +21,7 @@ from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
 
 grouped_gemm_jagged = import_example("grouped_gemm").grouped_gemm_jagged
@@ -89,6 +90,112 @@ def _full_row_self_read(x: torch.Tensor) -> torch.Tensor:
             previous = out[batch, row, :].sum(dim=-1)
             out[batch, row, column] = x[batch, row, column] + previous[:, None]
     return out
+
+
+# Tile ``t`` reads column ``t`` of the output, an element of tile
+# ``t // block_size``, which the loop has stored by then.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_id_self_read(x: torch.Tensor) -> torch.Tensor:
+    batches, rows, columns = x.shape
+    out = torch.zeros_like(x)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            previous = out[batch, row, column.id]
+            out[batch, row, column] = x[batch, row, column] + previous[:, None]
+    return out
+
+
+# Tile ``t`` stores column ``t`` over what tile ``t // block_size`` stored.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_id_store(x: torch.Tensor) -> torch.Tensor:
+    batches, rows, columns = x.shape
+    out = torch.zeros_like(x)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            value = x[batch, row, column]
+            out[batch, row, column] = value + 1
+            out[batch, row, column.id] = value.sum(-1)
+    return out
+
+
+# A tile's first element is an element of the tile.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_begin_self_read(x: torch.Tensor) -> torch.Tensor:
+    batches, rows, columns = x.shape
+    out = torch.ones_like(x)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            previous = out[batch, row, column.begin]
+            out[batch, row, column] = x[batch, row, column] + previous[:, None]
+    return out
+
+
+# ``tile.index`` plus a zero offset is the tile.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_index_store(x: torch.Tensor) -> torch.Tensor:
+    batches, rows, columns = x.shape
+    out = torch.empty_like(x)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            out[batch, row, column.index + 0] = x[batch, row, column] + 1
+    return out
+
+
+# The column tile at two positions of one square allocation: each store
+# alone partitions it, by another dim, and the CTA of tile ``c`` stores
+# ``out[b, :, c]`` and ``out[b, c, :]``.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stores_at_two_positions(x: torch.Tensor) -> torch.Tensor:
+    batches, rows, columns = x.shape
+    out = torch.zeros_like(x)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            out[batch, row, column] = x[batch, row, column] + 1
+            out[batch, column, row] = x[batch, column, row] + 2
+    return out
+
+
+# The load has the tile's first element at the other position: it reads
+# what the CTAs of other tiles store.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _load_at_another_position(x: torch.Tensor) -> torch.Tensor:
+    batches, rows, columns = x.shape
+    out = torch.zeros_like(x)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            previous = out[batch, column.begin, row]
+            out[batch, row, column] = x[batch, row, column] + previous[:, None]
+    return out
+
+
+# No square tile grid is needed: two dims of the allocation have the
+# promoted tile's extent.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stores_at_two_positions_of_a_wider_output(
+    x: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    batches, rows, columns = x.shape
+    out = torch.zeros([batches, columns, columns], dtype=x.dtype, device=x.device)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            out[batch, row, column] = x[batch, row, column] + 1
+            out[batch, column, row] = y[batch, column, row] + 2
+    return out
+
+
+# Two allocations, each with the tile at one position.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_allocations_at_two_positions(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    batches, rows, columns = x.shape
+    first = torch.zeros_like(x)
+    second = torch.zeros_like(x)
+    for batch in hl.grid(batches):
+        for row, column in hl.tile([rows, columns]):
+            first[batch, row, column] = x[batch, row, column] + 1
+            second[batch, column, row] = x[batch, column, row] + 2
+    return first, second
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -383,11 +490,101 @@ def test_non_power_of_two_flat_columns_keep_original_loop() -> None:
 
 
 @pytest.mark.parametrize(
-    "kernel", [_shifted_self_read, _full_row_self_read, _write_view]
+    "kernel",
+    [
+        _shifted_self_read,
+        _full_row_self_read,
+        _write_view,
+        _tile_id_self_read,
+        _tile_id_store,
+    ],
 )
 def test_rejects_cross_partition_aliases(kernel: Kernel[torch.Tensor]) -> None:
     bound = _bind(kernel, _input())
     assert _host(bound).device_ir.grid_block_ids == [[0]]
+
+
+@pytest.mark.parametrize("kernel", [_tile_begin_self_read, _tile_index_store])
+def test_elements_of_the_tile_stay_with_its_column_partition(
+    kernel: Kernel[torch.Tensor],
+) -> None:
+    bound = _bind(kernel, _input())
+    assert _host(bound).device_ir.grid_block_ids == [[0, 2]]
+    ast.parse(bound.to_code(helion.Config(block_sizes=[4, 16])))
+
+
+def _columns_in_loop_order(
+    kernel: Kernel[torch.Tensor], x: torch.Tensor, block: int
+) -> torch.Tensor:
+    """What the kernel's own loop computes with column tiles of ``block``."""
+    begin_read = kernel is _tile_begin_self_read
+    out = torch.ones_like(x) if begin_read else torch.zeros_like(x)
+    for start in range(0, x.size(2), block):
+        previous = out[:, :, start if begin_read else start // block].clone()
+        out[:, :, start : start + block] = (
+            x[:, :, start : start + block] + previous[:, :, None]
+        )
+    return out
+
+
+@pytest.mark.parametrize("kernel", [_tile_id_self_read, _tile_begin_self_read])
+def test_scalar_self_read_has_one_result_in_every_cta_order(
+    kernel: Kernel[torch.Tensor],
+) -> None:
+    """The generated code, run thread by thread with the CTAs in launch
+    order and in reverse, computes the kernel's loop: no CTA reads what
+    another stores.  A promoted ``tile.id`` read differs in every column
+    from the second tile on when the CTAs run in reverse."""
+    x = torch.randn(3, 13, 65, generator=torch.Generator().manual_seed(0))
+    source = _bind(kernel, x).to_code(helion.Config(block_sizes=[4, 16]))
+    expected = _columns_in_loop_order(kernel, x, 16)
+    for reverse_ctas in (False, True):
+        run = execute_thread_program(source, (x,), reverse_ctas=reverse_ctas)
+        torch.testing.assert_close(run.result, expected, rtol=0, atol=0)
+
+
+def _square() -> torch.Tensor:
+    return torch.arange(128, dtype=torch.float32).reshape(2, 8, 8)
+
+
+def test_one_allocation_is_partitioned_at_one_position() -> None:
+    """Accesses that have the promoted tile at two positions of one
+    allocation each partition it alone, and together let two CTAs touch one
+    element: a second store, a load of what another CTA stores, and two
+    dims of the tile's extent in an output wider than the tile grid.  The
+    axis stays in the loop.  Two allocations may have the tile at two
+    positions."""
+    x = _square()
+    wide = (x[:, :4].clone(), x[:, :, :4].clone())
+    for kernel, arguments in (
+        (_stores_at_two_positions, (x,)),
+        (_load_at_another_position, (x,)),
+        (_stores_at_two_positions_of_a_wider_output, wide),
+    ):
+        bound = _bind(kernel, *arguments)
+        assert _host(bound).device_ir.grid_block_ids == [[0]], kernel.name
+    bound = _bind(_two_allocations_at_two_positions, x)
+    assert _host(bound).device_ir.grid_block_ids == [[0, 2]]
+
+
+def test_stores_at_two_positions_have_the_loops_result_in_every_cta_order() -> None:
+    """The generated code, run thread by thread with the CTAs in launch
+    order and in reverse, stores what the kernel's loop stores.  With the
+    column axis promoted, 48 of the 64 elements of a batch depend on the
+    order of the CTAs."""
+    x = _square()
+    expected = torch.zeros_like(x)
+    for row in range(0, 8, 2):
+        for column in range(0, 8, 2):
+            rows, columns = slice(row, row + 2), slice(column, column + 2)
+            expected[:, rows, columns] = x[:, rows, columns] + 1
+            expected[:, columns, rows] = x[:, columns, rows] + 2
+    source = _bind(_stores_at_two_positions, x).to_code(
+        helion.Config(block_sizes=[2, 2])
+    )
+    for reverse_ctas in (False, True):
+        run = execute_thread_program(source, (x,), reverse_ctas=reverse_ctas)
+        torch.testing.assert_close(run.result, expected, rtol=0, atol=0)
 
 
 def test_rejects_mutated_input_without_alias_specialization() -> None:

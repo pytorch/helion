@@ -1190,18 +1190,18 @@ class DeviceFunction:
             return env.backend.scalar_literal_expr(constants)
         if not constants.free_symbols:
             return env.backend.sympy_printer_expr(constants)
-        expr_to_origin = HostFunction.current().expr_to_origin
+        host = HostFunction.current()
         # A name for the whole expression passes its value in where the
         # config's values leave a symbol nothing names alone
         # (``HostFunction.sympy_expr``).
         if expr is not constants and expr in self.expr_to_var_info:
             return self.expr_to_var_info[expr].name
-        if expr is not constants and expr in expr_to_origin:
+        if expr is not constants and host.reads_by_host_name(expr):
             return self._lift_sympy_arg(expr)
         expr = constants
         if expr in self.expr_to_var_info:
             return self.expr_to_var_info[expr].name
-        if expr in expr_to_origin:
+        if host.reads_by_host_name(expr):
             return self._lift_sympy_arg(expr)
         if env.backend.lowers_integer_powers:
             from .integer_power import prepare_integer_powers
@@ -1225,6 +1225,7 @@ class DeviceFunction:
             elif source is not None:
                 replacements[sym] = named_symbol(sym, self._lift_sympy_arg(sym))
             else:
+                host.refuse_unnamed_root_loop_number(constants, sym, self.config)
                 raise AssertionError(f"no origin found for {sym.name}")
         # pyrefly: ignore [bad-argument-type]
         return env.backend.sympy_printer_expr(expr.xreplace(replacements))

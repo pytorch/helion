@@ -24,6 +24,9 @@ from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental import proxy_tensor
+from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
+from torch.fx.experimental.symbolic_shapes import free_symbols
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 from torch.utils._pytree import tree_map_only
@@ -74,6 +77,7 @@ from .fragment_call import guard_fragment_call_input
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .host_function import SymbolOrigin
+from .symbolic_method_checks import checked_first
 from .tensor_utils import host_dispatch_mode
 from .tensor_utils import host_modes_trusted
 from .utils import compute_slice_size
@@ -647,6 +651,147 @@ def _native_schema_allocates(name: str) -> bool:
     )
 
 
+def _held_symbols(
+    value: object,
+    holders: tuple[type, ...] = (torch.Tensor, *proxy_tensor.py_sym_types),
+) -> set[sympy.Symbol]:
+    """The symbols of the tensors and the symbolic numbers that ``value``
+    holds (of the ``holders`` among them): itself, in a container that
+    ``tree_leaves`` opens (a ``torch.Size`` is one) or in a dataclass, which
+    it leaves closed and which a value of a kernel can be."""
+    held: set[sympy.Symbol] = set()
+    for leaf in tree_leaves(value):
+        if isinstance(leaf, holders):
+            held |= free_symbols(leaf)
+        elif dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
+            fields = dataclasses.fields(leaf)
+            held |= _held_symbols(
+                [getattr(leaf, field.name) for field in fields], holders
+            )
+    return held
+
+
+class _TensorsReadAsNumbers(TorchDispatchMode):
+    """Notes the tensors that PyTorch reads as numbers (``Tensor.item()``)
+    while a call runs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tensors: list[torch.Tensor] = []
+
+    def __torch_dispatch__(
+        self,
+        func: OpOverload,
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> object:
+        if func is torch.ops.aten._local_scalar_dense.default:
+            self.tensors.append(args[0])
+        return func(*args, **(kwargs or {}))
+
+
+def _host_tensors(
+    args: Sequence[TypeInfo], kwargs: dict[str, TypeInfo]
+) -> list[torch.Tensor]:
+    """The host tensors among a call's operands."""
+    found: list[torch.Tensor] = []
+
+    def note(operand: TypeInfo) -> None:
+        if isinstance(operand, TensorType) and operand.origin.is_host():
+            found.append(operand.fake_value)
+
+    for operand in (*args, *kwargs.values()):
+        operand.tree_map(note)
+    return found
+
+
+def _called_on_proxies(
+    fn: Callable[..., object],
+    proxy_args: Sequence[object],
+    proxy_kwargs: dict[str, object],
+    origin: Origin,
+    name: Callable[[], str],
+    host_tensors: Sequence[torch.Tensor] = (),
+) -> object:
+    """The result of ``fn`` on the proxies of a call's operands; ``name``
+    gives the call's name for a refusal, and ``host_tensors`` are the host
+    tensors among the operands of a device call.
+
+    PyTorch reads a tensor that is passed where an operation takes a number
+    with ``Tensor.item()``: the value of ``torch.full_like(x, y[0])``.  On a
+    fake tensor that read makes a fresh unbacked symbol, which the operation
+    consumes and no result holds.  PyTorch keeps it pending for the next
+    traced graph to bind, and the first device loop that is traced
+    afterwards fails for it (``PendingUnbackedSymbolNotFound``), whichever
+    statement the read is in.  So the symbol is dropped here.  A host
+    statement runs as it is written.  Device code has no such read, as it
+    has no ``Tensor.item()``, and the call is refused at its statement.
+
+    PyTorch also keeps the symbol on the tensor that it read
+    (``FakeTensor.item_memo``), and hands it to the next call that reads
+    the same tensor, which then makes no fresh symbol.  The fake mode's
+    epoch ends every such memo, as PyTorch ends them where it discards the
+    symbols of a trace, so a later read by a host statement is a fresh one.
+
+    A device call is not judged by its symbols alone.  A host tensor that
+    it reads as a number is refused whatever PyTorch kept or knows of that
+    tensor: the memo of an earlier read, or the value of a tensor that it
+    made from a number (``torch.tensor(2.5)``), which it reads without a
+    symbol.  The read itself is seen (``_TensorsReadAsNumbers``).
+
+    A fresh symbol that the result holds (``_held_symbols``) is a value
+    that depends on a tensor's data: the size of ``torch.nonzero(y)`` or of
+    ``torch.arange(y[2])``, or a number read otherwise than by
+    ``Tensor.item()`` (``y[0].tolist()``).  No later graph binds it either,
+    wherever its statement stands: the first node that is traced holds no
+    symbol.  A host statement is refused by name (by the size of a tensor
+    that it returns, where that holds the symbol), and so is a device call
+    that returns such a number.  A device call that returns such a tensor
+    is left to the refusal of its allocation
+    (``ShapeSpecializingAllocation``).
+
+    Left as it was: a device call that reads a tensor of its own statement
+    whose value PyTorch knows
+    (``torch.full_like(x[tile], torch.tensor(2.5))``)."""
+    env = CompileEnvironment.current()
+    pending = env.shape_env.pending_fresh_unbacked_symbols
+    before = len(pending)
+    reads = _TensorsReadAsNumbers() if host_tensors else None
+    with reads or contextlib.nullcontext():
+        result = _CheckForIndexCalls.retry_call(fn, proxy_args, proxy_kwargs)
+    read = set(pending[before:])
+    held = read & _held_symbols(result) if read else set()
+    if held and origin.is_host():
+        tensors = [t for t in tree_leaves(result) if isinstance(t, torch.Tensor)]
+        if read & _held_symbols([tensor.size() for tensor in tensors]):
+            raise exc.DataDependentOutputShapeNotSupported(op_desc=f"{name()}()")
+        raise exc.TypeInferenceError(
+            f"{name()}() returns a value that depends on a tensor's data, which "
+            "is not supported (Tensor.item() reads a tensor's element as a "
+            "number)"
+        )
+    if held and not read & _held_symbols(result, (torch.Tensor,)):
+        raise exc.NotAllowedOnDevice(f"{name()}()")
+    dropped = bool(read) and not held
+    if dropped:
+        del pending[before:]
+        env.fake_mode.epoch += 1
+    if origin.is_device() and (
+        dropped
+        or (
+            reads is not None
+            and any(tensor is host for tensor in reads.tensors for host in host_tensors)
+        )
+    ):
+        raise exc.NotAllowedOnDevice(
+            f"{name()}() with a tensor where it takes a number (PyTorch reads "
+            "the tensor with Tensor.item(); hl.full fills with a tensor's "
+            "element)"
+        )
+    return result
+
+
 def _register_native_host_allocation(
     fn: object, args: list[object], kwargs: dict[str, object], result: object
 ) -> None:
@@ -1103,6 +1248,8 @@ class TensorType(TypeInfo):
         output_sizes: list[int | torch.SymInt] = []
         env = CompileEnvironment.current()
         group = env.tensor_indexer_broadcast_group(keys)
+        env.refuse_repeated_first_indexer_beside_a_zero_dim_index(keys)
+        env.refuse_repeated_first_indexer_beside_one_tile_at_two_dims(keys)
         for position, k in enumerate(keys):
             # A bool is an int to isinstance and a mask is a tensor, but
             # neither is an index.
@@ -1291,19 +1438,74 @@ class TensorType(TypeInfo):
                                 if isinstance(index, tuple)
                                 else example_index(index)
                             )
+
+                        def unknown() -> exc.TypeInferenceError:
+                            return exc.TypeInferenceError(
+                                f"Subscript not supported on {self!s} with "
+                                f"key={key!s}: its result depends on a value "
+                                "that is not known when the kernel is compiled"
+                            )
+
+                        def refused(error: Exception) -> exc.TypeInferenceError:
+                            return exc.TypeInferenceError(
+                                f"{error} (subscript of {self!s} with key={key!s})"
+                            )
+
+                        pending = env.shape_env.pending_fresh_unbacked_symbols
+                        before = len(pending)
                         try:
                             # pyrefly: ignore [bad-index]
                             result = self.fake_value[example]
                         except IndexError as e:
-                            # PyTorch's count of the index's entries against
-                            # the tensor's dims is the kernel's error, as
-                            # where type propagation writes out an `...`
-                            # and counts them itself.
-                            if "too many indices" not in str(e):
+                            # What PyTorch refuses in a subscript is the
+                            # kernel's error, as where type propagation
+                            # writes out an `...` and counts the entries
+                            # itself: too many entries, an index outside
+                            # the tensor, a mask of another shape.
+                            # A number that ``Tensor.item()`` read (``x[v]``)
+                            # is another case: it has no value that PyTorch
+                            # could place in the tensor, which reports the
+                            # index as out of bounds.
+                            numbers = [
+                                entry
+                                for entry in tree_leaves(index)
+                                if isinstance(entry, proxy_tensor.py_sym_types)
+                            ]
+                            counted = "too many indices" in str(e)
+                            if not counted and free_unbacked_symbols(numbers):
+                                raise unknown() from None
+                            raise refused(e) from None
+                        except GuardOnDataDependentSymNode:
+                            # A slice bound that is a tensor's element
+                            # (``x[: n[2]]``) or a 0-dim mask: PyTorch reads
+                            # the number and cannot go on without its value.
+                            raise unknown() from None
+                        except RuntimeError as e:
+                            # PyTorch refuses some subscripts with this
+                            # class itself: a slice of a 0-dim tensor, and
+                            # in some of its versions a float tensor as the
+                            # index.  A class derived from it is another
+                            # matter (a limit of PyTorch's fake tensors, an
+                            # error of Helion's own) and passes as it did.
+                            if type(e) is not RuntimeError:
                                 raise
-                            raise exc.TypeInferenceError(
-                                f"{e} (subscript of {self!s} with key={key!s})"
-                            ) from None
+                            raise refused(e) from None
+                        fresh = set(pending[before:])
+                        if fresh & free_symbols(result.size()):
+                            # A mask selects as many elements as it holds
+                            # true ones: a size that depends on data, which
+                            # no later graph binds (``_called_on_proxies``).
+                            # Device code refuses the same subscript.
+                            raise exc.DataDependentOutputShapeNotSupported(
+                                op_desc="Boolean mask indexing (tensor[boolean_mask])"
+                            )
+                        if fresh:
+                            # An index that is a tensor's element
+                            # (``x[n[2]]``): PyTorch reads it as a number,
+                            # and the result stands where that number says.
+                            # (Older PyTorch raises
+                            # ``GuardOnDataDependentSymNode`` for it, above.)
+                            raise unknown()
                         geometry = host_subscript_geometry(self.fake_value, index)
                         if geometry is not None:
                             with torch.no_grad():
@@ -1560,7 +1762,14 @@ class TensorAttributeType(TypeInfo):
                 if origin.is_host()
                 else contextlib.nullcontext()
             ):
-                result = _CheckForIndexCalls.retry_call(fn, proxy_args, proxy_kwargs)
+                result = _called_on_proxies(
+                    fn,
+                    proxy_args,
+                    proxy_kwargs,
+                    origin,
+                    lambda: f"Tensor.{attr}",
+                    _host_tensors(args, kwargs) if origin.is_device() else (),
+                )
             if origin.is_host():
                 # ``Tensor.new_*`` allocate like the ``torch.*`` factories;
                 # the receiver is the method's first argument.
@@ -1943,6 +2152,16 @@ class CallableType(LiteralType):
                 # printed into one-line type annotations.
                 return type(self.value).__name__
 
+    def _name_in_torch(self) -> str:
+        """``torch.full_like`` for a function that ``torch`` has under its
+        name, whose own name is that of the class or of the wrapper that
+        holds it (``_VariableFunctionsClass.full_like``,
+        ``boolean_dispatch.<locals>.fn``); the name of any other."""
+        name = getattr(self.value, "__name__", "")
+        if getattr(torch, name, None) is self.value:
+            return f"torch.{name}"
+        return self.name
+
     # pyrefly: ignore [bad-override]
     def propagate_call(
         self, args: tuple[TypeInfo, ...], kwargs: dict[str, TypeInfo], origin: Origin
@@ -2104,6 +2323,22 @@ class CallableType(LiteralType):
         env: CompileEnvironment = CompileEnvironment.current()
         proxy_args = [x.tree_map(to_proxy) for x in args]
         proxy_kwargs = {k: v.tree_map(to_proxy) for k, v in kwargs.items()}
+        leaves = tree_leaves((proxy_args, proxy_kwargs))
+        # The function is given a loop symbol, a bool of one or a tile: it can
+        # convert a comparison of the symbol, one it is handed or one it makes.
+        given_loop_symbol = any(
+            _names_loop_symbol(leaf) or isinstance(leaf, Tile) for leaf in leaves
+        )
+        # ... or a symbolic number or bool: it can ask a ``==`` of it that
+        # sympy decides.
+        given_symbol = given_loop_symbol or any(
+            isinstance(leaf, (torch.SymBool, torch.SymInt, torch.SymFloat))
+            for leaf in leaves
+        )
+        if self.value is float and any(map(_compares_loop_symbol, leaves)):
+            # ``float()`` of a SymBool is torch's TypeError; raise the error
+            # of the other conversions.
+            _refuse_conversion_of_loop_symbol_bool("float()")
         if self.value in (builtins.min, builtins.max) and not proxy_kwargs:
             values = proxy_args
             if len(values) == 1 and isinstance(values[0], (list, tuple)):
@@ -2216,10 +2451,21 @@ class CallableType(LiteralType):
                         ),
                     )
                     if origin.is_host()
-                    else device_assertion_context(self.value, proxy_args, proxy_kwargs)
+                    else device_assertion_context(self.value, proxy_args, proxy_kwargs),
+                    _loop_symbol_bool_conversions_refused(f"{self.name}()")
+                    if given_loop_symbol
+                    else contextlib.nullcontext(),
+                    _decided_bool_comparisons_refused(f"{self.name}()")
+                    if given_symbol
+                    else contextlib.nullcontext(),
                 ):
-                    result = _CheckForIndexCalls.retry_call(
-                        self.value, proxy_args, proxy_kwargs
+                    result = _called_on_proxies(
+                        self.value,
+                        proxy_args,
+                        proxy_kwargs,
+                        origin,
+                        self._name_in_torch,
+                        _host_tensors(args, kwargs) if origin.is_device() else (),
                     )
                 if origin.is_host():
                     env.propagate_runtime_tensor_layout(
@@ -3657,7 +3903,131 @@ def _symbool_operand_guards(
     return contextlib.nullcontext()
 
 
+def _compares_loop_symbol(value: object) -> bool:
+    """Whether ``value`` is a symbolic bool whose expression names a symbol
+    that a device loop makes: a grid index, or a tile's begin, end, id or
+    count.
+
+    Such a symbol is unbacked, and its hint is a placeholder: no index, no
+    position and no count of any loop.  A Python conversion of the bool
+    evaluates it at that hint while the kernel is traced, and the kernel
+    then computes with the result in every tile: ``int(bool)``, which torch
+    also takes where a SymBool stands in ``+``, ``-`` or ``*``, and
+    ``bool()``, which ``any``, ``all``, ``in`` and an ``if`` in a called
+    function take."""
+    return isinstance(value, torch.SymBool) and _names_loop_symbol(value)
+
+
+def _names_loop_symbol(value: object) -> bool:
+    """Whether ``value`` is a symbolic number or bool of the kernel being
+    compiled whose expression names a loop symbol."""
+    if (
+        not isinstance(value, (torch.SymBool, torch.SymInt, torch.SymFloat))
+        or not CompileEnvironment.has_current()
+    ):
+        return False
+    if (
+        getattr(value.node, "shape_env", None)
+        is not CompileEnvironment.current().shape_env
+    ):
+        # A value of another trace: its symbols may have the names of this
+        # kernel's.  (A node of another kind has no shape environment.)
+        return False
+    try:
+        origins = HostFunction.current().expr_to_origin
+    except NoCurrentFunction:
+        return False
+    return any(
+        (info := origins.get(symbol)) is not None
+        and isinstance(info.origin, GridOrigin)
+        for symbol in value._sympy_().free_symbols
+    )
+
+
+def _refuse_conversion_of_loop_symbol_bool(what: str) -> NoReturn:
+    raise exc.TypeInferenceError(
+        f"{what} not supported on a bool that compares a loop symbol (a grid "
+        "index, or a tile's begin, end, id or count) in device code: Python "
+        "takes the bool as a number or a truth value while the kernel is "
+        "traced, at a placeholder for the symbol and not at each tile's "
+        "value. Select between the two results with an `if` on the "
+        "comparison, or use the comparison beside a tensor of the tile "
+        "(`x[tile] * (tile.begin == 0)`)"
+    )
+
+
+def _refuse_number_of_loop_symbol(what: str) -> NoReturn:
+    raise exc.TypeInferenceError(
+        f"{what} not supported on a number computed from a loop symbol (a "
+        "grid index, or a tile's begin, end, id or count) in device code "
+        "where Python takes its value: that runs while the kernel is traced, "
+        "at a placeholder for the symbol and not at each tile's value. "
+        "Compute with the symbolic number itself (`x[tile] + tile.begin`, "
+        "`x[tile] + tile.begin * 1.5`), which the kernel evaluates in each "
+        "tile"
+    )
+
+
+@contextlib.contextmanager
+def _loop_symbol_bool_conversions_refused(what: str) -> Iterator[None]:
+    """Refuse Python's ``int()`` and ``bool()`` of a bool that compares a
+    loop symbol while a function the kernel calls runs on proxies, or a
+    membership test or a ``==`` of two sequences, whichever way they are
+    reached (``sum``, ``torch.sym_int``, ``operator.add``, ``any``, an ``if``
+    in a helper, also on a comparison the function makes itself from the
+    symbol).  A tensor operation does not convert through these two
+    methods: it is traced and keeps the symbol.  A conversion that torch
+    makes outside Python (a guard inside an operator's implementation) is
+    not seen here.
+
+    The loop symbol itself, and a number computed from it, is refused the
+    same way where Python takes its value: ``int()`` of the symbolic int
+    (``int(tile.begin)``, ``int(tile.end - tile.begin)``), which also
+    answers ``int()`` of a symbolic float (``int(tile.begin * 1.5)``: torch
+    truncates the float and asks the int), and ``float()`` and ``bool()`` of
+    the symbolic float (``float(tile.begin / 2)``, ``math.sqrt`` of one).
+    ``int()`` of a grid index replaces the index by its placeholder in the
+    whole kernel, loads and stores included.  What keeps the number
+    symbolic is not refused (``round()``, ``torch.sym_int``, ``math.floor``,
+    ``math.ceil``, ``math.trunc``, ``min`` and ``max`` with a number).
+
+    The methods of ``torch.SymBool``, ``torch.SymInt`` and ``torch.SymFloat``
+    are replaced for the duration of the call only, and restored when it
+    returns or raises; every other symbolic value goes to torch's own
+    method.  The replacements leave no frame in the provenance of a guard
+    that the method records (``symbolic_method_checks``): a helper's test
+    of a tunable is still read as the kernel's own."""
+
+    def of_bool(value: torch.SymBool) -> None:
+        if _compares_loop_symbol(value):
+            _refuse_conversion_of_loop_symbol_bool(what)
+
+    def of_number(value: torch.SymInt | torch.SymFloat) -> None:
+        if _names_loop_symbol(value):
+            _refuse_number_of_loop_symbol(what)
+
+    bool_int = checked_first(torch.SymBool.__int__, of_bool)
+    bool_bool = checked_first(torch.SymBool.__bool__, of_bool)
+    int_int = checked_first(torch.SymInt.__int__, of_number)
+    float_float = checked_first(torch.SymFloat.__float__, of_number)
+    float_bool = checked_first(torch.SymFloat.__bool__, of_number)
+    with (
+        patch.object(torch.SymBool, "__int__", bool_int),
+        patch.object(torch.SymBool, "__bool__", bool_bool),
+        patch.object(torch.SymInt, "__int__", int_int),
+        patch.object(torch.SymFloat, "__float__", float_float),
+        patch.object(torch.SymFloat, "__bool__", float_bool),
+    ):
+        yield
+
+
 def _eval_binary_impl(op: ast.operator, left: object, right: object) -> object:
+    if isinstance(op, (ast.Add, ast.Sub, ast.Mult)):
+        # torch promotes a SymBool in these three with ``int(bool)``.  Beside
+        # a tensor the op is traced and keeps the symbol.
+        for value, other in ((left, right), (right, left)):
+            if not isinstance(other, torch.Tensor) and _compares_loop_symbol(value):
+                _refuse_conversion_of_loop_symbol_bool(type(op).__name__)
     with _symbool_operand_guards(left, right):
         return _eval_binary_op(op, left, right)
 
@@ -3705,8 +4075,79 @@ def _eval_binary_op(op: ast.operator, left: object, right: object) -> object:
     raise AssertionError(f"{type(op).__name__} unknown binary op")
 
 
-def _eval_compare(op: ast.cmpop, left: object, right: object) -> object:
-    result = _eval_compare_impl(op, left, right)
+_PLAIN_VALUES = (int, float, bool, str, type(None))
+
+
+def _item_pairs(left: object, right: object) -> list[tuple[object, object]] | None:
+    """The pairs whose ``==`` Python may ask to decide ``left == right``, or
+    None when the two are unequal whatever a symbol's value.
+
+    Two tuples, or two lists, are compared item by item, nested ones
+    included.  One object equals itself without being asked, and so do two
+    equal plain Python values: such a pair is left out.  Two plain values
+    that differ, a tuple beside a list, two sequences of other lengths and a
+    sequence beside a number are unequal, and the sequences that hold them
+    with them, whichever pair Python reaches first."""
+    if left is right:
+        return []
+    sequences = [isinstance(value, (tuple, list)) for value in (left, right)]
+    if all(sequences):
+        assert isinstance(left, (tuple, list)) and isinstance(right, (tuple, list))
+        if isinstance(left, tuple) is not isinstance(right, tuple) or (
+            len(left) != len(right)
+        ):
+            return None
+        pairs = []
+        for items in zip(left, right, strict=True):
+            inner = _item_pairs(*items)
+            if inner is None:
+                return None
+            pairs += inner
+        return pairs
+    numbers = (*_PLAIN_VALUES, torch.SymInt, torch.SymFloat, torch.SymBool)
+    if any(sequences):
+        other = right if sequences[0] else left
+        return None if isinstance(other, numbers) else [(left, right)]
+    if type(left) in _PLAIN_VALUES and type(right) in _PLAIN_VALUES:
+        return [] if left == right else None
+    return [(left, right)]
+
+
+def _compared_items(left: object, right: object) -> list[tuple[object, object]]:
+    """The pairs of items whose ``==`` Python asks for ``left == right`` of
+    two sequences and whose answer can change the result (``_item_pairs``);
+    none for operands that are no two sequences."""
+    if isinstance(left, (tuple, list)) and isinstance(right, (tuple, list)):
+        return _item_pairs(left, right) or []
+    return []
+
+
+def _sequences_unequal_whatever_a_symbol_is(left: object, right: object) -> bool:
+    """Whether ``left`` and ``right`` are two sequences that a pair of plain
+    values, or their shapes, make unequal (``_item_pairs``).
+
+    Python still asks ``==`` of the pairs ahead of the deciding one and
+    takes ``bool()`` of each answer where the kernel is traced:
+    ``(tile.begin, 2) == (8192, 1)`` asks ``tile.begin == 8192`` at the loop
+    symbol's placeholder, the answer there is true, and the shape
+    environment then takes the symbol for 8192 wherever the kernel names it
+    afterwards.  The comparison's answer needs none of those: the caller
+    returns it without asking."""
+    return (
+        isinstance(left, (tuple, list))
+        and isinstance(right, (tuple, list))
+        and _item_pairs(left, right) is None
+    )
+
+
+def _eval_compare(
+    op: ast.cmpop, left: object, right: object, *, device: bool = False
+) -> object:
+    """Evaluate a comparison on its operands' values.  ``device`` says that
+    the comparison stands in device code, where it becomes generated code:
+    there a comparison of a symbolic bool that sympy would decide is
+    refused (``_device_bool_comparison``)."""
+    result = _eval_compare_impl(op, left, right, device=device)
     if CompileEnvironment.has_current() and isinstance(
         op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
     ):
@@ -3716,8 +4157,263 @@ def _eval_compare(op: ast.cmpop, left: object, right: object) -> object:
     return result
 
 
-def _eval_compare_impl(op: ast.cmpop, left: object, right: object) -> object:
-    with _symbool_operand_guards(left, right):
+def _sympy_decides_bool_comparison(op: ast.cmpop, left: object, right: object) -> bool:
+    """Whether sympy gives ``left == right`` (or ``!=``) one answer for every
+    value of a symbolic bool among the two: its ``Eq`` of a relation and an
+    integer is false.  The other side is the int 0 or 1, or a symbolic int
+    that is an expression; with a plain symbol sympy keeps the comparison,
+    and with any other integer the answer is Python's as well."""
+    operands = (left, right)
+    return (
+        isinstance(op, (ast.Eq, ast.NotEq))
+        and any(isinstance(value, torch.SymBool) for value in operands)
+        and any(
+            (type(value) is int and value in (0, 1))
+            or (isinstance(value, torch.SymInt) and not value._sympy_().is_Symbol)
+            for value in operands
+        )
+    )
+
+
+def _python_bool_beside_symbolic_int(
+    op: ast.cmpop, left: object, right: object
+) -> bool:
+    """Whether a Python bool is compared with a symbolic int
+    (``(x.size(0) > 8) == n - 8`` with static shapes).  sympy's ``Eq`` of the
+    two is false, and it has no order for them."""
+    operands = (left, right)
+    return (
+        isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE))
+        and any(isinstance(value, bool) for value in operands)
+        and any(isinstance(value, torch.SymInt) for value in operands)
+    )
+
+
+def _item_equality_sympy_decides(left: object, right: object) -> bool:
+    """Whether Python's ``left == right`` asks an ``==`` whose answer sympy
+    gives without the values: of a symbolic bool beside 0, 1 or an integer
+    expression (``_sympy_decides_bool_comparison``), or of a Python bool
+    beside a symbolic int (``_python_bool_beside_symbolic_int``).  It is
+    asked of the two themselves, or of the items of two sequences that
+    Python compares item by item (``_item_pairs``: none where another pair
+    makes the sequences unequal anyway)."""
+    equal = ast.Eq()
+    return any(
+        _sympy_decides_bool_comparison(equal, *pair)
+        or _python_bool_beside_symbolic_int(equal, *pair)
+        for pair in _item_pairs(left, right) or ()
+    )
+
+
+@contextlib.contextmanager
+def _decided_bool_comparisons_refused(what: str) -> Iterator[None]:
+    """Refuse, while a function that the kernel calls runs on proxies, the
+    ``==`` and ``!=`` whose answer sympy gives without the values
+    (``_item_equality_sympy_decides``), whoever asks them: ``operator.eq(b,
+    1)``, a helper's ``value == 1`` or its ``if value != 1``, its ``==`` of
+    two tuples.  The comparison of the kernel's own code is refused where it
+    is evaluated (``_device_bool_comparison``); this one is torch's method
+    of the symbolic bool or int.
+
+    A host statement is refused it as well.  Its own comparison is Python's
+    when the kernel is called (``_eval_compare_impl``), but a function that
+    it calls has run in the trace, and a device loop that reads the result
+    would get sympy's answer as a constant.
+
+    The four methods are replaced for the duration of the call only, and
+    restored when it returns or raises.  The replacements leave no frame in
+    the provenance of a guard (``checked_first``)."""
+
+    def decided(left: object, right: object) -> None:
+        if _item_equality_sympy_decides(left, right):
+            raise exc.TypeInferenceError(
+                f"{what} is not supported in a kernel where it asks `==` or "
+                "`!=` of a symbolic bool and 0, 1 or an integer expression, "
+                "or of a bool and a symbolic int: the answer would be taken "
+                "while the kernel is traced, the same for every value of "
+                "the bool. Compare the bool with `True` or `False`, which "
+                "the kernel computes, or make the comparison in a host "
+                "statement of the kernel itself, which Python evaluates when "
+                "the kernel is called"
+            )
+
+    def replaced(
+        symbolic: type, name: str, method: Callable[..., object]
+    ) -> contextlib.AbstractContextManager[object]:
+        return patch.object(symbolic, name, checked_first(method, decided))
+
+    with (
+        replaced(torch.SymBool, "__eq__", torch.SymBool.__eq__),
+        replaced(torch.SymBool, "__ne__", torch.SymBool.__ne__),
+        replaced(torch.SymInt, "__eq__", torch.SymInt.__eq__),
+        replaced(torch.SymInt, "__ne__", torch.SymInt.__ne__),
+    ):
+        yield
+
+
+def _refuse_bool_membership_sympy_decides(
+    op: ast.cmpop, left: object, right: object
+) -> None:
+    """Refuse ``b in (0, 1)`` in device code.  Python's membership test asks
+    ``==`` of the left operand and each member in turn, and for a symbolic
+    bool beside 0, 1 or an integer expression that is the comparison that
+    sympy decides: the test would be ``False`` for every value of the bool.
+
+    A test with a member that is sure to match is not refused: the left
+    operand itself (Python asks identity first), or a plain Python value
+    equal to a plain left operand (``0 in (False, b)``), or a sequence of
+    such items beside a sequence.  Such a member makes the test true
+    whatever the decided comparisons say, as it is in Python.  No symbolic
+    comparison is evaluated to find one.
+
+    Where the operand and a member are sequences, the ``==`` is asked of
+    their items (``(b, 1) in ((1, 1),)``), and a Python bool beside a
+    symbolic int is the same question (``_item_equality_sympy_decides``)."""
+    if not isinstance(op, (ast.In, ast.NotIn)) or not isinstance(right, (tuple, list)):
+        return
+    if any(_item_pairs(left, member) == [] for member in right):
+        return
+    if any(_item_equality_sympy_decides(left, member) for member in right):
+        raise exc.TypeInferenceError(
+            f"`{'in' if isinstance(op, ast.In) else 'not in'}` is not "
+            "supported in device code where it compares a symbolic bool "
+            "with 0, 1 or an integer expression (`b in (0, 1)`), or a bool "
+            "with a symbolic int, also as items of two sequences "
+            "(`(b, 1) in ((1, 1),)`): the answer of that `==` would be taken "
+            "while the kernel is traced, the same for every value of the "
+            "bool. Compare the bool with `True` or `False` by `==` or `!=`, "
+            "which the kernel computes"
+        )
+
+
+def _device_bool_comparison(
+    op: ast.cmpop, left: object, right: object
+) -> tuple[object, object]:
+    """The operands of a comparison in device code, or a refusal of it.
+
+    Python compares a bool with a number as 0 or 1 (``True == 1``), and two
+    bools are one object exactly when they are equal.  The comparison of a
+    symbolic bool goes to sympy, whose ``Eq`` of a relation and an integer is
+    false, and ``is`` compares two Python objects: ``b == 1`` and
+    ``b is True`` are ``False`` whatever ``b`` is, and the generated code
+    would hold that constant.  These are refused:
+
+    - ``==`` and ``!=`` of a symbolic bool with the int 0 or 1, or with a
+      symbolic int that is an expression (``n - 8``);
+    - ``is`` and ``is not`` of a symbolic bool with a bool or with another
+      symbolic bool.  One object compared with itself is itself, for Python
+      and for sympy, and is left alone.
+    - ``==`` and ``!=`` of two sequences where Python asks the first of
+      these, or the ``==`` of a Python bool and a symbolic int, of two of
+      their items (``_item_equality_sympy_decides``).  A function that the
+      kernel calls is refused the same question
+      (``_decided_bool_comparisons_refused``).
+
+    They are not computed from the bool's value instead (``b == 1`` as
+    ``b == True``): where the bool compares a float that value is wrong for
+    a NaN, and no check of the value can tell (KNOWN_GAPS.md,
+    ``symbolic-bool-value-takes-float-comparisons-as-complementary``).  What
+    the errors name is computed as it was: ``==`` and ``!=`` with a bool or
+    with another symbolic bool, and with a plain symbol (an int argument),
+    for which sympy keeps the comparison.
+
+    A Python bool beside a symbolic int (a comparison of a static size)
+    meets the same ``Eq``, and an order of the two raises.  No symbolic bool
+    is in it: the int 0 or 1 takes the bool's place.
+
+    A host statement needs none of this: Python evaluates its comparison
+    when the kernel is called (``_eval_compare_impl``).
+    """
+    if _python_bool_beside_symbolic_int(op, left, right):
+        return (
+            int(left) if isinstance(left, bool) else left,
+            int(right) if isinstance(right, bool) else right,
+        )
+    operands = (left, right)
+    if (
+        isinstance(op, (ast.Eq, ast.NotEq))
+        and all(isinstance(value, (tuple, list)) for value in operands)
+        and _item_equality_sympy_decides(left, right)
+    ):
+        raise exc.TypeInferenceError(
+            f"`{'==' if isinstance(op, ast.Eq) else '!='}` is not supported in "
+            "device code between two sequences where it compares a symbolic "
+            "bool with 0, 1 or an integer expression, or a bool with a "
+            "symbolic int (`(b, 1) == (1, 1)`): Python asks `==` of each "
+            "pair of items, and the answer of that one would be taken while "
+            "the kernel is traced, the same for every value of the bool. "
+            "Compare the items themselves (`b == True`), which the kernel "
+            "computes"
+        )
+    if left is right or not any(isinstance(value, torch.SymBool) for value in operands):
+        return left, right
+    if _sympy_decides_bool_comparison(op, left, right):
+        expression = any(isinstance(value, torch.SymInt) for value in operands)
+        raise exc.TypeInferenceError(
+            f"`{'==' if isinstance(op, ast.Eq) else '!='}` is not supported in "
+            "device code between a symbolic bool and "
+            + ("an integer expression (`n - 8`)" if expression else "0 or 1")
+            + ": its answer would be taken while the kernel is traced, the same "
+            "for every value of the bool. "
+            + (
+                "Compare the bool with an int argument or a size itself (`m`), "
+                "which the kernel computes"
+                if expression
+                else "Compare the bool with `True` or `False` by `==` or `!=`, "
+                "which the kernel computes (for the negation of a float's "
+                "comparison write `(a > 5.0) == False`: `not (a > 5.0)` is "
+                "wrong for a NaN)"
+            )
+        )
+    if isinstance(op, (ast.Is, ast.IsNot)) and all(
+        isinstance(value, (bool, torch.SymBool)) for value in operands
+    ):
+        raise exc.TypeInferenceError(
+            f"`{'is' if isinstance(op, ast.Is) else 'is not'}` is not supported "
+            "in device code between a symbolic bool and a bool: it compares two "
+            "Python objects while the kernel is traced, the same answer for "
+            "every value of the bool. Compare the two with `==` or `!=`, which "
+            "the kernel computes (for the negation of a float's comparison "
+            "write `(a > 5.0) == False`: `not (a > 5.0)` is wrong for a NaN)"
+        )
+    return left, right
+
+
+def _eval_compare_impl(
+    op: ast.cmpop, left: object, right: object, *, device: bool = False
+) -> object:
+    if isinstance(op, (ast.Eq, ast.NotEq)) and _sequences_unequal_whatever_a_symbol_is(
+        left, right
+    ):
+        return isinstance(op, ast.NotEq)
+    if device:
+        _refuse_bool_membership_sympy_decides(op, left, right)
+        left, right = _device_bool_comparison(op, left, right)
+    elif _sympy_decides_bool_comparison(
+        op, left, right
+    ) or _python_bool_beside_symbolic_int(op, left, right):
+        # A host statement: Python evaluates the comparison when the kernel
+        # is called.  It has no value in the trace, so type propagation gives
+        # it a fresh bool, and a device loop that reads it gets the computed
+        # value and not sympy's constant.
+        return NotImplemented
+    if isinstance(op, (ast.In, ast.NotIn)):
+        converted = tree_leaves((left, right))
+    elif isinstance(op, (ast.Eq, ast.NotEq)):
+        # Of two sequences: the items whose ``==`` decides the answer.
+        converted = tree_leaves(_compared_items(left, right))
+    else:
+        converted = []
+    if any(map(_names_loop_symbol, converted)):
+        # Python's membership test takes ``bool()`` of each ``==`` it makes:
+        # of a loop symbol and an element (``tile.begin in (0, 4)``), or of a
+        # bool of one, and so does its ``==`` of two sequences, of each pair
+        # of items (``(tile.begin, 1) == (0, 1)``).  A test that converts
+        # none is not refused (a key of a dict whose value is such a bool).
+        refused = _loop_symbol_bool_conversions_refused(type(op).__name__)
+    else:
+        refused = contextlib.nullcontext()
+    with _symbool_operand_guards(left, right), refused:
         return _eval_compare_op(op, left, right)
 
 

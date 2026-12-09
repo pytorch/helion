@@ -87,6 +87,7 @@ from .matmul_utils import cute_synthetic_lane_k_extent
 from .matmul_utils import emit_cute_serial_mm_from_load_views
 from .matmul_utils import emit_cute_serial_scalar_mm_from_loads
 from .matmul_utils import emit_cute_synthetic_lane_fold_mm
+from .memory_ops import _cute_constant_along_needs
 from .memory_ops import is_raw_e4m3fn_load_value
 from .state import cute_codegen_state
 from .synthetic_axes import allocate_arange_coord
@@ -926,6 +927,108 @@ def _cute_compacted_tile_begin_lane_expr(
     return _wrap_iota_coord_expr(ctx, expr, start, step, dtype)
 
 
+def _cute_ranges_along(node: Node, dim: int) -> set[Node]:
+    """The ``hl.arange`` nodes that the index tensor ``node`` provably varies
+    with along its dim ``dim``.
+
+    This is the walk of ``_cute_constant_along`` over (value, dim) pairs
+    (``_cute_constant_along_needs``: a reshape that keeps the dims, an
+    ``expand``, a subscript of slices, a pointwise op, whose operands line up
+    from the right), which here collects the ranges it ends at.  A dim that
+    provably holds one element has no range (a range of one element among
+    them: it holds its start on every thread and takes no coordinate), and
+    neither has a value that no rule sees through (a load, a host tensor).
+    """
+    ranges: set[Node] = set()
+    pending: list[tuple[object, int]] = [(node, dim)]
+    seen: set[tuple[Node, int]] = set()
+    while pending:
+        value, value_dim = pending.pop()
+        if not isinstance(value, Node) or (value, value_dim) in seen:
+            continue
+        seen.add((value, value_dim))
+        needs = _cute_constant_along_needs(value, value_dim)
+        if needs == []:
+            continue
+        if value.target is torch.ops.prims.iota.default:
+            ranges.add(value)
+        else:
+            pending.extend(needs or ())
+    return ranges
+
+
+def _cute_refuse_ranges_of_one_broadcast_dim(source_node: Node) -> None:
+    """Refuse the free range ``source_node`` where a load or store broadcasts
+    its index tensor together with one made of another ``hl.arange``, and
+    both vary along one dim of the broadcast shape with their ranges:
+    ``x[tile, a, b, c]`` with ``a`` of two dims reads element ``j`` of the
+    last dim at ``b[j]`` and ``c[j]``.
+
+    The two ranges would have to run on one thread coordinate.  Two ranges
+    that index one load or store never do: where their keys are the same,
+    the claim check of ``_cute_free_arange_axis_expr`` refuses the second,
+    and otherwise each has a coordinate of its own (a thread axis, or the one
+    an earlier lowering gave the other).  A thread ``(j1, j2)`` would hold
+    ``x[.., b[j1], c[j2]]``, and whatever reads the value would read other
+    elements than the access names.
+
+    A partner is an entry that the other range reaches as an index of this
+    access (``cute_free_arange_memory_index_positions``: through the ops a
+    range's coordinate is followed through) and that varies with it along
+    the dim (``_cute_ranges_along``).  An index tensor that holds one element
+    along the dim, or varies along it with this range alone (``rows +
+    offsets[cols]`` beside ``cols``), is none.  Neither is one that another
+    range reaches only through a value (``offsets[hl.arange(4)]``,
+    ``torch.abs``): that range is placed by its own uses, on this range's
+    axis or on another, which this access does not show (KNOWN_GAPS.md,
+    cute-free-ranges-met-through-a-value-on-two-thread-axes).
+    """
+    env = CompileEnvironment.current()
+    for access, position in cute_free_arange_memory_index_positions(source_node):
+        entries = access.args[1]
+        assert isinstance(entries, (list, tuple))
+        values = [
+            entry.meta.get("val") if isinstance(entry, Node) else entry
+            for entry in entries
+        ]
+        tensors = [
+            entry
+            for entry in entries
+            if isinstance(entry, Node)
+            and isinstance(entry.meta.get("val"), torch.Tensor)
+        ]
+        if len(tensors) < 2 or not env.should_broadcast_tensor_indexers(values):
+            continue
+        mine = entries[position]
+        for sized_by in env.tensor_indexer_broadcast_sources(
+            [entry.meta["val"] for entry in tensors]
+        ):
+            along = [
+                (tensors[which], _cute_ranges_along(tensors[which], dim))
+                for which, dim in sized_by
+            ]
+            if not any(
+                entry is mine and source_node in ranges for entry, ranges in along
+            ):
+                continue
+            for entry, ranges in along:
+                if entry is mine:
+                    continue
+                for other in ranges - {source_node}:
+                    if any(
+                        user is access and entries[at] is entry
+                        for user, at in cute_free_arange_memory_index_positions(other)
+                    ):
+                        raise exc.BackendUnsupported(
+                            "cute",
+                            "two hl.arange() index tensors of one load/store "
+                            "run along one dim of the shape they broadcast to "
+                            "on different thread coordinates; the SIMT "
+                            "lowering has no one coordinate for both (index "
+                            "the dim through one range)",
+                        )
+
+
 def _cute_free_arange_axis_expr(
     cg: GenerateAST,
     source_node: Node,
@@ -945,6 +1048,7 @@ def _cute_free_arange_axis_expr(
         return None
     if not cute_iota_is_free_memory_index(source_node, cg):
         return None
+    _cute_refuse_ranges_of_one_broadcast_dim(source_node)
     # The synthetic axis is keyed by the arange dim's positional lane class
     # (``FreeArangeLanes``): the dims that meet in the kernel's values share
     # one axis whatever their start and step, so a value loaded on a lane is

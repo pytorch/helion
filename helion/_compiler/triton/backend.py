@@ -155,6 +155,10 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def refuses_paired_index_lanes_per_config(self) -> bool:
+        return True
+
+    @property
     def native_nested_tile_bounds(self) -> bool:
         # All three front ends use the same native nested range induction.
         return True
@@ -523,6 +527,10 @@ class TritonBackend(Backend):
 
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
         return f"tl.cast({expr_str}, {dtype_str})"
+
+    @property
+    def integer_quotient_truncates(self) -> bool:
+        return True
 
     @property
     def rounds_floats_as_floats(self) -> bool:

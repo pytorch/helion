@@ -1448,7 +1448,62 @@ class TestPallasVmemScalarLoad(TestCase):
         code, result = code_and_output(column_load, (source.to(DEVICE),))
         self.assertIn("pltpu.roll", code)
         self.assertIn("jnp.pad", code)
+        # a coordinate of a loop from 0 is never negative: the roll alone
+        self.assertNotIn("% 65", code)
         torch.testing.assert_close(result, source.T.float().to(DEVICE))
+
+        # An int argument may be negative, and then counts from the end of
+        # its dim of 65, not of the 128 lanes that the dim is padded to.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def column_from_the_end(x: torch.Tensor, i: int) -> torch.Tensor:
+            rows, cols = x.shape
+            out = torch.empty(rows, dtype=torch.float32, device=x.device)
+            for tile in hl.tile(rows):
+                out[tile] = x[tile, i].to(torch.float32)
+            return out
+
+        for index in (-1, -65, 64):
+            code, result = code_and_output(
+                column_from_the_end, (source.to(DEVICE), index)
+            )
+            self.assertIn("-(i % 65) % 128", code)
+            torch.testing.assert_close(result, source[:, index].float().to(DEVICE))
+
+    def test_a_zero_dim_index_tensor_keeps_the_roll_alone(self) -> None:
+        """The element of a 0-d index tensor, one that the host holds or one
+        that the body loads, is an index tensor's element and no integer of
+        the program: the roll does not count it from the end of its dim."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def column_at_a_host_tensor(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            rows, cols = x.shape
+            out = torch.empty(rows, dtype=torch.float32, device=x.device)
+            for tile in hl.tile(rows):
+                out[tile] = x[tile, s].to(torch.float32)
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def column_at_a_loaded_element(
+            x: torch.Tensor, idx: torch.Tensor
+        ) -> torch.Tensor:
+            rows, cols = x.shape
+            out = torch.empty(rows, dtype=torch.float32, device=x.device)
+            for tile in hl.tile(rows):
+                col = idx[0]
+                out[tile] = x[tile, col].to(torch.float32)
+            return out
+
+        source = (torch.arange(17 * 65) % 53).reshape(17, 65).to(torch.float32)
+        for kernel, index in (
+            (column_at_a_host_tensor, torch.tensor(64, dtype=torch.int32)),
+            (column_at_a_loaded_element, torch.tensor([64], dtype=torch.int32)),
+        ):
+            code, result = code_and_output(
+                kernel, (source.to(DEVICE), index.to(DEVICE))
+            )
+            self.assertIn("pltpu.roll", code)
+            self.assertNotIn("% 65", code)
+            torch.testing.assert_close(result, source[:, 64].to(DEVICE))
 
     def test_runtime_lane_index_rank_one(self) -> None:
         @helion.kernel(backend="pallas", static_shapes=True)

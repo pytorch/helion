@@ -3078,6 +3078,98 @@ def _stash_dtype_for_value(
     return "cutlass.Float32"
 
 
+# Calls whose result is a register fragment, a tensor or a buffer of the DSL.
+_TENSOR_CONSTRUCTORS = frozenset(
+    {
+        "cute.make_rmem_tensor",
+        "cute.make_fragment",
+        "cute.make_fragment_like",
+        "cute.make_tensor",
+        "cute.arch.alloc_smem",
+    }
+)
+# Methods whose result is one: ``tiled_mma.make_fragment_C(...)``,
+# ``thr_mma.partition_A(...)``.
+_TENSOR_METHOD_PREFIXES = ("make_fragment", "partition_")
+# What a scalar of the DSL has itself (``value.to(cutlass.Float64)``).
+_SCALAR_ATTRIBUTES = frozenset({"bitcast", "dtype", "ir_value", "to", "value"})
+_SEQUENCE_DISPLAYS = (
+    ast.Tuple,
+    ast.List,
+    ast.Set,
+    ast.Dict,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _non_scalar_lane_value(name: str, body: Sequence[ast.AST]) -> str | None:
+    """What the lane body shows ``name`` to be when it is not one scalar.
+
+    A lane stash is one register slot per lane (``stash[lane] = name``): it
+    holds a scalar of the DSL and nothing else.  A fragment, a tensor, an
+    object or a Python sequence written to the slot is the DSL's ``ValueError:
+    unsupported data type`` once the kernel is compiled for a device.  The
+    body gives such a value away where it binds the name (a tensor
+    constructor, a display), where it uses the name as a container (a
+    subscript, an iteration, an unpacking, an attribute other than a
+    scalar's own conversions) and where it hands the name to a call that
+    takes tensors (``cute.gemm``, ``cute.size``).  Returns ``None`` for a
+    name without any of these signs: a value of another kind that the body
+    only passes on whole is not seen.
+    """
+
+    def is_name(node: ast.AST) -> bool:
+        return isinstance(node, ast.Name) and node.id == name
+
+    accumulator = tensor = sequence = indexed = attribute = False
+    for node in itertools.chain.from_iterable(ast.walk(stmt) for stmt in body):
+        if isinstance(node, ast.Call):
+            callee = call_path_str(node.func)
+            if callee == "cute.gemm" and len(node.args) >= 2:
+                # ``cute.gemm(mma, accumulator, a, b, accumulator)``
+                accumulator |= is_name(node.args[1]) or is_name(node.args[-1])
+                tensor |= any(is_name(arg) for arg in node.args[1:])
+            elif callee == "cute.size":
+                tensor |= any(is_name(arg) for arg in node.args)
+        elif isinstance(node, ast.Assign):
+            value = node.value
+            if any(is_name(target) for target in node.targets):
+                if isinstance(value, _SEQUENCE_DISPLAYS):
+                    sequence = True
+                elif isinstance(value, ast.Call):
+                    callee = call_path_str(value.func)
+                    method = (
+                        value.func.attr if isinstance(value.func, ast.Attribute) else ""
+                    )
+                    tensor |= callee in _TENSOR_CONSTRUCTORS or method.startswith(
+                        _TENSOR_METHOD_PREFIXES
+                    )
+            elif is_name(value) and any(
+                isinstance(target, (ast.Tuple, ast.List)) for target in node.targets
+            ):
+                sequence = True
+        elif isinstance(node, ast.Subscript):
+            indexed |= is_name(node.value)
+        elif isinstance(node, ast.Attribute):
+            attribute |= is_name(node.value) and node.attr not in _SCALAR_ATTRIBUTES
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            sequence |= is_name(node.iter)
+    if accumulator:
+        return "the accumulator fragment of a matrix product"
+    if tensor:
+        return "a tensor or a register fragment"
+    if sequence:
+        return "a Python sequence"
+    if indexed:
+        return "a container (the loop indexes it)"
+    if attribute:
+        return "an object (the loop reads its attributes)"
+    return None
+
+
 def _strip_ssa_suffix(name: str) -> str:
     """Strip Helion's SSA / loop-carry suffixes from a variable name.
 
@@ -3397,6 +3489,26 @@ def _split_lane_loop_with_register_stash(
     for s in recompute_kept:
         if _contains_unduplicatable_op(s):
             return None
+
+    # The stash is decided: every gate that hands the loop to another path has
+    # passed.  Each stashed value takes one register slot per lane, so it has
+    # to be one scalar.  The fragment of a universal MMA is not: the K loop
+    # writes it and the tail copies it to shared memory, so it is a live-out
+    # value of the compute region like the accumulator's scalar.
+    for name in stash_names:
+        kind = _non_scalar_lane_value(name, body)
+        if kind is not None:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a reduction over the lanes of a tile follows an operation that "
+                "runs once per lane (a matrix product or a reduction across "
+                "threads), and splitting the lane loop between the two would "
+                f"keep {name!r} for every lane: {name!r} is {kind}, and a "
+                "per-lane register stash holds one scalar per lane. Set "
+                "num_threads so that the reduced dimension has one thread per "
+                "element, or store the result and reduce it in a second "
+                "hl.tile loop",
+            )
 
     # Allocate one register fragment per stashed value.
     uid = _next_lane_stash_uid()
