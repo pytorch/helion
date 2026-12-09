@@ -230,6 +230,7 @@ class Config(Mapping[str, object]):
         flatten_dot_stores: bool | None = None,
         reduction_fusion: bool | None = None,
         transposed_dot_loads: bool | None = None,
+        reduction_splits: list[int] | None = None,
         # For user-defined properties
         **kwargs: object,
     ) -> None:
@@ -1191,6 +1192,21 @@ class Config(Mapping[str, object]):
                 transposing the loaded tile, so it can be pipelined through
                 shared memory. Faster for some kernels and schedules, slower for
                 others, so it is autotuned. Defaults to False.
+            reduction_splits: ROCm Triton only. For a kernel whose one root
+                loop over one ``hl.tile`` stores a row reduction (a sum, amax
+                or amin of rows of loaded tiles, of a static length) straight
+                into a 1-D output, ``out[tile] = x[tile, :].sum(-1)``, the
+                number of programs per tile that split the reduced dim, a
+                power of two (no more than the row's elements): each reduces
+                one chunk of the row into a workspace in the reduction's
+                accumulator dtype, and the generated host code combines the
+                partials after the launch (one more launch, and one more
+                for each cast to the output's dtype). That host step adds
+                about 5.5 us of host time per call on an MI350 host, which
+                graphs hide but eager calls pay, so a split is faster for
+                few long rows. Other kernels ignore it. Defaults to 1 (no
+                split); autotuned for rows the kernel's loads read at least
+                2 MiB of, fewer than eight per compute unit.
             **kwargs: Additional user-defined configuration parameters.
         """
         self.config = {}
@@ -1282,6 +1298,7 @@ class Config(Mapping[str, object]):
             "flatten_dot_stores": flatten_dot_stores,
             "reduction_fusion": reduction_fusion,
             "transposed_dot_loads": transposed_dot_loads,
+            "reduction_splits": reduction_splits,
         }
         for key, value in core_props.items():
             if value is not None:
@@ -1503,6 +1520,10 @@ class Config(Mapping[str, object]):
     @property
     def transposed_dot_loads(self) -> bool:
         return cast("bool", self.config.get("transposed_dot_loads", False))
+
+    @property
+    def reduction_splits(self) -> list[int]:
+        return cast("list[int]", self.config.get("reduction_splits", []))
 
     @property
     def range_unroll_factors(self) -> list[int]:

@@ -244,6 +244,7 @@ _BASE_VALID_KEYS = """
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
     tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
     xcd_remap flatten_dot_stores
+    reduction_splits
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
@@ -456,6 +457,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_warp_spec_scheduler_warps tcgen05_warp_spec_store_warps
     tcgen05_worklist_program_subtiles transposed_dot_loads waves_per_eu
     xcd_remap flatten_dot_stores
+    reduction_splits
     cute_dot_fragment_mma cute_dot_ring_mma cute_dot_ring_split cute_dot_ring_stages cute_flash_gated_row_warps cute_pdl_spread cute_split_k_atomic_epilogue cute_split_k_partials tcgen05_epi_round_subtiles cute_privatize_atomics
     cross_loop_tmem_prefetch
     cross_loop_dsmem
@@ -800,8 +802,8 @@ _BASE_PALLAS_ACCEPTED = """
 # >= 9.0, ``cross_loop_pipeline``,
 # ``cross_loop_inband_protocol`` and ``prefetch_indexing`` are off on ROCm,
 # ``waves_per_eu`` / ``matrix_instr_nonkdim`` / ``xcd_remap`` /
-# ``transposed_dot_loads`` / ``flatten_dot_stores`` are AMD tunables accepted
-# only there, and the MTIA tunables only on MTIA.
+# ``transposed_dot_loads`` / ``flatten_dot_stores`` / ``reduction_splits`` are
+# AMD tunables accepted only there, and the MTIA tunables only on MTIA.
 _DEVICE_DECIDED_KEYS = frozenset(
     {
         "host_tensor_descriptors",
@@ -813,6 +815,7 @@ _DEVICE_DECIDED_KEYS = frozenset(
         "xcd_remap",
         "transposed_dot_loads",
         "flatten_dot_stores",
+        "reduction_splits",
         *get_mtia_tunable_fragments(),
     }
 )
