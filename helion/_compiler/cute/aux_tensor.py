@@ -40,6 +40,8 @@ from .cute_epilogue import _AuxiliaryTensorLoadExpr
 from .cute_epilogue import analyze_tcgen05_aux_only_store_chain
 from .cute_epilogue import analyze_tcgen05_unary_epilogue_chain
 from .cute_epilogue import aux_leaf_takes_promoted_f32_stage
+from .cute_epilogue import hoistable_rowvec_exclusive_leaves
+from .cute_epilogue import hoistable_rowvec_subexprs
 from .cute_epilogue import store_tile_index_nodes
 from .cute_epilogue import tcgen05_rowvec_aux_row
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
@@ -532,7 +534,7 @@ def tcgen05_promoted_rowvec_epilogue(
     rows the store lowering stages as FP32 (``memory_ops``
     ``rowvec_stage_promotes_to_f32``, i.e. the shared
     :func:`aux_leaf_takes_promoted_f32_stage`): one store value, one or more
-    N-broadcast 16-bit aux leaves consumed only by the FP32 root op, each wide
+    N-broadcast 16-bit aux leaves always read as FP32 by the chain, each wide
     enough for the cooperative stage copy, on a full-tile TMA-store epilogue
     into a row-major output.
 
@@ -672,9 +674,13 @@ def host_function_tcgen05_rowvec_aux_facts(
         return None
     output_itemsize: int | None = None
     rows: list[Tcgen05RowvecAuxRow] = []
+    hoisted_remaining_rows: list[Tcgen05RowvecAuxRow] = []
     output_count = 0
+    hoisted_rowvec_expr_count = 0
     exact_aux_itemsizes: tuple[int, ...] = ()
     ring_aux_itemsizes: tuple[int, ...] = ()
+    min_aux_operand_count: int | None = None
+    any_output_col_major = False
     for mma_node in _tcgen05_aux_detector_mma_nodes(graphs):
         # Every store that owns a C ring, the stores of epilogue inputs alone
         # the epilogue may adopt included: the structural facts run without the
@@ -687,7 +693,16 @@ def host_function_tcgen05_rowvec_aux_facts(
             continue
         output_count = max(output_count, len(analyzed_stores))
         matmul_itemsize = 0
+        seen_store_values: set[torch.fx.Node] = set()
+        matmul_aux_operand_count = 0
         for store_node, chain in analyzed_stores:
+            store_value = store_node.args[2]
+            if (
+                isinstance(store_value, torch.fx.Node)
+                and store_value not in seen_store_values
+            ):
+                seen_store_values.add(store_value)
+                matmul_aux_operand_count += len(chain.auxiliary_tensor_loads)
             output = _output_tensor_from_store_node(store_node)
             if output is None:
                 return None
@@ -707,6 +722,22 @@ def host_function_tcgen05_rowvec_aux_facts(
             )
             if sum(store_ring_itemsizes) > sum(ring_aux_itemsizes):
                 ring_aux_itemsizes = store_ring_itemsizes
+            output_is_col_major = (
+                output.ndim >= 2
+                and type(output.stride(-2)) is int
+                and type(output.stride(-1)) is int
+                and output.stride(-2) == 1
+                and output.stride(-1) != 1
+            )
+            any_output_col_major = any_output_col_major or output_is_col_major
+            hoist_eligible = len(analyzed_stores) == 1 and not output_is_col_major
+            hoisted_exprs = hoistable_rowvec_subexprs(chain) if hoist_eligible else ()
+            hoisted_exclusive = (
+                hoistable_rowvec_exclusive_leaves(chain, hoisted=hoisted_exprs)
+                if hoist_eligible
+                else frozenset()
+            )
+            hoisted_rowvec_expr_count += len(hoisted_exprs)
             for leaf in chain.auxiliary_tensor_loads:
                 if leaf.broadcast_axis != 1:
                     continue
@@ -715,12 +746,18 @@ def host_function_tcgen05_rowvec_aux_facts(
                 host_val = host_tensor.meta.get("val")
                 if not isinstance(host_val, torch.Tensor):
                     return None
-                rows.append(
-                    tcgen05_rowvec_aux_row(chain, leaf, host_val.dtype.itemsize)
-                )
+                row = tcgen05_rowvec_aux_row(chain, leaf, host_val.dtype.itemsize)
+                rows.append(row)
+                if leaf not in hoisted_exclusive:
+                    hoisted_remaining_rows.append(row)
         if output_itemsize not in (None, matmul_itemsize):
             return None
         output_itemsize = matmul_itemsize
+        min_aux_operand_count = (
+            matmul_aux_operand_count
+            if min_aux_operand_count is None
+            else min(min_aux_operand_count, matmul_aux_operand_count)
+        )
     if output_itemsize is None:
         return None
     return Tcgen05RowvecAuxFacts(
@@ -729,6 +766,10 @@ def host_function_tcgen05_rowvec_aux_facts(
         output_count=max(output_count, 1),
         exact_aux_itemsizes=exact_aux_itemsizes,
         ring_aux_itemsizes=ring_aux_itemsizes,
+        hoisted_rowvec_expr_count=hoisted_rowvec_expr_count,
+        hoisted_rowvec_remaining_rows=tuple(hoisted_remaining_rows),
+        multi_aux_operands=(min_aux_operand_count or 0) >= 2,
+        output_column_major=any_output_col_major,
     )
 
 

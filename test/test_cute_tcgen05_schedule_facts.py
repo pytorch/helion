@@ -1033,6 +1033,9 @@ def test_partial_output_rows_load_one_tile_ahead() -> None:
         )
         spec = bound.config_spec
         config = spec.default_config()
+        # Two promoted 16-bit lookahead rows + FP32 promotion buffers need
+        # 4 KiB, which exceeds ab_stages=6 spare SMEM on 256x256.
+        config.config["tcgen05_ab_stages"] = 5
         code = bound.to_code(config)
         flat = helion.Config(
             **{
@@ -5408,8 +5411,10 @@ def test_k_tail_runs_persistent_over_narrower_whole_n_tiles() -> None:
     the search admits the persistent one-CTA K-tail kernel over the 128-wide
     tiles and narrows its wider persistent samples to them, which then keep
     TMA; an N whose widest whole power-of-two tile is narrower (320: 64)
-    stays on flat tiles, and an N of whole 256-wide tiles (512) is
-    admitted as before, without narrowing."""
+    keeps ``k_tail_persistent_n = None`` (flattening 1-CTA K-tail persistent
+    samples while single-K-tile 2-CTA admits ``[256, 64, 64]`` at K = 56, and
+    staying flat-only at multi-K-block tails such as K = 88), and an N of
+    whole 256-wide tiles (512) is admitted as before, without narrowing."""
 
     def bind(n: int) -> BoundKernel:
         with gb300_target(), patch_target_facts(num_sm=152):
@@ -5442,7 +5447,30 @@ def test_k_tail_runs_persistent_over_narrower_whole_n_tiles() -> None:
     assert "tma_atom_a" in code
     assert "_helion_tcgen05_persistent_total_tiles" not in code
 
-    flat_only = bind(320).config_spec
+    # At K = 56 (< 64), N = 320 (5 * 64) keeps k_tail_persistent_n = None
+    # (flattening ragged 1-CTA K-tail persistent samples so they never hit the
+    # host guard) while single-K-tile 2-CTA admits persistent [256, 64, 64]; a
+    # multi-K-block tail (K = 88) stays flat-only.
+    bound_n320 = bind(320)
+    n320_k56 = bound_n320.config_spec
+    assert n320_k56._cute_tcgen05_config.k_tail_persistent_n is None
+    one_cta_k56 = helion.Config(
+        **{
+            **n320_k56.default_config().config,
+            "block_sizes": [128, 128, 32],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_cluster_m": 1,
+        }
+    )
+    with bound_n320.env:
+        gen320 = ConfigGeneration(n320_k56)
+        _, canon320 = gen320.canonicalize_flat(gen320.flatten(one_cta_k56))
+    assert canon320.config["pid_type"] == "flat"
+    with gb300_target(), patch_target_facts(num_sm=152):
+        flat_only = plain_mm_into._bind_isolated(
+            bf16_mm_args(16384, 320, 88, rhs_k_major=False)
+        ).config_spec
     assert "persistent_interleaved" not in flat_only.allowed_pid_types
     assert flat_only._cute_tcgen05_config.k_tail_persistent_n is None
     whole = bind(512).config_spec

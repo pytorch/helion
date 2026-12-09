@@ -369,6 +369,7 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # The partial-output store's staged rows load one tile ahead
     # (``cute_mma``'s ``tcgen05_partial_output_row_lookahead``).
     partial_output_row_lookahead: bool = False
+    partial_output_row_lookahead_promote_f32: bool = False
     # The epilogue-issued aux ring refills across the role's tiles
     # (``cute_mma``'s ``tcgen05_epi_tma_cross_tile``).
     epi_tma_cross_tile: bool = False

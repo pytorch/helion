@@ -60,7 +60,6 @@ from ...language import _tracing_ops
 from ...language import memory_ops
 from ...language._gelu_tanh_approx import _gelu_erf
 from ...language._gelu_tanh_approx import _gelu_tanh_approx
-from ...language._gelu_tanh_approx import epilogue_unary_step_template
 from ...language._gelu_tanh_approx import gelu_erf_epilogue_unary_step_template
 from ...language._tracing_ops import _get_symnode
 from ...language.creation_ops import full as helion_full
@@ -74,7 +73,7 @@ from .dtypes import narrow_common_dtype
 from .dtypes import round_scalar
 from .gelu_tanh_approx import FAST_MATH_UNARY_OPS
 from .gelu_tanh_approx import fast_math_unary_template
-from .math_templates import FAST_MATH_LOGISTIC_RECIPROCAL_TEMPLATE
+from .gelu_tanh_approx import gelu_tanh_cute_template
 from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import float_literal
 from .tcgen05.pointwise_epilogue import PointwiseInputSpec
@@ -133,15 +132,31 @@ def _round_epilogue_expression(template: str, dtype: torch.dtype | None) -> str:
     return f"({template}).to({_FLOAT_CAST_TYPES[dtype]}).to(cutlass.Float32)"
 
 
-def _unary_step_for(target: object) -> _UnaryOp | None:
+def _unary_step_for(target: object, *, carrier: bool = False) -> _UnaryOp | None:
     """The accepted zero-arg unary step for ``target``, in the current
     settings' math regime: under ``fast_math`` the DSL math calls and the
-    exact-GELU helper take ``fastmath=True`` (as the pointwise lowering of
-    the same ops does)."""
+    packed epilogue helpers take ``fastmath=True`` (as the pointwise lowering
+    of the same ops does).
+
+    Carrier-dependent ``exp`` uses ``_cute_exp_exact_f32x2``; aux-only ``exp``
+    (e.g. ``torch.exp(scale_m * scale_n)`` hoisted into an aux sub-expression
+    where the operand may be a scalar or per-subtile aux product) keeps
+    ``cute.math.exp`` so aux expressions preserve their inline form.
+    """
     step = _ZERO_ARG_TARGETS.get(target)
+    if step is None:
+        return None
     if (
-        step is not None
-        and step.op_name in FAST_MATH_UNARY_OPS
+        target is _gelu_tanh_approx
+        and not CompileEnvironment.current().settings.fp_contraction
+    ):
+        # ``_cute_gelu_tanh_exact_f32x2`` emits an explicit ``fma_packed_f32x2``
+        # that ``-fma=0`` does not split; fall back to the plain template.
+        return dataclasses.replace(step, template=gelu_tanh_cute_template())
+    if carrier and target is torch.ops.aten.exp.default:
+        step = dataclasses.replace(step, template=_EXP_PACKED_TEMPLATE)
+    if (
+        step.op_name in FAST_MATH_UNARY_OPS
         and CompileEnvironment.current().settings.fast_math
     ):
         return dataclasses.replace(
@@ -330,33 +345,74 @@ _TensorExpr = (
 # The aux-leaf template of an FP32 conversion of the loaded value
 # (``aux.to(torch.float32)``; ``_canonical_aux_load_operand``).
 _F32_CAST_AUX_TEMPLATE = "({aux}).to(cutlass.Float32)"
-# Leaf templates whose 16-bit operand reaches the FP32 root unrounded: the
-# bare load, which the DSL promotes, and Inductor's explicit FP32 conversion
-# (``bias.to(torch.float32) + acc``).
+# Leaf templates whose 16-bit operand reaches FP32 epilogue ops unrounded: the
+# bare load, which the DSL promotes in unrounded FP32 binary ops, and an
+# explicit FP32 conversion (``bias.to(torch.float32)``).
 _F32_PROMOTED_LEAF_TEMPLATES = ("{aux}", _F32_CAST_AUX_TEMPLATE)
+
+
+def _bare_leaf_only_in_unrounded_binary(
+    expr: _TensorExpr, leaf: _AuxiliaryTensorLoadExpr
+) -> tuple[bool, bool]:
+    """Return ``(found, safe)`` for a bare 16-bit ``leaf`` inside ``expr``.
+
+    ``safe`` is True only when every occurrence of ``leaf`` in ``expr`` is a
+    direct operand of an unrounded FP32 ``_BinaryTensorExpr`` (no ``.to(``
+    in ``op_template``), so pre-widening the staged row to FP32 is
+    bit-identical.
+    """
+    if expr is leaf:
+        return True, False
+    if isinstance(expr, _BinaryTensorExpr):
+        unrounded = ".to(" not in expr.op_template
+        found = False
+        for child in (expr.lhs, expr.rhs):
+            if child is leaf:
+                if not unrounded:
+                    return True, False
+                found = True
+            else:
+                c_found, c_safe = _bare_leaf_only_in_unrounded_binary(child, leaf)
+                if not c_safe:
+                    return True, False
+                found = found or c_found
+        return found, True
+    if isinstance(expr, _UnaryTensorExpr):
+        return _bare_leaf_only_in_unrounded_binary(expr.operand, leaf)
+    if isinstance(expr, _SelectTensorExpr):
+        found = False
+        for child in (expr.condition, *expr.branch_exprs):
+            c_found, c_safe = _bare_leaf_only_in_unrounded_binary(child, leaf)
+            if not c_safe:
+                return True, False
+            found = found or c_found
+        return found, True
+    return False, True
 
 
 def aux_leaf_promoted_by_f32_root(
     chain: Tcgen05UnaryEpilogueChain, leaf: _AuxiliaryTensorLoadExpr
 ) -> bool:
-    """Whether ``leaf`` is consumed only by the FP32 root ``acc <op> aux`` step.
+    """Whether ``leaf`` is always read as FP32 by ``chain``.
 
-    True when the chain is that single step, the leaf carries no cast wrapper
-    other than an explicit FP32 conversion and the step's result dtype is FP32
-    (``_round_epilogue_expression`` left the template unrounded), i.e. the
-    loaded operand reaches the op as FP32. A 16-bit leaf may then be staged
-    already converted: the fp16/bf16 -> fp32 conversion is exact, so the
-    result is bit-identical (the conversion of the staged FP32 value is the
-    identity).
+    True when ``leaf`` carries an explicit FP32 conversion wrapper
+    (``_F32_CAST_AUX_TEMPLATE``, e.g. ``bias[tile_n].to(torch.float32)``), or
+    when it is a bare 16-bit load consumed only as a direct operand of
+    unrounded FP32 binary ops in ``chain``. A 16-bit leaf may then be staged
+    already converted: fp16/bf16 -> fp32 is exact, and the explicit FP32 cast
+    on a staged FP32 value is the identity.
     """
-    if leaf.template not in _F32_PROMOTED_LEAF_TEMPLATES or len(chain.steps) != 1:
+    if leaf.template not in _F32_PROMOTED_LEAF_TEMPLATES or not chain.steps:
         return False
-    root = chain.steps[0].expr
-    if not isinstance(root, _BinaryTensorExpr) or ".to(" in root.op_template:
-        return False
-    return (isinstance(root.lhs, _CurrentTensorExpr) and root.rhs is leaf) or (
-        isinstance(root.rhs, _CurrentTensorExpr) and root.lhs is leaf
-    )
+    if leaf.template == _F32_CAST_AUX_TEMPLATE:
+        return True
+    saw_use = False
+    for step in chain.steps:
+        found, safe = _bare_leaf_only_in_unrounded_binary(step.expr, leaf)
+        if not safe:
+            return False
+        saw_use = saw_use or found
+    return saw_use
 
 
 def tcgen05_rowvec_aux_row(
@@ -364,7 +420,7 @@ def tcgen05_rowvec_aux_row(
 ) -> Tcgen05RowvecAuxRow:
     """The row stage an N-broadcast (``bias[tile_n]``) aux leaf of
     ``itemsize`` bytes takes: staged converted to FP32 when it is a 16-bit
-    leaf only the FP32 root reads (``aux_leaf_promoted_by_f32_root``)."""
+    leaf always read as FP32 by ``chain`` (``aux_leaf_promoted_by_f32_root``)."""
     return Tcgen05RowvecAuxRow(
         itemsize=itemsize,
         promoted=itemsize == 2 and aux_leaf_promoted_by_f32_root(chain, leaf),
@@ -386,7 +442,7 @@ def tcgen05_rowvec_stage_copy_shape(
     max_threads = epi_warp_count * 32
     if aux_extent is None or max_threads <= 0 or bn % 32 != 0:
         return None
-    copy_elems = max(1, bn // max_threads)
+    copy_elems = max(1, (bn + max_threads - 1) // max_threads)
     if bn % copy_elems != 0 or aux_extent % copy_elems != 0:
         return None
     threads = bn // copy_elems
@@ -408,7 +464,7 @@ def aux_leaf_takes_promoted_f32_stage(
 
     One predicate for the matmul plan (which picks the (128, 32) subtile for
     such epilogues) and the store lowering (which allocates the stage): a
-    16-bit N-broadcast row consumed only by the FP32 root op
+    16-bit N-broadcast row always read as FP32 by ``chain``
     (:func:`aux_leaf_promoted_by_f32_root`) whose width splits into whole
     cooperative copies (:func:`tcgen05_rowvec_stage_copy_shape`). The
     store-site conditions both sides also require -- ``pre_acc_wait``, a
@@ -600,6 +656,7 @@ class _AuxiliaryTensorExprStep:
         aux_locals_by_expr: _LeafBindings,
         local_name_factory: object,
         prelude_indent: str,
+        bound_locals: dict[int, str] | None = None,
     ) -> tuple[str, str]:
         """Render this step with an explicit local binding for each load leaf."""
         assert all(operand in aux_locals_by_expr for operand in self.operands)
@@ -609,6 +666,7 @@ class _AuxiliaryTensorExprStep:
             aux_locals_by_expr,
             local_name_factory,
             prelude_indent,
+            bound_locals=bound_locals,
         )
 
 
@@ -633,9 +691,12 @@ _RELU_TEMPLATE = (
 )
 _ABS_TEMPLATE = "cute.math.absf({inner})"
 _NEG_TEMPLATE = "(-({inner}))"
-_TANH_TEMPLATE = "cute.math.tanh({inner})"
+_TANH_TEMPLATE = "_cute_tanh_exact_f32x2({inner})"
 _EXP_TEMPLATE = "cute.math.exp({inner})"
+_EXP_PACKED_TEMPLATE = "_cute_exp_exact_f32x2({inner})"
+_GELU_TANH_TEMPLATE = "_cute_gelu_tanh_exact_f32x2({inner})"
 _LOG_TEMPLATE = "cute.math.log({inner})"
+_LOG1P_TEMPLATE = "_cute_log1p_exact_f32x2({inner})"
 _SQRT_TEMPLATE = "cute.math.sqrt({inner})"
 _ERF_TEMPLATE = "cute.math.erf({inner})"
 # Use the same FP32 expression as the default pointwise sigmoid lowering.
@@ -649,16 +710,16 @@ _SIGMOID_TEMPLATE = SIGMOID_TEMPLATE.format(x="{inner}")
 # resolves to a single SSA name (no source-size blowup).
 # ``x * sigmoid(x)``: the sigmoid contract, with or without ``fast_math``.
 _SILU_SIGMOID_TEMPLATE = f"(({{inner}}) * {_SIGMOID_TEMPLATE})"
-# ``x / (1 + exp(-x))`` without ``fast_math``: the quotient of the exactly
-# reduced ``cute.math.exp`` as the launch divides (no
-# reciprocal-then-multiply, which rounds twice).
-_SILU_DIVISION_TEMPLATE = "(({inner}) / (1.0 + cute.math.exp(-({inner}))))"
+# ``x / (1 + exp(-x))`` without ``fast_math``: packed ``_exp_f32x2_parts_ptx``
+# plus conditional ``d > 2**126`` scaling and ``rcp.approx.ftz`` matching
+# ``div.full.f32`` bit for bit (or ``x / d`` under ``exact_div=True`` for
+# ``Settings.cute_exact_division`` / ``div.rn.f32``).
+_SILU_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner})"
+_SILU_EXACT_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, exact_div=True)"
 # ``x / (1 + exp(-x))`` under ``fast_math``: the pointwise quotient is
 # ``div.approx.ftz``, the product with ``rcp.approx.ftz`` of the
 # ``ex2.approx.ftz`` denominator (``_silu_step``).
-_SILU_FAST_DIVISION_TEMPLATE = (
-    "(({inner}) * " + FAST_MATH_LOGISTIC_RECIPROCAL_TEMPLATE.format(x="{inner}") + ")"
-)
+_SILU_FAST_DIVISION_TEMPLATE = "_cute_silu_exact_f32x2({inner}, fastmath=True)"
 
 
 def _add_const_template(scalar: float) -> str:
@@ -722,12 +783,11 @@ def _scalar_binary_template(
 # (the FX target the ``aten.gelu.default`` decomp materializes for
 # the ``approximate="tanh"`` overload), not an aten op. The wrapper
 # is the same object every FX traced kernel sees, so identity-keying
-# off it is stable across kernels. The template renders the standard
-# tanh-approximation GELU polynomial inline (``0.5 * x * (1 +
-# cute.math.tanh(kappa * (x + 0.044715 * (x * x * x))))``); see
-# ``helion/language/_gelu_tanh_approx.py`` for constants and
-# motivation. The renderer always passes a bound local for ``{inner}``,
-# so the five occurrences of ``x`` do not duplicate a complex expression.
+# off it is stable across kernels. The template routes through the
+# op-major packed f32x2 helper ``_cute_gelu_tanh_exact_f32x2`` using
+# PyTorch's exact grouping ``0.5 * x * (1 + tanh(kappa * (x +
+# 0.044715 * (x * x * x))))``; see ``helion/language/_gelu_tanh_approx.py``
+# for constants and motivation.
 _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
     torch.ops.aten.relu.default: _UnaryOp(
         op_name="relu",
@@ -743,6 +803,9 @@ _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
     ),
     torch.ops.aten.log.default: _UnaryOp(
         op_name="log", template=_LOG_TEMPLATE, transcendental=True
+    ),
+    torch.ops.aten.log1p.default: _UnaryOp(
+        op_name="log1p", template=_LOG1P_TEMPLATE, transcendental=True
     ),
     torch.ops.aten.sqrt.default: _UnaryOp(
         op_name="sqrt", template=_SQRT_TEMPLATE, transcendental=True
@@ -765,12 +828,11 @@ _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
         transcendental=True,
     ),
     # ``F.gelu(x, approximate="tanh")`` (mapped to ``_gelu_tanh_approx``
-    # by the device_ir decomp) — single FX node folding the polynomial
-    # which references ``x`` 4 times. The chain renderer already has a
-    # bound carrier local, so the polynomial can reuse that local directly.
+    # by the device_ir decomp) — single FX node routed through the packed
+    # f32x2 helper ``_cute_gelu_tanh_exact_f32x2``.
     _gelu_tanh_approx: _UnaryOp(
         op_name="gelu_tanh_approx",
-        template=epilogue_unary_step_template(),
+        template=_GELU_TANH_TEMPLATE,
         transcendental=True,
     ),
     # Conversions require their dtype argument and are handled separately by
@@ -1396,11 +1458,13 @@ def _select_has_tensor_branch(expr: _SelectTensorExpr) -> bool:
 
 
 def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
+    """Whether ``expr`` references the accumulator carrier, evaluated
+    iteratively so deep epilogue DAGs never hit Python's recursion limit."""
     if isinstance(expr, _CurrentTensorExpr):
         return True
     if isinstance(expr, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)):
         return False
-    if isinstance(
+    if not isinstance(
         expr,
         (
             _UnaryTensorExpr,
@@ -1409,8 +1473,48 @@ def _tensor_expr_contains_current(expr: _TensorExpr) -> bool:
             _PointwiseTensorExpr,
         ),
     ):
-        return expr.contains_current
-    raise AssertionError(f"unexpected tensor expression: {type(expr).__name__}")
+        raise AssertionError(f"unexpected tensor expression: {type(expr).__name__}")
+    cached = expr.__dict__.get("contains_current")
+    if cached is not None:
+        return bool(cached)
+    stack: list[tuple[_TensorExpr, bool]] = [(expr, False)]
+    while stack:
+        node, expanded = stack.pop()
+        if (
+            isinstance(
+                node, (_CurrentTensorExpr, _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
+            )
+            or "contains_current" in node.__dict__
+        ):
+            continue
+        if expanded:
+            val = any(
+                True
+                if isinstance(c, _CurrentTensorExpr)
+                else (
+                    False
+                    if isinstance(c, (_AuxiliaryTensorLoadExpr, _RuntimeScalarExpr))
+                    else bool(c.__dict__["contains_current"])
+                )
+                for c in _tensor_expr_children(node)
+            )
+            object.__setattr__(node, "contains_current", val)
+        else:
+            stack.append((node, True))
+            for child in _tensor_expr_children(node):
+                if (
+                    not isinstance(
+                        child,
+                        (
+                            _CurrentTensorExpr,
+                            _AuxiliaryTensorLoadExpr,
+                            _RuntimeScalarExpr,
+                        ),
+                    )
+                    and "contains_current" not in child.__dict__
+                ):
+                    stack.append((child, False))
+    return bool(expr.__dict__["contains_current"])
 
 
 def _render_runtime_scalar(expr: _RuntimeScalarExpr) -> str:
@@ -1757,6 +1861,7 @@ class Tcgen05UnaryEpilogueChain:
         local_name_factory: object,
         prelude_indent: str,
         aux_locals_by_expr: _LeafBindings | None = None,
+        hoisted_expr_locals: dict[int, str] | None = None,
     ) -> tuple[str, str]:
         """Return ``(prelude, final_expr)``.
 
@@ -1773,6 +1878,11 @@ class Tcgen05UnaryEpilogueChain:
         ``aux_locals_by_expr`` is required when the chain has auxiliary-load
         leaves and maps each identity-keyed leaf to the splice-side pre-bound
         local carrying its per-thread value. Pure unary chains pass ``None``.
+
+        ``hoisted_expr_locals`` optionally maps ``id(expr)`` of any subtree
+        inside a step's expression tree that was precomputed once per tile
+        (e.g. a pure 1D row-vector subexpression staged into SMEM) to the
+        pre-bound per-subtile local carrying its value.
 
         Identity epilogues do not reach this method: the analyzer returns an
         empty chain for that case, and the splice site leaves it to the
@@ -1803,15 +1913,158 @@ class Tcgen05UnaryEpilogueChain:
         cur_expr = carrier_name
         local = carrier_name
         for step in self.steps:
+            bound_locals = dict(hoisted_expr_locals) if hoisted_expr_locals else None
             step_prelude, local = step.render_prelude_and_expr(
                 cur_expr,
                 local_bindings,
                 local_name_factory,
                 prelude_indent,
+                bound_locals=bound_locals,
             )
             prelude_lines.append(step_prelude)
             cur_expr = local
         return ("".join(prelude_lines), local)
+
+
+# Single-op polynomial / library transcendentals whose per-element expansion
+# overflows the SM L1 instruction cache when replicated across fully unrolled
+# epilogue subtiles. Chains with >= 2 transcendentals (e.g. softplus, mish,
+# multi-exp2) or >= _ROLLED_SUBTILE_MIN_STEPS steps (e.g. deep FMA chains) are
+# also kept rolled; lighter single-op chains (relu, bias, silu) stay unrolled.
+_HEAVY_SINGLE_UNARY_OPS = frozenset({"gelu_erf", "gelu_tanh_approx", "erf"})
+_ROLLED_SUBTILE_MIN_STEPS = 8
+_ROWVEC_HOIST_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32})
+_COMPARISON_BINARY_OPS = frozenset({"gt", "ge", "lt", "le", "eq", "ne"})
+
+
+def epilogue_chain_prefers_rolled_subtile_loop(
+    chain: Tcgen05UnaryEpilogueChain | None,
+) -> bool:
+    """Whether a tcgen05 TMA-store subtile loop should use ``unroll=1`` instead
+    of ``unroll_full=True`` to avoid instruction-cache thrashing on heavy
+    epilogue chains."""
+    if chain is None or not chain.steps:
+        return False
+    if (
+        chain.transcendental_op_count >= 2
+        or len(chain.steps) >= _ROLLED_SUBTILE_MIN_STEPS
+    ):
+        return True
+    return any(
+        isinstance(node, _UnaryTensorExpr)
+        and node.step.op_name in _HEAVY_SINGLE_UNARY_OPS
+        for node in _distinct_tensor_expr_nodes([step.expr for step in chain.steps])
+    )
+
+
+def _expr_is_float_valued(expr: _TensorExpr) -> bool:
+    """Whether ``expr`` produces a floating-point value (safe to stage in FP32 SMEM)."""
+    if isinstance(expr, _UnaryTensorExpr):
+        return expr.step.op_name not in _COMPARISON_BINARY_OPS
+    if isinstance(expr, _BinaryTensorExpr):
+        return expr.op_name not in _COMPARISON_BINARY_OPS
+    if isinstance(expr, _PointwiseTensorExpr):
+        return expr.result_dtype in _ROWVEC_HOIST_FLOAT_DTYPES
+    if isinstance(expr, _SelectTensorExpr):
+        return (
+            not isinstance(expr.on_true, bool)
+            and not isinstance(expr.on_false, bool)
+            and (
+                not isinstance(expr.on_true, _TensorExpr)
+                or _expr_is_float_valued(expr.on_true)
+            )
+            and (
+                not isinstance(expr.on_false, _TensorExpr)
+                or _expr_is_float_valued(expr.on_false)
+            )
+        )
+    return True
+
+
+def _is_hoistable_pure_rowvec_expr(expr: _TensorExpr) -> bool:
+    """Whether ``expr`` is a nontrivial pure-1D-rowvec float subexpression."""
+    if isinstance(
+        expr, (_CurrentTensorExpr, _AuxiliaryTensorLoadExpr, _RuntimeScalarExpr)
+    ):
+        return False
+    if _tensor_expr_contains_current(expr):
+        return False
+    if not _expr_is_float_valued(expr):
+        return False
+    leaves = _auxiliary_tensor_expr_operands(expr)
+    if not leaves:
+        return False
+    for leaf in leaves:
+        if leaf.broadcast_axis != 1:
+            return False
+        src_node = leaf.load_node.args[0]
+        tensor = (
+            src_node.meta.get("val") if isinstance(src_node, torch.fx.Node) else None
+        )
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.ndim != 1
+            or tensor.dtype not in _ROWVEC_HOIST_FLOAT_DTYPES
+            or type(tensor.shape[0]) is not int
+        ):
+            return False
+    has_transcendental = any(
+        isinstance(node, _UnaryTensorExpr) and node.step.transcendental
+        for node in _distinct_tensor_expr_nodes([expr])
+    )
+    return has_transcendental or len(leaves) >= 2
+
+
+def hoistable_rowvec_subexprs(
+    chain: Tcgen05UnaryEpilogueChain,
+) -> tuple[_TensorExpr, ...]:
+    """Maximal pure 1D row-vector subexpressions in ``chain`` (deduplicated by
+    node identity) that can be evaluated once per column per tile into
+    CTA-shared FP32 SMEM."""
+    found: list[_TensorExpr] = []
+    visited: set[int] = set()
+    stack: list[_TensorExpr] = [step.expr for step in reversed(chain.steps)]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in visited:
+            continue
+        visited.add(nid)
+        if _is_hoistable_pure_rowvec_expr(node):
+            found.append(node)
+            continue
+        stack.extend(reversed(_tensor_expr_children(node)))
+    return tuple(found)
+
+
+def hoistable_rowvec_exclusive_leaves(
+    chain: Tcgen05UnaryEpilogueChain,
+    *,
+    hoisted: tuple[_TensorExpr, ...] | None = None,
+) -> frozenset[_AuxiliaryTensorLoadExpr]:
+    """Row-vector leaves referenced solely inside :func:`hoistable_rowvec_subexprs`."""
+    if hoisted is None:
+        hoisted = hoistable_rowvec_subexprs(chain)
+    if not hoisted:
+        return frozenset()
+    hoisted_ids = {id(expr) for expr in hoisted}
+    hoisted_leaves: set[_AuxiliaryTensorLoadExpr] = set()
+    for expr in hoisted:
+        hoisted_leaves.update(_auxiliary_tensor_expr_operands(expr))
+    outside_leaves: set[_AuxiliaryTensorLoadExpr] = set()
+    visited: set[int] = set()
+    stack: list[_TensorExpr] = [step.expr for step in reversed(chain.steps)]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in hoisted_ids or nid in visited:
+            continue
+        visited.add(nid)
+        if isinstance(node, _AuxiliaryTensorLoadExpr):
+            outside_leaves.add(node)
+            continue
+        stack.extend(reversed(_tensor_expr_children(node)))
+    return frozenset(hoisted_leaves - outside_leaves)
 
 
 def _is_sigmoid_of(node: object, carrier: torch.fx.Node) -> bool:
@@ -1905,10 +2158,22 @@ def _silu_step(*, division: bool) -> _UnaryOp:
     the two differ only where the quotient flushes a denormal product
     (``|x|`` below ``2**-125``).
     """
+    settings = CompileEnvironment.current().settings
     if not division:
         template = _SILU_SIGMOID_TEMPLATE
-    elif CompileEnvironment.current().settings.fast_math:
+    elif settings.fast_math:
+        # ``_cute_silu_exact_f32x2(..., fastmath=True)`` uses mul/ex2/add/rcp/mul
+        # with no explicit FMA, so it already obeys ``fp_contraction=False`` and
+        # matches pointwise ``div.approx.ftz``.
         template = _SILU_FAST_DIVISION_TEMPLATE
+    elif not settings.fp_contraction:
+        # Non-fast ``_cute_silu_exact_f32x2`` emits an explicit
+        # ``fma_packed_f32x2`` for ``1 + exp(-x)`` that ``-fma=0`` does not
+        # split; keep plain separate ops so ``fp_contraction=False`` matches
+        # the pointwise lowering.
+        template = "(({inner}) / (1.0 + cute.math.exp(-({inner}))))"
+    elif settings.cute_exact_division:
+        template = _SILU_EXACT_DIVISION_TEMPLATE
     else:
         template = _SILU_DIVISION_TEMPLATE
     return _UnaryOp(op_name="silu", template=template, transcendental=True)
@@ -2716,6 +2981,12 @@ def _classify_auxiliary_tensor_expr_fast(
         )
         if operand_expr is None:
             return None
+        if node.target is torch.ops.aten.exp.default and _tensor_expr_contains_current(
+            operand_expr
+        ):
+            packed = _unary_step_for(node.target, carrier=True)
+            assert packed is not None
+            unary_step = packed
         return _UnaryTensorExpr(
             step=_round_unary_step(unary_step, node), operand=operand_expr
         )
@@ -3261,7 +3532,7 @@ def analyze_tcgen05_unary_epilogue_chain(
         # Zero-arg unary fast-path ops (preserving packed f32x2 peepholes).
         # Require a float-compute carrier input so integer/bool/FP8 carriers
         # route through the typed general lowerer instead.
-        zero_arg_step = _unary_step_for(target)
+        zero_arg_step = _unary_step_for(target, carrier=True)
         if zero_arg_step is not None and not cur.kwargs:
             arg = cur.args[0] if cur.args else None
             if not isinstance(arg, torch.fx.Node):

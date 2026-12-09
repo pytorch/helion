@@ -268,8 +268,13 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_atomic_min_float32",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
+        "_cute_exp_exact_f32x2",
         "_cute_gelu_erf_exact_f32x2",
+        "_cute_gelu_tanh_exact_f32x2",
+        "_cute_log1p_exact_f32x2",
         "_cute_sigmoid_approx_ftz_f32",
+        "_cute_silu_exact_f32x2",
+        "_cute_tanh_exact_f32x2",
     }
 )
 # The ``cute`` entry points through which a body partitions a tile across
@@ -3917,13 +3922,33 @@ class CuteBackend(Backend):
                 "select_small_alloc_class as _cute_select_small_alloc_class"
             ),
             "_cute_aux_copy_layout": "from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout",
+            "_cute_exp_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "exp_exact_f32x2 as _cute_exp_exact_f32x2"
+            ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "gelu_erf_exact_f32x2 as _cute_gelu_erf_exact_f32x2"
             ),
+            "_cute_gelu_tanh_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "gelu_tanh_exact_f32x2 as _cute_gelu_tanh_exact_f32x2"
+            ),
+            "_cute_log1p_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "log1p_exact_f32x2 as _cute_log1p_exact_f32x2"
+            ),
             "_cute_sigmoid_approx_ftz_f32": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "sigmoid_approx_ftz_f32 as _cute_sigmoid_approx_ftz_f32"
+            ),
+            "_cute_silu_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "silu_exact_f32x2 as _cute_silu_exact_f32x2"
+            ),
+            "_cute_tanh_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "tanh_exact_f32x2 as _cute_tanh_exact_f32x2"
             ),
             "_cute_mma_f16": "from helion._compiler.cute._flash_row_mma_runtime import mma_f16 as _cute_mma_f16",
             "_cute_mma_bf16": "from helion._compiler.cute._flash_row_mma_runtime import mma_bf16 as _cute_mma_bf16",

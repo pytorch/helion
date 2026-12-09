@@ -218,6 +218,7 @@ def _promotable_seed_view(
         != "static_persistent"
         or values.get("tcgen05_strategy", "role_local_monolithic")
         != "role_local_monolithic"
+        or values.get("tcgen05_c_stages", 2) < 2
         or values.get("pid_type") not in state.allowed_pid_types
     ):
         return None

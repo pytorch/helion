@@ -115,6 +115,10 @@ class Tcgen05ClusterM2SearchConstraints(NamedTuple):
     static_k: int
     max_k_tiles: int
     allow_edge_k_tail_family: bool = False
+    # When True, a 16-bit rank-2 GEMM with 32 < static_k < 64 (16-byte
+    # TMA-aligned) runs a single zero-filled 64-deep K box on a persistent
+    # CtaGroup.TWO 256x64 2x1 schedule.
+    allow_single_k_tile: bool = False
     # When True, a sampled bm<=128 cluster_m=2 candidate is projected onto the
     # fp8 small-grid 2-CTA tile (bm=128/bn=128, per-CTA 64xbn) instead of the
     # bm=256 full tile. Gated to fp8 by the caller, mirroring

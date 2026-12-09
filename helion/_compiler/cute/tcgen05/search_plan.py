@@ -2563,6 +2563,7 @@ def enable_cute_tcgen05_search(
         allow_whole_k_persistent_pid_types = False
         allow_small_n_persistent_pid_types = False
         allow_k_tail_persistent_pid_types = False
+        allow_single_k_tile_two_cta_search = False
         allow_full_tile_cluster_m2_search = False
         allow_edge_cluster_m2_search = False
         allow_fp8_small_grid_cluster_m2_search = False
@@ -2625,6 +2626,28 @@ def enable_cute_tcgen05_search(
             and lhs.dtype in (torch.bfloat16, torch.float16)
             and not has_leading_passthrough
         )
+        # Single partial K tile (32 < K < 64, 16-byte TMA-aligned, e.g. K=40)
+        # on a persistent CtaGroup.TWO 256x64 2x1 schedule: raise max_search_k
+        # to 64 (next_power_of_2(K)) so the TMA box covers K in one k-block and
+        # hardware zero-fills the tail.
+        allow_single_k_tile_two_cta_search = (
+            not has_leading_passthrough
+            and lhs.dtype in (torch.bfloat16, torch.float16)
+            and 32 < static_k < TCGEN05_WHOLE_K_TILE_MIN
+            and (static_k * input_dtype.itemsize) % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
+            and static_m >= TCGEN05_TWO_CTA_BLOCK_M
+            and static_n >= 64
+            and (static_m % TCGEN05_TWO_CTA_BLOCK_M == 0 or static_n % 64 == 0)
+            and plan.max_tcgen05_m >= TCGEN05_TWO_CTA_BLOCK_M
+            and _n_block_admits(env, plan.m, TCGEN05_TWO_CTA_BLOCK_M)
+            and _n_block_admits(env, plan.n, 64)
+            and _n_block_admits(env, plan.k, TCGEN05_WHOLE_K_TILE_MIN)
+        )
+        if allow_single_k_tile_two_cta_search:
+            max_search_k = max(max_search_k, TCGEN05_WHOLE_K_TILE_MIN)
+            max_cluster_m2_search_k = max(
+                max_cluster_m2_search_k, cluster_m2_max_k_tiles * max_search_k
+            )
         if allow_k_tail_persistent_pid_types and narrow_whole_n:
             spec._cute_tcgen05_config.k_tail_persistent_n = widest_whole_n
         allow_full_tile_cluster_m2_search = (
@@ -2691,6 +2714,7 @@ def enable_cute_tcgen05_search(
         allow_full_tile_cluster_m2_search
         or allow_edge_cluster_m2_search
         or allow_fp8_small_grid_cluster_m2_search
+        or allow_single_k_tile_two_cta_search
     )
     # True when only the one-wave tiles clear the quarter-wave gate below:
     # the 256x256 two-CTA families then stay off (their seeds, the FFI
@@ -2823,11 +2847,19 @@ def enable_cute_tcgen05_search(
                         and 2 * narrow_pairs >= num_sms // 4
                     )
                 work_clusters = max(work_clusters, edge_work_clusters)
+            if allow_single_k_tile_two_cta_search:
+                work_clusters = max(
+                    work_clusters,
+                    plan.leading_work_multiplier
+                    * -(-static_m // TCGEN05_TWO_CTA_BLOCK_M)
+                    * -(-static_n // 64),
+                )
             if work_clusters < num_sms // 4 and not edge_pair128_only:
                 allow_cluster_m2_search = False
                 allow_edge_cluster_m2_search = False
                 allow_fp8_small_grid_cluster_m2_search = False
                 allow_one_wave_cluster_m2_search = False
+                allow_single_k_tile_two_cta_search = False
     if (
         output_edge_shape
         and allow_whole_k_persistent_pid_types
@@ -2892,6 +2924,7 @@ def enable_cute_tcgen05_search(
             allow_whole_k_persistent_pid_types
             or allow_small_n_persistent_pid_types
             or allow_k_tail_persistent_pid_types
+            or allow_single_k_tile_two_cta_search
             # (the 128-row pairs' own schedules: ``batched_pair128_matrix``)
             or batched_pair128
         ),
@@ -2899,6 +2932,7 @@ def enable_cute_tcgen05_search(
         cluster_m2_static_k=static_k if allow_cluster_m2_search else None,
         cluster_m2_max_k_tiles=cluster_m2_max_k_tiles,
         allow_cluster_m2_edge_k_tail_family=allow_edge_cluster_m2_search,
+        allow_cluster_m2_single_k_tile=allow_single_k_tile_two_cta_search,
         allow_cluster_m2_fp8_small_grid=allow_fp8_small_grid_cluster_m2_search,
         allow_cluster_m2_one_wave_tiles=allow_one_wave_cluster_m2_search,
         cluster_m2_one_wave_only=one_wave_only_cluster_m2_search,

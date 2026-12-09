@@ -15258,15 +15258,45 @@ class TestCuteBackend(TestCase):
                 2,
             )
             self.assertNotIn("for tile_offset_2 in range(", code)
-            # relu(acc + bias) is a two-step chain: the row stays unstaged and
-            # is read from GMEM per subtile in its own dtype, and the epilogue
-            # keeps the default subtile.
+            # relu(acc + bias) reads the 16-bit bias as FP32 before relu, so it
+            # also stages the promoted FP32 row and takes the (128, 32) subtile.
             code = cute_matmul_mma_epilogue_relu_bias.bind((x, y, bias)).to_code(config)
-            self.assertNotIn("tcgen05_aux_rowvec_smem_layout_", code)
-            self.assertNotIn("(cute.make_layout(128), cute.make_layout(32))", code)
-            self.assertIn("compute_epilogue_tile_shape(", code)
-            self.assertNotIn("unroll=1", code)
-            self.assertEqual(code.count("for tile_offset_2 in range("), 2)
+            self.assertIn("tcgen05_aux_rowvec_smem_layout_", code)
+            self.assertIn("(cute.make_layout(128), cute.make_layout(32))", code)
+            self.assertEqual(
+                code.count(
+                    k_loop
+                    + "cutlass.Int32(512), cutlass.Int32(_BLOCK_SIZE_2), unroll=1):"
+                ),
+                2,
+            )
+
+            # A rounded 16-bit add (``acc.to(fp16) + bias``) does not widen the
+            # row to FP32, so it stays unstaged and keeps the default subtile.
+            @helion.kernel(backend="cute", static_shapes=True)
+            def cute_matmul_mma_epilogue_rounded_bias(
+                a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+            ) -> torch.Tensor:
+                m_dim, k_dim = a.size()
+                _, n_dim = b.size()
+                out = torch.empty([m_dim, n_dim], dtype=a.dtype, device=a.device)
+                for tile_m, tile_n in hl.tile([m_dim, n_dim]):
+                    acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                    for tile_k in hl.tile(k_dim):
+                        acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                    out[tile_m, tile_n] = acc.to(a.dtype) + c[tile_n]
+                return out
+
+            rounded_code = cute_matmul_mma_epilogue_rounded_bias.bind(
+                (x, y, bias)
+            ).to_code(config)
+            self.assertNotIn("tcgen05_aux_rowvec_smem_layout_", rounded_code)
+            self.assertNotIn(
+                "(cute.make_layout(128), cute.make_layout(32))", rounded_code
+            )
+            self.assertIn("compute_epilogue_tile_shape(", rounded_code)
+            self.assertNotIn("unroll=1", rounded_code)
+            self.assertEqual(rounded_code.count("for tile_offset_2 in range("), 2)
 
     def test_matmul_mma_tcgen05_promoted_subtile_only_with_the_stage(self) -> None:
         """The (128, 32) subtile follows the store lowering's staging admission.
@@ -15415,8 +15445,23 @@ class TestCuteBackend(TestCase):
             self.assertNotIn(narrow, code)
             self.assertNotIn("unroll=1", code)
             bias = torch.empty(2048, device=DEVICE, dtype=torch.float16)
+
+            @helion.kernel(backend="cute", static_shapes=True)
+            def cute_matmul_mma_epilogue_rounded_bias_local(
+                a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+            ) -> torch.Tensor:
+                m_dim, k_dim = a.size()
+                _, n_dim = b.size()
+                out = torch.empty([m_dim, n_dim], dtype=a.dtype, device=a.device)
+                for tile_m, tile_n in hl.tile([m_dim, n_dim]):
+                    acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                    for tile_k in hl.tile(k_dim):
+                        acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                    out[tile_m, tile_n] = acc.to(a.dtype) + c[tile_n]
+                return out
+
             code = render(
-                cute_matmul_mma_epilogue_relu_bias,
+                cute_matmul_mma_epilogue_rounded_bias_local,
                 (x, y, bias),
                 tcgen05_aux_load_placement="pre_acc_wait",
             )
@@ -15623,6 +15668,9 @@ class TestCuteBackend(TestCase):
             ).config_spec.autotune_seed_configs()
             if seed.config.get("tcgen05_cluster_n") == 2
             and seed.config["pid_type"] != "persistent_blocked"
+            and seed.config["block_sizes"][0] == 256
+            and seed.config.get("tcgen05_persistence_model", "static_persistent")
+            == "static_persistent"
         ]
         staged = sorted(
             (seed["block_sizes"][1], seed["block_sizes"][2], seed["tcgen05_ab_stages"])
@@ -16123,6 +16171,9 @@ class TestCuteBackend(TestCase):
             dict(seed.config)
             for seed in spec.autotune_seed_configs()
             if seed.config.get("tcgen05_cluster_n") == 2
+            and seed.config["block_sizes"][0] == 256
+            and seed.config.get("tcgen05_persistence_model", "static_persistent")
+            == "static_persistent"
         ]
 
         def staged(pid_type: str) -> list[tuple[object, ...]]:
@@ -16134,7 +16185,7 @@ class TestCuteBackend(TestCase):
                     seed.get("tcgen05_aux_load_placement"),
                 )
                 for seed in seed_configs
-                if seed["pid_type"] == pid_type
+                if seed["pid_type"] == pid_type and seed.get("tcgen05_c_stages", 2) == 2
             )
 
         # The multi-tile 256x128 pair seed keeps the stage next to its
@@ -16198,18 +16249,17 @@ class TestCuteBackend(TestCase):
         )
         self.assertEqual(seeds._two_cta_deep_ab_stages(bias_tcgen05, 64), 6)
 
-        # relu(acc + bias) is a two-step chain: the row is not promoted and
-        # takes no stage, the model charges 0 B, and the rings alone
-        # (229 376 B) fit within the 3 KiB headroom, so both 2x2 seeds keep
-        # the placement at the nominal depth.
+        # relu(acc + bias) is a two-step chain with a promoted 16-bit bias row
+        # (1024 B FP32 stage), fitting beside the full AB/C rings so both 2x2
+        # seeds keep pre_acc_wait at the nominal depth.
         chain_spec = cute_matmul_mma_epilogue_relu_bias.bind((x, y, bias)).config_spec
         chain_tcgen05 = chain_spec._cute_tcgen05_config
         facts = chain_tcgen05.rowvec_aux_facts
         assert facts is not None
-        self.assertEqual([tuple(row) for row in facts.rows], [(2, False)])
+        self.assertEqual([tuple(row) for row in facts.rows], [(2, True)])
         self.assertEqual(
             tcgen05_rowvec_stage_smem_bytes(rows=facts.rows, bn=256, epi_warps=4),
-            0,
+            1024,
         )
         self.assertTrue(
             smem.rowvec_aux_stage_fits(
@@ -16231,6 +16281,9 @@ class TestCuteBackend(TestCase):
             for seed in chain_spec.autotune_seed_configs()
             if seed.config.get("tcgen05_cluster_n") == 2
             and seed.config["pid_type"] != "persistent_blocked"
+            and seed.config["block_sizes"][0] == 256
+            and seed.config.get("tcgen05_persistence_model", "static_persistent")
+            == "static_persistent"
         )
         self.assertEqual(
             chain_seeds,

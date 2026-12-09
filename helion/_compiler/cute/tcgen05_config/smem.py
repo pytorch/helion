@@ -44,6 +44,7 @@ from ..tcgen05.knobs import aux_stages_knob
 from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05.knobs import epi_warp_groups_knob
 from ..tcgen05.knobs import epi_warps_knob
+from ..tcgen05.knobs import epilogue_layout_knob
 from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05.knobs import positive_int_knob
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
@@ -51,6 +52,7 @@ from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
+from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_TMA
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODES_STAGED
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
@@ -60,6 +62,7 @@ from ..tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_CLC_SCHEDULER_SMEM_BYTES
+from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
@@ -182,6 +185,7 @@ def _one_cta_pipeline_stage_limit(
             if is_one_cta_cluster
             else 0
         ),
+        epilogue_layout=epilogue_layout_knob(config),
     )
 
 
@@ -241,6 +245,7 @@ def _paired_pipeline_stage_limit(
             if tcgen05_cluster_split_k(config) > 1
             else 0
         ),
+        epilogue_layout=epilogue_layout_knob(config),
     )
 
 
@@ -352,6 +357,7 @@ def _flat_region_ab_stage_limits(
                 aux_stages=aux_stages_knob(launch),
                 epi_warp_groups=epi_warp_groups_knob(launch),
                 epi_subtile_n=epi_subtile_n_knob(launch),
+                epilogue_layout=epilogue_layout_knob(launch),
             )
         limits.append(limit)
     return limits
@@ -797,6 +803,7 @@ def rowvec_aux_stage_fits(
     c_stages: int,
     epi_warps: int = 4,
     acc_stages: int = 2,
+    epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
 ) -> bool:
     """Whether ``pre_acc_wait`` row stages fit next to a tile's rings.
 
@@ -822,6 +829,7 @@ def rowvec_aux_stage_fits(
         stage_rows=True,
         epi_warps=epi_warps,
         acc_stages=acc_stages,
+        epilogue_layout=epilogue_layout,
     )
 
 
@@ -843,6 +851,7 @@ def default_layout_smem_bytes(
     epi_warp_groups: int = 1,
     extra_stage_bytes: int = 0,
     sched_stage_count: int = 1,
+    epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
 ) -> int | None:
     """Modelled static SMEM arena of a DEFAULT-layout tile, in bytes.
 
@@ -903,11 +912,31 @@ def default_layout_smem_bytes(
         stage_bytes = 0
     else:
         output_itemsize = facts.output_itemsize
-        stage_bytes = (
-            tcgen05_rowvec_stage_smem_bytes(rows=facts.rows, bn=bn, epi_warps=epi_warps)
-            if stage_rows
+        # Mirror codegen's hoisting gate: M128 two-CTA pairs have a 64-row
+        # per-CTA epilogue (``tcgen05_is_two_cta_m128``) and do not hoist.
+        per_cta_m = bm // 2 if cluster_m == 2 else bm
+        hoist_active = (
+            bool(facts.hoisted_rowvec_expr_count)
+            and facts.output_count == 1
+            and per_cta_m >= 128
+            and epi_warp_groups == 1
+            and epilogue_layout == TCGEN05_EPILOGUE_LAYOUT_NORMAL
+        )
+        effective_rows = (
+            facts.hoisted_rowvec_remaining_rows if hoist_active else facts.rows
+        )
+        hoisted_bytes = (
+            facts.hoisted_rowvec_expr_count * tcgen05_round_up_smem_bytes(bn * 4, 128)
+            if hoist_active
             else 0
         )
+        stage_bytes = (
+            tcgen05_rowvec_stage_smem_bytes(
+                rows=effective_rows, bn=bn, epi_warps=epi_warps
+            )
+            if stage_rows
+            else 0
+        ) + hoisted_bytes
     stage_bytes += extra_stage_bytes
     if stage_bytes:
         # The row stages lead the arena and the C ring's 1 KiB alignment
@@ -924,6 +953,7 @@ def default_layout_smem_bytes(
         stage_rows=stage_rows,
         epi_subtile_n=epi_subtile_n,
         c_stages=c_stages,
+        aux_load_mode=aux_load_mode,
     )
     c_bytes = (
         tcgen05_c_smem_bytes_per_cta(
@@ -1003,6 +1033,7 @@ def default_layout_smem_fits(
     epi_warp_groups: int = 1,
     extra_stage_bytes: int = 0,
     sched_stage_count: int = 1,
+    epilogue_layout: str = TCGEN05_EPILOGUE_LAYOUT_NORMAL,
 ) -> bool:
     """Whether a DEFAULT-layout tile's SMEM plan fits the opt-in capacity.
 
@@ -1030,6 +1061,7 @@ def default_layout_smem_fits(
         epi_warp_groups=epi_warp_groups,
         extra_stage_bytes=extra_stage_bytes,
         sched_stage_count=sched_stage_count,
+        epilogue_layout=epilogue_layout,
     )
     if arena_bytes is None:
         return False
@@ -1594,6 +1626,7 @@ def partial_output_row_stage_fits(
     ab_stages: int,
     c_stages: int,
     slots: int = 1,
+    promote_f32: bool = True,
 ) -> bool:
     """Whether a partial-output TMA-store epilogue's row stages fit.
 
@@ -1613,7 +1646,9 @@ def partial_output_row_stage_fits(
     pair's arena is its own plan's (``dense_aligned_n_plan``, up to 2 KB
     more at 160 columns), judged with the rows' ``slots`` priced, so the
     configured AB ring keeps the split store only where the rows do not
-    fit beside it.
+    fit beside it. Aligned-N tiles return early through
+    ``_dense_aligned_n_plan``, which prices promoted buffers conservatively
+    whenever two lookahead slots are active regardless of ``promote_f32``.
     """
     rowvec_facts = state.rowvec_aux_facts
     if (
@@ -1642,7 +1677,7 @@ def partial_output_row_stage_fits(
         ab_stages=ab_stages,
         c_stages=c_stages,
         extra_stage_bytes=tcgen05_partial_output_row_stage_smem_bytes(
-            rows=rowvec_facts.rows, bn=bn, slots=slots
+            rows=rowvec_facts.rows, bn=bn, slots=slots, promote_f32=promote_f32
         ),
     )
 
@@ -1979,6 +2014,7 @@ def _config_arena_fits(
         sched_stage_count=positive_int_knob(
             config, TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1
         ),
+        epilogue_layout=epilogue_layout_knob(config),
     )
 
 
@@ -2295,6 +2331,7 @@ def epilogue_subtile(
     stage_rows: bool,
     epi_subtile_n: int | None = None,
     c_stages: int,
+    aux_load_mode: str = TCGEN05_AUX_LOAD_MODE_SIMT,
 ) -> tuple[int, int]:
     """The C subtile ``(m, n)`` the role-local TMA-store epilogue renders.
 
@@ -2302,9 +2339,12 @@ def epilogue_subtile(
     (``tcgen05_epi_subtile_n``, the explicit-tile path: ``(per-CTA M,
     n)``) wins; then the plan's (128, 32) for promoted 16-bit rows that
     are staged, or for a plain 16-bit store on the 192- or 256-wide
-    two-CTA tile (``tcgen05_plain_narrow_subtile``: one output store and no auxiliary
-    operand -- a two-output or aux epilogue keeps CuTe's with-source
-    (128, 64) subtile there, 64 KiB of C rings for two outputs, and an
+    two-CTA tile (``tcgen05_plain_narrow_subtile``: one output store and no
+    auxiliary operand), or for a static-full row-major 16-bit epilogue reading
+    two or more auxiliary operands outside producer-warp TMA staging
+    (``tcgen05_multi_aux_subtile``) -- other two-output or single-aux
+    epilogues keep CuTe's with-source (128, 64) subtile there, 64 KiB of C
+    rings for two outputs, and an
     M-paired 512-row tile with ``c_stages <= 2`` also keeps (128, 64); the
     plan also asks for a single store over static full tiles, or over whole
     N and K tiles whose partial last M tile the TMA store clips); otherwise
@@ -2319,24 +2359,53 @@ def epilogue_subtile(
             epi_subtile_n,
         )
     out_bits = 32 if rowvec_facts is None else rowvec_facts.output_itemsize * 8
-    narrow_subtile = (
+    extents = state.matmul_compile_time_static_extents
+    multi_aux_narrow = (
         rowvec_facts is not None
         and constraints is not None
         and rowvec_facts.output_itemsize == 2
-        and (
-            stage_rows
-            and bool(rowvec_facts.rows)
-            and all(row.promoted for row in rowvec_facts.rows)
-        )
+        and rowvec_facts.multi_aux_operands
+        and not rowvec_facts.output_column_major
+        and aux_load_mode != TCGEN05_AUX_LOAD_MODE_TMA
+        and cluster_m in (2, 4)
+        and state.grouped_worklist_smem_facts is None
+        and not state.grouped_row_union_eligible
+        and extents is not None
+        and isinstance(extents[0], int)
+        and isinstance(extents[1], int)
+        and extents[0] % bm == 0
+        and extents[1] % bn == 0
         and tcgen05_explicit_epilogue_tile_supported(
-            is_two_cta=cluster_m in (2, 4),
+            is_two_cta=True,
             bm=bm,
             bn=bn,
             tile_shape=(128, 32, 32),
         )
-    ) or (
-        not tcgen05_m_pair_keeps_wide_epilogue_subtile(bm=bm, c_stages=c_stages)
-        and facts._plain_narrow_subtile_facts(state, bm=bm, bn=bn, cluster_m=cluster_m)
+    )
+    narrow_subtile = (
+        multi_aux_narrow
+        or (
+            rowvec_facts is not None
+            and constraints is not None
+            and rowvec_facts.output_itemsize == 2
+            and (
+                stage_rows
+                and bool(rowvec_facts.rows)
+                and all(row.promoted for row in rowvec_facts.rows)
+            )
+            and tcgen05_explicit_epilogue_tile_supported(
+                is_two_cta=cluster_m in (2, 4),
+                bm=bm,
+                bn=bn,
+                tile_shape=(128, 32, 32),
+            )
+        )
+        or (
+            not tcgen05_m_pair_keeps_wide_epilogue_subtile(bm=bm, c_stages=c_stages)
+            and facts._plain_narrow_subtile_facts(
+                state, bm=bm, bn=bn, cluster_m=cluster_m
+            )
+        )
     )
     if narrow_subtile:
         return 128, 32
@@ -2378,6 +2447,7 @@ def epilogue_subtile_count(
         stage_rows=_store_lowering_stages_rows(config),
         epi_subtile_n=epi_subtile_n_knob(config),
         c_stages=non_bool_int_knob(config, "tcgen05_c_stages", 2),
+        aux_load_mode=aux_load_mode_knob(config),
     )
     rows = (
         bm // 2
@@ -2436,6 +2506,7 @@ def aux_prefetch_depth_limit(
         stage_rows=_store_lowering_stages_rows(config),
         epi_subtile_n=epi_subtile_n_knob(config),
         c_stages=non_bool_int_knob(config, "tcgen05_c_stages", 2),
+        aux_load_mode=aux_load_mode_knob(config),
     )
     per_subtile = tcgen05_aux_subtile_fragment_bytes_per_thread(
         epi_tile_m=epi_tile_m,
@@ -2670,6 +2741,7 @@ def epi_tma_ab_stage_limit(
             epi_warps=epi_warps_knob(config),
             acc_stages=acc_stages_knob(config),
             aux_load_mode=TCGEN05_AUX_LOAD_MODE_EPI_TMA,
+            epilogue_layout=epilogue_layout_knob(config),
             aux_stages=aux_stages_knob(config),
             epi_subtile_n=epi_subtile_n_knob(config),
             epi_warp_groups=epi_warp_groups_knob(config),

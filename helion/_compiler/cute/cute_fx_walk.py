@@ -382,6 +382,17 @@ def aux_tensor_load_kind(
     if len(carrier_tile_shape) != 2:
         return None
 
+    if _matches_stride0_scalar(
+        aux_shape=aux_shape,
+        aux_tensor_shape=aux_tensor_shape,
+        aux_tensor_val=aux_tensor_val,
+        index_list=index_list,
+        carrier_tile_shape=carrier_tile_shape,
+        carrier_tile_index_nodes=carrier_tile_index_nodes,
+        carrier_global_shape=carrier_global_shape,
+    ):
+        return ("scalar", None)
+
     colvec = _matches_colvec_broadcast(
         aux_shape=aux_shape,
         aux_tensor_shape=aux_tensor_shape,
@@ -425,6 +436,69 @@ def aux_tensor_load_kind(
         carrier_tile_index_nodes=carrier_tile_index_nodes,
         carrier_global_shape=carrier_global_shape,
     )
+
+
+def _matches_stride0_scalar(
+    *,
+    aux_shape: tuple[object, ...],
+    aux_tensor_shape: tuple[object, ...],
+    aux_tensor_val: torch.Tensor,
+    index_list: Sequence[object],
+    carrier_tile_shape: tuple[object, ...],
+    carrier_tile_index_nodes: tuple[torch.fx.Node, ...] | None,
+    carrier_global_shape: tuple[object, ...] | None,
+) -> bool:
+    """Check whether a load reads a stride-0 broadcast of a single element
+    (e.g. ``st.expand(N)[tile_n]`` or ``st.expand(M, N)[tile_m, tile_n]``).
+
+    Every element lives at ``tensor.iterator`` (offset 0), so the load is a
+    tile-uniform scalar like ``scale[()]`` and returns ``("scalar", None)``
+    once its rank, index symbols, tile extents and global extents match the
+    carrier (rejecting OOB or wrong-axis views).
+    """
+    strides = aux_tensor_val.stride()
+    if (
+        not strides
+        or any(extent == 0 for extent in aux_tensor_val.shape)
+        or not all(
+            stride == 0 or extent == 1
+            for stride, extent in zip(strides, aux_tensor_val.shape, strict=True)
+        )
+    ):
+        return False
+    if not any(stride == 0 for stride in strides):
+        return False
+    if carrier_tile_index_nodes is None or len(carrier_tile_index_nodes) != 2:
+        return False
+    if len(aux_tensor_shape) == 1 and len(aux_shape) == 1 and len(index_list) == 1:
+        if index_list[0] is not carrier_tile_index_nodes[1]:
+            return False
+        if aux_shape[0] != carrier_tile_shape[1]:
+            return False
+        return carrier_global_shape is None or (
+            len(carrier_global_shape) == 2
+            and aux_tensor_shape[0] == carrier_global_shape[1]
+        )
+    if len(aux_tensor_shape) == 2 and len(aux_shape) == 2 and len(index_list) == 2:
+        if any(
+            idx is not expected
+            for idx, expected in zip(index_list, carrier_tile_index_nodes, strict=True)
+        ):
+            return False
+        if any(
+            aux_dim != carrier_dim
+            for aux_dim, carrier_dim in zip(aux_shape, carrier_tile_shape, strict=True)
+        ):
+            return False
+        if carrier_global_shape is not None:
+            if len(carrier_global_shape) != 2:
+                return False
+            if aux_tensor_shape[1] != carrier_global_shape[1]:
+                return False
+            if aux_tensor_shape[0] not in (1, carrier_global_shape[0]):
+                return False
+        return True
+    return False
 
 
 def _matches_broadcast(

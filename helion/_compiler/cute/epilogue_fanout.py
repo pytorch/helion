@@ -495,19 +495,46 @@ def fanout_schedule() -> dict[str, object]:
     }
 
 
-def schedule_supported(config: dict[str, object]) -> bool:
-    """Standard role-local stores, with one CTA or an M-paired CTA group."""
+def schedule_supported(
+    config: dict[str, object], *, allow_extra_schedules: bool = False
+) -> bool:
+    """Standard role-local stores, with one CTA or an M-paired CTA group.
+
+    Coverage-group carrier selectors pass ``allow_extra_schedules=False`` so
+    only the canonical ``persistent_interleaved`` schedule feeds single-output
+    hoist and swizzle witnesses. Shared fanout validation and codegen pass
+    ``allow_extra_schedules=True`` to also admit ``persistent_blocked`` and
+    CLC persistent role-local schedules.
+    """
     expected = fanout_schedule()
+    clc_extra = (
+        allow_extra_schedules
+        and config.get("tcgen05_persistence_model") == "clc_persistent"
+        and config.get("tcgen05_strategy") == "role_local_with_scheduler"
+        and config.get("tcgen05_warp_spec_scheduler_warps") == 1
+    )
+    for key, default in expected.items():
+        if allow_extra_schedules and key == "pid_type":
+            if config.get(key, default) not in (
+                "persistent_interleaved",
+                "persistent_blocked",
+            ):
+                return False
+            continue
+        if clc_extra and key in (
+            "tcgen05_persistence_model",
+            "tcgen05_strategy",
+            "tcgen05_warp_spec_scheduler_warps",
+        ):
+            continue
+        val = config.get(key, default)
+        if type(val) is not type(default) or val != default:
+            return False
     return (
-        all(
-            type(config.get(key, default)) is type(default)
-            and config.get(key, default) == default
-            for key, default in expected.items()
-        )
         # The register (SIMT) aux reads and the epilogue-issued aux TMA ring
         # both live inside the standard store body; the producer-warp ring
         # (``tma``) needs the scheduler strategy the fanout does not merge.
-        and config.get("tcgen05_aux_load_mode", "simt") in ("simt", "epi_tma")
+        config.get("tcgen05_aux_load_mode", "simt") in ("simt", "epi_tma")
         and type(config.get("tcgen05_cluster_m", 1)) is int
         and config.get("tcgen05_cluster_m", 1) in (1, 2)
         # The cluster's N multicast only shapes the mainloop and the tile
@@ -553,14 +580,14 @@ def store_protocol_supported(value: CuteTcgen05StoreValue) -> bool:
         value.use_role_local_epi
         and value.use_tma_store_epilogue
         and not value.tma_store_full_tiles_only
-        and not value.partial_output_tma_store
-        # A CTA pair stores its 128-row half of the 256-row pair tile (the
-        # same fact ``tcgen05_config.repair._pair_fanout_refusal`` requires of
-        # the config, which admits the pair's N tile and ring depth from the
+        # A CTA pair stores its 128-row half of the 256-row pair tile (or two
+        # 256-row M subtiles on M-paired bm=512; the same fact
+        # ``tcgen05_config.repair._pair_fanout_refusal`` requires of the
+        # config, which admits the pair's N tile and ring depth from the
         # SMEM budget); the ring depth is judged per epilogue warp group.
         and (
             not value.lifecycle_context.is_two_cta
-            or value.bm == TCGEN05_TWO_CTA_BLOCK_M
+            or value.bm in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
             and value.c_stages_per_group in (1, 2)
         )
         and value.orientation is Tcgen05Orientation.MN
@@ -808,6 +835,8 @@ class FanoutStore:
     loop_header: str = ""
     body_indent: str = ""
     post_loop: str = ""
+    # M-paired subtile count (2 for block_m=512, else 1).
+    msub_count: int = 1
 
 
 def combine_stores(first: FanoutStore, second: FanoutStore) -> None:
@@ -890,4 +919,9 @@ def combine_stores(first: FanoutStore, second: FanoutStore) -> None:
         + second.advance
     )
     source = "\n".join((*first.setup, *second.setup_without_acquire, loop))
+    if first.msub_count > 1:
+        source = (
+            f"for _tcgen05_msub in cutlass.range({first.msub_count}, unroll_full=True):\n"
+            + textwrap.indent(source, "    ")
+        )
     first.main.body[:] = ast.parse(textwrap.dedent(source)).body

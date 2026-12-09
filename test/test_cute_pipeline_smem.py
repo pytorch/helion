@@ -359,10 +359,10 @@ def test_inductor_cast_bias_row_stages_promoted() -> None:
     assert "cute.autovec_copy(tcgen05_tTR_gAux_subtile" not in code
 
 
-def test_bias_rows_record_their_width_and_columns_decline() -> None:
+def test_bias_rows_and_columns_record_pipeline_smem_facts() -> None:
     """An FP32 bias row on a 16-bit GEMM stages unpromoted, four bytes a
-    column; a broadcast column (``scale[row]``) has no modeled stage and
-    still declines the proof; an explicit (1, N) row needs no stage."""
+    column; a broadcast column (``scale[row]``) reads into a per-thread
+    register scalar and needs no stage; an explicit (1, N) row needs no stage."""
     a, b, out = _args()
     bias = torch.empty(b.shape[1], dtype=torch.float32)
     facts = _biased_gemm._bind_isolated(
@@ -371,8 +371,11 @@ def test_bias_rows_record_their_width_and_columns_decline() -> None:
     assert facts is not None
     assert facts.rows == (Tcgen05RowvecAuxRow(itemsize=4, promoted=False),)
     column = torch.empty(a.shape[0], 1, dtype=a.dtype).expand_as(out)
-    bound = _masked_gemm._bind_isolated((a, b, column, out))
-    assert bound.config_spec._cute_tcgen05_config.pipeline_smem_facts is None
+    col_facts = _masked_gemm._bind_isolated(
+        (a, b, column, out)
+    ).config_spec._cute_tcgen05_config.pipeline_smem_facts
+    assert col_facts is not None and col_facts.has_auxiliary_loads
+    assert col_facts.rows == () and col_facts.exact_aux_itemsizes == ()
     # an explicit (1, N) row is read in place: no stage to charge
     row = torch.empty(1, out.shape[1], dtype=a.dtype)
     facts = _masked_gemm._bind_isolated(
