@@ -943,8 +943,20 @@ KERNEL_MAPPINGS: dict[str, tuple[str, ...]] = {
     ),
     "grouped_gemm": (
         "tritonbench.operators.grouped_gemm.operator",
-        "examples.grouped_gemm",
-        "grouped_gemm_jagged_persistent_tritonbench",
+        [
+            # Packs the inputs in every timed call, as the CI baseline
+            # aten_grouped_mm does.
+            ("examples.grouped_gemm", "grouped_gemm_jagged_persistent_tritonbench"),
+            # Packs them once, as preprocessed_aten_grouped_mm does. Benchmark
+            # CI runs the implementations whose names start with one of the
+            # -speedup entries of KERNEL_METRIC_MAPPINGS, which leave this one
+            # out (--list-impls-for-benchmark-ci, --only-match-mode
+            # prefix-with-baseline).
+            (
+                "examples.grouped_gemm",
+                "grouped_gemm_jagged_persistent_preprocessed_tritonbench",
+            ),
+        ],
         {
             "num_inputs": 6,  # grouped_gemm takes long time on Benchmark CI, so use fewer inputs instead.
             # tritonbench's torch_compile_grouped_gemm recompiles during CUDA graph
@@ -2246,8 +2258,12 @@ def run_kernel_variants(
                     f"({len(shapes)}) for {kernel_name}/{func_name}, skipping"
                 )
                 continue
+            # The first variant reports helion_compile_time_s, as a
+            # single-variant kernel does, and the others a name of their own,
+            # whichever variants a run selects (Benchmark CI runs only
+            # grouped_gemm's first).
             metric_name = "helion_compile_time_s"
-            if len(variants) > 1:
+            if func_name != variants[0][1]:
                 metric_name = f"helion_{func_name}_compile_time_s"
             results.append(
                 RunResult(

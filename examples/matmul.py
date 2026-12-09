@@ -20,6 +20,7 @@ from helion._compat import use_tileir_tunables
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import run_example
+from helion.autotuner import PowerOfTwoFragment
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -70,6 +71,130 @@ def matmul(
 
 
 # %%
+@helion.kernel(
+    static_shapes=True,
+    # As for matmul: tl.dot is pipelined with num_stages.
+    autotune_config_overrides={
+        "range_unroll_factors": [0, 0],
+        "range_num_stages": [0, 0],
+    }
+    if not use_tileir_tunables()
+    else {},
+    # Seeds for the search, which from the default (16x16 tiles, no split)
+    # does not reach large tiles split many ways: more splits for fewer
+    # output tiles, and none for many.
+    autotune_seed_configs=[
+        helion.Config(block_sizes=[128, 128, 64], num_warps=4, num_stages=2, split_k=8),
+        helion.Config(
+            block_sizes=[128, 256, 64], num_warps=8, num_stages=2, split_k=16
+        ),
+        helion.Config(
+            block_sizes=[256, 256, 64], num_warps=8, num_stages=2, split_k=64
+        ),
+        helion.Config(block_sizes=[256, 256, 64], num_warps=8, num_stages=2, split_k=1),
+    ],
+    # The partial sums of a split are added up by torch after the kernel.
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def matmul_split_k_partials(x: Tensor, y: Tensor, alpha: float = 1.0) -> Tensor:
+    """
+    Computes ``alpha * (x @ y)``, splitting the reduction over k across programs.
+
+    A product with a long reduction and a small output, such as the weight
+    gradient of a linear layer (``x`` is the transposed activations, k the
+    batch), has too few output tiles to fill the GPU. The ``split_k`` tunable
+    lets the autotuner cut k into chunks computed by separate programs: each
+    writes its fp32 partial sum and torch adds them up, so the result is as
+    accurate as one pass over k and deterministic. With ``split_k == 1`` each
+    program covers all of k and stores its tile, as ``matmul`` does.
+
+    Supported on the Triton backend (Pallas lowers its device ``if`` as
+    ``lax.cond``, tracing the dead branch) for k >= 2: k = 0 divides by zero,
+    and at k = 1 type propagation does not merge its two k loops' tiles. The
+    backward computes other cases with ``matmul`` (``_splits_weight_grad``).
+    Args:
+        x (Tensor): Left matrix of shape [m, k].
+        y (Tensor): Right matrix of shape [k, n].
+        alpha (float, optional): Scale applied to the product. Defaults to 1.0.
+    Returns:
+        Tensor: Resulting matrix of shape [m, n].
+    """
+    m, k = x.size()
+    k2, n = y.size()
+    assert k == k2, f"size mismatch {k} != {k2}"
+    out = torch.empty(
+        [m, n], dtype=torch.promote_types(x.dtype, y.dtype), device=x.device
+    )
+    split_k = hl.register_tunable("split_k", PowerOfTwoFragment(1, 256))
+    # block_k serves the k loops of both paths below.
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    # split_k chunks of whole k tiles (fewer if k has fewer tiles), each
+    # program's fp32 partial sum in its own slice of partials. Beyond one
+    # slice, the partials hold no more elements than the inputs (more splits
+    # of a large output cost more memory than they could save in time) and
+    # fewer than 2**31: the kernel's index type is chosen from its inputs.
+    max_splits = max(1, min((m + n) * k, 2**31 - 1) // max(m * n, 1))
+    k_block = helion.cdiv(helion.cdiv(k, min(split_k, max_splits)), block_k) * block_k
+    num_splits = helion.cdiv(k, k_block)
+    partials = torch.empty(
+        [num_splits if split_k > 1 else 0, m, n],
+        dtype=torch.float32,
+        device=x.device,
+    )
+    for tile_m, tile_n, outer_k in hl.tile(
+        [m, n, k], block_size=[block_m, block_n, k_block]
+    ):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        if split_k == 1:
+            # A loop over all of k has static bounds, which the split's does not.
+            for tile_k in hl.tile(k, block_size=block_k):
+                acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+            out[tile_m, tile_n] = alpha * acc
+        else:
+            for tile_k in hl.tile(outer_k.begin, outer_k.end, block_size=block_k):
+                acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+            partials[outer_k.id, tile_m, tile_n] = acc
+    if split_k > 1:
+        # alpha scales the sum, as it scales acc above: scaling each partial
+        # could overflow where the sum does not.
+        total = partials.sum(0)
+        if alpha != 1.0:
+            total = alpha * total
+        out = total.to(out.dtype)
+    return out
+
+
+def _splits_weight_grad(mat1: Tensor, grad_out: Tensor) -> bool:
+    """
+    Whether the backward computes ``mat1.T @ grad_out``, the gradient of
+    ``mat1 @ mat2`` with respect to ``mat2``, with ``matmul_split_k_partials``.
+
+    That gradient reduces over the rows of ``mat1`` (the batch), usually the
+    long dimension, which the split kernel cuts across programs: on the
+    Triton backend, where it was tuned and measured, for a batch of at least
+    2 rows and a gradient with something to compute (no empty dimension).
+    Other backends and shapes compute the gradient with ``matmul``. Both
+    kernels must be on Triton, so that a backend set on ``matmul`` alone
+    still moves the whole backward.
+    Args:
+        mat1 (Tensor): Left matrix of the product, of shape [k, m].
+        grad_out (Tensor): Gradient of the product, of shape [k, n].
+    Returns:
+        bool: True for the split kernel, False for ``matmul``.
+    """
+    k, m = mat1.size()
+    return (
+        matmul.settings.backend == "triton"
+        and matmul_split_k_partials.settings.backend == "triton"
+        and k >= 2
+        and m >= 1
+        and grad_out.size(1) >= 1
+    )
+
+
+# %%
 class MatMulFunction(torch.autograd.Function):
     @staticmethod
     def forward(  # pyrefly: ignore [bad-override]
@@ -90,7 +215,13 @@ class MatMulFunction(torch.autograd.Function):
         grad_out = grad_outputs[0]
         mat1, mat2 = ctx.saved_tensors
         grad_mat1 = matmul(grad_out, mat2.T) if ctx.needs_input_grad[0] else None
-        grad_mat2 = matmul(mat1.T, grad_out) if ctx.needs_input_grad[1] else None
+        grad_mat2 = None
+        if ctx.needs_input_grad[1]:
+            grad_mat2 = (
+                matmul_split_k_partials(mat1.T, grad_out)
+                if _splits_weight_grad(mat1, grad_out)
+                else matmul(mat1.T, grad_out)
+            )
         return grad_mat1, grad_mat2
 
 
@@ -151,11 +282,14 @@ class AddMMFunction(torch.autograd.Function):
             )
         grad_mat2 = None
         if ctx.needs_input_grad[2]:
-            grad_mat2 = (
-                matmul(mat1.T, grad_out)
-                if alpha == 1.0
-                else matmul(mat1.T, grad_out, scale_by_alpha)
-            )
+            if _splits_weight_grad(mat1, grad_out):
+                grad_mat2 = matmul_split_k_partials(mat1.T, grad_out, alpha)
+            else:
+                grad_mat2 = (
+                    matmul(mat1.T, grad_out)
+                    if alpha == 1.0
+                    else matmul(mat1.T, grad_out, scale_by_alpha)
+                )
         return grad_bias, grad_mat1, grad_mat2, None, None
 
 

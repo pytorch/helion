@@ -18,20 +18,20 @@ Key ideas used in this implementation:
 - Use data-dependent tiling over the concatenated row dimension to efficiently
   support jagged group sizes (different ``M_i`` per group) without padding.
 
-Four kernels are provided:
+Five kernels are provided:
 
 1) ``grouped_gemm_jagged`` - a simple kernel that iterates groups and tiles
    dynamically.
-
 2) ``grouped_gemm_jagged_persistent`` - a persistent kernel with dynamic tile
    assignment for better load balancing across streaming multiprocessors (SMs).
-
 3) ``grouped_gemm_shared_weight`` - the shared-weight product as one static
    tile space over the packed rows, with persistence left to the autotuner
    (the plain GEMM formulation, which gets the autotuner's GEMM search).
-
 4) ``grouped_gemm_jagged_moe`` - the simple kernel with one weight matrix per
    group, ``B[g]``, as in a Mixture-of-Experts layer.
+5) ``grouped_gemm_jagged_persistent_round_robin`` - the persistent kernel in
+   the form tuned for the Triton backend: tiles dealt round-robin across
+   groups, up to 256x256.
 """
 
 # %%
@@ -341,6 +341,161 @@ def grouped_gemm_jagged_moe(
 
 
 # %%
+# Grouped GEMM Kernel - Persistent, Tuned for Triton
+# --------------------------------------------------
+
+
+# %%
+@helion.kernel(static_shapes=False)
+def grouped_gemm_jagged_persistent_round_robin(
+    A_packed: torch.Tensor,  # [total_M, K]
+    B: torch.Tensor,  # [K, N]
+    group_offsets: torch.Tensor,  # [G+1], row offsets into A_packed
+) -> torch.Tensor:
+    """
+    Persistent grouped GEMM whose output tiles are dealt round-robin across
+    groups: the form of ``grouped_gemm_jagged_persistent`` tuned for the
+    Triton backend, where the TritonBench wrappers below run it.
+
+    It differs from ``grouped_gemm_jagged_persistent`` in three ways:
+
+    - The tiles of all groups, one group after the other, are dealt to the
+      workers round-robin, so that groups with fewer tiles than there are
+      workers do not all land on the low-numbered workers, and each worker
+      steps only through the tiles it takes. Each group's deal starts after
+      a count of the earlier groups' tiles, ``group_start // BLOCK_M`` row
+      tiles per column of tiles: exact when their sizes are multiples of
+      ``BLOCK_M``, and low otherwise, so that groups of fewer rows than
+      ``BLOCK_M`` can start on the same workers.
+    - Tiles range up to 256x256 (large bf16 GEMMs want 256-wide tiles on AMD
+      MI350).
+    - The output is allocated with ``torch.empty`` instead of ``torch.zeros``:
+      every output element of a group is stored by exactly one tile.
+
+    ``grouped_gemm_jagged_persistent`` keeps its schedule, which the CuTe
+    backend's segmented-matmul normalization reads back as a per-group tile
+    loop.
+
+    Args:
+        A_packed: Packed A, concatenated by rows across groups, ``[sum(M_i), K]``.
+        B: Shared weight matrix, ``[K, N]``.
+        group_offsets: Row offsets delimiting each group within ``A_packed``,
+            ``[G+1]``. Rows that no group covers are left uninitialized
+            (the offsets of ``_pack_group_inputs`` cover every row).
+
+    Returns:
+        Output tensor of shape ``[sum(M_i), N]``.
+    """
+    # One program per worker, as in grouped_gemm_jagged_persistent.
+    num_workers = helion.runtime.get_num_sm(A_packed.device)
+
+    # Tunable block sizes for M and N, up to 256 wide.
+    BLOCK_M = hl.register_block_size(32, 256)
+    BLOCK_N = hl.register_block_size(32, 256)
+    total_M, K = A_packed.shape
+    K2, N = B.shape
+    assert K == K2
+
+    # Every output element of a group is stored by exactly one tile.
+    out = torch.empty(
+        total_M,
+        N,
+        dtype=torch.promote_types(A_packed.dtype, B.dtype),
+        device=A_packed.device,
+    )
+
+    G = group_offsets.size(0) - 1
+
+    for worker_id in hl.grid(num_workers):
+        for g in hl.grid(G):
+            group_start = group_offsets[g]
+            group_end = group_offsets[g + 1]
+            m_size = group_end - group_start
+
+            if m_size > 0:
+                # Tile grid of the group (the row tiles counted from
+                # m_size - 1, so that no intermediate exceeds m_size)
+                num_m_tiles = (m_size - 1) // BLOCK_M + 1
+                num_n_tiles = (N + BLOCK_N - 1) // BLOCK_N
+                # With int32 offsets and N < 2**31, the tile counts and tile
+                # indices below stay under 2**31 for outputs of fewer than
+                # 2**40 elements: tiles are at least 32x32, and for r rows
+                # (r <= total_M), ceil(r / 32) * ceil(N / 32) is at most
+                # r * N / 1024 + r / 32 + N / 32 + 1.
+                num_group_tiles = num_m_tiles * num_n_tiles
+
+                # The deal continues from the earlier groups. This count of
+                # their tiles is exact when their sizes are multiples of
+                # BLOCK_M and low otherwise, so that the deal may start on
+                # workers that took the previous group's last tiles: that
+                # costs balance, not results, since any start gives every
+                # tile of the group to exactly one worker.
+                tiles_before = group_start // BLOCK_M * num_n_tiles
+                # The worker's first tile of the group, in [0, num_workers):
+                # Helion's % follows Python, whatever the dividend's sign.
+                first_tile = (worker_id - tiles_before) % num_workers
+                # The worker takes tiles first_tile, first_tile + num_workers,
+                # ... below num_group_tiles: exactly this many.
+                worker_tiles = (
+                    num_group_tiles - first_tile + num_workers - 1
+                ) // num_workers
+                for local_tile in hl.grid(worker_tiles):
+                    tile_in_group = local_tile * num_workers + first_tile
+                    # Convert linear tile index to 2D (M, N) tile coordinates
+                    # pyrefly: ignore[unsupported-operation]
+                    m_tile_idx = tile_in_group % num_m_tiles
+                    # pyrefly: ignore[unsupported-operation]
+                    n_tile_idx = tile_in_group // num_m_tiles
+
+                    # Compute global memory indices for current tile
+                    base_row = group_start + m_tile_idx * BLOCK_M
+                    # pyrefly: ignore[unsupported-operation]
+                    base_col = n_tile_idx * BLOCK_N
+
+                    # Generate row and column index ranges for tile access
+                    row_idx = base_row + hl.arange(BLOCK_M)
+                    col_idx = base_col + hl.arange(BLOCK_N)
+
+                    # Apply boundary masks to handle partial tiles at edges
+                    rows_valid = row_idx < group_end
+                    cols_valid = col_idx < N
+
+                    # Initialize FP32 accumulator for numerical precision
+                    acc = hl.zeros([BLOCK_M, BLOCK_N], dtype=torch.float32)
+
+                    # Iterate over K dimension in blocks for matrix multiplication
+                    for k_tile in hl.tile(K):
+                        k_idx = k_tile.index
+
+                        # Load tiles from A_packed and B with boundary checking
+                        a_blk = hl.load(
+                            A_packed,
+                            [row_idx, k_idx],
+                            extra_mask=rows_valid[:, None],  # pyrefly: ignore[bad-index]
+                        )
+                        b_blk = hl.load(
+                            B,
+                            [k_idx, col_idx],
+                            extra_mask=cols_valid[None, :],  # pyrefly: ignore[bad-index]
+                        )
+
+                        # Perform tile-level matrix multiplication and accumulate
+                        acc = torch.addmm(acc, a_blk, b_blk)
+
+                    # Write accumulated result to output with boundary masking
+                    # pyrefly: ignore[bad-index]
+                    valid_2d = rows_valid[:, None] & cols_valid[None, :]
+                    hl.store(
+                        out,
+                        [row_idx, col_idx],
+                        acc.to(out.dtype),
+                        extra_mask=valid_2d,
+                    )
+
+    return out
+
+
+# %%
 # Data Preparation Utilities
 # --------------------------
 
@@ -377,6 +532,31 @@ def _pack_group_inputs(
     return A_packed, B_shared, group_offsets
 
 
+def _pack_group_inputs_per_call(
+    group_A: list[torch.Tensor], group_B: list[torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    ``_pack_group_inputs`` for packing inside a timed call: the same tensors
+    (under the same expectations), built without waiting for the device on
+    CUDA and ROCm.
+
+    ``torch.tensor(..., device=...)`` copies the offsets from pageable host
+    memory, which waits for the work queued on the device, so a timed loop
+    would leave the device idle while the host launches the next call. On
+    CUDA and ROCm devices the offsets are built in pinned host memory and
+    copied asynchronously; the caching host allocator keeps the buffer until
+    the copy has run. Elsewhere they are copied from pageable memory, as in
+    ``_pack_group_inputs``.
+    """
+    device = group_A[0].device
+    starts = [0, *itertools.accumulate(int(a.size(0)) for a in group_A)]
+    pinned = device.type == "cuda"
+    group_offsets = torch.tensor(
+        starts, dtype=torch.int32, device=torch.device("cpu"), pin_memory=pinned
+    ).to(device, non_blocking=pinned)
+    return torch.cat(group_A, dim=0), group_B[0], group_offsets
+
+
 # %%
 # TritonBench Integration Wrappers
 # --------------------------------
@@ -407,6 +587,18 @@ def grouped_gemm_shared_weight_example(
     return grouped_gemm_shared_weight(A_packed, B_shared, group_offsets)
 
 
+def _tritonbench_persistent_kernel() -> helion.Kernel[torch.Tensor]:
+    """
+    The persistent kernel of the TritonBench wrappers below:
+    ``grouped_gemm_jagged_persistent_round_robin`` on the Triton backend, where
+    it was tuned, and ``grouped_gemm_jagged_persistent`` on the others, TileIR
+    (which extends the Triton backend) among them.
+    """
+    if grouped_gemm_jagged_persistent_round_robin.settings.backend == "triton":
+        return grouped_gemm_jagged_persistent_round_robin
+    return grouped_gemm_jagged_persistent
+
+
 def grouped_gemm_jagged_persistent_tritonbench(
     tb_op: object,
     group_A: list[torch.Tensor],
@@ -414,15 +606,38 @@ def grouped_gemm_jagged_persistent_tritonbench(
     w: torch.Tensor | None = None,
     split: torch.Tensor | None = None,
 ) -> Callable[[], torch.Tensor]:
-    """Adapter for persistent grouped GEMM kernel with dynamic work distribution for TritonBench."""
+    """Adapter for persistent grouped GEMM kernel with dynamic work distribution for TritonBench.
+
+    Every timed call packs the inputs, as TritonBench's ``aten_grouped_mm``
+    baseline does (``grouped_gemm_jagged_persistent_preprocessed_tritonbench``
+    packs once, as ``preprocessed_aten_grouped_mm`` does).
+    """
+    kernel = _tritonbench_persistent_kernel()
 
     def inner() -> torch.Tensor:
-        A_packed, B_shared, group_offsets = _pack_group_inputs(group_A, group_B)
-        return grouped_gemm_jagged_persistent(
-            A_packed,
-            B_shared,
-            group_offsets,
+        A_packed, B_shared, group_offsets = _pack_group_inputs_per_call(
+            group_A, group_B
         )
+        return kernel(A_packed, B_shared, group_offsets)
+
+    return inner
+
+
+def grouped_gemm_jagged_persistent_preprocessed_tritonbench(
+    tb_op: object,
+    group_A: list[torch.Tensor],
+    group_B: list[torch.Tensor],
+    w: torch.Tensor | None = None,
+    split: torch.Tensor | None = None,
+) -> Callable[[], torch.Tensor]:
+    """Adapter for the persistent grouped GEMM kernel with the inputs packed once,
+    outside the timed call, as TritonBench's ``preprocessed_aten_grouped_mm``
+    does."""
+    kernel = _tritonbench_persistent_kernel()
+    A_packed, B_shared, group_offsets = _pack_group_inputs(group_A, group_B)
+
+    def inner() -> torch.Tensor:
+        return kernel(A_packed, B_shared, group_offsets)
 
     return inner
 
@@ -472,6 +687,17 @@ def grouped_gemm_jagged_persistent_example(
     return grouped_gemm_jagged_persistent(A_packed, B_shared, group_offsets)
 
 
+def grouped_gemm_jagged_persistent_round_robin_example(
+    group_A: list[torch.Tensor], group_B: list[torch.Tensor]
+) -> torch.Tensor:
+    """
+    Wrapper to run grouped_gemm_jagged_persistent_round_robin with unpacked
+    TritonBench inputs.
+    """
+    A_packed, B_shared, group_offsets = _pack_group_inputs(group_A, group_B)
+    return grouped_gemm_jagged_persistent_round_robin(A_packed, B_shared, group_offsets)
+
+
 # %%
 # Test Harness and Validation
 # ---------------------------
@@ -519,6 +745,18 @@ def main() -> None:
         atol=1e-2,
     )
     print("✓ Persistent kernel passed")
+
+    # The round-robin form is tuned for the Triton backend, where the
+    # TritonBench wrappers run it.
+    if grouped_gemm_jagged_persistent_round_robin.settings.backend == "triton":
+        run_example(
+            grouped_gemm_jagged_persistent_round_robin_example,
+            _reference_grouped_gemm,
+            (group_A, group_B),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        print("✓ Round-robin persistent kernel passed")
 
     A_packed, _, group_offsets = _pack_group_inputs(group_A, group_B)
     B = torch.randn(G, K, N, device=device, dtype=dtype)
