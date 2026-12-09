@@ -51,6 +51,21 @@ def other_rows_logsumexp(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def logsumexp_plus_draw(x: torch.Tensor, seed: torch.Tensor) -> torch.Tensor:
+    """logsumexp plus a uniform draw counted from the row's max: the draw sits
+    between the max and the exp-sum, which still fold."""
+    n, v = x.shape
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        row = x[tile_n, :]
+        m = torch.amax(row, dim=-1, keepdim=True)
+        draw = hl.rand([], seed=seed[()], offsets=m.to(torch.int64))
+        s = torch.sum(torch.exp(row - m), dim=-1, keepdim=True)
+        out[tile_n] = (m + torch.log(s) + draw).squeeze(-1)
+    return out
+
+
 def _reduction_loops(msl: str) -> int:
     return msl.count("for (int roffset_1 ")
 
@@ -132,6 +147,14 @@ def test_long_rows_fold_without_fusion(v, dtype, loops):
         kernel, (torch.randn(4, v).to(dtype), torch.randint(v, (4,))), config
     )
     assert _reduction_loops(msl) == loops
+
+
+def test_a_draw_between_the_loops_keeps_the_fold():
+    config = helion.Config(**{**ROLLED.config, "reduction_fusion": False})
+    args = (torch.randn(16, 32768), torch.tensor(7))
+    msl = render_msl(logsumexp_plus_draw, args, config)
+    assert "helion_philox_uniform(" in msl
+    assert _reduction_loops(msl) == 1
 
 
 def test_dynamic_rows_need_fusion():
