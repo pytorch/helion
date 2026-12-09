@@ -491,47 +491,46 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
     ) -> None:
         """Write one lane's four ``mma.sync`` results through the sink's
         window: the two adjacent columns of a row leave as one aligned vector
-        store when the window is a proved packet walk, else as two scalar
-        stores.  Each value takes the dot's result dtype and then the
-        tensor's, exactly as the staged tile and its store did."""
-        assert sink.address is not None and sink.dtype is not None
-        itemsize = sink.dtype.itemsize
-        scalar = self.dtype(sink.dtype)
+        store when the window is a proved packet walk and the launched output
+        has the required alignment, else as two scalar stores. Each value takes
+        the dot's result dtype and then the tensor's, as the staged tile did."""
+        assert sink.address is not None and sink.tensor is not None
+        address = sink.address
+        dtype = sink.tensor.value.dtype
+        scalar = self.dtype(dtype)
         paired = sink.lanes is not None and sink.lanes % 2 == 0 and cols % 2 == 0
 
         def value(name: str) -> str:
-            return self.cast(self.cast(name, out_dtype), sink.dtype)
+            return self.cast(self.cast(name, out_dtype), dtype)
+
+        def guarded_address(coords: tuple[str, ...]) -> tuple[str, str]:
+            pointer, mask = address(coords)
+            r, col = coords[-2:]
+            return pointer, self.predicate(
+                [mask, *self.in_bounds(r, rows, 16), *self.in_bounds(col, cols)]
+            )
 
         for first in (0, 2):
             (r, c0), (_, c1) = slots[first], slots[first + 1]
             if not paired:
                 for name, c in zip(accs[first : first + 2], (c0, c1), strict=True):
-                    pointer, mask = sink.address((*batch, r, c))
-                    guard = self.predicate(
-                        [mask, *self.in_bounds(r, rows, 16), *self.in_bounds(c, cols)]
-                    )
+                    pointer, guard = guarded_address((*batch, r, c))
                     self.emit(f"if {guard}:\n    {pointer}.store({value(name)})")
                 continue
-            # ``c0`` is even and the packet proof makes every even column of
-            # the window ``2 * itemsize``-aligned; ``cols`` is even, so the
-            # pair is in bounds together.
-            pointer, mask = sink.address((*batch, r, c0))
-            guard = self.predicate(
-                [mask, *self.in_bounds(r, rows, 16), *self.in_bounds(c0, cols)]
-            )
             packet = self.df.new_var("fragment_mma_packet")
             self.emit(
                 f"{packet} = cute.make_rmem_tensor(cute.make_layout((2,)), {scalar})"
             )
             self.emit(f"{packet}[0] = {value(accs[first])}")
             self.emit(f"{packet}[1] = {value(accs[first + 1])}")
-            atom = (
-                "cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), "
-                f"{scalar}, num_bits_per_copy={16 * itemsize})"
-            )
-            self.emit(
-                f"if {guard}:\n"
-                f"    cute.copy({atom}, {packet}, cute.make_tensor({pointer}.align({2 * itemsize}), cute.make_layout((2,))))"
+            self.copy_host_packet(
+                sink.tensor,
+                guarded_address,
+                (*batch, r, c0),
+                packet,
+                dtype,
+                2,
+                store=True,
             )
 
     def emit_mma(

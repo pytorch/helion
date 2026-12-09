@@ -210,7 +210,7 @@ class DirectStoreSink:
 
     node: Node
     shape: tuple[int, ...] | None = None
-    dtype: torch.dtype | None = None
+    tensor: HostTensor | None = None
     address: Callable[[tuple[str, ...]], tuple[str, str]] | None = None
     # ``cute_fragment_vector_io``'s packet width when the window is proved to
     # walk whole aligned 16-byte packets: the two adjacent columns of one

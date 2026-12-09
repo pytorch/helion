@@ -12823,6 +12823,73 @@ these labelled lines.
   last writes the file, which serves the calls of other shapes), and
   `test_dynamic_standalone_checks_baked_inputs` its two checks.
 
+## cute-view-proof-follows-slice-bounds-the-key-does-not-hold
+
+- Area: the input-view proof of the CuTe backend (`input_view_copy_facts`,
+  `helion/_compiler/cute/input_view_layout.py`), its branch that follows
+  a relative slice of an input in the host code of a static-shape kernel,
+  for a slice whose bounds read a module global or an attribute of a
+  module; and the readers of the facts it gives: the copy facts of the
+  collective matmul (`_copy_tensor_facts`,
+  `helion/_compiler/cute/collective_matmul.py`), the TMA alignment check of
+  tcgen05 operands (`_tcgen05_tma_tensor_is_aligned`,
+  `helion/_compiler/cute/cute_mma.py`) and the 16-byte check of the tcgen05
+  operand prologue (`_tensor_is_16b_aligned`,
+  `helion/_compiler/cute/tcgen05/operand_prologue.py`).
+- What is wrong: the branch takes any subscript whose values are not
+  tensors and proves the view from the slice's offset in the trace. The
+  key of a binding holds the input's dtype, sizes, strides and pointer
+  residue, but not the module globals that the host code reads, which are
+  read again at each call (`_function_fast_dispatch_key`,
+  `helion/runtime/kernel.py`). Bounds that move by the same amount keep
+  the view's sizes and strides, so the binding of the first bounds serves
+  a call whose view starts elsewhere:
+
+  ```python
+  limits = types.ModuleType("limits")
+  limits.start, limits.stop = 0, 64
+
+  @helion.kernel(backend="cute", static_shapes=True)
+  def sliced(w):
+      w1 = w[:, limits.start : limits.stop]
+      out = torch.empty_like(w1)
+      for tile_m, tile_n in hl.tile(w1.size()):
+          out[tile_m, tile_n] = w1[tile_m, tile_n]
+      return out
+  ```
+
+  `input_view_copy_facts` proves nothing unless `input_tensor_metadata`
+  is among the binding's specialization facts. This copy kernel registers
+  none of its own; heuristics register the fact through their
+  `CACHE_SPECIALIZATION_FACTS`, and the bind-time TMA proof of tcgen05
+  operands adds it while it runs under static shapes
+  (`_host_function_tma_proof_scope`, `helion/_compiler/cute/cute_mma.py`).
+  For a bf16 `w` of `[64, 72]`, bound on the CPU (`Kernel.bind` under a
+  B200 model) with the fact added and the input's base alignment given,
+  as `test/test_cute_input_view_layout.py` gives both
+  (`tensor_has_specialized_base_alignment` patched), the proof of the
+  view at `0:64` is 16-byte copy facts with strides `(72, 1)`. With the
+  bounds set to `1:65`, `Kernel.specialization_key` of the call is the
+  same and `Kernel.bind` returns the binding made at `0:64`, while the
+  view starts 2 bytes into the input; a binding made at `1:65` gets no
+  facts. The readers above take the facts for the view's alignment in
+  every call that the binding serves (read in the code). Measured on
+  `main` at `c0e91ae08` on the CPU: the facts, the key and the binding
+  that the second bind returns; no kernel was run on a device.
+- Since: on `main` when the entry was added.
+- Why deferred: the branch looks only at the types of the subscript's
+  values, not at where they come from. A fix declines a slice whose
+  bounds read a value that the key does not hold: a module global, an
+  attribute of a module or a value computed from one, found through the
+  origins of the subscript's values; or, more simply, it declines every
+  bound that is not a literal, which also withdraws the copy facts and
+  TMA proofs of operands sliced at bounds computed from their sizes. Either
+  changes the copies and TMA loads that the collective matmul and the
+  tcgen05 kernels generate for the kernels that slice an input at such
+  bounds today, which only the GPU lanes and timings of those matmuls can
+  judge.
+- Pinned by: none.
+
 ## cute-packet-base-proof-places-views-on-the-stand-in
 
 - Area: the base-pointer proof of the CuTe backend's packets
@@ -12892,6 +12959,70 @@ these labelled lines.
   bindings, the generated code and the timing of kernels that view an
   input at an offset correctly today, across the lowerings that read the
   proof.
+- Pinned by: none.
+
+## cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace
+
+- Area: the base-pointer proofs of the CuTe backend's packets, in
+  `helion/_compiler/cute/memory_ops.py`: `cute_tensor_base_is_aligned` (its
+  branch for compiler-allocated storage), `tensor_proven_base_alignment` (its
+  branch for storage no input owns) and, for inputs,
+  `tensor_has_specialized_base_alignment`. About 60 call sites in some 40
+  modules read them (tile and reduction packets, MMA and tcgen05 operands
+  and epilogues, gathers). The case is a static-shape kernel whose wrapper
+  places a tensor by a value that it reads from an input at run time. The
+  fragment packet routes (`cute_fragment_vector_io`,
+  `cute_fragment_packet_loads`, the direct MMA pair store, the warp carry
+  and its row dot) test the launched pointer alignment and are not
+  affected.
+- What is wrong: the wrapper computes with each call's tensors, while a
+  static-shape trace reads them on stand-ins at storage offset 0
+  (`tensor-storage-property-taken-at-trace-time`). Take a fresh allocation
+  viewed at an input's offset:
+
+  ```python
+  @helion.kernel(
+      backend="cute",
+      static_shapes=True,
+      ignore_warnings=[helion.exc.TensorOperationInWrapper],
+  )
+  def clone_view_sum(x):
+      v = x.clone().as_strided((2048, 764), (768, 1), x.storage_offset())
+      out = torch.empty([764], dtype=torch.float32, device=x.device)
+      for tile_c in hl.tile(764):
+          out[tile_c] = torch.sum(v[:, tile_c], 0)
+      return out
+
+  x = torch.randn(2048 * 768 + 8, device="cuda")[1:]
+  ```
+
+  The trace places `v` at offset 0 of an allocation that no input owns,
+  and the proof takes it as 16-byte aligned. The call places it 4 bytes
+  into the clone. Bound on the CPU at origin/main `c6ac8d2f4`, the config
+  `block_sizes=[64], num_threads=[16, 8], cute_vector_widths=[1, 4],
+  reduction_loops=[128], cute_vloop_sink=True` renders one
+  `_cute_load_v16b_if` load of `v` in the reduction loop, with no test of
+  the launched pointer. Not run on a GPU. The same 16-byte load at a
+  4-byte residue stops with `CUDA error: misaligned address` in
+  `cute-packet-base-proof-places-views-on-the-stand-in`.
+
+  For an input the proofs read the binding's residue of the caller's
+  tensor, so a wrapper that moves the input in place first
+  (`x.as_strided_(x.shape, x.stride(), x.storage_offset() // 4)`) launches
+  another residue. This form is not measured: the sink above and a
+  pointwise tile with `cute_vector_widths=[4]` formed no 16-byte packet of
+  an input in the kernels tried, moved or not.
+- Since: on `main` when the entry was added.
+- Why deferred: the trace cannot tell what a wrapper statement computes
+  from a call's tensor. With static shapes the stand-in starts its storage
+  and the key of a binding holds no offset
+  (`tensor-storage-property-taken-at-trace-time`,
+  `dispatch-does-not-key-guarded-values`). A sound proof needs the offsets
+  in the key, which binds a kernel anew for every view it is called with,
+  or a test of the launched pointer at each packet, as the fragment routes
+  do. Either changes the bindings, or the generated code and timing, of
+  the kernels whose packets those call sites take today, and judging that
+  takes GPU measurements of each lowering.
 - Pinned by: none.
 
 ## dispatch-does-not-key-guarded-values

@@ -3,9 +3,7 @@
 ``cute_fragment_vector_io``: a host tensor window whose innermost logical
 coordinate walks a unit-stride tensor dimension in whole, aligned groups is
 moved as 16-byte packets (four fp32, eight 16-bit, or sixteen byte elements)
-instead of one scalar per element. Unlike ``cute_fragment_packet_loads``
-(which evaluates the scalar address recipe for every lane and compares the effective
-addresses at run time), the packet here is proved at compile time:
+instead of one scalar per element. The proof uses these facts:
 
 * the tensor's strides are static, the innermost indexed dimension has
   stride 1 and every other stride is a multiple of the packet (so a packet
@@ -16,8 +14,12 @@ addresses at run time), the packet here is proved at compile time:
   interval bounds are packet multiples, or an ``hl.arange`` window starting
   at a packet multiple, over a static extent that is a packet multiple,
 
-so one address and one predicate per packet are exact for all of its lanes.
-Everything else keeps the scalar element walk.
+so one address and one predicate can serve a packet. The emitted transfer
+checks the launched tensor layout: a host view can have an offset different
+from the trace. Other layouts use the original per-element addresses and masks.
+
+``cute_fragment_packet_loads`` can also prove packets across sibling gathers
+or compare the scalar addresses within one gather at run time.
 """
 
 from __future__ import annotations
@@ -47,7 +49,7 @@ def packet_lanes(dtype: torch.dtype) -> int | None:
 
 
 def host_base_aligned(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
-    """Whether every element offset that is a 16-byte multiple is aligned."""
+    """Whether to offer an aligned packet at this binding; recheck the launch."""
     offset = tensor.storage_offset()
     if not isinstance(offset, int) or (offset * tensor.dtype.itemsize) % PACKET_BYTES:
         return False
@@ -191,8 +193,43 @@ def contiguous_packet_lanes(
     return None
 
 
-def copy_atom(dtype: str) -> str:
+def copy_atom(dtype: str, *, bits: int = PACKET_BYTES * 8) -> str:
     return (
         "cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), "
-        f"{dtype}, num_bits_per_copy={PACKET_BYTES * 8})"
+        f"{dtype}, num_bits_per_copy={bits})"
     )
+
+
+def launched_packet_layout(tensor: HostTensor, lanes: int, nbytes: int) -> list[str]:
+    """Terms under which the launched tensor still walks ``nbytes``-aligned
+    packets of ``lanes`` elements along its last dim: the launch schema's
+    base alignment, a unit last stride and whole-packet strides elsewhere. A
+    host wrapper can launch another layout than the one the binding traced."""
+    name, inner = tensor.name, tensor.value.ndim - 1
+    return [
+        f"cutlass.const_expr({name}.iterator.alignment >= {nbytes})",
+        f"{name}.layout.stride[{inner}] == 1",
+        *(f"{name}.layout.stride[{d}] % {lanes} == 0" for d in range(inner)),
+    ]
+
+
+def load_register_packet(
+    compiler: FragmentContext,
+    pointer: str,
+    mask: str,
+    lanes: int,
+    dtype: torch.dtype,
+    *,
+    prefix: str = "fragment_packet",
+) -> str:
+    """Move an aligned host packet into registers, or fill the packet with zeros."""
+    name = compiler.df.new_var(prefix)
+    scalar = compiler.dtype(dtype)
+    layout = f"cute.make_layout(({lanes},))"
+    compiler.emit(f"{name} = cute.make_rmem_tensor({layout}, {scalar})")
+    compiler.emit(f"{name}.fill({scalar}(0))")
+    compiler.emit(
+        f"if {mask}:\n"
+        f"    cute.copy({copy_atom(scalar, bits=8 * lanes * dtype.itemsize)}, cute.make_tensor({pointer}.align({lanes * dtype.itemsize}), {layout}), {name})"
+    )
+    return name

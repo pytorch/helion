@@ -10,10 +10,13 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_fragment_kernels import aligned_packet_source
 from helion._testing.cute_fragment_kernels import anchored_gram
 from helion._testing.cute_fragment_kernels import anchored_gram_reference
 from helion._testing.cute_fragment_kernels import chunk_cumsum
 from helion._testing.cute_fragment_kernels import fragment_config
+from helion._testing.cute_fragment_kernels import shifted_matrix_io
+from helion._testing.cute_fragment_kernels import sibling_gathers
 from helion._testing.cute_fragment_kernels import singleton_tail_scan
 from helion._testing.cute_fragment_kernels import varlen_anchored_gram
 from helion._testing.cute_fragment_kernels import varlen_contiguous_dim_windows
@@ -33,6 +36,31 @@ MMA = "_helion_fragment_mma.mma_tf32("
 SYNC = "cute.arch.sync_threads()"
 PACKET = "num_bits_per_copy=128"
 pytestmark = skipUnlessBackends(["cute"])
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("move", [False, True])
+def test_fragment_packet_io_checks_launch_alignment(move: bool) -> None:
+    if move:
+        x = torch.arange(648, device=DEVICE, dtype=torch.float32)[4:644].view(5, 128)
+        view = x.as_strided((5, 128), (128, 1), 1)
+        config = helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+    else:
+        x = torch.arange(649, device=DEVICE, dtype=torch.float32)[1:]
+        view = x.clone().as_strided((5, 128), (128, 1), x.storage_offset())
+        config = helion.Config(block_sizes=[4], cute_fragment_vector_io=True)
+    assert view.data_ptr() % 16 == 4
+    bound = shifted_matrix_io.bind((x, move))
+    code = bound.to_code(config)
+    assert "fragment_packet_index" in code if move else "fragment_scalar_lane" in code
+    bound.set_config(config)
+    out, sums = bound(x, move)
+    assert out.data_ptr() % 16 == 4
+    torch.testing.assert_close(out, view, rtol=0, atol=0)
+    torch.testing.assert_close(
+        sums, view.reshape(5, 32, 4).sum(2).reshape(5, 2, 16).sum(1), rtol=0, atol=0
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -62,7 +90,10 @@ def test_anchored_gram_slabs_match_reference(
         knobs[SPLIT] = True
     config = fragment_config(bound, **knobs)
     code = bound.to_code(config)
-    assert code.count(".load()") + code.count("cute.copy(") // 2 <= 3 + 2
+    assert (
+        aligned_packet_source(code).count(".load()") + code.count("cute.copy(") // 2
+        <= 3 + 2
+    )
     out = bound.compile_config(config)(q, k, gc, scale)
     torch.cuda.synchronize()
     expected = anchored_gram_reference(q, k, gc, scale)
@@ -313,3 +344,31 @@ def test_singleton_tail_excludes_padding(begin, end, expected) -> None:
     args = (x, totals, scans, begin, end)
     singleton_tail_scan.bind(args).compile_config(helion.Config(block_sizes=[]))(*args)
     assert totals.tolist() == expected
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "dtype,move_input",
+    [(torch.bfloat16, False), (torch.float32, False), (torch.float32, True)],
+)
+def test_sibling_packet_lane_order_and_partial_row(
+    dtype: torch.dtype, move_input: bool
+) -> None:
+    width = 16 // dtype.itemsize
+    # A permutation of the packet lanes changes the weighted sum. Values
+    # and sums are exact in FP32; row/group offsets exercise the addresses.
+    j = torch.arange(width, device=DEVICE)
+    logical = (torch.arange(5 * 32, device=DEVICE).reshape(5, 32, 1) + j).to(dtype)
+    x = logical.reshape(5, 32 * width)
+    if move_input:
+        storage = torch.arange(648, dtype=dtype, device=DEVICE)
+        x = storage[4:644].view(5, 128)
+        logical = storage[1:641].reshape(5, 32, 4)
+    args = (x, width, width, "move_input" if move_input else "plain")
+    bound = sibling_gathers.bind(args)
+    config = helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+    assert "fragment_sibling_packet" in bound.to_code(config)
+    bound.set_config(config)
+    expected = (logical.float() * (j + 1)).sum(-1).reshape(5, 2, 16).sum(1)
+    torch.testing.assert_close(bound(*args), expected, rtol=0, atol=0)

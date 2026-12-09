@@ -880,6 +880,58 @@ def test_carry_packets_require_guarded_strides_for_each_input() -> None:
             assert "w.iterator" not in packet_sources(bound.to_code(cfg))
 
 
+def test_carry_packet_checks_the_launched_layout() -> None:
+    # A host wrapper can launch a layout other than the traced one. A
+    # packet needs the launched base alignment and strides, or else its own
+    # aligned address; otherwise each lane takes the scalar walk's address.
+    x = torch.empty(512, dtype=torch.bfloat16)
+    w = torch.empty((17, 512), dtype=torch.bfloat16)
+    out = torch.empty(17)
+    cfg = helion.Config.from_dict(
+        row_sum_phase_config().config
+        | {
+            "block_sizes": [256, 32, 8],
+            "cute_fragment_reduction": "warp",
+            "cute_fragment_vector_io": True,
+        }
+    )
+    with cpu_render_target(fake_device_sm_count=148):
+        code = cpu_bind(row_sum_after_producer, (x, w, out, False)).to_code(cfg)
+    tree = ast.parse(code)
+    guards = {
+        ast.unparse(node.test)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and len(node.body) == 1
+        and ast.unparse(node.body[0]).startswith("cute.copy(")
+        and ast.unparse(node.body[0]).endswith("fragment_carry_packet)")
+    }
+    launched = (
+        "cutlass.const_expr(w.iterator.alignment >= 16)"
+        " and w.layout.stride[1] == 1 and (w.layout.stride[0] % 8 == 0)"
+    )
+    own_address = (
+        "w.layout.stride[1] == 1"
+        " and cutlass.Int64(fragment_carry_pointer.toint()) & 15 == 0"
+    )
+    assert guards == {launched, own_address}
+    (fallback,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.For)
+        and ast.unparse(node.target) == "fragment_carry_scalar"
+    ]
+    (load,) = [
+        node
+        for node in ast.walk(fallback)
+        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(".load")
+    ]
+    assert "fragment_carry_pointer" not in ast.unparse(load)
+    assert "w.iterator" in ast.unparse(load) and "fragment_carry_scalar" in ast.unparse(
+        load
+    )
+
+
 @pytest.mark.parametrize("unroll", [False, True])
 def test_warp_row_dot_guards_both_input_pointers_before_replacing_the_carry(
     unroll: bool,
@@ -904,21 +956,39 @@ def test_warp_row_dot_guards_both_input_pointers_before_replacing_the_carry(
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "_cute_mma_bf16"
     ]
     assert mma, "the row dot silently fell back to the scalar carry"
+    assignments = {
+        node.targets[0].id: node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    }
+
+    def terms(test: ast.expr) -> set[str]:
+        if isinstance(test, ast.Name) and test.id.startswith("fragment_predicate"):
+            return terms(assignments[test.id])
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            return set().union(*(terms(value) for value in test.values))
+        return {ast.unparse(test)}
+
+    # Both operands' launched alignment and strides, which a host wrapper
+    # can change from the binding's.
+    launched = {
+        "cutlass.const_expr(weight.iterator.alignment >= 16)",
+        "weight.layout.stride[1] == 1",
+        "weight.layout.stride[0] % 8 == 0",
+        "cutlass.const_expr(published.iterator.alignment >= 16)",
+        "published.layout.stride[0] == 1",
+    }
     guards = [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Call)
-        and ast.unparse(node.test.func) == "cutlass.const_expr"
-        and len(node.test.args) == 1
-        and isinstance(condition := node.test.args[0], ast.BoolOp)
-        and isinstance(condition.op, ast.And)
-        and {ast.unparse(term) for term in condition.values}
-        == {"weight.iterator.alignment >= 16", "published.iterator.alignment >= 16"}
+        if isinstance(node, ast.If) and terms(node.test) == launched
     ]
     assert guards
     # The compiler can duplicate a phase's dispatch body. Every actual MMA
-    # must be dominated by both alignment checks and have a non-MMA fallback.
+    # must be dominated by both launched-layout checks and have a non-MMA
+    # fallback.
     guarded_calls = set()
     for guard in guards:
         guarded_calls.update(n for stmt in guard.body for n in ast.walk(stmt))
