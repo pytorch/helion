@@ -1167,8 +1167,13 @@ class Config(Mapping[str, object]):
             reduction_fusion: When multiple independent reductions in a looped
                 (rolled) reduction read the same operand, fold them into one loop
                 with a single shared load instead of re-reading the operand per
-                reduction. Trades global-memory bandwidth for register pressure,
-                so it is autotuned. Defaults to False.
+                reduction. On Metal, and on Triton in a kernel that sets
+                ``fast_math`` (the online softmax's rescales can round a sum less
+                accurately than two loops), it also folds a max and the sum of
+                ``exp(x - max)`` over the same row (softmax, log_softmax, cross
+                entropy) into one loop with an online softmax. Trades
+                global-memory bandwidth for register pressure and arithmetic, so
+                it is autotuned. Defaults to False.
             **kwargs: Additional user-defined configuration parameters.
         """
         self.config = {}
