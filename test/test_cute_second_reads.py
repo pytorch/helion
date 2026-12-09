@@ -3282,7 +3282,11 @@ def test_incompatible_single_member_copy_keeps_its_coordinate_or_empty_mask(
 ) -> None:
     code = _render_copy(_one_entry_into, (3,), (2, 8), out, static)
     (store,) = (line for line in code.splitlines() if "(out.iterator" in line)
-    assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["1"]
+    # The store pairs its entries with the value's dims: the destination's
+    # rows take their own index (0 for a destination of one row), not the
+    # table's number 1.
+    (row,) = re.findall(_THE_STORES_FIRST_INDEX, store)
+    assert re.fullmatch("0" if out[0] == 1 else r"indices_\d+", row)
     if 0 in out:
         assert re.fullmatch(
             _A_MASK_THAT_NEVER_HOLDS, _the_stores_condition(code, store)
@@ -3291,8 +3295,8 @@ def test_incompatible_single_member_copy_keeps_its_coordinate_or_empty_mask(
 
 def test_incompatible_member_copy_past_the_destination_is_refused() -> None:
     """The two member rows do not fit into one. Under static dispatch
-    guards the existing refusal applies. The unguarded render retains the
-    behavior documented in cute-pointer-table-load-read-at-its-store."""
+    guards the existing refusal applies. The unguarded render stores at the
+    destination's own row, 0, not at the table's number 1 behind it."""
     with pytest.raises(
         exc.BackendUnsupported,
         match="gives dim 0 of the destination, of extent 1, the index 1",
@@ -3300,7 +3304,7 @@ def test_incompatible_member_copy_past_the_destination_is_refused() -> None:
         _render_copy(_one_entry_into, (3,), (2, 8), (1, 8))
     code = _render_copy_without_dispatch_guards(_one_entry_into, (3,), (2, 8), (1, 8))
     (store,) = (line for line in code.splitlines() if "(out.iterator" in line)
-    assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["1"]
+    assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["0"]
 
 
 def test_one_member_row_uses_destination_row_zero_for_any_stride() -> None:
@@ -3355,7 +3359,9 @@ def test_a_dim_that_a_compiled_graph_keeps_static_is_a_number_of_the_trace(
     refusals judge a kernel without static shapes as they judge one with
     them: the copy through ``dev_ptrs[1]`` into one row and the 1 x 2 table
     into ``[1, 1, 4]`` are refused.  Rendered as for a graph with a symbolic
-    size or stride, without the guards, each is written as it was."""
+    size or stride, without the guards, neither is refused: the copy through
+    ``dev_ptrs[1]`` stores at the destination's own row, 0, and the table's
+    loop runs over both entries."""
     args = (
         torch.zeros(table, dtype=torch.uint64),
         torch.zeros(members),
@@ -3375,7 +3381,7 @@ def test_a_dim_that_a_compiled_graph_keeps_static_is_a_number_of_the_trace(
         code = kernel_body(bound.to_code(config))
     if copy is _one_entry_into:
         (store,) = (line for line in code.splitlines() if "(out.iterator" in line)
-        assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["1"]
+        assert re.findall(_THE_STORES_FIRST_INDEX, store) == ["0"]
     else:
         assert re.findall(_THE_TABLES_LOOP, code) == ["2"]
 

@@ -37,6 +37,7 @@ from torch.fx.node import map_arg
 from ... import exc
 from ...language import _decorators
 from ...language import _tracing_ops
+from ...language import tile_ops
 from ...language import view_ops
 from ...language.atomic_ops import ATOMIC_OPS
 from ...language.creation_ops import full
@@ -60,9 +61,11 @@ from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _get_tile_with_offset_info
 from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import unit_tile_scalar_origin
+from ..indexing_strategy import value_dim_positions
 from ..lane_loop_context import lane_context
 from ..runtime_tensor_guards import _prepared_guard_source
 from ..utils import compute_slice_size
+from ..utils import indexed_dims
 from . import target_facts
 from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import assigned_name
@@ -215,7 +218,9 @@ def bool_reduction_row_blocks(
     whose lanes carry values through a device loop, which runs as one vector
     per thread).  Structure only: a dim is matched by its block's size
     symbol, and a slot-less row also by its static extent, which is what a
-    load of a power-of-two row is traced with."""
+    load of a power-of-two row is traced with.  Called while the kernel's
+    environment and host function are current, as the subscript mapping it
+    asks needs them."""
     rows = {
         env.block_sizes[spec.block_id].symbol(): spec.block_id
         for spec in config_spec.reduction_loops
@@ -236,15 +241,41 @@ def bool_reduction_row_blocks(
                 continue
             source = node.args[0]
             value = node.meta.get("val")
+            index = node.args[1]
             if not (
                 isinstance(source, torch.fx.Node)
                 and isinstance(tensor := source.meta.get("val"), torch.Tensor)
                 and tensor.dtype is torch.bool
                 and isinstance(value, torch.Tensor)
                 and value.ndim
+                and isinstance(index, (list, tuple))
+                and any(k is not None for k in index)
             ):
                 continue
-            size = value.shape[-1]
+            # The value's dim along the tensor's last dim: the last one that
+            # the entry on that dim makes (``value_dim_positions``).  A
+            # scalar index there makes none (an integer, a scalar such as
+            # ``tile.begin`` or a kernel argument, a 0-d index tensor), and
+            # the new axes behind the subscript (``mask[tile, :, None]``)
+            # are the value's last dims.  A subscript that stops short of
+            # the last dim leaves it whole, the value's last.  The dims are
+            # those of the value as it is typed: the mapping is asked with
+            # the subscript's values.
+            positions = value_dim_positions(
+                [k.meta["val"] if isinstance(k, torch.fx.Node) else k for k in index]
+            )
+            if len(positions) < value.ndim:
+                size = value.shape[-1]
+            else:
+                last = max(
+                    position for position, k in enumerate(index) if k is not None
+                )
+                along = [
+                    dim for dim, position in enumerate(positions) if position == last
+                ]
+                if not along:
+                    continue
+                size = value.shape[along[-1]]
             if isinstance(size, torch.SymInt):
                 if (expr := _symint_expr(size)) in rows:
                     blocks.add(rows[expr])
@@ -925,6 +956,13 @@ def _maybe_codegen_cute_packed_rhs_load(
 
     fx_node = state.fx_node
     if fx_node is None or len(subscript) not in (2, 3) or len(fx_node.users) != 1:
+        return None
+    # The packed load takes the subscript's entries for the tensor's dims by
+    # their number: the last one for the column, the one ahead of it for the
+    # packed row, a third for a leading dim.  A new axis is an entry and no
+    # dim (``b[tile_k, None, tile_n]`` got three coordinates on two dims,
+    # ``b[None, tile_k]`` two on one), so such a load is the plain one.
+    if any(idx is None for idx in subscript):
         return None
 
     user = next(iter(fx_node.users))
@@ -2209,17 +2247,23 @@ def _cute_refuse_number_past_full_dim(
     """Refuse the store of a load through a pointer table where a full dim
     of the destination takes a number at or past its extent.
 
-    ``coordinate`` is what the store gives the full dim ``dim`` of ``target``
-    in place of the dim's own index: the table's coordinate at its place.
-    Where that is a number (a number of the table's subscript,
+    ``coordinate`` is the table's coordinate at the place of the full dim
+    ``dim`` of ``target``, the table's and the destination's subscripts read
+    by position.  Where that is a number (a number of the table's subscript,
     ``dev_ptrs[2]``, a negative one counted from the table's end; 0 for a
-    table dim of one entry), every element that the store writes goes to
-    that one index of the dim, and at or past the dim's extent the dim has
-    no such index.  The refusal judges that alone, and not which memory the
-    store would then reach.  With a stride of zero every index
-    of the dim is one memory, and the store lands on the dim's own elements
-    (one row of an expanded tensor, ``torch.zeros(8).expand(3, 8)[1:2]``,
-    takes its eight elements where PyTorch stores them).
+    table dim of one entry), the copy stored every element at that one index
+    of the dim while it paired the two subscripts so, and at or past the
+    dim's extent the dim has no such index.  The store now pairs its entries
+    with the value's dims and gives such a dim its own index
+    (``_codegen_cute_store_stack_load``); the refusal still takes the copies
+    it took then.  Among them are shapes that PyTorch refuses (a member of
+    two rows into one row) and some that it accepts (a member that
+    ``dev_ptrs[1]`` selects copied into a part of the destination,
+    ``out[:, 1:4, col]``, or through ``dev_ptrs[None, 1]`` into
+    ``[1, 2, 8]``).  The refusal judges the number alone, and not which
+    memory the store would then reach.  With a stride of zero every index
+    of the dim is one memory (one row of an expanded tensor,
+    ``torch.zeros(8).expand(3, 8)[1:2]``).
 
     Judged where the dim's extent is a number of the trace, of at least one
     element, and the binding's dispatch guards are in force
@@ -2227,10 +2271,9 @@ def _cute_refuse_number_past_full_dim(
     the size of every call.  An argument's extent is a number of the trace
     under static shapes and, under dynamic shapes, at a dim that a
     ``torch.compile`` graph keeps static (``HELION_STATIC_DIMS_ATTR``).
-    Nothing else is judged, and the store is written as it was
-    (KNOWN_GAPS.md, cute-pointer-table-load-read-at-its-store): a number
-    inside its dim, which stores other rows than PyTorch's inside the
-    destination; a destination whose stride at the dim is the number zero in
+    Nothing else is judged (KNOWN_GAPS.md,
+    cute-pointer-table-load-read-at-its-store): a number inside its dim; a
+    destination whose stride at the dim is the number zero in
     the trace, of one row or of several (PyTorch refuses to write into
     several rows of one memory); a size of the call, which an argument's
     extent is at every other dim under dynamic shapes; Inductor's render of
@@ -2253,8 +2296,7 @@ def _cute_refuse_number_past_full_dim(
             "cute",
             f"a store of a load through a pointer table that gives dim {dim} "
             f"of the destination, of extent {extent}, the index {coordinate} "
-            "of the table's subscript: the dim has no such index, and every "
-            "element that the store writes would go there",
+            "of the table's subscript: the dim has no such index",
         )
 
 
@@ -2555,30 +2597,106 @@ def _codegen_cute_store_stack_load(
             "an inserted axis (None) in the destination's subscript of a store "
             "of a load through a pointer table",
         )
-    ptr_pos = 0
-    rewritten_index_exprs = []
-    for idx, index_expr in zip(subscript, target_index_exprs, strict=True):
-        if isinstance(idx, slice) and idx == slice(None):
-            replacement = (
-                ptr_index_exprs[ptr_pos] if ptr_pos < len(ptr_index_exprs) else None
+    # The table's coordinates against the destination's full dims, the two
+    # subscripts read by position, as the copy was lowered before it paired
+    # the store's entries with the value's dims below: a number there at or
+    # past the dim's extent is refused (``_cute_refuse_number_past_full_dim``).
+    full_dims = [
+        dim
+        for dim, idx in enumerate(subscript)
+        if isinstance(idx, slice) and idx == slice(None)
+    ]
+    for dim, coordinate in zip(full_dims, ptr_index_exprs, strict=False):
+        _cute_refuse_number_past_full_dim(coordinate, tensor, dim)
+
+    # The loaded value's leading dims are the pointers', made by the entries
+    # of the subscript that loads them (``value_dim_positions``: a scalar
+    # makes no dim, a new axis a unit dim that is none of the table's, an
+    # index tensor its own).  The dims of the stored region are made by the
+    # store's entries in the same way, and stand against the value's dims
+    # from the right, as the value broadcasts into the region.  A ``:`` of
+    # the store that stands against pointers taken in the table's own order
+    # from its first (the whole dim, a tile, a range from 0) takes the
+    # table's coordinate along that dim, which is the pointer's position in
+    # the value.  Any other ``:`` keeps the coordinate of its own block: one
+    # against a new axis's unit dim, one against a dim of the stacked
+    # tensors, and one along which the value broadcasts (ahead of the
+    # value's dims, or against a dim of one pointer).
+    from ..device_ir_analysis import enclosing_graph_fixed_value
+
+    env = CompileEnvironment.current()
+    graphs = state.device_function.graph_infos()
+    pointer_positions = value_dim_positions(ptr_subscript_proxy)
+    table_dims = indexed_dims(dev_ptrs.ndim, [*ptr_subscript_proxy])
+    loaded = value_node.meta.get("val")
+    if not isinstance(loaded, torch.Tensor):
+        return None
+    region = value_dim_positions(subscript)
+    broadcast_dims = len(region) - loaded.ndim
+    rewritten_index_exprs = list(target_index_exprs)
+    for number, position in enumerate(region):
+        idx = subscript[position]
+        if not (isinstance(idx, slice) and idx == slice(None)):
+            continue
+        value_dim = number - broadcast_dims
+        if not 0 <= value_dim < len(pointer_positions):
+            continue
+        pointer_position = pointer_positions[value_dim]
+        entry = ptr_subscript_proxy[pointer_position]
+        if entry is None:
+            continue
+        if env.known_equal(loaded.shape[value_dim], 1):
+            # One pointer along this dim (a table of one, a slice of one
+            # element): the value broadcasts along the ``:``, or the ``:``
+            # has that one element.  The table's coordinate there is the
+            # pointer's number, no row of the target.
+            continue
+        if isinstance(entry, slice):
+            in_order = (entry.start is None or env.known_equal(entry.start, 0)) and (
+                entry.step is None or env.known_equal(entry.step, 1)
             )
-            ptr_pos += 1
-            if replacement is not None:
-                # The dim of this entry: one coordinate stands in the list
-                # for every entry in front of it.
-                _cute_refuse_number_past_full_dim(
-                    replacement, tensor, len(rewritten_index_exprs)
-                )
-            rewritten_index_exprs.append(
-                replacement if replacement is not None else index_expr
-            )
+        elif isinstance(entry, torch.Tensor):
+            # A range made in an enclosing loop reaches this graph as a
+            # placeholder: the question is asked of the node it stands for.
+            # A tile's index is the range of its dim, so ``tile.index + 0``
+            # and a copy of the index name the tile's own pointers, as the
+            # tile does.
+            in_order = _cute_affine_arange(
+                ptr_subscript[pointer_position],
+                resolve=lambda node: enclosing_graph_fixed_value(graphs, node),
+                tile_index=True,
+            ) == (0, 1)
         else:
-            if ptr_pos < len(ptr_subscript_proxy) and not (
-                isinstance(ptr_subscript_proxy[ptr_pos], slice)
-                and ptr_subscript_proxy[ptr_pos] == slice(None)
-            ):
-                ptr_pos += 1
-            rewritten_index_exprs.append(index_expr)
+            in_order = is_block_size_index(entry)
+        table_dim = table_dims[pointer_position]
+        if table_dim is None or not in_order:
+            # The pointers of a slice that begins behind the table's first or
+            # skips some, and those that an index tensor names: the table's
+            # coordinate there is the pointer's number in the table, no
+            # position of the value.
+            raise exc.BackendUnsupported(
+                "cute",
+                "a store of a stack-tensor load through a ':' along pointers "
+                "that a shifted or stepped slice of the pointer table, or an "
+                "index tensor that is no range from 0, selects; store through "
+                "the table's tile or its whole dim",
+            )
+        rewritten_index_exprs[position] = ptr_index_exprs[table_dim]
+    # Two ``:`` over dims of one size resolve to one block and so to one
+    # coordinate: the diagonal of the two dims, which is no store of the
+    # value.
+    if any(
+        isinstance(idx, slice)
+        and idx == slice(None)
+        and index_expr != "0"
+        and rewritten_index_exprs.count(index_expr) > 1
+        for idx, index_expr in zip(subscript, rewritten_index_exprs, strict=True)
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a store of a stack-tensor load whose ':' entries take one "
+            "coordinate (two dims of one size)",
+        )
 
     tensor_name = state.device_function.tensor_arg(tensor).name
     backend = CompileEnvironment.current().backend
@@ -3453,41 +3571,6 @@ def _cute_expand_broadcast_dim(value_node: torch.fx.Node) -> int | None:
     return broadcast_dims[0]
 
 
-def _cute_subscript_dim_positions(subscript: Sequence[object]) -> list[int]:
-    """For each dim of the value that a load's or store's subscript makes,
-    the position of the entry it runs along.
-
-    A new axis, a tile and a slice make one dim, an integer and a scalar
-    index none, an index tensor its own.  Index tensors that broadcast
-    together make their broadcast shape at the first one's place, and each
-    of its dims runs along the tensor that sizes it
-    (``tensor_indexer_broadcast_sources``): ``[rows[tile], hl.arange(4)]``
-    makes two dims, of the positions 0 and 1."""
-    env = CompileEnvironment.current()
-    indexers = [
-        (position, idx)
-        for position, idx in enumerate(subscript)
-        if isinstance(idx, torch.Tensor)
-    ]
-    together = env.should_broadcast_tensor_indexers(subscript)
-    positions: list[int] = []
-    for position, idx in enumerate(subscript):
-        if idx is None or isinstance(idx, slice):
-            positions.append(position)
-        elif isinstance(idx, torch.SymInt):
-            positions.extend([position] * int(is_block_size_index(idx)))
-        elif isinstance(idx, torch.Tensor) and not together:
-            positions.extend([position] * len(env.tensor_indexer_dims(idx)))
-        elif isinstance(idx, torch.Tensor) and position == indexers[0][0]:
-            positions.extend(
-                indexers[sized_by[0][0]][0] if sized_by else position
-                for sized_by in env.tensor_indexer_broadcast_sources(
-                    [tensor for _, tensor in indexers]
-                )
-            )
-    return positions
-
-
 def _cute_pointwise(target: object) -> bool:
     """Whether ``target`` computes each element of its result from its
     operands' elements at that place, as they broadcast: the ops PyTorch tags
@@ -3687,7 +3770,7 @@ def _cute_expand_broadcast_refusal(
     - the value holds one element along the dim that the tile entry makes.
       The value's dims stand against the region's from the right, and the
       entries ahead make the region's dims by their kind
-      (``_cute_subscript_dim_positions``), so behind a scalar entry, or for
+      (``value_dim_positions``), so behind a scalar entry, or for
       a value of lower rank than the region, that dim is another than
       ``broadcast_dim``: a value that varies along it has one element per
       row of the tile, and the loop would repeat each thread's own.
@@ -3698,7 +3781,7 @@ def _cute_expand_broadcast_refusal(
             "ahead of the tile's index"
         )
     value = value_node.meta["val"]
-    positions = _cute_subscript_dim_positions(subscript)
+    positions = value_dim_positions(subscript)
     ahead = sum(position < broadcast_dim for position in positions)
     value_dim = ahead - (len(positions) - value.ndim)
     if value_dim >= 0 and not _cute_constant_along(value_node, value_dim):
@@ -3733,14 +3816,29 @@ def _cute_block_tile_begin_expr(state: CodegenState, block_id: int) -> str | Non
     return cute_tile_begin_expr(state.codegen, block_id)
 
 
-def _cute_affine_arange(node: object) -> tuple[int, int] | None:
+def _cute_affine_arange(
+    node: object,
+    *,
+    resolve: Callable[[torch.fx.Node], torch.fx.Node] | None = None,
+    tile_index: bool = False,
+) -> tuple[int, int] | None:
     """``(start, step)`` of an index that holds ``start + step * j`` at ``j``.
 
     An ``hl.arange`` (``prims.iota``) and integer ``+``, ``-`` and ``*`` of it
     (``hl.arange(4) * 2 + 3``, ``3 - hl.arange(4)``), with static constants.
+    ``resolve`` gives the node a node of the walk stands for (the value an
+    enclosing graph passes in for a placeholder).  With ``tile_index`` a
+    tile's index counts as the range of its dim: ``tile.index`` is
+    ``(0, 1)`` and ``tile.index * 2 + 1`` is ``(1, 2)``, ``j`` being the
+    element's index in its dim.
     """
+
     if not isinstance(node, torch.fx.Node):
         return None
+    if resolve is not None:
+        node = resolve(node)
+    if tile_index and node.target is tile_ops.tile_index:
+        return 0, 1
     if node.target is torch.ops.prims.iota.default:
         start = node.kwargs.get("start", 0)
         step = node.kwargs.get("step", 1)
@@ -3758,14 +3856,18 @@ def _cute_affine_arange(node: object) -> tuple[int, int] | None:
     ):
         return None
     lhs, rhs = node.args
-    if isinstance(rhs, int) and (form := _cute_affine_arange(lhs)) is not None:
+
+    def operand(value: object) -> tuple[int, int] | None:
+        return _cute_affine_arange(value, resolve=resolve, tile_index=tile_index)
+
+    if isinstance(rhs, int) and (form := operand(lhs)) is not None:
         start, step = form
         if node.target is torch.ops.aten.add.Tensor:
             return start + rhs, step
         if node.target is torch.ops.aten.sub.Tensor:
             return start - rhs, step
         return start * rhs, step * rhs
-    if isinstance(lhs, int) and (form := _cute_affine_arange(rhs)) is not None:
+    if isinstance(lhs, int) and (form := operand(rhs)) is not None:
         start, step = form
         if node.target is torch.ops.aten.add.Tensor:
             return lhs + start, step
@@ -4072,7 +4174,7 @@ def _codegen_cute_store_expand_broadcast_tile(
     # Re-align each non-broadcast free-``hl.arange`` store position onto the
     # load's matching coordinate.  A store entry and a load entry match when
     # they make the same dim of the stored value, and each side is read by
-    # the dims its entries make (``_cute_subscript_dim_positions``), never by
+    # the dims its entries make (``value_dim_positions``), never by
     # an entry's position: an integer is an entry and no dim of the value, a new
     # axis is a dim of the value and none of the tensor, and the value has
     # the load's dims with the new axes of its own subscript between them.
@@ -4088,9 +4190,9 @@ def _codegen_cute_store_expand_broadcast_tile(
         store_subscript = state.fx_node.args[1]
         assert isinstance(store_subscript, (list, tuple))
         lanes = cute_free_arange_lanes(state.codegen)
-        region = _cute_subscript_dim_positions(subscript)
+        region = value_dim_positions(subscript)
         lead = len(region) - value_node.meta["val"].ndim
-        loaded = _cute_subscript_dim_positions(load_subscript_proxy)
+        loaded = value_dim_positions(load_subscript_proxy)
         if not lanes.complete and not load_along_tile:
             # Loaded columns: the value has no dim along the tile.  Outside
             # the lane model an index tensor of the load gets its thread axis
@@ -4102,9 +4204,12 @@ def _codegen_cute_store_expand_broadcast_tile(
             # load makes, the store may have no index tensor of any shape
             # (the same range, another, a tensor of several dims).  Through
             # a slice there the load's range takes the slice's coordinate.
+            # A value of more dims than the region (leading dims of one
+            # element) has no entry of the store for those dims.
             for value_dim, loaded_dim in enumerate(loaded_dims):
                 if (
                     value_dim == broadcast_dim
+                    or lead + value_dim < 0
                     or loaded_dim is None
                     or loaded_dim >= len(loaded)
                 ):

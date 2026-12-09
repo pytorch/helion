@@ -835,6 +835,15 @@ these labelled lines.
   gathers `r[tile.index]` and stores `out[tile.index] = ...` are right at
   these settings.
 
+  Triton's code converts the product of the index and a number to the
+  index dtype and keeps the coordinate in a sum with a number: where a
+  loaded stop of 32769 passes an int16 index dtype, at coordinate 32768
+  `tile.index * 2` is 0 and `tile.index + 1` is 32769. With a tile it
+  computes in the coordinate's int32, as reference mode does:
+  `x[tile] * tile.index` under int8, with an int8 `x` of 127 at index 2,
+  is 254 in Triton's CPU interpreter and in reference mode, where an int8
+  product is -2.
+
   A tile whose coordinates leave int32 is another case: its index is
   int64 in reference mode at every setting, these four included, and
   `tile-index-traced-narrower-than-widened-root` holds what Triton's code
@@ -1730,6 +1739,22 @@ these labelled lines.
   stand-ins do not run: `c` in the first two forms, `e` and `f` in the
   third, differ in 8 of 8 rows on both backends from reference mode, which
   runs the kernel's Python and gives eager's values.
+
+  An in-place method that compiles is lowered as its functional form, by
+  a twin's lowering or by a decomposition, which rebinds the one name the
+  method is called on, so the first form holds for every such method. The
+  methods of the unary and the pointwise ops, the clamps by a bound, the
+  powers and the interpolation (`abs_`, `neg_`, `exp_`, `floor_`, `fmod_`,
+  `eq_`, `clamp_`, `pow_`, `lerp_`, ...; 67 on Triton, 63 on CuTe) failed
+  to compile until they were lowered so, and reach this defect since: on a
+  B200, with `b = a` ahead of `a.neg_()`, `out[tile] = b` stores the old
+  values, for each of them on both backends, where eager stores the new
+  ones. A view of the tensor is a second name in this sense: with
+  `w = a.view(-1)`, an update of `a` does not reach `w` nor one of `w`
+  reach `a`. On `origin/main`, on a B200, `a.mul_(2.0)` and `a.sin_()`
+  store the old values through the other of the two, on both backends,
+  where reference mode stores the new ones; `a.neg_()` and
+  `a.clamp_max_(0.0)` do since they compile.
 - Since: on `main` when this entry was added.
 - Why deferred: what an in-place update means for a second name of the
   tensor is a decision about the language: eager's aliasing, or the copy
@@ -2500,7 +2525,9 @@ these labelled lines.
   What a follow-up can refuse: where integer arithmetic takes the rounding
   of a float argument, the host function has the argument before the
   launch and can raise for one whose rounding an int64 does not hold, as
-  a launch raises for an int argument outside int64.
+  a Triton launch raises for an int argument below -(2**63) or from
+  2**64 (one from 2**63 launches as a UInt64:
+  `int-argument-typed-by-its-value-on-triton`).
 - Pinned by: `test/test_host_scalar_expressions.py`
   (`test_a_float_takes_a_rounding_with_no_integer_in_between`, the int64
   text of `math.floor(s) + 1`).
@@ -3862,13 +3889,13 @@ these labelled lines.
 ## pallas-subscript-entries-by-position
 
 - Area: Pallas backend: two analyses of a subscript with a `None`, in
-  `helion/_compiler/pallas/` `backend.py` and `tracing_ops.py`. Form 14 at
-  the default config; form 16 needs `pallas_pre_broadcast=True`.
+  `helion/_compiler/pallas/` `backend.py` and `tracing_ops.py`. Forms 14
+  and 17 at the default config; form 16 needs `pallas_pre_broadcast=True`.
 - What is wrong: these sites take the position of a subscript entry for a
   dim of the value or of the tensor. The two differ behind a `None` (a
   position and a value dim, no tensor dim) and behind a scalar index (a
   position and a tensor dim, no value dim). An audit of the backend found
-  sixteen forms; the two below are the ones that are left, under the
+  sixteen forms; 14 and 16 below are the ones that are left, under the
   audit's numbers. The backend answers the other fourteen. It places
   what stands behind a subscript entry by the dims of the value that the
   entry makes, which corrects eight (1 to 3, 7 to 10 and 12) and, for an
@@ -3880,9 +3907,11 @@ these labelled lines.
   drops its subscript's new axes from the value it writes, which
   corrects 5 and 6, and the backend declines 15, a store with a `None`
   on a row tile that the ordered carry stitches, with an error of its
-  own (`ordered_carry.emit_carry_store`): a limit as well. Neither of
-  the two below returns a wrong result: form 14 is another block-size
-  space, form 16 an error on a valid program.
+  own (`ordered_carry.emit_carry_store`): a limit as well. Form 17 is
+  from an audit of every reader of a subscript in the compiler, and is
+  form 14's analysis again. None of the three below returns a wrong
+  result: forms 14 and 17 are another block-size space, form 16 an
+  error on a valid program.
 
   Measured under `pallas-interpret` (JAX's interpret mode on the CPU),
   with fp32 inputs of 128 x 128 where no shape is given; reproduced on
@@ -3895,6 +3924,16 @@ these labelled lines.
   that a helper function makes (`b` of 256) is charged to dim 1 of a 1-D
   tensor, alignment 1 for 128: the block's minimum is 8 and its default
   32, where `b[t]` gives 128 and 128. Bind only.
+
+  Form 17. The same analysis, in its walk over the kernel's source
+  (`TensorTiledAccessAnalyzer.visit_Subscript`), skips a literal `None`
+  only. A new axis spelled `torch.newaxis` counts as a dim, and the tile
+  behind it is charged to the next one: for `x` of 512 x 512,
+  `x[torch.newaxis, tile_m, tile_n]` gives the block minimums [128, 128]
+  and the default blocks [128, 128], where `x[None, tile_m, tile_n]` and
+  `x[tile_m, tile_n]` give [8, 128] and [32, 128]. With no subscript in
+  the source, form 14's walk reads `hl.load(x, [None, tile_m, tile_n])`
+  as the minimums [128, 1] and the default blocks [128, 32]. Bind only.
 
   Form 16. `tracing_ops._annotate_pre_broadcast` and
   `_rewrite_outer_subscripts_for_pre_broadcast` drop every `None` of a
@@ -3912,13 +3951,15 @@ these labelled lines.
   dropped axis back (`x[:, :]`, then `[:, None, :, :]`), and those
   kernels would load `x[:, None, :]` instead.
 - Since: on `main` when this entry was added.
-- Why deferred: each of the two corrections is a few lines, and each
-  changes what kernels that work today get. Form 16's changes the code of
+- Why deferred: each of the corrections is a few lines, and each changes
+  what kernels that work today get. Form 16's changes the code of
   kernels that are right today in the pre-broadcast path, an optimization
   for the TPU that cannot be judged without one. Form 14's moves the
   block-size space, the minimum and the default, of every kernel whose
   helper function loads with a `None`, which is a question of what a TPU
-  block may be and not of what the kernel computes.
+  block may be and not of what the kernel computes. Form 17's does the
+  same for every kernel that spells the axis `torch.newaxis` or loads
+  through `hl.load` with a `None`.
 - Pinned by: none.
 
 ## autodiff-subscript-entries-by-position
@@ -4894,6 +4935,8 @@ these labelled lines.
   wraps it and `+`, `-` and `*` are eager's by their low bits; the
   difference shows where the wide result is read first: stored into a
   wider tensor, an operand of a maximum, compared, divided, shifted right.
+  Under `index_dtype=torch.uint64` the wide result is unsigned as well
+  (`integer-operation-with-an-unsigned-index-is-typed-unsigned`).
 
   The integer power of an element by an int argument, `x[j] ** n`, is
   computed in the element's dtype and is eager's (the kernel was refused,
@@ -4935,7 +4978,7 @@ these labelled lines.
   Gluon unit kernels (16), new-axis subscripts (4), an integer power's
   host check (1) and the example `grouped_gemm_jagged_persistent` (1).
 
-- Pinned by: none.
+- Pinned by: `test/test_unsigned_index_operand.py::test_an_int8_element_times_an_index_is_computed_in_int64`.
 
 ## float-floor-division-on-pallas-tileir-flydsl
 
@@ -5579,7 +5622,14 @@ these labelled lines.
   conversion of every written bound of that kernel. On the
   CuTe backend also a clamp of a uint64 tensor by a scalar bound below
   zero that the trace keeps, for the elements from `2**63` up that are
-  below the bound's 64 bits.
+  below the bound's 64 bits. The clamped value need not be a load: on
+  the CuTe backend the result of a sort or a gather of uint8 or uint32
+  elements is clamped by the converted bound as well
+  (`torch.clamp_min(torch.sort(x[tile, :]).values, LIMIT)` with `LIMIT =
+  -5` at module level takes its maximum with `cutlass.Uint8(LIMIT)`, as
+  the clamp of a load does); at origin/main 9f249f95a that sort and that
+  gather do not compile, since their element read is a signed value
+  beside an unsigned zero.
 - What is wrong: since PyTorch 2.15 (pytorch/pytorch#193169) eager compares
   the elements with the bound as it is: a lower bound below the dtype's
   range, or an upper bound above it, changes no element. The lowering
@@ -5906,6 +5956,649 @@ these labelled lines.
   `test_scalar_exponent_powers_follow_eagers_table`, whose two bfloat16
   rows take a tolerance of 1e-1 on a real TPU and 1e-2 under the
   interpreter.
+
+## integer-operation-with-an-unsigned-index-is-typed-unsigned
+
+- Area: Triton, `index_dtype=torch.uint32` and `torch.uint64`: an integer
+  element-wise operation with a loop's index or a tile's `begin` among its
+  operands (`InductorLowering.input_asts`,
+  `helion/_compiler/inductor_lowering.py`).
+
+- What is wrong: to the user's program the index is a Python int, and the
+  element-wise lowering declares it to its IR as an Int64. In Triton's
+  code it has the kernel's index type, and the operation is written over
+  that name:
+
+      for j in hl.grid(x.size(0)):        # x, y, out Int64
+          for i in hl.grid(n):
+              out[j] = torch.maximum(x[j] * i, y[j])    # v_0 = load * offset_1
+
+  Triton promotes an Int64 and a UInt64 to UInt64. Under
+  `index_dtype=torch.uint64` the product is a UInt64 and the maximum is
+  taken unsigned: with `x[j]` of -3 and `i` of 5 the kernel stores -15
+  where eager has `y[j]` of 100. A comparison (`x[j] < i`) reads the
+  element as unsigned in the same way. A value carried through the loop
+  (`value = x[j] * 0` ahead of it, `value = x[j] * i` inside) changes from
+  Int64 to UInt64, and Triton's compiler refuses the kernel ("Loop-carried
+  variable ... has initial type int64 but is re-assigned to uint64 in
+  loop"). Under `index_dtype=torch.uint32`, which promotes beside an Int64
+  to Int64, Triton refuses the floor division of an integer element by
+  `i + 1` ("Cannot use /, #, or % with ... because they have different
+  signedness").
+
+  The floor division `x[j] // (i + 1)` under UInt64 depends on PyTorch's
+  lowering of `//` (Inductor's `TritonOverrides.floordiv`, which Helion's
+  falls back to for a dividend that may be below zero). Where that
+  lowering first replaces the dividend by
+  `ops.where(shift, ops.sub(a, b), a)` (it divides `a - b` for two
+  operands below zero: PyTorch 2.16.0a0, not 2.13 or 2.14), the
+  difference with the UInt64 divisor makes the dividend a UInt64 and the
+  quotient is unsigned: -3 // 2 is 9223372036854775806. Without that step
+  the dividend stays an Int64 beside the UInt64 divisor and Triton refuses
+  the division, as under UInt32.
+
+  Measured on a B200 with PyTorch 2.16.0a0 and Triton 3.9.0, against eager
+  PyTorch on the element and the Python int, for the index of a root grid,
+  of a nested grid without a step, with a number step and with a step
+  argument, and for a nested tile's `begin`. Under UInt64 the maximum and
+  the comparison of an Int64 element and the comparison of an Int32 and of
+  an Int8 element are not eager's: 20 cells. Under UInt64 the floor
+  division of an Int64, Int32 and Int8 element is not eager's: 15 cells;
+  with PyTorch 2.14.1 and Triton 3.8.0 (compiled for the `cuda` target
+  without a GPU) Triton refuses those 15 and the 5 of a UInt8 element,
+  which the newer lowering computes as eager does. Under UInt32 the floor
+  division of an Int64, Int32, Int8 and UInt8 element is refused with both
+  builds: 20 cells. Triton's CPU interpreter, where the root grid's index
+  is typed as on a device, has the root grid's values and refusals. Under
+  UInt8 and UInt16, which promote beside an Int64 to Int64, the cells are
+  eager's.
+
+  Every reader takes an index of 2**63 or more as the unsigned value,
+  where eager wraps the Python int into the tensor's dtype before it
+  computes. For a root grid of one program at an index of 2**63 - 1,
+  2**63, 2**63 + 5 or 2**64 - 2 and an element of 3, 7, -3 or -7, with
+  the index and with `i + 1`, on a B200 and in the interpreter: `<` is not
+  eager's in 16 of the 32 cells of an Int64 element (`3 < i` is 1 at
+  2**63 + 5, where the int is below zero in an Int64 and eager has 0) and
+  in 52 of the 64 of an Int32 and an Int8 element (`7 < i` is 1, where the
+  int is 5 in an Int32 and eager has 0; `3 < i` is eager's). `//` with
+  PyTorch 2.16.0a0 is not eager's in 30 of the 32 and in 44 of the 64
+  cells, and 16 more of the 64 have no eager value (the int wraps to 0 and
+  eager's division raises); with PyTorch 2.14.1 Triton refuses all 96.
+
+- Since: on `main` when the entry was added (reproduced at 1b187725a).
+
+- Why deferred: a cast of the index to Int64 where an integer operation
+  takes it makes the UInt64 and UInt32 cells above eager's (on a B200
+  with PyTorch 2.16.0a0: the 35, the 20, and the 46 cells of an Int64
+  element at an index from 2**63), and the carried value compiles. It
+  also changes results that are eager's today, because an operand does
+  not know its reader and no 64-bit type holds both readings. Measured on
+  a B200 with the cast written under an unsigned index dtype, for the
+  operand of an integer operation and for the symbols of an integer that
+  the kernel computes (which the subtractions of the next entry need):
+
+      eager's, and the kernel's today              with the cast
+      Int32 3 at index 2**63 + 5: `<` 1            0
+      xf[0] * (n + 1), n = 2**63 + 5:  1.38e19     -1.38e19
+      xf[0] * (i + 1), i = 2**63 + 5:  1.38e19     -1.38e19
+      y[math.ceil(s)], s = 1.5:  y[2]              y[1]
+
+  The first row is a narrow element's comparison under UInt64 (4 of the
+  12 `<` cells above that are eager's; 28 of the 52 others become
+  eager's). The second is a float reader of an int argument, which is a
+  UInt64 to Triton (`int-argument-typed-by-its-value-on-triton`), under
+  UInt32 and UInt8. The third is a float reader of the index under UInt64
+  (`xf` is a Float32 of 1.5; in Triton's CPU interpreter, the cast written
+  into the generated text). The last is a float argument's rounding among
+  the symbols of a computed integer, under UInt32 and UInt8
+  (`tl.cast(tl.cast(s, tl.int64), tl.float64)`): the symbols are not all
+  integers, and the lowering prints them without their device types.
+
+  An index dtype of 32 bits or fewer has no index that an Int64 does not
+  hold, and a narrower cast was measured for it: the loop-index and
+  `begin` symbols alone, under UInt8, UInt16 and UInt32 alone, where
+  device code computes with them (`InductorLowering.input_asts`,
+  `DeviceFunction.user_sympy_expr`). Over the five indexes, eight other
+  operands (a number, an int argument of 7, of 2**40 and of 2**63 + 5, an
+  Int64 and an Int8 element, a size, a float argument) and eleven
+  operations (`+`, `-` both ways, `*`, `//`, `%`, `<`, `>=`, `==`, a
+  minimum, a maximum), 1,320 cells in Triton's CPU interpreter, it turns
+  108 cells right, none wrong, and 14 that are Python's today into
+  Triton's refusal:
+
+      for j in hl.grid(x.size(0)):       # index_dtype=torch.uint32
+          out[0, j] = m // (j + 1)       # m = 2**63 + 5
+          out[1, j] = m % (j + 1)
+
+  An int argument from 2**63 is a UInt64 to Triton
+  (`int-argument-typed-by-its-value-on-triton`). Beside the unsigned
+  index both operands are unsigned and the results are Python's; beside
+  an Int64 index Triton refuses the division for its signedness (8 cells
+  under UInt32, for the four indexes that have the index type there; 6
+  for the index of a nested grid with a step argument under UInt8, UInt16
+  and UInt32). No narrower cast escapes them: the argument's type is its
+  value's at the call, which the lowering does not have when it writes
+  the text.
+
+  Which reading an integer operation gives an index of 2**63 or more, an
+  integer computed from it, and an index beside an argument that is a
+  UInt64, is a decision about the language: what a loop's index is under
+  an unsigned `index_dtype`. It is raised with the user.
+
+- Pinned by: `test/test_unsigned_index_operand.py`:
+  `test_signs_beside_a_uint64_root_index_are_read_unsigned`,
+  `test_a_floor_division_by_a_uint32_root_index_is_refused` and
+  `test_an_index_from_2_to_the_63_is_read_unsigned`.
+
+## computed-integer-below-zero-beside-an-unsigned-index
+
+- Area: Triton, an unsigned `index_dtype`: an integer that the kernel
+  computes from a loop's index by a subtraction, or by a floor division of
+  a signed integer (`SympyExprLowering`,
+  `helion/_compiler/inductor_lowering.py`).
+
+- What is wrong: the computed integer is written over its symbols' device
+  names, and a subtraction is written with a number below zero:
+
+      for j in hl.grid(n):
+          for i in hl.grid(k):
+              out[0, j] = 3 - i            # sub = 3 + -1 * offset_1
+              out[1, j] = i - 1            # sub_1 = -1 + offset_1
+              out[2, j] = m // (i + 1)     # div_floor_integer(m, 1 + offset_1)
+
+  Where the index is an unsigned value in Triton's code, its compiler
+  refuses the three statements, whatever the index's value is: "Cannot
+  perform a binary operation between an unsigned tensor and a negative
+  scalar", and for the int argument's signed dividend "Cannot use /, #,
+  or % with ... because they have different signedness". Measured on a
+  B200 for a number minus the index, an int argument minus the index and
+  an int argument floor-divided by the index plus one: under UInt32 and
+  UInt64 they are refused for the index of a root grid, of a nested grid
+  without a step, with a number step and with a step argument, and for a
+  nested tile's `begin` (30 cells); under UInt8 and UInt16 they are
+  refused for the index of a nested grid with a step argument (6 cells)
+  and compute Python's integers for the other four. Triton's CPU
+  interpreter refuses the root grid's statements under UInt32 and UInt64
+  with the same messages.
+
+- Since: on `main` when the entry was added (reproduced at 1b187725a).
+
+- Why deferred: under UInt64 no 64-bit type holds both a difference
+  below zero and an index of 2**63 or more, and a computed integer does
+  not know its reader. Read as an Int64, `xf[0] * (i + 1)` at an index of
+  2**63 + 5 goes from eager's 1.38e19 to -1.38e19; read as the UInt64
+  that it is, `3 - i` cannot be written. Under UInt8, UInt16 and UInt32
+  every index fits an Int64, and reading the loop-index and `begin`
+  symbols as Int64 where the kernel computes with them was measured (the
+  entry above has the table: 1,320 cells, 108 turned right): it makes
+  these statements Python's, and it turns 14 cells that are Python's
+  today into Triton's refusal, an int argument from 2**63 floor-divided
+  by, or taken modulo, an expression of the index (`m // (j + 1)`). The
+  symbols of a computed integer are not all indexes: an int argument,
+  whose type is its value's at the call, and a float argument under
+  `math.ceil` are among them, and a cast of every symbol changes their
+  results (the rows are in the entry above). Which operand's reading
+  wins is the decision that the entry above raises with the user. The
+  kernel's computed integers are printed by
+  `DeviceFunction.user_sympy_expr`; subscripts and loop bounds are
+  printed apart from it and would keep their text.
+
+- Pinned by: `test/test_unsigned_index_operand.py::test_a_computed_integer_below_zero_is_refused_under_uint32_and_uint64`.
+
+## int-argument-typed-by-its-value-on-triton
+
+- Area: Triton: an int argument in device code, as an operand of an
+  integer element-wise operation (`InductorLowering.input_asts`) and in
+  an integer that the kernel computes from it (`SympyExprLowering`), both
+  in `helion/_compiler/inductor_lowering.py`.
+
+- What is wrong: Triton types a number argument by its value at the
+  launch: Int32 where an Int32 holds it, UInt64 from 2**63, Int64 between.
+  The kernel's text names the argument, so its arithmetic has that type,
+  where the program's is a Python int:
+
+      for i in hl.grid(1):        # xf Float32, xi Int64; n, m int arguments
+          fout[0] = xf[0] + (n + n)               # add = 2 * n
+          iout[0] = (xi[0] < m).to(iout.dtype)    # v_0 = load < m
+
+  With `n` of 2**30 the sum wraps at 32 bits: the kernel stores
+  -2147483648.0 for eager's 2147483648.0, and `xi[0] + (n + n)` is
+  -2147483645 for 2147483651 (10 cells under Int32, Int64, UInt8, UInt32
+  and UInt64 indexes). With `m` of 2**63 + 5 the comparison, the floor
+  division and the maximum of `xi[0] * m` beside an Int64 element of 3,
+  and the floor division beside one of -3, are unsigned, where eager
+  wraps the int into Int64: `3 < m` is 1 for eager's 0 (16 cells: those
+  four under each of Int32, Int64, UInt32 and UInt64 indexes). Measured
+  on a B200 with PyTorch 2.16.0a0 and Triton 3.9.0, and in Triton's CPU
+  interpreter, which types the argument as a device does. With PyTorch
+  2.14.1, whose lowering of `//` leaves the Int64 dividend as it is,
+  Triton refuses the floor division by the UInt64 argument for its
+  signedness (compiled for the `cuda` target without a GPU); the
+  comparison is 1 there as well. Pallas's twin of the first row is
+  `pallas-int-argument-arithmetic-wraps-at-32-bits`.
+
+- Since: on `main` when the entry was added (reproduced at 1b187725a).
+
+- Why deferred: the type comes from Triton's reading of the Python int's
+  value at the launch, after the kernel's text is written. A cast of the
+  argument to Int64 where the text names it makes both rows eager's, and
+  it turns a result that is eager's today into another: a float reader of
+  an argument of 2**63 + 5, `xf[0] * (n + 1)`, goes from 1.38e19 to
+  -1.38e19 (the second row of the table in
+  `integer-operation-with-an-unsigned-index-is-typed-unsigned`: the same
+  conflict as for an index of that size). The cast would also be written
+  for every int argument of an operation or of a computed integer, under
+  every index dtype: a change of the code of every kernel with one.
+
+- Pinned by: `test/test_unsigned_index_operand.py::test_an_int_argument_is_computed_with_in_the_type_of_its_value`.
+
+## where-arms-of-two-dtypes-selected-in-the-device-languages-promotion
+
+- Area: compiled kernels, the lowering of `torch.where` that Triton,
+  Pallas, Metal and FlyDSL share (`codegen_where`,
+  `helion/_compiler/aten_lowering.py`): a where whose two arms have
+  different dtypes. CuTe's lowering (`codegen_where_cute`) converts both
+  arms to the where's dtype and is not reached.
+- What is wrong: the trace types the where as PyTorch does: it promotes
+  the two arms (an Int8 beside a UInt8 is an Int16), and a 0-d tensor does
+  not raise a tile's dtype within its category (an Int64 element beside an
+  Int8 tile is an Int8; a Float32 element beside a Float16 tile is a
+  Float16). The lowering writes the arms as they are
+  (`where = tl.where(v_1, load_1, load_2)`), and the device language
+  selects in its own promotion of the two: Triton makes an Int8 beside a
+  UInt8 a UInt8 and takes the wider of two integers or floats; JAX
+  promotes a 0-d array with a tile as NumPy does. What reads the where
+  converts it afterwards, which is too late.
+
+  ```python
+  for t in hl.tile(out.size(0)):                  # a Int8, b UInt8, out Int64
+      out[t] = torch.where(y[t] > 50, a[t], b[t])
+  ```
+
+  Where the where takes `a[t]` of -3, Triton's code stores 253 and eager
+  has -3. With a 0-d second arm, `torch.where(y[t] > 50, b[0], a[t])`:
+  an Int64 `b[0]` of 300 beside the Int8 tile stores 300 where eager has
+  44, and a Float32 `b[0]` of 0.3 beside a Float16 tile stores
+  0.30000001192092896 where eager has 0.300048828125.
+
+  Measured over 30 cases of `torch.where(y[t] > 50, A, OTHER)` on a tile
+  of three elements, each arm order, read by a store into an Int64 or
+  Float64 tensor and by a sum over the padded tile (120 cells), eager
+  PyTorch on the whole tensors the reference. A is a tile's load; OTHER a
+  tile of another dtype, a 0-d element, a number, an int or float
+  argument, the tile's index tensor, or another where.
+  Triton, in its CPU interpreter: 20 cells are not eager's: an Int8 beside
+  a UInt8 tile (4), the where of a where of them (4), an Int8 tile with
+  an Int64 element (4) and with a UInt8 element (4), a Float16 tile with
+  a Float32 element (2) and a Float32 tile with a Float64 element (2); 2
+  more are of an 8-bit float tile with a Float32 element (0.3 where eager
+  rounds to 0.3125), and 4 of an 8-bit float where do not compile. 84
+  are eager's, and 10 have no eager value (eager raises). On a B200 the
+  same 22 are not eager's (and one sum of Float32 values, whose adds a
+  device orders otherwise than eager).
+  Pallas, in its interpreter flavour with 32-bit readers: 6 cells are not
+  eager's (a UInt8 element beside an Int8 tile, 4; a Float32 element
+  beside a Float16 tile, 2), 74 are, 8 have no eager value and 32 are
+  refused (a 64-bit tensor).
+  Metal writes the arms as they are in the 60 cells it renders (60 are
+  refused); its code was not run, and neither was FlyDSL's.
+- Since: on `main` when the entry was added (reproduced at 1b187725a).
+- Why deferred: the fix is a conversion of each arm to the where's dtype
+  in `codegen_where`, and it is right only with two proofs that the
+  lowering does not have. Of the arms: a conversion by the traced dtype is
+  eager's only where the generated code holds the arm in that dtype, and
+  it does not for a tile's index, which is traced with the kernel's index
+  dtype and held in at least 32 bits
+  (`tile-index-traced-narrower-than-widened-root`), or for an integer
+  element with a symbolic integer, which is held in Int64
+  (`integer-element-with-a-symbolic-int-computed-in-int64`): the
+  conversion wraps a coordinate of 32768 under a UInt8 index dtype, which
+  is Python's today. Of the readers: a converted where is narrower than
+  the device language's promotion made it, and a reader that still
+  selects by that promotion gets another result. With
+  `inner = torch.where(c1[t], a[t], b[0])` of an Int8 tile and an Int64
+  element, `torch.where(c2[t], inner, u[t] + 0)` with a UInt8 `u` stores
+  eager's -3 today, in Int64; with the inner where converted to its Int8
+  and the outer one left alone (its second arm is an operation's result,
+  of which the lowering does not know what the code holds) it stores 253.
+  A conversion of the wheres whose two arms are loads was measured: it
+  makes the 20 cells above eager's on Triton and the 6 on Pallas, changes
+  the where line of 64 of the 120 cells on each, and turns that outer
+  where from right to wrong, in the interpreter and on a B200. Closing
+  both sides is a pass over what the code holds for every operand and
+  what every reader of a where assumes, on each backend, with tables and
+  device runs of its own.
+- Pinned by: `test/test_where_device_promotion.py`, in Triton's CPU
+  interpreter:
+  `test_an_int8_arm_beside_a_uint8_arm_is_selected_as_a_uint8`,
+  `test_an_int64_element_beside_an_int8_tile_is_not_wrapped` and
+  `test_a_float32_element_beside_a_float16_tile_is_not_rounded` hold
+  today's values beside eager's;
+  `test_a_where_of_a_wider_where_and_a_uint8_is_eagers` holds the reader
+  of "Why deferred", which is eager's today.
+
+## dynamic-size-of-zero-declared-positive
+
+- Area: device code that reads a tensor's size or stride with
+  `static_shapes=False`, every backend: the decisions that the trace or
+  the printer takes from the symbol's sympy assumptions.
+- What is wrong: PyTorch's `ShapeEnv` declares a size and a stride
+  `positive`, and without static shapes Helion keeps a size or a stride of
+  0 symbolic (its range starts at 0; `specialize_zero_one` follows
+  `static_shapes`), so that one bound kernel serves 0, 1 and larger sizes.
+  sympy decides an expression or a relation of such a symbol from the
+  declaration, and the code holds the decision:
+
+  ```python
+  for i in hl.grid(out.size(0)):
+      out[i] = max(x.size(0), 1)
+  ```
+
+  stores `x.size(0)` itself: `Max(s, 1)` is `s` for a positive `s`.
+  Bound with an `x` of 4 elements and called with an empty one, it stores
+  0 where Python stores 1, in Triton's code on Triton's CPU interpreter
+  and in CuTe's code on a CPU model of its threads (measured at
+  a5e5b3a09); a kernel bound at a first call with 0 elements has the same
+  code. The other forms of device code that read the declaration, each
+  wrong at a size or stride of 0 and right at every other:
+  - an extremum that sympy decides: `max(x.size(0) - 1, 0)` is
+    `x.size(0) - 1`, `min(x.size(0), 1)` is 1 and `max(1 - x.size(0), 0)`
+    is 0;
+  - a comparison: `if x.size(0) > 0:`, `>= 1` and `== 0` are decided while
+    the code is written (Triton's code tests `True` or `False`), so one
+    branch is taken at every size;
+  - a remainder: `(x.size(0) - 1) % 3`, and `(x.stride(0) - 1) % 3` of an
+    expanded tensor, print as `%` (the numerator is nonnegative for a
+    positive size), whose integer remainder truncates in Triton's code and
+    in CuTe's (`helion/_compiler/cute/integer_helpers.py`).
+
+  Where sympy folds an extremum, by the declaration, to a number other
+  than the extremum of its operands as the trace has them at 0 elements,
+  a binding at a first call with 0 elements fails in the trace instead
+  (`int(sym)=1 != hint=0`; 0 and 1 for the `max`): `min(x.size(0), 1)`,
+  `max(1 - x.size(0), 0)`, and `min(max(x.size(0), 1), 1)`, whose inner
+  `max` is the size, 0 there, though its 1 is right. `min(x.size(0), 0)`
+  folds to 0, which is right at every size, and binds.
+  `dynamic-shapes-empty-input-reshape-fails-to-bind` is the same
+  declaration read by PyTorch's reshape.
+- Since: on `main` when the entry was added.
+- Why deferred: the cause is the declaration, and every consumer of it
+  reads it. A fix at the cause either creates the sizes and strides that
+  can be 0 as nonnegative symbols, which changes what sympy decides and
+  can change the code of any kernel without static shapes on every
+  backend, or keys a size of 0 apart and makes it static, which changes
+  the dispatch of every such kernel and which calls share a binding;
+  either takes a census and timings of its own. A fix of one consumer
+  changes the code of kernels that are right at every size but 0, and
+  needs the same. One was measured: an extremum of such a size kept
+  unfolded (in `compute_symbolic_min_max`), on the CPU as above, makes two
+  kernels that are right at every nonzero size worse. `out[i] = 3 **
+  min(x.size(0), 1)`, which stores 3 at a5e5b3a09, is refused on Triton
+  and on CuTe, which lower a scalar integer power to an exponent that is
+  no number only for a power-of-two base (`helion/_compiler/integer_power.py`);
+  `out[i] = min(65536 * x.size(0), 1)` into an Int32 `out` stores 0 for 1
+  at a size of 65536 on Triton, which computes the product in the size
+  argument's Int32 (`int-argument-typed-by-its-value-on-triton`).
+- Pinned by: none.
+
+## triton-float-tunable-read-as-fp32-beside-fp64
+
+- Area: Triton backend, a float constant of the config (a tunable that
+  `hl.register_tunable` registers, before the device loop or in it, or a
+  float that the host or the device loop computes from one) as the
+  operand of an operation with an fp64 tensor: `*`, `+`, `-`, `/`,
+  `torch.fmod`, a bound of `torch.clamp`; and such a float outside
+  float32's normal numbers with an fp32 tensor, where the device loop
+  binds it to a name.
+- What is wrong: the kernel computes with the constant rounded to fp32,
+  where eager computes with the double.
+
+  ```python
+  e = hl.register_tunable("e", EnumFragment((0.1, 2.5)))
+  for tile in hl.tile(x.size(0)):
+      out[tile] = x[tile] * e                 # x is fp64
+  ```
+
+  With `e` of 0.1 the kernel multiplies by 0.10000000149011612: -7.0
+  gives -0.7000000104308128, where eager has -0.7000000000000001. The
+  generated code converts the operand to the tensor's dtype with
+  `tl.cast` (`GenerateASTFromInductor.to_dtype`,
+  `helion/_compiler/inductor_lowering.py`: the conversion that Inductor
+  asks for):
+
+  ```python
+  def _helion_k(x, out, e: tl.constexpr):
+      ...
+      v_0 = tl.cast(e, tl.float64)
+      v_1 = load * v_0
+  ```
+
+  `e` is the Python float there. Triton's `tl.cast` makes a tensor of
+  its operand before it converts, and types a Python float within
+  float32's range as float32 (`to_tensor_type`,
+  `triton/language/semantic.py`). A tunable that the device loop
+  registers is the same (`v_0 = 0.1`, `v_1 = tl.cast(v_0, tl.float64)`).
+  The double is in the kernel: a fill and a select of the same constant
+  are written `tl.full([...], e, tl.float64)` and are eager's, and so is
+  a literal operand (`x[tile] * 0.1` is `tl.full([], 0.1, tl.float64)`).
+
+  A float that the device loop computes from a tunable of the host
+  (`f = e * 2.0` in the loop) is worse. The host computes it, the kernel
+  takes it as a `tl.constexpr` parameter and copies it to a name of its
+  own (`host_float_0 = host_float`), and Triton makes a float32 tensor
+  of a Python float that is assigned to a name: every reader of the copy
+  has float32's number, a fill and a select too.
+
+  The same typing goes the other way for a float outside float32's
+  normal numbers, which Triton types float64: bound to a name in the
+  kernel (`v_0 = 1e-40`), it makes an operation with an fp32 tensor a
+  float64 one. `x[tile] * e` with a tunable of 1e-40 in the device loop
+  is the product with the double, rounded to fp32, where eager
+  multiplies by float32's subnormal.
+
+  This is another path than `float-arguments-read-as-fp32`. A float
+  argument is float32 when it reaches the kernel, because the launch
+  passes it so; this constant is a double in the kernel and is narrowed
+  by the kernel's own text. The statement is the same for both
+  (`tl.cast(s, tl.float64)` for an argument `s`).
+
+  Measured in Triton's CPU interpreter against torch, each kernel bound
+  as a CUDA kernel on the CPU, 64 fp64 values, twelve readers of the
+  scalar: `x * e`, `x + e`, `e - x`, `x / e`, `e / x`,
+  `torch.fmod(x, e)`, `torch.clamp(x, min=e)`, a select, a fill, a fill
+  under `torch.maximum`, a comparison and `masked_fill`. With 0.1 from a
+  tunable before the loop, from one in the loop, from `f = e * 2.0`
+  ahead of the loop, and from that statement in the loop with the
+  tunable in the loop, the first seven are computed with float32's
+  number; the select, the two fills and `masked_fill` hold the double
+  and are eager's, and the comparison reads float32's number, which none
+  of the 64 values tells from the double. With `f = e * 2.0` in the loop
+  and the tunable ahead of it, eleven are computed with float32's number
+  and the comparison shows none again. With 0.5, which float32 holds,
+  and with 1e-40, which is below float32's normal numbers and which
+  Triton types float64, the twelve are eager's from every source. At
+  fp32, 0.1 and 0.5 are eager's in all of them. With 1e-40 at fp32 (its
+  `torch.fmod` did not run in the interpreter) the other eleven are
+  eager's where the operation reads the `tl.constexpr` parameter itself;
+  where the kernel binds the number to a name (the tunable of the loop,
+  the copy of a host value) `x * e`, `x / e` and `e / x` are not (54, 1
+  and 9 of the 64 elements with the tunable in the loop). The CuTe
+  backend writes `cutlass.Float64(e)` for the constant beside an fp64
+  tensor and is eager's (its generated code in the thread model on the
+  CPU, 64 values). Not run on a device. Not measured: 16-bit tensors,
+  Metal.
+- Since: on `main` when this entry was added (reproduced at 1b187725a).
+- Why deferred: a fix writes a number of the kernel as a constant of the
+  tensor's dtype where the conversion is written
+  (`tl.full([], e, tl.float64)`), and for that the reader has to know
+  where its operand comes from. `to_dtype` is given the operand's text
+  and the dtype that Inductor converts from, and both are the same for
+  a float of the config, a float argument of the kernel and an fp32
+  tensor operand: a name, float32. `tl.full([], x, tl.float64)` cannot
+  be written for every float operand: it is right for a number and for
+  a value without a dim, and Triton refuses it for a tensor with one
+  ("only accepts size-1 tensor"). The kernel's text tells a number in
+  two cases, a `tl.constexpr` parameter and a name that the open block
+  binds to a literal. It does not for the copy of a host value, which is
+  a float32 tensor from its assignment on, in fills too, and whose name
+  a loop that carries it binds again: whether a copy still holds the
+  config's number is a question to the graph that the kernel is
+  generated from, not to its text, and every reader of a scalar would
+  have to ask it. That is a change to how scalars of the config reach
+  every Triton kernel, to be judged with a census of the generated code
+  and a device run of its own.
+- Pinned by: `test/test_triton_float_tunable_fp64.py`
+  (`test_a_float_tunable_times_a_float64_tensor_is_float32s_number`)
+  holds, in Triton's CPU interpreter, that the product is with float32's
+  0.1 and that the fill of the same kernel is the double.
+
+## round-to-decimals-multiplies-by-a-reciprocal
+
+- Area: `torch.round(x, decimals=d)` of a float tensor in device code.
+  Measured on Triton and CuTe; the decomposition is Inductor's, in the
+  table that every backend traces with.
+- What is wrong: the kernel computes `round(x * 10**d) * (1.0 / 10**d)`,
+  Inductor's decomposition of `aten.round.decimals`
+  (`torch/_inductor/decomposition.py`, `round_dec`), with both scales
+  Python floats. Eager's kernel converts the scale `10**|d|` to the
+  tensor's dtype and divides by it where the decomposition multiplies by a
+  reciprocal: `nearbyint(x * scale) / scale`, and
+  `nearbyint(x / scale) * scale` for a negative `d`
+  (`UnaryFractionKernels.cu`).
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = torch.round(x[tile], decimals=2)
+  ```
+
+  Measured on a B200 against eager on the device, on `main` and at this
+  entry's commit alike, 1,024 values a cell (ties at each scale, numbers
+  between -10 and 10, magnitudes from 1e-6 to 1e6, random numbers, the
+  zeros, the infinities, a NaN), four float dtypes by nine values of `d`
+  (0, 1, 2, 3, 5, 8, -1, -2, -5). Triton and CuTe have the same count in
+  every cell, and 18 of the 36 cells are wrong:
+  - The reciprocal rounds another way, and elements are one unit in the
+    last place off. float32: 118 (`d` = 1), 253 (2), 512 (3), 308 (5) and
+    61 (8) of 1,024. float64: 300, 130, 126, 536 and 131 for the same
+    `d`, 2 for -1 and 35 for -5. bfloat16: 321 for 5 (up to three units),
+    247 for 8 (up to two) and 2 for -5.
+  - The scale does not fit the dtype: float16 with `d` = 5, 8 or -5. The
+    scale is an infinity in float16, so eager's result is a NaN in all
+    1,024 elements; the kernel's is a NaN in one, the NaN of the input.
+  - Right in every element: `d` = 0 and -2 in all four dtypes; 1, 2, 3 and
+    -1 in float16 and bfloat16; -1 and -5 in float32.
+
+  Eager on the CPU rounds a 16-bit tensor in float32
+  (`UnaryOpsKernel.cpp`): for float16 with these three `d` it gives a
+  number for a number, where eager on a device gives a NaN. The counts
+  above are against the device. The in-place method
+  `x.round_(decimals=d)` does not compile (it is refused by name), so it
+  does not reach this.
+- Since: on `main` when this entry was added.
+- Why deferred: the fix is a decomposition of Helion's own for
+  `aten.round.decimals` that divides by the scale in the tensor's dtype. It
+  changes the results of kernels that compile today, in a lowering that
+  the commit which found this does not touch (it lowers in-place methods,
+  and leaves this one refused): half of the cells above get other values.
+  For a 16-bit tensor, whose arithmetic the kernels do in float32, it has
+  to build what eager computes on a device (a scale rounded to the 16-bit
+  dtype, an infinity for five decimals), which is not what eager computes
+  on the CPU. Judging it takes device measurements over dtypes and
+  decimals on every backend.
+- Pinned by: none for the function. `test/test_in_place_methods.py`
+  (`test_rounding_to_decimals_in_place_is_refused`) holds that the in-place
+  method is not given this form.
+
+## negation-of-positive-zero-is-positive-zero-under-triton-3-7
+
+- Area: the negation of a float tile (`torch.neg`, `-x`, `Tensor.neg`,
+  `torch.negative`, and the in-place `neg_` and `negative_`) on the
+  Triton backend under Triton 3.7.
+- What is wrong: eager's negation of +0.0 is -0.0, and the kernel's is
+  +0.0. Triton 3.7 writes the unary minus of a value of any type as the
+  type's zero less the value (`minus` in `triton/language/semantic.py`:
+  `self.sub(_0, input, True)`), and 0.0 - 0.0 is +0.0. Triton 3.8 and
+  3.9 negate a float (`create_fneg`). With `x` of float32 elements of
+  +0.0,
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = torch.neg(x[tile])
+  ```
+
+  stores +0.0 for eager's -0.0 on a B200 under Triton 3.7.1 with
+  PyTorch 2.13.0. So do `-x[tile]`, `x[tile].neg()`,
+  `torch.negative(x[tile])` and the negation of a computed zero
+  (`torch.neg(x[tile] * 2)`), and a float16, bfloat16 and float64 `x`:
+  20 of 20 cells; `1 / torch.neg(x[tile])` is +inf for eager's -inf in
+  the four dtypes. The in-place `a.neg_()` and `a.negative_()` of a
+  tile `a` are lowered as `torch.neg` and store +0.0 as well (8 of 8
+  cells). A value that is not +0.0 is negated as eager negates it
+  (1,000 float32 and 1,000 float16 values, a NaN and an infinity among
+  them). Under Triton 3.8.0 with PyTorch 2.14.1 and under Triton 3.9.0
+  every cell is eager's.
+- Since: on `main` when this entry was added; reproduced at `1b187725a`
+  on a B200 under Triton 3.7.1 for the four functional forms, the
+  reciprocal and the computed zero (the two methods do not compile
+  there).
+- Why deferred: the fix is a negation of a float that flips the sign
+  bit, in place of the unary minus that the generated code has for
+  every float negation: it changes the text of every Triton kernel
+  with one, so judging it takes comparisons of the generated PTX and of
+  timing of its own, under each Triton.
+- Pinned by: none. `test/test_misc.py`,
+  `test_unary_in_place_methods_match_eager`, holds `neg_` of a zero to
+  the sign that `torch.neg` gives under the installed Triton.
+
+## triton-function-of-a-constant-fill-is-the-compilers
+
+- Area: Triton backend, a libdevice function whose operand is a number
+  that the kernel writes: a fill (`torch.full_like(v, 5.3)`), which the
+  generated code holds as a constant (`tl.full([...], 5.3, tl.float32)`).
+  The compiler computes the function of such a constant itself. A tensor
+  operand is the device's and is not affected. The CuTe side of the same
+  family is `cute-operations-of-numbers-alone-are-pythons`, form 1.
+- What is wrong: the number is another one than eager's, by one unit in
+  the last place, for `torch.rsqrt` and `torch.exp` of some fp32 numbers.
+  The compiler's value is the nearest fp32 of the function; eager's is
+  the device's `rsqrt` or `exp`, which is a unit off for these.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      v = x[tile]
+      out[tile] = torch.rsqrt(torch.full_like(v, 5.3))
+  ```
+
+  stores 0.4343722462654114 where eager has 0.434372216463089 (the text
+  is `libdevice.rsqrt(tl.full([...], 5.3, tl.float32))`), and
+  `torch.exp` of a fill of 0.7 stores 2.0137526988983154 for eager's
+  2.0137529373168945. With a tensor operand that holds the same number
+  (`torch.rsqrt(v * 5.3)` for a tile of ones) both are eager's. Measured
+  on a B200 against CUDA eager, on `main` and at this entry's commit
+  alike: 35 one-operand float functions of an fp32 and of an fp64 fill
+  of 5.3 and of 0.7, 140 kernels (on `main` the two fp64 `torch.sqrt`
+  do not compile). Six differ from eager; these two are the ones whose
+  tensor operand does not; the other four differ with a tensor operand
+  as well and are not a matter of the constant. The other spellings
+  have the same value where they compile: `fill.rsqrt()`,
+  `fill ** -0.5`, `torch.pow(fill, -0.5)` and the in-place
+  `fill.rsqrt_()`, `fill.pow_(-0.5)` and `fill.exp_()`. Not measured:
+  other numbers than 5.3 and 0.7, 16-bit fills, and functions of more
+  than one operand.
+- Since: on `main` when this entry was added, for `torch.rsqrt` and
+  `torch.exp` of a fill.
+- Why deferred: a fix keeps the constant from the compiler: the fill of a
+  kernel that applies a function to it would be a value of the launch (an
+  argument or a load) in place of `tl.full` of a literal. That changes
+  the generated code of every Triton kernel with a function of a fill,
+  kernels that work today, in the printing of fills and constants, which
+  the commit that found this does not touch (it lowers in-place methods
+  as their functional forms). The value that the compiler computes is the
+  correctly rounded one, so the change would trade it for the device's.
+  Judging it takes a census of the kernels whose text changes and device
+  measurements of their values and timing.
+- Pinned by: none.
 
 ## triton-explicit-range-scans-lose-the-logical-lane-domain
 
@@ -9453,36 +10146,6 @@ these labelled lines.
   that tile's first row.
 - Pinned by: none.
 
-## memory-op-facts-behind-new-axis
-
-- Area: the device-IR analysis whose `memory_op_facts` the autotuner's
-  seeds and heuristics read (`helion/_compiler/device_ir_analysis.py`),
-  every backend: a load or a store whose subscript holds `None`.
-- What is wrong: a fact takes its per-dim tuples (`subscript_block_ids`,
-  `subscript_strides` and the tuples beside them) by position in the
-  subscript, and a `None` takes a position and no dim of the tensor, so
-  behind it the tuples are a dim off.
-
-  ```python
-  for tile_m, tile_n in hl.tile([m, n]):
-      out[tile_m, tile_n] = x[tile_m, tile_n] + bias[None, tile_n]
-  ```
-
-  The load of `bias` records `subscript_block_ids == (None,)`, where
-  `bias[tile_n][None, :]` records the column tile's block. A store
-  `out[None, tile_m, tile_n] = ...` into an 8 x 64 `out` records
-  `(None, row)` with strides `(64, 1)`: the row tile on the stride-1 dim.
-  What reads the tuples misses the access or takes the wrong tile for a
-  dim. No wrong result is known; the CuTe store policy does not read the
-  store facts of a kernel that has such a store.
-- Since: on `main` when this entry was added.
-- Why deferred: the correction is local, but it changes what the heuristics
-  see for kernels that work today, and with that the seeds, hints and
-  policies those kernels get on every backend. It takes a census of the
-  configs that change and timings of its own.
-- Pinned by: the store's tuples, in
-  `test/test_cute_packet_store_policy.py::test_a_store_under_a_new_axis_keeps_the_policy`.
-
 ## softmax-two-pass-inf-tiles
 
 - Area: `examples/softmax.py`, `softmax_two_pass`: a property of its
@@ -10161,7 +10824,8 @@ these labelled lines.
 - Area: `tile.index` of a Triton root grid whose lane coordinates codegen
   widens to Int64, read under `debug_dtype_asserts`, or, where the
   coordinates leave the kernel's index dtype, in arithmetic that the
-  lowering converts to that dtype
+  lowering converts to that dtype, or in an operation with a tile, which
+  is computed in the coordinates' Int64 whatever their range
   (`_root_coordinate_dtype` in `tile_strategy.py` has the full rule).
   Among such roots: a shifted or strided root whose bounds are not all
   literals; a zero-based one whose end is a scalar argument or a loaded
@@ -10206,6 +10870,13 @@ these labelled lines.
   Int8, UInt8 or UInt32 the same two are narrowed to that dtype; with
   Int64, and with `start = 3`, both are what reference mode stores (the
   Triton interpreter on the CPU).
+
+  An operation of the index with a tile is computed in the coordinates'
+  Int64 where the coordinates fit Int32 as well: for `hl.tile(2, 5)` with
+  int arguments and an Int32 `x` of 2**31 - 1 at index 4,
+  `x[tile] * tile.index` is 8589934588 in Triton's CPU interpreter, where
+  reference mode and an Int32 product have -4; the sum and the maximum of
+  the product differ in the same way.
 - Since: #4671 (`92ae27838`), which chose each root's coordinate width
   apart from the storage index type.
 - Why deferred: the width codegen picks depends on the config (the
@@ -10218,7 +10889,12 @@ these labelled lines.
   decision.
 - Pinned by: `test_an_empty_root_does_not_narrow_a_later_live_root` in
   `test/test_cartesian_grid_codegen.py` runs with `debug_dtype_asserts`
-  off and checks the stores above without the asserts.
+  off and checks the stores above without the asserts. In
+  `test/test_unsigned_index_operand.py`,
+  `test_a_wide_tiles_index_times_a_number_keeps_its_low_32_bits` holds
+  the narrowed product and
+  `test_a_shifted_tiles_index_times_a_tile_is_computed_in_int64` the
+  index with a tile.
 
 ## dynamic-shapes-empty-input-reshape-fails-to-bind
 
@@ -10253,6 +10929,8 @@ these labelled lines.
   fix makes the extents of zero of a traced call static, which changes
   what a binding of every backend is keyed on and which calls it serves, or
   changes how PyTorch reshapes a tensor with symbolic sizes.
+  `dynamic-size-of-zero-declared-positive` lists the consumers of the same
+  declaration in device code.
 - Pinned by: none.
 
 ## inductor-dynamic-graph-does-not-guard-specialized-sizes
@@ -12165,10 +12843,10 @@ these labelled lines.
   dev_ptrs[:, :])`): a load through it whose value is stored as it is, `out[:,
   :, tile] = tensors[tile]`, and a store through it, `tensors[tile] = value`;
   a load through any other selection of a pointer table, one entry of it among
-  them (`hl.stacktensor_like(example, dev_ptrs[1, :])`, `dev_ptrs[1:3, 2:4]`,
-  `dev_ptrs[None, :]`, `dev_ptrs[:]` of a table of one dim, `dev_ptrs[1]`),
-  whose value is stored as it is; a load or a store through a stack tensor
-  whose members have two dims of one length, or a dim of the table's length;
+  them (`hl.stacktensor_like(example, dev_ptrs[1, :])`, `dev_ptrs[:]` of a
+  table of one dim, `dev_ptrs[1]`), whose value is stored as it is; a load or
+  a store through a stack tensor whose members have two dims of one length,
+  or a dim of the table's length;
   and a store through a stack tensor at a slice whose bound is a value of the
   device.
 - What is wrong: The store of the load is lowered as a loop over the table's
@@ -12346,14 +13024,24 @@ these labelled lines.
   explicit-mask example read the following three backing elements.
 
   Remaining selections outside the two-dimensional loop use a walk that
-  pairs the entries of the table's subscript with the
-  destination's dims by position: a full dim of the destination takes the
-  index that the table has at its place. One comparison stands in the walk, of
-  a number that a full dim takes with that dim's extent where it is a number
-  of the kernel (the two refusals below). No extent of the table is compared
-  with the destination's: `hl.stacktensor_like(example, dev_ptrs[:])` of three
-  addresses, copied by `out[:, tile] = tensors[tile]` into one row, shapes
-  that PyTorch refuses, wrote the row's 8 elements and 24 elements outside the
+  pairs the store's entries with the value's dims (`value_dim_positions`): a
+  full dim of the destination that stands against pointers taken in the
+  table's own order from its first (the whole dim, a tile, a range from 0)
+  takes the table's coordinate there, and every other full dim its own index.
+  Pointers of a shifted or stepped slice of the table, or of an index tensor
+  that is no range from 0, against a full dim, and two full dims that take
+  one coordinate, are refused (`BackendUnsupported`). One comparison stands
+  in front of the walk, of the number that the table's subscript has at a
+  full dim's place, the two subscripts read by position, with that dim's
+  extent where it is a number of the kernel (the two refusals below). The
+  counts of this paragraph and the next were launched while the walk paired
+  the entries of the table's subscript with the destination's dims by
+  position; what the walk by dims does with each form is said with it, by
+  reading where nothing else is said, not launched. No extent of the table is
+  compared with the destination's, and a full dim against the table's own
+  pointers takes the table's coordinate under both walks:
+  `hl.stacktensor_like(example, dev_ptrs[:])` of three addresses, copied by
+  `out[:, tile] = tensors[tile]` into one row, shapes that PyTorch refuses, wrote the row's 8 elements and 24 elements outside the
   destination, and 24 elements outside it under dynamic shapes too. A tile of
   the table keeps a dim as a slice does: launched into one row, tiles of two
   of a table of three and a tile of a registered block size over a table of
@@ -12365,69 +13053,73 @@ these labelled lines.
   into one row with an end of two, it wrote one of the row's 8 elements and,
   by its render, 31 elements outside the destination; the launch counted the 3
   that lay inside the test's allocation, and the other 28 lay behind that
-  allocation. Tiles of one entry, whose pair PyTorch broadcasts, are stored at
-  the rows of their indices: launched into one row, the second tile of two
-  wrote one element outside the destination, and under a mask that holds in
-  the first tile alone the store was PyTorch's. What follows is rendered, not
-  launched, where nothing else is said. A table of one entry under a longer
-  destination dim, which PyTorch broadcasts, stores one row: launched into
-  three rows, it left 16 of 24 elements. For a scalar table selection and an incompatible
-  value shape, the old walk still substitutes the table coordinate for the
-  first full row. A two-row member stored through `dev_ptrs[1]` into one
-  row under dynamic shapes wrote eight elements past it. Under static
-  shapes the extent check below refuses this case.
-  A singleton source row now broadcasts to both destination rows. A member
-  of no rows is loaded under a mask that never holds and stored without it, a zero at each
-  element of the number's row: launched under static and under dynamic shapes,
-  shapes that PyTorch refuses, into two rows 8 of the 16 elements were
-  written, and into one row none of its 8 and 8 outside the destination; a
-  member of two rows into no rows wrote nothing. An inserted axis of the table
-  beside the number is the value's first dim, and the destination's dim at its
-  place takes the number: `dev_ptrs[None, 1]` and `dev_ptrs[1, None]`, copied
-  by `out[:, :, tile] = tensors[:, tile]` into `[1, 2, 8]`, each wrote none of
-  the 16 elements and 16 outside the destination (launched), `dev_ptrs[None,
-  1]` into `[3, 2, 8]`, which PyTorch broadcasts, left 32 of 48, and
-  `dev_ptrs[None, 1, 2]` of a 3 x 5 table gives the destination's first two
-  dims the two numbers (launched into `[1, 2, 8]`: none of the 16 elements and
-  8 outside the destination). Equal-length member axes can share a launch
-  axis (see below). Incompatible scalar-selected shapes and selections that
-  retain a table dimension still reach the positional walk.
-  A scalar-selected member of eight elements broadcasts to a destination
-  of two rows. A `[2, 8]` member also broadcasts into `[1, 2, 8]`
-  or `[3, 2, 8]`, and a leading unit member dimension can be squeezed.
-  A destination of `[2, 2, 8]` with the same full-slice block on both
-  non-singleton axes is refused. A fixed one-element tile may appear on
-  two axes: its single element is the requested diagonal coordinate.
-  A table selection retaining an actual table axis still follows the
-  positional walk. For example,
+  allocation.
+
+  The positional walk stored the following forms wrong; the walk by dims
+  stores them at PyTorch's places, a full dim against a table dim of one
+  entry, against an inserted axis of the table's subscript or against no
+  pointer taking its own index (by reading): a table of one entry under a longer
+  destination dim, which PyTorch broadcasts (launched into three rows, it left
+  16 of 24 elements); `dev_ptrs[None, 1]` into `[3, 2, 8]`, which PyTorch
+  broadcasts (left 32 of 48); `dev_ptrs[:, 1]` with members of `[2, 8]`,
+  copied by `out[:, :, tile] = tensors[:, tile]` (both rows of each member at
+  index 1 of the destination's second dim); `dev_ptrs[None, :]` of three
+  addresses, copied by `out[:, :, tile] = tensors[tile]` into `[1, 3, 8]`
+  (launched, it left 16 of the 24 elements and wrote 16 outside the
+  destination); and a value of one dim fewer than its selection
+  (`hl.store(out, [slice(None), slice(None), tile], tensors[tile])` of three
+  addresses into `[2, 3, 8]`; launched, it left 32 of 48 elements and wrote 8
+  outside the destination). Refused now: a tensor of indices of the table that
+  is no range from 0 (`out[:, tile] = rows[tile]` through
+  `dev_ptrs[entries.index + 1]`, two of three addresses into one row, stored
+  the two members at rows 1 and 2) and a part that begins behind the table's
+  first entry (`hl.stacktensor_like(example, dev_ptrs[1:3, 2:4])` into `[2,
+  2, 4]` loaded the entries `[1, 2]` and `[2, 3]` and stored them at `out[1,
+  2]` and `out[2, 3]`; launched, it wrote none of the destination's 16
+  elements and 8 elements outside it).
+
+  A scalar selection of the table (`dev_ptrs[1]`) makes no dim of the value,
+  and a full dim of the destination takes its own index. Shapes that PyTorch
+  refuses are then stored inside the destination where they were stored
+  behind it: a two-row member through `dev_ptrs[1]` into one row under dynamic
+  shapes, which wrote eight elements past it, stores at row 0 (rendered);
+  under static shapes the refusal below takes it, as it takes
+  `dev_ptrs[None, 1]`, `dev_ptrs[1, None]` and `dev_ptrs[None, 1, 2]` into `[1,
+  2, 8]`, which PyTorch accepts (launched under the positional walk, each wrote
+  none of the 16 elements and 16 or 8 outside the destination). A member of no
+  rows is loaded under a mask that never holds; under the positional walk it
+  was stored, a zero at each element of the number's row (launched, shapes
+  that PyTorch refuses: into two rows 8 of the 16 elements were written, into
+  one row none of its 8 and 8 outside the destination), and under the walk by
+  dims the zeros go to the destination's own rows. A singleton source row
+  broadcasts to both destination rows. A scalar-selected member of eight
+  elements broadcasts to a destination of two rows. A `[2, 8]` member also
+  broadcasts into `[1, 2, 8]` or `[3, 2, 8]`, and a leading unit member
+  dimension can be squeezed. A destination of `[2, 2, 8]` with the same
+  full-slice block on both non-singleton axes is refused. A fixed one-element
+  tile may appear on two axes: its single element is the requested diagonal
+  coordinate. Equal-length member axes can share a launch axis (see below).
+
+  Not settled by reading, and not launched under the walk by dims:
   `hl.stacktensor_like(example, dev_ptrs[1, :])` of a 3 x 5 table, copied by
-  `out[:, tile] = tensors[tile]`, stores the five members at `out[1]`
-  (launched into one row, shapes that PyTorch refuses, it wrote none of the
-  row's 8 elements and 8 outside the destination), and `dev_ptrs[:, 1]` with
-  members of `[2, 8]`, copied by `out[:, :, tile] = tensors[:, tile]`, stores
-  both rows of each member at index 1 of the destination's second dim. An
-  inserted axis shifts the places: `dev_ptrs[None, :]` of three addresses,
-  copied by `out[:, :, tile] = tensors[tile]` into `[1, 3, 8]`, gives the
-  destination's first dim, of one element, the table's index (launched, it
-  left 16 of the 24 elements and wrote 16 outside the destination). So does a
-  slice of the destination in front of a full dim (`out[0:3, :, tile] =
-  tensors[tile]` through a 3 x 2 table gives the destination's first two dims
-  one index; launched into `[3, 2, 8]`, 40 of 48 elements were not PyTorch's
-  and 8 were written outside the destination), and a value of one dim fewer
-  than its selection (`hl.store(out, [slice(None), slice(None), tile],
-  tensors[tile])` of three addresses into `[2, 3, 8]` likewise; launched, it
-  left 32 of 48 elements and wrote 8 outside the destination). At a tensor of
-  indices of the table the place holds the index: `out[:, tile] = rows[tile]`
-  through `dev_ptrs[entries.index + 1]`, two of three addresses into one row,
-  shapes that PyTorch refuses, stores the two members at rows 1 and 2, the
-  indices of their addresses in the table, and `out[entries, :, tile] =
-  rows[tile]` through `dev_ptrs[entries.index + 1, :]` of a 4 x 3 table stores
-  three members along a destination dim of one. At a slice the place holds the
-  part's position in the table: `hl.stacktensor_like(example, dev_ptrs[1:3,
-  2:4])`, copied by `out[:, :, tile] = tensors[tile]` into `[2, 2, 4]`, loads
-  the entries `[1, 2]` and `[2, 3]`, the part's two dims of one length on one
-  axis, and stores their members at `out[1, 2]` and `out[2, 3]`; launched, it
-  wrote none of the destination's 16 elements and 8 elements outside it.
+  `out[:, tile] = tensors[tile]` into one row (shapes that PyTorch refuses),
+  stored the five members at `out[1]` under the positional walk (launched, it
+  wrote none of the row's 8 elements and 8 outside the destination); under
+  static shapes the refusal below takes it, and under dynamic shapes the walk
+  by dims gives the row the table's second coordinate, so that the five
+  members go to rows 0 to 4 of a destination of one. Tiles of one entry,
+  whose pair PyTorch broadcasts, were stored at the rows of their indices
+  (launched into one row, the second tile of two wrote one element outside
+  the destination); the walk by dims gives a full dim its own index against a
+  pointer dim whose extent the trace knows to be one, and a tile's extent is
+  its block size. A slice of the
+  destination in front of a full dim (`out[0:3, :, tile] = tensors[tile]`
+  through a 3 x 2 table into `[3, 2, 8]`: under the positional walk 40 of 48
+  elements were not PyTorch's and 8 were written outside the destination) and
+  `out[entries, :, tile] = rows[tile]` through `dev_ptrs[entries.index + 1,
+  :]` of a 4 x 3 table (three members along a destination dim of one) keep
+  the slice's and the tensor's own coordinates beside the table's coordinate
+  at the full dim.
 
   The members' own dims find their launch axes by their length too, in every
   lowering of a stack tensor: the check that refuses an ordinary tensor with
@@ -12503,12 +13195,13 @@ these labelled lines.
   not have (the 1 x 2 table into `[1, 1, 4]` above stores four elements
   inside and four behind; into `[1, 0, 4]` its store stands under the mask of
   the dim without elements and stored nothing, and the shapes are refused all
-  the same). The walk is refused where a full dim of the destination with at
-  least one element takes a number at or past its extent
-  (`BackendUnsupported`, "a store of a load through a pointer table that
-  gives dim 0 of the destination, of extent 1, the index 1 of the table's
-  subscript"): every element that it
-  stores goes to that index, which the dim does not have. The refusal judges
+  the same). The walk is refused where the table's subscript, read against
+  the destination's by position, gives a full dim of the destination with at
+  least one element a number at or past its extent (`BackendUnsupported`, "a
+  store of a load through a pointer table that gives dim 0 of the destination,
+  of extent 1, the index 1 of the table's subscript"): the positional walk
+  stored every element at that index, which the dim does not have, and the
+  walk by dims keeps the refusal for the copies it took. The refusal judges
   that alone, and not which memory the store would then reach. A
   destination whose stride there is the number zero in the trace is not
   refused: every index of such a dim is one memory. A shape-preserving one-row
@@ -12521,17 +13214,18 @@ these labelled lines.
   before the refusals. Scalar-selected copies also check for independent
   coordinates on non-singleton axes. Under dynamic
   shapes an argument's extent is a symbol of the trace, also where
-  `hl.specialize` fixes it, and these copies are written as they were: the
-  1 x 2 table into `[1, 1, 4]`, the plain copy through `dev_ptrs[1]` into one
-  row and the member of no rows into one row were launched there too, with the
-  counts above. One case is apart: where `torch.compile` renders the kernel
-  into a graph, a dim whose size is a number in the graph is a number of the
+  `hl.specialize` fixes it, and these copies are not refused: the 1 x 2 table
+  into `[1, 1, 4]`, the plain copy through `dev_ptrs[1]` into one row and the
+  member of no rows into one row were launched there too, with the counts
+  above, under the positional walk (the walk by dims stores the last two at
+  the destination's own rows). One case is apart: where `torch.compile`
+  renders the kernel into a graph, a dim whose size is a number in the graph is a number of the
   trace. Into a graph without a symbolic size or stride the kernel is
   rendered with the binding's guards, and the two copies are refused as under
   static shapes. Into a graph with one it is rendered without the guards, a
   number of the trace is not the size of every call, and nothing is refused
   (rendered: the loop over both entries of the 1 x 2 table into `[1, 1, 4]`,
-  and the store at row 1 of one row). A table
+  and the store at row 0 of one row). A table
   extent that is not the longer, a table extent of one over a destination dim
   without elements, a value of another rank than its selection in the loop, a
   number inside its dim, a destination dim without elements in the walk, and a
@@ -12551,32 +13245,22 @@ these labelled lines.
   address as it is loaded.
 - Since: On `main` at `6972d8c3b` when this entry was added.
 - Why deferred: The copy's lowering (`_codegen_cute_store_stack_load` in
-  `helion/_compiler/cute/memory_ops.py`) loads where it stores and pairs two
-  subscripts by position, and its repair is a series of changes with tests of
-  their own, a project of its own. The two refusals above take what two
-  numbers of the kernel settle without that pairing: the loop's second
-  extents, which meet by position where the value has the dims of its
-  selection, and a number that the walk has already given a full dim.
-  Refusing the other extents that a kernel's numbers prove wrong is a redesign
-  of that lowering, not a local correction. A dim that the table's subscript
-  keeps (a slice, a tile, a part) reaches a full dim of the destination
-  through the walk, and which extent of the table meets which dim of the
-  destination is the pairing that the walk itself gets wrong, so a refusal by
-  those extents has to rebuild that pairing. And the numbers are not every
+  `helion/_compiler/cute/memory_ops.py`) loads where it stores, compares no
+  extent of the table with the destination's, and finds launch axes by
+  length; its repair is a series of changes with tests of their own, a
+  project of its own. The two refusals above take what two numbers of the
+  kernel settle: the loop's second extents, which meet by position where the
+  value has the dims of its selection, and a number that the table's subscript
+  has at a full dim's place. Refusing the other extents that a kernel's
+  numbers prove wrong is a redesign of that lowering, not a local
+  correction. And the numbers are not every
   call's: under dynamic shapes they are sizes of a call, and into a graph that
   keeps a size or a stride symbolic Inductor renders the kernel without the
   binding's guards (`helion/_compiler/_inductor/template_buffer.py`), where a
   part's bound, a loop's length and a made tensor's size are numbers of the
   trace at the placeholder's value, so a comparison there refuses kernels that
   the graph's other calls run right; the two refusals judge nothing there.
-  Giving each dim of the
-  destination the index of the value's dim at its place, under a value of
-  another rank than its selection and behind a number, an inserted axis of
-  the table's subscript, a tensor of indices or the start of a part, is a
-  mapping of the two subscripts onto each other in place of the walk, which
-  has to leave the stores that are right today as they are (a number of the
-  destination's own in front of the member's dims, the whole of a table of one
-  dim). What that mapping and the
+  The walk maps the two subscripts onto each other by dims; what it and the
   loop both lack is a launch axis that a dim owns whatever its length: a dim
   finds its thread axis by its length in the copy, in a store through a table
   and in the members' dims of every lowering of a stack tensor, and the check

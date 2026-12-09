@@ -645,6 +645,11 @@ class MemoryOpFact(NamedTuple):
     # store's full subscript-axis tuple (store[tile_m, tile_n] -> (id_m, id_n)); the forward
     # walk cuts at both reductions and stores. Empty == value never bypasses a reduction.
     stores_fed: tuple[tuple[int | None, ...], ...] = ()
+    # The per-dim tuples below have one entry for each subscript that indexes a dim of the
+    # accessed tensor, in the tensor's dim order, but for the bare integers (``x[3, tile]`` has
+    # one entry, for dim 1). A ``None`` in the subscript adds a dim to the op's value and indexes
+    # none of the tensor: it has no entry, and the subscripts behind it keep their dims
+    # (``bias[None, tile]`` has one entry, ``tile`` on dim 0; ``new_axes`` counts the ``None``s).
     # block-id per non-bare-int subscript, from the accessed tensor's SHAPE dims (``None`` where
     # unresolvable). Shape-resolved fallback for the gates below (the plain-slice case,
     # e.g. ``out[tile_m, :]``).
@@ -712,6 +717,19 @@ class MemoryOpFact(NamedTuple):
     # index that is not of size one, None for a dim without a block. ``(block of tile,)`` for
     # the ``ids[tile]`` of an embedding lookup: one fetch per element of the tile.
     loaded_index_block_ids: tuple[int | None, ...] = ()
+    # The ``None``s in the op's subscript: dims of the op's value that are no dim of the accessed
+    # tensor (``out[None, tile_m, tile_n]`` -> 1). The per-dim tuples have no entry for them.
+    new_axes: int = 0
+    # Per entry of the per-dim tuples: whether the subscript is a scalar index, which selects one
+    # element and adds no dim to the op's value: a 0-d index tensor, or a SymInt other than a
+    # tile's own size (``tile.begin``, ``tile.id``, a grid index, a kernel argument).
+    # ``subscript_block_ids`` names the block such a scalar comes from, as it does for the block's
+    # tile: a reader that needs the tile itself on a dim (its lanes) checks this. The transposed
+    # and batched layout readers (``transposed_stores._tile_dims``, ``_batched_blocks``) do; the
+    # other readers of the lanes of a dim read the block as before: the seed heuristics, and
+    # two rules of config normalization (``packet_store_policy.store_policy_reaches_a_packet``,
+    # ``search_surface.loads_take_packets`` through ``_reads_along``).
+    subscript_is_scalar: tuple[bool, ...] = ()
 
 
 class AccumulatorFact(NamedTuple):
@@ -1428,12 +1446,6 @@ class ConfigSpec:
         # kernel with a matmul.  The same normalization reads a slice's
         # lanes off the blocks that are not tiles (``sliced_store_dims``).
         self.cute_sliced_store_dims: frozenset[tuple[str, int]] = frozenset()
-        # Set by DeviceIR analysis: whether a store has a ``None`` subscript,
-        # never in a kernel with a matmul.  The positions of that store's
-        # ``MemoryOpFact`` are then off its tensor's dims, and the same
-        # normalization leaves ``cute_store_policy`` alone
-        # (``new_axis_stores``).
-        self.cute_new_axis_stores = False
         # Set by DeviceIR analysis: the blocks of the device loops whose
         # reductions over their own tile are all fp32 or fp64 sums added to
         # a value the loop carries, none in a kernel with a matmul;

@@ -544,6 +544,12 @@ def _static_refusal(
     if not all(access.layout_is_symbolically_exact for access in accesses):
         # Such as an argument another overlaps at run time: the call places it.
         return "a tensor whose place in its allocation is unknown"
+    if any(access.new_axes for access in accesses):
+        # The slab's strides are per dim of the tensor, and the send and
+        # the receive pair them with the entries of the subscript
+        # (``triton.dsmem._slab_offsets``), which has one entry more per
+        # new axis.
+        return "a subscript with a new axis"
     return None
 
 

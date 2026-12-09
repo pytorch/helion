@@ -19,10 +19,14 @@ import torch
 from ...language import _tracing_ops
 from ...language import memory_ops
 from ...language.matmul_ops import dot_scaled
+from ..utils import dim_subscripts
 
 
 def _tile_load(node: object) -> list[object] | None:
-    """The subscript of a plain 2-d tile load (no extra mask or policy)."""
+    """The subscript of a plain 2-d tile load (no extra mask or policy): its
+    two entries index the two dims of a matrix.  ``x[None, :]`` of a vector
+    has two entries as well, one of them a new axis that indexes no dim
+    (``dim_subscripts``): no tile load."""
     if not (
         isinstance(node, torch.fx.Node)
         and node.target is memory_ops.load
@@ -33,6 +37,8 @@ def _tile_load(node: object) -> list[object] | None:
         and len(node.args[1]) == 2
         and isinstance(node.args[0], torch.fx.Node)
         and node.args[0].target is _tracing_ops._host_tensor
+        and isinstance(tensor := node.args[0].meta.get("val"), torch.Tensor)
+        and [dim for dim, _ in dim_subscripts(tensor.ndim, node.args[1])] == [0, 1]
     ):
         return None
     return list(node.args[1])

@@ -57,6 +57,7 @@ from ...language import tile_ops
 from ...language import view_ops
 from ...language._tracing_ops import _if
 from ..compile_environment import _to_sympy
+from ..utils import dim_subscripts
 from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from .indexing import _tile_index_block_id
@@ -188,9 +189,16 @@ def stride_one_dims(tensor: torch.Tensor) -> list[int]:
 
 def _tile_dims(fact: MemoryOpFact) -> tuple[int, int] | None:
     """``(contiguous, other)``: the blocks of a rank-2 access indexed by two
-    tiles, the first on its stride-1 dim, else ``None``."""
+    tiles, the first on its stride-1 dim, else ``None``.  A scalar of a tile
+    (``y[tile_n, tile_m.begin]``: one column per tile) has the tile's block
+    in the fact and is no tile (``subscript_is_scalar``)."""
     blocks = fact.subscript_block_ids
-    if fact.ndim != 2 or len(blocks) != 2 or blocks[0] == blocks[1]:
+    if (
+        fact.ndim != 2
+        or len(blocks) != 2
+        or blocks[0] == blocks[1]
+        or any(fact.subscript_is_scalar)
+    ):
         return None
     first, second = blocks
     if first is None or second is None or 0 in fact.subscript_strides:
@@ -418,7 +426,13 @@ def _batched_blocks(fact: MemoryOpFact) -> tuple[int, ...] | None:
     in order.  This reads the subscripts alone, no stride and no extent: it
     holds at every shape of a kernel or at none."""
     blocks = fact.subscript_block_ids
-    if fact.ndim < 3 or len(blocks) != fact.ndim or len(set(blocks)) != fact.ndim:
+    if (
+        fact.ndim < 3
+        or len(blocks) != fact.ndim
+        or len(set(blocks)) != fact.ndim
+        # A scalar of a tile is no tile, as in ``_tile_dims``.
+        or any(fact.subscript_is_scalar)
+    ):
         return None
     if None in blocks:
         return None
@@ -439,14 +453,21 @@ def _batched_tile_dims(fact: MemoryOpFact) -> tuple[int, tuple[int, ...]] | None
     return unit[0], blocks
 
 
-def _shifted(node: torch.fx.Node, position: int | None = None) -> bool:
-    """Whether a subscript of the load or store ``node``, the one at
-    ``position`` or any, is a tile's index plus a scalar (``out[tile_n,
-    tile_s, tile_c.index + 3]``), which the access's fact reads as the tile
-    (``add_tile_with_offset_metadata``)."""
+def _shifted(node: torch.fx.Node, dim: int | None = None) -> bool:
+    """Whether a subscript of the load or store ``node``, the one that
+    indexes dim ``dim`` of its tensor or any, is a tile's index plus a
+    scalar (``out[tile_n, tile_s, tile_c.index + 3]``), which the access's
+    fact reads as the tile (``add_tile_with_offset_metadata``).  A new axis
+    in the subscript indexes no dim (``dim_subscripts``)."""
     subscripts = cast("list[object]", node.args[1])
-    if position is not None:
-        subscripts = [subscripts[position]]
+    if dim is not None:
+        # A fact with a rank is the fact of a traced tensor.
+        rank = cast("torch.fx.Node", node.args[0]).meta["val"].ndim
+        subscripts = [
+            subscript
+            for indexed, subscript in dim_subscripts(rank, subscripts)
+            if indexed == dim
+        ]
     return any(
         isinstance(subscript, torch.fx.Node) and "tile_with_offset" in subscript.meta
         for subscript in subscripts

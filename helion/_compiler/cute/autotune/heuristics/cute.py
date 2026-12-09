@@ -14732,10 +14732,12 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         whole packets, which this layout would trade for scalar loads).
 
         A seed is planted only where the store itself fits the packet: its
-        dtype is one the lowering packs (fp16, bf16, fp32), and the lane's
-        extent is a known multiple of the seed's vector width, the proof the
-        lowering asks of a chunk that must not straddle the extent
-        (``BlockSizeInfo.known_multiple``: a run-time extent proves nothing).
+        dtype is one the lowering packs (fp16, bf16, fp32), its subscript
+        has no new axis (``out[None, tile_e, tile_c]`` keeps scalar stores),
+        and the lane's extent is a known multiple of the seed's vector
+        width, the proof the lowering asks of a chunk that must not straddle
+        the extent (``BlockSizeInfo.known_multiple``: a run-time extent
+        proves nothing).
         What the lowering proves on the kernel around the store is not
         checked here.  A lane body that also reads the tensor
         (``x[tile_e, tile_c] = x[tile_e, tile_c] * 2``) and a caller's view
@@ -14774,6 +14776,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 or len(blocks) != fact.ndim
                 or len(fact.subscript_strides) != fact.ndim
                 or len(fact.subscript_extents) != fact.ndim
+                # The lowering takes no component packet under a new axis
+                # (``_cute_component_store_ctx``).
+                or fact.new_axes
             ):
                 continue
             lane, component = blocks[-2], blocks[-1]

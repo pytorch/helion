@@ -199,9 +199,9 @@ def cute_unsigned_read(read: str, dtype: torch.dtype) -> str:
     extends its high bit.  Signed, bool and float reads are returned as they
     are, but for the packed ``float4_e2m1fn_x2``: its bytes are ``Uint8``
     values to the backend (``CUTLASS_DTYPE_NAME``), and a copy of them (a
-    row through a loaded index, a stack tensor's element) joins its masked
-    zero as a ``Uint8`` read does.  What would compute with those bytes is
-    refused before it reads any
+    row through a loaded index, a stack tensor's element, a gather) joins
+    its masked zero as a ``Uint8`` read does.  What would compute with those
+    bytes is refused before it reads any
     (``packed_values.refuse_packed_operations``).
     (Register tensors, warp shuffles and atomics keep an unsigned type.)"""
     if dtype.is_floating_point and dtype is not torch.float4_e2m1fn_x2:

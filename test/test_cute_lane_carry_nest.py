@@ -62,6 +62,7 @@ from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_lane_programs import run_lane_program
+from helion._testing.new_axis_kernels import mask_row_counts_new_axis
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -2362,6 +2363,34 @@ def test_byte_packets_change_no_bit() -> None:
     for out, ref in zip(packed, plain, strict=True):
         assert torch.equal(out, ref)
     _check(packed, _expected("_dropout_rows", args))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_byte_packets_behind_a_trailing_new_axis_match_eager() -> None:
+    """``mask[tile, :, None]`` reads the mask's last dim along the row the
+    reduction rolls: the knob is offered there, the row loads as byte
+    packets, and the counts are eager's."""
+    mask = torch.rand(64, 4096, device=DEVICE) > 0.4
+    bound = _kernel(mask_row_counts_new_axis).bind((mask,))
+    spec = bound.config_spec
+    (row,) = spec.reduction_loops.valid_block_ids()
+    config = helion.Config(
+        block_sizes=[1],
+        reduction_loops=[1024],
+        num_threads=[
+            64 if block_id == row else 1
+            for block_id in spec.num_threads.valid_block_ids()
+        ],
+        cute_vector_widths=[
+            8 if block_id == row else 1
+            for block_id in spec.cute_vector_widths.valid_block_ids()
+        ],
+        cute_bool_byte_packets=True,
+    )
+    assert "cutlass.Uint64)" in bound.to_code(config)
+    out = bound.compile_config(config)(mask)
+    assert torch.equal(out, mask.to(torch.float32).sum(1, keepdim=True))
 
 
 @pytest.mark.cuda

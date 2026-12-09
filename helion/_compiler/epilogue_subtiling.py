@@ -36,6 +36,7 @@ from .compile_environment import FixedBlockSizeSource
 from .compile_environment import LoopSpecBlockSizeSource
 from .fx_side_effects import is_impure_node
 from .indexing_strategy import is_block_size_index
+from .indexing_strategy import is_scalar_subscript
 from .indexing_strategy import subscript_tile_info
 from .inductor_lowering import APIFuncLowering
 
@@ -214,8 +215,11 @@ def _iter_eligible_epilogue_chains(
         )
         if static_slice_candidate is not None:
             split_dim, output_split_dim, split_size = static_slice_candidate
-            if _whole_operand_spans_slice(env, boundary, pointwise_nodes, split_dim):
-                # The slice split has no piece of that operand, and the store
+            if _slice_behind_scalar_entry(
+                output_node, output_split_dim
+            ) or _whole_operand_spans_slice(env, boundary, pointwise_nodes, split_dim):
+                # The walk read the slice against another dim of the value,
+                # or the slice split has no piece of that operand.  The store
                 # is not handed to the tile split instead: it stays whole.
                 continue
             block_id = None
@@ -810,6 +814,24 @@ def _find_split_candidate(
             continue
         return dim, block_id, size
     return None
+
+
+def _slice_behind_scalar_entry(output_node: torch.fx.Node, output_dim: int) -> bool:
+    """Whether a scalar entry of the store's subscript, an FX node, stands
+    ahead of position ``output_dim``.
+
+    ``_find_static_slice_split_candidate`` counts such an entry (a grid
+    index, ``tile.begin``, a 0-d index tensor) as a dim of the stored value,
+    which it does not make: a slice behind one is read against the next dim
+    of the value, and a split there would halve the value along one dim and
+    store the halves along another.
+    """
+    subscript = output_node.args[1]
+    assert isinstance(subscript, (list, tuple))
+    return any(
+        isinstance(entry, torch.fx.Node) and is_scalar_subscript(entry)
+        for entry in subscript[:output_dim]
+    )
 
 
 def _find_static_slice_split_candidate(

@@ -122,6 +122,27 @@ def unsigned_row_gather(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def gathered_rows_as_int64(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """The same elements, converted to int64: an element that is read as a
+    signed value shows in the conversion (a uint8 of 200 as -56)."""
+    out = torch.empty(x.size(), dtype=torch.int64, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        gathered = torch.gather(x[tile, :], 1, index[tile, :])
+        out[tile, :] = gathered.to(torch.int64)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def gathered_after_a_scalar_index(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """The rows of each block of ``x`` at the positions ``index`` names
+    along the block's first dim: a gather of a load behind a scalar index."""
+    out = torch.empty_like(x)
+    for block in hl.grid(x.size(0)):
+        out[block, :, :] = torch.gather(x[block, :, :], 0, index[block, :, :])
+    return out
+
+
 def _larger(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     return torch.maximum(left, right)
 

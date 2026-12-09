@@ -32,6 +32,7 @@ from torch._dynamo.source import TensorPropertySource
 from torch._inductor import inductor_prims
 from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.lowering import lowerings
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common import elementwise_dtypes
 from torch.fx._lazy_graph_module import _LazyGraphModule
@@ -102,6 +103,7 @@ from .inductor_lowering_extra import HOST_SCALAR_CHECKS
 from .inductor_lowering_extra import INTEGER_POWER_SCALAR
 from .inductor_lowering_extra import HostScalarCheck
 from .inductor_lowering_extra import host_number_read_in
+from .inductor_lowering_extra import in_place_overload
 from .logical_reduction_dims import install_logical_reduction_decompositions
 from .matmul_utils import tensor_matmul_replacement
 from .matmul_utils import torch_matmul_replacement
@@ -273,6 +275,105 @@ def _floor_divide_in_place_decomp(
     return x.div_(divisor, rounding_mode="floor")
 
 
+def _kept_in_the_tensor(
+    functional: Callable[..., torch.Tensor],
+) -> Callable[..., torch.Tensor]:
+    """The decomposition of an in-place method as its functional form's
+    result kept in the tensor: ``x.abs_()`` is ``x.copy_(torch.abs(x))`` and
+    ``x.eq_(y)`` is ``x.copy_(torch.eq(x, y))``.
+
+    For a method that Inductor neither lowers nor decomposes: it sees every
+    program functionalized.  The trace then holds the functional form's own
+    nodes, and a ``copy_`` that converts the result to the tensor's dtype (a
+    compare's bool as well), so every rule that reads a node, in a pass over
+    the traced graph or in a lowering, finds what it finds for the op: a
+    clamp's written bound, a power's exponent, a compare's bool.  No node
+    has a method as its target.  What tells the two forms apart is a node's
+    ``original_aten``, which names the method.
+
+    Eager refuses a result that the tensor's dtype cannot hold
+    (``int_tensor.exp_()``, ``int_tensor.pow_(0.5)``), which a plain
+    ``copy_`` would convert."""
+
+    def decomposition(x: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        result = functional(x, *args, **kwargs)
+        if not torch.can_cast(result.dtype, x.dtype):
+            raise RuntimeError(
+                f"result type {result.dtype} can't be cast to the desired "
+                f"output type {x.dtype}"
+            )
+        return x.copy_(result)
+
+    return decomposition
+
+
+# In-place methods that are decomposed so and that the rule of
+# ``_in_place_pairs`` does not find, with their functional forms:
+# the form is decomposed itself (``torch.lerp``, ``torch.square``,
+# ``torch.conj_physical``) or has another overload (``aten.pow.Tensor_Scalar``
+# for ``aten.pow_.Scalar``); the clamps are listed for their Python form, which
+# takes either bound as a keyword.
+_KEPT_IN_THE_TENSOR: dict[torch._ops.OpOverloadPacket, Callable[..., torch.Tensor]] = {
+    torch.ops.aten.clamp_: torch.clamp,
+    torch.ops.aten.clamp_max_: torch.clamp_max,
+    torch.ops.aten.conj_physical_: torch.conj_physical,
+    torch.ops.aten.lerp_: torch.lerp,
+    torch.ops.aten.pow_: torch.pow,
+    torch.ops.aten.square_: torch.square,
+}
+
+
+@functools.cache
+def _in_place_pairs() -> tuple[
+    dict[torch._ops.OpOverload, Callable[..., torch.Tensor]],
+    dict[torch._ops.OpOverload, Callable[..., torch.Tensor]],
+]:
+    """The decompositions (``_kept_in_the_tensor``) of the in-place overloads
+    that are listed, and of the in-place overload of every pointwise op
+    (``torch.Tag.pointwise``) that Inductor lowers, where the overload of the
+    same name takes the same arguments and Inductor does not lower it too
+    (``aten.mul_.Tensor``, which ``inductor_lowering._functional_twins``
+    maps).
+
+    Computed once: the pairs are those of Inductor's lowerings, which a
+    process registers when it imports them, and the lookup of an in-place
+    overload that an op does not have is not cheap."""
+    listed: dict[torch._ops.OpOverload, Callable[..., torch.Tensor]] = {}
+    for packet, functional in _KEPT_IN_THE_TENSOR.items():
+        for name in packet.overloads():
+            listed[getattr(packet, name)] = _kept_in_the_tensor(functional)
+    found: dict[torch._ops.OpOverload, Callable[..., torch.Tensor]] = {}
+    for op in lowerings:
+        if isinstance(op, torch._ops.OpOverload) and torch.Tag.pointwise in op.tags:
+            in_place = in_place_overload(op)
+            if (
+                in_place is not None
+                and in_place not in lowerings
+                and in_place not in listed
+            ):
+                found[in_place] = _kept_in_the_tensor(op)
+    return listed, found
+
+
+def _in_place_decompositions(
+    decomp_table: dict[torch._ops.OpOverload, Callable[..., object]],
+) -> dict[torch._ops.OpOverload, Callable[..., torch.Tensor]]:
+    """The in-place overloads that are decomposed into their functional form
+    (``_in_place_pairs``): those listed, and those found that ``decomp_table``
+    does not decompose already (``aten.clamp_min_``, ``aten.floor_divide_``
+    keep their way).  ``aten.round_.decimals`` is not among them and stays
+    refused: Inductor decomposes ``aten.round.decimals`` and has no lowering
+    of it."""
+    listed, found = _in_place_pairs()
+    table = {
+        in_place: decomposition
+        for in_place, decomposition in found.items()
+        if in_place not in decomp_table
+    }
+    table.update(listed)
+    return table
+
+
 def _host_tensor_stride(
     tensor: torch.Tensor, origin: Origin, source: Source | None, dim: int | None = None
 ) -> int | torch.SymInt | tuple[int | torch.SymInt, ...]:
@@ -350,6 +451,7 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
         decomp_table[getattr(torch.ops.aten.floor_divide_, overload)] = (
             _floor_divide_in_place_decomp
         )
+    decomp_table.update(_in_place_decompositions(decomp_table))
     # Map F.gelu(x, approximate="tanh") to a single _gelu_tanh_approx FX
     # node so the cute epilogue chain analyzer can fuse it; the inductor
     # default decomp expands the polynomial form and breaks the chain.

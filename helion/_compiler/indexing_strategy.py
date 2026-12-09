@@ -334,6 +334,23 @@ def is_tile_subscript(subscript: object) -> bool:
     )
 
 
+def is_scalar_subscript(subscript: object) -> bool:
+    """Whether a subscript entry, an FX node or a bare integer, is a scalar
+    index, which selects one element and adds no dim to the value: an
+    integer, a 0-d index tensor, or a SymInt that is not the tile of its
+    block (``is_block_size_index``): a scalar of a block
+    (``block_scalar_origin``: ``tile.begin``, ``tile.id``, a grid index) or
+    of none (a kernel argument)."""
+    value = (
+        subscript.meta.get("val") if isinstance(subscript, torch.fx.Node) else subscript
+    )
+    return (
+        isinstance(value, int)
+        or (isinstance(value, torch.SymInt) and not is_block_size_index(value))
+        or (isinstance(value, torch.Tensor) and value.ndim == 0)
+    )
+
+
 class TileWithOffsetInfo(NamedTuple):
     block_id: int
     offset: int | torch.SymInt
@@ -644,6 +661,104 @@ def _padded_iota_dims_once(
         finally:
             _walk_depth.loads = depth
     return memo[key]
+
+
+def subscript_value_dims(index: Sequence[object]) -> list[tuple[int, ...]]:
+    """For each element of ``index``, the subscript of a load or a store, the
+    dims of the indexed VALUE that it makes, in order.
+
+    This is the other half of ``utils.indexed_dims``, which gives the dim of
+    the TENSOR each element indexes.  An element can take a dim of the one
+    and none of the other, so neither is the element's position, and the two
+    differ from each other:
+
+    - ``None`` makes one dim of the value (of size 1) and indexes none of the
+      tensor;
+    - a bare integer and a scalar index (a ``SymInt`` that is no block size:
+      ``tile.begin``, a grid index) index a dim of the tensor and make none of
+      the value;
+    - a tile (a block-size ``SymInt``) and a slice make one;
+    - an index tensor makes its own dims (``tensor_indexer_dims``: none for a
+      0-d one), and index tensors that broadcast together
+      (``should_broadcast_tensor_indexers``) make their broadcast shape at
+      the place of the first.
+
+    ``out[i, :, tile]`` gives ``[(), (0,), (1,)]``; ``x[None, rows, 2, :]``
+    with a 2-D ``rows`` gives ``[(0,), (1, 2), (), (3,)]``.
+
+    An element is the value of a subscript or the FX node that carries it
+    (``node.args[1]`` of a load or store); the count is the same for both,
+    and the dims add up to the rank of the value as it is typed.  An index
+    that its subscript marks as ``tile.index + offset`` is an index tensor
+    here, as it is typed.
+    """
+    env = CompileEnvironment.current()
+    values = [k.meta["val"] if isinstance(k, torch.fx.Node) else k for k in index]
+    tensors = [k for k in values if isinstance(k, torch.Tensor)]
+    # The broadcast's dims stand where its first tensor indexer does: a
+    # position of the subscript, since one tensor may stand in it twice.
+    first_tensor = next(
+        (n for n, k in enumerate(values) if isinstance(k, torch.Tensor)), None
+    )
+    broadcast = env.should_broadcast_tensor_indexers(values)
+    dims: list[tuple[int, ...]] = []
+    rank = 0
+    for position, k in enumerate(values):
+        if k is None:
+            made = 1
+        elif isinstance(k, int):
+            made = 0
+        elif isinstance(k, torch.SymInt):
+            made = int(is_block_size_index(k))
+        elif isinstance(k, slice):
+            made = 1
+        elif isinstance(k, torch.Tensor):
+            if not broadcast:
+                made = len(env.tensor_indexer_dims(k))
+            elif position == first_tensor:
+                made = len(env.tensor_indexer_broadcast_shape(tensors))
+            else:
+                made = 0
+        else:
+            raise exc.InvalidIndexingType(k)
+        dims.append(tuple(range(rank, rank + made)))
+        rank += made
+    return dims
+
+
+def value_dim_positions(index: Sequence[object]) -> list[int]:
+    """For each dim of the value that ``index`` makes, the position of the
+    element it runs along: ``x[i, :, tile]`` gives ``[1, 2]``.
+
+    That is the element that makes the dim (``subscript_value_dims``), but
+    for the shape that index tensors broadcast to: it is laid out at the
+    first one's place, and each of its dims runs along the tensors that size
+    it (``tensor_indexer_broadcast_sources``; the first of them stands for
+    the dim).  ``x[rows[tile], hl.arange(n)]``, whose two dims are both made
+    at position 0, gives ``[0, 1]``.
+    """
+    env = CompileEnvironment.current()
+    values = [k.meta["val"] if isinstance(k, torch.fx.Node) else k for k in index]
+    tensors = [
+        position for position, k in enumerate(values) if isinstance(k, torch.Tensor)
+    ]
+    sources = (
+        env.tensor_indexer_broadcast_sources(
+            [k for k in values if isinstance(k, torch.Tensor)]
+        )
+        if tensors and env.should_broadcast_tensor_indexers(values)
+        else None
+    )
+    positions: list[int] = []
+    for position, dims in enumerate(subscript_value_dims(index)):
+        if sources is not None and position == tensors[0] and len(dims) == len(sources):
+            positions.extend(
+                tensors[sized_by[0][0]] if sized_by else position
+                for sized_by in sources
+            )
+        else:
+            positions.extend([position] * len(dims))
+    return positions
 
 
 def index_axes(

@@ -147,6 +147,33 @@ def indexed_dims(rank: int, index: Sequence[object]) -> list[int | None]:
     return dims
 
 
+def dim_subscripts(rank: int, index: Sequence[object]) -> list[tuple[int, object]]:
+    """The elements of ``index`` that index a dim of a tensor of ``rank``
+    dims, each with that dim (``indexed_dims``), in order.  ``None`` takes a
+    position of the index and no dim of the tensor, so behind it positions
+    and dims differ: ``bias[None, tile]`` indexes dim 0 with ``tile``."""
+    return [
+        (dim, idx)
+        for dim, idx in zip(indexed_dims(rank, index), index, strict=True)
+        if dim is not None
+    ]
+
+
+def fact_subscripts(rank: int, index: Sequence[object]) -> list[tuple[int, object]]:
+    """The subscripts of a load or store that its ``MemoryOpFact`` has an
+    entry for, in the fact's order, each with the dim it indexes
+    (``dim_subscripts``): every one that indexes a dim of the tensor of
+    ``rank`` dims, but for the bare integers.  A ``None`` adds a dim to the
+    value and indexes none of the tensor, so it has no entry and the
+    subscripts behind it keep their dims: ``bias[None, tile]`` has one
+    entry, ``tile`` on dim 0."""
+    return [
+        (dim, idx)
+        for dim, idx in dim_subscripts(rank, index)
+        if not isinstance(idx, int)
+    ]
+
+
 def normalize_index_slices(
     shape: Sequence[int | torch.SymInt], index: Sequence[object]
 ) -> list[object]:

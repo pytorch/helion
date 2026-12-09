@@ -11,12 +11,14 @@ away is not offered the split at all
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
 from helion._testing import skipIfRefEagerMark
+from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
@@ -129,6 +131,69 @@ def test_a_store_through_the_tile_is_split(cpu_codegen: None) -> None:
     assert bound.config_spec.epilogue_subtile_candidate_enabled
     code = bound.to_triton_code(helion.Config(**_SUBTILED))
     assert code.count("tl.store(") == 2
+
+
+def _slices_at_a_grid_index(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Each row tile stored through two full slices into every plane, the
+    plane a grid index ahead of the tile."""
+    for plane in hl.grid(out.size(0)):
+        for tile_m in hl.tile(x.size(0)):
+            out[plane, tile_m, :, :] = x[tile_m, :, :] * 2.0
+    return out
+
+
+def _slices_at_a_tile_begin(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile_p in hl.tile(out.size(0), block_size=1):
+        for tile_m in hl.tile(x.size(0)):
+            out[tile_p.begin, tile_m, :, :] = x[tile_m, :, :] * 2.0
+    return out
+
+
+def _slices_without_a_tile(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for plane in hl.grid(out.size(0)):
+        out[plane, :, :] = x[:, :] * 2.0
+    return out
+
+
+@_TRITON
+@_needs_triton
+@skipIfTileIR(
+    "TileIR's Triton asks the CUDA device for its target where the "
+    "interpreter makes a tensor descriptor; the interpreter runs without a GPU"
+)
+@pytest.mark.parametrize(
+    ("function", "shape"),
+    [
+        (_slices_at_a_grid_index, [8, 16, _INNER]),
+        (_slices_at_a_tile_begin, [8, 16, _INNER]),
+        (_slices_without_a_tile, [16, _INNER]),
+    ],
+)
+def test_a_descriptor_store_with_a_slice_behind_a_scalar_stays_whole(
+    cpu_codegen: None,
+    function: Callable[..., torch.Tensor],
+    shape: list[int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A store through tensor descriptors is split along a full slice.  The
+    # walk that finds the slice counts a scalar entry as a dim of the stored
+    # value, so it read a slice behind one against the next dim of the value:
+    # the split halved the value along one dim and stored the halves along
+    # another, and 15,360 of the 16,384 elements of the first two stores were
+    # wrong.  Such a store is not split.
+    x = torch.randn(shape, generator=torch.Generator().manual_seed(0))
+    args = (x, torch.zeros([4, *shape]))
+    with patch("helion._compat._supports_tensor_descriptor", return_value=True):
+        bound = _triton(function).bind(args)
+        config = dict(bound.config_spec.default_config())
+        config.update(indexing="tensor_descriptor", epilogue_subtile=2)
+        code = bound.to_triton_code(helion.Config(**config))
+    assert code.count("out_desc.store(") == 1
+    out = interpret_triton_selection(
+        code, args, tmp_path / f"{function.__name__}.py", monkeypatch
+    )
+    torch.testing.assert_close(out, (2.0 * x).expand(4, *shape))
 
 
 @_CUTE

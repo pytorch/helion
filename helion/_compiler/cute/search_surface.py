@@ -583,7 +583,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # leaves, and the lanes it aligns every row to, are recorded beside the
     # blocks, for the config normalization.
     from .store_packet_layout import aligned_row_multiples
-    from .store_packet_layout import new_axis_stores
     from .store_packet_layout import sliced_store_dims
     from .store_packet_layout import store_packet_lane_limits
     from .store_packet_layout import unaligned_store_tensors
@@ -605,18 +604,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         else aligned_row_multiples(device_ir, config_spec)
     )
     # The stored tensors whose base no 16-byte packet lands on: the store
-    # policy (``cute_store_policy``) renames no flush into them.  The store
-    # subscripts that are slices, whose lanes are no tile's.  And whether a
-    # store has a ``None`` subscript, behind which the store facts do not
-    # say whose lanes a flush holds.
+    # policy (``cute_store_policy``) renames no flush into them.  And the
+    # store subscripts that are slices, whose lanes are no tile's.
     config_spec.cute_unaligned_store_tensors = (
         frozenset() if config_spec.matmul_facts else unaligned_store_tensors(device_ir)
     )
     config_spec.cute_sliced_store_dims = (
         frozenset() if config_spec.matmul_facts else sliced_store_dims(device_ir)
-    )
-    config_spec.cute_new_axis_stores = not config_spec.matmul_facts and new_axis_stores(
-        device_ir
     )
     # A load or store through a stack tensor (an address read on the device):
     # its lanes take packets under ``cute_pointer_packets``, which the search
