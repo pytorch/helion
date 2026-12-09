@@ -722,9 +722,20 @@ these labelled lines.
   descriptor loads check that the tile overlaps the tensor before narrowing
   its origin; lanes outside the tensor return zero, including on the masked
   pointer fallback for an overlapping tile with an invalid native origin.
-  CuTe can check only
-  `index < size` for a vector index or a scalar loaded or computed in device
-  code, so a negative element can read or write outside the tensor. A
+  CuTe ordinarily checks `index < size` for a vector index or a scalar
+  loaded or computed in device code, so a negative element can read or write
+  outside the tensor. When an unsigned word from a pointer-table member or
+  a widened integer half of a virtual unbind can change a subsequent
+  computation, CuTe checks both bounds of unproved tensor coordinates in
+  their logical integer width. A partial tile still checks its active lanes
+  as well as their computed positions. An upper-only proof keeps the
+  lower check on these signed coordinates. In these kernels, and on a
+  copy whose member subscript includes a rank-zero tensor, a two-dimensional
+  pointer-table copy retains the selected offset and member bound at the
+  source. A matching store with independent table lanes writes the original
+  loaded value. A protected unmasked vector read of a singleton input,
+  member or ordinary tensor, broadcasts its only element. Outside
+  these cases a partial-tile mask can still omit the live index bound. A
   kernel with a store through a stack tensor under an `extra_mask`, which
   compiles only since CuTe takes `hl.store` on a stack tensor, takes a
   vector index at that store and at a load in one form only, in which no
@@ -738,8 +749,9 @@ these labelled lines.
   number or a tile's begin that numbers of the bind keep inside its dim.
   CuTe checks both bounds at the original integer width for a rank-zero
   tensor argument used directly as the index: an out-of-range load returns
-  zero, and an out-of-range store or atomic does not write. This does not
-  extend to an index loaded explicitly with `idx[()]`.
+  zero, and an out-of-range store or atomic does not write. Most explicit
+  device loads such as `idx[()]` still use the ordinary bounds logic above;
+  a restored numerical member word is an exception.
   With CuTe's
   `cute_staged_indexed_rows` enabled, a matched BF16 projection bank is
   an exception: its scalar fallback wraps in-range negative flattened row
@@ -4391,95 +4403,75 @@ these labelled lines.
   it on CUDA takes hardware of its own.
 - Pinned by: none.
 
-## cute-unmasked-unsigned-stack-load-reads-signed
+## dot-zero-partner-can-leak-nonfinite-padding
 
-- Area: CuTe, a load through a stack tensor (`hl.stacktensor_like`) of
-  elements whose pointer the backend types as unsigned (`uint8`, `uint32`,
-  the bytes of `float4_e2m1fn_x2`), where no mask joins the load: no
-  `extra_mask`, and no bounds of its tile or of the pointer table.
-- What is wrong: the DSL types a read through a pointer to an unsigned
-  integer as the signed integer of its width. An ordinary tensor's element
-  takes its unsigned type back where it is loaded; an element loaded
-  through a stack tensor does not. Under a mask the kernel does not
-  compile: the DSL refuses the join of the signed read with the unsigned
-  zero of a masked lane when the kernel is first launched
-  (TYPE_UNSTABLE_JOIN). The exception is a config with
-  `cute_proven_bounds`: its late pass removes a mask that it proves true
-  (the bound of `tensors[hl.full([tile], 0, torch.int32)]` over one full
-  tile), and the load is then the one without a mask. Without one the
-  kernel holds the signed value: stored as it is, the element's bits are
-  right; a conversion extends the high bit, and so does the conversion that
-  a comparison makes of operands of two types (against an `int8` element
-  both become `int16`).
+- Area: Triton and CuTe compiler masking of an incomplete K tile passed to `hl.dot`.
+- What is wrong: take a 16×31 fp32 matrix filled with `2**127`, a
+  distinct device scale containing the same value, and a 31×16 matrix of
+  ones. A K=32 tile computes `2 * (scale[0] - a[m, k])` before the
+  dot. Its live left inputs are zero, but the inactive lane can overflow
+  and multiply infinity by the right input's zero. All 256 outputs can
+  be NaN instead of zero. K=32 logical inputs and a scale of 128 gave
+  the expected values; the output backing remained intact.
 
-      for tile in hl.tile(example.size(0), block_size=4):
-          tensors = hl.stacktensor_like(example, dev_ptrs[0])
-          out[tile] = tensors[tile].to(torch.int64)
+      for m, n in hl.tile([16, 16], block_size=[16, 16]):
+          acc = hl.zeros([m, n], torch.float32)
+          for k in hl.tile(a.size(1), block_size=32):
+              acc = hl.dot(2 * (scale[0] - a[m, k]), b[k, n], acc=acc)
+          out[m, n] = acc
 
-  Launched on a GB300 through a table of four rows, the load widened to
-  int64 returned [-4, 1, -125, 127] for the uint8 row [252, 1, 131, 127]
-  and [-4, 1, -2147483645, 2147483647] for the uint32 row [4294967292, 1,
-  2147483651, 2147483647]; stored as it is, it returned the row. Three
-  forms without a mask do not compile either: `hl.join` of such a load
-  with an ordinary tensor's load, with or without a cast of the stack's
-  value to its own type, and `torch.stack` of the two give the DSL a signed
-  and an unsigned operand of one select. Of 16 uses of a uint8 load without
-  a mask (stored as it is; joined with an ordinary load, with a second
-  stack load, as a sum and as a cast with an ordinary load; stacked with an
-  ordinary load; selected by `torch.where`; a maximum, a minimum and a
-  clamp against tensors; the sum, the amax and the argmax of the tile; a
-  branch; a value carried through a loop; a cumulative sum) 13 compile and
-  those three do not; the 16 uses of an int8 load all compile.
-- Since: on `main` when the entry was added.
-- Why deferred: the fix is a conversion where the load stands
-  (`cutlass.Uint8((pointer).load())`), and with it kernels compile for the
-  first time: every kernel with such a load under a mask, and the ones in
-  which the signed read met an unsigned operand of a select. Each of them
-  then stands in whatever lowering takes its value, the ones this file
-  records a defect of among them, and a refusal that keeps them out has to
-  find them: under a mask the load itself says that its kernel is new,
-  without one the kernel compiled or not by the result type the DSL gives
-  every lowering between the load and a select. The conversion under a
-  mask with its rule is a change of its own; the judgment for a load
-  without one is a model of the DSL's typing of every lowering, far larger
-  than the load. Two kernels compile only since this backend takes them,
-  each in the forms listed for it alone, and neither holds such a load. A
-  kernel that stores through a stack tensor under an `extra_mask` compiles
-  only since CuTe takes `hl.store` on a stack tensor: there a load through
-  a stack tensor is taken under an `extra_mask` alone, and one of unsigned
-  elements is refused as "a load through a stack tensor of elements that
-  generated code holds as unsigned integers". A kernel that scans unsigned
-  elements across warps compiles only since the totals of the scan take
-  their type: there it is refused as "an access through a stack tensor",
-  whatever its elements and whatever the load feeds. `hl.store` through a
-  stack tensor without an `extra_mask`, a call that CuTe takes only since
-  then as well, asks no list: it is the statement `tensors[i] = v` in
-  another spelling, and its kernel is the one that the statement compiles,
-  with such a load where the kernel holds one. The conversion alone was
-  built and reviewed, and dropped. Launched on a GB300 with it, rows of
-  `uint8` and of `uint32` with the high bit set, widened to int64 under
-  the masks of their tiles and without one, returned the rows. By the
-  review's reading of the lowerings (not launched): two kernels that
-  compile without it stop compiling when first launched, the load's
-  unsigned value meeting an operand that generated code still holds
-  signed in one select (`torch.stack` of a `uint8` stack load with an
-  ordinary `int8` load, whose operands are not converted to the result
-  type; `hl.join` of such a load with a half that `hl.split` read back
-  from shared memory). Multidimensional pointer-table replay can still
-  load the member again at the store and discard an explicit load mask
-  (see `cute-pointer-table-load-read-at-its-store`). A load through a
-  scalar-selected source with a type-preserving device-pointer load masks
-  its literal partial slice on the addressing block, including for an
-  arithmetic consumer. Pointers spelled `cutlass.Uint8` or
-  `cutlass.Uint32` retain the mask selection that preserves their
-  typed-join admission. The uint64 pointer uses `cutlass.Int64` and
-  retains the addressing block's row mask. A direct copy uses the
-  destination coordinates. The ordinary literal partial-slice mask is
-  still recorded in `cute-store-exchange-takes-unequal-extents`.
-- Pinned by: none holds the signed value. The refusals beside a masked
-  store through a stack tensor and beside a scan of unsigned elements
-  across warps are held by cells of `test_the_forms_and_what_decides_them`
-  in `test/test_cute_second_reads.py`.
+- Since: reproduced on pristine main `3bf38e354` on GB300 using floating
+  tensor inputs only. It also reproduces on e55a682f4 when an ordinary
+  byte read selects the dot; no unsigned pointer-table read is present.
+- Why deferred: forcing masks on every operand with runtime-unknown
+  padding also changes tensor-core specialization in working FlexAttention
+  and BT16 KDA recurrence kernels. An independent general dot-padding
+  candidate changed both native paths; validating their alternate
+  schedules and performance requires a separate compiler change.
+- Pinned by: `test_render_d256_cooperative_pair_load_warp` and
+  `test_render_extra_k_slot_deepens_the_k_ring_alone` cover two working
+  schedules affected by that general change.
+
+## cute-raw-unsigned-member-joins-use-the-native-carrier
+
+- Area: CuTe pointer-table member loads with an explicit or implicit
+  bounds mask, and raw selections of signed and unsigned register carriers.
+- What is wrong: CuTe DSL 4.8.1 loads the signed native register through an
+  unsigned byte or word pointer. Joining that register with the unsigned
+  fill of a potentially inactive lane raises `TYPE_UNSTABLE_JOIN`. The same
+  failure occurs when a raw member and ordinary unsigned load are selected
+  together. For example, each of these uses fails on GB300:
+
+      for tile in hl.tile(example.numel(), block_size=8):
+          bank = hl.stacktensor_like(example, dev_ptrs[0])
+          masked = hl.load(bank, [tile], extra_mask=enabled[0])
+          out[tile] = masked.long()
+
+  The raw selection can be reproduced separately:
+
+      for tile in hl.tile(example.numel(), block_size=8):
+          bank = hl.stacktensor_like(example, dev_ptrs[0])
+          joined = hl.join(bank[tile], example[tile])
+          out[tile, :] = joined.long()
+
+  A partial final tile or a runtime bound on the member or pointer table
+  supplies the same kind of implicit mask. A configured `cute_proven_bounds`
+  pass can remove a provably true table/tile bound; that case then has the
+  established unmasked numerical behavior.
+- Since: both forms were refused on main e55a682f4 before the program
+  wrote its output, as they are on the numerical consumer correction.
+- Why deferred: restoring Uint8/Uint32 at the pointer read itself has been
+  prototyped on GB300, and the masked rows then return the right bytes.
+  This also admits raw joins and selected pointer copies whose downstream
+  reads and writes no longer have the original refusal. The recorded
+  `cute-pointer-table-load-read-at-its-store` case uses the selected table
+  coordinates at a different destination, so admitting those copies
+  requires proving the member coordinates, destination and write
+  ownership through the full operation. The numerical consumer change
+  preserves the established raw type checks.
+- Pinned by: the runtime-mask, proven-bound, and raw-member-selection
+  tests in `test/test_stack_tensor.py`, including an ordinary `hl.join`
+  arm and the unmasked member/quotient arm.
 
 ## torch-compile-drops-stack-tensor-stores
 
@@ -4811,8 +4803,26 @@ these labelled lines.
   dim under the bound of the table's second size, and the device function has
   no parameter for K (rendered).
 
-  The loop drops the load's `extra_mask`: it reads the members again under the
-  store's mask alone. An `extra_mask` of the store is taken by the one value
+  In a kernel with protected numerical coordinates, or with a rank-zero
+  tensor in the member subscript, a store that owns independent, complete
+  table lanes at matching source and destination coordinates writes the
+  already-loaded value with its original mask. A serial column copy holds the
+  source member offset and coordinate bounds across intervening assignments.
+  Trailing gathered dimensions count the blocks of their index tensors when
+  proving independence from the table's own axes. A row mask expanded with
+  zero column stride is still independent of the column. For a varying mask,
+  ordinary full-column loads and gathered positions are captured when they
+  execute, with a varying input mask and the indexed bounds evaluated for
+  that column. Views, scalar fills, index ranges and pointwise computations
+  use the corresponding logical axis. This includes predicates derived from
+  several tensors or from an input overwritten after its load.
+  Other serial layouts whose varying predicate has no materialized column
+  value still have the ordinary omission described below. These
+  qualifications also apply to the examples of a re-read member offset and
+  an intervening store.
+
+  The ordinary loop drops the load's `extra_mask`: it reads the members again
+  under the store's mask alone. An `extra_mask` of the store is taken by the one value
   the thread has of it, for every step of the loop. Through a 3 x 5 table of
   members of four elements, the kernel returned other values than PyTorch
   under a load's mask along the tile (30 of 60 elements), with values along

@@ -189,10 +189,17 @@ def _argreduce_source_expr(ctx: LoweringContext, input_node: Node) -> ast.AST:
         resolved = resolve_cute_shape_chain_value(ctx, input_node)
         if resolved is None:
             raise TypeError("Expected resolvable CuTe shape chain value for argreduce")
-        return resolved
+        source = resolved
     if not isinstance(source, ast.AST):
         raise TypeError(f"Expected AST for CuTe argreduce input, got {type(source)}")
-    return source
+    from .handler_ops import unsigned_word_numeric_type
+
+    carrier = unsigned_word_numeric_type(
+        input_node.meta["val"].dtype, ctx.cg.device_function
+    )
+    return (
+        expr_from_string(f"{carrier}({{value}})", value=source) if carrier else source
+    )
 
 
 def _cute_lane_loop_dims(cg: GenerateAST, value: torch.Tensor) -> set[int]:

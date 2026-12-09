@@ -21,6 +21,7 @@ from .fx_side_effects import is_impure_node
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from torch.fx.node import Argument
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from .backend import Backend
     from .device_ir import DeviceIR
     from .device_ir import GraphInfo
+    from .host_function import HostFunction
     from .inductor_lowering import CodegenState
 
 
@@ -383,6 +385,22 @@ def graph_memory_access_storage_ids(
     return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
 
 
+def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
+    """Rank-zero host tensors an indexed memory operation loads as coordinates."""
+    from ..language import _MEMORY_OPS
+
+    if node.target in _MEMORY_OPS:
+        indices = node.args[1]
+        for index in indices if isinstance(indices, (tuple, list)) else ():
+            value = index.meta.get("val") if isinstance(index, Node) else None
+            if (
+                isinstance(value, torch.Tensor)
+                and value.ndim == 0
+                and value in host.tensor_to_origin
+            ):
+                yield value
+
+
 def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
     """Apply triton#8259 to the storage actually read and written by a loop.
 
@@ -397,7 +415,6 @@ def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
     specs = env.config_spec.range_num_stages
     if not specs:
         return
-    from ..language import _MEMORY_OPS
     from .host_function import HostFunction
 
     inputs = {_storage_id(tensor) for tensor in env.input_sources}
@@ -429,18 +446,8 @@ def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
                 reads.update(ids)
             if access.kind != "read":
                 writes.update(ids)
-            if access.node.target in _MEMORY_OPS:
-                indices = access.node.args[1]
-                for index in indices if isinstance(indices, (tuple, list)) else ():
-                    value = index.meta.get("val") if isinstance(index, Node) else None
-                    if (
-                        isinstance(value, torch.Tensor)
-                        and value.ndim == 0
-                        and value in host.tensor_to_origin
-                    ):
-                        # A rank-zero host tensor used as an index is loaded
-                        # by the backend even without an explicit load node.
-                        reads.update(input_roots(value))
+            for value in implicit_index_reads(access.node, host):
+                reads.update(input_roots(value))
         # Distinct storage wrappers can overlap external bytes without
         # participating in the eager specialization's storage partition.
         # Apply that conservative pin only to a loop containing a rewritten

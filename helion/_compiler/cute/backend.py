@@ -93,6 +93,7 @@ from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
 from .reduction_lanes import unrolled_masked_row_lanes
 from .scalar_recipe import PURE_HELPERS
+from .state import CUTE_MASK_COLUMN_VALUES
 from .state import cute_codegen_state
 from .state import cute_env_state
 from .state import new_codegen_state
@@ -148,6 +149,7 @@ if TYPE_CHECKING:
     from ..helper_function import CodegenInterface
     from ..host_function import HostFunction
     from ..inductor_lowering import CodegenState
+    from ..inductor_lowering import GraphInterpreter
     from ..inductor_matmul import MatmulFacts
     from ..inductor_matmul import MatmulPlan
     from ..program_id import ForEachProgramID
@@ -2459,6 +2461,13 @@ class CuteBackend(Backend):
             is None
         )
 
+    def codegen_node(self, interp: GraphInterpreter, node: torch.fx.Node) -> object:
+        if CUTE_MASK_COLUMN_VALUES in node.meta:
+            from .table_column_masks import capture_pointwise
+
+            capture_pointwise(interp, node)
+        return NotImplemented
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
         from .aten_lowering import NumericExtremumLowering
@@ -2928,6 +2937,11 @@ class CuteBackend(Backend):
         from .ir_passes import rewrite_device_ir
 
         rewrite_device_ir(stage, func, device_ir, analysis)
+        if stage is DeviceIRStage.AFTER_GRAPH_LOWERINGS:
+            from ..compile_environment import CompileEnvironment
+            from .handler_ops import prepare_integer_promotions
+
+            prepare_integer_promotions(device_ir, CompileEnvironment.current())
 
     def register_search_surface(
         self, device_ir: DeviceIR, config_spec: ConfigSpec
@@ -4140,6 +4154,7 @@ class CuteBackend(Backend):
 
             @staticmethod
             def constant(value: bool | float, dtype: torch.dtype) -> str:
+                from ..compile_environment import CompileEnvironment
                 from ..inductor_lowering_extra import keeps_negative_nan_literal
 
                 # The DSL types a Python int as Int32, or Int64 outside that
@@ -4150,12 +4165,40 @@ class CuteBackend(Backend):
                 if isinstance(value, int) and (
                     dtype in _NARROW_INTEGER_DTYPES
                     or (dtype == torch.int32 and not -(2**31) <= value < 2**31)
+                    or (
+                        dtype is torch.uint32
+                        and cute_env_state(
+                            CompileEnvironment.current()
+                        ).uses_unsigned_member_values
+                        and not 0 <= value < 2**31
+                        and (expected := CuteDSLOpOverrides._expected_tensor_val())
+                        is not None
+                        and expected.dtype is torch.bool
+                    )
                 ):
                     bits = torch.iinfo(dtype).bits
                     value &= (1 << bits) - 1
                     if dtype.is_signed and value >= 1 << (bits - 1):
                         value -= 1 << bits
+                    if dtype is torch.uint32:
+                        # Inductor's CuTe cast helper falls back to the bare
+                        # Python integer for uint32, which the DSL can widen
+                        # to Int64 before comparing a native Int32 word.
+                        return f"cutlass.Uint32({value})"
                     return CuteDSLOpOverrides._cast_expr(repr(value), dtype)
+                if (
+                    dtype is torch.uint32
+                    and cute_env_state(
+                        CompileEnvironment.current()
+                    ).uses_unsigned_member_values
+                    and type(value) is int
+                    and not 0 <= value < 2**31
+                ):
+                    # Keep the former arithmetic carrier at subsequent raw
+                    # joins. A literal that originally needed Int64 can hold
+                    # every wrapped uint32 value in that same signed type.
+                    if not -(2**31) <= value < 2**31:
+                        return f"cutlass.Int64({value % (2**32)})"
                 if keeps_negative_nan_literal(value):
                     return "-float('nan')"
                 if _is_negative_zero(value):
@@ -4592,14 +4635,33 @@ class CuteBackend(Backend):
                 # A provably nonzero divisor (``x // 2``, ``tile.index %
                 # tile.block_size``) needs no guard.
                 args = V.current_node.args
-                divisor = args[1] if len(args) > 1 else None
-                if isinstance(divisor, torch.fx.Node):
-                    divisor = divisor.meta.get("val")
-                if type(divisor) is int and divisor != 0:
-                    return b
+                source = args[1] if len(args) > 1 else None
+                divisor = (
+                    source.meta.get("val")
+                    if isinstance(source, torch.fx.Node)
+                    else source
+                )
                 env = CompileEnvironment.current()
-                if isinstance(divisor, torch.SymInt) and env.known_nonnegative(
-                    sympy.Add(divisor._sympy_(), -1)
+                if cute_env_state(env).uses_unsigned_member_values:
+                    from ..inductor_lowering import division_dtype
+
+                    dtype = division_dtype(V.current_node)
+                    if (
+                        type(divisor) is int
+                        and dtype is not None
+                        and not (
+                            dtype.is_floating_point
+                            or dtype.is_complex
+                            or dtype is torch.bool
+                        )
+                    ):
+                        if divisor % (1 << torch.iinfo(dtype).bits):
+                            return b
+                elif (
+                    type(divisor) is int
+                    and divisor != 0
+                    or isinstance(divisor, torch.SymInt)
+                    and env.known_nonnegative(sympy.Add(divisor._sympy_(), -1))
                 ):
                     return b
                 # The divisor's DSL type can differ from the FX dtype (index
@@ -4641,14 +4703,26 @@ class CuteBackend(Backend):
                     and not expected.dtype.is_floating_point
                     and expected.dtype != torch.bool
                 ):
-                    # TensorIterator first converts wrapped scalar operands to
-                    # the logical promoted tensor dtype. Keep this distinct
-                    # from scalar PythonMod's ordinary Python/SDK promotion.
-                    b = HelionCuteDSLOpOverrides._nonzero_divisor(b)
+                    from ..compile_environment import CompileEnvironment
+
+                    if not cute_env_state(
+                        CompileEnvironment.current()
+                    ).uses_unsigned_member_values:
+                        b = HelionCuteDSLOpOverrides._nonzero_divisor(b)
+                        left = CuteDSLOpOverrides._cast_expr("{a}", expected.dtype)
+                        right = CuteDSLOpOverrides._cast_expr("{b}", expected.dtype)
+                        return CuteDSLOpOverrides._apply_binary_op(
+                            a, b, f"_cute_python_mod({left}, {right})"
+                        )
+                    # Scalar promotion takes place before integer division.
+                    # Guard the divisor at the same width as the remainder.
                     left = CuteDSLOpOverrides._cast_expr("{a}", expected.dtype)
-                    right = CuteDSLOpOverrides._cast_expr("{b}", expected.dtype)
+                    narrowed = CuteDSLOpOverrides._apply_unary_op(
+                        b, CuteDSLOpOverrides._cast_expr("{x}", expected.dtype)
+                    )
+                    safe = HelionCuteDSLOpOverrides._nonzero_divisor(narrowed)
                     return CuteDSLOpOverrides._apply_binary_op(
-                        a, b, f"_cute_python_mod({left}, {right})"
+                        a, safe, f"_cute_python_mod({left}, {{b}})"
                     )
                 # A float remainder is Python-style too: a nonzero C remainder
                 # whose sign differs from the divisor's moves by one divisor.
@@ -5378,6 +5452,32 @@ class CuteBackend(Backend):
 
     def reduction_threads_hint(self, block_size_var: str | None = None) -> int | None:
         return self._threads_for_block_size_var(block_size_var)
+
+    def numeric_pointwise_operand(
+        self,
+        value: ast.AST,
+        operand: torch.dtype,
+        op: object,
+        device_function: DeviceFunction,
+    ) -> ast.AST:
+        if operand not in (torch.uint8, torch.uint32):
+            return value
+        from .handler_ops import unsigned_member_ordered_operand
+
+        return unsigned_member_ordered_operand(value, operand, op, device_function)
+
+    def numeric_reduction_operand(
+        self, name: str, dtype: torch.dtype, device_function: DeviceFunction
+    ) -> str:
+        from .handler_ops import unsigned_word_numeric_type
+
+        carrier = unsigned_word_numeric_type(dtype, device_function)
+        if carrier is None:
+            return name
+        # Lane-loop splitting traces the reduction's producer by its assigned name.
+        return device_function.codegen.lift(
+            expr_from_string(f"{carrier}({name})"), dce=True, prefix="reduce_input"
+        ).id
 
     def _record_reduce_input_dtype(self, input_name: str, dtype: torch.dtype) -> None:
         """Record that the direct warp reduction of ``input_name`` combines in

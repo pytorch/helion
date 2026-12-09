@@ -119,6 +119,35 @@ _KERNEL: dict[str, Any] = {
 }
 
 
+def test_unsigned_member_coordinate_widens_before_addressing_a_large_tensor() -> None:
+    @helion.kernel(**_KERNEL, index_dtype=torch.int64)
+    def increment(raw, ptr, counts):
+        for i in hl.grid(1):
+            offset = hl.stacktensor_like(raw, ptr[0])[i]
+            hl.atomic_add(counts, [offset], 1)
+
+    # A uint32 word with its high bit set can select a valid offset here.
+    # Only the three tensor layouts are required to generate the kernel.
+    with torch.device("meta"):
+        args = (
+            torch.empty(1, dtype=torch.uint32),
+            torch.empty(1, dtype=torch.uint64),
+            torch.empty(2**32, dtype=torch.int32),
+        )
+    bound = cpu_bind(increment, args)
+    body = kernel_body(
+        bound.to_code(bound.config_spec.default_config(), output_origin_lines=False)
+    )
+    word = re.search(r"(\w+) = cutlass\.Uint32\(offset\)", body)
+    assert word is not None
+    coordinate = f"cutlass.Int64({word[1]})"
+    assert f"{coordinate} < cutlass.Int64({2**32})" in body
+    assert any(
+        coordinate in line and "cute.arch.atomic_add(" in line
+        for line in body.splitlines()
+    )
+
+
 @helion.kernel(**_KERNEL)
 def _masked_store_through_one_address(
     ptrs: torch.Tensor,
@@ -954,10 +983,8 @@ def _stack_load_beside_a_stack_store(
     flag: torch.Tensor,
     masked: hl.constexpr,
 ) -> torch.Tensor:
-    # A load through one address, converted to the type of ``wide``: where
-    # the pointer is an unsigned integer's, the read holds the signed integer
-    # of its width.  The load and the store through the second stack tensor
-    # are both under a mask, or both without one.
+    # The load, converted to the type of ``wide``, and the second stack
+    # tensor's store share a mask or are both unconditional.
     for tile in hl.tile(words.size(0)):
         stack = hl.stacktensor_like(words, ptrs[0])
         row = hl.stacktensor_like(template, ptrs[0])
@@ -1262,11 +1289,6 @@ _AN_ENTRY_AND_ITS_ELEMENT = (
     r"cutlass\.Int(?:32|64)\(indices_1\) \* cutlass\.Int(?:32|64)\(1\)\)\.store\("
 )
 _TOTAL_TAKES_ITS_TYPE = r"= cutlass\.Uint8\(scan_smem"
-_WHERE_UNSIGNED_ELEMENTS_KEEP_THEIR_BITS = (
-    "; where the elements of the stack tensor are unsigned, store them as "
-    r"they are in the other kernel \(their bits are right\) and widen or "
-    "compare them from an ordinary tensor"
-)
 
 
 def _off_the_stores_list(form: str) -> str:
@@ -2326,13 +2348,9 @@ _CELLS = [
         (_TWO_WORDS, _ONE_WORD, _ONE_ENTRY, _FLAG),
         refused=_at_the_masked_store(_AT_A_DIM_OF_ONE_ELEMENT),
     ),
-    # ---- A load through a stack tensor of elements whose pointer is an
-    # unsigned integer's holds the signed integer of their width (KNOWN_GAPS.md,
-    # cute-unmasked-unsigned-stack-load-reads-signed): unsigned integers, and
-    # the bytes of packed 4-bit floats.  Refused beside a masked store, it
-    # stands without a mask beside a store without one as it did; a load of
-    # signed elements reads what it loads.  Packed 4-bit floats are stored
-    # as they are loaded: PyTorch converts them to no other type.
+    # Unsigned integers and packed float4 bytes stay outside the masked
+    # store's supported forms. Numerical consumers recover an unsigned
+    # member value before converting or comparing it.
     *[
         cell
         for elements, dtype, wide in (
@@ -2692,9 +2710,7 @@ _CELLS = [
         refused=_off_the_scans_list("a second device loop"),
         config={"block_sizes": [128, 128], "num_threads": [128, 128]},
     ),
-    # An access through a stack tensor is named before anything else of the
-    # kernel, with its own way out: a load of unsigned elements through one
-    # holds the signed integer of their width, in whichever kernel it stands.
+    # The restricted warp-scan form rejects any access through a stack tensor.
     # Whichever of the scan and a masked store through a stack tensor is
     # lowered first refuses the other.
     _Cell(
@@ -2702,8 +2718,7 @@ _CELLS = [
         "in front of a masked store through a stack tensor",
         _scan_across_warps,
         _scan("in front of a masked stack store"),
-        refused=_off_the_scans_list("an access through a stack tensor")
-        + _WHERE_UNSIGNED_ELEMENTS_KEEP_THEIR_BITS,
+        refused=_off_the_scans_list("an access through a stack tensor"),
         config=_FOUR_WARPS,
     ),
     _Cell(
@@ -2719,8 +2734,7 @@ _CELLS = [
         _WITHOUT_A_MASK,
         _scan_across_warps,
         _scan("beside a stack store by the subscript"),
-        refused=_off_the_scans_list("an access through a stack tensor")
-        + _WHERE_UNSIGNED_ELEMENTS_KEEP_THEIR_BITS,
+        refused=_off_the_scans_list("an access through a stack tensor"),
         config=_FOUR_WARPS,
     ),
     *[
@@ -2729,8 +2743,7 @@ _CELLS = [
             fact,
             _scan_beside_a_stack_load,
             (_TWO_TILES_OF_BYTES, words, _TWO_TILES_WIDE, _ONE_ENTRY, form),
-            refused=_off_the_scans_list("an access through a stack tensor")
-            + _WHERE_UNSIGNED_ELEMENTS_KEEP_THEIR_BITS,
+            refused=_off_the_scans_list("an access through a stack tensor"),
             config=_FOUR_WARPS,
         )
         for fact, form, words in (
@@ -3397,3 +3410,53 @@ def test_static_store_with_an_inserted_axis_rejects_unequal_logical_rows() -> No
     form = "in front of a full dim, one entry"
     with pytest.raises(exc.ShapeMismatch, match="logical extent 3.*logical extent 4"):
         _render_copy(_a_copy_at_an_inserted_axis, (3,), (3, 8), (4, 8), True, form)
+
+
+def test_raw_copy_and_private_numeric_output_preserve_an_independent_dot():
+    @helion.kernel(
+        backend="cute", static_shapes=True, autotune_effort="none", fast_math=False
+    )
+    def kernel(raw, ptr, external, x, y, out, private: hl.constexpr):
+        if private:
+            copied = torch.empty_like(raw, dtype=torch.int64)
+        else:
+            copied = external
+        for t in hl.tile(raw.numel(), block_size=32):
+            member = hl.stacktensor_like(raw, ptr[0])[t]
+            if private:
+                copied[t] = member.long()
+            else:
+                copied[t] = member
+        hl.barrier()
+        for m, n in hl.tile([x.size(0), y.size(1)], block_size=[16, 16]):
+            acc = hl.zeros([m, n], torch.float32)
+            for k in hl.tile(x.size(1), block_size=32):
+                acc = hl.dot((x[m, k] + 1.0) * 2.0, y[k, n], acc=acc)
+            out[m, n] = acc
+        return out, copied
+
+    x = torch.ones(16, 31)
+    raw = torch.zeros(32, dtype=torch.uint8)
+    ptr = torch.tensor([65536], dtype=torch.uint64)
+    out = torch.zeros(16, 16)
+    for private in (False, True):
+        bound = cpu_bind(
+            kernel, (raw, ptr, raw.clone(), x, x.T.contiguous(), out, private)
+        )
+        code = bound.to_code(helion.Config(), output_origin_lines=False)
+        body = ast.parse(code)
+        products = [
+            node.value
+            for node in ast.walk(body)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id.startswith("dot_product")
+                for target in node.targets
+            )
+        ]
+        assert products
+        assert not any(
+            isinstance(part, ast.Name) and part.id.startswith("_mask_to")
+            for value in products
+            for part in ast.walk(value)
+        )

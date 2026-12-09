@@ -275,6 +275,7 @@ def proven_gather_positions(
     subscript: Sequence[object],
     *,
     through_loop_inputs: bool = False,
+    require_nonnegative: bool = False,
 ) -> frozenset[int]:
     """The positions of ``subscript`` whose gathered coordinate stays below
     the size of its dim of ``tensor`` on every lane the masks of its tiles
@@ -305,9 +306,13 @@ def proven_gather_positions(
                 if isinstance(size, int)
                 else None
             )
-            # The term is the signed ``index < size`` alone: a coordinate
-            # that can go negative loses a term that was true there anyway.
-            if interval is not None and interval[1] < size:
+            # An ordinary load checks only the upper bound. A protected
+            # numerical coordinate must also stay nonnegative.
+            if (
+                interval is not None
+                and interval[1] < size
+                and (not require_nonnegative or interval[0] >= 0)
+            ):
                 # The mask of the load holds the masks of the tiles whose
                 # sizes are dims of the coordinate (``_cute_combined_mask``),
                 # and the operations modeled keep the dim of every tile they
@@ -490,7 +495,11 @@ def _coordinate_lanes(
 
 
 def mask_bounded_gather_positions(
-    state: CodegenState, tensor: torch.Tensor, subscript: Sequence[object]
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    *,
+    require_nonnegative: bool = False,
 ) -> frozenset[int]:
     """The positions of ``subscript`` whose gathered coordinate the load's
     own ``extra_mask`` keeps below the size of its dim of ``tensor`` (module
@@ -529,6 +538,7 @@ def mask_bounded_gather_positions(
                 if (
                     bound is not None
                     and bound <= size
+                    and (not require_nonnegative or (low is not None and low >= 0))
                     # The address reads the coordinate as an int32: the
                     # stated range is the coordinate's own only where that
                     # changes nothing.

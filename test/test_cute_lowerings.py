@@ -123,6 +123,7 @@ from helion._compiler.cute.reduction_emitter import CutePersistentReductionEmitt
 from helion._compiler.cute.reduction_emitter import CutePersistentReductionStrategy
 from helion._compiler.cute.repeated_block_ids import _is_matmul_operand_load
 from helion._compiler.cute.state import CuteCodegenState
+from helion._compiler.cute.state import CuteEnvState
 from helion._compiler.cute.strategies import ROLE_LOCAL_MONOLITHIC_DEFAULT_WARP_SPEC
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -844,12 +845,18 @@ class _FakeDeviceFunction:
 
 
 class _FakeGenerateAST:
+    # These lowerings use the production raw-register lookup on their test
+    # compiler even when all input values keep their original types.
+    type_witness = GenerateAST.type_witness
+    record_type_witness = GenerateAST.record_type_witness
+
     def __init__(
         self,
         active_block_ids: set[int],
         current_grid_state: object | None = None,
     ) -> None:
         self.device_function = _FakeDeviceFunction()
+        self._type_witnesses: dict[str | ast.AST, ast.AST] = {}
         self.active_device_loops = {
             block_id: [
                 SimpleNamespace(
@@ -974,6 +981,7 @@ def _fake_env(
     )
     return SimpleNamespace(
         backend=backend,
+        backend_state=CuteEnvState(),
         block_sizes=block_sizes,
         canonical_block_id=lambda block_id: block_id,
         get_block_id=lambda size: block_ids_by_size.get(int(size)),
