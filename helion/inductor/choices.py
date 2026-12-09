@@ -43,6 +43,7 @@ from .._compiler.backend import Backend
 from .._compiler.backend_registry import get_backend
 from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
+from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
 from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import PARTS_KEPT_WHOLE
@@ -146,6 +147,37 @@ def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
             return True
         reached.update(node.get_buffer_names())
     return False
+
+
+def rereads_one_pass_rdim(features: SIMDKernelFeatures) -> bool:
+    """Whether a kernel of sums, maxes and the like, none in LOOPED_REDUCTIONS
+    or split, reads its rdim again after a reduction over it (rereads_rdim())
+    and the rdim fits one pass of a Metal threadgroup, one element a thread
+    (MAX_THREADS_PER_THREADGROUP). Triton's rule loops such a kernel above 64
+    elements unless its reduction hint is INNER, and the loop stores each
+    value its second pass reads: T5's attention backward, whose position bias
+    is read with a stride along the rdim, wrote the softmax backward's fp32
+    [8, 8, 1024, 1024] product in the first pass and read it in the second,
+    256 MiB each way. One block keeps it in registers. A longer rdim keeps the
+    loop, the form the Metal backend's heuristics seed and default (one row
+    per threadgroup, counted scans)."""
+    if not V.graph.sizevars.statically_known_leq(
+        features.reduction_numel, MAX_THREADS_PER_THREADGROUP
+    ):
+        return False
+    types = OrderedSet[str]()
+    for node in features.scheduler_nodes():
+        if not isinstance(node.node, ComputedBuffer):
+            continue
+        if node.node._split_size is not None:
+            return False
+        if (reduction_type := node.node.get_reduction_type()) is not None:
+            types.add(reduction_type)
+    return (
+        bool(types)
+        and not any(t in LOOPED_REDUCTIONS for t in types)
+        and any(rereads_rdim(features, t) for t in types)
+    )
 
 
 # The shortest contiguous run a split reduction's chunk is made of
@@ -1819,7 +1851,10 @@ class HelionChoices(InductorChoices):
         that reads each rdim again after it (rereads_rdim()), which the
         autotuner can keep in registers across those passes; a kernel that only
         reduces the rdim, as cross-entropy's, keeps the loop, which reads it
-        once. Other devices and backends keep Triton's rule, and
+        once. With the Metal backend, a kernel of sums, maxes and the like over
+        an rdim one threadgroup reads in one pass is one block where it reads
+        the rdim again after the reduction (rereads_one_pass_rdim()). Other
+        devices and backends keep Triton's rule, and
         config.triton.persistent_reductions off still asks for loops. The kernel
         keeps an rdim it cannot write as one block in a loop, whatever this says:
         a short rdim (factory_names_rdim()) of a tile's runs or a
@@ -1860,6 +1895,15 @@ class HelionChoices(InductorChoices):
                 for node in features.scheduler_nodes()
             ):
                 return True
+        if (
+            devices == {"mps"}
+            and config.backend == "metal"
+            and inductor_config.cuda_backend == "helion"
+            and inductor_config.triton.persistent_reductions
+            and not cooperative_reduction
+            and rereads_one_pass_rdim(features)
+        ):
+            return True
         return InductorChoices.should_use_persistent_reduction(
             features, cooperative_reduction
         ) or dot_reads_k_whole(features)
