@@ -35,7 +35,6 @@ from helion._testing import skipIfFn
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
-from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 import helion.language as hl
 
@@ -414,7 +413,6 @@ class TestDot(RefEagerTestBase, TestCase):
         # Check that we cast the result to acc_dtype
         self.assertIn("tl.cast", code3)
 
-    @skipIfTileIR("not yet verified on TileIR")
     @skipIfRefEager("Codegen inspection not applicable in ref eager mode")
     def test_hl_dot_out_dtype_argument(self):
         @helion.kernel(
@@ -504,7 +502,6 @@ class TestDot(RefEagerTestBase, TestCase):
         expected = torch.bmm(A, B).to(result.dtype) * 2
         torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)
 
-    @skipIfTileIR("not yet verified on TileIR")
     def test_hl_dot_3d_out_dtype(self):
         @helion.kernel(
             config=helion.Config(block_sizes=[1, 16, 16]),

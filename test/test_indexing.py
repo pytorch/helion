@@ -272,7 +272,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, reference(*args))
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_swizzle_gather(self):
         # Allowlist: swizzled 1-D gathers with four-element contiguous runs.
@@ -307,7 +306,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_ignores_outer_axis_modulus(self):
         # Allowlist: outer-axis modulo is constant along the inner run axis.
@@ -336,7 +334,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, scale[(c // 4) * 512 + (r % 8) * 16 + c % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_allows_scalar_outer_terms(self):
         # Allowlist: scalar row swizzle terms are uniform across the inner run.
@@ -374,7 +371,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_outside_swizzle(self):
         # Blocklist: plain loads, data gathers, permutations, and non-vectorizable widths.
@@ -464,7 +460,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         self.assertNotIn("tl.max_contiguous", code)
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_does_not_fire_on_shifted_tile(self):
         # Blocklist: begin=1 breaks the four-element swizzle run.
@@ -487,7 +482,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result[1:], scale[(i // 4) * 512 + i % 4])
 
     @onlyBackends(["triton"])
-    @skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
     @skipIfRefEager("asserts on generated Triton code")
     def test_contiguity_hint_fires_on_aligned_begin(self):
         # Allowlist: begin=4 keeps the four-element swizzle run aligned.
@@ -817,7 +811,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             result, torch.where(torch.arange(200, device=DEVICE) % 2 == 0, x, 0)
         )
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_extra_mask_load(self):
         """Verify extra_mask loads produce correct results with block_ptr
         and tensor_descriptor backends.
@@ -905,7 +898,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected[0, 0] = x[0, 0]
         torch.testing.assert_close(out, expected)
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @skipIfRefEager("test checks generated Triton code")
     def test_mask_store_falls_back_to_pointer(self):
         @helion.kernel
@@ -1968,7 +1960,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_broadcasting_block_ptr_indexing(self):
         x = torch.randn([16, 24, 32], device=DEVICE)
         bias1 = torch.randn([1, 24, 32], device=DEVICE)
@@ -2110,7 +2101,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton"])
     @skipUnlessTensorDescriptor("TensorDescriptor not supported")
-    @skipIfTileIR("block-size overshoot is gated to the triton backend")
     def test_tensor_descriptor_rejects_overshoot_dynamic_dim(self):
         # Matmul block-size overshoot lets the autotuner pick an M/N block
         # larger than a small dimension. When that dimension is dynamic (here M
@@ -4000,7 +3990,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x[10:])
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_tile_with_offset_block_ptr(self):
         """Test Tile+offset with block_ptr indexing"""
 
