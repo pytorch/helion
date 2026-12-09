@@ -2140,9 +2140,12 @@ class DeviceIRAnalysis:
         # the order it lowers them (one in a ``while`` condition keeps its
         # first slot here).
         slots: dict[torch.fx.Node, int] = {}
-        for _graph_id, node, slot in memory_op_slots(
-            device_ir.graphs, device_ir.root_ids
+        # Each memory op's position in that order, every kind (program order).
+        positions: dict[torch.fx.Node, int] = {}
+        for position, (_graph_id, node, slot) in enumerate(
+            memory_op_slots(device_ir.graphs, device_ir.root_ids)
         ):
+            positions.setdefault(node, position)
             if node.target in (memory_ops.load, memory_ops.store):
                 slots.setdefault(node, slot)
 
@@ -2348,6 +2351,7 @@ class DeviceIRAnalysis:
                             memory_op_index=(
                                 -1 if is_atomic or is_flat_load else slots[node]
                             ),
+                            program_index=positions.get(node, -1),
                             graph_id=graph_analysis.graph_id,
                             root=owner_root,
                             allocation_id=allocation_id,
