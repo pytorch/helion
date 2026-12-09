@@ -424,6 +424,20 @@ def scaled_by_group_sums(x: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def biased_argmax(parts: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """Per column of ``parts``, the K parts summed plus a bias, then the lowest id at
+    the max (a router's top-1): the sum's row, which a warp holds whole, meets the
+    bias load, spread one element per thread, in a convert-cost tie."""
+    n = hl.specialize(parts.size(2))
+    out = torch.empty([parts.size(1)], dtype=torch.int32, device=parts.device)
+    for t in hl.tile(parts.size(1), block_size=1):
+        key = torch.sum(parts[:, t.begin, :], dim=0) + bias[hl.arange(n)]
+        top = torch.amax(key, dim=0)
+        out[t.begin] = torch.amin(torch.where(key == top, hl.arange(n), n), dim=0)
+    return out
+
+
 def _asm(
     kernel: object, args: tuple[torch.Tensor, ...], **config: object
 ) -> tuple[dict[str, str], torch.Tensor]:
@@ -809,6 +823,22 @@ class TestGluon(TestCase):
         cols = torch.arange(512, device=DEVICE) // 16
         acc = sum(coef[k * 8 : (k + 1) * 8, cols] for k in range(4))
         torch.testing.assert_close(out, (x.float() * acc).to(torch.bfloat16))
+
+    def test_tie_keeps_a_row_a_warp_holds_whole(self) -> None:
+        # The bias load's coalesced layout gives each thread one element (no vector
+        # a conversion could narrow), so it does not win the tie with the sum's row
+        # (whole in each warp) as a global access: the bias converts, and the max /
+        # min over the row reduce within a warp, as before the anchor rule.
+        # Integer parts (exact sums) and distinct sub-integer biases: one max per column.
+        parts = torch.randint(-4, 5, (18, 8, 128), device=DEVICE).float()
+        bias = torch.randperm(128, device=DEVICE).float() / 1024
+        asm, out = _asm(biased_argmax, (parts, bias), num_warps=4)
+        rows = re.findall(
+            r"\}\) : \(tensor<128x(?:f32|i32), ([^)]*)\) -> ", asm["ttgir"]
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r.startswith("#ttg.slice") for r in rows), rows)
+        self.assertEqual(out.tolist(), (parts.sum(0) + bias).argmax(-1).tolist())
 
     def test_pipelined_pointer_loads(self) -> None:
         # Pointer loads feeding a dot stream num_stages - 1 steps ahead (cp.async):
