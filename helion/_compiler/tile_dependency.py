@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -20,12 +21,17 @@ from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Max as SymbolicMax
 from torch.utils._sympy.functions import Min as SymbolicMin
 from torch.utils._sympy.functions import PythonMod
+from torch.utils._sympy.numbers import int_oo
+from torch.utils._sympy.value_ranges import ValueRanges
+from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import exc
 from .compile_environment import CompileEnvironment
+from .compile_environment import shape_env_var_hints
 from .host_function import HostFunction
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import GridOrigin
+from .variable_origin import TensorSizeOrigin
 from .variable_origin import TileCountOrigin
 from .variable_origin import TileEndOrigin
 from .variable_origin import TileExtentOrigin
@@ -76,7 +82,9 @@ def _relation_product_is_within_budget(*factor_sizes: int) -> bool:
 
 
 def _positive_integer_shift_is_nonnegative(expression: sympy.Expr) -> bool:
-    """Prove a small polynomial nonnegative over positive integer symbols."""
+    """Prove a small polynomial nonnegative over positive integer symbols and
+    nonnegative others: shifted to nonnegative variables, its coefficients
+    are."""
     positive_symbols = tuple(
         sorted(
             (
@@ -92,6 +100,12 @@ def _positive_integer_shift_is_nonnegative(expression: sympy.Expr) -> bool:
     if not positive_symbols:
         return False
     positive = frozenset(positive_symbols)
+    # Nonnegative coefficients bound it only over nonnegative variables.
+    if not all(
+        symbol in positive or symbol.is_nonnegative  # pyrefly: ignore [missing-attribute]
+        for symbol in expression.free_symbols
+    ):
+        return False
 
     def expansion_bound(node: sympy.Basic) -> int | None:
         if not node.free_symbols:
@@ -5961,6 +5975,20 @@ _CASTS = ("convert_element_type", "_to_copy")
 _DATA = ("_reduce", "reduce", "amin", "amax", "sum", "getitem", "argmax", "argmin")
 
 
+@functools.cache
+def _tile_functions() -> tuple[frozenset[object], frozenset[object]]:
+    """The tile functions, and those whose values are residues (a loop's
+    begin plus a multiple of its block)."""
+    from ..language import tile_ops
+
+    residues = frozenset((tile_ops.tile_begin, tile_ops.tile_index))
+    return residues | {
+        tile_ops.tile_end,
+        tile_ops.tile_id,
+        tile_ops.tile_count,
+    }, residues
+
+
 class Unsupported(Exception):
     """An index the footprint rules do not model (the reason is the message)."""
 
@@ -5971,7 +5999,9 @@ class Range:
     tile clipped at its loop's end keeps its unclipped ``hi``, so its width
     stays a number).  ``axes``: the axes of the index tensor (counted from
     the right, -1 last) the values vary along; ranges varying along disjoint
-    axes add as an outer sum."""
+    axes add as an outer sum.  ``wraps``: the integer dtype the device
+    computes the values in, where they may leave it (a sum, difference or
+    product): the device's are these modulo its ``2**bits``."""
 
     lo: sympy.Expr
     hi: sympy.Expr
@@ -5979,6 +6009,7 @@ class Range:
     kind: Kind = "exact"
     axes: frozenset[int] = frozenset()
     cap: sympy.Expr | None = None
+    wraps: torch.dtype | None = None
 
     @property
     def point(self) -> bool:
@@ -6022,6 +6053,17 @@ def _hull(first: Range, second: Range) -> Range:
         1,
         _join("bounded", first.kind, second.kind),
         first.axes | second.axes,
+        wraps=_narrowest(first.wraps, second.wraps),
+    )
+
+
+def _narrowest(*widths: torch.dtype | None) -> torch.dtype | None:
+    """The narrowest of the dtypes values wrap in (None: none wraps): their
+    residues modulo its ``2**bits`` are the ones every operand keeps."""
+    return min(
+        (width for width in widths if width is not None),
+        key=lambda width: width.itemsize,
+        default=None,
     )
 
 
@@ -6121,7 +6163,8 @@ def _floordiv(expression: sympy.Expr, unit: int) -> sympy.Expr:
 def _mod(expression: sympy.Expr, unit: int) -> sympy.Expr:
     """``expression % unit`` in the normal form of ``_floordiv``:
     ``(g c + r) % (g m) = g (c % m) + r``; a remainder by a multiple of ``m``
-    inside ``c`` is its dividend (``(k (x % (j m))) % m = (k x) % m``)."""
+    that is a factor of a term of ``c`` is its dividend
+    (``(k (x % (j m))) % m = (k x) % m``; not inside a quotient, say)."""
     split = _split_multiples(expression, unit) if unit > 1 else None
     if split is None:
         return (
@@ -6133,14 +6176,19 @@ def _mod(expression: sympy.Expr, unit: int) -> sympy.Expr:
     if rest == 0:
         return sympy.Integer(remainder)
     m = unit // g
+
+    def dividend(factor: sympy.Expr) -> sympy.Expr:
+        divisor = factor.args[1] if factor.func is PythonMod else None
+        if divisor is not None and divisor.is_Integer and int(divisor) % m == 0:
+            return factor.args[0]
+        return factor
+
     rest = sympy.expand(
-        rest.replace(
-            lambda node: (
-                node.func is PythonMod
-                and node.args[1].is_Integer
-                and int(node.args[1]) % m == 0
-            ),
-            lambda node: node.args[0],
+        sympy.Add(
+            *(
+                sympy.Mul(*map(dividend, sympy.Mul.make_args(term)))
+                for term in sympy.Add.make_args(sympy.expand(rest))
+            )
         )
     )
     # pyrefly: ignore [unsupported-operation]
@@ -6165,7 +6213,11 @@ def _width(item: Range) -> sympy.Expr | None:
 
 
 def _arithmetic(operation: str, first: Range, second: Range) -> Range:
-    """The values of ``first <operation> second`` element-wise."""
+    """The values of ``first <operation> second`` element-wise (a sum,
+    difference or product of values the device wraps keeps them modulo
+    ``2**bits``; any other operation needs the device's)."""
+    if operation not in ("add", "sub", "mul") and (first.wraps or second.wraps):
+        raise Unsupported("an operand the device's integers may wrap")
     if not (second.point and operation in ("add", "sub", "mul", "floordiv")):
         first = first.folded()
     if not (first.point and operation in ("add", "mul")):
@@ -6311,6 +6363,16 @@ class _Evaluator:
         self.blocks = domain.block_sizes
         self.cache: dict[torch.fx.Node, Range] = {}
         self.graph_info = {info.graph: info for info in self.host.device_ir.graphs}
+        self._extent_cache: dict[int, sympy.Expr] | None = None
+        self._uppers: dict[sympy.Basic, sympy.Expr] | None = None
+        hints = shape_env_var_hints(self.env.shape_env)
+        # Block sizes a config picks: the compiler's integers, not the device's.
+        self.constants: set[sympy.Basic] = {
+            symbol
+            for block in self.blocks.values()
+            for symbol in sympy.sympify(block).free_symbols
+            if symbol not in hints
+        }
 
     def block(self, block_id: int) -> sympy.Expr:
         if block_id in self.blocks:
@@ -6392,7 +6454,24 @@ class _Evaluator:
             if expression.is_Symbol:
                 return varying[0]
             raise Unsupported("an expression of a loop the task runs whole")
-        return Range.at(expression.xreplace(replacements))
+        result = expression.xreplace(replacements)
+        if not (result.free_symbols and result.free_symbols <= self.constants):
+            # The device computes it in int32 (an argument below 2**31 is
+            # one): a residue through sums, products and powers, but a
+            # minimum, a quotient or an absolute value reads its operands'
+            # values, before the coordinates it folds become numbers.
+            for piece in sympy.preorder_traversal(expression):
+                if piece.is_Atom or isinstance(piece, (sympy.Add, sympy.Mul)):
+                    continue
+                if isinstance(piece, sympy.Pow) and piece.exp.is_Integer:
+                    if piece.exp >= 0:
+                        continue
+                if not all(
+                    self.fits(Range.at(item.xreplace(replacements)), torch.int32)
+                    for item in (piece, *piece.args)
+                ):
+                    raise Unsupported(f"a scalar whose {piece.func} may wrap")
+        return Range.at(result)
 
     def value(self, item: object) -> Range:
         if isinstance(item, torch.fx.Node):
@@ -6404,6 +6483,194 @@ class _Evaluator:
         raise Unsupported(f"a constant {type(item).__name__}")
 
     def node(self, node: torch.fx.Node) -> Range:
+        """``_node``, in the device's integers.  Every integer value is
+        computed in its dtype (a tensor's; a scalar's: the index dtype; an
+        expression of block sizes alone is the compiler's).  One that may
+        leave it ``wraps`` where the operation keeps residues (a sum,
+        difference, product or negation, an iota, a loop's tile values, a
+        scalar the device computes as a polynomial); from any other
+        operation it is no value the rules model.  A dtype narrower than 32
+        bits must hold its values."""
+        result = self._node(node)
+        val = node.meta.get("val")
+        if isinstance(val, torch.Tensor):
+            dtype = val.dtype
+        elif isinstance(val, (int, torch.SymInt)) and not isinstance(val, bool):
+            # Triton computes a scalar of int32 arguments in int32.
+            dtype = torch.int32
+            free = result.lo.free_symbols | result.hi.free_symbols
+            if free and free <= self.constants:
+                return result
+        else:
+            return result
+        if dtype.is_floating_point or dtype.is_complex or dtype is torch.bool:
+            return result
+        ring = _ARITHMETIC.get(node.target) in ("add", "sub", "mul") or (
+            node.target in (_ATEN.neg.default, operator.neg)
+        )
+        if ring:
+            # Its values stay those modulo the narrowest dtype an operand wraps in.
+            narrowest = _narrowest(
+                *(
+                    self.value(arg).wraps
+                    for arg in node.args
+                    if isinstance(arg, torch.fx.Node)
+                )
+            )
+            if narrowest is not None and narrowest.itemsize < dtype.itemsize:
+                return dataclasses.replace(result, wraps=narrowest)
+        elif result.wraps:
+            return result  # an operand's (a view, a where, a fill)
+        tiles, residues = _tile_functions()
+        # A tile function's value is computed through its loop's begins.
+        if (
+            self._loop_fits(node, dtype)
+            if node.target in tiles
+            else self.fits(result, dtype)
+        ):
+            return result
+        if dtype.itemsize < 4:
+            raise Unsupported(f"a {dtype} value that may wrap")
+        if not (
+            ring
+            or node.target in residues
+            or node.target is torch.ops.prims.iota.default
+            # A scalar ``scalar`` reads: a polynomial past its other pieces.
+            or (
+                not isinstance(val, torch.Tensor)
+                and node.target not in _ARITHMETIC
+                and node.target not in tiles
+                and getattr(node.target, "__name__", "")
+                not in ("sym_min", "sym_max", "_new_var")
+            )
+        ):
+            raise Unsupported(f"a {node.name} that may leave {dtype}")
+        return dataclasses.replace(result, wraps=dtype)
+
+    def _loop_fits(self, node: torch.fx.Node, dtype: torch.dtype) -> bool:
+        """Whether every integer the device computes for a tile function fits
+        ``dtype``: its loop's begin, its end and every tile value between
+        them (inclusive spans)."""
+        from ..language import tile_ops
+
+        block_id = self.env.resolve_block_id(
+            cast("torch.fx.Node", node.args[0]).meta.get("val")
+        )
+        if block_id is None:
+            return False
+        try:
+            origin = sympy.Integer(0)
+            extent = self.extent(block_id)
+            spans = [(origin, origin + extent)]
+            # A tile's end passes through a begin plus the block; the count,
+            # cdiv(end - begin, block), through end - begin plus the block.
+            if node.target is tile_ops.tile_end:
+                spans = [(origin, origin + extent + self.block(block_id) - 1)]
+            elif node.target is tile_ops.tile_count:
+                spans.append((extent, extent + self.block(block_id) - 1))
+        except Unsupported:
+            return False
+        # pyrefly: ignore [unsupported-operation]
+        return all(self.fits(Range(lo, hi + 1), dtype) for lo, hi in spans)
+
+    def exact(self, item: object) -> Range:
+        """``value``, which must be the device's (no ``wraps``)."""
+        result = self.value(item)
+        if result.wraps:
+            raise Unsupported("an operand the device's integers may wrap")
+        return result
+
+    def fits(self, item: Range, dtype: torch.dtype) -> bool:
+        """Whether ``item``'s values are ``dtype``'s for every task (data are
+        any value of it)."""
+        info = torch.iinfo(dtype)
+        return item.kind == "data" or (
+            # pyrefly: ignore [unsupported-operation]
+            self.holds(item.lo - info.min) and self.holds(info.max + 1 - item.end)
+        )
+
+    def holds(self, expression: sympy.Expr) -> bool:
+        """``expression >= 0`` for every task (``_holds``), or for every value
+        the language allows its symbols: a loop's coordinate below its count
+        (and its tiles, a fixed block apart, below its extent), a tensor's
+        size or a block size within the index dtype (the runtime picks the
+        index dtype from the tensors' sizes), and any other integer any
+        value its sign allows (an integer argument may exceed the index
+        dtype)."""
+        if _holds(expression, self.domain):
+            return True
+        axes = {coordinate_axis_symbol(a): a for a in self.counts}
+        ranges = {
+            symbol: ValueRanges(
+                1 if symbol.is_positive else 0 if symbol.is_nonnegative else -int_oo,
+                self._upper(symbol),
+            )
+            for item in [expression, *self.counts.values(), *self._extents().values()]
+            for symbol in sympy.sympify(item).free_symbols
+            if symbol not in axes
+        }
+        try:
+            for symbol, axis in axes.items():
+                last = bound_sympy(sympy.sympify(self.counts[axis]), ranges).upper - 1
+                block = sympy.sympify(self.blocks.get(axis, 0))
+                if block.is_Integer and block > 0 and axis in self._extents():
+                    extent = bound_sympy(self._extents()[axis], ranges).upper
+                    last = min(last, (extent - 1) // int(block))
+                ranges[symbol] = ValueRanges(0, last)
+            return bool(bound_sympy(expression, ranges).lower >= 0)
+        except (AssertionError, KeyError, NotImplementedError, TypeError, ValueError):
+            return False
+
+    def _upper(self, symbol: sympy.Symbol) -> sympy.Expr:
+        """The largest value the language allows ``symbol``: the index
+        dtype's for a block size or a tensor's size, less for a size whose
+        tensor's other sizes are fixed (the runtime picks the index dtype
+        from the inputs' element counts); none for any other, nor for a
+        size when an empty input may be wider than the index dtype."""
+        info = torch.iinfo(self.env.index_dtype)
+        if self._uppers is None:
+            self._uppers = dict.fromkeys(self.constants, sympy.Integer(info.max))
+            for tensor in () if self.env.wide_empty_grid else self.env.input_sources:
+                sizes = [
+                    sympy.sympify(
+                        size._sympy_() if isinstance(size, torch.SymInt) else size
+                    )
+                    for size in tensor.size()
+                ]
+                for size in sizes:
+                    if not size.is_Symbol:
+                        continue
+                    others = [other for other in sizes if other is not size]
+                    # Its tensor's element count fits: with fixed other sizes,
+                    # so does their product times it.
+                    fixed = math.prod(int(o) for o in others if o.is_Integer)
+                    spread = fixed > 0 and all(o.is_Integer for o in others)
+                    bound = info.max // fixed if spread else info.max
+                    self._uppers[size] = min(
+                        self._uppers.get(size, sympy.Integer(info.max)),
+                        sympy.Integer(bound),
+                    )
+        if symbol in self._uppers:
+            return self._uppers[symbol]
+        origin = self.host.expr_to_origin.get(symbol)
+        if not self.env.wide_empty_grid and isinstance(
+            None if origin is None else origin.origin, TensorSizeOrigin
+        ):
+            return sympy.Integer(info.max)
+        return int_oo
+
+    def _extents(self) -> dict[int, sympy.Expr]:
+        """Each loop's extent its tiles begin below (the loops that have one)."""
+        if self._extent_cache is None:
+            self._extent_cache = {}
+            for axis in self.counts:
+                if axis < 0:
+                    continue  # the walk's copy of a coordinate
+                with contextlib.suppress(Unsupported):
+                    self._extent_cache[axis] = self.extent(axis)
+        return self._extent_cache
+
+    def _node(self, node: torch.fx.Node) -> Range:
         from ..language import memory_ops
         from ..language import tile_ops
         from ..language._tracing_ops import _host_tensor
@@ -6504,7 +6771,7 @@ class _Evaluator:
         if target is torch.ops.prims.iota.default:
             length = node.args[0]
             count = sympy.sympify(
-                length if isinstance(length, int) else self.value(length).lo
+                length if isinstance(length, int) else self.exact(length).lo
             )
             start = node.kwargs.get("start", 0)
             step = node.kwargs.get("step", 1)
@@ -6542,16 +6809,11 @@ class _Evaluator:
             dtype = node.kwargs.get(
                 "dtype", node.args[1] if len(node.args) > 1 else None
             )
-            operand = self.value(node.args[0])
-            if dtype is not None and dtype != torch.bool and operand.kind != "data":
-                info = torch.iinfo(cast("torch.dtype", dtype))
-                if not (
-                    # pyrefly: ignore [unsupported-operation]
-                    _holds(operand.lo - info.min, self.domain)
-                    # pyrefly: ignore [unsupported-operation]
-                    and _holds(info.max + 1 - operand.end, self.domain)
-                ):
-                    raise Unsupported(f"a cast that may wrap to {dtype}")
+            operand = self.exact(node.args[0])
+            if dtype not in (None, torch.bool) and not self.fits(
+                operand, cast("torch.dtype", dtype)
+            ):
+                raise Unsupported(f"a cast that may wrap to {dtype}")
             return operand
         if base_name in _PASS_THROUGH or base_name == "scalar_tensor":
             return self.value(node.args[0])
@@ -6566,20 +6828,20 @@ class _Evaluator:
             _ATEN.clamp_min.default,
             _ATEN.clamp_max.default,
         ):
-            operand = self.value(node.args[0])
+            operand = self.exact(node.args[0])
             low = node.args[1] if len(node.args) > 1 else node.kwargs.get("min")
             high = node.args[2] if len(node.args) > 2 else node.kwargs.get("max")
             if target is _ATEN.clamp_max.default:
                 low, high = None, node.args[1]
             lo, hi = operand.lo, operand.end
             if low is not None:
-                bound = self.value(low)
+                bound = self.exact(low)
                 if not bound.point:
                     raise Unsupported("a clamp to a varying bound")
                 # pyrefly: ignore [unsupported-operation]
                 lo, hi = sympy.Max(lo, bound.lo), sympy.Max(hi, bound.lo + 1)
             if high is not None:
-                bound = self.value(high)
+                bound = self.exact(high)
                 if not bound.point:
                     raise Unsupported("a clamp to a varying bound")
                 # pyrefly: ignore [unsupported-operation]
@@ -6641,7 +6903,7 @@ def _dimension(evaluator: _Evaluator, entry: object, size: sympy.Expr) -> Range:
         def bound(item: object, default: sympy.Expr) -> sympy.Expr:
             if item is None:
                 return default
-            value = evaluator.value(item)
+            value = evaluator.exact(item)
             if not value.point:
                 raise Unsupported("a slice of varying bounds")
             if value.lo.is_Integer and int(value.lo) < 0:
@@ -6676,8 +6938,10 @@ def _dimension(evaluator: _Evaluator, entry: object, size: sympy.Expr) -> Range:
 def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
     """Per dimension of ``access``'s view, the indices one task of ``domain``
     may touch (raises ``Unsupported``).  Indexing in bounds is the language's
-    contract, so each range is clipped to its dimension.  Only loads, stores
-    and atomics index their tensor; a packed load reads anywhere in it (its
+    contract, so each range is clipped to its dimension; one that ``wraps``
+    must lie within it (the language keeps every dimension in the index
+    dtype, so its values there are the device's).  Only loads, stores and
+    atomics index their tensor; a packed load reads anywhere in it (its
     offsets count 16-value groups of all of it)."""
     from ..language import memory_ops
     from ..language.atomic_ops import ATOMIC_OPS
@@ -6711,6 +6975,13 @@ def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
     for position, size in enumerate(shape):
         entry = index[position] if position < len(index) else slice(None)
         item = _dimension(evaluator, entry, size)
+        if item.wraps and not (
+            item.wraps.itemsize >= evaluator.env.index_dtype.itemsize
+            and evaluator.holds(item.lo)
+            # pyrefly: ignore [unsupported-operation]
+            and evaluator.holds(size - item.end)
+        ):
+            raise Unsupported("an index the device's integers may wrap")
         if not _holds(item.lo, domain):
             item = dataclasses.replace(item.folded(), lo=sympy.Max(item.lo, 0))
         # pyrefly: ignore [unsupported-operation]

@@ -736,6 +736,35 @@ def nested_windows(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@_kernel
+def wrapped_index(x: torch.Tensor) -> torch.Tensor:
+    """Each consumer reads its own tile through an index that 32-bit
+    integers wrap by ``2**32`` (``65536 * 65536``)."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=16):
+        out[t] = hl.load(tmp, [t.index * 65536 * 65536 + t.index]) * 2
+    return out
+
+
+@_kernel
+def remainder_inside_a_quotient(x: torch.Tensor) -> torch.Tensor:
+    """Consumer task t reads producer tile ``((t % 16) // 2) % 16``: the
+    inner remainder is no term of the outer one's dividend."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for t in hl.tile(n, block_size=16):
+        slot = ((t.id % 16) // 2) % 16
+        out[t] = hl.load(tmp, [slot * 16 + hl.arange(16)]) * 2
+    return out
+
+
 def _reads_the_upper_half(x: torch.Tensor) -> torch.Tensor:
     """A view at a symbolic offset under dynamic shapes."""
     rows, width = x.size()
@@ -837,6 +866,13 @@ CASES = {
     "offset_begin": (offset_begin, _f32(64, 128), (0, 0, 1), ()),
     "split_k_partials": (split_k_partials, _f32(64, 128), (1, 0, 0), ()),
     "nested_windows": (nested_windows, _f32(256), (1, 0, 0), ()),
+    "wrapped_index": (wrapped_index, _f32(256), (0, 0, 1), ()),
+    "remainder_inside_a_quotient": (
+        remainder_inside_a_quotient,
+        _f32(512),
+        (0, 1, 0),
+        (),
+    ),
     "dynamic_upper_half": (
         _dynamic(_reads_the_upper_half),
         _f32(64, 128),

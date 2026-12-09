@@ -594,11 +594,22 @@ class _Evaluator:
     def value(self, item: object) -> _Value:
         if isinstance(item, torch.fx.Node):
             if item not in self.cache:
-                self.cache[item] = self._node(item)
+                self.cache[item] = self._wrapped(item, self._node(item))
             return self.cache[item]
         if isinstance(item, (int, torch.SymInt)) and not isinstance(item, bool):
             return self.scalar(item)
         raise Skip(f"a constant {type(item).__name__}")
+
+    def _wrapped(self, node: torch.fx.Node, value: _Value) -> _Value:
+        """``value`` in ``node``'s integer dtype (a scalar's, the index
+        dtype), wrapped as the device's integers wrap."""
+        val = node.meta.get("val")
+        dtype = val.dtype if isinstance(val, torch.Tensor) else self.env.index_dtype
+        if dtype is torch.bool or dtype.is_floating_point or dtype.itemsize == 8:
+            return value
+        info = torch.iinfo(dtype)
+        span = info.max - info.min + 1
+        return _Value((value.values - info.min) % span + info.min, value.mask)
 
     def _node(self, node: torch.fx.Node) -> _Value:
         from ..language import memory_ops
@@ -710,16 +721,6 @@ class _Evaluator:
             except ValueError as error:
                 raise Skip(f"reshape: {error}") from None
         if base_name in _CASTS:
-            dtype = node.kwargs.get(
-                "dtype", node.args[1] if len(node.args) > 1 else None
-            )
-            if dtype is not None and dtype != torch.bool and dtype.itemsize < 8:
-                operand = self.value(node.args[0])
-                info = torch.iinfo(dtype)
-                if (operand.values < info.min).any() or (
-                    operand.values > info.max
-                ).any():
-                    raise Skip(f"a cast that wraps to {dtype}")
             return self.value(node.args[0])
         if base_name in _PASS_THROUGH or base_name == "scalar_tensor":
             return self.value(node.args[0])
