@@ -3630,7 +3630,9 @@ class CuteBlockReductionEmitter(
         * ``lane_expr`` — the linear thread index across all live thread axes.
 
         Returns ``None`` (so the caller keeps the plain warp-reduce / no-op
-        finalize) for contiguous groups (``pre == 1``) fitting one warp.
+        finalize) for a block that holds no live thread, whose lane loop
+        walks all of it, and for contiguous groups (``pre == 1``) fitting one
+        warp.
         Strided groups use a single-warp grouped reduce when
         ``group_span <= 32``. Wider groups, including contiguous ones, use
         the two-stage shared reduce when ``group_span`` is a multiple of 32;
@@ -3639,6 +3641,15 @@ class CuteBlockReductionEmitter(
         strategy = self.strategy
         env = CompileEnvironment.current()
         backend = env.backend
+        if strategy._reduction_thread_count() <= 1:
+            # The block holds no live thread: each thread's lane loop walks
+            # all of it, so the lane accumulator is the whole reduction.  An
+            # axis found for it below belongs to another block (the alias
+            # lookup matches any block whose literal block size equals this
+            # block's extent), and a combine over that axis would fold the
+            # other block's elements or replicas into the result.  The
+            # strided path returns early for a block without threads alike.
+            return None
         block_axes, axis_sizes = self._active_thread_layout()
         reduce_axis = block_axes.get(strategy.block_index)
         if reduce_axis is None:
@@ -3898,7 +3909,24 @@ class CuteBlockReductionEmitter(
             mapping: dict[int, tuple[int, int, int]] = {}
             used_block_ids: set[int] = set()
             used_axes: set[int] = set()
+            # The thread axis of the reduced dim's own block is the axis the
+            # combine has to run over, so no other dim takes it: not by an
+            # extent match, the lane-axis fallback or the last resort below.
+            # A dim that took it pushed the reduced dim onto another axis of
+            # its extent, such as an output word axis whose threads are
+            # replicas of one another, and the combine summed those.
+            reduced_axis: int | None = None
+            if 0 <= normalized_dim < fake_input.ndim:
+                reduced_block_id = env.resolve_block_id(fake_input.size(normalized_dim))
+                if reduced_block_id is not None:
+                    reduced_axis = active_block_axes.get(reduced_block_id)
             for dim_idx in range(fake_input.ndim):
+                withheld: set[int] = (
+                    set()
+                    if dim_idx == normalized_dim or reduced_axis is None
+                    else {reduced_axis}
+                )
+                taken_axes = used_axes | withheld
                 dim_size = fake_input.size(dim_idx)
                 candidates: dict[tuple[int, int, int], int] = {}
                 block_id = env.resolve_block_id(dim_size)
@@ -3950,7 +3978,7 @@ class CuteBlockReductionEmitter(
                 )
                 for candidate, _priority in ordered_candidates:
                     block_id, axis, _ = candidate
-                    if block_id in used_block_ids or axis in used_axes:
+                    if block_id in used_block_ids or axis in taken_axes:
                         continue
                     chosen = candidate
                     break
@@ -3962,12 +3990,19 @@ class CuteBlockReductionEmitter(
                     for candidate_block_id, axis, extent, _info in sorted(
                         active_thread_blocks, key=operator.itemgetter(1, 0)
                     ):
-                        if candidate_block_id in used_block_ids or axis in used_axes:
+                        if candidate_block_id in used_block_ids or axis in taken_axes:
                             continue
                         chosen = (candidate_block_id, axis, extent)
                         break
-                if chosen is None and ordered_candidates:
-                    chosen = ordered_candidates[0][0]
+                if chosen is None:
+                    chosen = next(
+                        (
+                            candidate
+                            for candidate, _priority in ordered_candidates
+                            if candidate[1] not in withheld
+                        ),
+                        None,
+                    )
                 if chosen is None:
                     continue
                 mapping[dim_idx] = chosen
@@ -3975,6 +4010,21 @@ class CuteBlockReductionEmitter(
                 used_axes.add(chosen[1])
             return mapping
 
+        packed = packed_grid_block(env.config_spec, strategy.fn.config)
+        packed_block = None if packed is None else packed[0]
+        if strategy.block_index == packed_block:
+            # The one-element grid axis whose tiles ``cute_tiles_per_block``
+            # packs onto threads, one tile each: the block's thread extent is
+            # the pack count, but its threads hold other tiles, and each holds
+            # its own tile's one element, the whole reduction.  The element
+            # passes through here; the direct warp reduction that
+            # ``codegen_reduction`` falls back to would combine the tiles too.
+            debug("pass a packed tile's element through", strategy.block_index)
+            if backend.is_indexed_reduction(reduction_type):
+                return backend.cast_expr(
+                    strategy.argreduce_position_var(), backend.dtype_str(torch.int64)
+                )
+            return input_name
         if strategy._reduction_block_is_serial():
             debug("skip serial", strategy.block_index)
             return None
@@ -3995,6 +4045,21 @@ class CuteBlockReductionEmitter(
             # assume every participating axis is backed by a live thread, so
             # they are invalid under active lane loops.
             debug("skip lane loops")
+            return None
+        if strategy._reduction_thread_count() <= 1 and any(
+            strategy.block_index in other.block_ids
+            for other in strategy.fn.tile_strategy.strategies
+        ):
+            # A tile lays the reduced block out with no more than one live
+            # thread: a block of one (blocks walked by a lane loop or a serial
+            # loop return above).  Each thread holds its one element, and
+            # there is nothing to combine.  An axis found for the block
+            # belongs to another block: the lookups below match any block
+            # whose literal block size equals this block's extent (an active
+            # sibling tile, or a block of the strategies), and a combine over
+            # that block's axis folds its elements or replicas into the
+            # result.
+            debug("skip reduced block without threads", strategy.block_index)
             return None
 
         tensor_dim_mapping = resolve_tensor_dim_mapping()
@@ -4113,8 +4178,6 @@ class CuteBlockReductionEmitter(
         # lives above the reduce axis as independent sub-groups: it must count
         # toward the group count and the linear lane, or the sub-groups would
         # share the helper's shared-memory slots.
-        packed = packed_grid_block(env.config_spec, strategy.fn.config)
-        packed_block = None if packed is None else packed[0]
         for block_id, axis, extent, _info in active_thread_blocks:
             if (
                 block_id in mapped_block_ids
@@ -4179,6 +4242,12 @@ class CuteBlockReductionEmitter(
             pre *= logical_axis_sizes.get(axis, 1)
         reduce_extent = logical_axis_sizes.get(reduce_axis, 1)
         group_span = pre * reduce_extent
+        # A warp's butterfly shuffles at offsets ``group_span // 2``, ..., 1,
+        # which pair the aligned groups of ``group_span`` lanes only when that
+        # is a power of two within a warp: a group of 3 (a literal block size)
+        # would pair its last lane with the next group's first.  Any other
+        # group is combined in shared memory, by the tree that takes any span.
+        warp_group = group_span <= 32 and group_span & (group_span - 1) == 0
         lane_expr = backend.thread_linear_index_expr(logical_axis_sizes)
         if lane_expr is None:
             debug("skip no lane expr", tuple(fake_input.size()), dim)
@@ -4235,9 +4304,9 @@ class CuteBlockReductionEmitter(
             )
             return None
         # Skip to the direct ``cute.arch.warp_reduction_*`` path when the
-        # entire CTA is a single warp (num_threads == group_span <= 32):
-        # the standard ``call_reduction_function`` can emit a one-shot
-        # warp_reduction with ``threads_in_group=group_span``.
+        # entire CTA is one warp group (num_threads == group_span, a power of
+        # two within a warp): the standard ``call_reduction_function`` can
+        # emit a one-shot warp_reduction with ``threads_in_group=group_span``.
         #
         # When ``num_threads > group_span`` (e.g. warp-per-row layouts
         # with multiple warps per CTA, each owning one row), keep the
@@ -4260,7 +4329,7 @@ class CuteBlockReductionEmitter(
         # cross-warp group).
         if (
             pre <= 1
-            and group_span <= 32
+            and warp_group
             and num_threads == group_span
             and not surplus_threads
             and strategy._reduction_block_has_live_thread_axis()
@@ -4305,7 +4374,7 @@ class CuteBlockReductionEmitter(
             "logical_axis_sizes",
             logical_axis_sizes,
         )
-        if group_span > 32:
+        if not warp_group:
             assert num_threads % group_span == 0, (
                 f"num_threads ({num_threads}) must be divisible by "
                 f"group_span ({group_span})"
@@ -4327,7 +4396,7 @@ class CuteBlockReductionEmitter(
         def grouped_reduce(
             value: str, combine: str, identity: str, value_dtype: torch.dtype
         ) -> str:
-            if group_span <= 32:
+            if warp_group:
                 call = ReduceCall(
                     scope=ReduceScope.WARP,
                     op=combine,
@@ -4481,6 +4550,18 @@ class CuteBlockReductionEmitter(
                 f"{self._launch_thread_axis_extent(reduce_axis, threads)})",
             )
         group_params = self._lane_loop_group_params()
+        # The finalize combines a group of at most 32 lanes with a warp's
+        # butterfly, whose shuffles at offsets ``span // 2``, ..., 1 pair the
+        # aligned groups of ``span`` lanes only when that is a power of two
+        # (a literal block size of 3 gives other counts), and it has no
+        # shared-memory form that takes any span.
+        span = threads if group_params is None else group_params[1]
+        if 1 < span <= 32 and span & (span - 1):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"lane-loop reduction over a group of {span} lanes, which a "
+                "warp's butterfly cannot combine",
+            )
         owner_lane = self._lane_reduce_owner(state)
         cluster_n = self._lane_reduce_cluster_n(state)
         if cluster_n > 1 and group_params is None:

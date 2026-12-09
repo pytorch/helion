@@ -11583,6 +11583,78 @@ these labelled lines.
   `test/test_cute_lane_fold_reductions.py::test_online_pair_zeroes_the_rescaled_term_of_an_empty_lane`.
   No test holds a frame below the max or an overflowing lane.
 
+## cute-grouped-reduce-charged-above-its-buffer
+
+- Area: the shared-memory check of the CuTe strided thread reduction
+  (`grouped_reduce` in `emit_strided_thread_reduction` of
+  `helion/_compiler/cute/reduction_emitter.py`, for a group of whole warps,
+  `group_span % 32 == 0`), for the reduces that
+  `_cute_grouped_reduce_shared_two_stage` routes to its interleaved block
+  form: a power-of-two `pre` of at least 64 that divides `group_span`,
+  and, by one element, to its serial form (`pre=1`, one group of 2 to 8
+  warps). A budget between the reduce's buffer and the charge refuses a
+  reduce that fits: the budget of kernels on GPUs with 101376 bytes of
+  opt-in shared memory per block (sm_86, sm_89 and sm_120 parts), and
+  that of CPU binds under a device model or a reduction budget below the
+  charge (135168 bytes for an 8-byte reduce at `pre=512,
+  group_span=1024`), such as the RTX 5090 model (`target_facts.RTX5090`).
+  The lane-loop finalize
+  (`register_tile_reductions._finalize_marker`) charges each copy of a
+  cross-warp combine other than a sum or a product by the same count
+  (read in the code, not measured).
+- What is wrong: the check charges `group_count * pre * (group_span // 32 +
+  1)` elements, the per-warp partials of every sibling plus the results,
+  which the two-stage form and the interleaved warp form allocate. The
+  interleaved block form allocates `group_count * (group_span + pre)`,
+  every thread's value plus the results, as
+  `smem_footprint._shared_two_stage_elements` counts it for the per-block
+  check of the kernel's total. So the check reads the size of a buffer
+  that the reduce does not allocate: from `pre=64` it is the larger, by a
+  factor that grows with `pre`, and a reduce that fits is refused with
+  `BackendUnsupported: ... strided reduction exceeds the shared-memory
+  budget`:
+
+  ```python
+  for tile_m in hl.tile(m):
+      acc = hl.zeros([tile_m], dtype=x.dtype)
+      for tile_n in hl.tile(n):
+          acc = acc + torch.sum(x[tile_m, tile_n], dim=-1)
+      out[tile_m] = acc
+  ```
+
+  With an int64 or float64 `x` of shape [1024, 8] at `block_sizes=[512,
+  2], num_threads=[512, 2]` the sum is
+  `_cute_grouped_reduce_shared_two_stage(..., pre=512, group_span=1024,
+  group_count=1)`: 135168 bytes charged, 12288 allocated. On `main` at
+  `c0e91ae08`, bound on a CPU under
+  `cpu_render_target(target_facts.RTX5090, reduction_smem_budget_bytes=101376)`,
+  both are refused; with 232448 bytes both render, and a float32 `x`
+  (67584 bytes charged, 6144 allocated) renders at 101376. With at most
+  1024 threads a block, the reduces that fit and that this check refuses
+  at 101376 bytes are those of 8-byte values at `pre=512,
+  group_span=1024`; a smaller budget refuses more (an int64 reduce at
+  `pre=128, group_span=1024` is charged 33792 bytes and allocates 9216).
+  The serial form (`pre=1`, one group of 2 to 8 warps) allocates one
+  element fewer than it is charged, `warps`; only a budget within one
+  element of that buffer, far below any device's, tells them apart.
+- Since: on `main` when this entry was added.
+- Why deferred: a fix charges the buffer of the routed form
+  (`smem_footprint._shared_two_stage_elements`) at both sites. Tried at
+  the emitter's check on `c0e91ae08`: the int64 and float64 reduces above
+  render at 101376 bytes. That admits configs that are refused today on
+  GPUs of 101376 bytes, where autotuning can then select them: the
+  generated code and the timing of kernels that compile on those GPUs
+  change, and the reduces it admits there (8-byte values at `pre=512`)
+  have never run on such a part. Judging it takes runs on sm_86, sm_89 or
+  sm_120 GPUs. The lane-loop finalize's charge counts every copy of the
+  combine, so what a fix admits there is not bounded to those parts; it
+  was not tried.
+- Pinned by: the 20000-byte case of
+  `test/test_cute_sibling_layout_safety.py::test_unavailable_strided_reduce_storage_does_not_fall_back_to_wrong_warp`,
+  which expects the int64 reduce at `pre=128, group_span=1024` refused
+  under that budget (with the routed charge at the emitter's check it
+  renders; tried on `c0e91ae08`).
+
 ## vector-lane-reduction-hoist
 
 - Area: CuTe backend, `hoist_warp_reduce` and the lane loops it leaves
