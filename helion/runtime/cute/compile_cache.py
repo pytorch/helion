@@ -163,6 +163,21 @@ def patch_cutlass_jit_shutdown_unload() -> None:
     _CUTLASS_SHUTDOWN_PATCHED = True
 
 
+def _disable_mlir_multithreading(ir_module: object) -> None:
+    """Disable MLIR multithreading on ``ir_module.context``.
+
+    ``cutlass.base_dsl.cache_helpers.load_ir`` opens ``ir.Context()`` with
+    multithreading enabled (unlike ``BaseDSL``'s compile path), so calling
+    ``compiler_provider.jit(module, ...)`` spawns a per-context ``nproc``-wide
+    ``llvm-worker`` thread pool that stays alive for as long as the compiled
+    module is cached.  With phase-cached benchmark sweeps retaining many
+    disk-reloaded CuTe kernels simultaneously in one worker, that otherwise
+    accumulates ``N * nproc`` (1,000+) ``llvm-worker`` threads.
+    """
+    if ir_module is not None:
+        cast("Any", ir_module).context.enable_multithreading(False)
+
+
 class CompiledCuteLauncher:
     """Lazily compile a Helion ``@cute.jit`` wrapper via ``cute.compile``.
 
@@ -361,6 +376,7 @@ class CompiledCuteLauncher:
                 compiled = compile_with_options(
                     self._jit_func, args, self._compile_options
                 )
+                _disable_mlir_multithreading(getattr(compiled, "ir_module", None))
                 if self._sass_checks:
                     from .sass_check import verify_compiled
 
@@ -486,6 +502,7 @@ class CompiledCuteLauncher:
             # symbols before the cached host module is linked.
             importlib.import_module("tvm_ffi")
         dsl = CuTeDSL._get_dsl()
+        _disable_mlir_multithreading(module)
         engine = dsl.compiler_provider.jit(module, shared_libs=dsl.get_shared_libs())
         capi_func = engine.lookup(function_name)
         # The signature is reconstructable from the wrapper, so it does not
