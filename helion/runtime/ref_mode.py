@@ -20,6 +20,7 @@ from .. import exc
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.compile_environment import NoCurrentEnvironment
 from .._compiler.compile_environment import tls as ce_tls
+from .._compiler.utils import indexed_dims
 from .._utils import convert_size_arg
 from .._utils import convert_tile_indices_to_slices
 from .._utils import create_shape_matching_slices
@@ -115,14 +116,20 @@ def cartesian_indices(indices: list[Any]) -> list[Any]:
     Compiled Helion indexes with several one-dimensional tensors as a
     cartesian tile, one dim per indexer (as ``hl.load`` / ``hl.store`` do in
     ref mode); plain PyTorch indexing would pair them elementwise.  Any other
-    index list is returned unchanged.
+    index list is returned unchanged, and so is one that holds a mask:
+    compiled code refuses a mask in an index, so there is no compiled layout
+    to follow, and PyTorch pairs a mask's elements with the index tensors'.
     """
     positions = [
         i
         for i, idx in enumerate(indices)
         if type(idx) is torch.Tensor and is_integer_dtype(idx.dtype)
     ]
-    if len(positions) < 2 or any(indices[i].ndim != 1 for i in positions):
+    if (
+        len(positions) < 2
+        or any(indices[i].ndim != 1 for i in positions)
+        or any(type(idx) is torch.Tensor and idx.dtype == torch.bool for idx in indices)
+    ):
         return indices
     grids = torch.meshgrid(
         *index_tensors_of_one_dtype([indices[i] for i in positions]), indexing="ij"
@@ -143,6 +150,360 @@ def index_tensors_of_one_dtype(tensors: list[torch.Tensor]) -> list[torch.Tensor
         dtype = functools.reduce(torch.promote_types, dtypes)
         return [tensor.to(dtype) for tensor in tensors]
     return tensors
+
+
+def positional_index(
+    tensor: torch.Tensor, indices: list[Any]
+) -> tuple[list[Any], list[int], int]:
+    """``indices`` with an entry at the position of every dim of ``tensor``
+    that it indexes; the dims of the indexed result that its ``None`` entries
+    add; and the rank of that result.
+
+    The handlers of device-code subscripts and the reference implementations
+    of ``hl.load`` and ``hl.store`` match an entry of an index with the dim
+    of the tensor at its position: for the bounds of an index tensor and for
+    the extent of a slice.  A ``None`` indexes no dim and an ``...`` stands
+    for several, so behind either the entries sit at other positions than
+    the dims they index.  Here the ``...`` becomes the full slices it stands
+    for, as the compiler writes it, and the ``None`` entries leave the index;
+    a load gets their dims of size one back (``with_new_axes``) and a store's
+    value loses them (``without_new_axes``).  The dims are those of the
+    result as compiled code lays it out: one for a ``None``, a slice, a tile
+    and each index tensor of a Cartesian product, the dims of their
+    broadcast shape, where the first of them is, for other index tensors,
+    none for an integer.
+
+    An index without ``None`` and ``...`` is returned as it is, with no
+    dims, and so is an index that has no such layout here: one with a mask,
+    a zero-dimensional index tensor or an entry of another type, and one
+    whose index tensors neither form a product nor sit at consecutive
+    positions, which compiled code does not broadcast against each other.
+    """
+    from ..language.ref_tile import RefTile
+
+    if not any(idx is None or idx is Ellipsis for idx in indices):
+        return indices, [], 0
+    tensors = [i for i, idx in enumerate(indices) if type(idx) is torch.Tensor]
+    cartesian = all(indices[i].ndim == 1 for i in tensors)
+    if (
+        sum(idx is Ellipsis for idx in indices) > 1
+        or not all(
+            idx is None
+            or idx is Ellipsis
+            or isinstance(idx, (slice, RefTile))
+            or (isinstance(idx, int) and not isinstance(idx, bool))
+            or (
+                type(idx) is torch.Tensor
+                and is_integer_dtype(idx.dtype)
+                and idx.ndim > 0
+            )
+            for idx in indices
+        )
+        or (not cartesian and tensors != list(range(tensors[0], tensors[-1] + 1)))
+    ):
+        return indices, [], 0
+    taken = sum(idx is not None and idx is not Ellipsis for idx in indices)
+    positional: list[Any] = []
+    new_axes: list[int] = []
+    rank = 0
+    for i, idx in enumerate(indices):
+        if idx is None:
+            new_axes.append(rank)
+            rank += 1
+        elif idx is Ellipsis:
+            positional.extend([slice(None)] * (tensor.ndim - taken))
+            rank += tensor.ndim - taken
+        else:
+            positional.append(idx)
+            if isinstance(idx, int):
+                continue
+            if type(idx) is not torch.Tensor or cartesian:
+                rank += 1
+            elif i == tensors[0]:
+                rank += len(
+                    torch.broadcast_shapes(*(indices[t].shape for t in tensors))
+                )
+    # The dims that the index leaves without an entry follow.
+    return positional, new_axes, rank + tensor.ndim - len(positional)
+
+
+def _integer_index_tensors(indices: list[Any]) -> list[int]:
+    """The positions of the integer index tensors of ``indices``."""
+    return [
+        i
+        for i, idx in enumerate(indices)
+        if type(idx) is torch.Tensor and is_integer_dtype(idx.dtype)
+    ]
+
+
+_NONE_BETWEEN_INDEX_TENSORS = (
+    "reference mode has no layout for a None between index tensors here (one "
+    "has more than one dim, or a zero-dimensional index tensor stands beside "
+    "them): compiled code keeps each index tensor's dims in place"
+)
+
+
+def none_between_index_tensors(indices: list[Any]) -> bool:
+    """Whether a ``None`` still stands between the first and the last
+    integer index tensor of ``indices``, as ``positional_index`` returned
+    them, and two of the tensors have dims.
+
+    ``positional_index`` leaves such an index alone: it has no layout for
+    index tensors of more than one dim that do not sit next to each other,
+    nor for any beside a zero-dimensional one.  A load or a store then
+    takes PyTorch's layout, which broadcasts the tensors together and puts
+    their dims first, where compiled code keeps each tensor's dims and the
+    ``None``'s at their places.  A zero-dimensional index tensor selects
+    one element as an integer does, here and in compiled code, so it is
+    not one of the two.  It still stands apart from the others for compiled
+    code: ``x[row, None, r, c]`` does not broadcast ``r`` with ``c`` there,
+    as PyTorch does, so the first and the last are taken over all of them.
+    """
+    tensors = _integer_index_tensors(indices)
+    return sum(indices[i].ndim > 0 for i in tensors) > 1 and any(
+        idx is None for idx in indices[tensors[0] : tensors[-1]]
+    )
+
+
+def refuse_none_between_index_tensors(tensor: torch.Tensor, indices: list[Any]) -> None:
+    """Raise for an index with a ``None`` between index tensors and no
+    layout here (``none_between_index_tensors``) in which the ``None`` puts
+    the last index tensor at a position past ``tensor``'s last dim.
+
+    An index tensor took its bound from the dim at its place in the index
+    before the entries were matched with the dims they index
+    (``entry_dims``), so an index that names every dim raised with a
+    ``None`` in front of an index tensor.  Only that index is refused.  One
+    whose last index tensor stands at a dim of ``tensor``, with dims left
+    behind the index or an integer behind the tensors, took PyTorch's
+    layout then and takes it now (KNOWN_GAPS.md,
+    ``reference-mode-index-tensors-apart-broadcast-together``): it is right
+    where PyTorch's layout is the compiled one, as for a column and a row
+    under a store of a number, and a refusal by the index's form would take
+    those.
+    """
+    if none_between_index_tensors(indices) and _past_last_dim(tensor, indices):
+        raise IndexError(_NONE_BETWEEN_INDEX_TENSORS)
+
+
+def _past_last_dim(tensor: torch.Tensor, indices: list[Any]) -> bool:
+    """Whether the last integer index tensor of ``indices`` stands at a
+    position past ``tensor``'s last dim."""
+    tensors = _integer_index_tensors(indices)
+    return bool(tensors) and tensors[-1] >= tensor.ndim
+
+
+_INDEX_TENSOR_PAST_LAST_DIM = (
+    "reference mode has no layout for this index: a None or an ... stands in "
+    "front of an index tensor at a position past the tensor's last dim, and "
+    "the index tensors are not all one-dimensional, or a zero-dimensional "
+    "one stands beside them"
+)
+
+
+def refuse_index_tensor_past_last_dim(
+    tensor: torch.Tensor, indices: list[Any], number_stored: bool = False
+) -> None:
+    """Raise for an index that ``positional_index`` left as it is although a
+    ``None`` or an ``...`` stands in front of its last index tensor, where
+    two of its index tensors have dims and the last one stands at a position
+    past ``tensor``'s last dim.
+
+    ``refuse_none_between_index_tensors`` holds the ``None`` between two
+    such tensors.  Two more spellings put an index tensor past the last dim
+    with no layout here: an ``...`` that stands for no dim between index
+    tensors that are not both one-dimensional (``x[r, ..., c]`` for ``x`` of
+    two dims), and a ``None`` in front of a zero-dimensional index tensor
+    with two more beside it (``x[None, row, r, c]``).  Each raised before
+    the entries were matched with the dims they index, for the bound of the
+    index tensor past the last dim, and each stays an error.  Matched with
+    their dims, the index tensors stand next to each other and PyTorch
+    broadcasts them together, a layout that compiled code does not share:
+    for such an index Triton's code has the pairs, or the product where a
+    number is stored and no shape is compared, or does not run, and CuTe's
+    code has the product where it compiles (KNOWN_GAPS.md,
+    ``tile-index-and-range-pair-by-block`` and
+    ``zero-dim-index-counts-among-index-tensors``).
+
+    Two indexes are not refused.  One in which a single index tensor has
+    dims: PyTorch's layout is its only one.  And, with ``number_stored``, the
+    store of a number or of a zero-dimensional tensor through index tensors
+    that form a product (``_index_tensors_form_a_product``, a column and a
+    row): it writes the elements that every layout reaches.  A load and the
+    store of a tensor through the same index tensors stay refused: their
+    result also depends on the order and the rank that a layout gives the
+    dims.  The shapes are those of the call, so an index whose tensors pair
+    in a block of several elements raises there and is a product, and
+    stored, in blocks of one element.
+    """
+    tensors = _integer_index_tensors(indices)
+    if (
+        sum(indices[i].ndim > 0 for i in tensors) > 1
+        and any(idx is None or idx is Ellipsis for idx in indices[: tensors[-1]])
+        and tensors[-1] >= tensor.ndim
+        and not (number_stored and _index_tensors_form_a_product(indices))
+    ):
+        raise IndexError(_INDEX_TENSOR_PAST_LAST_DIM)
+
+
+def _index_tensors_form_a_product(indices: list[Any]) -> bool:
+    """Whether no dim of the broadcast shape of the integer index tensors of
+    ``indices`` takes more than one element from two of them (their shapes
+    aligned from the last dim, as PyTorch broadcasts them).  PyTorch then
+    indexes the product of their elements, the elements that every layout
+    of them reaches, so a number stored through them has one result."""
+    shapes = [indices[i].shape for i in _integer_index_tensors(indices)]
+    return all(
+        sum(len(shape) >= dim and shape[-dim] > 1 for shape in shapes) <= 1
+        for dim in range(1, max(map(len, shapes), default=0) + 1)
+    )
+
+
+def refuse_bool_before_index_tensors(tensor: torch.Tensor, indices: list[Any]) -> None:
+    """Raise for a subscript's index with a bool entry, a Python bool or a
+    zero-dimensional bool tensor, and an integer index tensor at a position
+    past ``tensor``'s last dim.
+
+    Such a bool takes no dim (``entry_dims``), so an index tensor behind it
+    indexes a dim that exists from a position that is one further.  These
+    handlers raised for the index before they matched entries with dims:
+    the bound of an index tensor was taken from its position.  Matched with
+    their dims, one index tensor behind a bool would give PyTorch's layout,
+    and two or more behind a Python bool their product with the axis that
+    ``True`` adds, which is no reference's result (PyTorch pairs the index
+    tensors beside a bool).  Compiled code refuses a bool entry and a mask
+    (``refuse_bool_index_entry``), so there is no compiled layout to
+    follow, and the index stays the error it was.
+
+    A Python bool behind the last index tensor, or in front of index
+    tensors that all still stand at dims of the tensor, keeps the layout it
+    had: one index tensor as PyTorch lays it out, two or more as their
+    product.  The bound of each index tensor is the size of the dim it
+    indexes, where it was that of the dim at its position.  A
+    zero-dimensional bool tensor beside two or more index tensors is a
+    mask: ``cartesian_indices`` leaves such an index as it is, and PyTorch
+    pairs the index tensors.
+    """
+    flags = [
+        idx
+        for idx in indices
+        if isinstance(idx, bool)
+        or (type(idx) is torch.Tensor and idx.dtype == torch.bool and idx.ndim == 0)
+    ]
+    if not flags:
+        return
+    tensors = [
+        position
+        for position, idx in enumerate(indices)
+        if type(idx) is torch.Tensor and is_integer_dtype(idx.dtype)
+    ]
+    if tensors and tensors[-1] >= tensor.ndim:
+        raise IndexError(
+            f"the bool {bool(flags[0])!r} in an index puts an index tensor at "
+            f"position {tensors[-1]}, past the tensor's {tensor.ndim} dims: "
+            "PyTorch reads a bool as a mask, not as an index; compiled code "
+            "refuses a bool entry"
+        )
+
+
+def refuse_none_beside_zero_dim_index_tensor(
+    tensor: torch.Tensor, indices: list[Any]
+) -> None:
+    """Raise for an index of ``hl.store``, as written, that has a
+    zero-dimensional integer index tensor and two or more one-dimensional
+    ones, all of them at consecutive positions, and a ``None`` in front of
+    them that puts the last index tensor or tile of the index at a position
+    past ``tensor``'s last dim.
+
+    ``hl.store`` lays one-dimensional index tensors out as a product.
+    Compiled code broadcasts them where a zero-dimensional index tensor
+    stands next to them (KNOWN_GAPS.md,
+    ``zero-dim-index-counts-among-index-tensors``), so the two differ,
+    with and without the ``None``.  With the ``None`` in front of an index
+    that names every dim this handler raised before it laid a ``None`` out
+    (the position, as in ``refuse_none_between_index_tensors``;
+    ``hl.store`` indexes with its tiles as index tensors), and the form
+    stays an error rather than one more that differs.  Index tensors that
+    another entry separates, a tile, a slice or an integer, are a product
+    in compiled code as well and are not refused.
+    """
+    from ..language.ref_tile import RefTile
+
+    tensors = _integer_index_tensors(indices)
+    ranks = [indices[i].ndim for i in tensors]
+    if not (
+        0 in ranks
+        and sum(rank > 0 for rank in ranks) > 1
+        and max(ranks) == 1
+        and tensors == list(range(tensors[0], tensors[-1] + 1))
+    ):
+        return
+    in_front = any(idx is None for idx in indices[: tensors[0]])
+    last = max(
+        i for i, idx in enumerate(indices) if i in tensors or isinstance(idx, RefTile)
+    )
+    if in_front and last >= tensor.ndim:
+        raise IndexError(
+            "reference mode has no layout for a None beside a zero-dimensional "
+            "index tensor that stands next to one-dimensional ones: compiled "
+            "code broadcasts those index tensors"
+        )
+
+
+def entry_dims(tensor: torch.Tensor, indices: list[Any]) -> list[int | None]:
+    """The dim of ``tensor`` that each entry of ``indices`` indexes, by the
+    mapping the compiler uses for its subscripts (``utils.indexed_dims``:
+    none for a ``None`` and an ``...``), with a mask counted for as many
+    dims as it has (its first one is returned) and a bool for none, as
+    PyTorch indexes with them.  Positions and dims agree in the indices that
+    ``positional_index`` returns; they differ behind a mask of several dims
+    and in an index it leaves as it is."""
+    spread: list[Any] = []
+    first: list[int] = []
+    for idx in indices:
+        first.append(len(spread))
+        if isinstance(idx, bool):
+            spread.append(None)
+        elif type(idx) is torch.Tensor and idx.dtype == torch.bool:
+            spread.extend([idx] * idx.ndim if idx.ndim else [None])
+        else:
+            spread.append(idx)
+    dims = indexed_dims(tensor.ndim, spread)
+    return [dims[position] for position in first]
+
+
+def with_new_axes(result: torch.Tensor, new_axes: list[int]) -> torch.Tensor:
+    """``result``, indexed without the ``None`` entries of an index, with the
+    dims of size one that they add (``positional_index``)."""
+    for axis in new_axes:
+        result = result.unsqueeze(axis)
+    return result
+
+
+def without_new_axes(
+    value: torch.Tensor, new_axes: list[int], rank: int, refuse: bool = False
+) -> torch.Tensor:
+    """``value``, which is stored at an index with ``None`` entries, without
+    the dims of size one that those add to the indexed elements, of ``rank``
+    dims (``positional_index``).  A value of fewer dims lacks the leading
+    ones, and a value of more dims has others in front.  With ``refuse``, a
+    value with a dim of another size there raises, as the indexed
+    assignment does that keeps the ``None``: without its ``None`` the index
+    could take such a value where the value has fewer dims than the
+    elements.  Without it the dim is left as it is."""
+    offset = value.dim() - rank
+    for axis in reversed(new_axes):
+        if axis + offset < 0:
+            continue
+        if value.size(axis + offset) == 1:
+            value = value.squeeze(axis + offset)
+        elif refuse:
+            raise RuntimeError(
+                f"shape mismatch: value tensor of shape {list(value.shape)} "
+                f"has {value.size(axis + offset)} elements along the dim of "
+                "the index's None, which has one"
+            )
+    return value
 
 
 def slice_indices(tensor: torch.Tensor, indices: list[Any]) -> list[Any]:
@@ -180,8 +541,9 @@ def enclosed_slice_indices(tensor: torch.Tensor, indices: list[Any]) -> list[Any
     front of the result; compiled Helion keeps every dim at its index's
     position.  As index tensors the sliced axes join the cartesian product
     of the others (``cartesian_indices``) in place.  Any other index list is
-    returned unchanged: one with an index tensor of another rank or dtype,
-    or with a ``None``, keeps the layout it had.
+    returned unchanged: one with an index tensor of another rank or dtype
+    keeps the layout it had.  The callers take ``None`` and ``...`` out of
+    the index first (``positional_index``).
     """
     tensors = {i: idx for i, idx in enumerate(indices) if type(idx) is torch.Tensor}
     sliced = list(cast("tuple[Any, ...]", convert_tile_indices_to_slices((*indices,))))
@@ -193,7 +555,7 @@ def enclosed_slice_indices(tensor: torch.Tensor, indices: list[Any]) -> list[Any
         or not any(
             isinstance(idx, slice) for idx in sliced[min(tensors) : max(tensors)]
         )
-        # A None would shift the dims that the entries after it index.
+        # An entry of another kind does not index the dim at its position.
         or not all(isinstance(idx, (torch.Tensor, slice, int)) for idx in sliced)
     ):
         return indices
@@ -641,16 +1003,30 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
             return tensor[indices]
         is_tuple = isinstance(indices, tuple)
         index_list = list(indices) if is_tuple else [indices]
+        new_axes: list[int] = []
+        if any(self._is_int_tensor(idx) for idx in index_list):
+            # The layout below takes a slice's dim from its position and
+            # keeps index tensors together only with no ``None`` between
+            # them.  Without an index tensor, PyTorch lays the result out
+            # as compiled code does.
+            index_list, new_axes, _ = positional_index(tensor, index_list)
         in_device_code = context.in_device_code
         if in_device_code:
+            refuse_none_between_index_tensors(tensor, index_list)
+            refuse_index_tensor_past_last_dim(tensor, index_list)
             index_list = enclosed_slice_indices(tensor, index_list)
         indices_list = cartesian_indices(index_list)
+        refuse_bool_before_index_tensors(tensor, indices_list)
 
-        for dim, idx in enumerate(indices_list):
+        dims = entry_dims(tensor, indices_list)
+        for position, idx in enumerate(indices_list):
             if self._is_int_tensor(idx):
-                indices_list[dim] = torch.clamp(idx, min=0, max=tensor.size(dim) - 1)
+                size = tensor.size(cast("int", dims[position]))
+                indices_list[position] = torch.clamp(idx, min=0, max=size - 1)
 
-        result = tensor[tuple(indices_list) if is_tuple else indices_list[0]]
+        result = with_new_axes(
+            tensor[tuple(indices_list) if is_tuple else indices_list[0]], new_axes
+        )
         if in_device_code:
             return device_load(result)
         return result
@@ -672,6 +1048,33 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
                 for dim in range(value.dim())
             )
         ]
+
+    def _masked_by_bounds(
+        self,
+        current: torch.Tensor,
+        indices_list: list[object],
+        bounds_mask: torch.Tensor,
+        value: torch.Tensor,
+        tile_dims: list[int],
+    ) -> torch.Tensor:
+        """The value of a store of ``value`` to the indexed elements
+        ``current`` as the handler computed it before the entries of an index
+        were matched with the dims they index: ``value`` where the index
+        tensors are in bounds, laid out behind the dims of the entries in
+        front of the first index tensor, and the stored elements elsewhere.
+        It raises where those shapes do not fit."""
+        leading = 0
+        for idx in indices_list:
+            if self._is_int_tensor(idx):
+                break
+            leading += not isinstance(idx, int)
+        trailing = current.dim() - bounds_mask.dim() - leading
+        lanes = (1,) * leading + bounds_mask.shape + (1,) * trailing
+        return torch.where(
+            bounds_mask.view(lanes),
+            self._trim_to_tiles(value, current.shape, tile_dims),
+            current,
+        )
 
     def _handle_setitem(
         self,
@@ -695,11 +1098,25 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
 
         is_tuple = isinstance(indices, tuple)
         index_list = list(indices) if is_tuple else [indices]
+        if any(self._is_int_tensor(idx) for idx in index_list):
+            # As in ``_handle_getitem``; the value loses the dims that the
+            # ``None`` entries add.
+            index_list, new_axes, rank = positional_index(tensor, index_list)
+            if type(value) is torch.Tensor:
+                value = without_new_axes(value, new_axes, rank, refuse=True)
+        if context.in_device_code:
+            refuse_none_between_index_tensors(tensor, index_list)
+            refuse_index_tensor_past_last_dim(
+                tensor,
+                index_list,
+                number_stored=type(value) is not torch.Tensor or value.ndim == 0,
+            )
         indices_list = cartesian_indices(
             enclosed_slice_indices(tensor, index_list)
             if context.in_device_code
             else index_list
         )
+        refuse_bool_before_index_tensors(tensor, indices_list)
         # The result dims of the tiles that became index tensors: with them,
         # every entry of the index is an integer or takes one dim, in order.
         tile_dims: list[int] = []
@@ -711,47 +1128,125 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
                 result_dim += 1
 
         # Clamp int-tensor indices and record which were in bounds
+        dims = entry_dims(tensor, indices_list)
         bounds_mask: torch.Tensor | None = None
-        dim_masks: dict[int, torch.Tensor] = {}  # by dim
-        mask_out_pos = 0
-        for dim, idx in enumerate(indices_list):
-            if isinstance(idx, int):
-                continue
+        position_masks: dict[int, torch.Tensor] = {}  # by position in the index
+        index_tensors: dict[int, torch.Tensor] = {}  # as given, by position
+        for position, idx in enumerate(indices_list):
             if self._is_int_tensor(idx):
-                max_idx = tensor.size(dim) - 1
-                dim_mask = (idx >= 0) & (idx <= max_idx)
-                dim_masks[dim] = dim_mask
+                index_tensors[position] = idx
+                max_idx = tensor.size(cast("int", dims[position])) - 1
+                position_mask = (idx >= 0) & (idx <= max_idx)
+                position_masks[position] = position_mask
                 bounds_mask = (
-                    dim_mask if bounds_mask is None else (bounds_mask & dim_mask)
+                    position_mask
+                    if bounds_mask is None
+                    else (bounds_mask & position_mask)
                 )
-                indices_list[dim] = torch.clamp(idx, min=0, max=max_idx)
-            elif bounds_mask is None:
-                mask_out_pos += 1
+                indices_list[position] = torch.clamp(idx, min=0, max=max_idx)
 
         final_indices = tuple(indices_list) if is_tuple else indices_list[0]
+        in_bounds = bool(bounds_mask.all()) if bounds_mask is not None else True
+        # Before the entries were matched with the dims they index, an index
+        # of integers, slices, tiles and index tensors took the padded copy
+        # below for an element out of bounds, and any other index (a
+        # ``None``, an ``...``, a mask) kept the masked store whatever its
+        # bounds.
+        positional = all(
+            (isinstance(idx, (int, slice, RefTile)) and not isinstance(idx, bool))
+            or self._is_int_tensor(idx)
+            for idx in indices_list
+        )
+        with_dims = sum(
+            self._is_int_tensor(idx) and idx.ndim > 0 for idx in indices_list
+        )
         if (
-            bounds_mask is not None
-            and not bounds_mask.all()
-            # Every entry indexes the dim at its position, which the bounds
-            # above assume; a ``None`` or a mask would shift the dims.
-            and all(
-                (isinstance(idx, (int, slice, RefTile)) and not isinstance(idx, bool))
-                or self._is_int_tensor(idx)
-                for idx in indices_list
-            )
+            type(value) is torch.Tensor
+            and bounds_mask is not None
+            and with_dims > 1
+            and (in_bounds or not positional)
         ):
-            # Store into a copy with one more element along each indexed dim,
-            # where the indices out of bounds go, and take the tensor's own
-            # elements back.  Clamped onto the edge element instead, whatever
-            # they wrote would land on a store to that element.
+            # Two index tensors with dims: the value is masked by their
+            # bounds, laid out behind the dims of the entries in front of the
+            # first index tensor, and assigned, as it was before the entries
+            # were matched with the dims they index.  Where PyTorch has moved
+            # the index tensors' dims from that place (a ``None``, a tile or a
+            # slice between two of them that no layout took), or the value
+            # has the compiled layout's shape and not PyTorch's, the three do
+            # not fit and the store raises, as it did.  Without the two
+            # statements such a store wrote other elements.
+            masked = self._masked_by_bounds(
+                tensor[final_indices], indices_list, bounds_mask, value, tile_dims
+            )
+            if in_bounds:
+                tensor[final_indices] = masked
+                return
+            # An index out of bounds: the two statements are run for their
+            # exception only.  Such a store raised, and the padded copy below
+            # would write PyTorch's layout for it (the pairs of two index
+            # tensors' elements where compiled code writes their product:
+            # KNOWN_GAPS.md,
+            # reference-mode-index-tensors-apart-broadcast-together), so the
+            # failure is kept.  Whether the assignment raises depends on
+            # shapes alone, the indices being clamped, so it is made to an
+            # empty tensor of the target's shape.  A store that does not
+            # raise goes through the padded copy all the same: assigned at
+            # the clamped indices, an index out of bounds would write the old
+            # element over the store of an index in bounds that names it.
+            tensor.new_empty(tensor.shape)[final_indices] = masked
+        if (
+            not in_bounds
+            and not positional
+            and with_dims > 1
+            and type(value) is not torch.Tensor
+            and all(position < tensor.ndim for position in index_tensors)
+        ):
+            # A number through two index tensors with dims in an index that
+            # still holds a ``None``, an ``...`` or a mask, with an element
+            # out of bounds.  Before the entries were matched with the dims
+            # they index, such an index did not take the padded copy: the
+            # number was stored at the clamped indices, each index tensor
+            # clamped to the dim at its POSITION in the index.  That store
+            # is kept where it ran (no index tensor at a position past the
+            # last dim, where the clamp raised, and every clamped index
+            # inside the dim it indexes, where the assignment raised), the
+            # clamp to the wrong dim included, because stores that are
+            # right through it are wrong through the padded copy: the pair
+            # out of bounds, clamped, names an element that compiled code
+            # writes.  Other stores are wrong through it that the padded copy
+            # has right; which of the two a number takes here is an open
+            # decision (KNOWN_GAPS.md,
+            # reference-mode-index-tensors-apart-broadcast-together, with a
+            # store of each kind).
+            clamped = {
+                position: torch.clamp(idx, min=0, max=tensor.size(position) - 1)
+                for position, idx in index_tensors.items()
+            }
+            if all(
+                bool((idx < tensor.size(cast("int", dims[position]))).all())
+                for position, idx in clamped.items()
+            ):
+                for position, idx in clamped.items():
+                    indices_list[position] = idx
+                tensor[tuple(indices_list) if is_tuple else indices_list[0]] = value
+                return
+        if not in_bounds:
+            # Store into a copy with one more element along each dim that an
+            # index tensor indexes, where the indices out of bounds go, and
+            # take the tensor's own elements back.  Clamped onto the edge
+            # element instead, whatever they wrote would land on a store to
+            # that element.
+            padded_dims = {dims[position] for position in position_masks}
             padded = tensor.new_empty(
-                [size + (dim in dim_masks) for dim, size in enumerate(tensor.shape)]
+                [size + (dim in padded_dims) for dim, size in enumerate(tensor.shape)]
             )
             inside = tuple(slice(size) for size in tensor.shape)
             padded[inside] = tensor
-            for dim, dim_mask in dim_masks.items():
-                indices_list[dim] = torch.where(
-                    dim_mask, indices_list[dim], tensor.size(dim)
+            for position, position_mask in position_masks.items():
+                indices_list[position] = torch.where(
+                    position_mask,
+                    indices_list[position],
+                    tensor.size(cast("int", dims[position])),
                 )
             padded_indices = tuple(indices_list) if is_tuple else indices_list[0]
             if type(value) is torch.Tensor:
@@ -764,16 +1259,41 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
             tensor.copy_(padded[inside])
             return
 
-        # Every index is in bounds, or the index has a ``None`` or a mask and
-        # keeps the clamped store it had.
-        if bounds_mask is not None and type(value) is torch.Tensor:
-            current = tensor[final_indices]
-            value = self._trim_to_tiles(value, current.shape, tile_dims)
-            n_trailing = current.dim() - bounds_mask.dim() - mask_out_pos
-            shape = (1,) * mask_out_pos + bounds_mask.shape + (1,) * n_trailing
-            value = torch.where(bounds_mask.view(shape), value, current)
+        # Every index is in bounds.
+        stored = value
+        if tile_dims and type(value) is torch.Tensor:
+            shape = tensor[final_indices].shape
+            stored = self._trim_to_tiles(value, shape, tile_dims)
 
-        tensor[final_indices] = value
+        try:
+            tensor[final_indices] = stored
+        except RuntimeError as error:
+            # A tensor, through at most one index tensor with dims, of a
+            # shape that the indexed elements do not take.  Before the
+            # entries were matched with the dims they index, the handler
+            # stored the value masked by the index tensors' bounds
+            # (``_masked_by_bounds``): the mask broadcasts it against the
+            # indexed elements, and a tile in the index cuts the result
+            # (``out[r[:, None], tile, row] = torch.full([tile_r, tile], 5)``
+            # for a column ``r``).  That store is taken only where the one
+            # above raises its shape error, which it does before it writes,
+            # and where the masked one raises as well, the error above
+            # stands.  What the masked store wrote wrongly it writes wrongly
+            # again: a value that varies along the column's dim is stored by
+            # its first row (KNOWN_GAPS.md,
+            # reference-mode-index-tensors-apart-broadcast-together).  That
+            # such a store had become an exception is a gain given up here:
+            # its shapes are those of a value that is constant along that
+            # dim, which is stored right.
+            if type(value) is not torch.Tensor or bounds_mask is None:
+                raise
+            try:
+                masked = self._masked_by_bounds(
+                    tensor[final_indices], indices_list, bounds_mask, value, tile_dims
+                )
+                tensor[final_indices] = masked
+            except (RuntimeError, IndexError):
+                raise error from None
 
     def _setup_binary_ops_handling(self) -> None:
         """Initialize binary operation tracking sets and mappings."""

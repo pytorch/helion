@@ -434,7 +434,10 @@ class ReductionDimInvalidForShape(BaseError):
 
 
 class CantCombineTypesInControlFlow(BaseError):
-    message = "Cannot combine types for {0!r} in control flow: {1} and {2}"
+    message = "Cannot combine types for {0!r} in control flow: {1} and {2}{hint}"
+
+    def __init__(self, name: object, lhs: object, rhs: object, hint: str = "") -> None:
+        super().__init__(name, lhs, rhs, hint=f"\nHint: {hint}" if hint else "")
 
 
 class ErrorCompilingKernel(BaseError):
@@ -456,8 +459,8 @@ class CuteSassCheckFailed(BaseError):
 class _WrapException(BaseError):
     message = "{name}: {msg}"
 
-    def __init__(self, e: Exception) -> None:
-        super().__init__(name=type(e).__name__, msg=str(e))
+    def __init__(self, e: Exception, note: str = "") -> None:
+        super().__init__(name=type(e).__name__, msg=f"{e}{note}")
 
 
 class InvalidConfig(BaseError):

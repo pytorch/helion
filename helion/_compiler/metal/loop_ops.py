@@ -22,10 +22,12 @@ if TYPE_CHECKING:
 @_decorators.codegen(tile, "metal")
 def _(state: CodegenState) -> ast.AST:
     # A root hl.tile's third argument is its block size, which the strategy
-    # already holds.  The shared flattened strategy reads that argument as an
-    # hl.grid step (FlattenedTileStrategy._extract_root_bounds), so a literal
-    # or registered block size multiplied every index by itself; the N-D
-    # strategy ignores it for a tile (_root_grid_steps).
+    # already holds and no strategy takes for a step (_root_grid_steps).
+    # Metal drops it here, as it did while the flattened strategy read it as
+    # one.  The flattened element loop therefore does not ask Metal whether
+    # the block size's expression can be printed
+    # (FlattenedTileStrategy._require_named_block_sizes): a kernel that ties
+    # its block size to a value without a source keeps rendering on Metal.
     begin_or_end, end_or_none, _ = state.proxy_args
     return _codegen_loop_helper(
         state._replace(proxy_args=[begin_or_end, end_or_none, None])

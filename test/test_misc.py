@@ -4,6 +4,7 @@ import ast
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -19,6 +20,7 @@ from packaging import version
 import pytest
 import sympy
 import torch
+from torch._inductor.utils import device_supports_fp64
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 from torch.testing._internal.common_utils import parametrize
 from torch.utils._sympy.functions import PowByNatural
@@ -57,6 +59,43 @@ from helion._testing.cute_codegen import codegen_skip_reason
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.host_scalars import BEYOND_INT64_ARGUMENTS
+from helion._testing.host_scalars import DECIMAL_ARGUMENTS
+from helion._testing.host_scalars import FLOAT_ARGUMENTS
+from helion._testing.host_scalars import HALFWAY_ARGUMENTS
+from helion._testing.host_scalars import HOST_FLOAT_ARGUMENTS
+from helion._testing.host_scalars import HOST_ROUNDED_ARGUMENTS
+from helion._testing.host_scalars import LARGE_WHOLE_ARGUMENTS
+from helion._testing.host_scalars import SUBNORMAL_ARGUMENTS
+from helion._testing.host_scalars import ZERO_ROUNDED_ARGUMENTS
+from helion._testing.host_scalars import extent_of_a_rounded_argument
+from helion._testing.host_scalars import extent_of_a_rounded_argument_in_python
+from helion._testing.host_scalars import floats_computed_by_the_host
+from helion._testing.host_scalars import floats_computed_by_the_host_in_python
+from helion._testing.host_scalars import index_bound_and_condition
+from helion._testing.host_scalars import index_bound_and_condition_in_python
+from helion._testing.host_scalars import nearest_stored_and_inverted
+from helion._testing.host_scalars import nearest_stored_and_inverted_in_python
+from helion._testing.host_scalars import power_computed_by_the_host
+from helion._testing.host_scalars import power_computed_by_the_host_in_python
+from helion._testing.host_scalars import rounded_and_compared
+from helion._testing.host_scalars import rounded_and_compared_in_python
+from helion._testing.host_scalars import rounded_by_the_host
+from helion._testing.host_scalars import rounded_by_the_host_in_python
+from helion._testing.host_scalars import rounded_for_floats
+from helion._testing.host_scalars import rounded_for_floats_in_python
+from helion._testing.host_scalars import rounded_for_integers
+from helion._testing.host_scalars import rounded_for_integers_in_python
+from helion._testing.host_scalars import rounded_into_a_compare_and_swap
+from helion._testing.host_scalars import rounded_into_a_compare_and_swap_in_python
+from helion._testing.host_scalars import rounded_into_an_atomic
+from helion._testing.host_scalars import rounded_into_an_atomic_in_python
+from helion._testing.host_scalars import rounded_stored_and_inverted
+from helion._testing.host_scalars import rounded_stored_and_inverted_in_python
+from helion._testing.host_scalars import rounded_to_a_decimal
+from helion._testing.host_scalars import rounded_to_a_decimal_in_python
+from helion._testing.host_scalars import rounded_to_the_nearest
+from helion._testing.host_scalars import rounded_to_the_nearest_in_python
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -1927,6 +1966,23 @@ class TestTritonExactGelu(RefEagerTestBase, TestCase):
         self.assertIn("tl.bfloat16", code)
 
 
+# Reference mode (``HELION_INTERPRET=1``) runs a kernel's Python, where the
+# rounding of a whole float that no int64 holds is a Python integer, which
+# eager PyTorch refuses beside a tensor (``OverflowError``; it adds one that
+# a uint64 holds).  Compiled code takes the rounding as a float.  The tests
+# of that float rounding leave those arguments out in reference mode.
+_ROUNDS_AS_COMPILED_CODE = os.environ.get("HELION_INTERPRET") != "1"
+_BEYOND_INT64_AS_COMPILED = BEYOND_INT64_ARGUMENTS if _ROUNDS_AS_COMPILED_CODE else ()
+# TileIR has no rounding of a float scalar of its own: the scalar stays
+# unrounded, or the rounding is libdevice's call, whose trunc and llrint
+# TileIR's compiler fails on.
+_TILEIR_KEEPS_THE_SCALAR = (
+    "TileIR does not round every float scalar (it stays unrounded, or is a "
+    "libdevice call, whose trunc and llrint TileIR's compiler fails on): "
+    "KNOWN_GAPS.md, float-scalar-rounding-without-libdevice"
+)
+
+
 class TestHelionCutePrinter(TestCase):
     @skipIfRefEager("inspects generated device code")
     def test_host_integer_power_keeps_runtime_scalar_origin(self) -> None:
@@ -1992,6 +2048,168 @@ class TestHelionCutePrinter(TestCase):
             with self.subTest(bits=bits):
                 torch.testing.assert_close(
                     powers(x, bits), x + (1 << bits), rtol=0, atol=0
+                )
+
+    @skipUnlessBackends(["cute", "triton"])
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    def test_float_scalar_rounding_native(self) -> None:
+        # ``math.floor(s / 0.1)`` of a float argument was Inductor's Triton
+        # text in a CuTe module, which did not compile.  Compiled CuTe code
+        # keeps refusing it, by name: the float32 quotient can miss Python's
+        # (KNOWN_GAPS.md, float-arguments-read-as-fp32).  Reference mode
+        # runs the kernel's Python.
+        refused = _get_backend() == "cute" and _ROUNDS_AS_COMPILED_CODE
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def rounded(x: torch.Tensor, s: float) -> torch.Tensor:
+            out = torch.empty([5, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[0, tile] = x[tile] + math.floor(s / 0.1)
+                out[1, tile] = x[tile] + math.ceil(s / 0.1)
+                out[2, tile] = x[tile] + math.trunc(s / 0.1)
+                out[3, tile] = x[tile] + round(s / 0.1)
+                out[4, tile] = x[tile] + abs(math.floor(s / 0.1))
+            return out
+
+        x = torch.zeros(17, device=DEVICE)
+        # Quotients away from a whole number and from a half: the kernel
+        # divides in float32.
+        for s in (0.72, -0.72, 3.37, -12.34):
+            with self.subTest(s=s):
+                if refused:
+                    with self.assertRaisesRegex(
+                        exc.BackendUnsupported, r"scalar expression \w+\(FloatTrueDiv"
+                    ):
+                        rounded(x, s)
+                    continue
+                quotient = s / 0.1
+                expected = torch.tensor(
+                    [
+                        math.floor(quotient),
+                        math.ceil(quotient),
+                        math.trunc(quotient),
+                        round(quotient),
+                        abs(math.floor(quotient)),
+                    ],
+                    device=DEVICE,
+                    dtype=torch.float32,
+                )
+                torch.testing.assert_close(
+                    rounded(x, s), expected[:, None].expand(5, 17), rtol=0, atol=0
+                )
+
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def halves(x: torch.Tensor, s: float) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + round(s / 2.0)
+            return out
+
+        # A quotient halfway between two integers, exact in float32:
+        # ``round`` gives the even one (2 for 2.5, 4 for 3.5).
+        for s in (5.0, -5.0, 7.0, -7.0):
+            with self.subTest(half=s):
+                if refused:
+                    with self.assertRaisesRegex(
+                        exc.BackendUnsupported, r"scalar expression RoundToInt\("
+                    ):
+                        halves(x, s)
+                    continue
+                torch.testing.assert_close(
+                    halves(x, s),
+                    torch.full_like(x, float(round(s / 2.0))),
+                    rtol=0,
+                    atol=0,
+                )
+
+        # A rounding of the argument itself: without a form of the printer
+        # it was the argument, so ``abs(math.floor(s))`` was ``abs(s)``.
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def of_the_argument(x: torch.Tensor, s: float) -> torch.Tensor:
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[0, tile] = x[tile] + math.floor(s)
+                out[1, tile] = x[tile] + math.ceil(s)
+                out[2, tile] = x[tile] + abs(math.floor(s))
+            return out
+
+        # ``round`` of the argument, and a rounding of what is computed
+        # from a rounding of it: Triton text in a CuTe module as well.
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def of_more_than_the_argument(x: torch.Tensor, s: float) -> torch.Tensor:
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[0, tile] = x[tile] + round(s)
+                out[1, tile] = x[tile] + math.floor(math.floor(s) / 0.1)
+                out[2, tile] = x[tile] + (math.floor(s) + math.floor(s / 0.1))
+            return out
+
+        for s in (0.72, -0.72, 3.37, -12.34):
+            with self.subTest(argument=s):
+                expected = torch.tensor(
+                    [math.floor(s), math.ceil(s), abs(math.floor(s))],
+                    device=DEVICE,
+                    dtype=torch.float32,
+                )
+                torch.testing.assert_close(
+                    of_the_argument(x, s),
+                    expected[:, None].expand(3, 17),
+                    rtol=0,
+                    atol=0,
+                )
+                if refused:
+                    with self.assertRaisesRegex(
+                        exc.BackendUnsupported, r"scalar expression \w+ToInt\("
+                    ):
+                        of_more_than_the_argument(x, s)
+                    continue
+                expected = torch.tensor(
+                    [
+                        round(s),
+                        math.floor(math.floor(s) / 0.1),
+                        math.floor(s) + math.floor(s / 0.1),
+                    ],
+                    device=DEVICE,
+                    dtype=torch.float32,
+                )
+                torch.testing.assert_close(
+                    of_more_than_the_argument(x, s),
+                    expected[:, None].expand(3, 17),
+                    rtol=0,
+                    atol=0,
+                )
+
+        # A float takes the rounding as a float: a whole float that no
+        # int64 holds is itself, as it was while the rounding was dropped.
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def taken_by_floats(x: torch.Tensor, s: float) -> torch.Tensor:
+            out = torch.zeros([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[0, tile] = x[tile] + math.floor(s)
+                out[1, tile] = math.ceil(s)
+                hl.atomic_add(out, [2, tile], math.trunc(s))
+            return out
+
+        largest = 3.4028234663852886e38
+        beyond_int64 = (1.5 * 2.0**63, -1.5 * 2.0**63, largest, -largest)
+        if not _ROUNDS_AS_COMPILED_CODE:
+            beyond_int64 = ()
+        for s in (*beyond_int64, 2.5, -2.5):
+            with self.subTest(taken_by_floats=s):
+                expected = torch.tensor(
+                    [
+                        float(math.floor(s)),
+                        float(math.ceil(s)),
+                        float(math.trunc(s)),
+                    ],
+                    device=DEVICE,
+                    dtype=torch.float32,
+                )
+                torch.testing.assert_close(
+                    taken_by_floats(x, s),
+                    expected[:, None].expand(3, 17),
+                    rtol=0,
+                    atol=0,
                 )
 
     def test_integer_powers_preserve_full_int64_precision(self) -> None:
@@ -2198,6 +2416,297 @@ class TestHelionCutePrinter(TestCase):
                         {"x": value},
                     ),
                     int(expression.subs(x, value)),
+                )
+
+
+@onlyBackends(["triton", "cute"])
+class TestHostScalarExpressions(TestCase):
+    """A kernel's scalar arguments in device code against Python's values,
+    compiled.  ``test_host_scalar_expressions.py`` reads the same kernels'
+    code on the CPU."""
+
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    def test_a_float_argument_is_rounded_and_compared_as_python_does(self) -> None:
+        kernel = helion.kernel(
+            rounded_and_compared, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        # A whole float past an int64 was right as the unrounded scalar:
+        # among float tensors the rounding has no integer in between.
+        arguments = (
+            *FLOAT_ARGUMENTS,
+            *LARGE_WHOLE_ARGUMENTS,
+            *_BEYOND_INT64_AS_COMPILED,
+        )
+        if device_supports_fp64(torch.device(DEVICE)):
+            # The float32 floor and ceiling of libdevice flush these to
+            # zero; the kernel rounds them in float64.
+            arguments = (*arguments, *SUBNORMAL_ARGUMENTS)
+        for s in arguments:
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, s), rounded_and_compared_in_python(x, s), rtol=0, atol=0
+                )
+
+    # The CuTe printer refuses the remainder of two float scalars, the
+    # fourth row of the first kernel; the atomics have a test of their own
+    # there.
+    @onlyBackends(["triton"])
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    def test_a_float_takes_a_rounding_with_no_integer_in_between(self) -> None:
+        # A stored value, ``torch.where``'s number, an operand, the rounding
+        # of a remainder and an atomic's value.
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        arguments = (
+            *FLOAT_ARGUMENTS,
+            *LARGE_WHOLE_ARGUMENTS,
+            *_BEYOND_INT64_AS_COMPILED,
+        )
+        kernel = helion.kernel(
+            rounded_for_floats, static_shapes=True, autotune_effort="none"
+        )
+        atomic = helion.kernel(
+            rounded_into_an_atomic, static_shapes=True, autotune_effort="none"
+        )
+        swap = helion.kernel(
+            rounded_into_a_compare_and_swap,
+            static_shapes=True,
+            autotune_effort="none",
+        )
+        for s in arguments:
+            with self.subTest(s=s):
+                result = kernel(x, s, 2.0)
+                expected = rounded_for_floats_in_python(x, s, 2.0)
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                # A zero is the integer's +0.0 (the ceiling of -0.25), which
+                # an equal value does not show.
+                self.assertTrue(
+                    torch.equal(torch.signbit(result), torch.signbit(expected))
+                )
+                torch.testing.assert_close(
+                    atomic(x, s),
+                    rounded_into_an_atomic_in_python(x, s),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    swap(x, s),
+                    rounded_into_a_compare_and_swap_in_python(x, s),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @onlyBackends(["cute"])
+    def test_cute_atomics_take_a_rounding_with_no_integer_in_between(self) -> None:
+        # An atomic's value, and both values of a compare-and-swap.
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        atomic = helion.kernel(
+            rounded_into_an_atomic, static_shapes=True, autotune_effort="none"
+        )
+        swap = helion.kernel(
+            rounded_into_a_compare_and_swap,
+            static_shapes=True,
+            autotune_effort="none",
+        )
+        for s in (*FLOAT_ARGUMENTS, *LARGE_WHOLE_ARGUMENTS, *_BEYOND_INT64_AS_COMPILED):
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    atomic(x, s),
+                    rounded_into_an_atomic_in_python(x, s),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    swap(x, s),
+                    rounded_into_a_compare_and_swap_in_python(x, s),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    def test_a_rounding_s_zero_is_the_integer_s(self) -> None:
+        # ``math.ceil(-0.25)`` is the integer 0, +0.0 as a float: a float
+        # rounding gives -0.0, whose reciprocal is -inf.
+        kernel = helion.kernel(
+            rounded_stored_and_inverted, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.zeros(8, device=DEVICE, dtype=torch.float32)
+        kernels = [(kernel, rounded_stored_and_inverted_in_python)]
+        if _get_backend() == "triton":
+            # ``round`` as well: the CuTe printer refuses it.
+            nearest = helion.kernel(
+                nearest_stored_and_inverted, static_shapes=True, autotune_effort="none"
+            )
+            kernels.append((nearest, nearest_stored_and_inverted_in_python))
+        for s in ZERO_ROUNDED_ARGUMENTS:
+            for compiled, in_python in kernels:
+                with self.subTest(s=s, kernel=compiled.name):
+                    result = compiled(x, s)
+                    expected = in_python(x, s)
+                    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                    self.assertTrue(
+                        torch.equal(torch.signbit(result), torch.signbit(expected))
+                    )
+
+    # The CuTe launcher takes an int argument as an int64, which the floor of
+    # twice the last value is not: a test of its own there.
+    @onlyBackends(["triton"])
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    @skipIfRefEager("ref mode computes with the float64 argument, not its float32")
+    def test_a_float_takes_the_host_s_rounding_from_the_host(self) -> None:
+        # The host rounds the float64 argument; the kernel's own is a
+        # float32, for which these values are whole numbers.  An integer
+        # from 2**64 has no kernel argument (eager refuses it as well).
+        kernel = helion.kernel(
+            rounded_by_the_host, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        for s in HOST_ROUNDED_ARGUMENTS:
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, s), rounded_by_the_host_in_python(x, s), rtol=0, atol=0
+                )
+        # A float that the host computes from a rounding (``s // r``,
+        # ``float(math.ceil(s))``) is the host's number as well.
+        kernel = helion.kernel(
+            floats_computed_by_the_host, static_shapes=True, autotune_effort="none"
+        )
+        for s, r in HOST_FLOAT_ARGUMENTS:
+            with self.subTest(s=s, r=r):
+                torch.testing.assert_close(
+                    kernel(x, s, r),
+                    floats_computed_by_the_host_in_python(x, s, r),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @onlyBackends(["cute"])
+    @skipIfRefEager("ref mode computes with the float64 argument, not its float32")
+    def test_cute_takes_the_host_s_rounding_from_the_host(self) -> None:
+        # As above, for the values whose roundings an int64 holds.
+        kernel = helion.kernel(
+            rounded_by_the_host, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        for s in HOST_ROUNDED_ARGUMENTS[:-1]:
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, s), rounded_by_the_host_in_python(x, s), rtol=0, atol=0
+                )
+
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    def test_an_integer_takes_a_rounding_as_an_integer(self) -> None:
+        # An integer tensor's operand, and integer arithmetic over the
+        # rounding.
+        kernel = helion.kernel(
+            rounded_for_integers, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        xi = torch.arange(8, device=DEVICE, dtype=torch.int32)
+        for s in FLOAT_ARGUMENTS:
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, xi, s),
+                    rounded_for_integers_in_python(x, xi, s),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    def test_a_rounded_argument_is_an_index_a_bound_and_a_condition(self) -> None:
+        kernel = helion.kernel(
+            index_bound_and_condition, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        y = x * 10.0
+        for s in (1.5, 2.5, 3.0, 0.75):
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, y, s),
+                    index_bound_and_condition_in_python(x, y, s),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @skipIfTileIR(_TILEIR_KEEPS_THE_SCALAR)
+    def test_the_host_rounds_a_float_argument_for_the_launch_grid(self) -> None:
+        kernel = helion.kernel(
+            extent_of_a_rounded_argument, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        for s in (2.5, 1.5, 3.0, 0.75):
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, s),
+                    extent_of_a_rounded_argument_in_python(x, s),
+                    rtol=0,
+                    atol=0,
+                )
+
+    # The CuTe printer refuses ``round(s)``.
+    @onlyBackends(["triton"])
+    @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
+    def test_a_float_argument_rounds_to_the_nearest_integer(self) -> None:
+        # ``round(s)`` was not dropped with the other roundings (SymPy keeps
+        # it for an integer symbol) and was right for a float an int64 holds.
+        kernel = helion.kernel(
+            rounded_to_the_nearest, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.arange(8, device=DEVICE, dtype=torch.float32)
+        # Past an int64 it was wrong: the float takes the float rounding.
+        arguments = (
+            *HALFWAY_ARGUMENTS,
+            *SUBNORMAL_ARGUMENTS,
+            *_BEYOND_INT64_AS_COMPILED,
+        )
+        for s in arguments:
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, s),
+                    rounded_to_the_nearest_in_python(x, s),
+                    rtol=0,
+                    atol=0,
+                )
+
+    # The CuTe printer refuses ``round(s, n)``.
+    @onlyBackends(["triton"])
+    @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
+    @skipIfRefEager("ref mode computes with the float64 argument, not its float32")
+    def test_a_float_argument_rounds_to_a_decimal_place(self) -> None:
+        kernel = helion.kernel(
+            rounded_to_a_decimal, static_shapes=True, autotune_effort="none"
+        )
+        x = torch.zeros(8, device=DEVICE)
+        if not device_supports_fp64(torch.device(DEVICE)):
+            # The float32 product is a wrong value: refused.
+            with self.assertRaisesRegex(
+                helion.exc.BackendUnsupported, "without float64"
+            ):
+                kernel(x, DECIMAL_ARGUMENTS[0])
+            return
+        for s in DECIMAL_ARGUMENTS:
+            with self.subTest(s=s):
+                torch.testing.assert_close(
+                    kernel(x, s), rounded_to_a_decimal_in_python(x, s), rtol=0, atol=0
+                )
+
+    def test_a_power_computed_by_the_host_is_the_kernel_s_argument(self) -> None:
+        # ``s ** r`` in device code is refused by name.  In a host statement
+        # above the device loop the host computes it, and the kernel takes
+        # its number as a float argument: a float32 tensor takes
+        # 8193 ** 2 = 67125249 as its float32, as eager takes a Python
+        # float, on both paths of a branch that reads it.
+        kernel = helion.kernel(
+            power_computed_by_the_host, static_shapes=True, autotune_effort="none"
+        )
+        for first in (0.0, 2.0):
+            with self.subTest(first=first):
+                x = torch.arange(8, device=DEVICE, dtype=torch.float32) + first
+                torch.testing.assert_close(
+                    kernel(x, 8193.0, 2.0),
+                    power_computed_by_the_host_in_python(x, 8193.0, 2.0),
+                    rtol=0,
+                    atol=0,
                 )
 
 

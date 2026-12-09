@@ -1151,7 +1151,11 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     else None
                 ):
                     for item in old_value:
-                        new_list.append(self.visit(item))  # mutation in visit
+                        # Not every item is a node: the key of a dict's
+                        # ``**`` entry is None.
+                        new_list.append(  # mutation in visit
+                            self.visit(item) if isinstance(item, ast.AST) else item
+                        )
             elif isinstance(old_value, ast.AST):
                 fields[field] = self.visit(  # pyrefly: ignore[unsupported-operation]
                     old_value
@@ -1160,6 +1164,12 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                 fields[field] = old_value
         # pyrefly: ignore[bad-return, bad-argument-type]
         return node.new(fields)
+
+    def visit_Global(self, node: ast.Global) -> ast.AST:
+        # The wrapper is another module than the kernel's.  It reads that
+        # module's globals through it, and a name it binds is its own, so
+        # the statement cannot mean here what it means in the kernel.
+        raise exc.StatementNotSupported(type(node).__name__)
 
     @staticmethod
     def _wrap_root_body(

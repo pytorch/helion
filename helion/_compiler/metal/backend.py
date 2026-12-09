@@ -1083,6 +1083,17 @@ class MetalBackend(Backend):
 
         return metal_texpr(expr)
 
+    @property
+    def rounds_floats_as_floats(self) -> bool:
+        return True
+
+    def float_rounding_expr(self, rounding: str, operand: str) -> str:
+        # MSL's function, without the cast to long of ``metal_texpr``'s
+        # integer rounding: the floor, the ceiling or the truncation
+        # (``round`` is refused when its integer is printed).  ``+ 0.0``
+        # makes a negative zero the +0.0 of the integer.
+        return f"(metal.{rounding}({operand}) + 0.0)"
+
     def thread_index(self, axis: int) -> str:
         """The ``tid`` component for a thread axis, rejecting a fourth one.
 

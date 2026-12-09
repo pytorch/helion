@@ -2257,6 +2257,19 @@ _ATOMIC_RMW_FORMS: tuple[
 )
 
 
+def _atomic_value(state: CodegenState, position: int) -> object:
+    """The value of an atomic at ``position``.  One rounding of float
+    scalars for a float tensor is the float rounding, with no Int64 in
+    between: a whole float from 2**63 is itself
+    (``DeviceFunction.float_rounding_expr``)."""
+    target = state.proxy_arg(0)
+    if isinstance(target, torch.Tensor) and target.dtype.is_floating_point:
+        text = state.device_function.float_rounding_expr(state.proxy_arg(position))
+        if text is not None:
+            return expr_from_string(text)
+    return state.ast_args[position]
+
+
 def _atomic_rmw_codegen(
     cute_func: str,
     value_positions: tuple[int, ...],
@@ -2272,7 +2285,7 @@ def _atomic_rmw_codegen(
             cute_func,
             state,
             value_exprs=_to_ast_values(
-                [state.ast_args[position] for position in value_positions]
+                [_atomic_value(state, position) for position in value_positions]
             ),
             keyword_names=list(keyword_names),
         )

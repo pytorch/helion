@@ -145,6 +145,12 @@ def _full_codegen(state: CodegenState) -> ast.AST:
         )
     # For dynamic values, use ast_arg to get the proper AST representation
     value_ast = state.ast_arg(1)
+    # One rounding of float scalars filling a float tensor: the float
+    # rounding, with no integer in between.
+    if fake_value.dtype.is_floating_point:
+        text = state.device_function.float_rounding_expr(proxy_value)
+        if text is not None:
+            value_ast = expr_from_string(text)
     return expr_from_string(
         backend.full_expr(shape_dims, "{value}", fake_value.dtype), value=value_ast
     )

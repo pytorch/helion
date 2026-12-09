@@ -108,6 +108,7 @@ from ..compile_environment import FixedBlockSizeSource
 from ..compile_environment import LoopSpecBlockSizeSource
 from ..compile_environment import shape_env_size_hint
 from ..compile_environment import shape_env_var_hints
+from ..host_function import named_symbol
 from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from .analysis.match_common import root_grid_origin_is_canonical
@@ -3278,7 +3279,7 @@ class _Emitter:
             if s == self.program.batch_symbol:
                 subs[s] = sympy.Symbol("rsb_bhn", integer=True, nonnegative=True)
             else:
-                subs[s] = sympy.Symbol(self.names.scalar(s), integer=True)
+                subs[s] = named_symbol(s, self.names.scalar(s))
         return cute_texpr(cast("sympy.Expr", expr.xreplace(subs)))
 
     def scalar_reg(self, expr: sympy.Expr, dtype: torch.dtype) -> str:

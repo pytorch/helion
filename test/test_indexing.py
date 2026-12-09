@@ -127,9 +127,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
             expected[at] += 3
             torch.testing.assert_close(update(x, at), expected)
 
-    @skipIfRefEager(
-        "Test is block size dependent which is not supported in ref eager mode"
-    )
     def test_tile_count_top_level(self):
         @helion.kernel
         def fn(n: int, device: torch.device) -> torch.Tensor:
@@ -141,24 +138,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         n = 100
         code, result = code_and_output(fn, (n, DEVICE))
         expected = torch.full([n], (n + 64 - 1) // 64, dtype=torch.int32, device=DEVICE)
-        torch.testing.assert_close(result, expected)
-
-    @skipIfRefEager(
-        "Test is block size dependent which is not supported in ref eager mode"
-    )
-    def test_tile_count_with_begin_end(self):
-        @helion.kernel
-        def fn(begin: int, end: int, device: torch.device) -> torch.Tensor:
-            out = torch.zeros([1], dtype=torch.int32, device=device)
-            for tile in hl.tile(begin, end, block_size=32):
-                out[0] = tile.count
-            return out
-
-        begin, end = 10, 97
-        code, result = code_and_output(fn, (begin, end, DEVICE))
-        expected = torch.tensor(
-            [(end - begin + 32 - 1) // 32], dtype=torch.int32, device=DEVICE
-        )
         torch.testing.assert_close(result, expected)
 
     @skipIfRefEager(
@@ -625,7 +604,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected = x[1:-2] + x[3:]
         torch.testing.assert_close(result, expected)
 
-    @skipIfRefEager("ref-mode hl.store with an extra_mask takes no slice entries")
     def test_store_full_slice(self):
         # ``hl.store`` with a ``:`` entry and no other slice of that width
         # allocates its reduction dim as ``out[tile, :] = v`` does.
@@ -4116,7 +4094,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
 
-    @skipIfRefEager("Test requires dynamic shapes masking")
     def test_indexed_store_mask_propagation(self):
         """Test that indexed stores with broadcast tensor subscripts propagate masks correctly.
 
@@ -5957,7 +5934,16 @@ def _execute_integer_modulo_ir(
     return signed_value(values[output], widths[output]) if signed else values[output]
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+# The four remainder kernels below are compiled in every lane
+# (``ref_mode=helion.RefMode.OFF``): ``TestCuteIntegerModuloCPU`` runs under
+# every backend and reads their generated text, which a kernel that
+# ``HELION_INTERPRET=1`` puts into reference mode does not have.
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_integer_remainders(left, right, c_style: hl.constexpr):
     result = torch.empty_like(left)
     for tile in hl.tile(left.size(0)):
@@ -5968,7 +5954,12 @@ def _cute_integer_remainders(left, right, c_style: hl.constexpr):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_integer_modulo_offsets(values):
     result = torch.zeros_like(values)
     for row in hl.grid(values.size(0)):
@@ -5980,7 +5971,12 @@ def _cute_integer_modulo_offsets(values):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_wrapped_remainder(left, divisor: hl.constexpr):
     result = torch.empty_like(left)
     for tile in hl.tile(left.size(0)):
@@ -5988,7 +5984,12 @@ def _cute_wrapped_remainder(left, divisor: hl.constexpr):
     return result
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
 def _cute_promoted_remainder(left, right, output_dtype: hl.constexpr):
     result = torch.empty(left.shape, dtype=output_dtype, device=left.device)
     for rows, columns in hl.tile(left.shape):

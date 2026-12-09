@@ -410,6 +410,64 @@ class TestInt64Indexing(RefEagerTestBase, TestCase):
         else:
             self.assertNotIn("cutlass.Int64", code)
 
+    def test_int64_tile_index_arithmetic(self):
+        """A tile's index is int64 with int64 index_dtype, in reference mode
+        too: its arithmetic does not wrap at 32 bits."""
+
+        @helion.kernel(index_dtype=torch.int64)
+        def scaled_index_int64(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                index = tile.index + hl.tile_index(tile)
+                out[tile] = x[tile] + index * 65536 * 65536
+            return out
+
+        x = torch.arange(64, device=DEVICE, dtype=torch.int64)
+        code, result = code_and_output(scaled_index_int64, (x,), block_size=32)
+
+        expected = x + torch.arange(64, device=DEVICE) * 2**33
+        torch.testing.assert_close(result, expected)
+
+    def test_tile_index_past_int32_holds_its_coordinates(self):
+        """A tile whose coordinates leave int32 has them in its index at the
+        default index dtype, compiled and in reference mode. The index is
+        compared by value: a test of `tile.index & 7` reads its low bits."""
+
+        @helion.kernel(static_shapes=False)
+        def coordinates(out: torch.Tensor, start: int, stop: int) -> torch.Tensor:
+            for tile in hl.tile(start, stop):
+                out[tile.index & 7] = tile.index.to(torch.int64)
+            return out
+
+        start = 2**40 - 3
+        out = torch.full((8,), -1, device=DEVICE, dtype=torch.int64)
+        code, result = code_and_output(
+            coordinates, (out, start, start + 6), block_size=4
+        )
+
+        expected = torch.full((8,), -1, device=DEVICE, dtype=torch.int64)
+        for coordinate in range(start, start + 6):
+            expected[coordinate % 8] = coordinate
+        torch.testing.assert_close(result, expected)
+
+    def test_int16_tile_index_in_reference_mode(self):
+        """With a narrow index_dtype a tile's index still gathers and stores
+        in reference mode, and its arithmetic is right where it stays inside
+        the index dtype (KNOWN_GAPS.md,
+        reference-mode-tile-index-narrow-index-dtype)."""
+
+        @helion.kernel(index_dtype=torch.int16)
+        def gather_int16(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile.index] = x[tile.index] + tile.index * 3
+            return out
+
+        x = torch.arange(64, device=DEVICE, dtype=torch.int64)
+        code, result = code_and_output(gather_int16, (x,), block_size=32)
+
+        torch.testing.assert_close(result, x * 4)
+
 
 if __name__ == "__main__":
     unittest.main()
