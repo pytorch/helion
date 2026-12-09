@@ -72,7 +72,9 @@ if TYPE_CHECKING:
     from .generate_ast import GenerateAST
     from .indexing_strategy import IndexingStrategy
     from .program_id import ProgramIDs
+    from .tile_dependency import Range
     from .tile_dependency import TileDependencyGraph
+    from .tile_dependency import _Evaluator
     from .tile_dispatch import TileStrategyDispatch
     from .triton.distributed_ops import InbandPoll
     from .triton.gluon_ring import RingLowering
@@ -463,6 +465,9 @@ class DeviceFunction:
         self.packed_mxfp8_stage_bytes = 0
         self._async_store_drained = False
         self._tma_store_warp_specialized = False
+        # ``index_range``'s evaluator and the config's values of its symbols.
+        self._index_evaluator: _Evaluator | None = None
+        self._index_values: dict[sympy.Basic, sympy.Expr] = {}
         self.arguments: list[Argument] = []
         self.preamble: list[ast.AST] = []
         self.body: list[ast.AST] = []
@@ -2190,6 +2195,36 @@ class DeviceFunction:
                     continue
                 result[tensor_arg.name, dim] = (property_arg.name, value)
         return result
+
+    def index_range(self, value: object) -> Range | None:
+        """The values the integer ``value`` (a node of the codegen graphs, or
+        a constant) takes in one iteration of the kernel's loops under this
+        config: the kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        with each tunable block size and config value at the config's; None
+        for a value the rules do not model (a loaded one, say)."""
+        from .tile_dependency import Unsupported
+        from .tile_dependency import kernel_evaluator
+
+        env = CompileEnvironment.current()
+        if self._index_evaluator is None:
+            sizes = {
+                info.block_id: size
+                for info in env.block_sizes
+                if type(size := info.from_config(self.config)) is int
+            }
+            self._index_evaluator = kernel_evaluator(
+                self.codegen.codegen_graphs, sizes=sizes
+            )
+            for symbol in env.config_value_expressions:
+                if (size := env.config_value(symbol, self.config)) is not None:
+                    self._index_values[symbol] = sympy.Integer(size)
+        try:
+            item = self._index_evaluator.value(value)
+        except Unsupported:
+            return None
+        if item.kind == "data" or item.wraps:
+            return None
+        return item.xreplace(self._index_values)
 
     def _check_marshaled_grid_bounds(self) -> None:
         """Check the grid values the native ABI actually receives, after DCE."""
