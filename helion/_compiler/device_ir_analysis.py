@@ -2053,7 +2053,10 @@ class DeviceIRAnalysis:
         from ..language.scan_ops import _associative_scan
         from .device_ir import memory_op_slots
         from .loop_dependency_checker import flat_offset_loads
+        from .tile_dependency import Span
         from .tile_dependency import TileAccess
+        from .tile_dependency import kernel_evaluator
+        from .tile_dependency import memory_op_spans
         from .tile_dependency import owner_roots_by_graph_id
 
         if len(device_ir.root_ids) <= 1:
@@ -2134,6 +2137,9 @@ class DeviceIRAnalysis:
             return True
 
         hint_roots = {root for root in prefetching - effectful if steers_only(root)}
+        # Each memory op's spans, from the footprint evaluator of the IR.
+        with host.lent_device_ir(device_ir):
+            evaluator = kernel_evaluator(fold=False)
         allocation_ids: dict[int, int] = {}
         accesses: list[TileAccess] = []
         # The indexing slot of each load and store: codegen numbers them in
@@ -2240,6 +2246,8 @@ class DeviceIRAnalysis:
                 subscript_is_full_slice: tuple[bool, ...] = ()
                 subscript_static_extents: tuple[int | None, ...] = ()
                 subscript_dense_spans: tuple[tuple[int, int, int] | None, ...] = ()
+                spans: tuple[Span | None, ...] = ()
+                data_dims: frozenset[int] = frozenset()
                 layout_is_symbolically_exact = False
                 layout_is_injective = False
 
@@ -2321,6 +2329,10 @@ class DeviceIRAnalysis:
                             _subscript_dense_span(env, host, index_list[position])
                             for position in subscript_dims
                         )
+                    with host.lent_device_ir(device_ir):
+                        spans, data_dims = memory_op_spans(
+                            evaluator, node, [_to_sympy(size) for size in fake.size()]
+                        )
 
                 if allocation_id < 0 and env.process_group_name is not None:
                     # A barrier cannot order an unknown access against other ranks.
@@ -2373,6 +2385,8 @@ class DeviceIRAnalysis:
                             subscript_is_full_slice=subscript_is_full_slice,
                             subscript_static_extents=subscript_static_extents,
                             subscript_dense_spans=subscript_dense_spans,
+                            spans=spans,
+                            data_dims=data_dims,
                             is_atomic=is_atomic,
                             layout_is_symbolically_exact=layout_is_symbolically_exact,
                             layout_is_injective=layout_is_injective,

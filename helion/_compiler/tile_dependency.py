@@ -5324,6 +5324,11 @@ class TileAccess:
     # conjunct does: such a mask gates the access as a whole.
     mask_uniform_terms: frozenset[object] = frozenset()
     mask_is_uniform: bool = False
+    # Per dimension of the view, the indices a task takes (``Span``; None:
+    # no such run), and the dimensions whose index is data
+    # (``memory_op_spans``).
+    spans: tuple[Span | None, ...] = ()
+    data_dims: frozenset[int] = frozenset()
 
     def __post_init__(self) -> None:
         """Canonicalize layout values once at the dependency-analysis boundary."""
@@ -5998,6 +6003,10 @@ def _tile_functions() -> tuple[frozenset[object], frozenset[object]]:
 
 class Unsupported(Exception):
     """An index the footprint rules do not model (the reason is the message)."""
+
+
+class Unbounded(Unsupported):
+    """An index that may leave its dimension: no dimension bounds the access."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7163,15 +7172,17 @@ def kernel_evaluator(
     graphs: Sequence[GraphInfo] = (),
     copies: Callable[[int], tuple[int, ...]] = lambda axis: (axis,),
     sizes: Mapping[int, int] | None = None,
+    fold: bool = True,
 ) -> _Evaluator:
     """The evaluator of a kernel's index values in one iteration of every
     loop over ``graphs`` (the device IR's by default): a coordinate per tile
     of each loop (root grids and device loops), on each axis of
     ``copies(block_id)``.  A block size no config fixes is its size in
-    ``sizes`` (a config's), else a positive symbol, so the values hold for
+    ``sizes`` (a config's), else ``block_symbol``, so the values hold for
     every config; one fixed to a value not provably positive (a step), or a
     reduction's (its chunks, or the whole dim), has none.  A reduction is no
-    loop here: its tile is its whole dim."""
+    loop here: its tile is its whole dim.  Without ``fold``, a loop of one
+    tile keeps its coordinate too, over a count it does not know."""
     from ..language._tracing_ops import is_for_loop_target
     from .compile_environment import FixedBlockSizeSource
     from .device_ir import ForLoopGraphInfo
@@ -7193,8 +7204,7 @@ def kernel_evaluator(
         elif sizes and info.block_id in sizes:
             blocks[info.block_id] = sympy.Integer(sizes[info.block_id])
         else:
-            name = f"block_{info.symbol().name}"
-            blocks[info.block_id] = sympy.Symbol(name, integer=True, positive=True)
+            blocks[info.block_id] = block_symbol(info.block_id)
     loops = {block_id for ids in device_ir.grid_block_ids for block_id in ids}
     # A loop that does not begin at 0 begins at its begin, when every loop
     # over its block begins at that one (None: not known, as a root's).
@@ -7224,6 +7234,9 @@ def kernel_evaluator(
             count = sympy.Integer(-(-int(count) // int(block)))
         # The tiles never outnumber the extent; an empty loop issues nothing.
         count = count if _nonnegative(count - 1) else sympy.Max(count, 1)
+        if count == 1 and not fold:
+            # A loop of one tile keeps its coordinate (an upper bound).
+            count = sympy.Symbol(f"count_{block_id}", integer=True, positive=True)
         counts += [(axis, count) for axis in copies(block_id)]
     domain = CoordinateDomain(
         tuple(axis for axis, _count in counts), tuple(counts), kind="value"
@@ -7397,23 +7410,40 @@ def index_ranges(
     shape: list[sympy.Expr],
     rank_invariant: bool = False,
 ) -> tuple[list[object], list[Range]]:
-    """The index entries of the memory op ``node`` (new axes dropped) and,
+    """The index entries of the memory op ``node`` (``_index_entries``) and,
     per dimension of its tensor of ``shape``, the indices one task may touch
-    (raises ``Unsupported``), under the tile masks codegen gives the op
-    (``_Evaluator.masked``).  Indexing in bounds is the language's
-    contract, so each range is clipped to its dimension; one that ``wraps``
-    must lie within it (the language keeps every dimension in the index
-    dtype, so its values there are the device's).  Only loads, stores and
-    atomics index their tensor; a packed load reads anywhere in it (its
-    offsets count 16-value groups of all of it)."""
-    from ..language import memory_ops
-    from ..language.atomic_ops import ATOMIC_OPS
+    (``_index_range``; raises ``Unsupported``).  A packed load reads
+    anywhere in its tensor (its offsets count 16-value groups of all of it)."""
     from .loop_dependency_checker import flat_offset_loads
 
-    domain = evaluator.domain
-    shape = [sympy.sympify(size).xreplace(evaluator.renames) for size in shape]
     if node.target in flat_offset_loads():
-        return [], [Range(sympy.Integer(0), size, 1, "bounded") for size in shape]
+        return [], [
+            Range(
+                sympy.Integer(0),
+                sympy.sympify(size).xreplace(evaluator.renames),
+                1,
+                "bounded",
+            )
+            for size in shape
+        ]
+    index, positions = _index_entries(node, len(shape))
+    return index, [
+        _index_range(evaluator, node, entry, size, sizes, rank_invariant)
+        for entry, size, sizes in itertools.zip_longest(index, shape, positions)
+    ]
+
+
+def _index_entries(
+    node: torch.fx.Node, rank: int
+) -> tuple[list[object], list[tuple[object, ...] | None]]:
+    """The index entries of the memory op ``node`` into its tensor of
+    ``rank`` dimensions, new axes dropped (a missing trailing one is a
+    whole slice), and the sizes of the output positions each takes
+    (``index_position_sizes``).  Only loads, stores and atomics index their
+    tensor."""
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+
     if node.target not in (memory_ops.load, memory_ops.store, *ATOMIC_OPS):
         raise Unsupported(f"{node.target} indexes no dimension")
     index = node.args[1] if len(node.args) > 1 else None
@@ -7424,48 +7454,64 @@ def index_ranges(
     if any(entry is Ellipsis for entry in index):
         raise Unsupported("an ellipsis in an index")
     # A new axis (None) adds a result dim and indexes none of the tensor's.
-    positions = [
-        sizes
+    kept = [
+        (entry, sizes)
         for entry, sizes in zip(index, index_position_sizes(index), strict=True)
         if entry is not None
     ]
-    index = [entry for entry in index if entry is not None]
-    if len(index) > len(shape):
+    if len(kept) > rank:
         raise Unsupported("more indices than dimensions")
-    dims = []
-    for position, size in enumerate(shape):
-        entry = index[position] if position < len(index) else slice(None)
-        sizes = positions[position] if position < len(index) else None
-        item = evaluator.masked(_dimension(evaluator, entry, size), sizes, node)
-        if item.tile is not None:
-            # Lanes past a loop's end no mask cuts: no contract keeps their
-            # indices in the dimension.
-            if not (evaluator.holds(item.lo) and evaluator.holds(size - item.end)):
-                raise Unsupported("lanes past a loop's end may leave the dimension")
-            item = dataclasses.replace(item, tile=None)
-        if item.wraps and not (
-            item.wraps.itemsize >= evaluator.env.index_dtype.itemsize
-            and evaluator.holds(item.lo)
-            # pyrefly: ignore [unsupported-operation]
-            and evaluator.holds(size - item.end)
-        ):
-            raise Unsupported("an index the device's integers may wrap")
-        if not _holds(item.lo, domain):
-            item = dataclasses.replace(item.folded(), lo=sympy.Max(item.lo, 0))
+    return [entry for entry, _ in kept], [sizes for _, sizes in kept]
+
+
+def _index_range(
+    evaluator: _Evaluator,
+    node: torch.fx.Node,
+    entry: object,
+    size: sympy.Expr,
+    sizes: tuple[object, ...] | None,
+    rank_invariant: bool,
+) -> Range:
+    """The indices one task's index ``entry`` (None: a whole slice) of the
+    memory op ``node`` touches along a dimension of ``size``, under the tile
+    masks codegen gives the output positions of ``sizes``
+    (``_Evaluator.masked``).  Indexing in bounds is the language's
+    contract, so the range is clipped to the dimension; one of lanes past a
+    loop's end no mask cuts (lanes the program has not), or one that
+    ``wraps``, must lie within it (the language keeps every dimension in the
+    index dtype, so its values there are the device's)."""
+    domain = evaluator.domain
+    size = sympy.sympify(size).xreplace(evaluator.renames)
+    entry = slice(None) if entry is None else entry
+    item = evaluator.masked(_dimension(evaluator, entry, size), sizes, node)
+    if item.tile is not None:
+        # Lanes past a loop's end no mask cuts: no contract keeps their
+        # indices in the dimension.
+        if not (evaluator.holds(item.lo) and evaluator.holds(size - item.end)):
+            raise Unbounded("lanes past a loop's end may leave the dimension")
+        item = dataclasses.replace(item, tile=None)
+    if item.wraps and not (
+        item.wraps.itemsize >= evaluator.env.index_dtype.itemsize
+        and evaluator.holds(item.lo)
         # pyrefly: ignore [unsupported-operation]
-        if item.cap is not None and _holds(item.cap - item.hi, domain):
-            item = dataclasses.replace(item, cap=None)
-        if not _holds(size - item.end, domain):
-            item = dataclasses.replace(
-                item, cap=size if item.cap is None else sympy.Min(item.cap, size)
-            )
-        if item.lo == 0 and item.step == 1 and _holds(item.end - size, domain):
-            # One tile overshooting the whole dimension: its mask keeps it in.
-            item = Range(sympy.Integer(0), size, 1, item.kind, item.axes)
-        if rank_invariant and not _rank_free(evaluator, item, size):
-            item = Range(sympy.Integer(0), size, 1, "bounded")
-        dims.append(item)
-    return index, dims
+        and evaluator.holds(size - item.end)
+    ):
+        raise Unsupported("an index the device's integers may wrap")
+    if not _holds(item.lo, domain):
+        item = dataclasses.replace(item.folded(), lo=sympy.Max(item.lo, 0))
+    # pyrefly: ignore [unsupported-operation]
+    if item.cap is not None and _holds(item.cap - item.hi, domain):
+        item = dataclasses.replace(item, cap=None)
+    if not _holds(size - item.end, domain):
+        item = dataclasses.replace(
+            item, cap=size if item.cap is None else sympy.Min(item.cap, size)
+        )
+    if item.lo == 0 and item.step == 1 and _holds(item.end - size, domain):
+        # One tile overshooting the whole dimension: its mask keeps it in.
+        item = Range(sympy.Integer(0), size, 1, item.kind, item.axes)
+    if rank_invariant and not _rank_free(evaluator, item, size):
+        item = Range(sympy.Integer(0), size, 1, "bounded")
+    return item
 
 
 def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
@@ -7478,26 +7524,32 @@ def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
         [sympy.sympify(size) for size in access.tensor_shape],
         access.rank_invariant,
     )
-    # Tensor indices of more than one dim broadcast as a group: dims whose
-    # indices vary along one of its axes are coupled (a diagonal).
-    fakes = [e.meta.get("val") if isinstance(e, torch.fx.Node) else e for e in index]
-    group = evaluator.env.tensor_indexer_broadcast_group(fakes)
-    grouped = (
-        []
-        if group is None or all(t.ndim == 1 for t in group[1])
-        else [dims[p] for p in range(group[0], group[0] + len(group[1]))]
-    )
-    coupled = any(
-        first.axes & second.axes
-        for i, first in enumerate(grouped)
-        for second in grouped[i + 1 :]
-    )
     must = (
         not access.has_explicit_mask
-        and not coupled
+        and not _coupled(index, dims)
         and all(item.kind == "exact" for item in dims)
     )
     return Footprint(tuple(dims), must)
+
+
+def _coupled(index: list[object], dims: Sequence[Range | None]) -> set[int]:
+    """The dims whose ranges are coupled (a diagonal): tensor indices of more
+    than one dim broadcast as a group, and dims of it whose indices vary
+    along one of its axes take their values together, not as a box."""
+    fakes = [e.meta.get("val") if isinstance(e, torch.fx.Node) else e for e in index]
+    group = CompileEnvironment.current().tensor_indexer_broadcast_group(fakes)
+    if group is None or all(t.ndim == 1 for t in group[1]):
+        return set()
+    positions = range(group[0], group[0] + len(group[1]))
+    if any(dims[p] is None for p in positions):
+        return set(positions)
+    return {
+        p
+        for p in positions
+        for q in positions
+        # pyrefly: ignore [missing-attribute]
+        if p != q and dims[p].axes & dims[q].axes
+    }
 
 
 def _rank_free(evaluator: _Evaluator, item: Range, size: sympy.Expr) -> bool:
@@ -7519,6 +7571,84 @@ def _rank_free(evaluator: _Evaluator, item: Range, size: sympy.Expr) -> bool:
         and _same(evaluator.extent(block_id), size)
         for block_id in evaluator.counts
     )
+
+
+def block_symbol(block_id: int) -> sympy.Symbol:
+    """The size of block ``block_id`` before a config picks it."""
+    return sympy.Symbol(f"block_{block_id}", integer=True, positive=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class Span:
+    """The indices a memory op takes along one dimension of its view in one
+    task, from its footprint (``TileAccess.spans``): for the task's
+    coordinate ``c`` of the loop over block ``axis``, exactly ``[offset + c
+    * size, offset + (c + 1) * size)`` (a mask may still drop some), clipped
+    below ``end`` when set; with no axis the same in every task.  ``offset``
+    and ``size`` are free of coordinates; ``block`` is the axis's block size
+    (a number, or ``block_symbol``), in which ``size`` may count."""
+
+    axis: int | None
+    size: sympy.Expr
+    offset: sympy.Expr
+    end: sympy.Expr | None = None
+    block: sympy.Expr | None = None
+
+
+def memory_op_spans(
+    evaluator: _Evaluator, node: torch.fx.Node, shape: Sequence[sympy.Expr]
+) -> tuple[tuple[Span | None, ...], frozenset[int]]:
+    """Per dimension of the memory op ``node``'s tensor of ``shape``, its
+    ``Span`` (None where its index is no such run, each dimension on its
+    own), and the dimensions whose index is data.  ``evaluator`` is
+    ``kernel_evaluator(fold=False)``: a loop of one tile keeps its axis."""
+    try:
+        index, positions = _index_entries(node, len(shape))
+    except Unsupported:
+        return (None,) * len(shape), frozenset()
+    ranges: list[Range | None] = []
+    for entry, size, sizes in itertools.zip_longest(index, shape, positions):
+        try:
+            ranges.append(_index_range(evaluator, node, entry, size, sizes, False))
+        except Unbounded:
+            return (None,) * len(shape), frozenset()
+        except Unsupported:
+            ranges.append(None)
+    data = frozenset(
+        dim for dim, item in enumerate(ranges) if item and item.kind == "data"
+    )
+    coupled = _coupled(index, ranges)
+    # The shape environment's sizes as the kernel's own (not the device's).
+    names = evaluator.originals
+    coordinates = {coordinate_axis_symbol(axis): axis for axis in evaluator.counts}
+    spans: list[Span | None] = []
+    for dim, item in enumerate(ranges):
+        if item is None or dim in coupled or item.kind != "exact" or item.step != 1:
+            spans.append(None)
+            continue
+        offset = sympy.expand(item.lo)
+        # pyrefly: ignore [unsupported-operation]
+        size = sympy.expand(item.hi - item.lo)
+        moving = sorted(offset.free_symbols & coordinates.keys(), key=str)
+        if moving:
+            # pyrefly: ignore [unsupported-operation]
+            offset = sympy.expand(offset - size * moving[0])
+        if len(moving) > 1 or (offset.free_symbols | size.free_symbols) & {
+            *coordinates
+        }:
+            spans.append(None)
+            continue
+        axis = coordinates[moving[0]] if moving else None
+        spans.append(
+            Span(
+                axis,
+                size.xreplace(names),
+                offset.xreplace(names),
+                None if item.cap is None else item.cap.xreplace(names),
+                None if axis is None else evaluator.blocks.get(axis),
+            )
+        )
+    return tuple(spans), data
 
 
 # ---------------------------------------------------------------------------
