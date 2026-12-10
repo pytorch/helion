@@ -6818,6 +6818,10 @@ class _Evaluator:
                 if block.is_Integer and block > 0 and axis in self._extents():
                     extent = bound_sympy(self._extents()[axis], ranges).upper
                     last = min(last, (extent - 1) // int(block))
+                if last < 0:
+                    # A loop no value lets run a task (an empty extent) has
+                    # no coordinate to range over: the claim is refused.
+                    return False
                 ranges[symbol] = ValueRanges(0, last)
             return bool(bound_sympy(expression, ranges).lower >= 0)
         except (AssertionError, KeyError, NotImplementedError, TypeError, ValueError):
