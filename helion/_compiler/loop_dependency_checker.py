@@ -414,13 +414,17 @@ def memory_effects(node: Node) -> list[MemoryEffect]:
             for kind in ("read", "write")
             for arg in inputs
         ]
-    index, host = node.args[1], HostFunction.current()
+    index = node.args[1]
     for entry in index if isinstance(index, (list, tuple)) else ():
         value = entry.meta.get("val") if isinstance(entry, Node) else None
         if (
             isinstance(value, torch.Tensor)
             and value.ndim == 0
-            and value in host.tensor_to_origin
+            # Outside a compile (a seed heuristic's walk), any may be one.
+            and (
+                not HostFunction.has_current()
+                or value in HostFunction.current().tensor_to_origin
+            )
         ):
             effects.append(MemoryEffect(entry, "read", "coordinate"))
     return effects
