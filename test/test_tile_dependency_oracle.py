@@ -937,6 +937,32 @@ def test_an_input_updated_in_place_under_dynamic_shapes() -> None:
 
 
 @_kernel
+def _packed_groups_after_store(x: torch.Tensor) -> torch.Tensor:
+    """Task t of the second loop reads groups 4t to 4t + 3 of ``staged``
+    through a packed load: its elements [64t, 64t + 64), the first loop's
+    tile t (the offsets count 16-element groups, no dimension's indices)."""
+    staged = torch.empty_like(x)
+    out = torch.empty((x.size(0) // 16, 16), dtype=torch.float16, device=x.device)
+    for tile in hl.tile(x.size(0), block_size=64):
+        staged[tile] = x[tile] + 1
+    for tile in hl.tile(x.size(0) // 16, block_size=4):
+        lanes = hl.load_bfloat16_x16_to_float16(staged, tile.index)
+        for i in hl.static_range(16):
+            out[tile, i] = lanes[i]
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_packed_load_reads_groups_not_a_dimension() -> None:
+    report = _check(
+        _packed_groups_after_store, (torch.randn(4096, dtype=torch.bfloat16),)
+    )
+    report.assert_sound()
+
+
+@_kernel
 def _rank_shifted_columns(x: torch.Tensor) -> torch.Tensor:
     """Task (r, c) writes row tile r at columns 64 + 16 c (a constant, as a
     rank's own compiled into a peer store); task (r, c) of the second loop
