@@ -59,21 +59,19 @@ def ue8m0(scale: torch.Tensor) -> torch.Tensor:
     return ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
 
 
-def mx_weight_scales(scale: torch.Tensor) -> torch.Tensor:
+def mx_weight_scales(scale: torch.Tensor, step: int = 256) -> torch.Tensor:
     """A block-FP8 weight's [rows / 128, cols / 128] FP32 power-of-two scales ->
     the block-scaled MMA's E8M0 bytes per (row, 32 columns) in the swizzled
-    per-(128-row tile, 256-column K step) layout ``inkling2_small._scale_tile``
-    reads: [rows / 128, cols / 256, 8, 128] uint8, the step's first 512 bytes
-    the first 128 columns' scale, the next 512 the second's (every row of a
-    tile has the same block scale, so the atom swizzle leaves the bytes as they
-    are)."""
+    per-(128-row tile, K step) layout ``inkling2_small._scale_tile`` reads:
+    [rows / 128, cols / step, step / 32, 128] uint8 (K steps of 256: the step's
+    first 512 bytes the first 128 columns' scale, the next 512 the second's; of
+    128: one block's 512 bytes). Every row of a tile has the same block scale, so
+    the atom swizzle leaves the bytes as they are."""
     tiles, blocks = scale.shape
-    b = (
-        ue8m0(scale)
-        .reshape(tiles, blocks // 2, 2, 1)
-        .expand(tiles, blocks // 2, 2, 512)
-    )
-    return b.reshape(tiles, blocks // 2, 8, 128).contiguous()
+    per = step // 128
+    b = ue8m0(scale).reshape(tiles, blocks // per, per, 1)
+    b = b.expand(tiles, blocks // per, per, 512)
+    return b.reshape(tiles, blocks // per, step // 32, 128).contiguous()
 
 
 def fp8_group_quant(x: torch.Tensor, group: int = 128):
@@ -228,3 +226,263 @@ def moe_reference(x: torch.Tensor, w: dict, kernel_quant: tuple, shape=MOE_SHAPE
         "activation (NVFP4)": acts,
     }
     return (routed + sh).to(torch.bfloat16), ids.int(), wts, quant
+
+
+# ------------------------------------------------------------- MLA attention
+
+
+@dataclasses.dataclass(frozen=True)
+class AttnShape:
+    hidden: int = HIDDEN
+    heads: int = 16  # per rank (TP4 of 64)
+    kv_lora: int = 512
+    rope: int = 64
+    nope: int = 64  # RoPE layers; NoPE layers fold the rope width in (128)
+    v_head: int = 128
+    top_k: int = 2048
+    page: int = 64
+    kpool: int = 1  # (glm5_3_tp4._setup.make_cache's pooled keys: none)
+
+
+ATTN_SHAPE = AttnShape()
+# A RoPE layer's softmax scale without the YaRN mscale (the kernels take the scale).
+SOFTMAX_SCALE = (ATTN_SHAPE.nope + ATTN_SHAPE.rope) ** -0.5
+
+
+def out_weights(shape: AttnShape = ATTN_SHAPE, seed: int = 0, device="cuda") -> dict:
+    """The attention output side of one rank: W_UV per head as [head, v, latent]
+    (BF16, kv_b_proj's value rows, K contiguous) and o_proj's [hidden, heads * v]
+    shard in block FP8 (its MXFP8 scale bytes too)."""
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    H, V, L = shape.heads, shape.v_head, shape.kv_lora
+    w_uv = (torch.randn(H, V, L, generator=g, device=device) * L**-0.5).to(
+        torch.bfloat16
+    )
+    o_proj, o_scale = fp8_block_weight(g, shape.hidden, H * V, std=(H * V) ** -0.5)
+    return {
+        "w_uv": w_uv,
+        "o_proj": o_proj,
+        "o_scale": o_scale,
+        "o_mx": mx_weight_scales(o_scale, 256),
+    }
+
+
+def make_cache(
+    tokens: int, context: int, shape: AttnShape = ATTN_SHAPE, seed=1, device="cuda"
+):
+    """``glm5_3_tp4._setup.make_cache`` at this shape (576-wide FP8 rows)."""
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import make_cache as f
+
+    return f(tokens, context, shape, seed, device)
+
+
+def out_reference(
+    q, kv_cache, topk, w: dict, scale: float, shape: AttnShape = ATTN_SHAPE
+):
+    """The sparse MLA (BF16, as the trtllm kernel returns it), the value
+    up-projection (BF16 bmm) and this rank's o_proj partial: SGLang's small-M
+    block-FP8 o_proj (``fp8_small_m_linear``, W8A16: the BF16 activation against
+    the dequantized weight, FP32 accumulate, BF16)."""
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import sparse_mla_reference
+
+    attn = sparse_mla_reference(q, kv_cache, topk, scale=scale, kv_lora=shape.kv_lora)
+    attn = attn.to(torch.bfloat16)
+    v = torch.einsum("thl,hvl->thv", attn.float(), w["w_uv"].float()).to(torch.bfloat16)
+    wo = fp8_block_dequant(w["o_proj"], w["o_scale"])
+    partial = (v.reshape(v.size(0), -1).float() @ wo.T).to(torch.bfloat16)
+    return attn, v, partial
+
+
+# ------------------------------------------------------------ attention front
+
+
+def yarn_cos_sin(max_position: int, rope: int = 64, device="cuda") -> torch.Tensor:
+    """A rotary cache [max_position, rope] FP32 (cos | sin) at theta 1e4 (the
+    kernels read SGLang's table as given: LeRoPE / YaRN only change its values)."""
+    inv = 1.0 / (1.0e4 ** (torch.arange(0, rope, 2, device=device).float() / rope))
+    freqs = torch.arange(max_position, device=device).float()[:, None] * inv[None, :]
+    return torch.cat((freqs.cos(), freqs.sin()), dim=-1)
+
+
+def identity_cos_sin(rows: int, rope: int = 64, device="cuda") -> torch.Tensor:
+    """SGLang's ``IdentityRotaryEmbedding`` table (cos 1, sin 0): a NoPE indexer."""
+    return torch.cat(
+        (
+            torch.ones(rows, rope // 2, device=device),
+            torch.zeros(rows, rope // 2, device=device),
+        ),
+        dim=-1,
+    )
+
+
+def front_weights(
+    shape: AttnShape = ATTN_SHAPE,
+    *,
+    has_rope: bool = True,
+    provider: bool = True,
+    indexer: bool = True,
+    seed: int = 0,
+    device="cuda",
+) -> dict:
+    """One rank's attention front of a layer: q_proj's [heads * 128, hidden]
+    shard in block FP8 (nope | pe per head, or 128 nope dims on a NoPE layer;
+    its MXFP8 scale bytes too), the kv weight [kv_n, hidden] BF16 (replicated:
+    kv_a's 512 latent rows and, with RoPE, k_pe's 64, on a layer that stores
+    its own KV; then, on a layer with its own indexer, its wk 128 rows,
+    weights_proj's 32 and 32 zero rows), the kv_a RMSNorm weight, W_UK per head
+    as [head, latent, nope] (kv_b_proj's key rows, K contiguous), SSMax's
+    per-head s | b (attention and indexer) and the indexer key's LayerNorm."""
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    H, L, R = shape.heads, shape.kv_lora, shape.rope
+    nope = shape.nope if has_rope else shape.nope + shape.rope
+    q_w, q_scale = fp8_block_weight(g, H * (shape.nope + shape.rope), shape.hidden)
+    kv_main = L + (R if has_rope else 0) if provider else 0
+    kv_w = (
+        torch.randn(kv_main + 192 * indexer, shape.hidden, generator=g, device=device)
+        * shape.hidden**-0.5
+    ).to(torch.bfloat16)
+    if indexer:  # wk (128) | weights_proj (32) | 32 zero rows (whole 64-row tiles)
+        kv_w[-32:] = 0
+    return {
+        "q_w": q_w,
+        "q_scale": q_scale,
+        "q_mx": mx_weight_scales(q_scale, 256),
+        "kv_w": kv_w.contiguous(),
+        "kv_a_norm": (1 + 0.1 * torch.randn(L, generator=g, device=device)).to(
+            torch.bfloat16
+        ),
+        "w_uk": (torch.randn(H, L, nope, generator=g, device=device) * nope**-0.5).to(
+            torch.bfloat16
+        ),
+        "ssmax": torch.stack(
+            (
+                0.05 * torch.rand(H, generator=g, device=device),
+                0.8 + 0.4 * torch.rand(H, generator=g, device=device),
+            )
+        ).contiguous(),
+        "idx_ssmax": torch.stack(
+            (
+                0.05 * torch.rand(32, generator=g, device=device),
+                0.8 + 0.4 * torch.rand(32, generator=g, device=device),
+            )
+        ).contiguous(),
+        "k_norm_weight": 1 + 0.1 * torch.randn(128, generator=g, device=device),
+        "k_norm_bias": 0.1 * torch.randn(128, generator=g, device=device),
+        "has_rope": has_rope,
+        "provider": provider,
+        "indexer": indexer,
+    }
+
+
+def front_reference(x, w: dict, positions, cs, idx_cs, shape: AttnShape = ATTN_SHAPE):
+    """SGLang's MLA prologue on one rank (``MistralLarge4AttentionMLA``): q_proj
+    (DeepGEMM block FP8, BF16), SSMax (q times the BF16 per-(token, head) factor
+    log1p(pos) * s + b), W_UK over the nope dims (BF16 bmm), the RoPE'd pe dims
+    (zeros on a NoPE layer) -> the FP8 queries [T, heads, 576]; with its own KV,
+    the window's FP8 cache rows (the kv_a RMSNorm, BF16, | RoPE'd k_pe or
+    zeros); with its own indexer, the FP8 index keys and scales
+    (``glm5_3_tp4``'s key reference: LayerNorm, RoPE of the leading 64 dims
+    with the indexer's table, per-row FP8) and head gates (weights_proj's BF16
+    output times the indexer's SSMax factor, BF16)."""
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import _fp8_rows
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import _rope_interleaved
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import rms
+
+    T = x.size(0)
+    H, L, R = shape.heads, shape.kv_lora, shape.rope
+    q = block_fp8_linear(x, w["q_w"], w["q_scale"]).view(T, H, -1)
+    factor = torch.log1p(positions.float())[:, None] * w["ssmax"][0] + w["ssmax"][1]
+    q = q * factor[..., None].to(torch.bfloat16)
+    nope = w["w_uk"].size(-1)
+    q_abs = torch.einsum("thd,hld->thl", q[..., :nope].float(), w["w_uk"].float()).to(
+        torch.bfloat16
+    )
+    cos, sin = cs[positions, : R // 2], cs[positions, R // 2 :]
+    if w["has_rope"]:
+        q_pe = _rope_interleaved(q[..., nope:], cos[:, None, :], sin[:, None, :])
+    else:
+        q_pe = torch.zeros(T, H, R, device=x.device)
+    q8 = torch.cat((q_abs.float(), q_pe), dim=-1).to(torch.float8_e4m3fn)
+    out = {"q8": q8}
+    kv = (x.float() @ w["kv_w"].float().T).to(torch.bfloat16)
+    if w["provider"]:
+        kv_n = rms(kv[:, :L], w["kv_a_norm"])
+        if w["has_rope"]:
+            k_pe = _rope_interleaved(kv[:, L : L + R], cos, sin)
+        else:
+            k_pe = torch.zeros(T, R, device=x.device)
+        out["kv8"] = torch.cat((kv_n.float(), k_pe), dim=-1).to(torch.float8_e4m3fn)
+    if w["indexer"]:
+        key = kv[:, -192:-64].float()
+        gate = kv[:, -64:-32].float()
+        gfac = (
+            torch.log1p(positions.float())[:, None] * w["idx_ssmax"][0]
+            + w["idx_ssmax"][1]
+        )
+        out["gates"] = (gate * gfac).to(torch.bfloat16)
+        mean = key.mean(-1, keepdim=True)
+        var = ((key - mean) ** 2).mean(-1, keepdim=True)
+        k = (key - mean) * torch.rsqrt(var + 1e-6) * w["k_norm_weight"] + w[
+            "k_norm_bias"
+        ]
+        ic = idx_cs[positions]
+        k = torch.cat(
+            (_rope_interleaved(k[:, :64], ic[:, :32], ic[:, 32:]), k[:, 64:]), dim=-1
+        )
+        out["k8"], out["k_scale"] = _fp8_rows(k.to(torch.bfloat16).float())
+    return out
+
+
+# ------------------------------------------------------------------- indexer
+
+# weights_out = gate * softmax_scale * heads ** -0.5 * q_scale (SGLang's
+# fused_q_indexer_rope_first_quant; the gate already carries the SSMax factor).
+INDEXER_WEIGHT_SCALE = 128**-0.5 * 32**-0.5
+
+
+def indexer_weights(seed: int = 0, device="cuda") -> dict:
+    """A layer's indexer query side: the q input LayerNorm (FP32 weight and
+    bias, [hidden]) and wq_b [32 * 128, hidden] in block FP8 (replicated; per
+    head rope 64 | nope 64), its MXFP8 scale bytes too."""
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    wq_b, wq_scale = fp8_block_weight(g, 32 * 128, HIDDEN, std=HIDDEN**-0.5)
+    return {
+        "ln_weight": 1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device),
+        "ln_bias": 0.1 * torch.randn(HIDDEN, generator=g, device=device),
+        "wq_b": wq_b,
+        "wq_scale": wq_scale,
+        "wq_mx": mx_weight_scales(wq_scale, 256),
+    }
+
+
+def indexer_reference(inp: dict, w: dict, gates: torch.Tensor) -> dict:
+    """SGLang's indexer query half and DeepGEMM's paged logits (FP32 torch):
+    LayerNorm(x) (BF16), wq_b (DeepGEMM block FP8, BF16), RoPE of each head's
+    leading 64 dims (the indexer's table), FP8 per (token, head) (q_scale), the
+    head weights (the BF16 gates times the weight scale times q_scale) and each
+    row's logits over the request's keys (``inp``'s cache as given)."""
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import _fp8_rows
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import _rope_first
+    from pretuned_kernels.megakernels.glm5_3_tp4._setup import cache_views
+
+    x = inp["x"]
+    T = x.size(0)
+    ln = torch.nn.functional.layer_norm(
+        x.float(), (HIDDEN,), w["ln_weight"], w["ln_bias"], eps=1e-6
+    ).to(torch.bfloat16)
+    q = block_fp8_linear(ln, w["wq_b"], w["wq_scale"]).float().view(T, 32, 128)
+    cs = inp["cos_sin"][inp["positions"]]
+    q = _rope_first(q, cs[:, None, :32], cs[:, None, 32:])
+    q8, q_scale = _fp8_rows(q)
+    weights_out = gates.float() * INDEXER_WEIGHT_SCALE * q_scale
+    keys8, scales = cache_views(inp["cache"])
+    page, pt = 64, inp["page_table"].long()
+    n = pt.numel() * page
+    kk = keys8[pt, :page].reshape(n, 128).float()
+    ks = scales[pt, 32 * page :].reshape(n)
+    s = torch.einsum("thd,kd->thk", q8.float(), kk)
+    logits = (torch.relu(s) * weights_out[:, :, None]).sum(1) * ks[None, :]
+    return {"q8": q8, "q_scale": q_scale, "weights": weights_out, "logits": logits}
