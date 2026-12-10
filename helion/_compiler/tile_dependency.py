@@ -878,8 +878,6 @@ def _canonical_piece(
     clips = (sympy.Min, sympy.Max, SymbolicMin, SymbolicMax)
 
     def unclipped(expression: sympy.Expr) -> sympy.Expr:
-        if expression.func not in clips:
-            return expression
         smaller = expression.func in (sympy.Min, SymbolicMin)
         arguments = cast("tuple[sympy.Expr, ...]", expression.args)
         intervals = [
@@ -4303,16 +4301,16 @@ def _max_by_source_cell(
         ]
         if any(value is None for value in maxima):
             return None
-        if maxima:
-            value = sympy.Max(*maxima)
-            result.append(
-                _CoordinateRelationPiece(
-                    # pyrefly: ignore [unsupported-operation]
-                    bounds,
-                    # pyrefly: ignore [unsupported-operation]
-                    ((value_axis, value, value + 1, 1),),
-                )
+        # Every cell has a covering piece (``_relation_source_cells``).
+        value = sympy.Max(*maxima)
+        result.append(
+            _CoordinateRelationPiece(
+                # pyrefly: ignore [unsupported-operation]
+                bounds,
+                # pyrefly: ignore [unsupported-operation]
+                ((value_axis, value, value + 1, 1),),
             )
+        )
     return CoordinateRelation(relation.source_domain, value_domain, tuple(result))
 
 
