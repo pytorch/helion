@@ -99,6 +99,9 @@ def _bind(
         static_shapes=False,
         autotune_effort="none",
         cute_segmented_matmul_tiling=enabled,
+        # Fixtures like ``_offset_mm`` nest a tile under ``hl.grid`` on
+        # purpose; the collapse warning would print on every bind.
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     )
     with _target():
         return kernel._bind_isolated(args)
@@ -124,6 +127,7 @@ def _bind_int32(
         autotune_effort="none",
         cute_segmented_matmul_tiling=True,
         index_dtype=torch.int32,
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     )
     with _target():
         return kernel._bind_isolated(args)
@@ -420,6 +424,7 @@ def test_rewrite_clamps_a_wide_start_that_the_source_narrows() -> None:
         autotune_effort="none",
         cute_segmented_matmul_tiling=True,
         index_dtype=torch.int32,
+        ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     )
     with _target():
         bound = kernel._bind_isolated(args)

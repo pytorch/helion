@@ -593,6 +593,25 @@ class FastMathUnused(BaseWarning):
     )
 
 
+class NestedTileUnderGridCollapse(BaseWarning):
+    message = (
+        "An `hl.tile` loop nested under a root `hl.grid` loop collapses to a "
+        "sequential in-kernel loop: the launch grid does not cover all "
+        "`hl.tile` iterations, and the tile iterations it misses run serially "
+        "inside each program. This forfeits parallelism when the grid "
+        "launches few programs that each run many tile iterations. If the "
+        "tile iterations are independent, flattening the iteration space "
+        "into one top-level `hl.tile` carrying the group axis as a size-one "
+        "dimension recovers it — at the cost of a mask on partially-filled "
+        "groups and a retune of the merged dimensions: `hl.tile([num_groups, "
+        "capacity, N], block_size=[1, None, None])` with the group index "
+        "from `tile_g.begin` (see examples/flex_attention.py, "
+        "examples/paged_attention.py, and examples/grouped_gemm_capacity.py "
+        "with its guide in docs/grouped_gemm_capacity.md). Silence with "
+        "ignore_warnings=[helion.exc.NestedTileUnderGridCollapse]."
+    )
+
+
 class LaunchShapeMismatch(BaseWarning):
     message = (
         "The structural launch shape {0} disagrees with the launch block {1} "

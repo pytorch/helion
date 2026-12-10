@@ -124,6 +124,10 @@ def reference_jagged_hstu_attention(
 # that serializes the gate; Triton: fast_dividef instead of div.full) and the
 # exp takes its flush-to-zero form.
 @helion.kernel(
+    # Intentional: per-sequence q/kv tiles over device-dependent bounds
+    #  (``hl.tile(start, end)`` from ``seq_offsets``); the attention scan is sequential
+    #  per sequence by construction.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
     static_shapes=True,
     autotune_baseline_fn=reference_jagged_hstu_attention,
     fast_math=True,

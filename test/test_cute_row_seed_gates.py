@@ -111,7 +111,10 @@ def _bind(fn: Callable[..., object], *shapes: tuple[int, ...]) -> BoundKernel:
         backend="cute",
         static_shapes=True,
         autotune_effort="full",
-        ignore_warnings=[helion.exc.FastMathUnused],
+        ignore_warnings=[
+            helion.exc.FastMathUnused,
+            helion.exc.NestedTileUnderGridCollapse,
+        ],
     )
     args = tuple(
         torch.empty(*shape, dtype=torch.float32 if len(shape) == 1 else torch.bfloat16)
