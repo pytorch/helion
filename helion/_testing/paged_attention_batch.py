@@ -1,20 +1,26 @@
-"""Inputs of ``examples/paged_attention.py``.
+"""Inputs of ``examples/paged_attention.py`` and a dense online softmax.
 
 ``paged_batch`` builds the argument tuple of the example's
 ``paged_attention`` wrapper as the example's own ``test`` does, at sizes a
 test picks; ``kernel_arguments`` are the kernel's arguments behind it, for
 tests that bind a config; ``example_variant`` is the example with a few
-lines of its source changed.
+lines of its source changed.  ``limited_attention`` is an online-softmax loop
+the fused flash body does not take (a key limit read from a tensor), and
+``basis_attention`` one whose weights' dot reads a tile staged once, for the
+tensor-memory region renderer's tests.
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import torch
+
+import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -153,3 +159,69 @@ _MASKED_SCORES = """\
                 m_new = torch.maximum(m_i, torch.amax(scores, 1))
 """
 PARTIAL_FULL_TILES = ((_ROUNDED_RANGE, _RANGE), (_SCORES, _MASKED_SCORES))
+
+
+def limited_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, limit: torch.Tensor
+) -> torch.Tensor:
+    """Dense online-softmax attention under a per-batch key limit: batch
+    ``b`` attends the keys below ``limit[b]``."""
+    batch, seq, dim = q.size(0), q.size(1), q.size(2)
+    out = torch.empty([batch, seq, dim], dtype=q.dtype, device=q.device)
+    scale = math.log2(math.e) / math.sqrt(dim)
+    for tb, tm in hl.tile([batch, seq], block_size=[1, None]):
+        maximum = hl.full([tm], float("-inf"), dtype=torch.float32)
+        denominator = hl.zeros([tm], dtype=torch.float32)
+        accumulator = hl.zeros([tm, dim], dtype=torch.float32)
+        query = q[tb.begin, tm, :]
+        bound = limit[tb.begin]
+        for tn in hl.tile(seq):
+            score = hl.dot(query, k[tb.begin, tn, :].T) * scale
+            score = torch.where(tn.index[None, :] < bound, score, float("-inf"))
+            next_max = torch.maximum(maximum, torch.amax(score, dim=-1))
+            probability = torch.exp2(score - next_max[:, None])
+            alpha = torch.exp2(maximum - next_max)
+            denominator = denominator * alpha + probability.sum(-1)
+            accumulator = hl.dot(
+                probability.to(v.dtype),
+                v[tb.begin, tn, :],
+                acc=accumulator * alpha[:, None],
+            )
+            maximum = next_max
+        out[tb.begin, tm, :] = (accumulator / denominator[:, None]).to(q.dtype)
+    return out
+
+
+def basis_attention(q: torch.Tensor, k: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Online softmax over groups of keys ``k[g]``, every group weighting
+    the one value tile ``w``: the weights' dot reads a tile staged once
+    ahead of the loop, and no tile of the loop's ring."""
+    rows, dim = q.size(0), q.size(1)
+    out = torch.empty([rows, dim], dtype=q.dtype, device=q.device)
+    scale = math.log2(math.e) / math.sqrt(dim)
+    for tm in hl.tile(rows):
+        maximum = hl.full([tm], float("-inf"), dtype=torch.float32)
+        denominator = hl.zeros([tm], dtype=torch.float32)
+        accumulator = hl.zeros([tm, dim], dtype=torch.float32)
+        query = q[tm, :]
+        for tg in hl.tile(k.size(0), block_size=1):
+            score = hl.dot(query, k[tg.begin, :, :].T) * scale
+            next_max = torch.maximum(maximum, torch.amax(score, dim=-1))
+            probability = torch.exp2(score - next_max[:, None])
+            alpha = torch.exp2(maximum - next_max)
+            denominator = denominator * alpha + probability.sum(-1)
+            accumulator = hl.dot(
+                probability.to(w.dtype), w[:, :], acc=accumulator * alpha[:, None]
+            )
+            maximum = next_max
+        out[tm, :] = (accumulator / denominator[:, None]).to(q.dtype)
+    return out
+
+
+def limited_attention_reference(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, limit: torch.Tensor
+) -> torch.Tensor:
+    scores = torch.einsum("bmd,bnd->bmn", q.float(), k.float()) / math.sqrt(q.size(2))
+    keys = torch.arange(k.size(1), device=q.device)
+    scores = scores.masked_fill(keys[None, None, :] >= limit[:, None, None], -math.inf)
+    return torch.einsum("bmn,bnd->bmd", scores.softmax(-1), v.float())

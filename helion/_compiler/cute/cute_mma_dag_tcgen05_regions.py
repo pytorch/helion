@@ -88,6 +88,7 @@ from .cute_mma_dag import MMA_DAG_PASS_WARPS_MMA
 from .cute_mma_dag import MMA_DAG_PERSISTENT_KEY
 from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
 from .cute_mma_dag import MMA_DAG_STAGES_KEY
+from .cute_mma_dag import MMA_DAG_STORE_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
 from .cute_mma_dag import ROUTE_CONVERT
 from .cute_mma_dag import ROUTE_DERIVED
@@ -175,6 +176,7 @@ if TYPE_CHECKING:
     from .cute_mma_dag import MmaDagPlan
     from .cute_mma_dag import MmaDagProgram
     from .cute_mma_dag import Operand
+    from .cute_mma_dag import RowLimit
     from .cute_mma_dag_emitter_base import Coords
 
 # The epilogue warps' own barrier (cross-warp vector reductions inside the
@@ -228,7 +230,42 @@ def region_program_reason(program: MmaDagProgram) -> str | None:
         # transposed half tile of se_block dw's A as the fp32 B tiles.  A
         # tile read K-major by another dot takes that layout for both
         # readers: ``tile_mn_major``.)
+        for operand in (dot.a, dot.b):
+            load = operand.load
+            if (
+                load is not None
+                and load.row_map is not None
+                and len(_tma_dims(load)) > TMA_MAX_RANK
+            ):
+                # The other tiles of that many dims take the synchronous
+                # pass, whose lane loads address a row by one stride and
+                # apply no row limit.
+                return (
+                    f"a folded operand tile of more than {TMA_MAX_RANK} tensor-map dims"
+                )
     return None
+
+
+def box_limit(access: Access, limit: RowLimit) -> bool:
+    """Whether the tensor-map boxes of a row-mapped tile apply ``limit``
+    themselves: the tile mask of a part that reads its index through a
+    table (``RowLimit.part``).  Every element of such a part is a box of
+    its own (``mapped_box`` spans no table part) whose rows the limit keeps
+    or drops together, and the box of a dropped element can sit off the
+    tensor, where it lands as zeros (``region_tma_coords``)."""
+    row_map = access.row_map
+    assert row_map is not None
+    return limit.part >= 0 and row_map.parts[limit.part].table is not None
+
+
+def pass_limits(access: Access) -> tuple[RowLimit, ...]:
+    """The row limits of a row-mapped tile that only a pass over the landed
+    tile can apply: all but its ``box_limit``s."""
+    if access.row_map is None:
+        return ()
+    return tuple(
+        limit for limit in access.row_map.limits if not box_limit(access, limit)
+    )
 
 
 def region_lookahead(program: MmaDagProgram) -> tuple[int, int] | None:
@@ -261,6 +298,10 @@ def region_lookahead(program: MmaDagProgram) -> tuple[int, int] | None:
             return None
         if operand.pointwise or load.dtype != operand.dtype:
             return None
+        if load.row_map is not None and load.row_map.limits:
+            # (The twin-slot loop runs no pass: nothing would zero the rows
+            # a limit drops.)
+            return None
     if program.vec_slots or program.reduces or program.scans:
         return None
     if any(store.loop == loop.index for store in program.stores):
@@ -287,6 +328,112 @@ def region_lookahead(program: MmaDagProgram) -> tuple[int, int] | None:
         if carry.init_frag is dot.node or program.resolve(carry.output) is dot.node:
             return None
     return loop.index, dot.slot
+
+
+def region_ahead_loops(program: MmaDagProgram) -> tuple[int, ...]:
+    """The ring loops whose leading dot ``cute_mma_dag_lookahead='on'``
+    issues one iteration ahead, with the previous iteration's last batch
+    (``Tcgen05RegionMmaDagEmitter.emit_ahead_iteration``): top-level
+    innermost ring loops off the streamed and the twin-slot schedules whose
+    body is a fresh dot over loaded tiles -- no accumulator, no operand
+    pass, no row limit -- then one block of epilogue work that alone reads
+    the dot's result, ahead of a later batch (the scores of an online
+    softmax, read into registers before the weights' dot).  The dot of
+    iteration ``i + 1`` then goes out behind the batch of iteration ``i``,
+    under that batch's commit: one commit round trip an iteration instead
+    of two.  Its tiles ride the ring one slot early (slot ``j`` holds them
+    for iteration ``j + 1`` beside the other tiles of iteration ``j``), so
+    the two batches read one slot and its refill follows their commit.
+
+    The loop stores nothing and reads no derived tile input; the dot's
+    result is no carry, no operand and no accumulator, and a derived value
+    sharing its tensor-memory columns stays in the block's registers
+    (``derived_needs_tmem``): the columns belong to the dot issued ahead
+    from the block's end."""
+    found = region_lookahead(program)
+    streamed = streamed_loop_candidates(program)
+    result = []
+    for loop in program.loops:
+        if (
+            loop.parent >= 0
+            or not loop.innermost
+            or loop.index in streamed
+            or (found is not None and found[0] == loop.index)
+            or not program.loop_has_ring(loop.index)
+        ):
+            continue
+        blocks = region_block_steps(program, list(loop.steps))
+        if len(blocks) < 2 or blocks[0][0] or len(blocks[0][1]) != 1:
+            continue
+        if not blocks[-1][1]:
+            continue
+        dot = blocks[0][1][0]
+        if dot.acc is not None or dot.acc_slot is not None or dot.acc_frag is not None:
+            continue
+        loop_dots = [d for d in program.dots if d.loop == loop.index]
+        plain = True
+        for other in loop_dots:
+            for operand in (other.a, other.b):
+                load = operand.load
+                if load is None:
+                    plain = plain and other is not dot
+                    continue
+                if operand.pointwise or load.dtype != operand.dtype or load.windows:
+                    plain = False
+                if pass_limits(load):
+                    # (A limit the boxes apply needs no pass: the tile mask
+                    # of a page loop.)
+                    plain = plain and not program.is_ring(other, operand)
+        if not plain:
+            continue
+        if any(store.loop == loop.index for store in program.stores) or any(
+            step.loop == loop.index and step.loads for step in program.derived
+        ):
+            continue
+        node = dot.node
+        if any(
+            program.resolve(carry.output) is node or carry.init_frag is node
+            for carry in loop.carries
+        ) or any(
+            other.acc_frag is node or other.a.frag is node or other.b.frag is node
+            for other in program.dots
+        ):
+            continue
+        work, batch = blocks[1]
+        readers: list[Step] = [
+            *(d for d in program.derived if node in d.frags),
+            *(s for s in program.stores if s.frag is node),
+            *(r for r in program.reduces if r.frag is node),
+        ]
+        if any(reader not in work for reader in readers):
+            continue
+        shared = [d for d in program.derived if d.slot == dot.slot]
+        if any(
+            derived not in work
+            or any(
+                program.resolve(carry.output) is derived.node
+                or carry.init_frag is derived.node
+                for carry in loop.carries
+            )
+            or any(other.acc_frag is derived.node for other in program.dots)
+            or any(
+                other not in batch
+                for other in program.dots
+                if other.a.frag is derived.node or other.b.frag is derived.node
+            )
+            or any(
+                reader not in work
+                for reader in (
+                    *(d for d in program.derived if derived.node in d.frags),
+                    *(s for s in program.stores if s.frag is derived.node),
+                    *(r for r in program.reduces if r.frag is derived.node),
+                )
+            )
+            for derived in shared
+        ):
+            continue
+        result.append(loop.index)
+    return tuple(result)
 
 
 def region_split_reason(program: MmaDagProgram) -> str | None:
@@ -351,7 +498,9 @@ def tile_key(program: MmaDagProgram, operand: Operand) -> tuple[object, ...]:
         value = program.resolve(cast("Node", value.args[0]))
     if value is not load.node:
         return operand.chain_key
-    # Two loads of one tensor at the same subscripts are one tile.
+    # Two loads of one tensor at the same subscripts are one tile (for a
+    # row-mapped access the row map holds the folded dims' indices: the
+    # page tiles of two loops are tiles of their own).
     return (
         "plain",
         load.fake,
@@ -359,6 +508,7 @@ def tile_key(program: MmaDagProgram, operand: Operand) -> tuple[object, ...]:
         load.strides,
         operand.rows_pos,
         operand.dtype,
+        load.row_map,
     )
 
 
@@ -1260,7 +1410,7 @@ def region_items(
                 store,
             )
         )
-    if program.vec_slots:
+    if region_needs_scratch(program):
         # One vector (at most the TMEM lane count of entries) per epilogue
         # warp; a program a cluster may split adds the exchange buffers of
         # the row sums along the split axis.
@@ -1274,6 +1424,89 @@ def region_items(
             )
         )
     return items
+
+
+def region_live_rows(program: MmaDagProgram) -> Access | None:
+    """The store whose row limits say which fragment rows exist, where the
+    rows past them are dead: nothing the kernel stores depends on them.
+
+    A query tile of a paged-attention batch folds ``q_block`` tokens of one
+    sequence into its rows; the rows of the tokens past the sequence's last
+    load as zero and their outputs are dropped (``RowLimit``).  Every
+    fragment and vector of such a program runs along that one row axis, no
+    dot contracts over it and no reduction crosses it, so a dead row
+    feeds dead rows alone -- and an epilogue warp none of whose rows
+    exists has no work: no tensor-memory read, no softmax, no exchange
+    write (``Tcgen05RegionMmaDagEmitter.epi_header``).  A decode row of a
+    mixed batch is one token of a 16- or 32-token tile: three of its four
+    epilogue warps idle, which is what the other CTA on the SM runs on
+    (64 decodes over 4096 keys at 64-row tiles, B200: 1.63 us an iteration
+    against 1.12 for one decode alone).
+
+    The rows that exist are a prefix of the tile (``RowLimit`` is monotone
+    in the row), so a warp is live iff its first row exists.  None: no
+    such store, or some row may reach a live value."""
+    if not program.slots or not program.stores:
+        return None
+    rows = {rows_axis.index for rows_axis, _cols in program.slots}
+    if len(rows) != 1 or any(
+        rows_axis.index == cols_axis.index for rows_axis, cols_axis in program.slots
+    ):
+        return None
+    (row,) = rows
+    if (
+        any(dot.k.index == row for dot in program.dots)
+        or any(step.frag is None or step.orient != "rows" for step in program.reduces)
+        or program.scans
+        or program.vec_stores
+        or cluster_split_axis(program) is not None
+        or any(
+            slot.axis is None or slot.axis.index != row for slot in program.vec_slots
+        )
+    ):
+        return None
+    limits = None
+    for store in program.stores:
+        row_map = store.access.row_map
+        if (
+            row_map is None
+            or not row_map.limits
+            or row_map.loops
+            or store.loop >= 0
+            or store.swap
+            or (limits is not None and row_map.limits != limits)
+        ):
+            return None
+        limits = row_map.limits
+    return program.stores[0].access
+
+
+def region_needs_scratch(program: MmaDagProgram) -> bool:
+    """Whether the program's vectors may pass through the vector scratch:
+    a column reduction's partials, a reduction of a vector, a cluster's
+    exchange of row sums, or a vector read beside a fragment in another
+    layout than its own (``Tcgen05RegionMmaDagEmitter.frag_vec``).  A
+    program whose every vector runs along the one row axis all its
+    fragments share, fed by row reductions of fragments alone (the running
+    maximum and denominator of an online softmax), keeps each vector in the
+    register of the thread holding its row: it reads no scratch, and its
+    2 KB are what keeps a [128, 64] attention tile's 114688 B of tiles
+    above half an SM's shared memory -- one CTA per SM instead of two."""
+    if not program.vec_slots:
+        return False
+    if cluster_split_axis(program) is not None:
+        return True
+    if any(step.frag is None or step.orient != "rows" for step in program.reduces):
+        return True
+    rows = {rows_axis.index for rows_axis, _cols in program.slots}
+    if len(rows) != 1 or any(
+        rows_axis.index == cols_axis.index for rows_axis, cols_axis in program.slots
+    ):
+        return True
+    (row,) = rows
+    return any(
+        slot.axis is None or slot.axis.index != row for slot in program.vec_slots
+    )
 
 
 def root_segments(program: MmaDagProgram) -> dict[Node, int]:
@@ -1462,7 +1695,17 @@ def region_barrier_bytes(tc: Tcgen05Facts, stages: int, mma_warp: bool = False) 
     loop -- two more under the MMA warp, ``md_ready`` -- one per staged
     region, the commit barrier) and the TMEM slot."""
     streamed = tc.streamed_loops * (2 if mma_warp else 1)
-    return 8 * (stages * (tc.ring_loops + streamed) + tc.staged_regions + 1) + 16
+    # (One more per loop the lookahead may run ahead: its first dot's tiles.)
+    return (
+        8
+        * (
+            stages * (tc.ring_loops + streamed)
+            + tc.staged_regions
+            + len(tc.ahead_loops)
+            + 1
+        )
+        + 16
+    )
 
 
 def region_smem_bytes(
@@ -1519,6 +1762,7 @@ def region_tmem_layout(
     conflicts: set[tuple[int, int]] = set(tc.tmem_conflicts)
     conflicts.update(extra_conflicts)
     conflicts.update((b, a) for a, b in extra_conflicts)
+    lookahead = lookahead and tc.lookahead_slot >= 0
     if lookahead:
         for other in tc.tmem_slots:
             if other != tc.lookahead_slot:
@@ -2020,6 +2264,15 @@ def region_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
             f"{MMA_DAG_PERSISTENT_KEY}: the next tile's ring prologue needs a "
             "static trip count on the root loops"
         )
+    if program.guard is not None or any(
+        loop.step is not None for loop in program.loops
+    ):
+        # A guarded body runs between one CTA's setup and teardown, and a
+        # loop over a runtime range has no trip count to issue ahead with.
+        persistent_reason = (
+            f"{MMA_DAG_PERSISTENT_KEY}: a root guard or a tile loop over a "
+            "runtime range keeps one tile per CTA"
+        )
     return Tcgen05Facts(
         tiles=tuple(tiles),
         exchanges=tuple(exchanges),
@@ -2055,6 +2308,7 @@ def region_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         split_epilogue=region_split_reason(program) is None,
         lookahead_loop=lookahead_loop,
         lookahead_slot=lookahead_slot,
+        ahead_loops=region_ahead_loops(program),
         streamed_loops=len(streamed_loop_candidates(program)),
         streamed=streamed_loop_facts(program),
         tmem_operands=len(tmem_a_candidates(program))
@@ -2181,6 +2435,76 @@ def region_config_reason(
     return None
 
 
+def mapped_box(
+    access: Access, dims: Sequence[int], rows: int, atom_bytes: int
+) -> (
+    tuple[
+        dict[int, int],
+        tuple[tuple[int, int], ...],
+        tuple[tuple[int, int, int], ...],
+        int,
+        int,
+    ]
+    | None
+):
+    """How tensor-map boxes fetch (or store) the ``rows`` rows of a
+    row-mapped tile (``RowMap``; ``dims`` are the tensor dims in TMA order,
+    the contiguous one first): the box extents of the parts one box spans
+    (position in ``dims`` -> extent), those parts as (position, part
+    index), the leading parts as (position, part index, digit divisor), the
+    boxes per slab and the rows of one box.  None: no such boxes.
+
+    Row ``r`` of the tile reads part ``p`` at ``base_p + (r // divisor_p) %
+    extent_p``: the parts are the digits of ``r`` (the last the fastest),
+    and a box holds its dims in the tensor's order, the inner one fastest.
+    So one box spans the trailing parts whose dims nest in that order and
+    whose indices are their own (no table); each index combination of the
+    parts ahead of them -- a page of ``key_cache[page_ids, ...]`` -- lands
+    as a box of its own, ``group_rows`` rows below the previous one.  Those
+    rows must be whole swizzle periods (``SLAB_ALIGNMENT`` bytes of an
+    atom-wide slab), since the tensor core reads the tile as one layout."""
+    row_map = access.row_map
+    assert row_map is not None
+    parts = row_map.parts
+    positions = {dim: position for position, dim in enumerate(dims)}
+    if any(part.position not in positions for part in parts):
+        # (A unit tensor dim behind a part: nothing to step along.)
+        return None
+    divisor = 1
+    for part in reversed(parts):
+        if part.divisor != divisor:
+            return None
+        divisor *= part.extent
+    if divisor != rows:
+        return None
+    covered = 0
+    last = 0
+    for part in reversed(parts):
+        position = positions[part.position]
+        if part.table is not None or position <= last or part.extent > 256:
+            break
+        last = position
+        covered += 1
+    if covered == 0:
+        return None
+    leading, trailing = parts[: len(parts) - covered], parts[len(parts) - covered :]
+    group_rows = 1
+    for part in trailing:
+        group_rows *= part.extent
+    groups = rows // group_rows
+    if groups > 1 and (group_rows * atom_bytes) % SLAB_ALIGNMENT:
+        return None
+    part_box = {positions[part.position]: part.extent for part in trailing}
+    box_parts = tuple(
+        (positions[part.position], parts.index(part)) for part in trailing
+    )
+    group_parts = tuple(
+        (positions[part.position], parts.index(part), part.divisor // group_rows)
+        for part in leading
+    )
+    return part_box, box_parts, group_parts, groups, group_rows
+
+
 def region_persistent_reason(
     facts: CuteMmaDagFacts, *, lookahead: bool = False
 ) -> str | None:
@@ -2232,8 +2556,13 @@ def plan_tcgen05_regions(
         # (``tcgen05_config_reason`` refused the config; fail closed.)
         raise _decline(f"{MMA_DAG_EPILOGUE_KEY}={epilogue!r} has no subject here")
     ahead = lookahead == MMA_DAG_LOOKAHEAD_ON
-    if ahead and (tc.lookahead_loop < 0 or stages < 2):
+    if ahead and ((tc.lookahead_loop < 0 and not tc.ahead_loops) or stages < 2):
         raise _decline(f"{MMA_DAG_LOOKAHEAD_KEY}={lookahead!r} has no subject here")
+    # The knob's other schedule (``region_ahead_loops``): the loops whose
+    # leading dot goes out with the previous iteration's last batch.  The
+    # twin-slot schedule below is the one-dot loop's (``region_lookahead``).
+    ahead_loops = tc.ahead_loops if ahead and tc.lookahead_loop < 0 else ()
+    ahead = ahead and tc.lookahead_loop >= 0
     if persistent:
         # (``region_config_reason`` refused the config; fail closed.)
         reason = region_persistent_reason(facts, lookahead=ahead)
@@ -2315,23 +2644,45 @@ def plan_tcgen05_regions(
         at: int,
     ) -> TmaSpec:
         dims = _tma_dims(access)
-        # The tile's columns are the contiguous tensor dim (innermost in TMA
-        # order), its rows the other tile dim -- by position, since both may
-        # index one axis (``dL[idx, :, :]`` over one rdim).
-        tile_dims = [access.subscript_index(p) for p in access.tile_positions]
-        rows_dim = next(dim for dim in tile_dims if dim != dims[0])
         box = []
         slab_dim = None
         slab_elems = col_count
-        for position, dim in enumerate(dims):
-            if position == 0:
-                slab_elems = min(col_count, atom_bytes // elem_bytes)
-                box.append(slab_elems)
-                slab_dim = position
-            elif dim == rows_dim:
-                box.append(row_count)
-            else:
-                box.append(1)
+        box_parts: tuple[tuple[int, int], ...] = ()
+        group_parts: tuple[tuple[int, int, int], ...] = ()
+        groups, group_rows = 1, 0
+        if access.row_map is not None:
+            # The rows fold several tensor dims (``RowMap``): the box takes
+            # the trailing parts, the leading ones are boxes of their own.
+            mapped = mapped_box(access, dims, row_count, atom_bytes)
+            if mapped is None:
+                raise _decline(
+                    f"the rows of {access.name} have no tensor-map box (a row "
+                    "part out of the tensor's dim order, a table behind the "
+                    "fastest part or a box off the swizzle period)"
+                )
+            part_box, box_parts, group_parts, groups, group_rows = mapped
+            for position in range(len(dims)):
+                if position == 0:
+                    slab_elems = min(col_count, atom_bytes // elem_bytes)
+                    box.append(slab_elems)
+                    slab_dim = position
+                else:
+                    box.append(part_box.get(position, 1))
+        else:
+            # The tile's columns are the contiguous tensor dim (innermost in
+            # TMA order), its rows the other tile dim -- by position, since
+            # both may index one axis (``dL[idx, :, :]`` over one rdim).
+            tile_dims = [access.subscript_index(p) for p in access.tile_positions]
+            rows_dim = next(dim for dim in tile_dims if dim != dims[0])
+            for position, dim in enumerate(dims):
+                if position == 0:
+                    slab_elems = min(col_count, atom_bytes // elem_bytes)
+                    box.append(slab_elems)
+                    slab_dim = position
+                elif dim == rows_dim:
+                    box.append(row_count)
+                else:
+                    box.append(1)
         assert slab_dim is not None
         slabs = col_count // slab_elems
         slab_bytes = row_count * slab_elems * elem_bytes
@@ -2341,9 +2692,19 @@ def plan_tcgen05_regions(
             # The box is one swizzle atom wide, so a 64- and a 128-column
             # tile of one tensor share the map; the slab count is the
             # tile's own (the wider tile loads two atoms, not the first
-            # tile's one: wy_dL at [.., 64, 128] loaded half of dvni).
+            # tile's one: wy_dL at [.., 64, 128] loaded half of dvni).  A
+            # row-mapped access shares the map of another with its box: the
+            # page tiles of two loops at different page counts.
             return dataclasses.replace(
-                shared, access=access, offset=at, slabs=slabs, slab_bytes=slab_bytes
+                shared,
+                access=access,
+                offset=at,
+                slabs=slabs,
+                slab_bytes=slab_bytes,
+                box_parts=box_parts,
+                group_parts=group_parts,
+                groups=groups,
+                group_rows=group_rows,
             )
         spec = TmaSpec(
             index=len(tma),
@@ -2357,6 +2718,10 @@ def plan_tcgen05_regions(
             slabs=slabs,
             slab_bytes=slab_bytes,
             offset=at,
+            box_parts=box_parts,
+            group_parts=group_parts,
+            groups=groups,
+            group_rows=group_rows,
         )
         tma.append(spec)
         shared_maps[key] = spec
@@ -2445,6 +2810,9 @@ def plan_tcgen05_regions(
             load = operand.load
             assert load is not None
             if route != ROUTE_SYNC and len(_tma_dims(load)) > TMA_MAX_RANK:
+                # (Never a folded tile, which the pass could not address:
+                # ``region_program_reason``.)
+                assert load.row_map is None
                 route = ROUTE_SYNC
             if load.windows and route not in (ROUTE_INPLACE, ROUTE_CONVERT):
                 # A windowed tile's box lands the window's whole rows; only
@@ -2686,6 +3054,16 @@ def plan_tcgen05_regions(
             continue
         staged.append(store)
         staging_offsets[store.access.node] = offset
+    for store in program.stores:
+        if store.access.row_map is not None and store not in staged:
+            # The direct store addresses a row by one stride and stores
+            # every row a live warp holds: a folded store needs the staging
+            # tile's drain, which forms each row's address from the map's
+            # parts and drops the rows past its limits.
+            raise _decline(
+                "a folded store goes out through the staging tile "
+                f"({MMA_DAG_STORE_KEY}={MMA_DAG_STORE_STAGED!r}, whole packets)"
+            )
     # Staging tiles whose rows are one swizzle atom hold TMA's layout: one
     # thread stores the whole tile by TMA instead of every thread draining
     # 16-byte packets (wy_dL at s2: 116 global store instructions per CTA
@@ -2763,6 +3141,45 @@ def plan_tcgen05_regions(
                 f"{MMA_DAG_LOOKAHEAD_KEY}: the loop's ring tiles need the direct "
                 "TMA route"
             )
+    if ahead_loops:
+        # The schedule shifts the leading dot's ring tiles one slot ahead
+        # and refills a slot behind the batch that read it: direct tiles
+        # only (no pass over a landed tile), none shared with another dot
+        # of the loop and no aux tile riding the ring.  A loop of this
+        # config that does not qualify keeps the program-order schedule;
+        # with none left the knob has no subject.
+        kept = []
+        for loop_index in ahead_loops:
+            group = ring_tiles.get(loop_index, ())
+            loop_dots = [dot for dot in program.dots if dot.loop == loop_index]
+            lead = loop_dots[0]
+            lead_keys = {
+                tiles[(lead.node, operand.role)].key
+                for operand in (lead.a, lead.b)
+                if (lead.node, operand.role) in tiles
+                and tiles[(lead.node, operand.role)].ring
+            }
+            other_keys = {
+                tiles[(dot.node, operand.role)].key
+                for dot in loop_dots[1:]
+                for operand in (dot.a, dot.b)
+                if (dot.node, operand.role) in tiles
+            }
+            if (
+                ring_tx.get(loop_index)
+                and lead_keys
+                and not lead_keys & other_keys
+                and all(tile.route == ROUTE_DIRECT for tile in group)
+                and not aux_tiles.get(loop_index)
+                and all((lead.node, role) in tiles for role in ("a", "b"))
+            ):
+                kept.append(loop_index)
+        if not kept:
+            raise _decline(
+                f"{MMA_DAG_LOOKAHEAD_KEY}: no loop of this config keeps its ring "
+                "tiles on the direct TMA route"
+            )
+        ahead_loops = tuple(kept)
     # The root aux tiles ride the root group (``md_sfr``).
     root_aux_bytes = sum(
         tile.tma.bytes for tile in aux_tiles.get(-1, ()) if tile.tma is not None
@@ -2810,6 +3227,7 @@ def plan_tcgen05_regions(
         ),
         tmem_operands=tmem_routes,
         mma_warp=mma_warp,
+        ahead_loops=ahead_loops,
     )
 
 
@@ -2968,6 +3386,19 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             for loop in program.loops
             if self.tc.ring_tiles.get(loop.index) or self.tc.aux_tiles.get(loop.index)
         ]
+        # ``cute_mma_dag_lookahead='on'`` over a loop with epilogue work
+        # between its dots (``region_ahead_loops``): the loop's leading dot,
+        # issued with the previous iteration's last batch, and the dot the
+        # block being emitted issues behind its own batch (None: none).
+        self.ahead_loops: dict[int, Dot] = {
+            index: next(dot for dot in program.dots if dot.loop == index)
+            for index in self.tc.ahead_loops
+        }
+        self.ahead_tail: tuple[Dot, str] | None = None
+        # The store whose row limits say which rows exist, where an
+        # epilogue warp without one has no work (``region_live_rows``;
+        # ``md_live`` is the warp's predicate).
+        self.live_rows = region_live_rows(program)
         self.counted = {
             loop.index
             for loop in program.loops
@@ -3384,7 +3815,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         return f"md_s0 + {offset}"
 
     def scratch_base(self) -> str:
-        assert self.tc.scratch_offset >= 0
+        if self.tc.scratch_offset < 0:
+            # (``region_needs_scratch`` laid none out: fail closed.)
+            raise _decline("a vector takes the scratch the layout left out")
         return f"md_s0 + {self.tc.scratch_offset}"
 
     def cluster_exchange_base(self) -> str:
@@ -3934,13 +4367,69 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
     # -- TMA ------------------------------------------------------------------
 
     def region_tma_coords(
-        self, spec: TmaSpec, values: Mapping[int, str], slab: int
+        self,
+        spec: TmaSpec,
+        values: Mapping[int, str],
+        slab: int,
+        group: int = 0,
+        guards: dict[str, str] | None = None,
     ) -> list[str]:
+        """The coordinates of one box of ``spec``.  ``guards`` collects the
+        predicates of the table reads (DSL Boolean -> the register bound to
+        it at this point of the render), so the boxes of one issue share
+        them: a predicate loads its limit, and a page id read behind a
+        predicate of its own waits out two loads in a row."""
         access = spec.access
         coords = []
+        row_map = access.row_map
+        mapped = dict(spec.box_parts)
+        leading = {position: (part, div) for position, part, div in spec.group_parts}
         for position, dim in enumerate(spec.dims):
             subscript = access.subscripts[dim]
-            if subscript.kind == "scalar":
+            if position in mapped or position in leading:
+                # A folded dim of a row-mapped access: the part's first
+                # index (a box part), or the index of this box's group
+                # along it -- read from the part's table where it has one.
+                assert row_map is not None
+                exists = None
+                if position in mapped:
+                    part, digit = row_map.parts[mapped[position]], 0
+                else:
+                    index, divisor = leading[position]
+                    part = row_map.parts[index]
+                    digit = (group // divisor) % part.extent
+                    if part.table is not None and row_map.limits:
+                        # The group's first row (the rows below a limit are
+                        # a prefix of the tile): a page past the sequence's
+                        # last reads no id.
+                        exists = self.row_limits_guard(
+                            access, str(group * spec.group_rows), dict(values)
+                        )
+                pred = None
+                if part.table is not None:
+                    keeps = exists
+                    if self.issuing_next:
+                        # The next tile's predicate: rendered in the
+                        # coordinate, which ``next_tile`` rewrites whole (a
+                        # register bound here would hold this tile's).
+                        guards = None
+                    if keeps is not None and guards is not None:
+                        pred = guards.get(keeps)
+                        if pred is None:
+                            pred = self.bind("md_pg", self.pred_int(keeps))
+                            guards[keeps] = pred
+                    elif keeps is not None:
+                        pred = self.pred_int(keeps)
+                value = self.row_part_index(part, digit, dict(values), pred)
+                if pred is not None and not pass_limits(access):
+                    # No pass clears this tile (its limits are box limits):
+                    # the box of a group none of whose rows exists sits at
+                    # coordinate -1, off the tensor, and lands as zeros.
+                    # (Under a pass the group fetches index 0 and the pass
+                    # clears it: the faster of the two where groups are
+                    # dropped often, the last tile of a boundary loop.)
+                    value = f"{value} - (cutlass.Int32(1) - ({pred}))"
+            elif subscript.kind == "scalar":
                 assert subscript.expr is not None
                 value = self.uniform(subscript.expr, dict(values))
             else:
@@ -3969,6 +4458,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             coords.append(f"cutlass.Int32({value})")
         return coords
 
+    def pass_limits(self, load: Access) -> tuple[RowLimit, ...]:
+        return pass_limits(load)
+
     def emit_tma_group(
         self,
         tiles: Sequence[Tcgen05Tile | AuxTile],
@@ -3980,17 +4472,36 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         """One elected thread: expect ``tx_bytes`` on ``barrier`` and issue
         every box of ``tiles`` at ``base`` + the tile offsets."""
         self.emit(f"{_PRIMS}.mbarrier_arrive_expect_tx({barrier}, {tx_bytes})")
+        self.emit_tma_boxes(tiles, values, barrier, base)
+
+    def emit_tma_boxes(
+        self,
+        tiles: Sequence[Tcgen05Tile | AuxTile],
+        values: Mapping[int, str],
+        barrier: str,
+        base: str,
+    ) -> None:
+        """The issuing thread: every box of ``tiles`` at ``base`` + the tile
+        offsets, on ``barrier`` (which expects their bytes already)."""
+        # (The predicates of the boxes' table reads are bound here, ahead of
+        # the boxes, and shared by them.)
+        guards: dict[str, str] = {}
         for tile in tiles:
             spec = tile.tma or tile.raw_tma
             if spec is None:
                 continue
+            group_bytes = spec.slab_bytes // spec.groups
             for slab in range(spec.slabs):
-                dst = f"md_smem + ({base} + {spec.offset + slab * spec.slab_bytes})"
-                coords = ", ".join(self.region_tma_coords(spec, values, slab))
-                self.emit(
-                    f"{_PRIMS}.cp_async_bulk_tensor_shared_cta_global({dst}, "
-                    f"{spec.param}.get_ptr(), [{coords}], {barrier})"
-                )
+                for group in range(spec.groups):
+                    at = spec.offset + slab * spec.slab_bytes + group * group_bytes
+                    dst = f"md_smem + ({base} + {at})"
+                    coords = ", ".join(
+                        self.region_tma_coords(spec, values, slab, group, guards)
+                    )
+                    self.emit(
+                        f"{_PRIMS}.cp_async_bulk_tensor_shared_cta_global({dst}, "
+                        f"{spec.param}.get_ptr(), [{coords}], {barrier})"
+                    )
 
     def emit_ring_issue(self, loop: int, values: Mapping[int, str], count: str) -> None:
         """The ring tiles of iteration ``count`` (the running count) of loop
@@ -4131,15 +4642,34 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 for carry in loop.carries
             ):
                 return True
-        for dot in program.dots:
-            if dot.acc_frag is node or any(
-                operand.frag is node for operand in (dot.a, dot.b)
-            ):
-                return True
         home: list[Step] | None = None
-        for work, _dots in self.current_blocks:
+        batch: Sequence[Dot] = ()
+        for work, dots in self.current_blocks:
             if step in work:
-                home = work
+                home, batch = work, dots
+        # A value that takes over the slot of a fragment it reads (the
+        # softmax weights' exponent, computed from the scores in place)
+        # leaves tensor memory holding the input: nothing reads those
+        # columns again unless a reader below does.
+        in_place = any(program.frag_slots[frag] == step.slot for frag in step.frags)
+        for dot in program.dots:
+            if dot.acc_frag is node:
+                return True
+            for operand in (dot.a, dot.b):
+                if operand.frag is not node:
+                    continue
+                # Such a value read as an operand of this block's batch
+                # through an exchange tile is written there from the
+                # block's registers (``emit_blocks``), as the block's
+                # stores and reductions read them: a tcgen05.st and its
+                # wait per iteration of an attention loop otherwise.
+                if not (
+                    in_place
+                    and dot in batch
+                    and (dot.node, operand.role) not in self.tc.tmem_operands
+                    and self.tc.tile(dot, operand).route == ROUTE_EXCHANGE
+                ):
+                    return True
         readers: list[Step] = [
             *(d for d in program.derived if node in d.frags),
             *(s for s in program.stores if s.frag is node),
@@ -4217,7 +4747,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 self.emit_tma_store_wait(read=True)
                 self.emit(self.sync)
             if first_snapshots or work or exchanges or preps:
-                with self.block("if md_epi:"):
+                with self.block(self.epi_header()):
                     self.slot_regs = {}
                     loaded: set[int] = set(self.resident)
                     for store in first_snapshots:
@@ -4312,6 +4842,23 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                         dot, self.stage_expr(dot.loop), accumulate=dot.acc is not None
                     )
                     self.defined.add(dot.node)
+                if self.ahead_tail is not None and index == len(blocks) - 1:
+                    # The loop's leading dot of the next iteration, under
+                    # this batch's commit (``emit_ahead_iteration``): its
+                    # tiles sit in this iteration's slot, and every thread
+                    # is done with the columns it overwrites.
+                    lead, more = self.ahead_tail
+                    if lead.loop not in self.ring_waited and tc.ring_tx.get(lead.loop):
+                        # (No dot of this batch read a ring tile: nothing
+                        # waited for the slot the leading dot reads.)
+                        self.emit(
+                            f"{_RT}.mbar_wait(md_full{lead.loop} + md_st{lead.loop}, md_rd{lead.loop})"
+                        )
+                        self.ring_waited.add(lead.loop)
+                    with self.nest(f"if {more}:"):
+                        self.emit_dot_mmas(
+                            lead, self.stage_expr(lead.loop), accumulate=False
+                        )
                 if not self.streaming_fast:
                     # A plain streamed K loop stages no store (its drains
                     # are empty by construction): the group wait would
@@ -4584,16 +5131,31 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         the store thread issues the TMA stores as one bulk group, every
         thread drains the other tiles' packets."""
         tma = self.tma_stores([store for store, _parity, _values in self.drains])
+        # A row-mapped store under row limits (``RowLimit``: the rows of a
+        # query tile past the sequence's last token) goes out by TMA only
+        # where every row of the tile exists -- one uniform test -- since a
+        # box stores whole tiles; the other tiles drain as packets, each
+        # under its row's test.
+        whole: dict[Node, str] = {}
+        for store, _parity, values in self.drains:
+            access = store.access
+            if store in tma and access.row_map is not None and access.row_map.limits:
+                rows = self.slot(self.program.frag_slots[store.frag]).rows
+                guard = self.row_limits_guard(access, str(rows - 1), dict(values))
+                assert guard is not None
+                whole[access.node] = self.bind("md_whole", guard)
         for store, parity, values in self.drains:
-            if store in tma:
+            if store in tma and store.access.node not in whole:
                 continue
-            self.emit_stage_out(
-                store,
-                parity,
-                cast("str", values),
-                "md_tidx",
-                self.plan.threads,
-            )
+            partial = whole.get(store.access.node)
+            with self.nest(f"if not {partial}:") if partial else _NoNest():
+                self.emit_stage_out(
+                    store,
+                    parity,
+                    cast("str", values),
+                    "md_tidx",
+                    self.plan.threads,
+                )
         if tma:
             with self.nest(f"if md_tidx == {TMA_STORE_THREAD}:"):
                 for store, parity, values in self.drains:
@@ -4601,19 +5163,27 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                         continue
                     spec = self.tc.store_tma[store.access.node]
                     base = self.staging_base(store, parity).replace("md_s0 + ", "", 1)
-                    for slab in range(spec.slabs):
-                        coords = ", ".join(
-                            self.region_tma_coords(
-                                spec, cast("dict[int, str]", values), slab
-                            )
-                        )
-                        slab_base = (
-                            f"{base} + {slab * spec.slab_bytes}" if slab else base
-                        )
-                        self.emit(
-                            f"{_PRIMS}.cp_async_bulk_tensor_global_shared_cta({spec.param}.get_ptr(), "
-                            f"md_smem + ({slab_base}), [{coords}])"
-                        )
+                    full = whole.get(store.access.node)
+                    with self.nest(f"if {full}:") if full else _NoNest():
+                        # (One box a slab and, for a folded store whose
+                        # dims do not nest in the tensor's order, a group.)
+                        group_bytes = spec.slab_bytes // spec.groups
+                        for slab in range(spec.slabs):
+                            for group in range(spec.groups):
+                                coords = ", ".join(
+                                    self.region_tma_coords(
+                                        spec,
+                                        cast("dict[int, str]", values),
+                                        slab,
+                                        group,
+                                    )
+                                )
+                                at = slab * spec.slab_bytes + group * group_bytes
+                                box = f"{base} + {at}" if at else base
+                                self.emit(
+                                    f"{_PRIMS}.cp_async_bulk_tensor_global_shared_cta({spec.param}.get_ptr(), "
+                                    f"md_smem + ({box}), [{coords}])"
+                                )
                 self.emit(f"{_PRIMS}.cp_async_bulk_commit_group()")
             self.tma_issued = True
         self.drains = []
@@ -4964,7 +5534,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             carry.init_frag is not None for carry in carries
         ):
             self.wait_latest()
-        with self.block("if md_epi:"):
+        with self.block(self.epi_header()):
             self.slot_regs = {}
             loaded: set[int] = set(self.resident)
             # Every seed is read before any carry is written: a seed may
@@ -5089,7 +5659,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             != carry.slot
         ]
         if vector_copies:
-            with self.block("if md_epi:"):
+            with self.block(self.epi_header()):
                 values = [
                     self.bind("md_vnext", self.vreg(source))
                     for _target, source in vector_copies
@@ -5112,7 +5682,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         if not copies:
             return
         self.wait_latest()
-        with self.block("if md_epi:"):
+        with self.block(self.epi_header()):
             self.slot_regs = {}
             loaded: set[int] = set(self.resident)
             for source, target in copies:
@@ -5205,6 +5775,10 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 self.nest("if md_tn == 0:") if ahead_issued else _NoNest(),
             ):
                 for ahead in range(max(tc.stages - 1, 1)):
+                    if index in self.ahead_loops:
+                        if ahead == 0:
+                            self.emit_ahead_prologue(index, begin, end, trip)
+                        continue
                     value = f"({begin} + {ahead})" if ahead else begin
                     values = {**self.values, index: value}
                     count = (
@@ -5242,12 +5816,16 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # staged tiles, staging and exchange tiles): they convert here, with
         # the prologue in flight.
         self.settle_keys({tile.key for tile in self.pending_root_raw()}, region)
+        if index in self.ahead_loops:
+            self.emit_ahead_first_dot(loop, begin, end, trip)
         if index in self.ws_loops:
             self.emit_ws_loop(loop, begin, end, var)
         else:
             with self.nest(f"for {var} in cutlass.range({begin}, {end}):"):
                 self.values[index] = var
-                if loop.innermost:
+                if index in self.ahead_loops:
+                    self.emit_ahead_iteration(loop, end)
+                elif loop.innermost:
                     self.emit_ring_iteration(loop, begin, end, trip)
                 else:
                     self.emit_outer_iteration(loop)
@@ -5304,6 +5882,187 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # The dependents may launch (their pre-wait prologue overlaps
             # this kernel's epilogue; their wait still covers every write).
             self.emit("cute.arch.griddepcontrol_launch_dependents()")
+
+    # -- the leading dot one iteration ahead ------------------------------------
+    #
+    # ``cute_mma_dag_lookahead='on'`` over a loop of ``region_ahead_loops``
+    # (the scores' dot of an online softmax): program order waits for two
+    # commits an iteration, the leading dot's ahead of the epilogue work and
+    # the last batch's behind it.  Here the leading dot of iteration ``i + 1``
+    # is issued behind the last batch of iteration ``i`` and both complete
+    # under one commit, which the next iteration waits for at its top:
+    #
+    #     ring slot j: the leading dot's tiles of iteration j + 1 and the
+    #         other ring tiles of iteration j (the two batches issued in
+    #         iteration j read one slot)
+    #     prologue: the leading dot's tiles of the first iteration into the
+    #         ring's last slot (``md_pre{L}``; the slot's first refill follows
+    #         the dot), the slots of the first ``stages - 1`` iterations;
+    #         the first leading dot and its commit
+    #     iteration i: wait the commit; the epilogue work; barrier; the
+    #         batches, then the leading dot of i + 1; commit; refill the slot
+    #         iteration i - 1 read with the tiles of slot i + stages - 1 --
+    #         warp 0 issues them (and reads the page ids a row-mapped tile
+    #         takes its boxes' coordinates from) while every thread waits
+    #         for the commit, off the epilogue's path
+
+    def pre_name(self, loop: int) -> str:
+        return f"md_pre{loop}"
+
+    def ahead_tiles(
+        self, index: int
+    ) -> tuple[list[Tcgen05Tile], list[Tcgen05Tile | AuxTile]]:
+        """The ring tiles of ahead loop ``index`` its leading dot reads
+        (they ride one slot early) and the others."""
+        tc = self.tc
+        lead = self.ahead_loops[index]
+        early = [
+            tile
+            for tile in (tc.tile(lead, operand) for operand in (lead.a, lead.b))
+            if tile.ring
+        ]
+        keys = {tile.key for tile in early}
+        rest: list[Tcgen05Tile | AuxTile] = [
+            tile for tile in tc.ring_tiles.get(index, ()) if tile.key not in keys
+        ]
+        return early, rest
+
+    @staticmethod
+    def tiles_tx(tiles: Sequence[Tcgen05Tile | AuxTile]) -> int:
+        return sum(
+            (tile.tma or tile.raw_tma).bytes  # type: ignore[union-attr]
+            for tile in tiles
+            if tile.tma or tile.raw_tma
+        )
+
+    def emit_ahead_slot(self, index: int, value: str, count: str, end: str) -> None:
+        """The issuing thread: ring slot ``count % stages`` of ahead loop
+        ``index`` for the iteration whose loop value is ``value`` -- its own
+        tiles and, where it is not the last, the leading dot's tiles of the
+        next iteration."""
+        tc = self.tc
+        early, rest = self.ahead_tiles(index)
+        stage = f"({count}) % {tc.stages}"
+        barrier = f"md_full{index} + ({stage})"
+        base = f"{tc.ring_offsets[index]} + ({stage}) * {tc.ring_bytes[index]}"
+        following = f"({value} + 1)"
+        more = f"{following} < {end}"
+        self.emit(
+            f"{_PRIMS}.mbarrier_arrive_expect_tx({barrier}, cutlass.Int32("
+            f"{self.tiles_tx(rest)}) + (cutlass.Int32({self.tiles_tx(early)}) "
+            f"if {more} else cutlass.Int32(0)))"
+        )
+        self.emit_tma_boxes(rest, {**self.values, index: value}, barrier, base)
+        with self.nest(f"if {more}:"):
+            self.emit_tma_boxes(early, {**self.values, index: following}, barrier, base)
+
+    def emit_ahead_prologue(
+        self, index: int, begin: str, end: str, trip: int | None
+    ) -> None:
+        """The issuing thread, ahead of the loop: the first leading dot's
+        tiles into the ring's last slot (free until that slot's first
+        refill, which follows the dot) and the first ``stages - 1`` slots."""
+        tc = self.tc
+        if trip is not None and trip <= 0:
+            return
+        count = self.counter(index)
+        early, _rest = self.ahead_tiles(index)
+        with self.nest(f"if {begin} < {end}:") if trip is None else _NoNest():
+            stage = f"({count} + {tc.stages - 1}) % {tc.stages}"
+            self.emit(
+                f"{_PRIMS}.mbarrier_arrive_expect_tx({self.pre_name(index)}, "
+                f"{self.tiles_tx(early)})"
+            )
+            self.emit_tma_boxes(
+                early,
+                {**self.values, index: begin},
+                self.pre_name(index),
+                f"{tc.ring_offsets[index]} + ({stage}) * {tc.ring_bytes[index]}",
+            )
+            for ahead in range(tc.stages - 1):
+                value = f"({begin} + {ahead})" if ahead else begin
+                slot = f"{count} + {ahead}" if ahead else count
+                if ahead == 0:
+                    self.emit_ahead_slot(index, value, slot, end)
+                else:
+                    with self.nest(f"if {value} < {end}:"):
+                        self.emit_ahead_slot(index, value, slot, end)
+
+    def emit_ahead_first_dot(
+        self, loop: Loop, begin: str, end: str, trip: int | None
+    ) -> None:
+        """The first iteration's leading dot, ahead of the loop, with a
+        commit of its own (the first iteration waits for it)."""
+        tc = self.tc
+        index = loop.index
+        if trip is not None and trip <= 0:
+            return
+        lead = self.ahead_loops[index]
+        self.wait_latest()
+        self.emit(f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.BEFORE_THREAD_SYNC)")
+        self.emit(self.sync)
+        with self.nest(f"if {begin} < {end}:") if trip is None else _NoNest():
+            with self.nest("if md_warp == 0:"):
+                self.emit(
+                    f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
+                )
+                self.emit(f"{_RT}.mbar_wait({self.pre_name(index)}, 0)")
+                self.emit_dot_mmas(
+                    lead,
+                    f"(({self.counter(index)} + {tc.stages - 1}) % {tc.stages})",
+                    accumulate=False,
+                )
+                self.emit_commit()
+            self.emit("md_cn = md_cn + 1")
+        self.waited = False
+        self.pending_batch_dots.append(lead)
+
+    def emit_ahead_iteration(self, loop: Loop, end: str) -> None:
+        """One iteration of an ahead loop: the blocks behind the leading dot
+        (issued already), the next iteration's leading dot under the last
+        batch's commit, then the refill."""
+        tc = self.tc
+        index = loop.index
+        var = self.loop_index_var(index)
+        lead = self.ahead_loops[index]
+        self.enter_iteration(loop)
+        self.ring_waited = set()
+        self.derived_words = {}
+        # The back edge carries the previous iteration's commit (the first
+        # iteration: the first leading dot's).
+        self.waited = False
+        blocks = self.region_blocks(loop.steps)
+        if not blocks or blocks[0][0] or blocks[0][1] != [lead] or not blocks[-1][1]:
+            # (``region_ahead_loops`` admitted the loop on this partition.)
+            raise _decline(
+                f"{MMA_DAG_LOOKAHEAD_KEY}: loop {index} does not start with its "
+                "leading dot alone"
+            )
+        self.defined.add(lead.node)
+        rest = blocks[1:]
+        self.settle_tiles([dot for _work, dots in rest for dot in dots], index)
+        self.ahead_tail = (lead, f"{var} + 1 < {end}")
+        try:
+            self.emit_blocks(rest, loop)
+        finally:
+            self.ahead_tail = None
+        if self.drains:
+            self.emit(self.sync)
+            self.flush_drains()
+        self.emit_carry_copies(loop)
+        # The slot the previous iteration's batches read (done: this
+        # iteration waited for their commit) takes the tiles ``stages - 1``
+        # iterations on.  Warp 0 issues them while every thread waits for
+        # this iteration's commit.
+        ahead = tc.stages - 1
+        with (
+            self.nest("if md_warp == 0:"),
+            self.nest(f"if {_PRIMS}.elect_sync():"),
+            self.nest(f"if {var} + {ahead} < {end}:"),
+        ):
+            self.emit_ahead_slot(
+                index, f"({var} + {ahead})", f"{self.counter(index)} + {ahead}", end
+            )
 
     def last_root_loop(self, loop: Loop) -> bool:
         """Whether ``loop`` is the last top-level loop of the program."""
@@ -5452,9 +6211,11 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         next tile's program id and coordinates): some root-issued TMA
         (a root ring loop's ring or the root group) whose coordinates the
         next tile's are known ahead -- no window offsets or other scalars
-        loaded per tile -- over the generic persistent_interleaved program
-        ids.  Otherwise the tile loop runs with every tile issuing its own
-        loads (the setup is still paid once per CTA)."""
+        loaded or computed per tile (the registers of the index recipes and
+        the scalar reductions hold this tile's values) -- over the generic
+        persistent_interleaved program ids.  Otherwise the tile loop runs
+        with every tile issuing its own loads (the setup is still paid once
+        per CTA)."""
         tc, program = self.tc, self.program
         root_rings = [
             loop.index
@@ -5468,6 +6229,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         if (
             program.scalar_loads
             or program.index_loads
+            or program.index_values
             or any(access.windows for spec in tc.tma for access in (spec.access,))
         ):
             return False
@@ -5933,10 +6695,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 self.emit_passes(
                     tiles, f"md_st{index}", wait, "md_tidx", self.plan.threads
                 )
-                if any(
-                    tile.route in (ROUTE_INPLACE, ROUTE_CONVERT, ROUTE_DERIVED)
-                    for tile in tiles
-                ):
+                if any(self.rewrites(tile) for tile in tiles):
                     self.ring_waited.add(index)
         self.emit_segment(loop.steps, loop)
         if self.drains:
@@ -6026,7 +6785,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.emit_tma_store_wait(read=True)
             self.emit(self.sync)
         self.wait_latest()
-        with self.block("if md_epi:"):
+        with self.block(self.epi_header()):
             self.slot_regs = {}
             loaded: set[int] = set(self.resident)
             for tile in tiles:
@@ -6044,6 +6803,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
 
     def emit_region(self, steps: Sequence[Step], region: int) -> None:
         loop = self.program.loops[region] if region >= 0 else None
+        self.emit_trip_guards(steps)
         segment: list[Step] = []
         for step in steps:
             if isinstance(step, Loop):
@@ -6162,6 +6922,12 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 f"{self.sf_name(region)} = cute.arch.alloc_smem(cutlass.Int64, 1, alignment=8)"
             )
             barriers.append(self.sf_name(region))
+        for loop in sorted(self.ahead_loops):
+            # The tiles of the loop's first leading dot (``emit_ahead_prologue``).
+            self.emit(
+                f"{self.pre_name(loop)} = cute.arch.alloc_smem(cutlass.Int64, 1, alignment=8)"
+            )
+            barriers.append(self.pre_name(loop))
         self.emit("md_tslot = cute.arch.alloc_smem(cutlass.Int32, 1, alignment=4)")
         cluster_reduces = self.cluster_reduces
         if cluster_reduces:
@@ -6268,37 +7034,18 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         for slot in range(len(program.vec_slots)):
             self.emit(f"{self.vreg(slot)} = cutlass.Float32(0.0)")
         self.define_iteration_bases(-1)
-        if tc.tma:
-            # Under a cross-tile prefetch only the CTA's first tile issues
-            # its own root group: its predecessor issued every later tile's
-            # (``emit_next_tile_root_group``).
-            with (
-                self.nest("if md_warp == 0:"),
-                self.nest(f"if {_PRIMS}.elect_sync():"),
-                self.nest("if md_tn == 0:") if self.cross_tile else _NoNest(),
-            ):
-                for spec in tc.tma:
-                    self.emit(f"{_PRIMS}.prefetch_tensormap({spec.param}.get_ptr())")
-                if tc.staged_tx.get(-1) and self.root_group_after_loop is None:
-                    self.emit_tma_group(
-                        [
-                            *tc.staged_tiles.get(-1, ()),
-                            *(
-                                tile
-                                for tile in tc.aux_tiles.get(-1, ())
-                                if tile.tma is not None
-                            ),
-                        ],
-                        {},
-                        self.sf_name(-1),
-                        tc.staged_tx[-1],
-                        "0",
-                    )
-        self.emit(self.sync)
-        self.emit_region(program.body, -1)
-        if self.drains:
-            self.emit(self.sync)
-            self.flush_drains()
+        # A root guard (``MmaDagProgram.guard``: a uniform predicate around
+        # the whole body) holds the CTA's work -- its loads, batches and
+        # stores -- between the setup above and the teardown below, which
+        # every CTA runs: no commit is outstanding and no TMA store issued
+        # where the predicate is false, so the waits there return at once.
+        self.define_live_rows()
+        guard = None
+        if program.guard is not None:
+            assert not persistent
+            guard = self.bind("md_guard", self.evaluator.evaluate(program.guard, ()))
+        with self.nest(f"if {guard}:") if guard else _NoNest():
+            self.emit_root(tc, program)
         if persistent:
             # The tile's end: every commit is waited and every thread's
             # tensor-memory reads are fenced and published, so the next
@@ -6340,6 +7087,60 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             )
         assert plan.threads == 32 * tc.warps
         return "\n".join(self.lines) + "\n"
+
+    def epi_header(self) -> str:
+        """The header of a block of per-row epilogue work: the epilogue
+        warps, less those none of whose rows exists (``region_live_rows``)."""
+        return "if md_epi and md_live:" if self.live_rows is not None else "if md_epi:"
+
+    def define_live_rows(self) -> None:
+        """``md_live``: whether this warp's first row exists (the rows that
+        do are a prefix of the tile)."""
+        access = self.live_rows
+        if access is None:
+            return
+        rows = self.slot(0).rows
+        first = (
+            f"(md_warp % {TCGEN05_EPILOGUE_WARPS}) * {rows // TCGEN05_EPILOGUE_WARPS}"
+        )
+        guard = self.row_limits_guard(access, first, {})
+        assert guard is not None
+        self.emit(f"md_live = {guard}")
+
+    def emit_root(self, tc: Tcgen05Plan, program: MmaDagProgram) -> None:
+        """The CTA's work: the root TMA group, the program's body and its
+        staged stores' drain."""
+        if tc.tma:
+            # Under a cross-tile prefetch only the CTA's first tile issues
+            # its own root group: its predecessor issued every later tile's
+            # (``emit_next_tile_root_group``).
+            with (
+                self.nest("if md_warp == 0:"),
+                self.nest(f"if {_PRIMS}.elect_sync():"),
+                self.nest("if md_tn == 0:") if self.cross_tile else _NoNest(),
+            ):
+                for spec in tc.tma:
+                    self.emit(f"{_PRIMS}.prefetch_tensormap({spec.param}.get_ptr())")
+                if tc.staged_tx.get(-1) and self.root_group_after_loop is None:
+                    self.emit_tma_group(
+                        [
+                            *tc.staged_tiles.get(-1, ()),
+                            *(
+                                tile
+                                for tile in tc.aux_tiles.get(-1, ())
+                                if tile.tma is not None
+                            ),
+                        ],
+                        {},
+                        self.sf_name(-1),
+                        tc.staged_tx[-1],
+                        "0",
+                    )
+        self.emit(self.sync)
+        self.emit_region(program.body, -1)
+        if self.drains:
+            self.emit(self.sync)
+            self.flush_drains()
 
     def emit_instr_descs(self) -> None:
         """The tcgen05 instruction descriptor of every dot (each at its own

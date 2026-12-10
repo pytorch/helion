@@ -2,21 +2,26 @@
 
 The example folds query tokens and heads into the rows of its tiles, gathers
 key / value pages through a block table and runs two tile loops over runtime
-ranges under a root ``if``: the MMA dataflow owner lowers it as written.
+ranges under a root ``if``: the MMA dataflow owner lowers it in the warp
+mode at any tile and in the tensor-memory mode at 64 or 128 fragment rows.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import re
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
 from helion._compiler.cute import cute_mma_dag as dag
+from helion._compiler.cute import cute_mma_dag_tcgen05_regions as regions
 from helion._compiler.cute.autotune.heuristics.cute_mma_dag import CuteMmaDagHeuristic
+from helion._compiler.cute.cute_mma_dag_tcgen05 import _tma_dims
 from helion._testing import EXAMPLES_DIR
 from helion._testing import import_path
 from helion._testing.cute_codegen import cpu_bind
@@ -84,22 +89,46 @@ def _program(bound: BoundKernel[object], blocks: list[int]) -> dag.MmaDagProgram
 
 # The page-id load of the boundary loop, as the example writes it.
 _PAGE_IDS = "[block_table_offset + tile_p.begin + hl.arange(num_pages_at_once)],"
+# The example's store, and one whose token rows are read from a table.
+_STORE = """\
+            hl.store(
+                out,
+                [q_idx, tile_h.index, hl.arange(head_dim)],
+                acc.view([q_block_size, num_queries_per_kv, head_dim]),
+                extra_mask=q_mask,
+            )
+"""
+_TABLE_STORE = """\
+            rows = hl.load(
+                block_tables_flat,
+                [query_start + q_block_offset + hl.arange(q_block_size)],
+            )
+            rows = rows.view([q_block_size]).to(torch.int64)
+            hl.store(
+                out,
+                [rows, tile_h.index, hl.arange(head_dim)],
+                acc.view([q_block_size, num_queries_per_kv, head_dim]),
+            )
+"""
 
 
 def test_owner_facts() -> None:
     spec = _bound().config_spec
     facts = spec.cute_mma_dag_facts
     assert facts is not None and facts.owner_only
-    # The owner leads the domain (the ordinary lowering refuses the folded
-    # rows and is last).
+    # The warp mode leads the domain (it runs every tile); the ordinary
+    # lowering refuses the folded rows and is last.
     assert spec.cute_mma_dag is not None
-    assert spec.cute_mma_dag.choices[0] == "warp"
-    assert spec.cute_mma_dag.choices[-1] == "off"
+    assert spec.cute_mma_dag.choices == ("warp", "tcgen05", "off")
     # q_block, the boundary loop's pages and the full loop's pages size the
     # fragments: rows of 4 * q_block, columns of 16 * pages.
     assert sorted(
         axis.configured[1] for axis in facts.axes if axis.configured is not None
     ) == [1, 4, 16, 16]
+    assert facts.tcgen05 is not None and facts.tcgen05.regions
+    # The full-pages loop takes the lookahead schedule; the boundary loop,
+    # whose page tiles a row limit zeroes, keeps program order.
+    assert facts.tcgen05.ahead_loops == (0,)
 
 
 def test_program_forms() -> None:
@@ -113,9 +142,14 @@ def test_program_forms() -> None:
             ].from_config(config),
         )
         assert program is not None
-        assert program.guard is not None
+        assert program.guard is not None and program.region_forms
         assert len(program.scalar_reductions) == 1
         assert [loop.step is not None for loop in program.loops] == [True, True]
+        # One row axis under every fragment and both softmax vectors: no
+        # vector takes the scratch, and a warp without a live row idles.
+        assert not regions.region_needs_scratch(program)
+        live = regions.region_live_rows(program)
+        assert live is not None and live.name == "out"
         loads = {
             (dot.loop, operand.load.name): operand.load
             for dot in program.dots
@@ -124,82 +158,132 @@ def test_program_forms() -> None:
         }
         query, keys = loads[(0, "q")], loads[(1, "key_cache")]
         # The query tile: tokens (four rows each), then the head within the
-        # group, under the sequence's last token.  The page tile: pages
-        # through the block table, then the key within the page, under the
-        # sequence length (the boundary loop's zero fill).
+        # group -- one rank-3 box.  The page tile: one box a page.
         assert query.row_map is not None and keys.row_map is not None
         assert [(part.divisor, part.extent) for part in query.row_map.parts] == [
             (4, 32),
             (1, 4),
         ]
-        assert len(query.row_map.limits) == 1
-        assert [(part.divisor, part.extent) for part in keys.row_map.parts] == [
-            (16, 4),
-            (1, 16),
-        ]
-        assert keys.row_map.parts[0].table is not None
-        assert keys.row_map.parts[0].table.name == "block_tables_flat"
-        # ... and under the boundary loop's tile mask (the pages at or past
-        # the range's end): a limit over the keys, one over the pages.
-        assert [limit.divisor for limit in keys.row_map.limits] == [1, 16]
-        # The full-pages loop's tiles take no limit: it runs whole trips.
-        assert loads[(0, "key_cache")].row_map is not None
-        assert not loads[(0, "key_cache")].row_map.limits
-        assert [loop.whole_trips for loop in program.loops] == [True, False]
-        (store,) = program.stores
-        assert store.access.row_map is not None
-        assert store.access.row_map.limits == query.row_map.limits
-
-
-@pytest.mark.parametrize("blocks", [[32, 4, 4], [1, 4, 4], [4, 2, 2]])
-def test_tile_only_config_runs_on_the_owner(blocks: list[int]) -> None:
-    # The example lists configs written for another backend: tiles alone.
-    # They take the owner with warps and stages that run the tile.
-    config = _normalized(block_sizes=blocks)
-    assert config["cute_mma_dag"] == "warp"
-    facts = _bound().config_spec.cute_mma_dag_facts
-    assert facts is not None
-    sizes = dict(zip(sorted(facts.configured_blocks), blocks, strict=True))
-    assert (
-        dag.mma_dag_config_reason(
-            facts, sizes, config["cute_mma_dag_warps"], config["cute_mma_dag_stages"]
+        assert regions.mapped_box(query, _tma_dims(query), 128, 128) == (
+            {1: 4, 2: 32},
+            ((2, 0), (1, 1)),
+            (),
+            1,
+            128,
         )
-        is None
+        assert keys.row_map.parts[0].table is not None
+        # The zero fill past the sequence's length and the loop's tile mask.
+        assert len(keys.row_map.limits) == 2
+        assert all(loop.step is not None for loop in program.loops)
+        assert regions.mapped_box(keys, _tma_dims(keys), 64, 128) == (
+            {2: 16},
+            ((2, 1),),
+            ((3, 0, 1),),
+            4,
+            16,
+        )
+        # Rows off the swizzle period of an atom-wide slab have no box.
+        assert regions.mapped_box(keys, _tma_dims(keys), 64, 32) is None
+
+
+@pytest.mark.parametrize(
+    ("blocks", "mode"),
+    [
+        ([32, 4, 4], "tcgen05"),
+        ([16, 2, 2], "tcgen05"),
+        ([1, 4, 4], "warp"),
+        ([4, 2, 2], "warp"),
+    ],
+)
+def test_tile_only_config_takes_the_mode_that_runs_it(
+    blocks: list[int], mode: str
+) -> None:
+    # The example lists configs written for another backend: tiles alone.
+    config = _normalized(block_sizes=blocks)
+    assert config["cute_mma_dag"] == mode
+    if mode == "tcgen05":
+        assert config["cute_mma_dag_warps"] == 4
+        assert config["cute_mma_dag_stages"] == 2
+        assert config["cute_mma_dag_lookahead"] == "on"
+    # A named mode is kept.
+    assert (
+        _normalized(block_sizes=blocks, cute_mma_dag="warp")["cute_mma_dag"] == "warp"
     )
 
 
-def test_seeds_run_on_the_owner() -> None:
+def test_seeds_lead_with_tensor_memory() -> None:
     bound = _bound()
     with cpu_target(), bound.env:
         seeds = CuteMmaDagHeuristic.get_seed_configs(
             bound.env, bound.host_function.device_ir
         )
     assert seeds
-    assert all(seed.config["cute_mma_dag"] != "off" for seed in seeds)
+    first = dict(seeds[0])
+    assert first["block_sizes"] == [32, 4, 4]
+    assert first["cute_mma_dag"] == "tcgen05"
+    assert first["cute_mma_dag_lookahead"] == "on"
+    tensor_tiles = [
+        tuple(seed.config["block_sizes"])
+        for seed in seeds
+        if seed.config["cute_mma_dag"] == "tcgen05"
+    ]
+    # Both row counts lead the tensor-memory seeds (a prefill batch wants
+    # 128 rows, a decode-heavy one 64), and the warp ladder follows.
+    assert tensor_tiles[0] == (32, 4, 4) and (16, 4, 4) in tensor_tiles
     assert any(seed.config["cute_mma_dag"] == "warp" for seed in seeds)
 
 
-def test_warp_source() -> None:
-    source = _source(block_sizes=[4, 2, 2], cute_mma_dag="warp")
-    assert "_helion_mma_dag" in source and "tcgen05" not in source
-    # Every thread forms its row's address from the folded dims: the page
-    # through the block table, the key within it.
+def test_tensor_memory_source() -> None:
+    source = _source(block_sizes=[32, 4, 4])
+    # The query tile is one rank-3 box (64 columns, four heads, 32 tokens)
+    # and the stored tile another; each page of a key / value tile is a box
+    # of its own whose page coordinate the issuing thread reads from the
+    # block table.
+    assert "'tma0_dims': [2, 1, 0], 'tma0_box': [64, 4, 32]" in source
+    assert "'tma1_dims': [3, 2, 1, 0], 'tma1_box': [64, 1, 16, 1]" in source
     assert "ldg_s32(block_tables_flat.iterator.toint()" in source
-    assert "cp_async_16" in source
-    # A decode tile's four rows ride a sixteen-row fragment.
-    assert (
-        _normalized(block_sizes=[1, 4, 4], cute_mma_dag="warp")["cute_mma_dag"]
-        == "warp"
+    # Two CTAs fit one SM: no vector scratch beside the tiles.
+    (smem,) = re.findall(
+        r"md_smem = cute\.arch\.alloc_smem\(cutlass\.Uint8, (\d+),", source
     )
+    assert int(smem) == 114688
+    # The root guard holds the CTA's work between setup and teardown.
+    assert "md_guard = " in source and "\n    if md_guard:\n" in source
+    # The warps none of whose rows exists skip the epilogue work.
+    assert "md_live = " in source
+    assert "if md_epi and md_live:" in source and "if md_epi:" not in source
+    # The lookahead schedule: the first scores' dot ahead of the full-pages
+    # loop (its tiles on a barrier of their own), then one commit an
+    # iteration; the boundary loop keeps two.
+    assert "md_pre0 = cute.arch.alloc_smem" in source and "md_pre1" not in source
+    full, boundary = source.split("for md_i1 in cutlass.range(")
+    full = full.split("for md_i in cutlass.range(")[1]
+    assert full.count("tcgen05_commit(md_cb") == 1
+    assert (
+        boundary.split("\n        cute.arch.barrier()\n")[0].count(
+            "tcgen05_commit(md_cb"
+        )
+        == 2
+    )
+    # The scores' weights stay in registers: the loop stores the rescaled
+    # accumulator alone (two 64-column chunks).
+    assert full.count("tcgen05_st(") == 2
+    # The boundary loop zeroes the page rows at or past the sequence length
+    # (one uniform test a tile), and a partial query tile is stored row by
+    # row under its limit instead of as a box.
+    assert (
+        "cutlass.Uint32(0), cutlass.Uint32(0), cutlass.Uint32(0), cutlass.Uint32(0))"
+        in boundary
+    )
+    assert "md_whole = " in source and "if not md_whole:" in source
 
 
 def test_tile_mask_of_the_page_loops() -> None:
     # ``hl.arange(pages)`` is the tile of its page loop: Helion masks the
     # slots of a last tile at or past the range's end.  A page tile takes
     # that mask as a row limit over its pages -- the id of a page past the
-    # range is not read (the slot may lie past the block table) and the
-    # packets of its rows are zero fills -- unless the loop's range is
-    # proved to hold whole tiles.
+    # range is not read (the slot may lie past the block table) and its rows
+    # are zero -- unless the loop's range is proved to hold whole tiles.
     program = _program(_bound(), [32, 4, 4])
     keys = {
         dot.loop: operand.load
@@ -217,14 +301,30 @@ def test_tile_mask_of_the_page_loops() -> None:
         (1, -1),
         (16, 0),
     ]
-    source = _source(block_sizes=[4, 2, 2], cute_mma_dag="warp")
-    assert "ldg_s32_pred(block_tables_flat.iterator.toint()" in source
+    assert regions.pass_limits(keys[1]) == keys[1].row_map.limits[:1]
+    source = _source(block_sizes=[32, 4, 4])
+    full, boundary = source.split("for md_i1 in cutlass.range(")
+    # The boundary loop's tiles take the limit pass for the keys of the
+    # sequence's last page: a page that does not exist fetches page 0, and
+    # the pass clears every row past either limit.
+    assert "ldg_s32_pred(block_tables_flat.iterator.toint()" in boundary
+    assert "ldg_s32(block_tables_flat.iterator.toint()" not in boundary
     assert re.search(
-        r"md_ok\w* = cutlass\.Int32\(1\) if .* < md_scalar and .* // 16 < md_bound_1 "
+        r"md_pg\w* = cutlass\.Int32\(1\) if .* < md_scalar and .* // 16 < md_bound_1 "
         r"else cutlass\.Int32\(0\)",
-        source,
+        boundary,
     )
-    assert "ldg_s32(block_tables_flat.iterator.toint()" in source
+    assert "- (cutlass.Int32(1) - (" not in source
+    # (The tile's last row is its 64th key.)
+    passes = re.findall(r"\n +if not \((.* \+ 63 .*)\):\n", boundary)
+    assert passes and all(
+        "< md_scalar and " in test and test.endswith("< md_bound_1") for test in passes
+    )
+    # The full-pages loop reads its ids as they are.
+    # (... up to the boundary loop's prologue, on its own ring's barriers.)
+    loop = full.split("for md_i in cutlass.range(")[1].split("md_full1")[0]
+    assert "ldg_s32(block_tables_flat.iterator.toint()" in loop
+    assert "ldg_s32_pred(block_tables_flat" not in loop
     # The kernel asserts what the matcher proved: a full-pages range that
     # is no multiple of its step has no trip count.  The boundary loop
     # rounds a partial last trip up.
@@ -239,14 +339,19 @@ def test_tile_mask_of_the_page_loops() -> None:
     # A count that does not fit the loop's Int32 index is none either.  The
     # kernel stops behind the root guard, where the loops are to run: a
     # padding query block computes bounds the kernel does not use.
+    guarded = source.split("\n    if md_guard:\n")[1]
     for trips in ("md_trips0", "md_trips1"):
         assert (
             f"{trips} = cutlass.Int32(" in source
             and "<= cutlass.Int64(2147483647) else cutlass.Int64(-1))" in source
         )
         assert source.count(f"if {trips} < 0:") == 1
-        (stop,) = re.findall(rf"\n        if {trips} < 0:\n            (.*)\n", source)
+        (stop,) = re.findall(rf"\n        if {trips} < 0:\n            (.*)\n", guarded)
         assert "trap;" in stop
+    # The warp mode stages the boundary loop's tiles under their limits.
+    warp = _source(block_sizes=[4, 2, 2])
+    assert "ldg_s32_pred(block_tables_flat.iterator.toint()" in warp
+    assert "ldg_s32(block_tables_flat.iterator.toint()" in warp
 
 
 # The example's full-pages range, and edits of it.
@@ -291,13 +396,18 @@ def test_whole_range_proof(
     assert bool(keys.row_map.limits) is not whole
 
 
-def test_partial_full_tiles_take_the_tile_mask(tmp_path: Path) -> None:
+def test_partial_full_tiles_keep_the_lookahead(tmp_path: Path) -> None:
     # A full-pages range that is no whole number of tiles (the kernel masks
     # the scores of the slots past it).  Its tiles take the loop's tile mask
-    # alone: every packet is staged under its page's predicate, and the
-    # loop's trips round up.
+    # alone, a limit over whole pages: the boxes apply it (the box of a page
+    # past the range sits off the tensor, at coordinate -1, and lands as
+    # zeros), no pass runs over the landed tiles and the loop keeps its
+    # lookahead schedule.
     bound = _bind(example_variant(tmp_path, "partial", *PARTIAL_FULL_TILES))
-    program = _program(bound, [4, 2, 2])
+    facts = bound.config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.tcgen05 is not None
+    assert facts.tcgen05.ahead_loops == (0,)
+    program = _program(bound, [32, 4, 4])
     keys = next(
         operand.load
         for dot in program.dots
@@ -306,35 +416,67 @@ def test_partial_full_tiles_take_the_tile_mask(tmp_path: Path) -> None:
         if operand.load is not None and operand.load.name == "key_cache"
     )
     assert [(limit.divisor, limit.part) for limit in keys.row_map.limits] == [(16, 0)]
+    assert not regions.pass_limits(keys)
     with cpu_target():
-        source = bound.to_code(
-            helion.Config(block_sizes=[4, 2, 2], cute_mma_dag="warp")
-        )
-    assert "ldg_s32_pred(block_tables_flat" in source
-    assert "ldg_s32(block_tables_flat" not in source
+        source = bound.to_code(helion.Config(block_sizes=[32, 4, 4]))
+    assert "md_pre0 = cute.arch.alloc_smem" in source
+    full = source.split("for md_i1 in cutlass.range(")[0]
+    loop = full.split("for md_i in cutlass.range(")[1].split("md_full1")[0]
+    # (Sixteen boxes a refill: two slabs of four pages of the value tile and
+    # of the next iteration's key tile.)
+    assert loop.count("ldg_s32_pred(block_tables_flat") == 16
+    assert loop.count(") - (cutlass.Int32(1) - ") == 16
+    assert "ldg_s32(block_tables_flat" not in loop
+    assert not re.findall(r"\n +if not \((.* \+ 63 .*)\):\n", loop)
+    # Its trips round up.
     assert (
         "md_tc // _BLOCK_SIZE_2 + (cutlass.Int64(0) if md_tc % _BLOCK_SIZE_2 "
         "== cutlass.Int64(0) else cutlass.Int64(1))"
     ) in source
+    # The warp mode stages its tiles a packet at a time under the limit.
+    with cpu_target():
+        warp = bound.to_code(helion.Config(block_sizes=[4, 2, 2]))
+    assert "ldg_s32(block_tables_flat" not in warp
 
 
 def test_alias_guard_names_the_tables() -> None:
     # The page table and the rank sum's input are read ahead of the stores
     # like every load: the launch refuses an output sharing their storage.
-    (plan,) = re.findall(
-        r"\{'kind': 'helion_mma_dag_alias', 'tensor_names': \[([^\]]*)\]",
-        _source(block_sizes=[4, 2, 2], cute_mma_dag="warp"),
-    )
-    assert "'block_tables_flat'" in plan and "'cu_seqlens_q'" in plan
+    for blocks in ([32, 4, 4], [4, 2, 2]):
+        (plan,) = re.findall(
+            r"\{'kind': 'helion_mma_dag_alias', 'tensor_names': \[([^\]]*)\]",
+            _source(block_sizes=blocks),
+        )
+        assert "'block_tables_flat'" in plan and "'cu_seqlens_q'" in plan
 
 
-def test_unaligned_folded_tile_is_declined() -> None:
-    # Queries one element into their allocation cannot be staged as 16-byte
-    # packets, and the synchronous pass has no row map.
+def test_forms_without_a_folded_lowering_are_declined(tmp_path: Path) -> None:
     module = import_path(EXAMPLES_DIR / "paged_attention.py")
     args = paged_batch([1, 5, 40], [40, 37, 200], **_HEADS)
+    # A direct store addresses a row by one stride: a folded store on tensor
+    # memory goes through its staging tile, whatever the config names ...
+    direct = {
+        "block_sizes": [32, 4, 4],
+        "cute_mma_dag": "tcgen05",
+        "cute_mma_dag_store": "direct",
+    }
+    assert _normalized(**direct)["cute_mma_dag_store"] == "staged"
+    # ... also where the knob stages something else (a loop's snapshot).
+    spec = _bound().config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.folded_stores and not facts.staging
+    snapshot = dataclasses.replace(
+        facts, staging=((*facts.frags[0], 2),), staging_frames=(0,)
+    )
+    with patch.object(spec, "cute_mma_dag_facts", snapshot):
+        assert _normalized(**direct)["cute_mma_dag_store"] == "staged"
+        assert (
+            _normalized(**{**direct, "cute_mma_dag": "warp"})["cute_mma_dag_store"]
+            == "direct"
+        )
+    # Queries one element into their allocation cannot be staged as 16-byte
+    # packets, and the synchronous pass has no row map.
     q = args[0]
-    assert isinstance(q, torch.Tensor)
     backing = torch.empty(q.numel() + 1, dtype=q.dtype)
     shifted = (backing[1:].view(q.shape), *args[1:])
     with cpu_target():
@@ -343,6 +485,29 @@ def test_unaligned_folded_tile_is_declined() -> None:
         )
         with pytest.raises(helion.exc.BackendUnsupported, match="folded operand tile"):
             bound.to_code(helion.Config(block_sizes=[4, 2, 2], cute_mma_dag="warp"))
+    # A key cache of six dims has more than a tensor map's five, and the
+    # pass the tensor-memory mode gives such a tile addresses a row by one
+    # stride: the mode is not offered, and a config naming tiles alone
+    # takes the warps.
+    six = example_variant(
+        tmp_path,
+        "six_dims",
+        (
+            "k = key_cache[page_ids, :, kv_head, :]",
+            "k = key_cache[1, 1, page_ids, :, kv_head, :]",
+        ),
+        ("key_cache.size(", "value_cache.size("),
+    )
+    stacked = torch.stack([torch.stack([args[1]] * 2)] * 2)
+    bound = _bind(six, (args[0], stacked, *args[2:]))
+    spec = bound.config_spec
+    assert spec.cute_mma_dag is not None
+    assert spec.cute_mma_dag.choices == ("warp", "off")
+    with cpu_target(), bound.env:
+        config = spec.normalized_config(helion.Config(block_sizes=[32, 4, 4]))
+    assert config["cute_mma_dag"] == "warp"
+    with cpu_target():
+        assert "_helion_mma_dag" in bound.to_code(config)
 
 
 def test_table_forms_the_matcher_refuses(tmp_path: Path) -> None:
@@ -473,6 +638,35 @@ def test_tile_declared_in_a_loop_is_staged_inside_it(tmp_path: Path) -> None:
     assert "ldg_s32(block_tables_flat.iterator.toint()" in loops
 
 
+def test_folded_store_through_a_table(tmp_path: Path) -> None:
+    # The output's rows go through an index table: each token of a tile is
+    # a group of the store's boxes (eight heads, 1024 bytes of the staging
+    # tile), whose token coordinate the store thread reads from the table.
+    module = example_variant(
+        tmp_path,
+        "scatter",
+        (_STORE, _TABLE_STORE),
+    )
+    heads = {"num_heads": 64, "num_kv_heads": 8, "head_dim": 64}
+    bound = _bind(module, paged_batch([1, 5, 40], [40, 37, 200], **heads))
+    with cpu_target():
+        source = bound.to_code(helion.Config(block_sizes=[16, 4, 4]))
+    assert "'tma3_dims': [2, 1, 0], 'tma3_box': [64, 8, 1]" in source
+    boxes = re.findall(
+        r"cp_async_bulk_tensor_global_shared_cta\(md_tma3\.get_ptr\(\), "
+        r"md_smem \+ \(?(\d+)(?: \+ (\d+)\))?, \[cutlass\.Int32\(0\), "
+        r"cutlass\.Int32\(md_a1\), cutlass\.Int32\(_helion_mma_dag\.ldg_s32\("
+        r"block_tables_flat\.iterator\.toint\(\) \+ cutlass\.Int64\((\w+)(?: \+ "
+        r"(\d+))?\) \* 4\)\)\]\)",
+        source,
+    )
+    assert len(boxes) == 16
+    assert [int(at or 0) for _base, at, _slot, _digit in boxes] == [
+        1024 * group for group in range(16)
+    ]
+    assert [int(digit or 0) for _base, _at, _slot, digit in boxes] == list(range(16))
+
+
 def test_wide_leading_tile_needs_a_row_map() -> None:
     # A leading group wider than one coordinate reaches a tile only folded
     # into its rows: a batch of matrices tiled two at a time is not the
@@ -494,3 +688,31 @@ def test_wide_leading_tile_needs_a_row_map() -> None:
             (a, b, out),
         )
     assert bound.config_spec.cute_mma_dag_facts is None
+
+
+def test_program_order_source() -> None:
+    source = _source(block_sizes=[32, 4, 4], cute_mma_dag_lookahead="off")
+    assert "md_pre0" not in source
+    full = source.split("for md_i1 in cutlass.range(")[0]
+    full = full.split("for md_i in cutlass.range(")[1]
+    assert full.count("tcgen05_commit(md_cb") == 2
+
+
+def test_warp_source() -> None:
+    source = _source(block_sizes=[4, 2, 2])
+    assert "_helion_mma_dag" in source and "tcgen05" not in source
+    # A decode tile's four rows ride a sixteen-row fragment.
+    assert _normalized(block_sizes=[1, 4, 4])["cute_mma_dag"] == "warp"
+
+
+def test_tensor_memory_tiles() -> None:
+    # 64 or 128 fragment rows; 128 keys a tile would hold two 128-column
+    # rows (the scores and the weights) in a thread's registers.
+    with pytest.raises(helion.exc.InvalidConfig, match="64, 128"):
+        _normalized(
+            block_sizes=[8, 4, 4], cute_mma_dag="tcgen05", cute_mma_dag_stages=2
+        )
+    with pytest.raises(helion.exc.InvalidConfig, match="256 fp32 columns"):
+        _normalized(
+            block_sizes=[32, 4, 8], cute_mma_dag="tcgen05", cute_mma_dag_stages=2
+        )

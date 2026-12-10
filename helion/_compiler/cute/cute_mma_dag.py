@@ -2217,16 +2217,29 @@ class MmaDagProgram:
         return self.dots[0].a.dtype
 
     @property
-    def warp_only(self) -> bool:
-        """Whether the program has a form only the warp emitter renders: a
-        root guard, a scalar reduction, a tile loop over a runtime range, a
-        row-mapped access or a row axis the config sizes."""
+    def region_forms(self) -> bool:
+        """Whether the program has a form the warp emitter and the
+        tensor-memory region renderer lower, and the single-loop
+        tensor-memory emitter does not: a root guard, a scalar reduction, a
+        tile loop over a runtime range, a row-mapped access or a row axis
+        the config sizes."""
         return bool(
             self.guard is not None
             or self.scalar_reductions
             or any(loop.step is not None for loop in self.loops)
             or any(access.row_map is not None for access in self.accesses)
             or any(axis.configured is not None for axis in self.axes)
+        )
+
+    def tiled_axes(self) -> frozenset[int]:
+        """The axes (by index) some tile runs along: the dims of the
+        accesses, the fragment slots and the dots' K extents.  An rdim that
+        only a row map folds into a tile's rows (the head group of
+        ``q[tokens, heads, :].flatten(0, 1)``) is not one."""
+        return frozenset(
+            {axis.index for access in self.accesses for axis in access.dims}
+            | {axis.index for slot in self.slots for axis in slot}
+            | {dot.k.index for dot in self.dots}
         )
 
     @property
@@ -2833,6 +2846,10 @@ class CuteMmaDagFacts:
     # The mode then leads its domain and a config that leaves the warps or
     # the stages out takes ones that run its tiles (``mma_dag_owner_knobs``).
     owner_only: bool = False
+    # Some store is row-mapped.  On tensor memory it goes out through its
+    # staging tile alone (the direct store addresses a row by one stride):
+    # ``cute_mma_dag_store`` has no ``direct`` in that mode.
+    folded_stores: bool = False
 
     def block_size(self, axis: int, sizes: Mapping[int, object]) -> int | None:
         facts = self.axes[axis]
@@ -4335,10 +4352,17 @@ def mma_dag_config_reason(
     ``ready`` barriers and needs their accumulators in tensor memory).
     """
     if any(axis.dynamic for axis in facts.axes) and (
-        mode != MMA_DAG_WARP or persistent or pass_warps in MMA_DAG_ATTENTION_PASS_WARPS
+        persistent
+        or pass_warps in MMA_DAG_ATTENTION_PASS_WARPS
+        or (
+            mode != MMA_DAG_WARP
+            and any(axis.dynamic and axis.kind != AXIS_LEAD for axis in facts.axes)
+        )
     ):
-        # The persistent and tensor-memory schedules count their work items
-        # from the extents; a runtime extent is predicated per CTA tile.
+        # The persistent schedules count their work items from the extents,
+        # and the tensor-memory renderers keep whole root tiles (a runtime
+        # extent is predicated per CTA tile); a runtime count of leading
+        # coordinates only sizes the flat grid, in either mode.
         return Reason("a runtime extent runs only on the warp path's flat grid")
     if facts.native_s2f6_operands and pass_warps not in MMA_DAG_ATTENTION_PASS_WARPS:
         return Reason(
@@ -4837,13 +4861,15 @@ def mma_dag_lookahead_reason(
 ) -> str | None:
     """Why ``cute_mma_dag_lookahead='on'`` has no subject for this config
     (None: it has): a tensor-memory region program whose one ring loop is
-    a fresh dot and the derived values over it (``region_lookahead``), with
+    a fresh dot and the derived values over it (``region_lookahead``), or
+    one with a ring loop whose leading fresh dot only its own iteration's
+    first block reads (``region_ahead_loops``: an online-softmax loop), with
     a ring of two slots at least (the next tile lands under the epilogue)."""
     if mode != MMA_DAG_TCGEN05:
         return "the warp mode issues its dots in program order"
     tc = facts.tcgen05
-    if tc is None or not tc.regions or tc.lookahead_loop < 0:
-        return "the loop is not one fresh dot and the derived values over it"
+    if tc is None or not tc.regions or (tc.lookahead_loop < 0 and not tc.ahead_loops):
+        return "no ring loop starts with a fresh dot its own iteration reads"
     if type(stages) is not int or stages < 2:
         return "the next tile needs its own ring slot (stages >= 2)"
     return None
@@ -11562,6 +11588,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
             for entry in cast("tuple[object, ...]", operand.chain_key[1])
         ),
         owner_only=any(access.row_map is not None for access in program.accesses),
+        folded_stores=any(store.access.row_map is not None for store in program.stores),
         configured_ranges=tuple(
             (
                 block_id,
