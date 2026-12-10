@@ -1010,7 +1010,16 @@ def _capped_bfloat16_minimum(left, right):
     return torch.minimum(torch.minimum(left[0], right[0]), cap), cap
 
 
-@helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+# Without dtype asserts: they cast the reduction's fp32 slot to its bf16
+# eager dtype, and the Triton interpreter's fp32-to-bf16 cast flushes the
+# subnormal that compiled code keeps (on the GPU the kernel stores
+# 0x80400000 with or without them).
+@helion.kernel(
+    static_shapes=True,
+    autotune_effort="none",
+    fast_math=False,
+    debug_dtype_asserts=False,
+)
 def _bfloat16_mixed_minimum(x, y, threshold, out, cap_out):
     for row in hl.grid(x.size(0)):
         cols = hl.arange(2)
