@@ -9,9 +9,10 @@ states directly).
 Per rank: 16 heads of 128 query dims (nope 64 | pe 64; a NoPE layer's 128 are all
 nope). The roots:
 
-- quant: per (token, 128 columns), the hidden states in FP8 with a UE8M0 scale
-  (SGLang's per-token-group quant ahead of DeepGEMM), the E8M0 byte repeated for
-  the block-scaled MMA's 4 groups of 32; rows past the window stay zero.
+- quant: per (token, 1024 columns), the hidden states in FP8 with a UE8M0 scale
+  per 128 (SGLang's per-token-group quant ahead of DeepGEMM), the E8M0 byte
+  repeated for the block-scaled MMA's 4 groups of 32; rows past the window stay
+  zero.
 - q: q_proj's block-FP8 [2048, 6144] shard as MXFP8 block-scaled MMAs (per head
   and K chunk of 1024: FP32 partials).
 - kv: the kv weight (BF16, replicated: kv_a's latent | k_pe rows on a layer that
@@ -180,7 +181,7 @@ def ml4_attn_front_tp4(
     q_chunk_steps = q_steps // q_chunks
     q_view = q_w.view(heads * qk_head, q_steps, 256)
     xq8_steps = xq8.view(mx_rows, q_steps, 256)
-    xs8_groups = xs8.view(q_steps, mx_rows, 8)
+    xs8_flat = xs8.view(q_steps * mx_rows * 8)
     q_parts = torch.empty(
         (q_chunks, mx_rows, heads * qk_head), dtype=torch.float32, device=dev
     )
@@ -211,16 +212,23 @@ def ml4_attn_front_tp4(
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # quant: the input per (token, 128 columns) in FP8 (UE8M0)
-    for qt_t, qt_g in hl.tile([rows, hidden], block_size=[1, 128]):
+    # quant: the input per (token, 1024 columns) in FP8, a UE8M0 scale per 128
+    for qt_t, qt_g in hl.tile([rows, hidden], block_size=[1, 1024]):
         qt_v = hidden_states[qt_t.begin, qt_g].to(torch.float32)
-        qt_q8, qt_e8 = fp8_ue8m0_groups(qt_v.reshape(1, 1, 128))
-        xq8[qt_t.begin, qt_g] = qt_q8.reshape(128)
-        qt_group = qt_g.begin // 128
+        qt_q8, qt_e8 = fp8_ue8m0_groups(qt_v.reshape(1, 8, 128))
+        xq8[qt_t.begin, qt_g] = qt_q8.reshape(1024)
+        # each group's byte for the MMA's 4 groups of 32: the 4 K steps' 8 bytes
+        qt_bytes = (
+            qt_e8.reshape(4, 2)[:, :, None] + hl.zeros([4, 2, 4], dtype=torch.uint8)
+        ).reshape(4, 8)
         hl.store(
-            xs8_groups,
-            [qt_group // 2, qt_t.begin, (qt_group % 2) * 4 + hl.arange(4)],
-            qt_e8.reshape(1) + hl.zeros([4], dtype=torch.uint8),
+            xs8_flat,
+            [
+                (qt_g.begin // 256 + hl.arange(4))[:, None] * (mx_rows * 8)
+                + qt_t.begin * 8
+                + hl.arange(8)[None, :]
+            ],
+            qt_bytes,
         )
 
     # q: per (head, K chunk), MXFP8 MMAs -> FP32 partials

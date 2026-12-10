@@ -208,13 +208,14 @@ def ml4_moe_tp4(
     input_q,  # [T, 3072] uint8: routed NVFP4 input
     input_scale,  # [T, 384] e4m3
     xq8,  # [16, 6144] e4m3: the shared expert's FP8 input (rows past T stay 0)
-    xs8,  # [24, 16 * 8] uint8: its E8M0 bytes per 32 columns, K-step-major
+    xs8,  # [24, 8, 16] uint8: its E8M0 bytes per (row, 32 columns), a K step's
+    # [16 rows, 8 groups] as [8, 16] (a tensor-descriptor box)
     topk_ids,  # [8, 4] int32
     topk_weights,  # [8, 4] fp32
     token_experts,  # [8, 4] int32
     shared_partials,  # [4, 16, 3072] fp32
     sact_q,  # [16, 1536] e4m3: the shared down's FP8 input (rows past T stay 0)
-    sact_s,  # [6, 16 * 8] uint8
+    sact_s,  # [6, 8, 16] uint8 (as xs8)
     activation_q,  # [4 T, T, 768] uint8: slot j = the j-th distinct expert
     activation_scale,  # [4 T, T, 96] e4m3
     routed_output,  # [24, 4, T, 256] bf16: each pick's W2 row, by (part, pick)
@@ -271,7 +272,7 @@ def ml4_moe_tp4(
     s_tiles = shared_twice // 128
     sw13_view = sw13.view(shared_twice, s_steps, 256)
     xq8_steps = xq8.view(mx_rows, s_steps, 256)
-    xs8_groups = xs8.view(s_steps, mx_rows, 8)
+    xs8_flat = xs8.view(s_steps * mx_rows * 8)
     sd_steps = shared_intermediate // 256
     sw2_view = sw2.view(hidden, sd_steps, 256)
     sact_q_steps = sact_q.view(mx_rows, sd_steps, 256)
@@ -298,10 +299,10 @@ def ml4_moe_tp4(
             )
         router_partials[rt_t, rt_c, rt_e] = rt_acc.T[:, None, :]
 
-    # 2. the input's copies per (token, 128 columns): the routed experts' NVFP4
-    # (8 groups of 16) and the shared expert's FP8 (UE8M0 per 128 columns, its
+    # 2. the input's copies per (token, 1024 columns): the routed experts' NVFP4
+    # (64 groups of 16) and the shared expert's FP8 (UE8M0 per 128 columns, its
     # E8M0 byte repeated for the block-scaled MMA's 4 groups of 32)
-    for qt_row, qt_grp in hl.tile([tokens, hidden_groups], block_size=[1, 8]):
+    for qt_row, qt_grp in hl.tile([tokens, hidden_groups], block_size=[1, 64]):
         qt_lane = hl.arange(8)[None, :]
         qt_offsets = qt_grp.index[:, None] * 16
         qt_low = x[qt_row, qt_offsets + qt_lane * 2].to(torch.float32)
@@ -313,16 +314,23 @@ def ml4_moe_tp4(
         qt_q, qt_bs = nvfp4_pairs(qt_low, qt_high, qt_amax, hl.load(scales, [0]))
         input_q_groups[qt_row, qt_grp, :] = qt_q
         input_scale[qt_row, qt_grp] = qt_bs
-        # the same 128 columns as FP8 (one UE8M0 group)
-        qt_cols = qt_grp.begin * 16 + hl.arange(128)
+        # the same 1024 columns as FP8 (8 UE8M0 groups)
+        qt_cols = qt_grp.begin * 16 + hl.arange(1024)
         qt_v = x[qt_row.begin, qt_cols].to(torch.float32)
-        qt_q8, qt_e8 = fp8_ue8m0_groups(qt_v.reshape(1, 1, 128))
-        xq8[qt_row.begin, qt_cols] = qt_q8.reshape(128)
-        qt_group = qt_grp.begin // 8
+        qt_q8, qt_e8 = fp8_ue8m0_groups(qt_v.reshape(1, 8, 128))
+        xq8[qt_row.begin, qt_cols] = qt_q8.reshape(1024)
+        # each group's byte for the MMA's 4 groups of 32: the 4 K steps' 8 bytes
+        qt_bytes = (
+            qt_e8.reshape(4, 2)[:, :, None] + hl.zeros([4, 2, 4], dtype=torch.uint8)
+        ).reshape(4, 8)
         hl.store(
-            xs8_groups,
-            [qt_group // 2, qt_row.begin, (qt_group % 2) * 4 + hl.arange(4)],
-            qt_e8.reshape(1) + hl.zeros([4], dtype=torch.uint8),
+            xs8_flat,
+            [
+                (qt_grp.begin // 16 + hl.arange(4))[:, None] * (mx_rows * 8)
+                + qt_row.begin * 8
+                + hl.arange(8)[None, :]
+            ],
+            qt_bytes,
         )
 
     # 3. routing, one token a task (padding rows pick no experts)
@@ -353,7 +361,7 @@ def ml4_moe_tp4(
                 _scale_tile(sw13_mx[sg_tile.begin, sg_step, :, :], 2),
                 "e4m3",
                 xq8_steps[:, sg_step, :].permute(1, 0),
-                xs8[sg_step, :].reshape(mx_rows, 8),
+                xs8[sg_step, :, :].reshape(mx_rows, 8),
                 "e4m3",
                 acc=sg_acc,
                 out_dtype=torch.float32,
@@ -430,7 +438,7 @@ def ml4_moe_tp4(
                 _scale_tile(sw2_mx[sd_tile.begin, sd_s.begin, :, :], 2),
                 "e4m3",
                 sact_q_steps[:, sd_s.begin, :].permute(1, 0),
-                sact_s[sd_s.begin, :].reshape(mx_rows, 8),
+                sact_s[sd_s.begin, :, :].reshape(mx_rows, 8),
                 "e4m3",
                 acc=sd_acc,
                 out_dtype=torch.float32,
@@ -596,13 +604,13 @@ def scratch(device: torch.device, tokens: int, hidden: int) -> dict[str, torch.T
         "input_q": z(tokens, hidden // 2, dtype=u8),
         "input_scale": z(tokens, hidden // 16, dtype=e4m3),
         "xq8": z(MX_ROWS, hidden, dtype=e4m3),
-        "xs8": z(hidden // 256, MX_ROWS * 8, dtype=u8),
+        "xs8": z(hidden // 256, 8, MX_ROWS, dtype=u8),
         "topk_ids": z(LANES, TOP_K, dtype=torch.int32),
         "topk_weights": z(LANES, TOP_K),
         "token_experts": z(LANES, WORDS, dtype=torch.int32),
         "shared_partials": z(SHARED_CHUNKS, MX_ROWS, 2 * SI),
         "sact_q": z(MX_ROWS, SI, dtype=e4m3),
-        "sact_s": z(SI // 256, MX_ROWS * 8, dtype=u8),
+        "sact_s": z(SI // 256, 8, MX_ROWS, dtype=u8),
         "activation_q": z(slots, tokens, N // 2, dtype=u8),
         "activation_scale": z(slots, tokens, N // 16, dtype=e4m3),
         "routed_output": z(

@@ -12,9 +12,10 @@ window's FP8 keys in the index-K cache and the SSMax-scaled BF16 gates). The
 roots (SGLang's ``Indexer._fused_q_prepare_and_store`` query half without
 q-LoRA + DeepGEMM's ``fp8_paged_mqa_logits``):
 
-- norm, per token: the q input LayerNorm (FP32 statistics, BF16 output) and its
-  FP8 copy per 128 columns with a UE8M0 scale (DeepGEMM's input quant), the E8M0
-  byte repeated for the block-scaled MMA's 4 groups of 32.
+- norm, per (token, 1024 columns): the q input LayerNorm (the token's FP32
+  statistics, each task its own copy; BF16 output) and its FP8 copy with a UE8M0
+  scale per 128 (DeepGEMM's input quant), the E8M0 byte repeated for the
+  block-scaled MMA's 4 groups of 32.
 - q: wq_b (block FP8 [32 * 128, 6144]) as MXFP8 block-scaled MMAs, per head and
   K chunk of 1536 (FP32 partials).
 - query, per (token, 8 heads): the partials in chunk order (BF16: DeepGEMM's
@@ -22,6 +23,9 @@ q-LoRA + DeepGEMM's ``fp8_paged_mqa_logits``):
   a NoPE indexer), an FP8 scale per head (q_scale).
 - logits: ``glm5_3_indexer_tp4``'s (``page_logits``: DeepGEMM's FP32 epilogue),
   the head weights the front's gates times softmax_scale * heads^-0.5 * q_scale.
+
+A window whose last row has at most 2048 keys (SGLang's top-k then takes every
+key, whatever its logits) skips every root (wq_b is not streamed).
 
 The split-K partials are summed in a fixed order (no atomics): the outputs are
 run-to-run deterministic.
@@ -141,7 +145,7 @@ def ml4_indexer_tp4(
     b_chunk_steps = q_steps // b_chunks
     qb_view = wq_b.view(heads * head_dim, q_steps, 256)
     xq8_steps = xq8.view(mx_rows, q_steps, 256)
-    xs8_groups = xs8.view(q_steps, mx_rows, 8)
+    xs8_flat = xs8.view(q_steps * mx_rows * 8)
     q_parts = torch.empty(
         (b_chunks, mx_rows, heads * head_dim), dtype=torch.float32, device=dev
     )
@@ -156,33 +160,32 @@ def ml4_indexer_tp4(
     q_scale = torch.empty((rows_pad, heads), dtype=torch.float32, device=dev)
     logits = torch.empty((rows_pad, pages_w * page), dtype=torch.float32, device=dev)
     logit_tasks = min(pages_w, 148)
+    # SGLang's top-k takes every key of a row with at most index_topk (2048) of them,
+    # whatever its logits: a window whose last row has no more keys skips every root
+    # (the lengths are the step's metadata, written before the graph's kernels).
+    top_k = 2048
 
-    # wq_b toward L2 before the grid wait (it streams under the front's tail).
-    for pw_h, pw_c in hl.tile([heads, b_chunks], block_size=[1, 1]):
-        hl.prefetch(
-            qb_view,
-            [
-                pw_h.begin * head_dim + hl.arange(head_dim),
-                pw_c.begin * b_chunk_steps + hl.arange(b_chunk_steps),
-                slice(None),
-            ],
-        )
+    # (no pre-wait wq_b prefetch: a pre-wait loop may not read the lengths, and a
+    # short window, the common case, streams no wq_b at all)
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # norm per token: LayerNorm (FP32 statistics, two passes), BF16, then FP8
-    for ln_t in hl.tile(rows, block_size=1):
-        ln_token = ln_t.begin
-        ln_sum = hl.zeros([1], dtype=torch.float32)
-        for ln_a in hl.tile(hidden, block_size=1024):
-            ln_sum = ln_sum + torch.sum(x[ln_token, ln_a].to(torch.float32))
-        ln_mean = ln_sum / hidden
-        ln_var = hl.zeros([1], dtype=torch.float32)
-        for ln_b in hl.tile(hidden, block_size=1024):
-            ln_d = x[ln_token, ln_b].to(torch.float32) - ln_mean
-            ln_var = ln_var + torch.sum(ln_d * ln_d)
-        ln_rstd = torch.rsqrt(ln_var / hidden + 1e-6)
-        for ln_g in hl.tile(hidden, block_size=128):
+    # norm per (token, 1024 columns): the token's LayerNorm statistics (FP32, one
+    # pass of sums; each task its own copy), its columns normed (BF16), then FP8
+    # with a UE8M0 scale per 128
+    for ln_t, ln_g in hl.tile([rows, hidden], block_size=[1, 1024]):
+        if hl.load(lengths, [rows - 1]) > top_k:
+            ln_token = ln_t.begin
+            ln_sum = hl.zeros([1], dtype=torch.float32)
+            ln_sq = hl.zeros([1], dtype=torch.float32)
+            for ln_a in hl.tile(hidden, block_size=8192):
+                ln_x = x[ln_token, ln_a].to(torch.float32)
+                ln_sum = ln_sum + torch.sum(ln_x)
+                ln_sq = ln_sq + torch.sum(ln_x * ln_x)
+            ln_mean = ln_sum / hidden
+            ln_rstd = torch.rsqrt(
+                torch.clamp(ln_sq / hidden - ln_mean * ln_mean, min=0.0) + 1e-6
+            )
             ln_y = (
                 (
                     (x[ln_token, ln_g].to(torch.float32) - ln_mean)
@@ -193,70 +196,88 @@ def ml4_indexer_tp4(
                 .to(torch.bfloat16)
                 .to(torch.float32)
             )
-            ln_q8, ln_e8 = fp8_ue8m0_groups(ln_y.reshape(1, 1, 128))
-            xq8[ln_token, ln_g] = ln_q8.reshape(128)
-            ln_group = ln_g.begin // 128
+            ln_q8, ln_e8 = fp8_ue8m0_groups(ln_y.reshape(1, 8, 128))
+            xq8[ln_token, ln_g] = ln_q8.reshape(1024)
+            # each group's byte for the MMA's 4 groups of 32: the 4 K steps' 8 bytes
+            ln_bytes = (
+                ln_e8.reshape(4, 2)[:, :, None] + hl.zeros([4, 2, 4], dtype=torch.uint8)
+            ).reshape(4, 8)
             hl.store(
-                xs8_groups,
-                [ln_group // 2, ln_token, (ln_group % 2) * 4 + hl.arange(4)],
-                ln_e8.reshape(1) + hl.zeros([4], dtype=torch.uint8),
+                xs8_flat,
+                [
+                    (ln_g.begin // 256 + hl.arange(4))[:, None] * (mx_rows * 8)
+                    + ln_token * 8
+                    + hl.arange(8)[None, :]
+                ],
+                ln_bytes,
             )
 
     # q: per (head, K chunk), MXFP8 MMAs -> FP32 partials
     for qb_h, qb_c in hl.tile([heads, b_chunks], block_size=[1, 1]):
-        qb_acc = hl.zeros([head_dim, mx_rows], dtype=torch.float32)
-        for qb_s in hl.tile(b_chunk_steps, block_size=1):
-            qb_step = qb_c.begin * b_chunk_steps + qb_s.begin
-            qb_acc = hl.dot_scaled(
-                qb_view[qb_h.begin * head_dim + hl.arange(head_dim), qb_step, :],
-                _scale_tile(wq_mx[qb_h.begin, qb_step, :, :], 2),
-                "e4m3",
-                xq8_steps[:, qb_step, :].permute(1, 0),
-                xs8[qb_step, :, :].reshape(mx_rows, 8),
-                "e4m3",
-                acc=qb_acc,
-                out_dtype=torch.float32,
+        if hl.load(lengths, [rows - 1]) > top_k:
+            qb_acc = hl.zeros([head_dim, mx_rows], dtype=torch.float32)
+            for qb_s in hl.tile(b_chunk_steps, block_size=1):
+                qb_step = qb_c.begin * b_chunk_steps + qb_s.begin
+                qb_acc = hl.dot_scaled(
+                    qb_view[qb_h.begin * head_dim + hl.arange(head_dim), qb_step, :],
+                    _scale_tile(wq_mx[qb_h.begin, qb_step, :, :], 2),
+                    "e4m3",
+                    xq8_steps[:, qb_step, :].permute(1, 0),
+                    xs8[qb_step, :, :].reshape(mx_rows, 8),
+                    "e4m3",
+                    acc=qb_acc,
+                    out_dtype=torch.float32,
+                )
+            q_parts[qb_c.begin, :, qb_h.begin * head_dim + hl.arange(head_dim)] = (
+                qb_acc.permute(1, 0)
             )
-        q_parts[qb_c.begin, :, qb_h.begin * head_dim + hl.arange(head_dim)] = (
-            qb_acc.permute(1, 0)
-        )
 
     # the queries per (token, 8 heads): RoPE, FP8 per head and its scale
     for qp_t, qp_h in hl.tile([rows, heads], block_size=[1, 8]):
-        qp_token = qp_t.begin
-        qp_pos = positions[qp_token]
-        qp_cos = cos_sin[qp_pos, :32]
-        qp_sin = cos_sin[qp_pos, 32:]
-        qp_lo = q_parts_heads[0, qp_token, qp_h, :64]
-        qp_hi = q_parts_heads[0, qp_token, qp_h, 64:]
-        for qp_c in hl.static_range(1, b_chunks):
-            qp_lo = qp_lo + q_parts_heads[qp_c, qp_token, qp_h, :64]
-            qp_hi = qp_hi + q_parts_heads[qp_c, qp_token, qp_h, 64:]
-        qp_lo = rope_interleaved(
-            qp_lo.to(torch.bfloat16).to(torch.float32),
-            qp_cos[None, :],
-            qp_sin[None, :],
-            sin_first=True,
-        )
-        qp_hi = qp_hi.to(torch.bfloat16).to(torch.float32)
-        qp_max = torch.maximum(
-            torch.amax(torch.abs(qp_lo), dim=1), torch.amax(torch.abs(qp_hi), dim=1)
-        )
-        qp_scale = torch.clamp(qp_max, min=1e-4) / 448.0
-        qp_inv_scale = 1.0 / qp_scale
-        q8[qp_token, qp_h, :64] = torch.clamp(
-            qp_lo * qp_inv_scale[:, None], -448.0, 448.0
-        ).to(torch.float8_e4m3fn)
-        q8[qp_token, qp_h, 64:] = torch.clamp(
-            qp_hi * qp_inv_scale[:, None], -448.0, 448.0
-        ).to(torch.float8_e4m3fn)
-        q_scale[qp_token, qp_h] = qp_scale
+        if hl.load(lengths, [rows - 1]) > top_k:
+            qp_token = qp_t.begin
+            qp_pos = positions[qp_token]
+            qp_cos = cos_sin[qp_pos, :32]
+            qp_sin = cos_sin[qp_pos, 32:]
+            qp_lo = q_parts_heads[0, qp_token, qp_h, :64]
+            qp_hi = q_parts_heads[0, qp_token, qp_h, 64:]
+            for qp_c in hl.static_range(1, b_chunks):
+                qp_lo = qp_lo + q_parts_heads[qp_c, qp_token, qp_h, :64]
+                qp_hi = qp_hi + q_parts_heads[qp_c, qp_token, qp_h, 64:]
+            qp_lo = rope_interleaved(
+                qp_lo.to(torch.bfloat16).to(torch.float32),
+                qp_cos[None, :],
+                qp_sin[None, :],
+                sin_first=True,
+            )
+            qp_hi = qp_hi.to(torch.bfloat16).to(torch.float32)
+            qp_max = torch.maximum(
+                torch.amax(torch.abs(qp_lo), dim=1), torch.amax(torch.abs(qp_hi), dim=1)
+            )
+            qp_scale = torch.clamp(qp_max, min=1e-4) / 448.0
+            qp_inv_scale = 1.0 / qp_scale
+            q8[qp_token, qp_h, :64] = torch.clamp(
+                qp_lo * qp_inv_scale[:, None], -448.0, 448.0
+            ).to(torch.float8_e4m3fn)
+            q8[qp_token, qp_h, 64:] = torch.clamp(
+                qp_hi * qp_inv_scale[:, None], -448.0, 448.0
+            ).to(torch.float8_e4m3fn)
+            q_scale[qp_token, qp_h] = qp_scale
+        else:
+            # (finite logits for the keys SGLang's top-k takes whole: 512 a task)
+            qp_cols = qp_h.begin // 8 * 512 + hl.arange(512)
+            hl.store(
+                logits,
+                [qp_t.begin, qp_cols],
+                hl.zeros([512], dtype=torch.float32),
+                extra_mask=qp_cols < pages_w * page,
+            )
 
     hl.pdl_launch_dependents()
     # logits per work item (``glm5_3_indexer_tp4``'s schedule)
     for lg_w in hl.tile(logit_tasks, block_size=1):
         lg_len = lengths[rows - 1]
-        lg_pages = (lg_len + page - 1) // page
+        lg_pages = torch.where(lg_len > top_k, (lg_len + page - 1) // page, 0)
         lg_ipp = torch.where(lg_pages * row_groups <= logit_tasks, row_groups, 1)
         lg_gpi = row_groups // lg_ipp
         lg_items = lg_pages * lg_ipp
@@ -366,6 +387,11 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             out = compile_kernel(args)(*args)
             torch.cuda.synchronize()
             rows = []
+            if int(inp["lengths"][-1]) <= 2048:
+                say(
+                    f"rank{rank} T={tokens} context {context}: skipped (top-k takes every key)"
+                )
+                continue
             ok &= report(
                 rows, "queries (FP8)", out[1][:tokens].float(), ref["q8"].float(), 2e-2
             )
