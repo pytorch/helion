@@ -24,6 +24,7 @@ from .... import exc
 from ...ast_extension import create
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
+from .._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import is_name_assign
@@ -397,6 +398,7 @@ class _StoreThreadAxes(NamedTuple):
     unique_predicate: set[int]
     zero_safe_predicate: set[int]
     bounded_zero_safe_predicate: frozenset[int] = frozenset()
+    atomic_indexed_axes: frozenset[int] = frozenset()
 
 
 def _contains_sync_threads(stmt: ast.AST) -> bool:
@@ -1030,6 +1032,14 @@ def _store_thread_axes(
                 for predicate, axes in zip(predicates, predicate_axes, strict=True)
             )
         ),
+        atomic_indexed_axes=(
+            cast(
+                "frozenset[int]",
+                getattr(store, HELION_ATOMIC_INDEXED_AXES_ATTR, frozenset()),
+            )
+            if atomic_parts is not None
+            else frozenset()
+        ),
     )
 
 
@@ -1100,7 +1110,9 @@ def _redundant_thread_axis_owner_exprs(
     flow use none of those coordinates is otherwise emitted by every redundant
     thread. Gate only an axis proven absent from the complete statement. If the
     stored value varies on an unaddressed axis, reject instead of silently
-    choosing one conflicting writer.
+    choosing one conflicting writer — except for an atomic RMW whose logical
+    coverage (``HELION_ATOMIC_INDEXED_AXES_ATTR``) explicitly includes that
+    physical axis, so every thread along it intentionally issues its own RMW.
     """
     redundant_axes: set[int] = set()
     for _, marker in markers:
@@ -1115,12 +1127,16 @@ def _redundant_thread_axis_owner_exprs(
         for axis in sorted(strides):
             if axis != reduce_axis:
                 redundant_axes.add(axis)
-    return _thread_axis_owner_exprs(redundant_axes, store_axes)
+    return _thread_axis_owner_exprs(
+        redundant_axes, store_axes, allow_atomic_value_axes=True
+    )
 
 
 def _thread_axis_owner_exprs(
     redundant_axes: set[int],
     store_axes: _StoreThreadAxes | None,
+    *,
+    allow_atomic_value_axes: bool = False,
 ) -> list[str]:
     """Choose one writer along physical axes absent from a logical store."""
     if store_axes is None:
@@ -1130,6 +1146,14 @@ def _thread_axis_owner_exprs(
         if axis in store_axes.address or axis in store_axes.unique_predicate:
             continue
         if axis in store_axes.value:
+            if allow_atomic_value_axes and axis in store_axes.atomic_indexed_axes:
+                # Every thread along a physical axis owned by one of the
+                # atomic's logically covered blocks
+                # (``_cute_atomic_indexed_blocks``) intentionally issues its
+                # own RMW, even when the address broadcasts across that axis
+                # (for example, ``expand(tile_y, tile_x, rdim)`` with a
+                # ``tile_y``-varying update value).
+                continue
             raise exc.BackendUnsupported(
                 "cute",
                 "lane reduction store aliases a value-varying thread axis",
