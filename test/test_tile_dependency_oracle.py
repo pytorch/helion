@@ -799,6 +799,34 @@ def _rebinds_an_input_to_a_view(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _stores_reshaped_pairs_of_a_run(x: torch.Tensor) -> torch.Tensor:
+    """Root 0's tiles over 40 store pairs 2i, 2i + 1 of their lanes'
+    indices through a reshape, which takes them off the position a tile mask
+    cuts: the last tile (32 to 47 at blocks of 16) stores x[64:96], 80 to 95
+    past its loop, which root 1's task over them waits for."""
+    out = torch.empty_like(x)
+    for t in hl.tile(40):
+        run = t.begin + hl.arange(t.block_size)
+        pairs = (run[:, None] * 2 + hl.arange(2)[None, :]).reshape([t.block_size * 2])
+        x[pairs] = hl.zeros([t.block_size * 2], dtype=x.dtype)
+    for t in hl.tile(x.size(0)):
+        out[t] = x[t] * 2
+    return out
+
+
+def _stores_reshaped_pairs_of_a_tile(x: torch.Tensor) -> torch.Tensor:
+    """``_stores_reshaped_pairs_of_a_run`` through the tile's own indices."""
+    out = torch.empty_like(x)
+    for t in hl.tile(40):
+        pairs = (t.index[:, None] * 2 + hl.arange(2)[None, :]).reshape(
+            [t.block_size * 2]
+        )
+        x[pairs] = hl.zeros([t.block_size * 2], dtype=x.dtype)
+    for t in hl.tile(x.size(0)):
+        out[t] = x[t] * 2
+    return out
+
+
 def _f32(*shape: int) -> tuple[torch.Tensor]:
     return (torch.randn(shape) * 100,)
 
@@ -914,6 +942,18 @@ CASES = {
     "rebound_input_view": (
         _kernel(_rebinds_an_input_to_a_view),
         _f32(64, 192),
+        (1, 0, 0),
+        (),
+    ),
+    "reshaped_pairs_of_a_run": (
+        _kernel(_stores_reshaped_pairs_of_a_run),
+        _f32(128),
+        (1, 0, 0),
+        (),
+    ),
+    "reshaped_pairs_of_a_tile": (
+        _kernel(_stores_reshaped_pairs_of_a_tile),
+        _f32(128),
         (1, 0, 0),
         (),
     ),
