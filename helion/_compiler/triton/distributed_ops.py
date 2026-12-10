@@ -1788,14 +1788,7 @@ def _stale(peer_epoch: str, polls: list[InbandPoll]) -> str:
         "tl.sum((" + " | ".join(stale(poll) for poll in group) + ").to(tl.int32))"
         for group in _by_group(polls).values()
     )
-    asm = (
-        "{ .reg .pred p, q; setp.ne.s32 p, $1, 0; "
-        f"bar.red.or.pred q, 0, {polls[0].threads}, p; selp.s32 $0, 1, 0, q; }}"
-    )
-    return (
-        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', args=[{flags}], "
-        "dtype=tl.int32, is_pure=False, pack=1)"
-    )
+    return _vote_or(flags, polls[0].threads)
 
 
 def _wait_clock(dummy: str) -> str:
