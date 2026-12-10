@@ -35,9 +35,9 @@ from ..fx_side_effects import is_effectful_void_op
 from ..host_function import HostFunction
 from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _in_warp_specialized_loop
-from ..indexing_strategy import proves_multiple
 from ..tile_dependency import LAMPORT_KEYS
 from ..tile_dependency import TILE_ACCESS_META
+from ..tile_dependency import _coefficient_multiple
 from ..tile_dependency import _concrete_integer
 from ..tile_strategy import DeviceLoopState
 from .spin_loops import pin_num_stages_one
@@ -1217,24 +1217,6 @@ def _and_terms(mask: ast.AST | None) -> list[ast.AST]:
     return terms
 
 
-def _op_name(node: object) -> str:
-    """An FX call's operator name without overload, e.g. ``add`` for
-    ``aten.add.Tensor``; empty for anything else."""
-    if not isinstance(node, torch.fx.Node):
-        return ""
-    target = node.target
-    packet = getattr(target, "overloadpacket", None)
-    return str(getattr(packet if packet is not None else target, "__name__", ""))
-
-
-def _is_arange(node: object) -> bool:
-    """``hl.arange(n)``: an iota or arange from 0 with step 1."""
-    if _op_name(node) not in ("arange", "iota"):
-        return False
-    assert isinstance(node, torch.fx.Node)
-    return bool(node.kwargs.get("start", 0) == 0 and node.kwargs.get("step", 1) == 1)
-
-
 def tagged_tile(
     state: CodegenState,
     fake_tensor: torch.Tensor,
@@ -1248,15 +1230,8 @@ def tagged_tile(
     tensor would poll words nobody pushes). Returns the tensor's strides; raises
     TaggedPeerFallback otherwise."""
     fallback = TaggedPeerFallback
-    assert state.fx_node is not None
     env = CompileEnvironment.current()
-    index = state.fx_node.args[1]
-    if (
-        access.has_explicit_mask
-        or not isinstance(index, (list, tuple))
-        or len(index) != fake_tensor.ndim
-        or access.subscript_dims != tuple(range(fake_tensor.ndim))
-    ):
+    if access.has_explicit_mask or len(access.spans) != fake_tensor.ndim:
         raise fallback(f"{access.tensor_name}: an unmasked load indexing every dim")
     # T2 made the shape and strides concrete.
     shape = [
@@ -1267,43 +1242,31 @@ def tagged_tile(
         _concrete_integer(stride, description="tagged stride")
         for stride in access.tensor_strides
     ]
+
+    def block_size(block_id: int) -> int:
+        return env.block_sizes[block_id].from_config_int(state.config)
+
     extents: list[int] = []
     aligned: list[bool] = []
-    for dim, item in enumerate(index):
-        stride = strides[dim]
-        block_id = access.subscript_affine_block_ids[dim]
-        if isinstance(item, slice):
-            # The whole dimension, as a (power-of-two) ring box.
-            if item != slice(None) or shape[dim] & (shape[dim] - 1):
-                raise fallback(f"{access.tensor_name}: a partial or padded slice")
-            extent, multiple = shape[dim], True
-        elif isinstance(item, int):
-            extent, multiple = 1, item % lanes == 0
-        elif block_id is not None and access.subscript_offsets[dim] is not None:
-            scale = access.subscript_index_scales[dim]
-            offset = cast("int", access.subscript_offsets[dim])
-            scalar = access.subscript_is_scalar[dim]
-            block = env.block_sizes[block_id].from_config_int(state.config)
-            # A tile steps through the dimension from 0 and tiles it exactly.
-            if not scalar and (scale != 1 or offset or shape[dim] % block):
-                raise fallback(f"{access.tensor_name}: a tile not tiling its dim")
-            extent = 1 if scalar else block
-            multiple = (scale * block) % lanes == 0 and offset % lanes == 0
-        elif (
-            isinstance(item, torch.fx.Node)
-            and _op_name(item) in ("add", "add_")
-            and len(item.args) == 2
-            and any(_is_arange(arg) for arg in item.args)
-            and access.subscript_static_extents[dim]
-        ):
-            # start + hl.arange(n): starts at multiples of n tile the dim exactly.
-            other = next(arg for arg in item.args if not _is_arange(arg))
-            extent = cast("int", access.subscript_static_extents[dim])
-            if shape[dim] % extent or not proves_multiple(state, other, extent):
-                raise fallback(f"{access.tensor_name}: a vector not tiling its dim")
-            multiple = proves_multiple(state, other, lanes)
-        else:
+    for span, size, stride in zip(access.spans, shape, strides, strict=True):
+        extent = None if span is None else span.elements(block_size)
+        if span is None or extent is None:
             raise fallback(f"{access.tensor_name}: an index whose start is unknown")
+        if span.whole(size):
+            # The whole dimension, as a (power-of-two) ring box.
+            if size & (size - 1):
+                raise fallback(f"{access.tensor_name}: a partial or padded slice")
+        elif extent != 1 and (
+            size % extent
+            or not _coefficient_multiple(span.offset, extent)
+            # A run of tiles steps through the dimension from 0 in tiles.
+            or (span.axis is not None and span.scale() != 1)
+        ):
+            raise fallback(f"{access.tensor_name}: a run not tiling its dim")
+        # Each task's run starts at a multiple of ``lanes``.
+        multiple = _coefficient_multiple(span.offset, lanes) and (
+            span.axis is None or extent % lanes == 0
+        )
         extents.append(extent)
         aligned.append(multiple or stride % lanes == 0)
     big = [dim for dim, extent in enumerate(extents) if extent != 1]

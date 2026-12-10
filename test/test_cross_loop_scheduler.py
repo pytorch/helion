@@ -1587,16 +1587,9 @@ def _access(
         tensor_shape=(128,),
         tensor_strides=(1,),
         storage_offset=0,
-        subscript_dims=(0,),
-        subscript_affine_block_ids=(block_id,),
-        subscript_index_scales=(1,),
-        subscript_offsets=(0,),
-        subscript_is_scalar=(False,),
         has_explicit_mask=False,
         layout_is_symbolically_exact=exact,
         layout_is_injective=True,
-        subscript_is_full_slice=(False,),
-        subscript_static_extents=(),
         spans=(
             Span(
                 block_id,

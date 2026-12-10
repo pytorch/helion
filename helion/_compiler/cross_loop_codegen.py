@@ -60,6 +60,7 @@ from .tile_dependency import CoordinateRelation
 from .tile_dependency import DenseTaskOrder
 from .tile_dependency import TileDependencyKind
 from .tile_dependency import _concrete_integer
+from .tile_dependency import _entry_position
 from .tile_dependency import _logical_expression_bounds
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import instantiate_coordinate_domains
@@ -2293,46 +2294,29 @@ def _pushed_share(
         _concrete_integer(extent, description="tagged shape")
         for extent in store.tensor_shape
     ]
-    spans = store.subscript_dense_spans or (None,) * len(store.subscript_dims)
     bounds: list[tuple[int, int]] = []
-    for dim, size in enumerate(shape):
-        if dim not in store.subscript_dims:
-            bounds.append((0, size))
-            continue
-        position = store.subscript_dims.index(dim)
-        block_id = store.subscript_affine_block_ids[position]
-        offset = store.subscript_offsets[position]
-        if store.subscript_is_full_slice[position]:
-            bounds.append((0, size))
-            continue
-        # Whole tiles of the axis: tile c covers [c, c + 1) * block * scale.
-        span = spans[position]
-        if span is None and block_id is not None and offset is not None:
-            span = (
-                (block_id, 1, offset)
-                if store.subscript_index_scales[position] == 1
-                and not store.subscript_is_scalar[position]
-                else None
-            )
-        if span is not None:
-            axis = family.axis(span[0])
-            extent = axis.extent if axis is not None else None
-            if not (
-                axis is not None
-                and axis.canonical_origin
-                and isinstance(extent, int | sympy.Integer)
-                and int(extent) % block_size(span[0]) == 0
-            ):
-                return None
-            bounds.append((span[2], span[2] + int(extent) * span[1]))
-            continue
-        # A static index or vector, e.g. ``start + hl.arange(n)``.
-        static = store.subscript_static_extents[position] or (
-            1 if store.subscript_is_scalar[position] else None
-        )
-        if block_id is not None or offset is None or static is None:
+    for span in store.spans:
+        elements = None if span is None else span.elements(block_size)
+        offset = None if span is None else sympy.sympify(span.offset)
+        if elements is None or offset is None or not offset.is_Integer:
             return None
-        bounds.append((offset, offset + static))
+        if span.axis is None:
+            # The same run in every task: the whole dimension, or a static
+            # index or vector, e.g. ``start + hl.arange(n)``.
+            bounds.append((int(offset), int(offset) + elements))
+            continue
+        # Whole tiles of a root axis: tile c covers offset + [c, c + 1) * elements.
+        axis = family.axis(span.axis)
+        extent = axis.extent if axis is not None else None
+        if not (
+            axis is not None
+            and axis.canonical_origin
+            and isinstance(extent, int | sympy.Integer)
+            and int(extent) % block_size(span.axis) == 0
+        ):
+            return None
+        count = int(extent) // block_size(span.axis)
+        bounds.append((int(offset), int(offset) + count * elements))
     shares = [dim for dim, size in enumerate(shape) if bounds[dim] != (0, size)]
     if len(shares) != 1:
         return None
@@ -2364,8 +2348,8 @@ def _presence_layout(
         len(shape) >= 2
         and 0 < rows <= 32
         and rows & (rows - 1) == 0
-        and store.subscript_dims == tuple(range(len(shape)))
-        and store.subscript_is_full_slice[-2]
+        and (span := store.spans[-2]) is not None
+        and span.whole(rows)
         and all(
             graph.inband_extent(store, dim, block_size) == 1
             for dim in range(len(shape) - 2)
@@ -2426,7 +2410,8 @@ def _scatter_layout(
     for allocation_id, store in stores.items():
         position = graph.scatter_position(allocation_id)
         assert position is not None
-        index = scatter_operands(device_ir, store)[0][position]
+        subscript = scatter_operands(device_ir, store)[0]
+        index = subscript[_entry_position(subscript, position)]
         assert isinstance(index, torch.fx.Node)
         rows = index.meta["val"]
         assert rows.ndim <= 1, "R10"
