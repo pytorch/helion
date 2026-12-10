@@ -2,20 +2,28 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import hashlib
 import json
+import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
+import weakref
 
 from benchmarks.cute import compare_example_backends as compare
 from benchmarks.cute import example_baselines as baselines
+from benchmarks.cute import example_case_bench as case_bench
 from benchmarks.cute import example_cases as cases
 from benchmarks.cute.example_report import aggregate
 from benchmarks.cute.example_report import report_results
 import pytest
 import torch
 import torch._dynamo.exc
+
+import helion
+from helion._testing import import_example
 
 pytestmark = pytest.mark.cpu_only
 
@@ -613,14 +621,227 @@ def test_graph_state_warmup_reports_the_first_timed_readings_state(monkeypatch):
     assert baselines.graph_state_warmup() == benchmarking._GRAPH_WARMUP_NOTE
 
 
+def test_live_example_kernels_finds_an_imported_example():
+    add = import_example("add")
+    found = baselines.live_example_kernels()
+    assert found["examples.add.add"] is add.add
+
+
+def test_live_example_kernels_passes_over_a_kernel_without_a_module():
+    # Any kernel alive in the process is looked at, another test's included:
+    # one of a function without a module is no example's.
+    def nameless(x):
+        return x
+
+    nameless.__module__ = None  # type: ignore[assignment]
+    kernel = helion.kernel(nameless)
+    add = import_example("add")
+    found = baselines.live_example_kernels()
+    assert found["examples.add.add"] is add.add
+    assert all(value is not kernel for value in found.values())
+
+
+def test_live_example_kernels_finds_the_linear_attention_engine():
+    # The linear examples define no kernel of their own.
+    import_example("linear.example_kda")
+    found = baselines.live_example_kernels()
+    engine = "examples.linear.linear_attention_engine"
+    assert f"{engine}.recurrent_step_fused" in found
+
+
+def test_live_example_kernels_passes_over_dead_weakref_proxies(monkeypatch):
+    # Every object of the process is looked at, and every global of an
+    # example module; a proxy whose referent is gone raises ReferenceError on
+    # any access, its ``__class__`` included.
+    class Plain:
+        pass
+
+    class Called:
+        def __call__(self):
+            pass
+
+    referents = [Plain(), Called()]
+    proxies = [weakref.proxy(referent) for referent in referents]
+    del referents
+    assert [type(proxy) for proxy in proxies] == list(weakref.ProxyTypes)
+    add = import_example("add")
+    monkeypatch.setattr(add, "dead_proxy", proxies[1], raising=False)
+    assert baselines.live_example_kernels()["examples.add.add"] is add.add
+
+
+@pytest.mark.parametrize(
+    ("backend", "body", "other"),
+    [
+        ("triton", "_nvfp4_gemv_bf16in_triton_body", "_nvfp4_gemv_bf16in_body"),
+        ("cute", "_nvfp4_gemv_bf16in_body", "_nvfp4_gemv_bf16in_triton_body"),
+    ],
+)
+def test_live_example_kernels_builds_cached_factories(
+    monkeypatch, backend, body, other
+):
+    # nvfp4_gemv builds its kernels in cached factories, the Triton ones in
+    # factories that take the backend; a pin can only name a kernel that
+    # exists, so the one the example launches under the backend of the
+    # process is there before the first call.
+    monkeypatch.setenv("HELION_BACKEND", backend)
+    example = import_example("nvfp4_gemv")
+    kernels = baselines.live_example_kernels()
+    # (No GPU: the example goes as far as calling its kernel.)
+    monkeypatch.setattr(helion.Kernel, "__call__", lambda self, *args: None)
+
+    def run_pinned(name):
+        stubs = {found: SimpleNamespace(configs=None) for found in kernels}
+        pin = [f'{name}={{"block_sizes": [16]}}']
+        applied = case_bench.pin_configs(SimpleNamespace(pin_from=None, pin=pin), stubs)
+        # (``name@2``: this process may hold the Triton body's kernel of
+        # another backend too, from the other case of this test.)
+        assert {found.split("@")[0] for found in applied[name]} == {
+            f"examples.nvfp4_gemv.{name}"
+        }
+        with case_bench.pinned_kernels_run(applied, kernels):
+            example.nvfp4_gemv_bf16in(
+                torch.zeros(1, 8, dtype=torch.uint8),
+                torch.zeros(16, dtype=torch.bfloat16),
+                torch.zeros(example.swizzled_scale_numel(1, 1), dtype=torch.uint8),
+            )
+
+    run_pinned(body)
+    # The other backend's kernel was built as well and the example never
+    # launches it: a pin for it would change nothing, and is rejected.
+    with pytest.raises(SystemExit, match=f"Pin '{other}' .* did not run"):
+        run_pinned(other)
+
+
+def cpu_case_bench(monkeypatch, tmp_path, case, kernels, *argv):
+    """Run ``case_bench.main`` on a CPU case with its CUDA timers replaced;
+    ``kernels`` stands for the example kernels found in the process."""
+    output = tmp_path / "result.json"
+    command = "example_case_bench.py --module add --shape 0 --no-graph --json"
+    monkeypatch.setattr(sys, "argv", [*command.split(), str(output), *argv])
+    # main() configures the environment of its process: of a copy, here.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(cases, "collect", lambda module, shape: [case])
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(case_bench, "example_kernels", lambda module: kernels)
+    monkeypatch.setattr(baselines, "_event_ms", lambda fn: 1.0)
+    monkeypatch.setattr(baselines, "active_kernel_configs", list)
+    case_bench.main()
+    return json.loads(output.read_text())
+
+
+@torch.no_grad()
+def test_case_bench_judges_an_implementation_by_its_own_tolerance(
+    monkeypatch, tmp_path
+):
+    # As the comparison worker does: the baseline the catalogue allows a
+    # looser bound passes at that bound, and the Helion kernel off by the
+    # same amount is held to the case's.
+    case = cases.Case(
+        "test",
+        "00_forward",
+        (torch.zeros(4),),
+        {"helion": lambda value: value + 0.25},
+        {"aten": lambda value: value.clone(), "loose": lambda value: value + 0.25},
+        rtol=0.0,
+        atol=0.1,
+        tolerances={"baselines:loose": (0.0, 0.5)},
+        auto_compile=False,
+    )
+    loose = cpu_case_bench(
+        monkeypatch, tmp_path, case, {}, "--provider", "baselines", "--impl", "loose"
+    )
+    assert loose["eager_correctness"] == "pass"
+    with pytest.raises(AssertionError):
+        cpu_case_bench(monkeypatch, tmp_path, case, {}, "--provider", "cute")
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("enter", ["call", "bind"])
+def test_case_bench_stops_when_a_pin_reached_no_kernel_the_case_ran(
+    monkeypatch, tmp_path, enter
+):
+    # The example built two kernels and the case launches one of them (as
+    # nvfp4_gemv does per backend): a pin for the other is accepted, since
+    # the kernel exists, and would leave the timed kernel as it was. What the
+    # case launches is what it enters, by a call or (autodiff) by ``bind``:
+    # nothing is kept in ``_bound_kernels`` here, as for a kernel whose
+    # bindings are made afresh, and the reference's use of the other kernel
+    # does not count.
+    def launched(value):
+        return value
+
+    def idle(value):
+        return value
+
+    kernels = {
+        f"examples.add.{fn.__name__}": helion.kernel(fn) for fn in (launched, idle)
+    }
+    monkeypatch.setattr(helion.Kernel, "__call__", lambda self, value: value.clone())
+    monkeypatch.setattr(helion.Kernel, "bind", lambda self, args: torch.clone)
+    entries = {
+        "call": lambda kernel, value: kernel(value),
+        "bind": lambda kernel, value: kernel.bind((value,))(value),
+    }
+    candidate, reference = (
+        functools.partial(entries[enter], kernel) for kernel in kernels.values()
+    )
+    case = cases.Case(
+        "test",
+        "00_forward",
+        (torch.zeros(4),),
+        {"helion": candidate},
+        {"aten": reference},
+    )
+    config = '{"block_sizes": [16]}'
+    with pytest.raises(SystemExit, match="Pin 'idle' .* did not run"):
+        cpu_case_bench(monkeypatch, tmp_path, case, kernels, "--pin", f"idle={config}")
+    assert not (tmp_path / "result.json").exists()
+    result = cpu_case_bench(
+        monkeypatch, tmp_path, case, kernels, "--pin", f"launched={config}"
+    )
+    assert result["mode"] == "pinned" and result["eager_correctness"] == "pass"
+    assert kernels["examples.add.launched"].configs == [helion.Config(block_sizes=[16])]
+    assert not any(kernel._bound_kernels for kernel in kernels.values())
+
+
+def test_pins_that_reach_one_kernel_all_apply():
+    # A kernel can be named twice: by its bare and its full name, or as
+    # ``name`` and ``name@2`` by a record of two kernels of one function
+    # (each entry matches both). It takes the distinct configs of every pin
+    # that reaches it, whatever the order of the pins.
+    def pinned(*pin):
+        kernels = {
+            name: SimpleNamespace(configs=None)
+            for name in ("examples.add.add", "examples.add.add@2")
+        }
+        applied = case_bench.pin_configs(
+            SimpleNamespace(pin_from=None, pin=list(pin)), kernels
+        )
+        assert all(matches == list(kernels) for matches in applied.values())
+        (configs, same) = (kernel.configs for kernel in kernels.values())
+        assert configs == same
+        return configs, list(applied)
+
+    small, large = (helion.Config(block_sizes=[size]) for size in (16, 32))
+    assert pinned(
+        'add={"block_sizes": [16]}',
+        'examples.add.add@2={"block_sizes": [32]}',
+        'examples.add.add={"block_sizes": [16]}',
+    ) == ([small, large], ["add", "examples.add.add@2", "examples.add.add"])
+    assert pinned(
+        'examples.add.add={"block_sizes": [32]}', 'add={"block_sizes": [16]}'
+    ) == ([large, small], ["examples.add.add", "add"])
+    # One name given twice with one config is one config: with two, the
+    # kernel would search among them instead of running the pin as given.
+    repeated = 'add={"block_sizes": [16]}'
+    assert pinned(repeated, repeated) == ([small], ["add"])
+
+
 def test_pins_match_a_kernel_recorded_with_a_duplicate_suffix(tmp_path):
     # ``name@2`` marks a second kernel built from one function; which of the
     # two gets the suffix depends on the collector's order, so a pin read
     # from a record that named ``name@2`` must still apply.
-    from benchmarks.cute import example_case_bench as case_bench
-
-    import helion
-
     record = tmp_path / "record.json"
     record.write_text(
         json.dumps(
