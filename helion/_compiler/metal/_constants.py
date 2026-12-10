@@ -32,6 +32,11 @@ NO_FP_CONTRACTION_GLOBAL = "_METAL_NO_FP_CONTRACTION"
 #: (``EmitState.quotients``).
 INDEX_32_GLOBAL = "_METAL_INDEX_32"
 
+#: How many of a fragment K loop's shared runs load a tile early
+#: (``metal_fragment_prefetch``): codegen records it as this module global
+#: where it isn't 0, which MSL emission reads (``EmitState.prefetch_runs``).
+PREFETCH_GLOBAL = "_METAL_FRAGMENT_PREFETCH"
+
 #: The kernel parameter that holds a thread's index in its threadgroup's row
 #: when ``metal_flat_threadgroup`` dispatches the threads as one row
 #: (``metal_jit._generate_msl_kernel``), from which the kernel lays out ``tid``.
