@@ -79,6 +79,7 @@ from .handler_ops import scalar_value_dtype
 from .launch_shape import LINEAR_THREAD
 from .local_atomic import local_atomic_allocations
 from .local_atomic import prove_local_atomics
+from .matmul_utils import SHAPE_QUERY_TARGETS
 from .matmul_utils import cute_static_k_invariant_extent
 from .native_s2f6_contract import native_s2f6_asm_matches
 from .pure_producer_regions import pure_producer_plan
@@ -1571,7 +1572,10 @@ def computed_fragment_supported(
             seen.add(source)
             if source in sources:
                 return True
-            if source.target in (memory_ops.load, _tracing_ops._host_tensor):
+            if (
+                source.target in (memory_ops.load, _tracing_ops._host_tensor)
+                or source.target in SHAPE_QUERY_TARGETS
+            ):
                 continue
             if source in captures:
                 pending.append(captures[source])

@@ -52,6 +52,7 @@ from .._ast_pass_utils import names_written
 from .._ast_pass_utils import resolve_alias
 from .._ast_pass_utils import tensor_roots_may_alias
 from ..passes.pipeline import _reload_modes
+from ..persistent_branch_vec import _binding_write_roots
 from ..register_tile_admission import RegisterTileOptions
 from ..register_tile_admission import RegisterTileUnsupported
 from .markers import _CUTE_THREAD_VARYING_INTRINSICS
@@ -1117,59 +1118,61 @@ def _split_one_lane_loop(
             scalar_definitions,
         )
 
-    # The hand-backs of the values this lane carries through a serial loop
-    # around it (``_lane_carry_nest``) run in the accumulate pass with the
-    # producers of those values, which read no reduction: every load of the
-    # lanes is issued before the reductions combine, and nothing but the
-    # consumers' own inputs stays live across them.  A carried value that
-    # did read one (or a producer that cannot be rerun) leaves the
-    # hand-backs with the consumers, where the owner guards refuse a
-    # statement that is no store, and so does a producer behind a marker
-    # that binds the marker's input again (``product = product * 2.0``
-    # ahead of ``dot = dot + product``, or the update of a carried value
-    # that is itself reduced): the reductions' accumulations follow the
-    # pass's other statements, where they would read the later binding.
-    # ``_lane_carry_nest`` declines such nests itself, and these checks do
-    # not rely on it.
-    carry_indices = {
+    # ``_lane_carry_nest`` tags the hand-backs (``next.append(v)``) of values
+    # this lane carries through an enclosing serial loop with
+    # ``HELION_LANE_CARRY_ATTR``.  Each hand-back whose backward slice reads no
+    # lane reduction — and contains no side effect, unduplicatable op, or
+    # post-marker rebind of a marker input (``product = product * 2.0`` ahead
+    # of ``dot = dot + product``, or the update of a carried value that is
+    # itself reduced) — joins the accumulate pass so every load runs once ahead
+    # of the reduction combine and nothing beyond the consumers' own inputs
+    # stays live across them.  A hand-back whose backward slice reads a lane
+    # reduction (e.g. RMSNorm backward updating a weight-gradient carry from
+    # ``rsqrt(sum(x**2, -1))``) — and has no other phase-1 disqualifier — stays
+    # in the consume pass without an owner guard, where it appends one element
+    # per lane to the thread-private carry list after the reductions finalize.
+    # Any other ineligible hand-back (such as a post-marker input rebind or a
+    # reduced carry) stays unexempted with the consumers, where the owner
+    # guards refuse a statement that is no store.
+    all_carry_indices = {
         index
         for index in tail_indices
         if getattr(body[index], HELION_LANE_CARRY_ATTR, False)
     }
-    if carry_indices and running_sum is None:
-        carry_slice = set(carry_indices)
-        for index in carry_indices:
+    carry_indices: set[int] = set()
+    consume_carry_indices: set[int] = set()
+    if all_carry_indices and running_sum is None:
+        for index in sorted(all_carry_indices):
             indices, _written = _backward_slice(
                 body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
             )
-            carry_slice.update(indices)
-        if (
-            carry_slice & marker_indices
-            or any(
-                _contains_unduplicatable_op(body[index])
-                or (index not in carry_indices and _has_side_effect(body[index]))
-                for index in carry_slice
-            )
-            or any(
-                index > marker_index
+            single_slice = {index, *indices}
+            has_invalid_carry_effect = any(
+                _contains_unduplicatable_op(body[stmt_index])
+                or (stmt_index != index and _has_side_effect(body[stmt_index]))
+                for stmt_index in single_slice
+            ) or any(
+                stmt_index > marker_index
                 and rename_groups.get(marker.input_name, marker.input_name)
                 in {
                     rename_groups.get(name, name)
-                    for name in ReadWrites.from_ast(body[index]).writes
+                    for name in ReadWrites.from_ast(body[stmt_index]).writes
                 }
                 for marker_index, marker in markers
-                for index in carry_slice
+                for stmt_index in single_slice
             )
-        ):
-            carry_indices = set()
-        else:
-            # The producers join the accumulate pass: a statement the
-            # consume pass needs as well is copied for it, like the
-            # producers of the reductions' inputs.
-            phase1_index_set |= carry_slice
+            if has_invalid_carry_effect:
+                # Rebinding a reduction's input behind its marker, or an
+                # unduplicatable / side-effecting carry producer, cannot run in
+                # either pass: leave it unexempted so owner guards refuse it.
+                continue
+            if single_slice & marker_indices:
+                consume_carry_indices.add(index)
+                continue
+            carry_indices.add(index)
+            phase1_index_set |= single_slice
+        if carry_indices:
             phase1_indices = sorted(phase1_index_set)
-    else:
-        carry_indices = set()
 
     marker_dependencies = [
         (marker, _forward_live_names(body, {marker.result_var}))
@@ -1322,7 +1325,11 @@ def _split_one_lane_loop(
             )
 
     keep_indices = _live_phase2_indices(phase2_body)
-    varying_indices = {i for i, s in enumerate(phase2_body) if is_lane_varying(s)}
+    varying_indices = {
+        i
+        for i, s in enumerate(phase2_body)
+        if is_lane_varying(s) or phase2_indices[i] in consume_carry_indices
+    }
     after_consume = _lane_invariant_tail_after_consume(
         phase2_body,
         invariant=set(range(len(phase2_body))) - varying_indices,
@@ -1342,12 +1349,20 @@ def _split_one_lane_loop(
     for i, s in enumerate(phase2_body):
         if i in varying_indices and i not in keep_indices:
             continue
-        owner_exprs = _lane_reduction_owner_exprs_for_statement(
-            s,
-            markers,
-            marker_dependencies,
-            thread_axes_before.get(id(s), thread_axis_names),
-            scalar_defs_before.get(id(s), {}),
+        # Thread-private carry hand-backs (``next.append(v)``) from
+        # ``_lane_carry_nest`` that read a lane reduction stay in the consume
+        # pass; they touch no shared memory and run once per lane without an
+        # owner guard.
+        owner_exprs = (
+            []
+            if phase2_indices[i] in consume_carry_indices
+            else _lane_reduction_owner_exprs_for_statement(
+                s,
+                markers,
+                marker_dependencies,
+                thread_axes_before.get(id(s), thread_axis_names),
+                scalar_defs_before.get(id(s), {}),
+            )
         )
         if (
             phase2_indices[i] in hoisted_indices
@@ -4351,6 +4366,7 @@ def interchange_lane_outside_serial_reductions(
     range_facts: SerialRangeFacts | None = None,
     rename_groups: Mapping[str, str] | None = None,
     new_var: Callable[[str], str] | None = None,
+    proven_int32_names: frozenset[str] = frozenset(),
 ) -> list[ast.AST]:
     """Interchange a ``for LANE: ... for MB: ...`` nest whose inner serial loop
     contains ``_helion_lane_reduce`` markers.
@@ -4409,19 +4425,24 @@ def interchange_lane_outside_serial_reductions(
 
     Returns ``body`` unchanged when no such pattern is present.
     """
+    from ..interchanged_store_dce import update_proven_int32_names
+
     new_body: list[ast.AST] = []
+    int32_names = set(proven_int32_names)
     for stmt in body:
-        new_body.extend(
-            _interchange_stmt(
-                stmt,
-                proven_disjoint_tensor_pairs or set(),
-                protected_names or set(),
-                proven_tensor_stride_values or {},
-                range_facts,
-                rename_groups or {},
-                new_var,
-            )
+        replaced = _interchange_stmt(
+            stmt,
+            proven_disjoint_tensor_pairs or set(),
+            protected_names or set(),
+            proven_tensor_stride_values or {},
+            range_facts,
+            rename_groups or {},
+            new_var,
+            frozenset(int32_names),
         )
+        new_body.extend(replaced)
+        for out_stmt in replaced:
+            update_proven_int32_names(out_stmt, int32_names)
     return new_body
 
 
@@ -4433,10 +4454,39 @@ def _interchange_stmt(
     range_facts: SerialRangeFacts | None,
     rename_groups: Mapping[str, str],
     new_var: Callable[[str], str] | None,
+    proven_int32_names: frozenset[str] = frozenset(),
 ) -> list[ast.AST]:
+    from ..interchanged_store_dce import _range_iter_is_int32
+
+    child_int32 = set(proven_int32_names)
+    orelse_int32 = proven_int32_names
+    if isinstance(stmt, (ast.For, ast.While)):
+        # A loop body may rebind a pre-loop name to a wider type on a later
+        # iteration or before entering its ``else`` clause, so drop every name
+        # written inside the loop before entering ``body`` or ``orelse``; keep
+        # a dynamic ``range`` loop's own target in ``body`` when not overwritten.
+        body_writes = set().union(*(_binding_write_roots(s) for s in stmt.body))
+        child_int32.difference_update(body_writes)
+        if isinstance(stmt, ast.For):
+            child_int32.difference_update(_binding_write_roots(stmt.target))
+            orelse_int32 = frozenset(child_int32)
+            if (
+                isinstance(stmt.target, ast.Name)
+                and _range_iter_is_int32(stmt.iter, proven_int32_names)
+                and stmt.target.id not in body_writes
+            ):
+                child_int32.add(stmt.target.id)
+        else:
+            orelse_int32 = frozenset(child_int32)
     for field in ("body", "orelse", "finalbody"):
         old = getattr(stmt, field, None)
         if isinstance(old, list) and all(isinstance(s, ast.stmt) for s in old):
+            if field == "body":
+                branch_int32 = frozenset(child_int32)
+            elif field == "orelse":
+                branch_int32 = orelse_int32
+            else:
+                branch_int32 = proven_int32_names
             setattr(
                 stmt,
                 field,
@@ -4448,6 +4498,7 @@ def _interchange_stmt(
                     range_facts=range_facts,
                     rename_groups=rename_groups,
                     new_var=new_var,
+                    proven_int32_names=branch_int32,
                 ),
             )
     lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
@@ -4473,6 +4524,7 @@ def _interchange_stmt(
             range_facts,
             rename_groups,
             new_var,
+            proven_int32_names,
         )
         if not isinstance(nest, list):
             raise exc.BackendUnsupported(
@@ -4514,6 +4566,7 @@ def _interchange_stmt(
             range_facts,
             rename_groups,
             new_var,
+            proven_int32_names=proven_int32_names,
         )
         if nest is None:
             raise
@@ -4730,6 +4783,7 @@ def _lane_carry_nest(
     new_var: Callable[[str], str] | None,
     trips: ast.For | None = None,
     memory_proven: bool = False,
+    proven_int32_names: frozenset[str] = frozenset(),
 ) -> list[ast.AST] | str | None:
     """One loop nest for a trace-time vector lane loop that holds a serial
     loop with this lane's reduction markers and values each lane carries
@@ -4759,8 +4813,9 @@ def _lane_carry_nest(
     statements other than the carried values' initializers are rerun where a
     lane needs them (``_rerun_copy``), those reading no lane value once
     before the serial loop.  The hand-backs (``next.append``) are tagged
-    ``HELION_LANE_CARRY_ATTR``: the split runs them, with the producers of
-    their values, in its accumulate pass.
+    ``HELION_LANE_CARRY_ATTR``: the split runs hand-backs that read no lane
+    reduction, with the producers of their values, in its accumulate pass, and
+    keeps hand-backs that read a finalized lane reduction in its consume pass.
 
     Returns ``None`` for any other shape, and the reason when the nest has
     carried values but the single nest is not proven to compute what the
@@ -4768,7 +4823,10 @@ def _lane_carry_nest(
 
     * straight-line lanes: no control transfer, nested lane loop, atomic,
       collective, impure inline assembly or thread-local storage write, and
-      a prefix of relocatable assignments, those rerun among the lanes
+      a prefix of relocatable assignments (plus any dead pure expression
+      statements, such as a zero-valued ``cutlass.Float32(0.0)`` left behind
+      by shape queries, which are omitted from the reruns), those rerun among
+      the lanes
       reading no name from outside them that the serial loop or the suffix
       binds, or that a prefix statement behind them binds, and the suffix
       binding no name of the prefix statements run once that it reads first;
@@ -4779,8 +4837,9 @@ def _lane_carry_nest(
       suffix, may read first; names one pending rename merges,
       ``rename_groups``, are one value) that each have one initializer in
       the prefix, read by no other prefix statement, and only plain
-      top-level assignments in the serial body, none reading a reduction
-      (the accumulate pass runs before the reductions finalize);
+      top-level assignments in the serial body (carried values reading no
+      reduction run in the accumulate pass ahead of reduction finalization;
+      carried values reading a finalized reduction update in the consume pass);
     * reductions whose input no statement behind them binds again (the
       accumulate pass reads it behind the carried values' producers);
     * memory accesses the new order leaves alone
@@ -4894,8 +4953,28 @@ def _lane_carry_nest(
         return "it holds an atomic, a collective or impure inline assembly"
     if ReadWrites.from_ast(loop).inplace_writes:
         return "it writes thread-local storage"
+
+    def _is_dead_pure_expr(stmt: ast.AST) -> bool:
+        if not isinstance(stmt, ast.Expr):
+            return False
+        rw = ReadWrites.from_ast(stmt)
+        if rw.writes or rw.inplace_writes:
+            return False
+        for node in ast.walk(stmt.value):
+            if isinstance(
+                node, (ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await, ast.Lambda)
+            ):
+                return False
+            if isinstance(node, ast.Call) and not _is_proven_relocatable_call(
+                node, allow_load=False
+            ):
+                return False
+        return True
+
     if not all(
-        _is_proven_relocatable_assignment(stmt, allow_load=True) for stmt in prefix
+        _is_proven_relocatable_assignment(stmt, allow_load=True)
+        or _is_dead_pure_expr(stmt)
+        for stmt in prefix
     ):
         return "the lane loop's prefix cannot be rerun"
     if exposed_reads(body, renames=rename_groups) & (
@@ -4947,7 +5026,11 @@ def _lane_carry_nest(
             return f"{name} has no single initializer in the lane loop's prefix"
         inits[name] = cast("str", assigned_name(found[0]))
         init_ids.add(id(found[0]))
-    reruns = [stmt for stmt in prefix if id(stmt) not in init_ids]
+    reruns = [
+        stmt
+        for stmt in prefix
+        if id(stmt) not in init_ids and not _is_dead_pure_expr(stmt)
+    ]
     if canonical(ReadWrites.from_list(reruns).reads) & set(carried):
         return "the lane loop's prefix reads a carried value"
     # The prefix statements rerun among the lanes run behind the serial
@@ -4996,12 +5079,11 @@ def _lane_carry_nest(
             updates[cast("str", group)] = name
     if set(updates) != set(carried):
         return "a carried value is not updated by plain assignments"
-    if reduced & set(carried):
-        return "a carried value reads a lane reduction"
     # The split accumulates each reduction behind the producers of the
-    # carried values, which run in its accumulate pass: the reduction's
-    # input is the value its marker read only while nothing behind the
-    # marker binds it again.
+    # early carried values (those reading no reduction), which run in its
+    # accumulate pass; carried values that read a lane reduction remain in the
+    # consume pass after finalization.  The reduction's input is the value its
+    # marker read only while nothing behind the marker binds it again.
     for position, stmt in enumerate(mb_leaves):
         marker = _is_lane_reduce_marker_assign(stmt)
         if marker is not None and canonical([marker.input_name]) & canonical(
@@ -5016,6 +5098,7 @@ def _lane_carry_nest(
             protected_names,
             proven_tensor_stride_values,
             range_facts,
+            proven_int32_names,
         )
         if not memory_proven
         else None
@@ -5105,6 +5188,7 @@ def _lane_carry_trip_nest(
     range_facts: SerialRangeFacts | None,
     rename_groups: Mapping[str, str],
     new_var: Callable[[str], str] | None,
+    proven_int32_names: frozenset[str] = frozenset(),
 ) -> list[ast.AST] | str | None:
     """One loop nest for a trace-time vector lane loop whose serial loop
     walks a tile of rows per trip (``tile_trips.py``): the lanes carry their
@@ -5139,6 +5223,7 @@ def _lane_carry_trip_nest(
         range_facts,
         rename_groups,
         lambda name: name,
+        proven_int32_names=proven_int32_names,
     )
     if not isinstance(proof, list):
         return proof
