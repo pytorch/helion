@@ -356,12 +356,13 @@ class TritonBackend(Backend):
 
     def cross_loop_pipelines(self) -> tuple[str, ...]:
         if _compat.is_hip():
-            # static/dynamic arrival-counter waits lower to PTX spins
-            # (ld.acquire.gpu.global, bar.warp.sync, redux.sync.min); only the
-            # barrier lowering is target-portable today.  Inherited by Gluon
-            # and TileIR, which do not run on HIP today; the narrowing is
-            # correct for them too when they do.
-            return ("barrier",)
+            # static arrival-counter waits lower to portable Triton on HIP
+            # (cross_loop_codegen's _wait_for_counter: acquire atomic_add
+            # polls plus tl.debug_barrier, no PTX).  dynamic keeps PTX spins
+            # for its warp-specialized token waits and stays NVIDIA-only.
+            # Inherited by Gluon and TileIR, which do not run on HIP today;
+            # the narrowing is correct for them too when they do.
+            return ("barrier", "static")
         return super().cross_loop_pipelines()
 
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
