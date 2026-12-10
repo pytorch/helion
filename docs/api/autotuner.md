@@ -91,7 +91,10 @@ The autotuner supports multiple search strategies:
 
 ### LFBO Tree Search (Default)
 
-{py:class}`~helion.autotuner.surrogate_pattern_search.LFBOTreeSearch` is the default autotuner.
+{py:class}`~helion.autotuner.surrogate_pattern_search.LFBOTreeSearch` is the default autotuner:
+the search that runs where `HELION_AUTOTUNER` names none, except on the CuTe backend at
+`quick` effort, whose default is Heuristic Search with a budget of 100 timed configs
+([The default search at quick effort on CuTe](#the-default-search-at-quick-effort-on-cute)).
 It extends LFBO Pattern Search with tree-guided neighbor generation, using greedy decision tree
 traversal to focus search on parameters the surrogate model has identified as important.
 
@@ -200,15 +203,44 @@ export HELION_AUTOTUNE_EFFORT=full         # 100 timed configs (the default effo
 export HELION_AUTOTUNE_MAX_GENERATIONS=25  # until the search converges
 ```
 
+These are the budgets of the search where it is named. The CuTe backend's default
+search at `quick` effort is this search with the 100 configs of `full` effort
+([The default search at quick effort on CuTe](#the-default-search-at-quick-effort-on-cute)).
+
 `autotune_max_generations`, which caps the generations of the other searches, asks
 this one to run until it converges instead of timing a fixed number of configs. Its
 generation is a window of 40 timed configs, first of its seeds and then of the stages
 after them, and it goes on for as long as a generation makes the best config 2% faster
 (the best config before and after it are timed together), at most as many generations
-as the setting says. Two generations of seeds are always timed where the cap allows,
+as the setting says and at least one: `autotune_max_generations=0`, which gives the
+other searches no generation, gives this one a generation of 40 timed configs. Two
+generations of seeds are always timed where the cap allows,
 which is every seed of most kernels; the seeds of a kernel with more wait, like those a
-fixed budget leaves out, for what the stages leave. `autotune_budget_seconds` bounds
-every mode. Another fixed budget is the search's `max_trials` argument.
+fixed budget leaves out, for what the stages leave. Another fixed budget is the
+search's `max_trials` argument.
+
+`autotune_budget_seconds` bounds every mode. Once it is spent the search times no
+further candidates and returns the best config it has; a batch that the budget ran
+out in is still decided, by one reading of its fastest candidates beside the best
+config. It ends otherwise by reading
+its three fastest configs again, twice, and returning the fastest of them; it asks the
+time budget before each of those two rounds, and once the budget is spent it returns
+its best config without them. A search whose budget is spent before its first config
+still hands over its seeds, the user's `autotune_seed_configs` ahead of the
+compiler's, a batch at a time, until one of them was attempted: a batch of which the
+user's filter dropped every config does not end them. They are attempted as far as a
+search goes past its budget while it has measured nothing: up to three configs of a
+batch, until one runs. So such a search returns the first of its seeds that runs
+among those. A seed that was attempted ends the seeds whatever came of it, also one
+that the backend declined before anything was compiled. Where none of them runs the
+search still tries the config the kernel runs with untuned and one batch of random
+configs, with as many attempts for each of the two batches: up to seven configs in
+all. (Seeds that wait behind a batch take the places that are left among the first
+configs, as in a search with time: the untuned config and the random configs count
+against those places, and can leave none where there are four or fewer of them.) A
+multi-shape search (`Kernel.autotune_multi`) has three attempts for all its batches,
+those two included, and times every one of them: it returns the fastest of its first
+three seeds that run.
 
 ```{eval-rst}
 .. automodule:: helion.autotuner.heuristic_search
@@ -217,6 +249,206 @@ every mode. Another fixed budget is the search's `max_trials` argument.
 .. automodule:: helion.autotuner.heuristic_policy
    :members: HeuristicMove, HeuristicPolicy, LoopAxis
 ```
+
+#### The default search at quick effort on CuTe
+
+On the CuTe backend, a kernel at `autotune_effort="quick"` for which `HELION_AUTOTUNER`
+names no search is tuned by `HeuristicSearch` with the budget of `full` effort: 100 timed
+configs (`HEURISTIC_SEARCH_DEFAULTS`), where naming the search at `quick` effort gives 10.
+It runs under the time budget that CuTe gives every effort below `full` when
+`autotune_budget_seconds` is unset, 600 seconds. Every other backend, and CuTe at `full`
+effort, keeps `LFBOTreeSearch`. `helion.inductor`'s kernels
+(`torch.compile(backend="helion")`) are tuned at `quick` effort. On CuTe a kernel that
+another kernel of its graph runs right behind keeps `LFBOTreeSearch`, and this is the
+search of the graph's other kernels, the last or only one among them (below).
+
+What was measured, on B200s, is this search and budget run by name at `full` effort
+under a budget of 600 seconds (`HELION_AUTOTUNER=HeuristicSearch`,
+`HELION_AUTOTUNE_BUDGET_SECONDS=600`), against the search that was the default until
+then, `LFBOTreeSearch` at `quick` effort. The default as it ships differs from the
+measured search in one input, the effort's re-timing threshold, which this search reads
+in one place, as one term of a cutoff that it applies when it changes timers (below:
+for a call that launches one kernel the term changes nothing in the first pass while the
+kernel's fastest first reading is 409 us or less). It was then run on 117 of the 323
+targets (the matmul shapes and the
+attention variants, a quarter of the ports and a third of the example modules): over 171
+kernels its choices read 0.997 of the named search's at the geometric mean and 1.000 at
+the median, and its searches took 148 s a kernel where the named search took 142 s and
+`LFBOTreeSearch` at `quick` effort 364 s.
+
+Over the 554 kernels whose two choices were timed side by side, its choices run as fast
+as the other's (0.999 of their time at the geometric mean, 1.000 at the median); single
+kernels differ both ways: 35 chose a config 10% or more slower, 72 one 3% or more
+faster. Over the 572 kernels that both searches tuned, it took 31% of the search time
+(116 s a kernel against 379 s), and 4 searches ran past the 600 seconds where 92 did.
+The kernels of the example modules, 214 of the first count and 215 of the second, were
+searched by both under
+`HELION_AUTOTUNE_L2_FLUSH=replay` with `HELION_BENCHMARK_CUDAGRAPH=1`, the regime of the
+example catalogue, which times candidates as bursts of CUDA graph replays where a
+default search flushes before every timed call; they carry most of the gain in search
+time. Over the other 357 kernels, searched in the default regime, it took 42% of the
+search time (113 s a kernel against 271 s; 37% to 84% by suite), and 3 searches ran past
+the 600 seconds where 45 did. The searches were run cold, with no earlier results in the
+autotune cache.
+
+With a time budget so short that it is spent before the first seed is timed (a search
+of a small kernel is a few tenths of a second old by then), this search still hands
+over its seeds and returns the first of them that runs within the attempts a search
+has there (above), as `LFBOTreeSearch` returned the first config of its population
+that ran: a seed of the user's where the kernel has one, and otherwise one of the
+compiler's. Where no seed runs, both go on to one batch of random configs, which has
+three attempts of its own, and this search tries the config the kernel runs with
+untuned before that batch: up to seven attempts, where `LFBOTreeSearch` had up to six.
+(`LFBOTreeSearch` has that batch behind the population it starts from at `quick`
+effort, `from_best_available` without random padding, and not for a kernel with the
+flash search surface: there, and where a kernel asks for a `from_random` population,
+it ends with its population, after up to three attempts.) These are the attempts of a
+single-shape search. In a multi-shape search the three attempts are those of the
+whole search and are all timed: this search returns the fastest of its first three
+seeds that ran, and a further batch of either search has the attempts that the first
+batch left, which is none behind a first batch of three configs or more that pass the
+user's filter.
+
+What the user says about the search still decides:
+
+- A search named with `HELION_AUTOTUNER` is built from the effort profile as on any
+  backend. `HELION_AUTOTUNER=LFBOTreeSearch` is the search that `quick` effort ran
+  before; `HELION_AUTOTUNER=HeuristicSearch` at `quick` effort keeps its 10 configs.
+- A kernel keeps `LFBOTreeSearch` when it asks for something that only that search
+  takes: a keyword argument of `kernel.autotune(args, ...)` that `HeuristicSearch` does
+  not have (`initial_population`, `copies`, ...), an initial population strategy
+  (`autotune_initial_population_strategy`, `HELION_AUTOTUNER_INITIAL_POPULATION`), or
+  `HELION_CAP_AUTOTUNE_NUM_NEIGHBORS`. A kernel that asks for
+  `from_best_available` therefore still starts from the cached configs of other
+  shapes, which `HeuristicSearch` does not read.
+- `max_generations` and `finishing_rounds` are the two keyword arguments that both
+  searches take. A kernel that passes `max_generations`, or sets it
+  (`autotune_max_generations`), stays with `HeuristicSearch`, which then runs until it
+  converges, at most that many generations of 40 timed configs and at least one (also
+  for 0), instead of timing 100.
+- `HeuristicSearch` takes `finishing_rounds` and runs no finishing rounds, so a kernel
+  that asks for some keeps `LFBOTreeSearch`, which runs them: a positive
+  `finishing_rounds` keyword, or without the keyword a positive
+  `HELION_AUTOTUNE_FINISHING_ROUNDS`. 0, which asks for none, changes nothing, like
+  leaving both unset.
+
+Two kinds of kernel keep `LFBOTreeSearch` as their default search, with the effort
+profile's arguments and every setting that shapes it (`autotune_max_generations` caps
+its generations):
+
+- The kernel of a `torch.distributed` process group: `HeuristicSearch` has not been run
+  across real ranks.
+- A kernel that another kernel of its sequence runs right behind. `helion.inductor`
+  marks these kernels of a compiled graph (`followed_in_sequence`): each kernel that
+  the next kernel's first call is timed behind. The final verification of
+  `LFBOTreeSearch` reads the mark and `HeuristicSearch` does not (below). So the
+  kernels of one compiled graph can have two default searches on CuTe: `LFBOTreeSearch`
+  for the kernels under the mark, `HeuristicSearch` for the others. A kernel without
+  the mark is the last or only kernel of a graph, and also a kernel whose successor's
+  first call the graph's code does not time behind it: for example where another
+  launch runs between the two calls (an operator that is not a Helion kernel, the
+  zeroing of a workspace of the successor) or where the call before the successor's
+  first is a later call of a kernel. With `helion.inductor`'s `tune_in_sequence` off,
+  no kernel has the mark.
+
+Settings that shape only the steps of `LFBOTreeSearch` have no effect on this default:
+`autotune_best_available_max_configs` and `autotune_best_available_max_cache_scan`
+(read for a `from_best_available` population), and the knobs of the single-pass final
+verification (`HELION_AUTOTUNE_FINAL_REBENCHMARK_*`); `HeuristicSearch` reads its three
+fastest configs again instead, unless its time budget is spent by then.
+
+`autotune_rebenchmark_threshold` (`HELION_REBENCHMARK_THRESHOLD`), which decided which
+configs `LFBOTreeSearch` timed again, is read in one place by this search, and it is
+the one input in which the default differs from the measured search: 0.9 at `quick`
+effort, 1.5 at `full`. When a search moves from CUDA events to the trace timer or,
+timed in its own process, to graph replays, it reads the configs of its first batch
+again on the new timer, in passes, up to a cutoff of their first readings. The cutoff
+is the larger of 1,024 us and the sum of two terms: the fastest first reading times
+the kernels that one call of the config launches, and the threshold (taken as at least
+1.0) times the best reading so far. That is the best reading of the new timer once it
+has read a config, and until then the fastest first reading among the configs that
+were not read again yet. So at either effort every config that first read within
+1,024 us is read again. In the first pass, for a call that launches one kernel, the
+cutoff is the larger of 1,024 us and 2.0 times the fastest first reading at `quick`
+effort, 2.5 times at `full`: the threshold decides nothing there while that reading
+is 409 us or less (1,024 / 2.5). Above that the measured search read again up to 2.5
+times the fastest first reading, where the default reads again up to 1,024 us, and up
+to twice that reading once it is above 512 us. The threshold decides from a lower
+reading for a call of several launches, whose count multiplies the first term (two
+launches: above 292 us), and in a later pass where the new timer read no config of
+the passes before it: the best reading so far is then one beyond the first cutoff.
+Once the new timer has read a config, the 409 us stand as long as its best reading is
+no more than the fastest first reading, which the search assumes (a pair of CUDA
+events reads what the other timers read plus the cost of the launch) and does not
+check. Of the searches that
+change timers, only two kinds have such readings: one that times its candidates in
+its own process, which moves to graph replays below 1,024 us, and one that is timed
+behind the kernels before its own in a sequence, which moves to the trace at any
+reading. A search that is timed alone in the benchmark worker moves to the trace
+below 64 us, and a kernel with the flash search surface keeps the events.
+
+The single-pass final verification of `LFBOTreeSearch` also lets the backend's
+preference decide among the finalists
+it cannot tell apart, those within 0.5% of the fastest: on CuTe a config that
+releases its dependents early (`cute_pdl`) ranks ahead, because the release lets the
+kernel launched behind it start earlier, which the kernel's own timing cannot see. And
+at `quick` effort it is the one step that reads the mark `helion.inductor` gives a
+kernel of a compiled graph that another kernel runs right behind
+(`followed_in_sequence`): for such a kernel it times the releasing twin of the fastest
+finalist (the same config with `cute_pdl` on) and widens the band to at least three
+ticks of the trace clock, a release costing the kernel's own reading a tick or two.
+`LFBOTreeSearch` runs the verification where its time budget leaves room for it.
+`HeuristicSearch` has no such step and reads the mark nowhere, and no kernel of the
+measurement above carried the mark: its kernels are hand-written, and
+`helion.inductor`'s generated kernels were not measured. That is why a kernel under the
+mark keeps `LFBOTreeSearch`, with the twin and the band. Named for such a kernel
+(`HELION_AUTOTUNER=HeuristicSearch`), `HeuristicSearch` searches it as any other kernel,
+with neither.
+
+The mark chooses the search that runs for a kernel, not the result the kernel uses.
+An ordinary kernel's cache entry names neither its search nor the mark. So a result
+that a search outside the mark stored in the same cache is a hit under the mark, and
+is used as stored, without the twin and the band, where the rest of the key is the
+same. The key also names the kernels that a search is timed behind (the kernels
+before it, at their configs, on its buffers). So for the first kernel of a graph such
+a result is one of the kernel tuned on its own (by a call outside a compiled graph,
+or as the only kernel of another graph), and for a later kernel it is one that was
+stored behind the same kernels, for example as the last kernel of another graph. That
+was so before this default as well: both
+searches were `LFBOTreeSearch` then, and the entry of the search outside the mark had
+no releasing twin either. What is new is that such an entry can be `HeuristicSearch`'s.
+
+A kernel without the mark that gets this default loses the 0.5% preference with the
+verification. `HeuristicSearch` tries the release first in a search that is timed
+behind the kernel before its own and read from the trace (above); in the search of a
+kernel that is tuned alone, a releasing config is judged by the kernel's own timing
+alone. `HELION_AUTOTUNER=LFBOTreeSearch` restores the preference.
+
+A kernel with the CuTe flash search surface loses the structural coverage rows with
+this default. The population that `LFBOTreeSearch` starts from at `quick` effort
+(`from_best_available`) puts the surface's deterministic coverage rows first, which is
+how that search measures every pipeline family of a surface wider than its
+population. `HeuristicSearch` starts from the user's
+and the compiler's seed configs and does not ask for that design: a pipeline family
+that no seed holds can go unmeasured at `quick` effort. What was measured of it: 23
+kernels of the comparison above have that surface, 6 of the 16 attention-gym kernels
+and 17 kernels of the attention example modules, and with this search they chose
+configs that read 0.990 of the `quick` search's choice at the geometric mean (between
+0.935 and 1.013). The other attention-gym kernels have no flash surface, and a fused
+attention backward kernel has another one, without such rows: neither had rows to
+lose. `HELION_AUTOTUNER=LFBOTreeSearch` keeps the rows.
+
+An ordinary kernel's entry in the default cache, `LocalAutotuneCache` (and in
+`RemoteAutotuneCache`, which has its key), is not keyed by the search. A result that
+`LFBOTreeSearch` stored there at `quick` effort is still a hit and is used as stored;
+the new default runs when a kernel is tuned for the first time or again
+(`HELION_FORCE_AUTOTUNE=1`, `kernel.autotune(args)`, another `HELION_CACHE_DIR`). A CuTe
+kernel with the flash search surface keys its entry by the search and its arguments:
+where its default search is now `HeuristicSearch` it is tuned once more, and its
+earlier entry is read again under `HELION_AUTOTUNER=LFBOTreeSearch`. The strict caches
+(`StrictLocalAutotuneCache`, `StrictRemoteAutotuneCache`) key every entry by Helion's
+source as well, so they miss after any upgrade, this one included, and no setting
+brings back an entry that an earlier version stored.
 
 ### LLM-Guided Search
 

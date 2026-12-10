@@ -1639,6 +1639,38 @@ class Backend(abc.ABC):
         """
         return None
 
+    def default_autotuner(
+        self, bound_kernel: BoundKernel[Any]
+    ) -> tuple[str, Mapping[str, object]] | None:
+        """The search that ``default_autotuner_fn`` runs for ``bound_kernel``
+        where the user names none (``HELION_AUTOTUNER`` unset or blank), by
+        its name in ``helion.autotuner.search_algorithms``, and the
+        constructor arguments that stand in for the effort profile's;
+        ``None`` for LFBOTreeSearch with the profile's.
+
+        What the user says about the search wins over the answer. A search
+        named with ``HELION_AUTOTUNER`` is built from the effort profile as
+        on any backend, and this hook is not asked. Where it is, the
+        caller's keyword arguments and the settings that name a constructor
+        argument (``autotune_max_generations`` among them; listed by
+        ``_default_search_arguments_named`` in ``helion.runtime.settings``)
+        replace the answer's, and a kernel keeps LFBOTreeSearch with the
+        profile's arguments when either names a constructor argument that
+        the answer's search does not take: until a backend answered, such
+        an argument was LFBOTreeSearch's. So does a kernel for which either
+        asks for finishing rounds (a positive ``finishing_rounds``) where
+        the answer's search takes that argument and runs none
+        (``BaseSearch.runs_finishing_rounds``).
+
+        A backend answers for the kernels its search has been run for, and
+        ``None`` for the others, which keep LFBOTreeSearch: CuTe for the
+        kernel of a ``torch.distributed`` process group, and for a kernel
+        that another kernel of its sequence runs right behind
+        (``benchmark_prelude.followed_in_sequence``, a mark of the context
+        the hook is asked in, which is the search's).
+        """
+        return None
+
     def get_interleaved_bench(
         self,
     ) -> Callable[..., list[float]] | None:

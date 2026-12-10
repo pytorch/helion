@@ -570,9 +570,20 @@ class BaseSearch(BaseAutotuner):
     _benchmark_prelude: BenchmarkPrelude | None = None
     # Whether another kernel of the sequence runs right behind this search's
     # kernel (``benchmark_prelude.followed_in_sequence``), read when the
-    # search is made: its final selection breaks ties by the backend's
-    # preference down to the trace clock's resolution.
+    # search is made: the final verification (``final_rebenchmark_best``)
+    # times the releasing twin of such a kernel's fastest finalist and
+    # breaks ties by the backend's preference down to the trace clock's
+    # resolution. A search that does not end in that verification
+    # (HeuristicSearch) holds the mark and reads it nowhere, which is why
+    # such a kernel keeps LFBOTreeSearch where its backend's default search
+    # is HeuristicSearch (``CuteBackend.default_autotuner``).
     _followed_in_sequence: bool = False
+    # Whether a search that takes ``finishing_rounds`` runs the rounds it is
+    # given (the searches that end in ``_finalize`` do). One that takes the
+    # argument and runs none (HeuristicSearch) is not a backend's default
+    # search for a kernel that asks for some, which keeps LFBOTreeSearch
+    # (``default_autotuner_fn``).
+    runs_finishing_rounds: bool = True
     # The config the search timed the returned kernel under, where it returns
     # a simpler config of that kernel (``_simplified_selected_config``): the
     # trace's trial rows are keyed by this one.

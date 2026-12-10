@@ -1627,8 +1627,19 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         )
         with (
             patch.dict(_PROFILES, {"quick": tiny_profile}),
-            # Pin the seed so the two-config population is reproducible.
-            patch.dict(os.environ, {"HELION_AUTOTUNE_RANDOM_SEED": "123"}),
+            patch.dict(
+                os.environ,
+                {
+                    # Pin the seed so the two-config population is reproducible.
+                    "HELION_AUTOTUNE_RANDOM_SEED": "123",
+                    # LFBOTreeSearch by name: the search the profile shrinks
+                    # (lfbo_pattern_search), under every backend. On CuTe
+                    # the default at quick effort is the backend's
+                    # HeuristicSearch, whose budget the backend gives: the
+                    # profile does not shrink it.
+                    "HELION_AUTOTUNER": "LFBOTreeSearch",
+                },
+            ),
         ):
             self._check_backward(
                 kernel,

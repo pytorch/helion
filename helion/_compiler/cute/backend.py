@@ -3862,6 +3862,68 @@ class CuteBackend(Backend):
     # multi-second launches). Event timing avoids charging per-launch host
     # overhead to the kernel, which the wall path does.
 
+    def default_autotuner(
+        self, bound_kernel: BoundKernel[Any]
+    ) -> tuple[str, Mapping[str, object]] | None:
+        """At ``autotune_effort="quick"``: HeuristicSearch with the full
+        effort's budget of timed configs (``HEURISTIC_SEARCH_DEFAULTS``, 100),
+        under the time budget that ``autotune`` gives an effort below
+        ``full``. Two kinds of kernel keep LFBOTreeSearch (``None``):
+
+        - the kernel of a ``torch.distributed`` process group: HeuristicSearch
+          has not been run across real ranks;
+        - a kernel that another kernel of its sequence runs right behind
+          (``benchmark_prelude.followed_in_sequence``, the mark that
+          helion.inductor gives a kernel of a compiled graph which the next
+          kernel's first call is timed behind; it is set around this call
+          in the process that runs the graph and in the tuner process
+          alike, so both build the same search). LFBOTreeSearch's final
+          verification (``final_rebenchmark_best``) times the releasing twin
+          of such a kernel's fastest finalist and prefers a releasing config
+          within a wider band, because the kernel's own timing cannot see
+          what its release saves the kernel launched behind it.
+          HeuristicSearch reads the mark nowhere, and no kernel of the
+          measurement behind this default carried it. A helion.inductor
+          kernel without the mark, the last or only kernel of its graph
+          among them, gets the answer above.
+
+        The answer chooses the search that runs, not the result a kernel
+        uses. An ordinary kernel's cache entry names neither its search nor
+        the mark (``local_cache._search_and_timing_policy_hash``; a flash
+        kernel's names the search), so a result that a search outside the
+        mark stored is a hit under it, and is used as stored, where the
+        rest of the key is the same. The key also names the kernels that a
+        search is timed behind (``BenchmarkPrelude.fingerprint``): this is
+        a graph's first kernel that was tuned on its own, or a later kernel
+        whose result was stored behind the same kernels in another graph.
+        That was so before this default as well: both searches were
+        LFBOTreeSearch then, and the entry of the one outside the mark had
+        no releasing twin either. What is new is that such an entry can be
+        HeuristicSearch's.
+
+        docs/api/autotuner.md ("The default search at quick effort on
+        CuTe") has what was measured, on B200s against LFBOTreeSearch at
+        quick effort, and what this default changes for a kernel. The
+        measured search is this one run by name at full effort, which
+        differs from the default in the effort's re-timing threshold.
+        HeuristicSearch reads it in one place, as one term of the cutoff of
+        the first readings that are read again when a search changes timers
+        (``PopulationBasedSearch._settled_reach``); the section says from
+        which readings that term decides.
+        ``HELION_AUTOTUNER=LFBOTreeSearch`` is the search that quick effort
+        ran until then.
+        """
+        from ...autotuner.benchmark_prelude import is_followed_in_sequence
+        from ...autotuner.effort_profile import HEURISTIC_SEARCH_DEFAULTS
+
+        if (
+            bound_kernel.settings.autotune_effort != "quick"
+            or bound_kernel.env.process_group_name is not None
+            or is_followed_in_sequence()
+        ):
+            return None
+        return "HeuristicSearch", dataclasses.asdict(HEURISTIC_SEARCH_DEFAULTS)
+
     def autotune(
         self,
         bound_kernel: BoundKernel[Any],

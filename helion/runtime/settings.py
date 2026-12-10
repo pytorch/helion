@@ -6,6 +6,7 @@ import functools
 import inspect
 import json
 import logging
+import operator
 import os
 import time
 from typing import TYPE_CHECKING
@@ -13,6 +14,7 @@ from typing import Callable
 from typing import Literal
 from typing import Protocol
 from typing import Sequence
+from typing import SupportsIndex
 from typing import TypeVar
 from typing import cast
 from typing import get_args
@@ -300,9 +302,69 @@ def _get_initial_population_strategy(
     return strategy
 
 
+def _default_search_arguments_named(settings: Settings) -> list[str]:
+    """The constructor arguments of a search that ``settings`` and the
+    environment name, as the keywords of ``default_autotuner_fn``'s caller
+    name them: what the user asks of the search, where the effort profile
+    gives the rest (the searches' ``get_kwargs_from_profile`` read the
+    values)."""
+    named = []
+    if settings.autotune_max_generations is not None:
+        named.append("max_generations")
+    if (
+        settings.autotune_initial_population_strategy is not None
+        or os.environ.get("HELION_AUTOTUNER_INITIAL_POPULATION", "") != ""
+    ):
+        named.append("initial_population_strategy")
+    if _env_get_optional_int("HELION_CAP_AUTOTUNE_NUM_NEIGHBORS") is not None:
+        named.append("num_neighbors_cap")
+    if _env_get_optional_int("HELION_AUTOTUNE_FINISHING_ROUNDS") is not None:
+        named.append("finishing_rounds")
+    return named
+
+
+def _finishing_rounds_asked(kwargs: Mapping[str, object]) -> bool:
+    """Whether the user asks the default search for finishing rounds: a
+    positive ``finishing_rounds`` among the caller's keywords, or without
+    that keyword a positive ``HELION_AUTOTUNE_FINISHING_ROUNDS`` (the order
+    in which a search takes the argument). 0 asks for none, as leaving both
+    unset does. The count is any integer a search's rounds can be counted
+    by, a NumPy one as well as an ``int``."""
+    rounds = kwargs.get(
+        "finishing_rounds", _env_get_optional_int("HELION_AUTOTUNE_FINISHING_ROUNDS")
+    )
+    return isinstance(rounds, SupportsIndex) and operator.index(rounds) > 0
+
+
 def default_autotuner_fn(
     bound_kernel: BoundKernel, args: Sequence[object], **kwargs: object
 ) -> BaseAutotuner:
+    """The autotuner of ``bound_kernel``: a search behind the autotune cache
+    that ``autotune_cache`` names.
+
+    The search is the one ``HELION_AUTOTUNER`` names. Where it names none
+    (unset or blank) the search is LFBOTreeSearch, or the one that the
+    kernel's backend answers for it (``Backend.default_autotuner``: on CuTe
+    at ``autotune_effort="quick"``, HeuristicSearch with the full effort's
+    budget of timed configs; not for the kernel of a ``torch.distributed``
+    process group, nor for a kernel that another kernel of its sequence
+    runs right behind, for which this function is called inside
+    ``benchmark_prelude.followed_in_sequence``: both keep LFBOTreeSearch).
+    The backend's search is taken only where it takes what the user asks of
+    the default search, which was LFBOTreeSearch's to take until a backend
+    answered: a kernel keeps LFBOTreeSearch when ``kwargs`` or its settings
+    (``_default_search_arguments_named``) name a constructor argument that
+    the backend's search does not have, and when they ask for finishing
+    rounds (``_finishing_rounds_asked``: a positive ``finishing_rounds``)
+    of a search that takes the argument and runs none
+    (``BaseSearch.runs_finishing_rounds``: HeuristicSearch).
+
+    The search's constructor arguments are, first that gives one: ``kwargs``,
+    the settings, the backend's answer where its search runs, and the effort
+    profile. The backend's search need not have a section in the profile:
+    what the answer does not give is then the constructor's default
+    (``HeuristicSearch.get_kwargs_from_profile``).
+    """
     from ..autotuner import LFBOTreeSearch
     from ..autotuner import cache_classes
     from ..autotuner import search_algorithms
@@ -310,22 +372,43 @@ def default_autotuner_fn(
     from ..autotuner.base_cache import _UncachedAutotuneCache
 
     autotuner_name = _env_get_str("HELION_AUTOTUNER", "")
+    settings = bound_kernel.settings
 
-    if not autotuner_name:
-        autotuner_cls = LFBOTreeSearch
-    else:
+    autotuner_cls = LFBOTreeSearch
+    # The backend's arguments, which stand in for the effort profile's.
+    backend_kwargs: dict[str, object] = {}
+    if autotuner_name:
         autotuner_cls = search_algorithms.get(autotuner_name)
         if autotuner_cls is None:
             raise ValueError(
                 f"Unknown HELION_AUTOTUNER value: {autotuner_name}, valid options are: "
                 f"{', '.join(search_algorithms.keys())}"
             )
+    else:
+        # (a fresh instance by the backend's registered name, as the
+        # autotuner's other backend hooks are read; the hook may read the
+        # kernel's compile environment, as CuTe's does for the process
+        # group, and the marks of the context this function is called in,
+        # in which the search is made: CuTe's reads followed_in_sequence)
+        backend_default = get_backend(settings.backend).default_autotuner(bound_kernel)
+        if backend_default is not None:
+            backend_cls = search_algorithms[backend_default[0]]
+            named = [*kwargs, *_default_search_arguments_named(settings)]
+            taken = inspect.signature(backend_cls.__init__).parameters
+            if all(name in taken for name in named) and (
+                backend_cls.runs_finishing_rounds or not _finishing_rounds_asked(kwargs)
+            ):
+                autotuner_cls = backend_cls
+                backend_kwargs = {
+                    k: v for k, v in backend_default[1].items() if k not in named
+                }
 
-    profile = get_effort_profile(bound_kernel.settings.autotune_effort)
+    profile = get_effort_profile(settings.autotune_effort)
     parameters = inspect.signature(autotuner_cls.__init__).parameters
-    for k, v in autotuner_cls.get_kwargs_from_profile(
-        profile, bound_kernel.settings
-    ).items():
+    for k, v in {
+        **autotuner_cls.get_kwargs_from_profile(profile, settings),
+        **backend_kwargs,
+    }.items():
         if k not in kwargs and k in parameters:
             kwargs[k] = v
 
@@ -378,7 +461,9 @@ def register_default_search(autotuner_fn: _F) -> _F:
 
 
 def runs_default_search(autotuner_fn: AutotunerFunction) -> bool:
-    """Whether ``autotuner_fn`` runs ``default_autotuner_fn``'s search: it is
+    """Whether ``autotuner_fn`` runs ``default_autotuner_fn``'s search (the
+    one ``HELION_AUTOTUNER`` names, else LFBOTreeSearch or the search the
+    kernel's backend has for its effort, ``Backend.default_autotuner``): it is
     that function or a registered one (``register_default_search``). Choices
     made for the default search hold for such a function too: the CuTe
     structural policy (``select_structural_policy``), the AOT bundle's search
@@ -1052,7 +1137,10 @@ class Settings(_Settings):
             "HELION_AUTOTUNE_MAX_GENERATIONS=N or "
             "@helion.kernel(autotune_max_generations=N). HeuristicSearch, which "
             "times a fixed number of configs otherwise, then runs until it "
-            "converges, at most N generations of 40 timed configs."
+            "converges, at most N generations of 40 timed configs and at "
+            "least one (N=0, which gives the other searches no generation, "
+            "gives it one); that includes the CuTe backend's default search "
+            "at quick effort."
         ),
         "autotune_budget_seconds": (
             "Wall-clock budget in seconds for the entire autotune. When the "
@@ -1062,21 +1150,35 @@ class Settings(_Settings):
             "config's timing; without one a config is timed right after its "
             "compile). Once it is out nothing further is compiled or timed, "
             "except that while no config has been measured successfully the "
-            "search still attempts up to 3 more candidates, so a budget that "
-            "runs out early returns a config when one of those works; the "
-            "overrun is bounded by those attempts (and, with a pool, by the "
-            "precompile wait of the batch in flight). Without a precompile "
+            "search still attempts up to 3 more candidates of a batch, so a "
+            "budget that runs out early returns a config when one of those "
+            "works; the overrun is bounded by those attempts (and, with a pool, "
+            "by the precompile wait of the batch in flight). A search that "
+            "hands over another batch while none of them worked has 3 more for "
+            "it: LFBOTreeSearch goes on from a from_best_available population "
+            "without random padding, the one it starts from at quick effort, to "
+            "one batch of random configs (not for a kernel with the CuTe flash "
+            "search surface), and HeuristicSearch, the CuTe backend's default "
+            "search at quick effort, from its seeds to the config the kernel "
+            "runs with untuned and to one batch of random configs. A "
+            "multi-shape search (Kernel.autotune_multi) has 3 for all its "
+            "batches, a further batch included, and times each of them. "
+            "Without a precompile "
             "pool the initial population may take at most half of the search "
             "phase (the budget minus the time kept for the final selection), "
             "counted from the start of each of its batches: once a few "
             "configs have been timed and one has succeeded, the measured cost "
             "per config decides how many more are attempted and the rest are "
             "skipped, never below a CuTe flash surface's structural coverage "
-            "rows, so slow-compiling kernels keep time for the search "
+            "rows where the population starts with them (LFBOTreeSearch; the "
+            "seeds that HeuristicSearch starts from, as the CuTe backend's "
+            "default search at quick effort does, hold none of those rows), "
+            "so slow-compiling kernels keep time for the search "
             "generations. A population that fits its share is evaluated in "
             "full. Set with HELION_AUTOTUNE_BUDGET_SECONDS=N or "
             "@helion.kernel(autotune_budget_seconds=N). Default None "
-            "(no budget)."
+            "(no budget; while this is None the CuTe backend searches under 600 "
+            "seconds and the Metal backend under 300 at an effort below 'full')."
         ),
         "autotune_ignore_errors": (
             "If True, skip logging and raising recoverable autotune errors. "
@@ -1258,7 +1360,15 @@ class Settings(_Settings):
             "Function to create an autotuner. "
             "Override by passing a callable to @helion.kernel(..., autotuner_fn=...)."
         ),
-        "autotune_effort": "Autotuning effort preset. One of 'none', 'quick', 'full'.",
+        "autotune_effort": (
+            "Autotuning effort preset. One of 'none', 'quick', 'full'. The "
+            "preset gives the default search its budget, and on the CuTe "
+            "backend chooses it: where HELION_AUTOTUNER names no search, "
+            "'quick' runs HeuristicSearch with the 100 timed configs it has at "
+            "'full' effort, in place of LFBOTreeSearch, which the kernel of a "
+            "process group and a kernel that another kernel of its sequence "
+            "runs right behind keep."
+        ),
         "autotune_baseline_fn": (
             "Custom baseline function for computing baseline output during autotuning. "
             "If provided, this function will be called instead of running the default config. "
@@ -1378,7 +1488,9 @@ class Settings(_Settings):
             "Override the initial population strategy for autotuning. "
             "Valid values: 'from_random', 'from_best_available'. "
             "When set, takes precedence over the HELION_AUTOTUNER_INITIAL_POPULATION env var "
-            "and the effort profile default."
+            "and the effort profile default. A kernel that sets either keeps "
+            "LFBOTreeSearch as its default search where its backend's default "
+            "search has no initial population (CuTe at quick effort)."
         ),
         "torch_compile_fusion": (
             "If True, allow torch.compile to fuse this Helion kernel with surrounding Inductor ops "
