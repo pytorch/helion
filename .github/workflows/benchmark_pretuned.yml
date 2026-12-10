@@ -61,6 +61,23 @@ jobs:
           echo "Detected NVIDIA image"
           nvidia-smi || echo "nvidia-smi not found"
 
+      - name: Build CUDA extensions with the image's toolkit
+        # The reference baselines compile CUDA code at setup or first call
+        # (the DeepGEMM build, FlashInfer and DeepGEMM JIT kernels), finding
+        # the toolkit through CUDA_HOME or else the first nvcc on PATH. Since
+        # 13.5.79 the nvidia-cuda-nvcc wheel that vLLM pulls in installs an
+        # nvcc script into .venv/bin, which comes first once the venv is
+        # active, and .venv has no CUDA headers of its own (cuda.h,
+        # cuda_runtime_api.h). Name the image's toolkit, as before that wheel;
+        # an image without one leaves the builds to find their own.
+        if: startsWith(inputs.image, 'nvidia')
+        run: |
+          if [[ -f /usr/local/cuda/include/cuda.h ]]; then
+            echo "CUDA_HOME=/usr/local/cuda" >> "$GITHUB_ENV"
+          else
+            echo "::warning::/usr/local/cuda has no cuda.h; CUDA_HOME left unset"
+          fi
+
       - name: Run ROCm command
         if: startsWith(inputs.image, 'rocm')
         run: |
