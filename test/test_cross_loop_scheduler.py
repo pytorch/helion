@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import itertools
 import re
@@ -395,17 +396,24 @@ def _chunked_down(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 def test_a_rebuilt_counter_keeps_its_root_entry_wait() -> None:
     """Finalization rebuilds the counters it keeps once it drops a producer or
     a wait: a new producer tuple (a subset, here all of them; the counter then
-    carries order) and new consumers (their obligations may grow).  The K
-    loop's exact counter still reduces to the root-entry wait before the loop,
-    keyed by no K step, and still carries order."""
+    carries order) and new consumers (their obligations may grow), here with
+    equal copies of their relations.  The K loop's exact counter still reduces
+    to the root-entry wait before the loop, keyed by no K step, and still
+    carries order."""
     finalize = cross_loop_scheduler._without_counter_ordered_waits
 
     def rebuilt(counters: Any, *args: Any) -> Any:
         return tuple(
             dataclasses.replace(
                 plan,
-                producers=(*plan.producers,),  # a new tuple
-                consumers=tuple(dataclasses.replace(c) for c in plan.consumers),
+                producers=tuple(
+                    dataclasses.replace(p, incidence=copy.copy(p.incidence))
+                    for p in plan.producers
+                ),
+                consumers=tuple(
+                    dataclasses.replace(c, incidence=copy.copy(c.incidence))
+                    for c in plan.consumers
+                ),
                 carries_ordered_roots=True,
             )
             for plan in finalize(counters, *args)
