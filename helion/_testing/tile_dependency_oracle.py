@@ -66,7 +66,9 @@ from .._compiler.device_ir import _root_loop_begin_and_step
 from .._compiler.device_ir import _root_phases
 from .._compiler.device_ir import control_flow_parent_ids
 from .._compiler.device_ir_analysis import _accessed_tensor_fake
+from .._compiler.device_ir_analysis import tile_access_tensor
 from .._compiler.host_function import HostFunction
+from .._compiler.loop_dependency_checker import opaque_access_target
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -828,11 +830,27 @@ class Layout:
     strides: tuple[int, ...]
     offset: int
     itemsize: int
+    # Of the allocation, which an opaque op may touch anywhere.
+    storage_bytes: int
 
 
 def _access_node(access: td.TileAccess) -> torch.fx.Node:
     graph = HostFunction.current().device_ir.graphs[access.graph_id].graph
     return list(graph.nodes)[access.graph_node_index]
+
+
+def _access_tensor(access: td.TileAccess) -> torch.Tensor | None:
+    """The tensor the access names (an SSA copy's source), None if unknown: an
+    opaque op's input by the access's id."""
+    node = _access_node(access)
+    fake = (
+        tile_access_tensor(node, access.access_id)
+        if opaque_access_target(node) is not None
+        else _accessed_tensor_fake(node)
+    )
+    return (
+        None if fake is None else HostFunction.current().compiler_state.ssa_source(fake)
+    )
 
 
 def access_layout(
@@ -842,10 +860,7 @@ def access_layout(
     an argument itself, else its fake layout at the instance's sizes."""
     if access.owner_rank is not None:
         raise Skip("a peer view (other ranks' accesses are not modelled)")
-    fake = _accessed_tensor_fake(_access_node(access))
-    fake = (
-        None if fake is None else HostFunction.current().compiler_state.ssa_source(fake)
-    )
+    fake = _access_tensor(access)
     if fake is None:
         raise Skip("an access without one tensor")
     itemsize = fake.dtype.itemsize
@@ -856,6 +871,7 @@ def access_layout(
             tuple(tensor.stride()),
             tensor.storage_offset(),
             itemsize,
+            tensor.untyped_storage().nbytes(),
         )
     shifts = {
         shift for _, shift in runtime.input_storages.get(fake.untyped_storage(), ())
@@ -867,6 +883,7 @@ def access_layout(
         tuple(integer(v, hints) for v in fake.stride()),
         integer(fake.storage_offset(), hints) + next(iter(shifts), 0),
         itemsize,
+        integer(fake.untyped_storage().nbytes(), hints),
     )
 
 
@@ -967,6 +984,9 @@ def task_bytes(
     node = _access_node(access)
     if (group := _flat_group_bytes().get(node.target)) is not None:
         return _flat_bytes(node, points, layout, evaluator, group)
+    if opaque_access_target(node) is not None:
+        # Through the pointer it is given, any byte of the allocation.
+        return [np.arange(layout.storage_bytes, dtype=np.int64)] * points.count, False
     index = node.args[1]
     if not isinstance(index, (list, tuple)):
         index = [index]
@@ -1323,12 +1343,7 @@ class _Oracle:
         """What the access's bytes are offsets in at the call: its argument's
         storage (arguments the compiler keeps apart may share one), else its
         allocation."""
-        fake = _accessed_tensor_fake(_access_node(access))
-        fake = (
-            None
-            if fake is None
-            else HostFunction.current().compiler_state.ssa_source(fake)
-        )
+        fake = _access_tensor(access)
         calls = {
             storage
             for storage, _ in self.runtime.input_storages.get(
