@@ -5362,6 +5362,9 @@ class AllocationRegion:
     layout: tuple[tuple[int, ...], tuple[int, ...], int] | None = None
     coordinate_bounds: tuple[tuple[int, int], ...] = ()
     coordinates_are_exact: bool = False
+    # Distinct coordinates of ``layout`` are distinct addresses in every call
+    # (``TileAccess.layout_is_injective``).
+    injective: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -8417,6 +8420,7 @@ def _allocation_region_from_bounds(
             (shape, strides, access.storage_offset),
             bounds,
             all(exact_dimensions),
+            access.layout_is_injective,
         )
 
     address_begin = access.storage_offset
@@ -8448,6 +8452,7 @@ def _allocation_region_from_bounds(
         (shape, strides, access.storage_offset),
         bounds,
         coordinates_are_exact,
+        access.layout_is_injective,
     )
 
 
@@ -8466,7 +8471,8 @@ def allocation_regions_may_overlap(
     return not (
         left.layout is not None
         and left.layout == right.layout
-        and _layout_is_injective(left.layout)
+        and left.injective
+        and right.injective
         and left.coordinate_bounds
         and len(left.coordinate_bounds) == len(right.coordinate_bounds)
         and any(
@@ -8478,43 +8484,6 @@ def allocation_regions_may_overlap(
             )
         )
     )
-
-
-def _layout_is_injective(
-    layout: tuple[
-        tuple[IntegerExpression, ...],
-        tuple[IntegerExpression, ...],
-        IntegerExpression,
-    ],
-) -> bool:
-    """Conservatively prove that distinct coordinates have distinct addresses."""
-    raw_shape, raw_strides, _storage_offset = layout
-    shape = tuple(
-        _integer_expression(size, description="layout shape") for size in raw_shape
-    )
-    try:
-        strides = tuple(
-            abs(_concrete_integer(stride, description="layout stride"))
-            for stride in raw_strides
-        )
-    except ValueError:
-        return False
-    span: sympy.Expr = sympy.Integer(1)
-    active_dimensions = sorted(
-        (
-            (stride, size)
-            for size, stride in zip(shape, strides, strict=True)
-            # pyrefly: ignore [unsupported-operation]
-            if sympy.simplify(size - 1) != 0
-        ),
-        key=operator.itemgetter(0),
-    )
-    for stride, size in active_dimensions:
-        if not _is_provably_nonnegative(sympy.Integer(stride) - span, None):
-            return False
-        # pyrefly: ignore [unsupported-operation]
-        span += stride * (size - 1)
-    return True
 
 
 def _region_must_cover(cover: AllocationRegion, target: AllocationRegion) -> bool:

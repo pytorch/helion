@@ -1590,6 +1590,7 @@ def _access(
         subscript_is_scalar=(False,),
         has_explicit_mask=False,
         layout_is_symbolically_exact=exact,
+        layout_is_injective=True,
         subscript_is_full_slice=(False,),
         subscript_static_extents=(),
     )

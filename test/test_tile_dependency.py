@@ -249,6 +249,7 @@ def _access(
     layout_is_static: bool = True,
     owner_rank: int | None = None,
     atomic: bool = False,
+    injective: bool = True,
 ) -> TileAccess:
     return TileAccess(
         access_id=access_id,
@@ -273,6 +274,7 @@ def _access(
         layout_is_symbolically_exact=layout_is_static,
         owner_rank=owner_rank,
         is_atomic=atomic,
+        layout_is_injective=injective,
     )
 
 
@@ -1116,27 +1118,19 @@ class TestTileDependency(TestCase):
             read_through_loop_carried_alias.bind((x,))
 
     def test_noninjective_regions_are_not_coordinate_disjoint(self) -> None:
-        for layout, left_interval, right_interval, second_dimension in (
-            (((2, 1), (0, 1), 0), (0, 1), (0, 1), (0, 1)),
-            (((2, 2), (1, 1), 0), (0, 2), (1, 3), (0, 2)),
-        ):
-            with self.subTest(layout=layout):
+        # Coordinate boxes apart are addresses apart only in an injective layout.
+        for injective in (False, True):
+            with self.subTest(injective=injective):
+                layout = ((2, 2), (2, 1), 0)
                 left = AllocationRegion(
-                    left_interval,
-                    False,
-                    layout,
-                    ((0, 1), second_dimension),
-                    True,
+                    (0, 2), False, layout, ((0, 1), (0, 2)), True, injective
                 )
                 right = AllocationRegion(
-                    right_interval,
-                    False,
-                    layout,
-                    ((1, 2), second_dimension),
-                    True,
+                    (1, 4), False, layout, ((1, 2), (0, 2)), True, injective
                 )
-
-                self.assertTrue(allocation_regions_may_overlap(left, right))
+                self.assertEqual(
+                    allocation_regions_may_overlap(left, right), not injective
+                )
 
     def test_diagonal_region_is_inexact(self) -> None:
         # x[tile, tile] reads only the diagonal blocks of the box its bounds span.
