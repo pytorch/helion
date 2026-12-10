@@ -265,6 +265,21 @@ def _divides_a_minimum_of_a_one_iteration_index(out: torch.Tensor) -> None:
             out[g, lanes] = (lanes * 0 + min(h * 2**19, 2**30)) // 7
 
 
+def _divides_a_tile_of_a_loop_that_runs_no_task(out: torch.Tensor, n: int) -> None:
+    for g in hl.grid(out.size(0)):
+        for t in hl.tile(n, n, block_size=16):
+            # No task runs: the evaluator has no coordinate to prove on.
+            out[g, :] = t.index // 2
+
+
+def _divides_a_tile_of_a_loop_over_no_columns(
+    x: torch.Tensor, out: torch.Tensor
+) -> None:
+    for g in hl.grid(out.size(0)):
+        for t in hl.tile(x.size(1), x.size(1), block_size=16):
+            out[g, :] = t.index // 2
+
+
 def _ints(*shape: int) -> torch.Tensor:
     return torch.zeros(shape, dtype=torch.int32)
 
@@ -324,6 +339,12 @@ def _ints(*shape: int) -> torch.Tensor:
         (
             _divides_a_cube_of_a_runtime_block,
             (torch.zeros(4, 8), _ints(16, 16)),
+            {"static_shapes": False},
+        ),
+        (_divides_a_tile_of_a_loop_that_runs_no_task, (_ints(4, 16), 5), {}),
+        (
+            _divides_a_tile_of_a_loop_over_no_columns,
+            (torch.zeros(4, 8), _ints(4, 16)),
             {"static_shapes": False},
         ),
     ],

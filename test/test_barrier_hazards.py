@@ -633,6 +633,15 @@ def _stores_through_a_squeezed_scalar(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _stores_in_a_loop_that_runs_no_task(x: torch.Tensor, n: int) -> torch.Tensor:
+    out = torch.zeros([x.size(0), 16], device=x.device)
+    for g in hl.grid(x.size(0)):
+        for tile in hl.tile(n, n, block_size=16):
+            x[g, (tile.index - tile.begin) // 3] = hl.zeros([16], dtype=x.dtype) + 1
+        out[g, :] = x[g, hl.arange(16)]
+    return out
+
+
 def _stores_a_tile_shifted_down(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty([x.size(0), 8], device=x.device)
     for g in hl.grid(x.size(0)):
@@ -1114,6 +1123,23 @@ def test_lanes_past_a_loops_end_codegen_does_not_mask_meet(
     # read after the loop waits.
     bound = _bind(fn, args)
     with cpu_render_target():
+        code = bound.to_code(bound.config_spec.default_config())
+    store = code.index("tl.store(x")
+    assert code.index(_BARRIER, store) < code.index("tl.load(x", store), code
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_a_loop_that_runs_no_task_compiles(static_shapes: bool) -> None:
+    # hl.tile(n, n) has no coordinate to range over (bounding one raised):
+    # the evaluator refuses, and the read after the loop keeps its barrier.
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(
+                _stores_in_a_loop_that_runs_no_task, static_shapes=static_shapes
+            ),
+            (torch.randn(4, 64), 5),
+        )
         code = bound.to_code(bound.config_spec.default_config())
     store = code.index("tl.store(x")
     assert code.index(_BARRIER, store) < code.index("tl.load(x", store), code

@@ -839,6 +839,20 @@ def _int16(*shape: int) -> tuple[torch.Tensor]:
     return ((torch.randn(shape) * 100).to(torch.int16),)
 
 
+def _stores_beside_a_loop_that_runs_no_task(x: torch.Tensor, n: int) -> torch.Tensor:
+    """Root 0's inner hl.tile(n, n) runs no task (its site has no domain; the
+    evaluator has no coordinate to range over, which raised); root 1's task
+    over rows waits for root 0's store of column 5."""
+    out = torch.empty_like(x)
+    for t in hl.tile(x.size(0)):
+        for u in hl.tile(n, n, block_size=16):
+            x[t, (u.index - u.begin) // 3] = hl.zeros([t.block_size, 16], dtype=x.dtype)
+        x[t, 5] = hl.zeros([t.block_size], dtype=x.dtype)
+    for t in hl.tile(x.size(0)):
+        out[t, :] = x[t, :] * 2
+    return out
+
+
 # name: (kernel, args, precision (exact, superset, failed) relations, reasons
 # the oracle may leave something unchecked).  Each row is one rule; a change
 # of precision is a change of the analysis and must be deliberate.
@@ -956,6 +970,12 @@ CASES = {
         _f32(128),
         (1, 0, 0),
         (),
+    ),
+    "beside_a_loop_that_runs_no_task": (
+        _kernel(_stores_beside_a_loop_that_runs_no_task),
+        (*_f32(64, 32), 5),
+        (1, 0, 1),
+        ("no domain for site",),
     ),
 }
 
