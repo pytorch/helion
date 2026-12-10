@@ -615,33 +615,40 @@ def test_compiled_selected_zero_keeps_both_signs(reverse):
 def test_primed_selected_zero_keeps_source_and_render_state():
     with cpu_render_target():
         bound = cpu_bind(nested_selected_float_results, (torch.empty(17, 19),))
-        configs = [helion.Config(block_sizes=[8, 16], value=v) for v in (-0.0, 0.0)]
-        sources = [bound.to_code(config) for config in configs]
-        assert sources[0] != sources[1]
-        for config, source in zip(configs, sources, strict=True):
-            bound.prime_rendered_code(config, source)
-        with _capture_compiled_modules(bound) as loaded:
-            token = _SEARCHING_CANDIDATES.set(True)
-            try:
-                primed = [
+        # The render-only mark of a backend whose renders register
+        # specializations: its primed configs are rendered again before they
+        # run (Triton's would run as they were loaded).
+        with patch.object(
+            bound.env.backend, "render_registers_specializations", return_value=True
+        ):
+            configs = [helion.Config(block_sizes=[8, 16], value=v) for v in (-0.0, 0.0)]
+            sources = [bound.to_code(config) for config in configs]
+            assert sources[0] != sources[1]
+            for config, source in zip(configs, sources, strict=True):
+                bound.prime_rendered_code(config, source)
+            with _capture_compiled_modules(bound) as loaded:
+                token = _SEARCHING_CANDIDATES.set(True)
+                try:
+                    primed = [
+                        bound.compile_config(config, allow_print=False)
+                        for config in configs
+                    ]
+                    assert [fn() for fn in primed] == sources
+                finally:
+                    _SEARCHING_CANDIDATES.reset(token)
+                # Each config must be rendered again once after leaving search;
+                # the other sign's render-only mark must remain independent.
+                rendered = [
                     bound.compile_config(config, allow_print=False)
                     for config in configs
                 ]
-                assert [fn() for fn in primed] == sources
-            finally:
-                _SEARCHING_CANDIDATES.reset(token)
-            # Each config must be rendered again once after leaving search;
-            # the other sign's render-only mark must remain independent.
-            rendered = [
-                bound.compile_config(config, allow_print=False) for config in configs
-            ]
-            assert [fn() for fn in rendered] == sources
-            assert all(a is not b for a, b in zip(primed, rendered, strict=True))
-            assert len(loaded) == 4
-            assert all(
-                bound.compile_config(config, allow_print=False) is fn
-                for config, fn in zip(configs, rendered, strict=True)
-            )
+                assert [fn() for fn in rendered] == sources
+                assert all(a is not b for a, b in zip(primed, rendered, strict=True))
+                assert len(loaded) == 4
+                assert all(
+                    bound.compile_config(config, allow_print=False) is fn
+                    for config, fn in zip(configs, rendered, strict=True)
+                )
 
 
 def test_external_compile_cache_preserves_nested_float_types_and_paths():

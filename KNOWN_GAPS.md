@@ -6964,6 +6964,42 @@ these labelled lines.
   reaper consumed the exit status. The numeric-ID reuse window has no
   direct test.
 
+## render-timeout-signals-a-reaped-group
+
+- Area: the render pool's timeout branch (`RenderFuture.wait`), fork mode
+  on POSIX: CuTe candidates and, on NVIDIA GPUs, the built-in Triton
+  backend's.
+- What is wrong: a render worker that passes its deadline is sent
+  SIGTERM and waited for up to 10 seconds with
+  `render_pool._wait_for_exit`, which reaps it as soon as it has exited.
+  Its process group is then sent SIGKILL (`signal_process_tree`), for
+  what the worker started and left in the group. When the worker went at
+  the SIGTERM and nothing is left in its group, the reap has freed the
+  group's ID before that SIGKILL, and the system may have given the
+  number to a new process group, which `os.killpg` then signals. The
+  window is the time between the reap and the SIGKILL, and takes the
+  process IDs to wrap around to the worker's within it; it was read from
+  the code and not reproduced. The precompile queue's timeout branch has
+  the same sequence (`precompile-released-process-group-identity` holds
+  the queue's other paths to a freed group ID).
+- Since: `f26cff520` (#4085) for CuTe; "[autotuner] Render Triton
+  candidates in forked workers ahead of precompiles" brings Triton's
+  render timeouts to the branch.
+- Why deferred: the wait has to see that the worker exited without
+  reaping it, so that the worker's ID holds the group's number until the
+  last signal is sent, and `process_exited`, which every bounded wait of
+  the autotuner polls, reaps through `multiprocessing`. The benchmark
+  worker, the precompile queue and the render pool each have their own
+  kill-and-reap sequence; the maintainer decided that they are unified in
+  one helper that owns the group from launch to the last signal, after
+  the Triton render workers have landed, and that this fix goes there
+  instead of into each sequence beforehand.
+- Pinned by: none. Of the render pool's timeout tests
+  (`test/test_autotuner_render_pool.py`), one has a worker whose
+  descendant ignores SIGTERM and keeps the group alive at the SIGKILL;
+  the others have a worker that goes at the SIGTERM and leaves nothing
+  in its group, the sequence above without the reuse of the ID.
+
 ## render-history-changes-source
 
 - Area: code generation for kernels bound with `static_shapes=False`
@@ -6993,8 +7029,9 @@ these labelled lines.
   (`finalize_ephemeral_cache`), which is the case above. It is also
   rendered again where its source came from a render worker of a backend
   whose renders register specializations (CuTe). Where the timed kernel
-  stays in the compile cache (a config that CuTe rendered in the parent),
-  it is the one that runs.
+  stays in the compile cache (a config that CuTe rendered in the parent,
+  or one that Triton loaded from a render worker's source), it is the one
+  that runs.
   A render worker's source is the render in the parent's state at the
   worker's fork, and what the worker's render records is lost with it. The
   parent's state therefore stays where it was while workers render, and
@@ -7003,6 +7040,20 @@ these labelled lines.
   batch of one config (which gets no workers), a config whose worker
   failed, timed out or could not be forked, and every config once the
   workers are off for the kernel.
+  `render_pool.RenderAhead` can hand out a worker's source only when it is
+  the one the parent would render at that point (`shape_state`,
+  `render_pool.shape_env_state`), for a consumer that keeps the kernel it
+  loads from that source. The Triton search asks for it: a config whose
+  worker source is not that one is rendered in the parent, so a batch has
+  the sources, and the parent the state, of a batch rendered in turn
+  without workers, and workers add nothing to the gap there. The CuTe
+  search does not ask for it, because
+  every config the parent then rendered itself would move the state under
+  the sources already timed. That check also counts the reduction blocks a
+  render allocates with static shapes (Triton's tensor-descriptor check,
+  for a slice of size 1) as a precaution: a later render of
+  `out[tile, :, :] = x[tile, :, :]` with `x` of shape (256, 1, 64) has the
+  same source with and without that block (Triton, H200, at 29c1bc1f2).
 - Since: on `main` when the entry was added.
 - Why deferred: making a render independent of earlier ones means
   resolving size-1 comparisons the same way on every render (replaying the
@@ -7010,7 +7061,11 @@ these labelled lines.
   which changes the generated code of every `static_shapes=False` kernel
   that compares a size with 1, on every backend; judging it takes
   measurements of its own.
-- Pinned by: none.
+- Pinned by: none. The check that
+  keeps the render pool from handing over such a source is pinned by
+  `test/test_render_worker_sources.py::TestRenderWorkerSources::test_workers_give_the_sources_of_a_batch_rendered_in_turn`
+  (the three workers forked before the first render resolved the size are
+  stale): it pins the change of the shape state, not that of the source.
 
 ## precompile-reap-has-no-deadline
 
