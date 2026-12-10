@@ -15190,65 +15190,6 @@ these labelled lines.
   of such a kernel for Inductor does not take the pick for apart from the
   tensors it loads).
 
-## precompile-released-process-group-identity
-
-- Area: POSIX autotuning, between a compiler worker's release by the
-  precompile queue and the completion or cancellation of its future.
-- What is wrong: The future retains the numeric group ID after its worker
-  has been reaped. If the group has also finished, the system may assign
-  that number to a different process group. Two paths can signal it:
-  cancelling the released future, and completing one whose exit status
-  was taken by another reaper when its compile result failed or was
-  missing. The latter also runs when SIGCHLD is ignored. Either signal
-  can reach processes outside this compile. On Linux
-  at `6c1191562`, a real worker that started no grandchildren was joined
-  and released. With the group-signal function replaced by a recorder,
-  cancellation still requested the original numeric ID. No group was
-  signalled in this check.
-- Since: `8eec2eff2` (#4891).
-- Why deferred: A fix needs ownership of the process group from launch
-  through the final cleanup decision, across both fork and spawn workers.
-  The queue currently releases completed worker descriptors before starting
-  another compile. Multiprocessing can also reap children during a new
-  process start, and callers can ignore SIGCHLD or reap a child themselves.
-  Merely postponing the queue's own wait cannot keep the identity alive in
-  those cases. Changing the worker lifetime requires preserving bounded
-  descriptors, parallel queue scheduling and cancellation of live compiler
-  descendants across these existing entry points.
-- Pinned by: in `test/test_precompile_shim.py`, the live-grandchild
-  cancellation test covers a group with a surviving member.
-  `test_child_without_an_exit_status_is_dropped_unclosed` records the
-  cleanup signal requested during ordinary completion after an outside
-  reaper consumed the exit status. The numeric-ID reuse window has no
-  direct test.
-
-## precompile-timeout-signals-a-reaped-group
-
-- Area: the precompile queue's timeout branch
-  (`PrecompileFuture._mark_complete`), POSIX.
-- What is wrong: a compiler worker that passes its deadline is sent
-  SIGTERM and joined for up to 10 seconds, which reaps it as soon as it
-  has exited. Its process group is then sent SIGKILL
-  (`signal_process_tree`), for what the worker started and left in the
-  group. When the worker went at the SIGTERM and nothing is left in its
-  group, the reap has freed the group's ID before that SIGKILL, and the
-  system may have given the number to a new process group, which
-  `os.killpg` then signals. The window is the time between the reap and
-  the SIGKILL, and takes the process IDs to wrap around to the worker's
-  within it; it was read from the code and not reproduced.
-  (`precompile-released-process-group-identity` holds the queue's other
-  paths to a freed group ID.)
-- Since: `f0cfc58c1` (#3341). The render pool's timeout had the same
-  sequence and no longer has it: a render worker's group is signalled by
-  its supervisor (`process_utils.SupervisedWorker`), the one process that
-  reaps the worker.
-- Why deferred: the queue has to give its workers the same supervisor,
-  which changes how it starts, waits for, completes and cancels every
-  compile: the rework of the queue's ownership of its workers that
-  `precompile-released-process-group-identity` and
-  `precompile-reap-has-no-deadline` wait for as well.
-- Pinned by: none.
-
 ## render-history-changes-source
 
 - Area: code generation for kernels bound with `static_shapes=False`
@@ -15318,62 +15259,6 @@ these labelled lines.
   `test/test_render_worker_sources.py::TestRenderWorkerSources::test_workers_give_the_sources_of_a_batch_rendered_in_turn`
   (the three workers forked before the first render resolved the size are
   stale): it pins the change of the shape state, not that of the source.
-
-## precompile-reap-has-no-deadline
-
-- Area: the precompile queue's reaps of the children it kills or waits
-  for (`PrecompileFuture.cancel`, the timeout branch of
-  `PrecompileFuture._mark_complete`, and `PrecompileFuture.__call__`, which
-  the baseline precompile uses), fork and spawn mode, every backend with a
-  precompile pool.
-- What is wrong: after it kills a child's process group with SIGKILL, the
-  parent reaps the child with `process.join()` and no timeout
-  (`PrecompileFuture.cancel`, the timeout branch of `_mark_complete`). The
-  join returns once the kernel has torn the child down. A child that stays
-  in an uninterruptible state (a device driver that does not finish its
-  teardown) is never reaped, and the search hangs in the join, past every
-  autotune timeout and budget and with no message that the reap stalled
-  (the timeout branch, with failure reports on, has warned "SIGKILL
-  required" before; `cancel` says nothing).
-  The joins that are given a timeout above zero do not bound the wait
-  either: `process.join(self.seconds_left())` in
-  `PrecompileFuture.__call__` and `process.join(10)` after the SIGTERM of
-  the timeout branch.
-  `multiprocessing`'s `Popen.wait(timeout)` waits that long for the
-  child's sentinel only; once the sentinel reads end-of-file it calls
-  `waitpid` without `WNOHANG`, unless the timeout is zero (CPython 3.13,
-  `multiprocessing/popen_fork.py`). A
-  child that has closed its descriptors and is still in teardown holds
-  that call, for any timeout above zero. A spawn-mode precompile child
-  runs the kernel on the device. A fork-mode child never touches the
-  driver, but it can stall in uninterruptible I/O (the `fsync` of its
-  result file in `_write_result_file`), which holds the reap after
-  SIGKILL in the same way.
-  The benchmark worker bounds the same wait
-  (`benchmark_worker._wait_for_exit`, whose docstring records a teardown
-  that held such a `waitpid` for over a minute on a loaded GPU): it polls
-  instead of blocking, refuses another worker while the killed one's
-  sentinel stays open, and otherwise starts one beside it after a further
-  bounded wait, with a warning. The render pool bounds its waits for a
-  killed worker too (`SupervisedWorker.finish` and `discard`, with
-  `KILL_WAIT_SECONDS`): a worker holds no device state, so one
-  that outlives its kill is given up with a warning, and its supervisor
-  exits without it.
-  The timed join is reproduced with `multiprocessing` alone: a fork child
-  that runs `os.closerange(3, 256); time.sleep(2)` holds the parent's
-  `process.join(0.5)` for 2.0s (CPython 3.13.17). A child that stays
-  stuck after SIGKILL was not staged; that part is from reading.
-- Since: on `main` when the entry was added.
-- Why deferred: a deadline on the reap needs a policy for the child that
-  outlives it, and a timeout on the joins is not one (see above): the
-  wait has to poll without blocking, as the benchmark worker's does. The
-  child's process object cannot be closed while it lives, it may still
-  hold device memory, and the queue would have to track it and decide
-  whether to start further precompiles beside it (the benchmark worker
-  does both, depending on the child's sentinel).
-  That is a redesign of the queue's accounting of its children and a new
-  behavior of the search, which is the user's decision.
-- Pinned by: none.
 
 ## metal-loop-counter-overflows-int
 
@@ -17615,10 +17500,9 @@ these labelled lines.
 
 - Area: every `multiprocessing.Process.start` with the fork start method
   that the autotuner makes from the main thread
-  (`process_utils.start_without_collection`): of a worker that a pool
-  forks itself, as the precompile queue does, and of the supervisor of
-  a `process_utils.SupervisedWorker`, as the render pool starts for
-  each of its workers. Every backend.
+  (`process_utils.start_without_collection`), which are the starts of
+  the supervisors of `process_utils.SupervisedWorker`: one for each
+  worker of the render pool and of the precompile queue. Every backend.
 - What is wrong: an interrupt (Ctrl-C, or any signal whose Python handler
   raises) that arrives during the fork is raised in the parent as
   `os.fork` returns, inside CPython's
@@ -17627,12 +17511,13 @@ these labelled lines.
   object. The child runs, and the process object has no pid: the
   cleanup of the pool that started it has nothing to signal, to wait for
   or to reap, and the four pipe descriptors that `_launch` opened stay
-  open in the parent. A worker that a pool forked itself in that window
-  runs to the end of its work, and a hung one runs on after the
-  searching process exits where it leads a session of its own and has
-  no parent-death signal. Measured on `main` at "[autotuner] Time short
-  multi-input kernels and their reference on one clock (#5496)", where
-  the render pool still forked its workers itself: with `os.fork`
+  open in the parent. A worker that a pool forked itself in that
+  window, as both pools did, ran to the end of its work, and a hung one
+  ran on after the searching process exited where it led a session of
+  its own and had no parent-death signal. Measured on `main` at
+  "[autotuner] Time short multi-input kernels and their reference on
+  one clock (#5496)", where the render pool forked its workers itself:
+  with `os.fork`
   replaced by one that raises `KeyboardInterrupt` in the parent once it
   has forked, and a render whose code generation sleeps,
   `RenderAhead.take` raised, and the render worker still ran 12 s after
@@ -17640,9 +17525,24 @@ these labelled lines.
   in that window ends by itself, with its worker, when the start closes
   this process's end of its connection; it is not reaped, and stays a
   zombie of the searching process until that exits. That is what is
-  left of the defect in the render pool: with the same `os.fork`, no
-  render worker is left after `RenderAhead.close`, and one zombie
-  supervisor is.
+  left of the defect: with the same `os.fork`, no render worker is left
+  after `RenderAhead.close`, and one zombie supervisor is. For a
+  spawn-mode precompile the supervisor's fork is a window that the
+  start did not have before: an interrupt raised as
+  `multiprocessing.util.spawnv_passfds` returned left a zombie
+  interpreter and no open descriptor (CPython's
+  `popen_spawn_posix.Popen._launch` closes its pipes in a `finally`),
+  and one raised in the supervisor's fork leaves a zombie supervisor
+  and the four descriptors (both measured, on Python 3.13.17). The
+  maintainer accepted that cost on 2026-12-15, with the window: it
+  takes a Ctrl-C inside one `os.fork` call, and `SupervisedWorker`'s
+  docstring states it. The same four descriptors stay open when the
+  system refuses the supervisor's fork (`EAGAIN`, `ENOMEM`), which
+  `popen_fork.Popen._launch` does not close its pipes for either: for a
+  spawn-mode precompile that is new as well, and accepted with it. The
+  start then fails for want of a process, and the batch with it; the
+  accuracy baseline's precompile compiles in this process instead, and
+  the search goes on with the four descriptors of each such attempt.
 - Since: on `main` when the entry was added.
 - Why deferred: no code after the fork can close the window, since the
   exception is raised before the first statement that could note the
@@ -17662,6 +17562,60 @@ these labelled lines.
   once the pid is stored. It would have to hold for handlers that were
   not installed from Python, and for the child, which is forked with
   the stand-ins and reads its inherited dispositions.
+- Pinned by: none.
+
+## interrupt-between-the-steps-of-a-teardown-leaves-workers
+
+- Area: the teardown of the autotuner's supervised workers
+  (`process_utils.WorkerGroup.close`, `SupervisedWorker.discard`,
+  `finish` and `close`), which ends the workers of the render pool
+  (`RenderAhead.close`) and of the precompile queue
+  (`PrecompileFuture.wait_for_all`, `__call__`). Every backend; a
+  searching process that goes on after the interrupt (a notebook, a
+  caller that catches `KeyboardInterrupt`, a time limit raised by a
+  signal handler).
+- What is wrong: the teardown catches what a step raises and goes on to
+  the next worker, and makes a second pass for a worker that such a step
+  left. An interrupt (Ctrl-C, or any signal whose Python handler raises)
+  that is raised between two steps, outside those handlers, ends the
+  call there: the workers not yet reached keep their connections and
+  their supervisors' process objects (four descriptors each) and have no
+  `outcome`, and a worker that was not yet sent its kill runs on. The
+  precompile queue then fails its futures with their workers still
+  attached (`PrecompileFuture.cancel` takes an outcome only where there
+  is one). Nothing lets go of them before the process exits, when the
+  exit hook closes every connection and each supervisor kills its worker
+  and group; a second `close` of the group lets go of them at once.
+  Until then their descriptors stay open across later batches.
+  Measured on `main` at "[benchmarks] Record pretuned launches on B200
+  and GB300 (#4836)": a group of two sleeping workers, and
+  `time.monotonic` replaced by one that raises `KeyboardInterrupt` once
+  (where `WorkerGroup.close` computes its deadline, after the kills):
+  `close` raised, both workers were without an outcome and still in the
+  group, and the process held 12 descriptors where it holds 4 after a
+  second `close`.
+- Since: on `main` when the entry was added.
+- Why deferred: no teardown written in Python is free of such points. An
+  interrupt is raised between any two bytecodes, also inside the
+  handlers that are there to meet it, so each guard that closes one
+  point leaves the next: the reviews of the render pool, of
+  `SupervisedWorker` and of the precompile queue each found another.
+  Closing the class takes a teardown that no handler's exception is
+  raised in. Blocking the signals in the main thread
+  (`signal.pthread_sigmask`) does not give that: in a process with other
+  threads the system delivers the signal to one of them and Python
+  raises in the main thread all the same (measured on Python 3.13.17: a
+  `SIGINT` sent to the process with the main thread's mask set raised
+  `KeyboardInterrupt` there once a second thread existed). What is left
+  is to replace every Python-level signal handler around the teardown
+  by one that only notes the signal and to call the noted ones
+  afterwards, as for
+  interrupt-inside-process-start-leaves-the-child-untracked: a change to
+  how every worker of the autotuner is ended, in a process whose
+  handlers Helion did not install, to be judged with searches on every
+  backend. The maintainer decided on 2026-12-21 that a teardown under an
+  interrupt is best effort until then, and that single points are not
+  guarded one at a time.
 - Pinned by: none.
 
 ## benchmark-worker-signals-a-reaped-group

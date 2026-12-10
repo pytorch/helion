@@ -449,6 +449,9 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    ``HELION_AUTOTUNE_PRECOMPILE``. In ``"fork"`` mode the CuTe and Triton
    backends also generate candidate code in forked render workers (Triton
    for kernels on NVIDIA GPUs), ahead of the compiles.
+   A precompile worker leads a process group, and what it started and left there is killed when the worker
+   exits, also after a successful compile: a compiler helper that has to outlive the worker has to leave the
+   group (a session of its own, ``os.setsid``).
 
 .. autoattribute:: Settings.autotune_random_seed
 
@@ -457,10 +460,14 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 .. autoattribute:: Settings.autotune_precompile_jobs
 
    Cap the number of concurrent Triton precompile subprocesses. ``None`` (default) uses the machine CPU count.
+   A precompile in flight holds four descriptors in the searching process and two processes: with more at once than
+   about a quarter of the limit on open files (``ulimit -n``, 1024 on many hosts) a worker fails to start with
+   "Too many open files", and the search with it. Raise the limit or set a lower count.
    Also the number of render workers (CuTe, Triton) alive at once; unset, they default to the CPUs the process
    may run on, divided by the autotuning processes on the node, capped at 32. With ``1`` Triton has no render
-   workers and generates candidate code serially. A render worker that does not exit within a bounded wait after
-   it was killed is given up with a warning and no longer counts.
+   workers and generates candidate code serially. A render or precompile worker that does not exit within a bounded wait after
+   it was killed is given up with a warning and no longer counts: more processes than this may then be alive, and a
+   precompile worker of ``autotune_precompile="spawn"`` among them may still hold device memory.
    Controlled by ``HELION_AUTOTUNE_PRECOMPILE_JOBS``.
    When using ``"spawn"`` precompile mode, Helion may automatically lower this cap if free GPU memory is limited.
 

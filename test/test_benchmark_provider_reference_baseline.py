@@ -37,9 +37,12 @@ from helion._compiler.backend_registry import get_backend
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.released_process import assert_worker_released
+from helion._testing.released_process import recorded_workers
 from helion.autotuner import AccuracyCheck
 from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner import config_generation
+from helion.autotuner import process_utils
 from helion.autotuner.accuracy import _chunked_assert_close
 from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import entirely_nan
@@ -57,6 +60,7 @@ from helion.autotuner.handoff_evaluation import _assert_exact
 from helion.autotuner.logger import HINT_BUCKET_REFUSAL
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.precompile_future import PrecompileFuture
+from helion.autotuner.precompile_future import PrecompileStartError
 from helion.autotuner.precompile_future import RemoteError
 from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
@@ -2210,16 +2214,19 @@ def test_a_baseline_precompile_that_exits_without_a_result_backs_off() -> None:
 
 def _back_off_with_sigchld_ignored() -> None:
     """Fork target: exits 0 when the reference backs off as well in a
-    process that ignores SIGCHLD, where the child's signal is not known."""
+    process that ignores SIGCHLD, where the system reaps this process's
+    children itself. The child's signal is known all the same: its
+    supervisor reaps it."""
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     try:
         # The kernel runs on CPU, and a forked process cannot synchronize
         # the CUDA device that an earlier test initialized in its parent.
         with patch.object(benchmark_provider_module, "synchronize_device"):
+            # (the platform's description, as above)
+            killed = signal.strsignal(signal.SIGKILL)
             _assert_failed_precompile_backs_off(
-                "the precompile subprocess exited before reporting a result "
-                "(its exit status is not to be had: the system or other code "
-                "in this process reaped it)"
+                f"the precompile subprocess died from signal 9 ({killed}) before "
+                "reporting a result"
             )
     except BaseException:
         traceback.print_exc()
@@ -2228,13 +2235,13 @@ def _back_off_with_sigchld_ignored() -> None:
 
 
 @pytest.mark.skipif(
-    "fork" not in mp.get_all_start_methods() or not hasattr(os, "waitid"),
-    reason="requires the fork start method, and os.waitid to see the child exit",
+    "fork" not in mp.get_all_start_methods(),
+    reason="requires the fork start method",
 )
 def test_a_baseline_precompile_that_dies_backs_off_where_sigchld_is_ignored() -> None:
-    # No exit status is to be had there, so no signal either: a child that
-    # left no result still counts as crashed, not as reporting an error,
-    # after which the attempt would compile the config in this process.
+    # A child that left no result counts as crashed there too, not as
+    # reporting an error, after which the attempt would compile the config
+    # in this process.
     process = mp.get_context("fork").Process(target=_back_off_with_sigchld_ignored)
     process.start()
     process.join(120)
@@ -3076,14 +3083,14 @@ def test_an_unrecoverable_error_from_a_spawned_baseline_precompile_stops_the_sea
     )
 
     def create(**kwargs: Any) -> PrecompileFuture:
-        process = torch.multiprocessing.get_context("fork").Process(
-            target=_run_kernel_in_subprocess_spawn,
-            args=(fn_spec, kwargs["args_path"], kwargs["result_path"], "@test"),
-        )
         return PrecompileFuture(
             ctx=kwargs["ctx"],
             config=kwargs["config"],
-            process=process,
+            launch=(
+                "fork",
+                _run_kernel_in_subprocess_spawn,
+                (fn_spec, kwargs["args_path"], kwargs["result_path"], "@test"),
+            ),
             timeout=30,
             result_path=kwargs["result_path"],
         )
@@ -3252,14 +3259,95 @@ def test_a_baseline_precompile_the_system_cannot_start_compiles_in_process() -> 
     spec = _Spec(
         {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
     )
-    with _baseline_precompile_start_raises(
-        OSError(errno.EAGAIN, "Resource temporarily unavailable")
+    # (refused where this process forks the worker's supervisor)
+    with (
+        patch(
+            "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
+            side_effect=lambda *args, **kwargs: lambda: None,
+        ),
+        patch.object(
+            process_utils,
+            "start_without_collection",
+            side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+        ),
     ):
         provider, ran, log = _pool_provider(spec, autotune_precompile="fork")
     try:
         assert ran == [32] and log.warnings == []
     finally:
         provider.cleanup()
+
+
+def test_a_baseline_precompile_whose_supervisor_cannot_fork_compiles_in_process() -> (
+    None
+):
+    # The worker's supervisor starts, and the system refuses it the worker:
+    # known when the future is waited for, and the same to the attempt.
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
+    )
+    with (
+        patch(
+            "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
+            side_effect=lambda *args, **kwargs: lambda: None,
+        ),
+        patch.object(
+            process_utils,
+            "_fork_worker",
+            side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+        ),
+    ):
+        provider, ran, log = _pool_provider(spec, autotune_precompile="fork")
+    try:
+        assert ran == [32] and log.warnings == []
+    finally:
+        provider.cleanup()
+
+
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, TimeoutError, ChildProcessError])
+def test_interrupt_beside_a_refused_baseline_precompile_stays_an_interrupt(
+    raised: type[BaseException],
+) -> None:
+    # Ctrl-C in the wait for a worker whose supervisor has meanwhile said
+    # that the system refused it: the refusal, which would have the attempt
+    # compile in this process, does not replace the interrupt. Nor a
+    # signal handler's exception, such as a time limit's ``TimeoutError``
+    # or a ``ChildProcessError`` from a handler's ``waitpid``: it fails the
+    # attempt, as any error of the baseline does. The refusal has a type of
+    # its own (``PrecompileStartError``), which no handler raises.
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
+    )
+    wait = process_utils.SupervisedWorker.wait
+    interrupted: list[bool] = []
+
+    def wait_then_interrupt(
+        worker: process_utils.SupervisedWorker, timeout: float = 0.0
+    ) -> bool:
+        if interrupted:
+            return wait(worker, timeout)
+        interrupted.append(True)
+        assert wait(worker, 60) and worker.start_refused
+        raise raised
+
+    with (
+        patch(
+            "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
+            side_effect=lambda *args, **kwargs: lambda: None,
+        ),
+        patch.object(
+            process_utils,
+            "_fork_worker",
+            side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+        ),
+        patch.object(process_utils.SupervisedWorker, "wait", wait_then_interrupt),
+        pytest.raises(
+            raised if raised is KeyboardInterrupt else helion.exc.InvalidConfig
+        ) as caught,
+    ):
+        _pool_provider(spec, autotune_precompile="fork")
+    if raised is not KeyboardInterrupt:
+        assert type(caught.value.__cause__) is raised
 
 
 def test_another_error_of_the_baseline_precompile_fails_the_attempt() -> None:
@@ -3278,6 +3366,67 @@ def test_another_error_of_the_baseline_precompile_fails_the_attempt() -> None:
     ):
         _pool_provider(spec, autotune_precompile="fork")
     assert raised.value.__cause__ is error
+
+
+def test_a_baseline_precompile_whose_worker_start_fails_otherwise_fails_the_attempt() -> (
+    None
+):
+    # The supervisor starts and fails to start the worker with an error
+    # that is not the system's refusal: the attempt's failure, as an error
+    # of the start in this process is.
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
+    )
+    with (
+        patch(
+            "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
+            side_effect=lambda *args, **kwargs: lambda: None,
+        ),
+        patch.object(
+            process_utils,
+            "_fork_worker",
+            side_effect=RuntimeError("a bug in the start"),
+        ),
+        pytest.raises(
+            helion.exc.InvalidConfig,
+            match="Autotuning reference config failed while computing baseline",
+        ) as raised,
+    ):
+        _pool_provider(spec, autotune_precompile="fork")
+    cause = raised.value.__cause__
+    assert type(cause) is PrecompileStartError and not cause.refused
+    # (as an exception is returned from a process that ran the search)
+    copy = pickle.loads(pickle.dumps(cause))
+    assert (type(copy), str(copy), copy.refused) == (type(cause), str(cause), False)
+    assert "could not start the precompile worker (RuntimeError: a bug" in str(cause)
+
+
+def test_a_baseline_precompile_interrupted_at_its_start_lets_go_of_its_worker() -> None:
+    # Ctrl-C when the worker has just been started: the future is dropped
+    # with the attempt, so its call ends the worker and lets go of it.
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
+    )
+    start = PrecompileFuture.start
+
+    def start_then_interrupt(
+        future: PrecompileFuture, group: process_utils.WorkerGroup
+    ) -> None:
+        start(future, group)
+        raise KeyboardInterrupt
+
+    with (
+        patch(
+            "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
+            side_effect=lambda *args, **kwargs: functools.partial(time.sleep, 600),
+        ),
+        patch.object(PrecompileFuture, "start", start_then_interrupt),
+        recorded_workers() as workers,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        _pool_provider(spec, autotune_precompile="fork")
+    (worker,) = workers
+    assert_worker_released(worker)
 
 
 class TestNanAccuracy(unittest.TestCase):
