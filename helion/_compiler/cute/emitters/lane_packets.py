@@ -298,21 +298,24 @@ class CuteTileVecStoreSite:
     it replaced (a grid keeps it in the root body until the wrap) and the one
     to restore when the flush cannot legally run after a later access of the
     tensor (see ``demote_reordered_tile_vec_stores`` in
-    ``_compiler/cute/memory_ops.py``); a rolled reduction's site, which is
-    never restored, records none.  A vector ``atomic_add`` flushed as one
-    ``red.global.add`` after the V-loop registers the same record
-    (``_compiler/cute/atomic_ops.py``).
+    ``_compiler/cute/memory_ops.py``).  ``tail_stmt`` is the statement behind
+    ``body_stmt`` in which a rolled reduction stores, one by one, the elements
+    of the chunk that straddles its extent and that its flush leaves out; the
+    scalar store covers that chunk too, so restoring it drops ``tail_stmt``.
+    A vector ``atomic_add`` flushed as one ``red.global.add`` after the V-loop
+    registers the same record (``_compiler/cute/atomic_ops.py``).
     """
 
     list_var: str
     tensor_name: str
     body_stmt: ast.stmt
-    scalar_stmt: ast.stmt | None
+    scalar_stmt: ast.stmt
     init_stmt: ast.stmt | None
     flush_stmt: ast.stmt
     # A component packet's sibling stores (``CuteComponentGroup``); None for
     # a store of one element per lane.
     group: CuteComponentGroup | None = None
+    tail_stmt: ast.stmt | None = None
 
     def site_statements(self) -> list[ast.stmt]:
         """The statements standing in for this site's stores in the V-loop
@@ -324,7 +327,7 @@ class CuteTileVecStoreSite:
     def scalar_statements(self) -> list[ast.stmt]:
         """The scalar stores the site statements replaced, in the same order."""
         if self.group is None:
-            return [] if self.scalar_stmt is None else [self.scalar_stmt]
+            return [self.scalar_stmt]
         return [member.scalar_stmt for member in self.group.members]
 
 
@@ -567,7 +570,7 @@ class LanePacketEmitter:
         mask_expr: str | None,
         dtype: torch.dtype,
         var_prefix: str,
-        scalar_stmt: ast.stmt | None,
+        scalar_stmt: ast.stmt,
         packed_values: PackedStoreValue | None = None,
     ) -> ast.stmt:
         """Collect a per-lane store and flush it as one vector after the V-loop.
@@ -912,6 +915,8 @@ def _cute_register_reduction_unroll_vec_store(
     dtype: torch.dtype = torch.float16,
     *,
     lane_axis_pos: int,
+    scalar_stmt: ast.stmt,
+    tail_stmt: ast.stmt | None = None,
 ) -> ast.stmt | None:
     """Reduction-lane variant of ``_cute_register_tile_unroll_vec_store``.
 
@@ -931,15 +936,29 @@ def _cute_register_reduction_unroll_vec_store(
     that are uniform across the V lanes: an outer row mask, the chunk-level
     bounds mask of a roll whose extent is a multiple of V, or the whole-chunk
     predicate of a roll whose straddling tail chunk is stored per element.
+
+    ``scalar_stmt`` is the per-lane scalar store this site replaces and
+    ``tail_stmt`` the per-element store of that tail chunk, which the caller
+    adds behind the returned statement.  The site records both, so the roll
+    restores the scalar store once its body is complete when a later
+    statement of the body accesses the tensor
+    (``CuteLoopedReductionEmitter.finish_lane_loop_body``).
+
+    Returns the per-lane site statement, or None to keep the scalar store:
+    when the lane context isn't available, and for a store that is not a
+    statement of the V-loop body itself (one under a device ``if`` or in a
+    loop nested in the roll).  Its append would run inside that statement
+    and its flush after the V-loop, outside it and whatever the branch took.
     """
     if (
         context.base_index_var is None
         or context.lane_body is None
         or context.vloop is None
+        or state.codegen.statements_stack[-1] is not context.vloop.body
     ):
         return None
     emitter = LanePacketEmitter(context)
-    return emitter.flush_store(
+    body_stmt = emitter.flush_store(
         state,
         tensor_name=tensor_name,
         base_ptr_expr=emitter.base_pointer(tensor_name, index_exprs, lane_axis_pos),
@@ -947,8 +966,10 @@ def _cute_register_reduction_unroll_vec_store(
         mask_expr=mask_expr,
         dtype=dtype,
         var_prefix="_reduction_store_vals_",
-        scalar_stmt=None,
+        scalar_stmt=scalar_stmt,
     )
+    context.vec_stores[-1].tail_stmt = tail_stmt
+    return body_stmt
 
 
 def _cute_register_tile_unroll_vec_hoist(

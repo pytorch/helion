@@ -100,17 +100,44 @@ from helion._compiler.cute.autotune.heuristics.cute import (
 from helion._compiler.cute.autotune.heuristics.cute import (
     _tcgen05_grouped_worklist_seed_family,
 )
+from helion._compiler.cute.autotune.heuristics.cute_column_per_sm import (
+    CuteColumnPerSmHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
+    CuteFallbackTileHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
     CuteFullChunkRowHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
+    CuteLaneCarryOneWaveHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_launch_bounds import (
     CutePointwiseMinBlocksHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_low_grid_cluster import (
+    CuteLowGridClusterHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
     CuteRolledClusterPacketHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteFlooredPacketRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteLaneSplitCtaRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_strided_launch_bound import (
+    CuteStridedLaunchBoundHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_tile_vec_stored import (
+    CuteTileVecStoredHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_tile_vec_unmasked import (
+    CuteTileVecUnmaskedHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_transposed_slab_reduction import (
+    CuteTransposedSlabReductionHeuristic,
 )
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.cute_flash import FLASH_CAUSAL_KV_ORDER_KEY
@@ -4528,18 +4555,37 @@ class TestHeuristicRegistry(TestCase):
         self.assertEqual(HEURISTICS_BY_BACKEND["cute"], CUTE_HEURISTICS)
         self.assertEqual(CuteBackend().autotuner_heuristics(), CUTE_HEURISTICS)
 
+    @pytest.mark.cpu_only
+    @onlyBackends(["cute"])
     def test_cute_appended_families_stay_outside_the_ranked_tuple(self) -> None:
         # They are planted after every post-processing step, never ranked.
         self.assertNotIn(CuteFullChunkRowHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteRolledClusterPacketHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CutePointwiseMinBlocksHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteLaneSplitCtaRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteColumnPerSmHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteFlooredPacketRowHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTileVecUnmaskedHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLowGridClusterHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTileVecStoredHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteTransposedSlabReductionHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLaneCarryOneWaveHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteStridedLaunchBoundHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteFallbackTileHeuristic, CUTE_HEURISTICS)
         self.assertEqual(
             CUTE_SEED_FACT_HEURISTICS,
             (
                 CuteRolledClusterPacketHeuristic,
                 CutePointwiseMinBlocksHeuristic,
                 CuteLaneSplitCtaRowHeuristic,
+                CuteColumnPerSmHeuristic,
+                CuteFlooredPacketRowHeuristic,
+                CuteTileVecUnmaskedHeuristic,
+                CuteLowGridClusterHeuristic,
+                CuteTileVecStoredHeuristic,
+                CuteTransposedSlabReductionHeuristic,
+                CuteLaneCarryOneWaveHeuristic,
+                CuteStridedLaunchBoundHeuristic,
             ),
         )
         self.assertEqual(
@@ -15584,79 +15630,3 @@ def test_cute_row_hints_preserve_fixed_leading_axis(
             spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], row)
             == 1
         )
-
-
-@skipUnlessBackends(["cute"])
-def test_cute_dot_row_reduction_seed_keeps_the_softmax_axis_in_thread() -> None:
-    """``hl.dot`` over head_dim whose result is reduced (``amax``/``sum``) over
-    the key tile: the key tile's ``num_threads`` slot seeds (and defaults to) 1,
-    so the row statistics and the ``p @ v`` running sum stay in registers."""
-    fp8_attention_kernel = import_example("fp8_attention").fp8_attention_kernel
-
-    from helion._compiler.cute.autotune.heuristics.cute_dot_row_reduction import (
-        CuteDotRowReductionHeuristic,
-    )
-
-    kernel = helion.kernel(
-        fp8_attention_kernel.fn,
-        backend="cute",
-        static_shapes=True,
-        autotune_effort="none",
-    )
-    batch, heads, seq_len, head_dim = 1, 4, 256, 64
-    q = torch.empty((batch * heads, seq_len, head_dim), dtype=torch.float8_e4m3fn)
-    v = torch.empty((batch * heads, head_dim, seq_len), dtype=torch.float8_e4m3fn)
-    with mock_cuda_unavailable(), forbid_native_compile():
-        bound = cpu_bind(kernel, (q, q, v, batch, heads))
-        assert bound.host_function is not None
-        device_ir = bound.host_function.device_ir
-        assert CuteDotRowReductionHeuristic.is_eligible(bound.env, device_ir)
-        seed = CuteDotRowReductionHeuristic.get_seed_config(bound.env, device_ir)
-        assert seed is not None
-        spec = bound.config_spec
-        key_tile = next(
-            graph.block_ids[0]
-            for graph in device_ir.graphs
-            if type(graph).__name__ == "ForLoopGraphInfo" and len(graph.block_ids) == 1
-        )
-        slot = [item.block_id for item in spec.num_threads].index(key_tile)
-        assert seed["num_threads"][slot] == 1
-        assert sum(seed["num_threads"]) == 1
-        assert "cute_dot_row_reduction" in spec.autotuner_heuristics
-        assert spec.default_config()["num_threads"] == seed["num_threads"]
-        code = bound.to_code(spec.default_config())
-        # The key tile runs as a per-thread lane loop: the row max and sum
-        # accumulate in registers instead of block-wide grouped reductions.
-        assert "qk_max_lane_acc" in code
-        assert "l_ij_lane_acc" in code
-
-
-@skipUnlessBackends(["cute"])
-def test_cute_dot_row_reduction_seed_needs_a_row_reduction() -> None:
-    """A dot whose N axis is only stored (no reduction over it) gets no seed."""
-    from helion._compiler.cute.autotune.heuristics.cute_dot_row_reduction import (
-        CuteDotRowReductionHeuristic,
-    )
-
-    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-    def scores(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-        batch_heads, seq_len, _ = q.shape
-        out = torch.empty(
-            [batch_heads, seq_len, seq_len], dtype=torch.float32, device=q.device
-        )
-        for bh in hl.grid(batch_heads):
-            for tile_m in hl.tile(seq_len):
-                q_tile = q[bh, tile_m, :]
-                for tile_n in hl.tile(seq_len):
-                    k_tile = k[bh, tile_n, :]
-                    out[bh, tile_m, tile_n] = hl.dot(q_tile, k_tile.transpose(0, 1))
-        return out
-
-    q = torch.empty(2, 64, 64, dtype=torch.bfloat16)
-    with mock_cuda_unavailable(), forbid_native_compile():
-        bound = cpu_bind(scores, (q, q))
-        assert bound.host_function is not None
-        assert not CuteDotRowReductionHeuristic.is_eligible(
-            bound.env, bound.host_function.device_ir
-        )
-        assert "cute_dot_row_reduction" not in bound.config_spec.autotuner_heuristics

@@ -206,6 +206,79 @@ def _compute_dependency_closure(
     return closure
 
 
+def _names_stored_into(stmt: ast.stmt) -> set[str]:
+    """The names whose element or attribute ``stmt`` stores into: the
+    ``scratch`` of ``scratch[0] = m`` and of ``scratch[i].x += m``."""
+    names: set[str] = set()
+    for node in ast.walk(stmt):
+        if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(
+            node.ctx, ast.Store
+        ):
+            base = node.value
+            while isinstance(base, (ast.Subscript, ast.Attribute)):
+                base = base.value
+            if isinstance(base, ast.Name):
+                names.add(base.id)
+    return names
+
+
+def _reduce_reads_a_partial(
+    body: list[ast.stmt],
+    reduce_inputs: Mapping[int, str],
+    rename_groups: Mapping[str, str],
+) -> bool:
+    """Whether a reduce of the lane body ``body`` takes an input computed
+    from a reduce's result (``reduce_inputs``: the name each reduce
+    statement reduces, by the statement's index).  The result is one of the
+    same lane, bound earlier in the body, or one of the lane before, read
+    through a value the body carries: a name it reads ahead of binding it.
+    A carried value is bound under one name and read under another until
+    the final rename merges them, so names are compared as that rename
+    leaves them (``rename_groups``).
+
+    The result is followed through names, which is what the lane body
+    passes values in.  The names that hold a value computed from a reduce's
+    result are found by running the body lane after lane until a lane ends
+    with the names the lane before it ended with: a lane can read what the
+    lane before it left in any name, a reduce's own among them.  A
+    statement that reads such a name passes it on to every name it may
+    bind, whatever its form (``d -= m``, an ``if`` around an assignment),
+    and to every name whose element or attribute it stores into
+    (``scratch[0] = m``: the whole of ``scratch`` then holds it).  A name
+    stops holding such a value only where a plain assignment of the body
+    binds it anew, from other values, in every lane: any other statement
+    leaves it (an augmented assignment, which updates it, a store into one
+    of its elements, and an ``if``, whether or not every path of it binds
+    the name).  The names only grow from lane to lane, so that ends.
+
+    Not followed: a result that leaves the names, through memory (a store
+    to a tensor that a later statement loads) or through a call that
+    changes one of its arguments.  A statement other than an assignment
+    that reads a partial is ``_per_lane_reduce_escape``'s to refuse.
+    """
+
+    def final(names: set[str]) -> set[str]:
+        return {rename_groups.get(name, name) for name in names}
+
+    partials: set[str] = set()
+    carried: set[str] | None = None
+    while carried != partials:
+        carried = set(partials)
+        for index, stmt in enumerate(body):
+            written = final(names_written(stmt))
+            if index in reduce_inputs:
+                if final({reduce_inputs[index]}) & partials:
+                    return True
+                partials |= written
+            elif final(names_read(stmt)) & partials:
+                partials |= written | final(_names_stored_into(stmt))
+            elif isinstance(stmt, ast.Assign) or (
+                isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+            ):
+                partials -= written
+    return False
+
+
 def _name_explicit_fp32_reduce_inputs(
     body: list[ast.stmt], counter: list[int], running_sums: set[str]
 ) -> list[ast.stmt]:
@@ -297,6 +370,8 @@ def _try_hoist_one_vloop(
     running_sums: set[str],
     input_dtypes: Mapping[str, str | None] | None = None,
     tensors: KernelTensors | None = None,
+    rename_groups: Mapping[str, str] | None = None,
+    kept_by: list[str] | None = None,
 ) -> list[ast.stmt] | None:
     """Try to hoist warp reductions out of a single constexpr V-loop.
 
@@ -304,6 +379,15 @@ def _try_hoist_one_vloop(
     the pattern doesn't match safely.  All AST mutations are performed on
     deep-copied nodes, so a failed attempt leaves the original V-loop
     untouched.
+
+    A loop keeps its reduces for a statement of the lane that the hoisted
+    form has no place for: one behind the last reduce, one between two
+    reduces that no reduce reads, one ahead of the first that its fold loop
+    cannot take.  Where nothing else keeps a vector lane loop
+    (``vec_lane_*``) and one of its reduces reads a reduce's result
+    (``_reduce_reads_a_partial``, which compares names as ``rename_groups``
+    merges them), the reason is appended to ``kept_by``: the caller refuses
+    such a loop.
     """
     body = _name_explicit_fp32_reduce_inputs(vloop.body, acc_name_counter, running_sums)
     vec_lane_var: str | None = None
@@ -366,11 +450,12 @@ def _try_hoist_one_vloop(
         if rhs is None:
             return None
 
-    # Trailing stmts after last reduce: bail if any are V-dependent.
+    # A V-dependent statement behind the last reduce has to run in every
+    # lane: the loop keeps its reduces (see the end).
     last_reduce_idx = reduce_validate[-1][0]
-    for i in range(last_reduce_idx + 1, len(body)):
-        if i in v_dependent:
-            return None
+    keeps_statement = any(
+        i in v_dependent for i in range(last_reduce_idx + 1, len(body))
+    )
 
     # Stmts BEFORE first reduce that are V-dependent but not in any reduce's
     # closure: bail (we'd lose them).  Compute closure for each reduce's
@@ -418,14 +503,12 @@ def _try_hoist_one_vloop(
         if i in v_dependent and i not in all_closures
     ]
     stores = [i for i in side if element_store(body[i]) is not None]
-    if not all(_is_side_computation(body[i]) or i in stores for i in side):
-        return None
-    if (
+    if not all(_is_side_computation(body[i]) or i in stores for i in side) or (
         stores
         and not single_reduction
         and (tensors is None or not tensors.store_keeps_loads(body, stores))
     ):
-        return None
+        keeps_statement = True
     # Between two reductions such a statement would run in no fold loop, and
     # moving it into the next one would reorder its elements against the
     # first fold loop's (two appends to one list interleave per element):
@@ -439,9 +522,15 @@ def _try_hoist_one_vloop(
         i in v_dependent and i not in all_closures and i not in reduce_stmt_indices
         for i in range(reduce_validate[0][0] + 1, last_reduce_idx)
     ):
-        return None
+        keeps_statement = True
 
     # ---- COMMIT PHASE: build new statements. ----
+    # A loop that a statement keeps (``keeps_statement``) is taken through
+    # it all the same: the end has to know whether its reduces would hoist.
+    # It names its accumulators on a counter of its own, so that the loops
+    # after it are named as they are without it.
+    if keeps_statement:
+        acc_name_counter = [acc_name_counter[0]]
     new_stmts: list[ast.stmt] = []
 
     # Re-find call_nodes and stmts on a re-parsed copy of the body so we
@@ -654,6 +743,40 @@ def _try_hoist_one_vloop(
         for j in sorted(phase_scalars.get(reduce_pos + 1, [])):
             new_stmts.append(body_copy[j])
 
+    if keeps_statement:
+        # Every reduce hoists, but a statement of the lane has no place in
+        # the statements built above, so the loop stays as it is.  A vector
+        # lane loop then runs each reduce once per lane: partials of the
+        # block's reductions, which only some folds combine into them and
+        # ``_per_lane_reduce_escape`` cannot tell which.  Reduces that read
+        # no reduce's result are left to it (two sums added into one carry,
+        # or a max and a sum folded into theirs, around a store of the tile,
+        # come out as the block's).  A reduce that reads one computes each
+        # element from a lane's partial where the hoisted form has the
+        # block's reduction: ``total + sum(v - amax(v))`` centers each
+        # element on its lane's max, an online softmax step is NaN for a
+        # lane of nothing but ``-inf`` in a block whose max is finite, and
+        # ``sum(v - top)`` ahead of ``top = max(top, amax(v))`` reads a
+        # ``top`` that the lanes before have raised.  The statement alone
+        # would make that of a loop whose hoisted form is right: the caller
+        # refuses the config.  Any other constexpr loop reduces once per
+        # iteration by design and stays as it is.
+        if (
+            kept_by is not None
+            and vec_lane_var is not None
+            and vec_lane_var.startswith("vec_lane")
+            and _reduce_reads_a_partial(
+                body,
+                {idx: input_name for idx, _op, input_name in reduce_validate},
+                rename_groups or {},
+            )
+        ):
+            kept_by.append(
+                "a statement of the lane that feeds no reduction keeps the "
+                "reductions in the loop, where one of them reads a lane's "
+                "partial"
+            )
+        return None
     return new_stmts
 
 
@@ -969,12 +1092,22 @@ def _per_lane_reduce_escape(
     partial where the program has the whole reduction.  Partials folded into
     a later reduce (Welford's centered squares) or into values the same in
     every lane (a Welford chunk merge over each lane's own count, online
-    softmax's rescaled sums) combine as the hoisted form would.  A partial
-    combined with the tile's extent (the tile's end, ``extent_names``: the
-    values computed ahead of the loop from it, its count first, and those
-    the loop computes from it without a lane's values or a partial) is read
-    as the tile's reduction: Inductor's looped Welford divides each lane's
-    sum by the tile's count,
+    softmax's rescaled sums) are let through.  They combine as the hoisted
+    form would only where the fold merges the partials of any split of its
+    block, each lane's elements among them.  That is taken for granted, not
+    proven.  A fold that only adds up what a later reduce makes of a partial
+    (``acc = acc + sum(v - max)``) is let through too, and reads each lane's
+    partial as the block's.  So is a fold that merges only the splits it is
+    defined on: an online softmax step is NaN for a lane that holds nothing
+    but ``-inf`` (its ``exp(v - max)`` is ``exp(-inf - -inf)``) in a block
+    whose max is finite (KNOWN_GAPS.md, vector-lane-reduction-hoist).  (A
+    loop that only a statement of the lane keeps from hoisting is refused
+    for such a reduce by the caller: ``_try_hoist_one_vloop()``.)  A
+    partial combined with the tile's extent (the tile's end,
+    ``extent_names``: the values computed ahead of the loop from it, its
+    count first, and those the loop computes from it without a lane's values
+    or a partial) is read as the tile's reduction and refused: Inductor's
+    looped Welford divides each lane's sum by the tile's count,
         v_26 = tmp36 / v_25       # v_25 = (tile_end - tile_offset_1) / B
     and merges it with the tile's weight once per lane, so the mean is the
     last lane's share of the sum over the whole count: at four V lanes of
@@ -1055,13 +1188,15 @@ def _hoist_in_body(
     input_dtypes: Mapping[str, str | None],
     extent_names: frozenset[str] = frozenset(),
     tensors: KernelTensors | None = None,
+    rename_groups: Mapping[str, str] | None = None,
 ) -> list[ast.stmt]:
     """Walk ``body`` recursively; for each constexpr V-loop containing warp
     reductions, replace it with the V-fold + hoisted-reduce form.  A V-loop
     named in ``unfoldable_vec_lanes`` iterates another block than its
     reductions reduce (one output element per V lane) and is left alone.
     ``extent_names`` are the names the statements around ``body`` compute
-    from a tile's extent ahead of it (``_note_tile_extent()``).
+    from a tile's extent ahead of it (``_note_tile_extent()``), and
+    ``rename_groups`` maps a name to the one the final rename gives it.
     """
 
     def walk(stmts: list[ast.stmt], extents: frozenset[str]) -> list[ast.stmt]:
@@ -1073,6 +1208,7 @@ def _hoist_in_body(
             input_dtypes,
             extents,
             tensors,
+            rename_groups,
         )
 
     new_body: list[ast.stmt] = []
@@ -1091,13 +1227,23 @@ def _hoist_in_body(
                 and stmt.target.id in unfoldable_vec_lanes
             ):
                 vloop, v = match
+                kept_by: list[str] = []
                 replacement = _try_hoist_one_vloop(
-                    vloop, v, acc_counter, running_sums, input_dtypes, tensors
+                    vloop,
+                    v,
+                    acc_counter,
+                    running_sums,
+                    input_dtypes,
+                    tensors,
+                    rename_groups,
+                    kept_by,
                 )
                 if replacement is not None:
                     new_body.extend(replacement)
                     continue
-                reason = _per_lane_reduce_escape(vloop, before)
+                reason = _per_lane_reduce_escape(vloop, before) or next(
+                    iter(kept_by), None
+                )
                 if reason is not None:
                     raise exc.BackendUnsupported(
                         "cute", f"reduction left in a vector lane loop: {reason}"
@@ -1155,6 +1301,12 @@ def hoist_warp_reduce_from_vloop(
     the store's tensor is apart from every tensor the loop reads
     (``KernelTensors.store_keeps_loads()``); without it such a loop stays.
 
+    ``rename_groups`` maps a name to the one the final rename gives it: a
+    loop-carried value is bound under one name and read under another until
+    then.  The collapse stage reads through it, and so does the refusal of a
+    vector lane loop that only a statement of the lane keeps from hoisting
+    (``_reduce_reads_a_partial``).
+
     After the per-V-loop hoist, a second walk collapses the remaining
     per-lane-iteration reduces: a static lane loop that runs ``REDUCE`` +
     ``carry = combine(carry, result)`` once per iteration is rewritten to
@@ -1169,6 +1321,7 @@ def hoist_warp_reduce_from_vloop(
         unfoldable_vec_lanes or set(),
         reduce_input_dtypes or {},
         tensors=tensors,
+        rename_groups=rename_groups,
     )
     return _collapse_in_body(new_body, new_body, rename_groups or {})
 

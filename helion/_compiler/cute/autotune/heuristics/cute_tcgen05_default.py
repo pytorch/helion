@@ -20,9 +20,13 @@ fills at least half the SMs, or 0.4 of them with a small N's zero-filled
 tile on the narrowest one-CTA tile (``_small_grid_one_cta_default``), else a
 one-CTA 64x64 tile, split over a long K loop (``_split_k_default``). A
 transcendental epilogue, or an exact-shape operand on the register loads
-over a CTA pair's short K loop, runs two epilogue warp groups (three over a
-capped short K loop) and reads the operand ahead in a register ring
-(``_multi_group_epilogue_values``). A batched GEMM's pairs walk their
+over a CTA pair's short K loop, runs two epilogue warp groups, and one that
+reads an auxiliary operand reads it ahead in a register ring, on three
+groups over a capped short K loop
+(``_multi_group_epilogue_values``); where the direct-entry pair stays the
+default, an exact ``erf`` epilogue over a short K loop on at most two tiles
+per pair gets the role-local pair on two groups as a lead seed instead
+(``exposed_epilogue_seed_configs``). A batched GEMM's pairs walk their
 batches slowest (``_batch_slowest``); per-batch matrices narrower than a
 pair tile, or not whole in its tiles, take a one-CTA tile
 (``_narrow_batched_default``; its persistent loop walks the batches slowest
@@ -36,6 +40,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import NamedTuple
 from typing import cast
 
 import torch
@@ -90,7 +95,10 @@ from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ...tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .....autotuner.config_spec import ConfigSpec
     from .....runtime.config import PidTypeLiteral
@@ -204,6 +212,14 @@ _SMALL_GRID_ONE_CTA_MIN_K_TILES = 16
 _SMALL_GRID_ONE_CTA_ALIGNED_N_BLOCK_K = 64
 # A candidate replaces the FFI default only below this fraction of its cost.
 _FFI_REPLACEMENT_MARGIN = 0.9
+# The longest K loop and the most tiles per pair at which a second epilogue
+# group was measured to pay on an exact ``erf`` beside the direct entry
+# (``exposed_epilogue_seed_configs``); the largest measured, not where the
+# gain was seen to end. The K extent is 48 of the pair tile's 64-deep
+# k-blocks, bounded in elements: counted per candidate, a 128-deep K tile
+# would halve the count.
+_EXPOSED_ERF_MAX_K = 48 * 64
+_EXPOSED_ERF_MAX_TILES_PER_PAIR = 2
 
 
 def _promotable_seed_view(
@@ -223,6 +239,100 @@ def _promotable_seed_view(
     ):
         return None
     return facts._matmul_config_view(state, values)
+
+
+class _TileCandidate(NamedTuple):
+    """A seed the default may promote, on its tile (``_tile_candidates``):
+    ``bn`` is an aligned-N seed's physical width, ``stages`` the AB ring,
+    ``efficiency`` the tile's per-SM MMA efficiency and ``waves`` the tiles
+    a CTA (a pair, for ``cluster_m`` two) runs with every SM of the device
+    in the grid: the count ``_pick`` ranks tiles by, not what a persistent
+    launch runs once ``persistent_reserved_sms`` keeps SMs out of it."""
+
+    seed: Config
+    cluster_m: int
+    bm: int
+    bn: int
+    bk: int
+    stages: int
+    efficiency: float
+    waves: int
+
+
+def _tile_candidates(
+    state: CuteTcgen05Config,
+    configs: Iterable[Config],
+    *,
+    n_edge_one_cta: Sequence[Config] = (),
+) -> Iterator[_TileCandidate]:
+    """The seeds among ``configs`` whose tile the default may take, for a
+    GEMM of static extents: a promotable seed (``_promotable_seed_view``) on
+    a tile with a measured efficiency whose K tile divides K, within the
+    searched cluster shapes and, when persistent, on a schedule the runtime
+    validated (``n_edge_one_cta``: the one-CTA candidates validated on N-edge
+    tiles)."""
+    m, n, k = cast("tuple[int, int, int]", state.matmul_compile_time_static_extents)
+    batch = state.matmul_leading_work_multiplier
+    for seed in configs:
+        values: dict[str, Any] = seed.config
+        view = _promotable_seed_view(state, values)
+        if view is None:
+            continue
+        blocks, mi, ni, ki = view
+        bm, bn, bk = (cast("int", blocks[i]) for i in (mi, ni, ki))
+        cluster_m = cast("int", values.get("tcgen05_cluster_m", 1))
+        # an aligned-N seed stores its physical width behind the carrier
+        width = cast("int", values.get(TILE_N_KEY) or 0)
+        if width:
+            bn = width
+            efficiency = _aligned_n_efficiency(cluster_m, bm, width, n)
+        elif bn > n:
+            # A power-of-two tile wider than N (a 16-bit N between 128
+            # and 256 searches the 256-wide aligned carrier) stores
+            # predicated SIMT rows instead of its TMA box: bf16
+            # 32768x192x192 with a bias row ran its (256, 256) pair at
+            # 73.3 us against the flat (128, 16) tile's 24.0 (GB300).
+            continue
+        else:
+            efficiency = _TILE_EFFICIENCY.get((cluster_m, bm, bn))
+        if (
+            efficiency is None
+            or k % bk
+            or (
+                state.cluster_m_search_choices is not None
+                and cluster_m not in state.cluster_m_search_choices
+            )
+        ):
+            continue
+        persistent = values.get("pid_type") in (
+            "persistent_blocked",
+            "persistent_interleaved",
+        )
+        # The runtime admits persistent tcgen05 bodies only on validated
+        # schedules: one-CTA on static full tiles or N-edge tiles on the
+        # partial-output TMA store, the role-local pair within its K-tile
+        # cap (longer K is the split-K families' shape).
+        if persistent and (
+            (
+                cluster_m == 1
+                and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
+                # N-edge tiles only on the validated one-CTA candidate
+                and not any(seed is candidate for candidate in n_edge_one_cta)
+            )
+            or (cluster_m == 2 and k // bk > TCGEN05_TWO_CTA_MAX_K_TILES)
+        ):
+            continue
+        slots = max(1, state.device_sm_count // cluster_m)
+        yield _TileCandidate(
+            seed=seed,
+            cluster_m=cluster_m,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            stages=cast("int", values.get("tcgen05_ab_stages", 2)),
+            efficiency=efficiency,
+            waves=cdiv(batch * cdiv(m, bm) * cdiv(n, bn), slots),
+        )
 
 
 def _batched_radix_store(device_ir: DeviceIR) -> tuple[RadixStoreLayout, int] | None:
@@ -317,6 +427,21 @@ def _ring_ab_stage_cap(
         cluster_m=cast("int", values.get("tcgen05_cluster_m", 1)),
     )
     return max(2, _RING_AB_BYTES // stage_bytes)
+
+
+def _two_group_values(
+    spec: ConfigSpec, values: Mapping[str, object]
+) -> dict[str, Any] | None:
+    """``values`` on two epilogue warp groups, at the AB and C rings the
+    search fixups keep beside them; ``None`` where the fixups drop the second
+    group (no role-local TMA-store epilogue to split)."""
+    two = {**values, TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 2}
+    projected = _rendered_values(spec, two)
+    if projected.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY) != 2:
+        return None
+    two["tcgen05_ab_stages"] = projected["tcgen05_ab_stages"]
+    two["tcgen05_c_stages"] = projected["tcgen05_c_stages"]
+    return two
 
 
 def _one_cta_config(
@@ -1428,90 +1553,48 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         best_tile = (0, 0, 0)
         one_cta = cls._one_cta_candidates(env, m, n, k)
         dense = state.dense_gemm_facts
-        for seed in [
-            *seeds.autotune_seed_configs(state),
-            *one_cta,
-            *cls._pair_m_edge_candidate(env, m, n, k),
-            # (a batch's aligned widths are the default's only in the regime
-            # the batched model was measured in: ``_batched_aligned_n_default``,
-            # and an epilogue that adds a residual or a bias row, or applies an
-            # elementwise op, keeps the tile it was measured with: its aligned
-            # widths are the search's, ``DenseGemmFacts.extended_epilogue``)
-            *(
-                seeds.dense_aligned_n_seed_configs(state)
-                if dense is None
-                or (dense.batch is None and not dense.extended_epilogue)
-                else ()
-            ),
-            # and, for an N under 128 columns, the search's clipped width
-            # that covers it (``seeds.dense_aligned_n_search_seed_configs``):
-            # no wider tile covers it better (``_aligned_n_efficiency``)
-            *(
-                seeds.dense_aligned_n_search_seed_configs(state)
-                if n < 128
-                and dense is not None
-                and dense.batch is None
-                and not dense.extended_epilogue
-                else ()
-            ),
-        ]:
-            values: dict[str, Any] = seed.config
-            view = _promotable_seed_view(state, values)
-            if view is None:
-                continue
-            blocks, mi, ni, ki = view
-            bm, bn, bk = (cast("int", blocks[i]) for i in (mi, ni, ki))
-            cluster_m = cast("int", values.get("tcgen05_cluster_m", 1))
-            stages = cast("int", values.get("tcgen05_ab_stages", 2))
-            # an aligned-N seed stores its physical width behind the carrier
-            width = cast("int", values.get(TILE_N_KEY) or 0)
-            if width:
-                bn = width
-                efficiency = _aligned_n_efficiency(cluster_m, bm, width, n)
-            elif bn > n:
-                # A power-of-two tile wider than N (a 16-bit N between 128
-                # and 256 searches the 256-wide aligned carrier) stores
-                # predicated SIMT rows instead of its TMA box: bf16
-                # 32768x192x192 with a bias row ran its (256, 256) pair at
-                # 73.3 us against the flat (128, 16) tile's 24.0 (GB300).
-                continue
-            else:
-                efficiency = _TILE_EFFICIENCY.get((cluster_m, bm, bn))
-            if (
-                efficiency is None
-                or k % bk
-                or (
-                    state.cluster_m_search_choices is not None
-                    and cluster_m not in state.cluster_m_search_choices
-                )
-            ):
-                continue
-            persistent = values.get("pid_type") in (
-                "persistent_blocked",
-                "persistent_interleaved",
+        for candidate in _tile_candidates(
+            state,
+            [
+                *seeds.autotune_seed_configs(state),
+                *one_cta,
+                *cls._pair_m_edge_candidate(env, m, n, k),
+                # (a batch's aligned widths are the default's only in the regime
+                # the batched model was measured in: ``_batched_aligned_n_default``,
+                # and an epilogue that adds a residual or a bias row, or applies an
+                # elementwise op, keeps the tile it was measured with: its aligned
+                # widths are the search's, ``DenseGemmFacts.extended_epilogue``)
+                *(
+                    seeds.dense_aligned_n_seed_configs(state)
+                    if dense is None
+                    or (dense.batch is None and not dense.extended_epilogue)
+                    else ()
+                ),
+                # and, for an N under 128 columns, the search's clipped width
+                # that covers it (``seeds.dense_aligned_n_search_seed_configs``):
+                # no wider tile covers it better (``_aligned_n_efficiency``)
+                *(
+                    seeds.dense_aligned_n_search_seed_configs(state)
+                    if n < 128
+                    and dense is not None
+                    and dense.batch is None
+                    and not dense.extended_epilogue
+                    else ()
+                ),
+            ],
+            n_edge_one_cta=one_cta,
+        ):
+            cost = (
+                candidate.waves
+                * (candidate.bm // candidate.cluster_m)
+                * candidate.bn
+                / candidate.efficiency
             )
-            # The runtime admits persistent tcgen05 bodies only on validated
-            # schedules: one-CTA on static full tiles or N-edge tiles on the
-            # partial-output TMA store, the role-local pair within its K-tile
-            # cap (longer K is the split-K families' shape).
-            if persistent and (
-                (
-                    cluster_m == 1
-                    and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
-                    # N-edge tiles only on the validated one-CTA candidate
-                    and not any(seed is candidate for candidate in one_cta)
-                )
-                or (cluster_m == 2 and k // bk > TCGEN05_TWO_CTA_MAX_K_TILES)
-            ):
-                continue
-            slots = max(1, state.device_sm_count // cluster_m)
-            waves = cdiv(batch * cdiv(m, bm) * cdiv(n, bn), slots)
-            cost = waves * (bm // cluster_m) * bn / efficiency
             # Deeper AB rings and the 64-deep K tile (nvjet's staging) on ties.
-            key = (cost, -stages, bk)
+            key = (cost, -candidate.stages, candidate.bk)
             if best is None or key < best[0]:
-                best = (key, seed, waves)
-                best_tile = (bm, bn, bk)
+                best = (key, candidate.seed, candidate.waves)
+                best_tile = (candidate.bm, candidate.bn, candidate.bk)
         if best is None or (ffi_cost is not None and best[0][0] >= ffi_cost):
             if ffi_cost is None:
                 return None
@@ -1755,7 +1838,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         operand, 32-column subtiles whose operand a register ring reads
         ahead, and over a short K loop the AB ring capped
         (``_ring_ab_stage_cap``) and a third group
-        (``_SHORT_K_EPI_WARP_GROUPS``).
+        (``_SHORT_K_EPI_WARP_GROUPS``). A kernel without auxiliary loads has
+        no operand for the ring and keeps the two groups alone, unless it
+        stores row reductions or scatters its rows from the epilogue, which
+        runs one group.
 
         One warp per scheduler issues the exact erf/exp polynomials one
         dependent step at a time, and waits each subtile's operand load; a
@@ -1764,12 +1850,37 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         subtiles without the ring: one group 0.33, two 1.02 (ab 6 -> 5; ab 4
         1.03, three groups at ab 4 0.75, four at ab 3 0.64)."""
         spec = env.config_spec
-        two = {**values, TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 2}
-        projected = _rendered_values(spec, two)
-        if projected.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY) != 2:
+        two = _two_group_values(spec, values)
+        if two is None:
             return values
-        two["tcgen05_ab_stages"] = projected["tcgen05_ab_stages"]
-        two["tcgen05_c_stages"] = projected["tcgen05_c_stages"]
+        if (
+            not spec._cute_tcgen05_config.aux_kernel_detected
+            # (not beside row-reduction sinks, ``exchange_bytes``: their
+            # epilogue runs one group of four warps and code generation
+            # refuses a second, ``tcgen05.row_reduction_epilogue``, so the two
+            # groups would be a default that does not compile. Such a kernel
+            # is left as it was: the ring below drops the heuristic for it.)
+            and not pipeline_facts.exchange_bytes
+            # (nor beside row-scatter sinks, ``no_output_ring``, whose
+            # ``exchange_bytes`` are 0: their walk stores from registers,
+            # ``tcgen05.row_scatter_epilogue``, without the TMA-store
+            # epilogue that code generation needs for a second group,
+            # ``cute_mma``. Left as it was in the same way.)
+            and not pipeline_facts.no_output_ring
+        ):
+            # No auxiliary operand for the ring below to read ahead
+            # (``gelu(acc)``): its ``pre_acc_wait`` is an ``InvalidConfig``
+            # for such a kernel under either normalization, not a sample the
+            # fixups repair, and raised from here it would drop the heuristic
+            # and leave the base default. B200, bf16, untuned, us per launch
+            # under GELU / SiLU / tanh, that default -> the two groups. The
+            # direct-entry 256x256 pair on one group -> the 256x128 pair:
+            # 8192x768x3072 53.4 -> 38.7 / 50.9 -> 38.8 / 50.4 -> 39.3,
+            # 8192x768x8192 149.1 -> 110.4 / 146.3 -> 111.6 / 145.9 -> 111.4.
+            # The flat 128x16x16 tile -> the 256x128 pair: 32768x384x192 47.1
+            # -> 17.0 / 46.5 -> 14.5 / 46.7 -> 14.5; -> the one-CTA 128x256
+            # tile: 25216x768x192 71.5 -> 23.6 / 71.1 -> 19.3 / 72.0 -> 19.1.
+            return two
 
         def admitted(
             candidate: dict[str, Any], groups: int, cap: int | None
@@ -1847,3 +1958,131 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         # 1.16, 8192x4096x1024 1.16 -> 1.15), one-CTA 25216x3072x768 1.10 ->
         # 1.06. Four groups: 0.89 at 25088x2048x512.
         return admitted(two_groups, _SHORT_K_EPI_WARP_GROUPS, cap) or two_groups
+
+    @classmethod
+    def exposed_epilogue_seed_configs(cls, env: CompileEnvironment) -> list[Config]:
+        """The role-local 256x256 pair on two epilogue warp groups, as a seed
+        for a GEMM that keeps the FFI direct-entry pair as its default and
+        applies an exact ``erf`` (a GELU) to its accumulator, over a K loop
+        and a grid within the measured ones (``_EXPOSED_ERF_MAX_K``,
+        ``_EXPOSED_ERF_MAX_TILES_PER_PAIR``); nothing for any other kernel.
+
+        ``_pick`` leaves whole 256x256-tile shapes to the direct entry
+        unless a candidate's wave-quantized cost is below 0.9 of its own
+        (``_FFI_REPLACEMENT_MARGIN``). The direct entry's explicit epilogue
+        tile runs one group, so no seed of a kernel that keeps it carries
+        the second group that ``_multi_group_epilogue_values`` gives a
+        default the heuristic promotes. One group of four warps takes a
+        finished tile out of TMEM, applies the chain and stores it; a second
+        group halves that only where nothing else overlaps it. A tile's
+        epilogue runs beside the pair's next K loop, which hides it while
+        the epilogue is the shorter of the two, and the pair's last tile has
+        no K loop behind it. So the exact ``erf`` (the libdevice form, per
+        element) is exposed on every tile whose K loop it outlasts and on
+        one tile per pair otherwise: a share of the launch that shrinks as
+        the K loop and the tiles per pair grow. B200, 16-bit operands, two
+        tiles per pair, in us, the direct entry / the seed below on one
+        group / on two / on three: 1536x6144x1536 34.6 / 34.2 / 24.8 / 26.4,
+        2048x4096x2048 37.1 / 36.2 / 30.9 / 31.1, 3072^3 53.5 / 50.6 / 42.4
+        / 47.2.
+
+        The gate keeps to that range: K=3072 and two tiles per pair are the
+        largest measured, not where the gain was seen to end, and by the
+        mechanism a shorter K loop or a single tile per pair exposes more of
+        the epilogue (K below 1536 and one tile per pair were not measured).
+        Beyond the bounds nothing was measured on this chain: a two-output
+        ``fast_math`` bias + GELU at K=4096 on one tile per pair gained
+        5-7%, a SiLU at K=4096 on ten nothing measurable. By the mechanism
+        the exposed share only shrinks there: a longer K loop hides more of
+        the tiles' epilogues, until the pair's last tile alone is exposed (at
+        a K which three kernels of two tiles per pair do not place), and
+        that tile is one in three or more on more tiles per pair. The tiles
+        per pair are counted on the SMs the persistent launch keeps
+        (``persistent_reserved_sms``).
+
+        Of the 256x256 pair candidates of ``_pick`` (``_tile_candidates``)
+        at the deepest AB ring and, there, the 64-deep K tile, the twin of
+        the first whose second group the search fixups keep, at the rings
+        they keep beside it (``_two_group_values``), so the search times
+        both; nothing where they keep it for none. The direct entry stays
+        the default; the caller ranks the seed first for the search.
+        """
+        spec = env.config_spec
+        state = spec._cute_tcgen05_config
+        pipeline_facts = state.pipeline_smem_facts
+        if (
+            # A default a heuristic promoted: the tile ``_pick`` takes in
+            # the direct entry's place, which has its two groups
+            # (``_multi_group_epilogue_values``; bf16 8192x768x3072), and
+            # those beside which nothing was measured, a small grid's pair
+            # and a batched GEMM's direct entry walking its batches slowest
+            # (each of the two fails another term as well: no direct entry;
+            # no second group, which needs a rank-2 matmul).
+            spec.compiler_default_config is not None
+            or pipeline_facts is None
+            or not pipeline_facts.epilogue_erf
+            # the approximate erf: not measured on a lone output
+            or env.settings.fast_math
+            # an auxiliary operand's chain was measured beside the defaults
+            # the heuristic promotes only (``_multi_group_epilogue_values``)
+            or pipeline_facts.has_auxiliary_loads
+            # row-reduction sinks: their epilogue runs one group of four
+            # warps, and code generation refuses the seed's second
+            # (``tcgen05.row_reduction_epilogue``)
+            or pipeline_facts.exchange_bytes
+            # row-scatter sinks: no TMA-store epilogue for the seed's second
+            # group (``_multi_group_epilogue_values``). The term stands for
+            # the sinks themselves: today such a kernel has no direct entry
+            # either, and its facts record no ``epilogue_erf``.
+            or pipeline_facts.no_output_ring
+            or not surface.epilogue_group_search_enabled(state)
+            # whole 256x256 tiles of static extents, on a grid the pair fills
+            or not seeds.full_tile_direct_entry_seed_eligible(state)
+            # (the tiles per pair are counted against the SMs)
+            or state.device_sm_count <= 0
+        ):
+            return []
+        m, n, k = cast("tuple[int, int, int]", state.matmul_compile_time_static_extents)
+        # The K extent itself: a candidate's own k-block count would let the
+        # 128-deep K tile through at twice the K.
+        if k > _EXPOSED_ERF_MAX_K:
+            return []
+        # The tiles each pair runs, on the pairs of the SMs the persistent
+        # launch keeps (``persistent_reserved_sms``; it runs one pair at
+        # least, ``get_max_active_clusters``). ``_TileCandidate.waves``,
+        # which ``_pick`` ranks tiles by, counts every SM.
+        slots = max(1, (state.device_sm_count - state.persistent_reserved_sms) // 2)
+        tiles = (
+            state.matmul_leading_work_multiplier
+            * cdiv(m, TCGEN05_TWO_CTA_BLOCK_M)
+            * cdiv(n, TCGEN05_TWO_CTA_BLOCK_N)
+        )
+        if cdiv(tiles, slots) > _EXPOSED_ERF_MAX_TILES_PER_PAIR:
+            return []
+        pairs = [
+            candidate
+            for candidate in _tile_candidates(state, seeds.autotune_seed_configs(state))
+            if (candidate.cluster_m, candidate.bm, candidate.bn)
+            == (2, TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N)
+            and not candidate.seed.config.get(TILE_N_KEY)
+        ]
+        if not pairs:
+            return []
+        # The deepest AB ring, then the 64-deep K tile, as ``_pick``. Two
+        # seeds can stand there, in either order (bf16 2048x4096x3072, six
+        # stages): the role-local pair's own
+        # (``seeds._paired_pipeline_seed_configs``) and the 2x1 twin of the
+        # deep 2x2 seed (``seeds.autotune_seed_configs``, from
+        # ``_plain_cluster_n2_seed_config(deep=True)``). The latter names no
+        # layout strategy, FFI launch or role coordinates, so promoted over
+        # the default it keeps the direct entry's explicit epilogue tile, on
+        # which the fixups drop a second group. The seed is the two-group
+        # twin of the first that keeps it.
+        deepest = min((-candidate.stages, candidate.bk) for candidate in pairs)
+        for candidate in pairs:
+            if (-candidate.stages, candidate.bk) != deepest:
+                continue
+            two = _two_group_values(spec, candidate.seed.config)
+            if two is not None:
+                return [Config(**two)]
+        return []

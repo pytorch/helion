@@ -3,7 +3,7 @@ search's generic population.
 
 ``CuteReductionTileHeuristic`` seeds rows that fill whole warps with one
 16-byte packet per thread, on kernels whose grid admits one row per CTA.
-Four families fall outside it:
+Five families fall outside it:
 
 * a row that is no whole number of warps of packets (128 or 192 bf16
   elements: 16 and 24 packets), which gets the narrow chunk seed alone
@@ -16,27 +16,32 @@ Four families fall outside it:
   more), which gets no reduction seed at all although the warp rows hold
   several rows per CTA (``CuteFlooredWarpRowHeuristic``; the rows of the
   first family need no such gate);
+* a row kernel on such a grid whose row those warp rows and the first two
+  families leave without a seed, or with the 16-byte warp rows alone: an
+  outer tile axis that starts above one block per CTA, a floor above the
+  warp rows' four rows, a row no packet tiles
+  (``CuteFlooredPacketRowHeuristic``);
 * the full-slice blocks a kernel sweeps after the reduction (the half rows of
   a rotation after an RMSNorm), whose vector width every row seed leaves at 1,
   so the sweep loads and stores scalars (``slice_packet_entries``, which the
   rows of the first family carry and ``CuteSliceSweepPacketHeuristic`` adds
   to the warp rows).
 
-All four read one row plan (``_row_plan``), which is stricter than that
+All five read one row plan (``_row_plan``), which is stricter than that
 heuristic's gate: beside its rows it needs one root grid, packets along the
 row and a CTA of the seeds' rows and threads alone.  The rows a lane split
 reduces in a kernel without a reduction loop (a softmax backward's rows of
-128 keys) get a fifth family with a plan of its own
+128 keys) get a sixth family with a plan of its own
 (``CuteLaneSplitRowHeuristic``, ``_lane_split_row_plan``), and the rows of
-such a kernel that fill whole warps with one packet per thread get a sixth,
+such a kernel that fill whole warps with one packet per thread get a seventh,
 the one-vector rows of ``CuteReductionTileHeuristic``, whose gate needs the
 reduction loop, where a load gathers the row
-(``CuteLooplessVectorRowHeuristic``); a lone such row past one warp gets a
-seventh, one row per CTA (``CuteLaneSplitCtaRowHeuristic``).
+(``CuteLooplessVectorRowHeuristic``); a lone such row past one warp gets an
+eighth, one row per CTA (``CuteLaneSplitCtaRowHeuristic``).
 
 All are seeds only: no default changes, and ``postprocess_seed_configs``
 appends them after every other seed (``row_packet_seed_configs``), so the
-existing seed prefixes stay as they were.  The seven classes are seed
+existing seed prefixes stay as they were.  The eight classes are seed
 families of that postprocessor, not entries of the ranked registry.
 """
 
@@ -44,8 +49,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from itertools import combinations
+import math
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import ClassVar
 from typing import NamedTuple
 from typing import cast
 
@@ -59,6 +66,8 @@ from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ....compile_environment import _to_sympy
 from ....indexing_strategy import subscript_tile_info
 from ....utils import compute_slice_size
+from ....utils import normalize_slice
+from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from ...reduction_lanes import WARP_THREADS
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import cute_lone_row_reduction
@@ -67,13 +76,17 @@ from .cute import CuteReductionTileHeuristic
 from .cute import _cute_static_block_extent
 from .cute import _cute_tile_inner_block_dtype
 from .cute import _cute_tile_seed_vec_width_for_dtype
+from .cute import _device_num_sm
 from .cute import _has_one_sized_reduction_loop
+from .cute import _loads_32_byte_packets
 from .cute import _memory_accesses
 from .cute import _reduction_blocks_of_extent
 from .cute import _reversed_root_loop_orders
+from .cute import _row_starts_aligned
 from .cute import _row_tile_axes
 from .cute import _row_tile_groups
 from .cute import _seq_config_list
+from .cute_column_per_sm import _reads_own_base
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -95,6 +108,10 @@ class _RowPlan(NamedTuple):
     row_index: int
     #: Elements of a 16-byte packet of the dtypes loaded along the row.
     vec: int
+    #: Whether some outer tile axis starts above one block per CTA (its
+    #: occupancy floor).  The families that hold the outer axes at one block
+    #: do not take such a plan (``_RowPlanFamily.OUTER_FLOORS``).
+    outer_floored: bool
 
 
 def _row_is_no_run_of_packets(
@@ -190,8 +207,11 @@ def _row_plan(env: CompileEnvironment, device_ir: DeviceIR) -> _RowPlan | None:
     without its requirement that the innermost tile axis admits one row per
     CTA: the seeds built from the plan put several rows of that axis in a
     CTA, so a grid whose occupancy floor starts it above one row
-    (``ConfigSpec.raise_grid_block_minimums``) takes them too.  The outer
-    tile axes stay at one block per CTA, which their floors must admit.
+    (``ConfigSpec.raise_grid_block_minimums``) takes them too.  Most of them
+    hold the outer tile axes at one block per CTA, which the floors of those
+    axes must admit: the plan says where they do not (``outer_floored``),
+    and only a family that holds every axis at its floor takes it then
+    (``_RowPlanFamily.OUTER_FLOORS``).
 
     As for that heuristic's seeds, the row must be the one block the kernel
     reduces, and every block size a tile axis of the rows with one extent
@@ -246,10 +266,11 @@ def _plan_of_rows(
 ) -> _RowPlan | None:
     """The plan of the rows of ``block_id``, the one block the kernel
     reduces: what ``_row_plan`` and ``_lane_split_row_plan`` both ask of
-    them. The rows are tiled by every block size (``_row_tile_axes``), the
-    outer tile axes admit one block per CTA, no tile loop has a fixed block
-    of more than one, and the row has a static extent and loads as packets
-    walked at stride 1."""
+    them. The rows are tiled by every block size (``_row_tile_axes``), no
+    tile loop has a fixed block of more than one, and the row has a static
+    extent and loads as packets walked at stride 1.  The plan records
+    whether an outer tile axis does not admit one block per CTA
+    (``outer_floored``), which its caller declines or passes on."""
     spec = env.config_spec
     axes = _row_tile_axes(env, device_ir, block_id)
     if not axes:
@@ -259,11 +280,6 @@ def _plan_of_rows(
     if (
         extent is None
         or block_id in spec.cute_indexed_reduction_block_ids
-        or any(
-            spec.block_sizes[outer]._fragment(spec).low > 1
-            for outer in range(len(spec.block_sizes))
-            if outer != row_index
-        )
         or spec.cute_tile_symbolic_fixed_blocks
         or any(size != 1 for size in spec.cute_tile_fixed_block_sizes.values())
         or _row_is_no_run_of_packets(env, device_ir, block_id)
@@ -274,7 +290,12 @@ def _plan_of_rows(
     )
     if vec <= 1:
         return None
-    return _RowPlan(block_id, extent, row_index, vec)
+    outer_floored = any(
+        spec.block_sizes[outer]._fragment(spec).low > 1
+        for outer in range(len(spec.block_sizes))
+        if outer != row_index
+    )
+    return _RowPlan(block_id, extent, row_index, vec, outer_floored)
 
 
 def slice_packet_entries(
@@ -338,19 +359,143 @@ def slice_packet_entries(
     return thread_entries, width_entries
 
 
+def _row_packet_elements(
+    env: CompileEnvironment, device_ir: DeviceIR, plan: _RowPlan, packet_bytes: int
+) -> int:
+    """Elements of the widest packet, of at most ``packet_bytes``, that the
+    row of ``plan`` loads: a power of two, 1 for a row that loads none.
+
+    The lanes of a row are as wide for every tensor walked along it, so the
+    widest element among them bounds the packet: beside an int64 index row
+    (four elements to 32 bytes) the bf16 scores of a windowed attention take
+    8-byte packets, and beside a bool mask fp32 scores take their own 32
+    bytes (the reduction's own input can be the mask:
+    ``ReductionDescriptor.input_load_itemsize`` is 1 there).  On B200 the
+    49 bf16 keys of such a window, on four threads a row, read 32.0 us in
+    4-element packets and 45.0 us in 8-element ones, which the scores alone
+    would take.
+
+    The rows of every stream must start aligned to the packet
+    (``_row_starts_aligned``): one that does not divide a stream's row
+    stride loads it element by element (those keys, stored 56 apart, read
+    about 3 times the best config in 16-element packets).  A stream is a
+    tensor of a dtype that loads packets with a row for every row of the
+    grid: its accesses address every tile axis of the root grid, those fixed
+    at one block included, which are no block sizes of the config.  The
+    dtypes are those a rolled row loads as packets
+    (``_CUTE_VECTOR_UNROLL_DTYPES``): fp16, bf16 and fp32, and int16 and
+    int32, which load as the same carriers (int32 counts stored 260 apart
+    beside fp32 scores load element by element in 8-element packets).  An
+    operand broadcast over a tile axis (a mask shared by the heads, with
+    rows 49 apart beside those keys) is small and read again by every CTA,
+    and one of a dtype without packets here (int64, a bool, the other
+    one-byte dtypes) is read element by element at any width: neither holds
+    the packet to its row starts.
+
+    A row without a floating-point stream loads no packet here: every
+    floating-point operand along it is shared by the CTAs of some tile axis
+    (the two operands of a pairwise distance, rows the batches share).
+    Without any stream no row holds the packet to an alignment (rows 100
+    apart rendered element by element under a 16-element packet), and the
+    packet rows were timed on floating-point streams alone, so integer
+    streams beside weights that the rows share get no seed either.
+
+    The packet is sized by the rows' starts and strides, not by the
+    tensors' bases: codegen proves each base where it loads the packet
+    (``cute_tensor_base_is_aligned``) and loads elements where it cannot, as
+    for the warp rows of the same plan.  That proof can misplace a view
+    that the wrapper takes of an argument (``KNOWN_GAPS.md``,
+    cute-packet-base-proof-places-views-on-the-stand-in), and this seed is
+    the first with packets for most of its kernels, timed right after the
+    default.  So a kernel that loads from such a view or stores to one,
+    whatever the dtype and the index (the row, a slice swept beside it,
+    ``slice_packet_entries``, an ``hl.arange`` of a block's extent, a bool
+    store's bytes), gets no packet here (``_reads_own_base``), as for the
+    column-per-SM seeds, and neither does one that reads or writes a stack
+    tensor.  The trace does not tell a view at an
+    absolute storage offset, which the proof misplaces, from one placed by
+    its argument, for which it is right, and the rule declines both: a
+    kernel that reshapes an argument in its wrapper
+    (``residual.view(rows, channels)``, the rows of a measured kernel)
+    keeps the seeds it had.
+    """
+    # The plan has one root grid (``_row_plan``).
+    (root_axes,) = device_ir.grid_block_ids
+    grid = set(root_axes)
+    host_function = device_ir.host_function
+    assert host_function is not None
+    widest = 1
+    floating = False
+    own_bases = True
+    rows: list[tuple[torch.Tensor, int, object]] = []
+    # A subscript's tile axis is read from the host function's symbol
+    # origins, which the seed hooks do not have current.
+    with host_function:
+        for access in _memory_accesses(device_ir):
+            if access is None:
+                # A stack tensor's memory is whatever its pointers name.
+                own_bases = False
+                continue
+            fake, subscripts = access
+            # Any load or store can leave as packets under this seed: the
+            # row's, one of a slice swept beside it, one indexed by an
+            # ``hl.arange`` of a block's extent, a bool or fp8 store.
+            own_bases = own_bases and _reads_own_base(env, fake)
+            tiled = {
+                info.block_id
+                for subscript in subscripts
+                if (info := subscript_tile_info(env, subscript)) is not None
+            }
+            for dim, subscript in enumerate(subscripts):
+                # The plan's rows are unit-step slices with literal bounds
+                # (``_row_is_no_run_of_packets``).
+                if not isinstance(subscript, slice) or plan.block_id not in (
+                    _reduction_blocks_of_extent(
+                        env, compute_slice_size(subscript, fake.shape[dim])
+                    )
+                ):
+                    continue
+                widest = max(widest, fake.dtype.itemsize)
+                if grid <= tiled and fake.dtype in _CUTE_VECTOR_UNROLL_DTYPES:
+                    floating = floating or fake.dtype.is_floating_point
+                    start = normalize_slice(subscript, fake.shape[dim]).start
+                    rows.append((fake, dim, 0 if start is None else start))
+    if not floating or not own_bases:
+        return 1
+    vec = min(packet_bytes // widest, plan.vec * packet_bytes // 16)
+    while vec > 1 and not all(
+        _row_starts_aligned(env, fake, dim, start, vec) for fake, dim, start in rows
+    ):
+        vec //= 2
+    return vec
+
+
 class _RowPlanFamily(AutotunerHeuristic):
     """A seed family of the row plan.  ``get_seed_configs`` makes the plan
     for a caller that wants one family; ``row_packet_seed_configs`` makes it
-    once for the four."""
+    once for the five."""
 
     backend = "cute"
+    #: Whether the family's seeds hold every tile axis at its floor.  The
+    #: others hold the outer axes at one block per CTA, so they take no plan
+    #: whose outer axes start above it (``_RowPlan.outer_floored``).
+    OUTER_FLOORS: ClassVar[bool] = False
 
     @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
         plan = _row_plan(env, device_ir)
-        return [] if plan is None else cls.plan_seed_configs(env, device_ir, plan)
+        return [] if plan is None else cls.seed_configs_of_plan(env, device_ir, plan)
+
+    @classmethod
+    def seed_configs_of_plan(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, plan: _RowPlan
+    ) -> list[Config]:
+        """``plan_seed_configs``, for a plan the family takes."""
+        if plan.outer_floored and not cls.OUTER_FLOORS:
+            return []
+        return cls.plan_seed_configs(env, device_ir, plan)
 
     @classmethod
     def plan_seed_configs(
@@ -414,7 +559,8 @@ class CuteSubwarpRowHeuristic(_RowPlanFamily):
       count that is odd or twice an odd number: 200, 208 or 240 bf16
       elements), and rows whose threads would walk more than
       ``MAX_THREAD_PACKETS`` packets (1600 bf16 elements: 8 threads of 25);
-    * kernels whose outer tile axes do not admit one block per CTA, kernels
+    * kernels whose outer tile axes do not admit one block per CTA
+      (``_RowPlanFamily.OUTER_FLOORS``), kernels
       with a block size that is no axis of the root grid or has no single
       extent, kernels with a tile loop fixed at more than one block, kernels
       that reduce a second block or carry two full slices in one value,
@@ -639,11 +785,13 @@ def _lane_split_row_plan(
     structure the row plan (``_row_plan``) asks for, the reduction loop
     aside: the rows tiled by every block size, one grid, a static extent,
     the row walked at stride 1, and outer tile axes that admit one block per
-    CTA (``_plan_of_rows``)."""
+    CTA (``_plan_of_rows``, whose ``outer_floored`` plans are declined
+    here)."""
     block_id = _loopless_row(env)
     if block_id is None or len(device_ir.grid_block_ids) != 1:
         return None
-    return _plan_of_rows(env, device_ir, block_id)
+    plan = _plan_of_rows(env, device_ir, block_id)
+    return None if plan is None or plan.outer_floored else plan
 
 
 def _lane_split_seed(
@@ -1472,23 +1620,315 @@ class CuteSliceSweepPacketHeuristic(_RowPlanFamily):
         return seeds
 
 
+class CuteFlooredPacketRowHeuristic(_RowPlanFamily):
+    """One packet per thread on the rows of a floored grid that the other
+    families of the row plan leave without a seed, or with the 16-byte warp
+    rows alone.
+
+    A grid too large for one row per CTA
+    (``ConfigSpec.raise_grid_block_minimums``) starts some tile axis at two
+    blocks or more, so ``CuteReductionTileHeuristic`` declines the kernel,
+    and three kinds of row get nothing from the other families either: one
+    whose outer tile axes start above one block per CTA (the families hold
+    those axes at one block), one of whole warps of packets whose floor is
+    above the four rows of the warp rows, and one that no packet tiles (49
+    keys: the masked-tail rows need an even length).  Their searches start
+    from the default config, one thread per element, unless a family
+    outside the row plan seeds the kernel: the one-warp rows of
+    ``CuteSharedOperandRowsHeuristic`` take some rows on several tile axes.
+    Those seeds are appended behind this one, which is the lead seed there
+    too; neither was timed beside the other.  A fourth kind gets
+    the warp rows alone, whose 16-byte packets on a warp of threads are not
+    the fastest row there.
+
+    The seed is the warp rows' form (``CuteReductionTileHeuristic.
+    rolled_rows_seed``: a rolled trip, strided lanes, register-prefetch
+    reloads) with:
+
+    * the widest packet the row loads (``_row_packet_elements``), of at most
+      ``PACKET_BYTES``, one per thread and trip;
+    * as many threads as the row has packets, when that is a power of two:
+      the row is then one trip.  A row no packet tiles (49 elements in
+      packets of four) takes ``MIN_ROW_THREADS`` threads in trips of one
+      packet each, the last one partial.  Such a row was timed at four
+      trips alone (the 49 keys); the other trip counts it is seeded at, two
+      to ``CuteSubwarpRowHeuristic.MAX_THREAD_PACKETS`` as for the
+      masked-tail rows, are extrapolated.  The trips count packets of any
+      width, where that cap counts 16-byte ones: sixteen trips of a 32-byte
+      packet give a thread twice the bytes it walks of those rows;
+    * every tile axis at its floor with a thread per block, and, where that
+      leaves a CTA under two warps, the missing rows on the innermost tile
+      axis they divide.  A block that does not divide its axis masks every
+      load of the CTA, so a floor that does not divide gets no seed;
+    * the tile axes in reversed order, the innermost fastest across CTAs
+      (``_reversed_root_loop_orders``).
+
+    On B200, against the best config any search of the kernel found, timed
+    in one process (the default config in parentheses): a masked softmax
+    over 64 x 16 x 256 rows of 256 bf16 keys (floors 2, 1 and 4 blocks)
+    1.02x (2.54x); a LayerNorm over 100352 rows of 256 (floor 8) 1.01x
+    (3.63x); two windowed-attention softmaxes over 512 x 16 x 49 rows of 49
+    keys read through an int64 index row (floors 4, 1, 1) 1.04x and 0.92x
+    (1.86x and 1.68x); a causal softmax over 32 x 16 x 128 rows of 128 fp32
+    scores beside a bool mask (floors 1, 1, 4) 1.21x, where the 16-byte warp
+    rows read 1.55x (2.25x).  On those kernels the same seed read 3 to 11%
+    slower in the source loop order, 15% slower with the floor of an outer
+    axis walked by one thread, 17% slower with the LayerNorm's row
+    persistent, 1.5 to 1.6x and 2.6x slower with 8 and 16 threads on the
+    49-wide rows, and the 16-byte warp rows at the floors read 1.46x on the
+    first kernel.
+
+    No seed for:
+
+    * a grid without a floor above one block (``CuteReductionTileHeuristic``
+      seeds it), and a row the subwarp or the masked-tail rows seed (theirs
+      is this layout);
+    * a target that loads no 32-byte packet in one instruction (before
+      sm_100): no such target was timed;
+    * a row without a packet of two elements or more: one no floating-point
+      stream walks, and one whose streams start their rows on no such
+      packet (contiguous rows of 49 keys; ``_row_packet_elements``);
+    * a row whose packet row has the layout of one of its warp rows: streams
+      whose rows start on 16 bytes and not on 32 (256 bf16 elements stored
+      264 apart) leave a warp of 16-byte packets, which the floor's two rows
+      make the first of the warp rows.  The kernel keeps its seed list, and
+      no seed of it leads: the packet row would add its reversed tile order
+      alone, or the row's thread count spelled for a swept slice, which the
+      warp row's twin with packets on the slices renders alike;
+    * a CTA with more thread axes than a launch has: the row's threads take
+      one and each block above one another, so three tile axes that start
+      above one block leave one of them a single thread (the layout that
+      read 15% slower above);
+    * a row of whole packets that are no power of two of them, fewer than
+      ``MIN_ROW_THREADS``, or more than two warps of them (a row longer
+      than one trip of a two-warp CTA: such rows packed two warps to a CTA
+      read 2.1x of their best configs, behind the default config on five
+      kernels of nine), and a row no packet tiles of less than two trips or
+      more than ``CuteSubwarpRowHeuristic.MAX_THREAD_PACKETS``;
+    * a CTA the floors alone fill past ``MAX_CTA_THREADS`` (the layouts
+      timed hold two to four warps), and a grid of fewer than
+      ``MIN_CTAS_PER_SM`` CTAs per SM (rows packed so leave a small grid
+      idle: nine kernels of 1 to 128 rows read 8.1x of their best configs);
+    * a tile axis without a static extent, a block that does not divide its
+      axis, and a slice swept beside the row that takes no packet per row
+      thread (``slice_packet_entries``).
+    """
+
+    name = "cute_floored_packet_rows"
+    OUTER_FLOORS = True
+    # The grid's CTAs per SM decide whether the seed is emitted, so every
+    # kernel that passes the other gates is keyed on the count
+    # (``register_facts``), with or without the seed.
+    CACHE_SPECIALIZATION_FACTS = frozenset({"device_num_sm"})
+    #: Bytes of the widest packet a thread loads.
+    PACKET_BYTES = 32
+    #: Threads of the CTA the rows fill: two warps.
+    CTA_THREADS = 2 * WARP_THREADS
+    #: The most threads the floors may put in a CTA.
+    MAX_CTA_THREADS = 4 * WARP_THREADS
+    MIN_ROW_THREADS = 4
+    MIN_CTAS_PER_SM = 8
+
+    @classmethod
+    def row_trip(cls, extent: int, vec: int) -> tuple[int, int] | None:
+        """``(threads, elements of a trip)`` of a row of ``extent`` elements
+        loaded in packets of ``vec``, one per thread and trip, or ``None``
+        for a row these seeds do not take."""
+        packets, rest = divmod(extent, vec)
+        if not rest:
+            # One trip of every packet of the row.
+            if (
+                packets & (packets - 1)
+                or not cls.MIN_ROW_THREADS <= packets <= cls.CTA_THREADS
+            ):
+                return None
+            return packets, extent
+        # No packet tiles the row: trips of the fewest threads.
+        trip = cls.MIN_ROW_THREADS * vec
+        if not 2 <= -(-extent // trip) <= CuteSubwarpRowHeuristic.MAX_THREAD_PACKETS:
+            return None
+        return cls.MIN_ROW_THREADS, trip
+
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The SM count, for every kernel that passes the gates other than
+        the count (``_seed_of_plan``), with or without the seed: a binding
+        whose grid was too small for one device's SMs would serve a device
+        of fewer, on which the family seeds.  None with the heuristics
+        disabled, which seed nothing."""
+        # The plan walks the kernel's accesses: only for a floored grid.
+        if env.settings.disable_autotuner_heuristics or not cls._floored_grid(
+            env.config_spec
+        ):
+            return frozenset()
+        plan = _row_plan(env, device_ir)
+        if plan is None or cls._seed_of_plan(env, device_ir, plan) is None:
+            return frozenset()
+        return cls.CACHE_SPECIALIZATION_FACTS
+
+    @staticmethod
+    def _floored_grid(spec: ConfigSpec) -> bool:
+        """Whether some tile axis starts above one block, on a target that
+        loads a 32-byte packet in one instruction."""
+        return _loads_32_byte_packets(spec) and any(
+            item._fragment(spec).low > 1 for item in spec.block_sizes
+        )
+
+    @classmethod
+    def plan_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, plan: _RowPlan
+    ) -> list[Config]:
+        planned = cls._seed_of_plan(env, device_ir, plan)
+        if planned is None:
+            return []
+        num_sm = _device_num_sm(env)
+        if num_sm is None or planned[1] < cls.MIN_CTAS_PER_SM * num_sm:
+            return []
+        return [planned[0]]
+
+    @classmethod
+    def _seed_of_plan(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, plan: _RowPlan
+    ) -> tuple[Config, int] | None:
+        """The seed and the CTAs of its grid for a plan that passes every
+        gate but the SM count's."""
+        spec = env.config_spec
+        fragments = [item._fragment(spec) for item in spec.block_sizes]
+        if (
+            not cls._floored_grid(spec)
+            # The two families take no plan with floored outer axes
+            # (``seed_configs_of_plan``).
+            or any(
+                family.seed_configs_of_plan(env, device_ir, plan)
+                for family in (CuteSubwarpRowHeuristic, CuteMaskedTailRowHeuristic)
+            )
+        ):
+            return None
+        extents: list[int] = []
+        for item in spec.block_sizes:
+            extent = _cute_static_block_extent(env, item.block_id)
+            if extent is None:
+                return None
+            extents.append(extent)
+        vec = _row_packet_elements(env, device_ir, plan, cls.PACKET_BYTES)
+        width_choices = (
+            spec.cute_vector_widths.block_id_lookup(plan.block_id)
+            ._fragment(spec)
+            .choices
+        )
+        row = cls.row_trip(plan.extent, vec) if vec in width_choices else None
+        if vec < 2 or row is None:
+            return None
+        threads, trip = row
+        trips_fragment = spec.reduction_loops[0]._fragment(spec)
+        if not trips_fragment.low <= trip <= trips_fragment.high:
+            return None
+        # Every tile axis at its floor; a CTA under two warps takes the
+        # missing rows on the innermost tile axis they divide.
+        blocks = [fragment.low for fragment in fragments]
+        missing = cls.CTA_THREADS // (threads * math.prod(blocks))
+        if missing > 1:
+            axes = _row_tile_axes(env, device_ir, plan.block_id)
+            assert axes is not None
+            for block_id in reversed(axes):
+                index = spec.block_sizes.block_id_to_index(block_id)
+                size = blocks[index] * missing
+                if size <= fragments[index].high and extents[index] % size == 0:
+                    blocks[index] = size
+                    break
+            else:
+                return None
+        if threads * math.prod(blocks) > cls.MAX_CTA_THREADS or any(
+            extent % size for size, extent in zip(blocks, extents, strict=True)
+        ):
+            return None
+        # The row's threads take one thread axis of the launch and every
+        # block above one another: a tile axis past the last is walked by
+        # one thread, whatever thread count the seed spells for it
+        # (``PerThreadNDTileStrategy._demote_blocks_beyond_thread_axes``).
+        axis_limit = env.backend.thread_axis_limit()
+        assert axis_limit is not None
+        if 1 + sum(size > 1 for size in blocks) > axis_limit:
+            return None
+        ctas = math.prod(
+            extent // size for size, extent in zip(blocks, extents, strict=True)
+        )
+        # A tile axis fixed at one block is no block size of the config: a
+        # CTA for each of its elements.
+        (root_axes,) = device_ir.grid_block_ids
+        for block_id in set(root_axes) - set(spec.block_sizes.valid_block_ids()):
+            extent = _cute_static_block_extent(env, block_id)
+            if extent is None:
+                return None
+            ctas *= extent
+        # A slice beside the row takes at most the row's own packet
+        # (slice_packet_entries).
+        slices = slice_packet_entries(
+            env, device_ir, plan.block_id, threads, 16 * vec // plan.vec
+        )
+        if slices is None:
+            return None
+        slice_threads, slice_widths = slices
+        seed = CuteReductionTileHeuristic.rolled_rows_seed(
+            spec,
+            row_index=plan.row_index,
+            block_id=plan.block_id,
+            extent=trip,
+            rows=blocks[plan.row_index],
+            threads=threads,
+            vec=vec,
+            slice_threads=slice_threads,
+            slice_widths=slice_widths,
+            outer_blocks={
+                index: size
+                for index, size in enumerate(blocks)
+                if index != plan.row_index and size > 1
+            },
+        )
+        # A warp of 16-byte packets on the rows of a warp row is that warp
+        # row's layout, in the form the two share (``rolled_rows_seed``): the
+        # packet row would add its tile order alone.  Beside a swept slice
+        # it is the layout of the warp row's twin
+        # (``CuteSliceSweepPacketHeuristic``), which sweeps the slice on the
+        # row's threads in the same packets without spelling their count.
+        if (
+            threads == WARP_THREADS
+            and vec == plan.vec
+            and any(
+                warp_row.config["block_sizes"] == seed["block_sizes"]
+                for warp_row in CuteFlooredWarpRowHeuristic.seed_configs_of_plan(
+                    env, device_ir, plan
+                )
+            )
+        ):
+            return None
+        loop_orders = _reversed_root_loop_orders(env)
+        if loop_orders is not None:
+            seed["loop_orders"] = loop_orders
+        return Config.from_dict(seed), ctas
+
+
 def row_packet_seed_configs(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> list[tuple[str, list[Config]]]:
-    """The seeds of the four families by family name, in the order
+    """The seeds of the five families by family name, in the order
     ``postprocess_seed_configs`` appends them: the warp rows of grids above
     one row per CTA, the rows that are no whole number of warps of packets,
-    the rows that no packet width tiles, then the warp rows with packets on
-    the slices swept beside the row.  One row plan serves the four."""
+    the rows that no packet width tiles, the warp rows with packets on the
+    slices swept beside the row, then the packet rows of the floored grids
+    the others leave out.  One row plan serves the five."""
     plan = _row_plan(env, device_ir)
     if plan is None:
         return []
     return [
-        (family.name, family.plan_seed_configs(env, device_ir, plan))
+        (family.name, family.seed_configs_of_plan(env, device_ir, plan))
         for family in (
             CuteFlooredWarpRowHeuristic,
             CuteSubwarpRowHeuristic,
             CuteMaskedTailRowHeuristic,
             CuteSliceSweepPacketHeuristic,
+            CuteFlooredPacketRowHeuristic,
         )
     ]

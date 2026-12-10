@@ -20,18 +20,24 @@ from test.cute_population_contracts import checked_initial_population
 
 import helion
 from helion import exc
+from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
+    CuteTcgen05DefaultTileHeuristic,
+)
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_inductor_epilogues import INDUCTOR_EPILOGUES
 from helion._testing.cute_inductor_epilogues import InductorEpilogue
 from helion._testing.cute_inductor_epilogues import inductor_epilogue_args
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from helion.runtime.kernel import BoundKernel
 
 
 CPU_DEVICE = "cpu"
@@ -585,3 +591,492 @@ def test_multi_group_default_keeps_the_coverage_population(
             checked_initial_population(search)
     finally:
         random.setstate(state)
+
+
+def _gelu_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``gelu(acc)``: the exact erf form, no auxiliary operand."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.nn.functional.gelu(acc)
+
+
+def _bias_gelu_mm(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, bias: torch.Tensor
+) -> None:
+    """``gelu(acc + bias)``: the erf beside an auxiliary row."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.nn.functional.gelu(acc + bias[cols])
+
+
+def _silu_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``silu(acc)``: a transcendental chain without an erf."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.nn.functional.silu(acc)
+
+
+def _tanh_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``tanh(acc)``: one transcendental op, no auxiliary operand."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.tanh(acc)
+
+
+def _scalar_erf_mm(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, scale: torch.Tensor
+) -> None:
+    """``acc * erf(scale)``: the erf of a tile-uniform scalar, not of the
+    accumulator."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = acc * torch.erf(scale[()])
+
+
+def _gelu_row_sums_mm(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, part: torch.Tensor
+) -> None:
+    """``gelu(acc)`` beside the accumulator's row sums per N tile: a
+    row-reduction sink of the epilogue (``tcgen05.row_reduction``)."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = torch.nn.functional.gelu(acc)
+        part[rows, cols.id] = torch.sum(acc, dim=-1)
+
+
+def _gelu_row_store_mm(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, pos: torch.Tensor
+) -> None:
+    """``gelu(acc)`` stored to the rows ``pos`` lists: a row-scatter sink of
+    the epilogue (``tcgen05.row_scatter``), which has no output ring."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[pos[rows], cols] = torch.nn.functional.gelu(acc).to(out.dtype)
+
+
+def _gelu_row_add_mm(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, pos: torch.Tensor
+) -> None:
+    """``gelu(acc)`` added into the rows ``pos`` lists by a relaxed atomic:
+    the other row-scatter sink."""
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        hl.atomic_add(
+            out, [pos[rows], cols], torch.nn.functional.gelu(acc).to(out.dtype)
+        )
+
+
+_ACTIVATION_KERNELS = {
+    "gelu": helion.kernel(
+        _gelu_mm, backend="cute", static_shapes=True, autotune_effort="none"
+    ),
+    "gelu_reserved_sms": helion.kernel(
+        _gelu_mm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        persistent_reserved_sms=32,
+    ),
+    "gelu_fast_math": helion.kernel(
+        _gelu_mm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        fast_math=True,
+    ),
+    "bias_gelu": helion.kernel(
+        _bias_gelu_mm, backend="cute", static_shapes=True, autotune_effort="none"
+    ),
+    "silu": helion.kernel(
+        _silu_mm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[exc.FastMathUnused],
+    ),
+    "tanh": helion.kernel(
+        _tanh_mm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[exc.FastMathUnused],
+    ),
+    "scalar_erf": helion.kernel(
+        _scalar_erf_mm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[exc.FastMathUnused],
+    ),
+    "gelu_row_sums": helion.kernel(
+        _gelu_row_sums_mm, backend="cute", static_shapes=True, autotune_effort="none"
+    ),
+    "gelu_row_store": helion.kernel(
+        _gelu_row_store_mm, backend="cute", static_shapes=True, autotune_effort="none"
+    ),
+    "gelu_row_add": helion.kernel(
+        _gelu_row_add_mm, backend="cute", static_shapes=True, autotune_effort="none"
+    ),
+}
+
+
+def _bind_activation(kernel: str, m: int, n: int, k: int) -> BoundKernel[object]:
+    args = [
+        torch.empty((m, k), dtype=torch.bfloat16),
+        torch.empty((k, n), dtype=torch.bfloat16),
+        torch.empty((m, n), dtype=torch.bfloat16),
+    ]
+    if kernel == "bias_gelu":
+        # An FP32 row, which no default stages: the direct entry of a 16-bit
+        # row is promoted with the row staged ahead of the accumulator wait
+        # (``_direct_entry_staged_row``, ``repair.promoted_row_epilogue``).
+        args.append(torch.empty((n,), dtype=torch.float32))
+    if kernel == "scalar_erf":
+        args.append(torch.empty((), dtype=torch.float32))
+    if kernel == "gelu_row_sums":
+        # a column for every N tile of the narrowest (16-wide) tile
+        args.append(torch.empty((m, -(-n // 16)), dtype=torch.float32))
+    if kernel in ("gelu_row_store", "gelu_row_add"):
+        # the row of the output each row of the product goes to
+        args.append(torch.empty((m,), dtype=torch.int64))
+    return _ACTIVATION_KERNELS[kernel]._bind_isolated(tuple(args))
+
+
+def test_exposed_erf_epilogue_seeds_two_groups_beside_the_direct_entry() -> None:
+    """A GELU GEMM of whole 256x256 tiles keeps the FFI direct-entry pair as
+    its default, on one epilogue group; at the largest K extent (3072) and
+    the most tiles per pair (two: 128 tiles on 74 pairs) the gate admits,
+    the role-local pair on two groups is a seed the search times first: the
+    twin of the deepest-ring pair seed, which the search's own
+    normalization keeps on two groups and which renders the grouped
+    epilogue."""
+    bound = _bind_activation("gelu", 2048, 4096, 3072)
+    spec = bound.config_spec
+    default = spec.default_config()
+    assert default.config["tcgen05_tvm_ffi_launch"] is True
+    assert default.config.get("tcgen05_epi_warp_groups", 1) == 1
+    (lead,) = spec.autotuner_lead_seeds
+    assert lead in spec.compiler_seed_configs
+    assert "cute_tcgen05_default_tile" in spec.autotuner_heuristics
+    assert lead.block_sizes == [256, 256, 64]
+    assert lead.config["tcgen05_cluster_m"] == 2
+    assert lead.config["tcgen05_epi_warp_groups"] == 2
+    one_group = {
+        key: value
+        for key, value in lead.config.items()
+        if key != "tcgen05_epi_warp_groups"
+    }
+    assert helion.Config(**one_group) in spec.compiler_seed_configs
+    # (the pair's own seeds: a dense aligned-N seed names the pair's blocks
+    # for another tile, ``tcgen05_tile_n``, on a ring of its own)
+    assert (
+        max(
+            seed.config["tcgen05_ab_stages"]
+            for seed in spec.compiler_seed_configs
+            if seed.block_sizes == [256, 256, 64]
+            and not seed.config.get("tcgen05_tile_n")
+        )
+        == lead.config["tcgen05_ab_stages"]
+    )
+    transferred = ConfigGeneration(spec).transfer_seed(lead)
+    assert transferred is not None
+    searched = transferred[1].config
+    assert searched["tcgen05_epi_warp_groups"] == 2
+    assert searched["tcgen05_tvm_ffi_launch"] is False
+    assert searched["tcgen05_layout_strategy"] == "default"
+    code = bound.to_code(lead)
+    assert "tcgen05_epi_group = tcgen05_warp_idx // cutlass.Int32(4)" in code
+    assert "tcgen05_epi_active = tcgen05_warp_idx < cutlass.Int32(8)" in code
+    # No seed beside a default that a heuristic promoted in the base direct
+    # entry's place (here the seed's one-group twin). A GELU GEMM whose
+    # direct entry the heuristic replaces fails this term alone
+    # (``test_default_tile_runs_two_groups_without_an_auxiliary_operand``);
+    # the others fail further terms: a small grid has no direct entry, and a
+    # batched GEMM, whose direct entry is promoted to walk its batches
+    # slowest, keeps no second group (the groups need a rank-2 matmul).
+    exposed = CuteTcgen05DefaultTileHeuristic.exposed_epilogue_seed_configs
+    assert exposed(bound.env) == [lead]
+    # Nor for facts without an output ring (a row-scatter sink, whose walk
+    # runs one group). No kernel has them beside a direct entry today, and a
+    # scatter kernel's facts record no erf either
+    # (``test_row_scatter_sinks_keep_one_epilogue_group``), so this kernel's
+    # facts are edited to show the term alone.
+    state = spec._cute_tcgen05_config
+    facts = state.pipeline_smem_facts
+    assert facts is not None and not facts.no_output_ring
+    state.pipeline_smem_facts = facts._replace(no_output_ring=True)
+    assert exposed(bound.env) == []
+    state.pipeline_smem_facts = facts
+    assert exposed(bound.env) == [lead]
+    spec.compiler_default_config = helion.Config(**one_group)
+    assert exposed(bound.env) == []
+
+
+# Each case fails one term of the gate that the kernel above (GELU,
+# 2048x4096x3072) passes; the small grid fails two (it has no direct entry,
+# and a promoted default).
+@pytest.mark.parametrize(
+    ("kernel", "shape"),
+    (
+        # K=3200, past the longest K loop measured, whichever K tile counts
+        # it: 50 of the 64-deep k-blocks, 25 of the 128-deep ones
+        ("gelu", (2048, 4096, 3200)),
+        # 160 tiles on 74 pairs: three tiles per pair
+        ("gelu", (4096, 2560, 3072)),
+        # 128 tiles on the 58 pairs that 32 reserved SMs leave the
+        # persistent launch: three tiles on twelve of them
+        ("gelu_reserved_sms", (2048, 4096, 3072)),
+        # fewer 128x128 tiles than SMs: the small-grid pair default
+        ("gelu", (1024, 1024, 1024)),
+        # the approximate erf
+        ("gelu_fast_math", (2048, 4096, 3072)),
+        # an auxiliary row beside the erf, in FP32: it keeps the direct
+        # entry as it is, where a 16-bit row's is promoted with the row
+        # staged, which fails the gate's first term as well
+        ("bias_gelu", (2048, 4096, 3072)),
+        # a transcendental chain without an erf
+        ("silu", (2048, 4096, 3072)),
+        # an erf that does not read the accumulator
+        ("scalar_erf", (2048, 4096, 3072)),
+    ),
+    ids=(
+        "long_k",
+        "many_tiles",
+        "reserved_sms",
+        "small_grid",
+        "fast_math",
+        "bias",
+        "silu",
+        "scalar_erf",
+    ),
+)
+def test_exposed_erf_epilogue_seed_needs_every_term_of_its_gate(
+    kernel: str, shape: tuple[int, int, int]
+) -> None:
+    """Without one term of the gate no seed carries a second epilogue group
+    and the search is given no lead seed."""
+    spec = _bind_activation(kernel, *shape).config_spec
+    facts = spec._cute_tcgen05_config.pipeline_smem_facts
+    # (transcendental for the scalar erf as well, which
+    # ``transcendental_op_count`` counts as an op of the chain: its case
+    # fails the erf term alone, not the group search's)
+    assert facts is not None and facts.epilogue_transcendental
+    assert facts.epilogue_erf == (kernel not in ("silu", "scalar_erf"))
+    assert facts.has_auxiliary_loads == (kernel == "bias_gelu")
+    assert (spec.compiler_default_config is not None) == (shape == (1024, 1024, 1024))
+    assert spec.autotuner_lead_seeds == []
+    assert all(
+        seed.config.get("tcgen05_epi_warp_groups", 1) == 1
+        for seed in spec.compiler_seed_configs
+    )
+
+
+def test_exposed_erf_epilogue_seed_needs_the_sm_count() -> None:
+    """The tiles per pair are counted against the device's SMs: without
+    their count (a device ``get_num_sm`` does not know) a grid of two
+    256x256 tiles, which keeps the direct entry, gets no seed."""
+    with patch(
+        "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+        return_value=0,
+    ):
+        spec = _bind_activation("gelu", 256, 512, 3072).config_spec
+    assert spec._cute_tcgen05_config.device_sm_count == 0
+    assert spec.compiler_default_config is None
+    assert spec.default_config().config["tcgen05_tvm_ffi_launch"] is True
+    assert spec.autotuner_lead_seeds == []
+
+
+# Each shape takes a tile of the heuristic's own in the base default's place:
+# the 256x128 pair where the direct entry's 96 pair tiles are 1.3 waves of
+# 74 pairs (over 48 k-blocks and over 128), the same pair on an N no
+# 256-wide tile divides, and the one-CTA 128x256 tile over M = 197 * 128.
+@pytest.mark.parametrize(
+    ("kernel", "shape", "block_sizes"),
+    (
+        ("gelu", (8192, 768, 3072), [256, 128, 64]),
+        ("tanh", (8192, 768, 8192), [256, 128, 64]),
+        ("silu", (32768, 384, 192), [256, 128, 64]),
+        ("gelu", (25216, 768, 192), [128, 256, 64]),
+    ),
+    ids=("pair_k_3072", "pair_k_8192", "pair_n_384", "one_cta"),
+)
+def test_default_tile_runs_two_groups_without_an_auxiliary_operand(
+    kernel: str, shape: tuple[int, int, int], block_sizes: list[int]
+) -> None:
+    """A transcendental chain that reads no auxiliary operand runs the tile
+    the heuristic takes on two epilogue warp groups, without the register
+    ring: there is no operand to read ahead, and the ring's ``pre_acc_wait``
+    is an ``InvalidConfig`` for such a kernel, which dropped the heuristic
+    and left the base default (the direct-entry pair on one group over whole
+    256x256 tiles, the flat 128x16x16 tile elsewhere)."""
+    bound = _bind_activation(kernel, *shape)
+    spec = bound.config_spec
+    state = spec._cute_tcgen05_config
+    facts = state.pipeline_smem_facts
+    assert facts is not None and facts.epilogue_transcendental
+    assert not state.aux_kernel_detected
+    assert spec.compiler_default_config is not None
+    assert "cute_tcgen05_default_tile" in spec.autotuner_heuristics
+    default = spec.default_config()
+    assert default.block_sizes == block_sizes
+    assert default.config["tcgen05_cluster_m"] == (2 if block_sizes[0] == 256 else 1)
+    assert default.config["tcgen05_epi_warp_groups"] == 2
+    assert default.config.get("tcgen05_tvm_ffi_launch", False) is False
+    # nothing of the ring
+    assert default.config["tcgen05_epi_subtile_n"] is None
+    assert "tcgen05_aux_load_placement" not in default.config
+    assert "tcgen05_aux_prefetch_subtiles" not in default.config
+    # The promoted tile has its second group: the two-group lead seed is for
+    # the GELU GEMM that keeps the direct entry (8192x768x3072 is within
+    # that seed's K and tile bounds, and got it while the heuristic was
+    # dropped).
+    assert spec.autotuner_lead_seeds == []
+    assert (
+        CuteTcgen05DefaultTileHeuristic.exposed_epilogue_seed_configs(bound.env) == []
+    )
+    assert "tcgen05_epi_group = " in bound.to_code(default)
+
+
+# The shapes at which the GELU GEMM alone takes a second epilogue group: the
+# heuristic's own pair in the direct entry's place and in the flat tile's,
+# and the two-group lead seed beside the direct entry.
+@pytest.mark.parametrize(
+    ("shape", "pair_tile"),
+    (
+        ((8192, 768, 3072), [256, 128, 64]),
+        ((32768, 384, 192), [256, 128, 64]),
+        ((2048, 4096, 3072), [256, 256, 64]),
+    ),
+    ids=("pair_for_direct_entry", "pair_for_flat_tile", "lead_seed"),
+)
+def test_row_reduction_sinks_keep_one_epilogue_group(
+    shape: tuple[int, int, int], pair_tile: list[int]
+) -> None:
+    """A row-reduction sink beside the GELU store walks the accumulator on
+    one group of four epilogue warps, and code generation refuses a second
+    group. Such a kernel gets neither the two-group default tile nor the
+    two-group lead seed: it keeps the base default, which renders the sink's
+    walk."""
+    bound = _bind_activation("gelu_row_sums", *shape)
+    spec = bound.config_spec
+    state = spec._cute_tcgen05_config
+    facts = state.pipeline_smem_facts
+    assert facts is not None and facts.epilogue_erf
+    assert facts.exchange_bytes  # the sink
+    assert not state.aux_kernel_detected
+    assert spec.compiler_default_config is None
+    assert "cute_tcgen05_default_tile" not in spec.autotuner_heuristics
+    assert spec.autotuner_lead_seeds == []
+    assert (
+        CuteTcgen05DefaultTileHeuristic.exposed_epilogue_seed_configs(bound.env) == []
+    )
+    assert all(
+        seed.config.get("tcgen05_epi_warp_groups", 1) == 1
+        for seed in spec.compiler_seed_configs
+    )
+    default = spec.default_config()
+    assert default.config.get("tcgen05_epi_warp_groups", 1) == 1
+    assert "tcgen05_red_tAcc = " in bound.to_code(default)
+    # what the second group would be: a role-local pair seed of the tile on
+    # two groups
+    pair = next(
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.block_sizes == pair_tile
+        and seed.config.get("tcgen05_cluster_m") == 2
+        and seed.config.get("tcgen05_tvm_ffi_launch") is False
+    )
+    two_groups = helion.Config(**{**pair.config, "tcgen05_epi_warp_groups": 2})
+    with pytest.raises(exc.BackendUnsupported, match="one group of 4 epilogue warps"):
+        bound.to_code(two_groups)
+
+
+# Each kind of row-scatter sink, at a shape where the GELU GEMM alone takes
+# a second epilogue group: the heuristic's pair in the direct entry's place,
+# and the two-group lead seed beside the direct entry.
+@pytest.mark.parametrize(
+    ("kernel", "shape", "pair_tile"),
+    (
+        ("gelu_row_store", (8192, 768, 3072), [256, 128, 64]),
+        ("gelu_row_add", (2048, 4096, 3072), [256, 256, 64]),
+    ),
+    ids=("indexed_store", "atomic_add"),
+)
+def test_row_scatter_sinks_keep_one_epilogue_group(
+    kernel: str, shape: tuple[int, int, int], pair_tile: list[int]
+) -> None:
+    """A GELU GEMM that scatters its rows from the epilogue (an indexed row
+    store, a relaxed atomic add) stores from registers, with no output ring:
+    code generation refuses a second epilogue group, which needs the
+    TMA-store epilogue, and the search fixups keep it all the same. Such a
+    kernel gets neither the two-group default tile nor the two-group lead
+    seed: it keeps the base default, which renders the scatter's walk."""
+    bound = _bind_activation(kernel, *shape)
+    spec = bound.config_spec
+    state = spec._cute_tcgen05_config
+    facts = state.pipeline_smem_facts
+    assert facts is not None and facts.epilogue_transcendental
+    assert facts.no_output_ring  # the sink
+    assert not facts.exchange_bytes
+    assert not state.aux_kernel_detected
+    assert spec.compiler_default_config is None
+    assert "cute_tcgen05_default_tile" not in spec.autotuner_heuristics
+    assert spec.autotuner_lead_seeds == []
+    assert (
+        CuteTcgen05DefaultTileHeuristic.exposed_epilogue_seed_configs(bound.env) == []
+    )
+    assert all(
+        seed.config.get("tcgen05_epi_warp_groups", 1) == 1
+        for seed in spec.compiler_seed_configs
+    )
+    default = spec.default_config()
+    assert default.config.get("tcgen05_epi_warp_groups", 1) == 1
+    assert "tcgen05_scat_roff" in bound.to_code(default)
+    # what the second group would be: a persistent pair seed of the tile on
+    # two groups, which the search fixups leave on two
+    pair = next(
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.block_sizes == pair_tile
+        and seed.config.get("tcgen05_cluster_m") == 2
+        and seed.config.get("tcgen05_cluster_n") == 1
+        and seed.config.get("pid_type", "flat").startswith("persistent")
+    )
+    two_groups = {**pair.config, "tcgen05_epi_warp_groups": 2}
+    repaired = dict(two_groups)
+    spec.normalize(repaired, _fix_invalid=True)
+    assert repaired["tcgen05_epi_warp_groups"] == 2
+    with pytest.raises(exc.InvalidConfig, match="role-local TMA-store epilogue"):
+        bound.to_code(helion.Config(**two_groups))

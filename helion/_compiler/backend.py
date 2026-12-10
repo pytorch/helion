@@ -1528,7 +1528,10 @@ class Backend(abc.ABC):
         """Rewrite the deduplicated compiler seed list after every heuristic ran.
 
         Backends append carriers and derived seeds here; the order they return
-        is kept (only exact duplicates are folded afterwards).
+        is kept (only exact duplicates are folded afterwards). The list and
+        the promoted default are final when the hook returns, so it is also
+        where a backend names the seeds a search times first
+        (``ConfigSpec.autotuner_lead_seeds``).
         """
         return configs
 

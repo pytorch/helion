@@ -4,26 +4,41 @@ import dataclasses
 import itertools
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import NamedTuple
 from typing import cast
 
 import torch
 
+from .....autotuner.config_fragment import EnumFragment
+from .....exc import InvalidConfig
 from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ...cache_policy_loads import CachePolicy
+from ...cutedsl_compat import readonly_packet_load_supported
+from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
+from ...flat_gather_lane import base_aligned_for_seed
+from ...paged_attention_registers import launch_registers
+from ...persistent_branch_vec import _DTYPE_INFO
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fits_row_packets
 from ...reduction_lanes import unrolled_masked_row_lanes
 from ..search_surface import cute_lane_carry_row
 from .cute import _cute_static_block_extent
+from .cute import _device_l2_bytes
 from .cute import _seq_config_list
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import inputs
 from .cute_nest_storage import proven_apart
 from .cute_nest_storage import reduces
+from .cute_row_stream_retention import _stream_bytes
+from .cute_row_stream_retention import row_streams
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
 
@@ -294,31 +309,508 @@ class CuteLaneCarryRowHeuristic(AutotunerHeuristic):
         plan = cls._plan(env, device_ir)
         if plan is None:
             return None
+        return [
+            Config(**cls._seed(env, plan, trip, threads, vec))
+            for trip in (1, *plan.trips)
+            for threads, vec in plan.layouts
+        ]
+
+    @classmethod
+    def _seed(
+        cls,
+        env: CompileEnvironment,
+        plan: _CarryRowPlan,
+        trip: int,
+        threads: int,
+        vec: int,
+    ) -> dict[str, Any]:
+        """The seed of ``trip`` rows per trip of the device loop, each row on
+        ``threads`` threads of ``vec`` columns."""
         spec = env.config_spec
         tiles = (plan.grid_block_id, plan.loop_block_id)
-        seeds: list[Config] = []
-        for trip in (1, *plan.trips):
-            for threads, vec in plan.layouts:
-                seed: dict[str, Any] = {
-                    "block_sizes": _seq_config_list(
-                        spec.block_sizes,
-                        {plan.grid_block_id: 1, plan.loop_block_id: trip},
+        seed: dict[str, Any] = {
+            "block_sizes": _seq_config_list(
+                spec.block_sizes,
+                {plan.grid_block_id: 1, plan.loop_block_id: trip},
+            ),
+            "num_threads": _seq_config_list(
+                spec.num_threads,
+                {**dict.fromkeys(tiles, 1), plan.reduction_block_id: threads},
+            ),
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths, {plan.reduction_block_id: vec}
+            ),
+        }
+        if plan.unpadded:
+            seed["cute_unpadded_rows"] = True
+        if spec.cute_sequence_reduction_blocks:
+            seed["cute_reduction_sequence"] = "scalar"
+        if spec.cute_resident_reduction_blocks:
+            seed["cute_reduction_schedule"] = "scalar"
+        if trip > 1:
+            seed["cute_lane_unroll"] = trip
+        return seed
+
+
+class _RowStream(NamedTuple):
+    """A row operand a seed reads once (``row_streams``)."""
+
+    # Its ``load_eviction_policies`` slots.
+    slots: list[int]
+    # The bytes of the packets the nest loads its rows in at the seed's
+    # vector; 0 where it loads them element by element (``_loads_packets``).
+    packet_bytes: int
+    # The bytes the kernel reads of it.
+    nbytes: int
+
+
+class _RowLoad(NamedTuple):
+    """One load of a row stream (``_stream_loads``)."""
+
+    tensor: torch.Tensor
+    # The dim of ``tensor`` its row runs along, and that dim's extent.
+    dim: int
+    extent: int
+    # The elements it addresses for one row of one split; None where the
+    # subscripts give no such count
+    # (``device_ir_analysis._numel_at_unit_tiles``).
+    elements: int | None
+    # Whether it reads its tensor's row as it lies: without an
+    # ``extra_mask``, with ``:`` for the row and integers and tiles for the
+    # other subscripts.
+    plain: bool
+
+
+# The row dtypes the nest loads as packets: those whose loads the memory
+# lowering marks (``_CUTE_VECTOR_UNROLL_DTYPES``) and the branch-local
+# vectorizer, which places the packets of a row whose address the loop
+# computes, has a carrier for (``persistent_branch_vec._DTYPE_INFO``): fp16,
+# bf16, fp32 and int32.  An int16 row stays on element loads there.
+_PACKET_DTYPES = frozenset(
+    dtype
+    for dtype, element in _CUTE_VECTOR_UNROLL_DTYPES.items()
+    if element in _DTYPE_INFO
+)
+
+
+def _stream_loads(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    grid: set[int],
+    names: Collection[str],
+) -> dict[str, list[_RowLoad]]:
+    """Every load of the row streams ``names`` (``row_streams``, by
+    ``MemoryOpFact.tensor_name``), read from the graph nodes, whose facts
+    name the tensor and whose arguments are the tensor, its subscripts and
+    the mask.  A load's row runs along the dim of its last subscript that is
+    no axis of ``grid``, the lane ``row_streams`` holds to a unit stride."""
+    # The heuristics are imported while ``device_ir`` still is.
+    from ....device_ir import MEMORY_OP_FACT_META
+    from ....device_ir_analysis import _indexed_region_sizes
+    from ....device_ir_analysis import _numel_at_unit_tiles
+
+    loads: dict[str, list[_RowLoad]] = {}
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            facts = node.meta.get(MEMORY_OP_FACT_META)
+            if (
+                not facts
+                or facts[0].kind != "load"
+                or facts[0].tensor_name not in names
+            ):
+                continue
+            fact = facts[0]
+            # ``load(tensor, index, extra_mask, eviction_policy)``; a
+            # stream's every load is of a traced tensor, and walks a row.
+            tensor = cast("torch.fx.Node", node.args[0]).meta["val"]
+            # A fact's subscripts are the dims that no integer indexes.
+            dims = [
+                dim
+                for dim, subscript in enumerate(cast("list[object]", node.args[1]))
+                if not isinstance(subscript, int) and dim < tensor.ndim
+            ]
+            # The subscripts' values: an integer, a tile (its block size),
+            # a slice, or the tensor of a computed or gathered index.
+            index = cast(
+                "list[object]",
+                torch.fx.map_arg(node.args[1], lambda arg: arg.meta["val"]),
+            )
+            lane = max(
+                position
+                for position, block_id in enumerate(fact.subscript_block_ids)
+                if block_id not in grid
+            )
+            row = dims[lane]
+            loads.setdefault(cast("str", fact.tensor_name), []).append(
+                _RowLoad(
+                    tensor,
+                    row,
+                    fact.subscript_extents[lane],
+                    # The grid's tiles are the tunable ones: at one split
+                    # and one row, the row's elements the load addresses.
+                    _numel_at_unit_tiles(
+                        env, _indexed_region_sizes(env, tensor, node.args[1])
                     ),
-                    "num_threads": _seq_config_list(
-                        spec.num_threads,
-                        {**dict.fromkeys(tiles, 1), plan.reduction_block_id: threads},
+                    node.args[2] is None
+                    and all(
+                        isinstance(subscript, slice) and subscript == slice(None)
+                        if dim == row
+                        else isinstance(subscript, (int, torch.SymInt))
+                        for dim, subscript in enumerate(index)
                     ),
-                    "cute_vector_widths": _seq_config_list(
-                        spec.cute_vector_widths, {plan.reduction_block_id: vec}
-                    ),
-                }
-                if plan.unpadded:
-                    seed["cute_unpadded_rows"] = True
-                if spec.cute_sequence_reduction_blocks:
-                    seed["cute_reduction_sequence"] = "scalar"
-                if spec.cute_resident_reduction_blocks:
-                    seed["cute_reduction_schedule"] = "scalar"
-                if trip > 1:
-                    seed["cute_lane_unroll"] = trip
-                seeds.append(Config(**seed))
-        return seeds
+                )
+            )
+    return loads
+
+
+def _loads_packets(
+    env: CompileEnvironment, load: _RowLoad, vec: int, size: int
+) -> bool:
+    """Whether the nest loads the row of ``load`` as packets of ``vec``
+    elements, ``size`` being the reduction's length: by what the lowering
+    asks of a persistent row's load before it marks it for the branch-local
+    vectorizer (``memory_ops._cute_vector_load_ctx``,
+    ``_persistent_vec_is_exact_aligned``).
+
+    * The load reads its tensor's row as it lies (``_RowLoad.plain``).  A
+      masked load of a persistent row keeps its predicate on each element,
+      and so do a row gathered through an index (``x[tile_s, tile_r, perm]``),
+      a row of a computed split (``x[tile_s.index + 1, tile_r, :]``), one
+      column of a row (``x[..., 0:1]``) and a row from its fifth element on.
+      (``hl.arange`` along the row and a slice that starts on a packet do
+      load packets, and are left out here with the others.)
+    * That row is the reduction's: an operand of one element per row, which
+      every column reads, has no packet.
+    * A dtype with a packet there (``_PACKET_DTYPES``).
+    * Every other stride a multiple of the packet (rows 769 elements apart
+      start off one), a dim of one element included, as the lowering has
+      it; the row's own stride is one (``row_streams``).
+    * A base pointer that is a multiple of the packet's bytes
+      (``base_aligned_for_seed``: the example input's, on whose residue
+      every binding is keyed).
+    """
+    tensor = load.tensor
+    return (
+        load.plain
+        and load.extent == size
+        and tensor.dtype in _PACKET_DTYPES
+        and all(
+            isinstance(stride, int) and stride % vec == 0
+            for dim, stride in enumerate(tensor.stride())
+            if dim != load.dim
+        )
+        and base_aligned_for_seed(env, tensor, vec * tensor.dtype.itemsize)
+    )
+
+
+class CuteLaneCarryOneWaveHeuristic(AutotunerHeuristic):
+    """One seed for a carry row (``CuteLaneCarryRowHeuristic``) whose grid
+    runs in one wave: the widest packets at two rows per trip, with a CTA
+    count declared to the assembler (``cute_min_blocks_per_mp``) and, where
+    the row operands cannot stay in L2, their packets loaded evict-first.
+    Appended after every other seed (``postprocess_seed_configs``), and the
+    compiler's pick (``ConfigSpec.autotuner_lead_seeds``) where it was timed.
+
+    The count.  A thread of the nest holds the packets of a trip's rows and
+    its lanes' partials in registers.  Without a declared count ptxas holds
+    the registers under occupancy thresholds of its own, by issuing some of
+    a trip's loads behind the arithmetic on the first ones: 2 of the 12
+    loads of two rows of six operands (768 columns) and 8 of 12 at four
+    rows, 1 of the 9 of two rows of four operands and a weight (1024
+    columns).  Their latency then follows the first loads' instead of
+    overlapping it.  With a count declared it issues every load of the trip
+    first, in 128 registers on the 768 columns and 92 on the 1024 (124 and
+    82 without).  What matters is that a count is declared: on these two
+    layouts counts of 1, 2 and 4 assemble to the same registers and load
+    order, and a search that starts from the seed keeps it or its twin at a
+    count of 2, which read the same.  The seed declares the grid's own CTAs
+    per SM because that count cannot cost a wave: a lower one lets ptxas
+    take registers that leave an SM fewer CTAs than the grid has for it.
+    That was seen once, on the 1024-column kernel's 256-thread rows of four
+    columns per thread: at a count of 1 ptxas took 66 registers, three CTAs
+    per SM where 512 CTAs on 148 SMs need four, and read 30% slower than at
+    a count of 4 (63 registers).  On a grid of many waves the registers
+    cost resident CTAs instead: at 10960 and 36000 splits a count of 1 or 4
+    read 5 to 11% slower than none at one row per trip and 0.5 to 7% at
+    two.  No seed there.
+
+    The policy.  The kernel reads its row operands once (``row_streams``).
+    Loaded read-only and evict-first, their packets are the lines L2 gives
+    up first, ahead of what it held before.  The hint is an eviction
+    priority and keeps no line out of L2, but a kernel that runs next and
+    reads the same operands again read slower behind it (below).  The seed
+    names the policy only where what the kernel reads of the streams
+    exceeds L2 together (``_device_l2_bytes``), so that they cannot all stay
+    resident whatever the kernel hints, and only on streams the nest loads
+    in packets the read-only load takes: 16 and 32 bytes, of rows it loads
+    as packets at all (``_loads_packets``).  A weight the rows share and an
+    operand that feeds no reduction keep the plain load.
+
+    On B200 (148 SMs, 126.5 MiB of L2), two LayerNorm backward ports, each
+    kernel timed behind the port's kernels before it, as the port runs them:
+
+    * 512 splits of 32 rows of 768 columns, three fp32 and three bf16
+      streams, 216 MiB.  As the time over the best known config's, behind an
+      L2 flush and the sweep of its lines (``autotune_l2_flush_sweep``): the
+      layout as the rows' family seeds it 1.37, with the count 1.25, with
+      the policy 1.18, with both 1.01 (behind the flush alone 1.44, 1.29
+      with the count and 1.01 with both); one row per trip with both 1.24,
+      four 1.00 (in 156 registers).  ``HeuristicSearch`` at 10 timed configs
+      returned 1.51 of the full search's config without the seed and 1.00
+      with it.  The port's six kernels read 103.1 us in that search without
+      the seed and 88.1 to 88.8 us in four with it: this kernel 15.6 us
+      less, the kernel after next, which reads two of the streams again,
+      1.0 us more.
+    * 512 splits of 16 rows of 1024 columns, three bf16 streams and an fp32
+      one, 80 MiB.  The layout 1.11 behind flush and sweep and 1.53 behind
+      the flush alone, with the count 1.06 and 1.30, with both 0.99 and
+      1.11.  The kernel after next reads all four streams again, and behind
+      the policy it lost more than this one gained: in two 10-config
+      searches of the port with the policy on the seed this kernel read
+      18.8 and 18.9 us and that one 26.4 and 26.6 us, 45.2 and 45.5 us
+      together, against 23.6 and 19.2 us without the seed and 40.7 to 42.9
+      us together in twelve recorded searches without it.  With the count
+      alone, as the seed is here, two searches returned the seed with
+      their own evict-last move on it: 20.9 and 19.7 us, 40.5 and 40.6 us
+      together, and 48.2 us for the port's five kernels against 50.4.  As
+      the time over the full search's config this kernel went from 1.42 to
+      1.26 at 10 configs (1.11 to 1.05 behind flush and sweep) and from
+      1.06 to 1.00 at 100.
+
+    Where (``_grid``, ``_minimum``): the loop's rows divide by two and its
+    tile's sums feed only the carried values (``_CarryRowPlan.trips``), the
+    grid's extent is static and not empty, a searched
+    ``cute_min_blocks_per_mp`` is at least the grid's CTAs per SM, and that
+    many CTAs of the widest layout leave a thread ``REGISTERS`` registers.
+    The seed leads where it was timed (``lead_seed_configs``): on a grid of
+    at least a CTA per SM whose streams load 16- and 32-byte packets.  A
+    smaller grid, and a row with a stream of narrower packets or one loaded
+    element by element (a masked or gathered load, a part of a row, rows
+    that start off a packet, a dtype without one), get the seed without the
+    mark.  The count follows the SM count, so the binding of a kernel that
+    can take the seed is keyed on it (``register_facts``).  It is the count
+    of a flat launch, a CTA per split on ``ConfigSpec.num_sm`` SMs: a
+    launch of fewer CTAs (``autotune_force_persistent`` makes every config
+    persistent) or on more SMs (``persistent_reserved_sms`` leaves them out
+    of ``num_sm``) can be declared more CTAs per SM than it runs, within
+    the same registers.  Neither was timed.
+    """
+
+    name = "cute_lane_carry_one_wave"
+    backend = "cute"
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
+
+    ROWS_PER_TRIP = 2
+    # What the declared count has to leave a thread.  The larger of the two
+    # nests timed takes 128 registers (two rows of six operands) and the
+    # other kernel's count leaves it exactly 128 (it takes 92), so this is
+    # the one value that covers the first and admits the second.  It is not
+    # derived from a nest's operands: a row of more operands passes with a
+    # nest that needs more than the count leaves it, and one of fewer is kept
+    # out where its nest would fit.  Neither was timed.
+    REGISTERS = 128
+    STREAM_POLICY = "nc_l2_first"
+
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The SM count, for a carry row that takes the seed on some device
+        (``_grid``).  None with the heuristics disabled, which seed nothing."""
+        if env.settings.disable_autotuner_heuristics:
+            return frozenset()
+        plan = CuteLaneCarryRowHeuristic._plan(env, device_ir)
+        if plan is None or cls._grid(env, plan) is None:
+            return frozenset()
+        return cls.CACHE_SPECIALIZATION_FACTS
+
+    @classmethod
+    def _grid(cls, env: CompileEnvironment, plan: _CarryRowPlan) -> int | None:
+        """The grid's extent, one CTA per split, where the seed's conditions
+        that do not depend on the device hold: two rows per trip and a static
+        grid that is not empty.  None elsewhere."""
+        grid = _cute_static_block_extent(env, plan.grid_block_id)
+        if cls.ROWS_PER_TRIP not in plan.trips or grid is None or grid <= 0:
+            return None
+        return grid
+
+    @classmethod
+    def _minimum(
+        cls, env: CompileEnvironment, plan: _CarryRowPlan, grid: int
+    ) -> int | None:
+        """The ``cute_min_blocks_per_mp`` of the seed: the smallest searched
+        count that holds the ``grid`` CTAs on the SMs at once; None where
+        there is none or it leaves a thread too few registers."""
+        spec = env.config_spec
+        fragment = spec._flat_fields().get("cute_min_blocks_per_mp")
+        if spec.num_sm <= 0 or not isinstance(fragment, EnumFragment):
+            return None
+        needed = -(-grid // spec.num_sm)
+        counts = [
+            count
+            for count in fragment.choices
+            if type(count) is int and count >= needed
+        ]
+        threads, _vec = plan.layouts[0]
+        if not counts or launch_registers(threads, min(counts)) < cls.REGISTERS:
+            return None
+        return min(counts)
+
+    @classmethod
+    def _streams(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        plan: _CarryRowPlan,
+        seed: Config,
+        rows: int,
+    ) -> list[_RowStream] | None:
+        """The row operands ``seed`` reads once (``row_streams``), each with
+        the packets a thread of the seed's vector loads its rows in
+        (``_loads_packets``, of every load of it) and the bytes the kernel
+        reads of it: what each of its loads reads of a row
+        (``_RowLoad.elements``) for the ``rows`` of the grid's splits
+        together, and no more than the operand holds.  So an operand of
+        more splits than the grid has counts the splits read, one of two
+        planes that the kernel loads both of counts both, and one of an
+        element per row counts that element.  The count is of what the
+        loads address: a masked load counts its rows whatever its mask
+        leaves of them, and two loads count twice what they share, short of
+        the operand's size (two loads of an operand's every row count them
+        once; two windows that overlap in a wider operand, twice).  None
+        for a seed the space does not hold (one of its knobs is pinned)."""
+        spec = env.config_spec
+        try:
+            normalized = spec.normalized_config(seed)
+        except InvalidConfig:
+            return None
+        facts = device_ir.config_memory_op_facts(normalized)
+        itemsizes = {
+            fact.tensor_name: fact.dtype.itemsize
+            for fact in facts
+            if fact.kind == "load" and fact.dtype is not None
+        }
+        sizes = _stream_bytes(facts)
+        slots = row_streams(spec, facts)
+        _threads, vec = plan.layouts[0]
+        grid = {plan.grid_block_id, plan.loop_block_id}
+        host_function = device_ir.host_function
+        assert host_function is not None
+        streams: list[_RowStream] = []
+        # The base proof reads the tensors' provenance from the host
+        # function, which the seed hooks do not have current.
+        with host_function:
+            loads = _stream_loads(env, device_ir, grid, slots)
+            for name, stream_slots in slots.items():
+                itemsize = itemsizes.get(name, 0)
+                nbytes = sizes.get(name, 0)
+                elements = [load.elements for load in loads[name]]
+                read = sum(count for count in elements if count is not None)
+                # A load without a count reads what the operand holds.
+                if None not in elements:
+                    nbytes = min(nbytes, rows * read * itemsize)
+                packets = all(
+                    _loads_packets(env, load, vec, plan.size) for load in loads[name]
+                )
+                streams.append(
+                    _RowStream(stream_slots, vec * itemsize if packets else 0, nbytes)
+                )
+        return streams
+
+    @classmethod
+    def _readonly(cls, stream: _RowStream) -> bool:
+        """Whether the nest loads ``stream`` in packets the read-only load
+        takes."""
+        policy = CachePolicy.tunable(cls.STREAM_POLICY)
+        return policy.vector_helper(stream.packet_bytes) is not None
+
+    @classmethod
+    def _stream_policies(
+        cls, env: CompileEnvironment, streams: list[_RowStream]
+    ) -> list[str] | None:
+        """``STREAM_POLICY`` on the load slots of the ``streams`` whose
+        packets the read-only load takes, "" on the others; None where the
+        target has no read-only packet load, what the kernel reads of the
+        streams together fits in L2 or none of them takes the load."""
+        spec = env.config_spec
+        if (
+            not spec.supports_config_key("load_eviction_policies")
+            or cls.STREAM_POLICY not in spec.search_surface.eviction_policies()
+            or not readonly_packet_load_supported(
+                spec.target_device_capability, torch.version.cuda
+            )
+            or sum(stream.nbytes for stream in streams) <= _device_l2_bytes(env)
+        ):
+            return None
+        policies = [""] * spec.load_eviction_policies.length
+        slots = [
+            slot for stream in streams if cls._readonly(stream) for slot in stream.slots
+        ]
+        if not slots or not all(0 <= slot < len(policies) for slot in slots):
+            return None
+        for slot in slots:
+            policies[slot] = cls.STREAM_POLICY
+        return policies
+
+    @classmethod
+    def planted(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[Config, bool] | None:
+        """The seed and whether it is the compiler's pick (a lead seed: one a
+        search times right after the promoted default); None where the
+        seed's conditions fail."""
+        plan = CuteLaneCarryRowHeuristic._plan(env, device_ir)
+        grid = None if plan is None else cls._grid(env, plan)
+        if plan is None or grid is None:
+            return None
+        minimum = cls._minimum(env, plan, grid)
+        if minimum is None:
+            return None
+        threads, vec = plan.layouts[0]
+        seed = CuteLaneCarryRowHeuristic._seed(
+            env, plan, cls.ROWS_PER_TRIP, threads, vec
+        )
+        seed["cute_min_blocks_per_mp"] = minimum
+        rows = _cute_static_block_extent(env, plan.loop_block_id)
+        # Two rows per trip divide a static extent (``_plan``).
+        assert rows is not None
+        streams = cls._streams(env, device_ir, plan, Config(**seed), grid * rows)
+        if streams is None:
+            return None
+        policies = cls._stream_policies(env, streams)
+        if policies is not None:
+            seed["load_eviction_policies"] = policies
+        timed = (
+            grid >= env.config_spec.num_sm
+            and bool(streams)
+            and all(cls._readonly(stream) for stream in streams)
+        )
+        return Config(**seed), timed
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return cls.planted(env, device_ir) is not None
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        planted = cls.planted(env, device_ir)
+        return None if planted is None else planted[0]
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        planted = cls.planted(env, device_ir)
+        return [] if planted is None else [planted[0]]
+
+    @classmethod
+    def lead_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """The seeds of ``get_seed_configs`` a search times right after the
+        promoted default: the seed where it was timed, on a grid of at least
+        a CTA per SM whose row streams all load 16- or 32-byte packets."""
+        planted = cls.planted(env, device_ir)
+        return [planted[0]] if planted is not None and planted[1] else []

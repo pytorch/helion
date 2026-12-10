@@ -33,6 +33,16 @@ Now:
   (``lane_packets._cute_register_reduction_unroll_vec_store``): last for
   row-major rows, first for the rows of a column-major view, in the middle
   ahead of a unit dim.
+* A packet store reaches memory after its lanes, so the roll keeps it only
+  while its lane body leaves the stored tensor alone afterwards.  One that a
+  later statement of the body accesses again (a masked overwrite, a reload)
+  returns to one store per element once the body is complete
+  (``CuteLoopedReductionEmitter.finish_lane_loop_body``).  A store under a
+  branch of the lane body is never a packet: its flush would leave the
+  branch.  A roll that accesses what may be the stored elements ahead of
+  the store, at another address than the store's, is left as it was.  A
+  load or a store through a stack tensor's pointer may reach any tensor,
+  for a tile lane's packet stores as for a roll's.
 """
 
 from __future__ import annotations
@@ -51,11 +61,15 @@ import torch
 
 import helion
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.cute.emitters.lane_packets import CuteTileVecStoreSite
 from helion._compiler.cute.fuse_two_pass_loads import fuse_two_pass_loads
 from helion._compiler.cute.memory_ops import cute_known_multiple
+from helion._compiler.cute.memory_ops import demote_reordered_tile_vec_stores
 from helion._compiler.cute.pipeline_inner_loads import pipeline_inner_loads
 from helion._compiler.cute.reduction_emitter import CuteLoopedReductionEmitter
+from helion._compiler.device_function import TensorArg
 from helion._compiler.host_function import HostFunction
+from helion._compiler.lane_loop_context import LaneLoopContext
 from helion._compiler.reduction_strategy import LoopedReductionStrategy
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -214,6 +228,142 @@ def _row_sums_and_copy_ahead_of_a_unit_dim(
     return out
 
 
+def _row_sums_and_abs_copy(x: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """Row sums that copy every row and then overwrite its negative elements
+    with their negation: ``dst`` ends as ``abs(x)``."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        x_tile = x[tile_m, :].to(torch.float32)
+        dst[tile_m, :] = x_tile.to(dst.dtype)
+        hl.store(
+            dst,
+            [tile_m, slice(None)],
+            (-x_tile).to(dst.dtype),
+            extra_mask=x_tile < 0,
+        )
+        out[tile_m] = torch.sum(x_tile, dim=-1)
+    return out
+
+
+def _row_sums_and_abs_in_place(x: torch.Tensor) -> torch.Tensor:
+    """``_row_sums_and_abs_copy`` with ``x`` as its own destination."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        x_tile = x[tile_m, :].to(torch.float32)
+        x[tile_m, :] = x_tile.to(x.dtype)
+        hl.store(
+            x,
+            [tile_m, slice(None)],
+            (-x_tile).to(x.dtype),
+            extra_mask=x_tile < 0,
+        )
+        out[tile_m] = torch.sum(x_tile, dim=-1)
+    return out
+
+
+def _row_sums_and_abs_copy_through_a_pointer(
+    template: torch.Tensor, pointers: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """``_row_sums_and_abs_copy`` of the rows that ``pointers[0]`` points at,
+    which are laid out like ``template``."""
+    m, n = dst.size()
+    out = torch.empty([m], dtype=torch.float32, device=dst.device)
+    for tile_m in hl.tile(m):
+        x_tile = hl.stacktensor_like(template, pointers[0])[tile_m, :].to(torch.float32)
+        dst[tile_m, :] = x_tile.to(dst.dtype)
+        hl.store(
+            dst,
+            [tile_m, slice(None)],
+            (-x_tile).to(dst.dtype),
+            extra_mask=x_tile < 0,
+        )
+        out[tile_m] = torch.sum(x_tile, dim=-1)
+    return out
+
+
+def _row_sums_of_the_copy_behind_a_pointer(
+    x: torch.Tensor, template: torch.Tensor, pointers: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """Row sums read back, through ``pointers[0]``, from the rows it points
+    at, which are laid out like ``template``, after a copy of every row into
+    ``dst``.  The pointer is loaded ahead of the copy; loaded behind it, the
+    load would end the copy's sweep."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        rows = hl.stacktensor_like(template, pointers[0])
+        dst[tile_m, :] = x[tile_m, :]
+        out[tile_m] = torch.sum(rows[tile_m, :].to(torch.float32), dim=-1)
+    return out
+
+
+def _row_sums_and_a_negated_copy_through_a_pointer(
+    x: torch.Tensor, template: torch.Tensor, pointers: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """Row sums that copy every row into ``dst`` and then store its negation
+    through ``pointers[0]``, into rows laid out like ``template``."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        rows = hl.stacktensor_like(template, pointers[0])
+        x_tile = x[tile_m, :]
+        dst[tile_m, :] = x_tile
+        rows[tile_m, :] = -x_tile
+        out[tile_m] = torch.sum(x_tile.to(torch.float32), dim=-1)
+    return out
+
+
+def _copies_and_a_negated_copy_through_a_pointer(
+    x: torch.Tensor, template: torch.Tensor, pointers: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """A tile loop, with no reduction, that copies ``x`` into ``dst`` and
+    into its result, and between the two stores its negation through
+    ``pointers[0]``, into rows laid out like ``template``."""
+    rows, columns = x.shape
+    out = torch.empty_like(x)
+    for row, col in hl.tile([rows, columns], block_size=[1, None]):
+        stored = hl.stacktensor_like(template, pointers[0])
+        value = x[row.begin, col]
+        dst[row.begin, col] = value
+        stored[row.begin, col] = -value
+        out[row.begin, col] = value
+    return out
+
+
+def _tile_lane_config() -> helion.Config:
+    """Rows of 1024 columns on 128 threads: one lane of 8-wide packets each."""
+    return helion.Config(
+        block_sizes=[1024],
+        num_threads=[128],
+        cute_vector_widths=[1, 8],
+        cute_lane_layouts=["blocked", "blocked"],
+    )
+
+
+def _row_sums_of_the_stored_copy(x: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """Row sums read back from the copy of every row stored just before."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        dst[tile_m, :] = x[tile_m, :]
+        out[tile_m] = torch.sum(dst[tile_m, :].to(torch.float32), dim=-1)
+    return out
+
+
+def _row_sums_and_first_tile_copy(x: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """Row sums that copy the rows of the first tile only."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        x_tile = x[tile_m, :].to(torch.float32)
+        if tile_m.id == 0:
+            dst[tile_m, :] = x_tile.to(dst.dtype)
+        out[tile_m] = torch.sum(x_tile, dim=-1)
+    return out
+
+
 def _dynamic_kernel(
     fn: Callable[..., Any], *, static_shapes: bool = False
 ) -> helion.Kernel:
@@ -325,6 +475,31 @@ def _element_loop_bodies(code: str) -> list[str]:
 
 def _vector_loads(code: str) -> list[str]:
     return [line for line in code.splitlines() if VEC_LOAD in line]
+
+
+def _accesses(code: str, *tensors: str) -> list[str]:
+    """The kernel's accesses of ``tensors``, its accesses through a stack
+    tensor's device pointer and its barriers in the order the kernel has
+    them: each a packet or a per-element load or store."""
+    found: list[str] = []
+    for line in ast.unparse(_kernel_def(code)).splitlines():
+        if line.strip() == "cute.arch.sync_threads()":
+            found.append("barrier")
+        if "(cute.make_ptr(" in line and ".store(" in line:
+            found.append("pointer store")
+        elif "(cute.make_ptr(" in line and ".load()" in line:
+            found.append("pointer load")
+        for tensor in tensors:
+            pointer = f"{tensor}.iterator"
+            if f"_cute_store_u16_vec({pointer}" in line:
+                found.append(f"{tensor} packet store")
+            elif f"{VEC_LOAD}{pointer}" in line:
+                found.append(f"{tensor} packet load")
+            elif pointer in line and ".store(" in line:
+                found.append(f"{tensor} store")
+            elif pointer in line and ".load()" in line:
+                found.append(f"{tensor} load")
+    return found
 
 
 def _trace_time_branches(code: str) -> list[tuple[str, str, str]]:
@@ -736,6 +911,435 @@ def test_packet_store_takes_the_lane_base_at_the_reduction_coordinate(
     assert "for reduction_vec_lane_1 in cutlass.range_constexpr(16):" in code
     assert [line.strip() for line in code.splitlines() if "dst.iterator" in line] == [
         f"_cute_store_u16_vec({pointer}, _reduction_store_vals_0)"
+    ]
+
+
+@pytest.mark.parametrize("static_shapes", [False, True])
+def test_a_packet_store_the_lane_body_accesses_again_stays_per_element(
+    static_shapes: bool,
+) -> None:
+    # A packet store collects its lanes' values and reaches memory after the
+    # V-loop, behind every other statement of the lanes.  A masked store of
+    # the same rows that follows it in the body would run first and be
+    # overwritten, and a reload would read the rows as they were: both used
+    # to happen.  The roll decides once its body is complete, and such a
+    # store goes back to one store per element, in its place.
+    x = torch.empty((32, 64), dtype=torch.bfloat16)
+    for fn, accesses in (
+        (_row_sums_and_abs_copy, ["x packet load", "dst store", "dst store"]),
+        (
+            _row_sums_of_the_stored_copy,
+            ["x packet load", "dst store", "barrier", "dst load"],
+        ),
+    ):
+        bound, _arguments = _bind(
+            _dynamic_kernel(fn, static_shapes=static_shapes), (x, torch.empty_like(x))
+        )
+        code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+        assert _accesses(code, "x", "dst") == accesses, fn.__name__
+        assert "_reduction_store_vals_0" not in code
+
+
+@pytest.mark.parametrize("static_shapes", [False, True])
+def test_a_restored_packet_store_takes_its_tail_chunk_back(static_shapes: bool) -> None:
+    # 70 of 80 columns: the chunk that straddles the extent is stored one
+    # element at a time by a statement of its own, behind the packet's
+    # append, and the flush takes the whole chunks.  The store that returns
+    # to its per-element form covers every chunk, so that statement goes
+    # with the flush: one copy and one masked overwrite per element.
+    for fn, accesses, tail in (
+        (_row_sums_and_abs_copy, ["dst store", "dst store"], False),
+        (_row_sums_and_copy, ["dst store", "dst packet store"], True),
+    ):
+        arguments = (_padded_rows(32, 70, 80), _padded_rows(32, 70, 80))
+        bound, _arguments = _bind(
+            _dynamic_kernel(fn, static_shapes=static_shapes), arguments
+        )
+        code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+        assert "reduction_chunk_full_1 = reduction_lane_base_1 + 15 < " in code
+        assert _accesses(code, "dst") == accesses, fn.__name__
+        assert ("if not reduction_chunk_full_1 and" in code) is tail
+
+
+@pytest.mark.parametrize("static_shapes", [False, True])
+def test_a_store_under_a_branch_of_the_lane_body_stays_per_element(
+    static_shapes: bool,
+) -> None:
+    # The roll takes the ``if`` into its sweep, so the store is lowered into
+    # the branch, inside the V-loop.  As a packet its append ran in the
+    # branch and its flush after the V-loop, outside the branch, for every
+    # tile.  A store that is not a statement of the V-loop body itself keeps
+    # its per-element form, where the branch guards it.
+    x = torch.empty((32, 64), dtype=torch.bfloat16)
+    bound, _arguments = _bind(
+        _dynamic_kernel(_row_sums_and_first_tile_copy, static_shapes=static_shapes),
+        (x, torch.empty_like(x)),
+    )
+    code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+    assert _accesses(code, "x", "dst") == ["x packet load", "dst store"]
+    # The statement of a V-loop that holds the store is the program's ``if``
+    # (under dynamic shapes the bounds mask guards the store inside it).
+    (branch,) = [
+        stmt
+        for node in ast.walk(_kernel_def(code))
+        if isinstance(node, ast.For) and "range_constexpr" in ast.unparse(node.iter)
+        for stmt in node.body
+        if "dst.iterator" in ast.unparse(stmt)
+    ]
+    assert isinstance(branch, ast.If) and "mask" not in ast.unparse(branch.test)
+
+
+def test_a_roll_restores_no_store_it_accesses_ahead_at_another_address() -> None:
+    # A restored store also runs ahead of the statements that precede it in
+    # the lane body, in the next elements, where its flush ran behind them
+    # for the 16 lanes it gathers.  That changes nothing while those
+    # statements leave the stored elements alone, and nothing proves it of a
+    # tensor that may share them, accessed at another address than the
+    # store's, or of a pointer: such a roll renders as it did.
+    #
+    # ``x`` one element ahead of ``dst`` in one buffer: ``x`` is 30 bytes
+    # into its rows, so it loads per element, and each load would read what
+    # the element before it stored.  The packet and its flush stay.
+    buffer = torch.empty((32, 80), dtype=torch.bfloat16)
+    x, dst = buffer[:, 15:79], buffer[:, 16:80]
+    bound, _arguments = _bind(
+        _dynamic_kernel(_row_sums_and_abs_copy, static_shapes=True), (x, dst)
+    )
+    code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+    assert _accesses(code, "x", "dst") == ["x load", "dst store", "dst packet store"]
+    # The same rows read through a stack tensor's pointer, which names no
+    # tensor the store could be proven disjoint from (a pointer may reach
+    # any tensor, so its load takes a barrier).  The template that gives the
+    # rows their layout is an allocation of its own, so the kernel names
+    # nothing that shares the buffer but ``dst``.
+    template = torch.empty_like(buffer)[:, 15:79]
+    pointers = torch.tensor([x.data_ptr()], dtype=torch.uint64)
+    bound, _arguments = _bind(
+        _dynamic_kernel(_row_sums_and_abs_copy_through_a_pointer, static_shapes=True),
+        (template, pointers, dst),
+    )
+    code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+    assert _accesses(code, "dst", "template") == [
+        "barrier",
+        "pointer load",
+        "dst store",
+        "dst packet store",
+    ]
+    # In place, in 70 of 80 columns: the per-element load of the chunk that
+    # straddles the extent is at the address of the store, the element its
+    # own lane stores.  The store is restored.
+    bound, _arguments = _bind(
+        _dynamic_kernel(_row_sums_and_abs_in_place, static_shapes=True),
+        (_padded_rows(32, 70, 80),),
+    )
+    code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+    assert _accesses(code, "x") == ["x packet load", "x load", "x store", "x store"]
+
+
+def _restored_stores(
+    ahead: str,
+    earlier: str | None,
+    *,
+    elementwise: bool,
+    behind: str = "again = (dst.iterator + row + rindex).load()",
+) -> list[str]:
+    """The tensors whose collected stores a lane body gives back, last store
+    first: a store of ``dst`` behind the statement ``ahead`` and, with
+    ``earlier``, behind a collected store of that tensor, and in front of
+    the statement ``behind``, a reload of ``dst`` unless given.  ``x`` is
+    proven disjoint from the other tensors; ``dst`` and ``view`` are not
+    from each other; ``p`` is a pointer and no tensor."""
+
+    def site(tensor: str, values: str) -> CuteTileVecStoreSite:
+        append, scalar, init, flush = ast.parse(
+            f"{values}.append(value)\n"
+            f"({tensor}.iterator + row + rindex).store(value)\n"
+            f"{values} = []\n"
+            f"_cute_store_u16_vec({tensor}.iterator + row + lane_base, {values})"
+        ).body
+        return CuteTileVecStoreSite(values, tensor, append, scalar, init, flush)
+
+    sites = [site(earlier, "first")] if earlier is not None else []
+    sites.append(site("dst", "vals"))
+    body = [
+        *ast.parse(ahead).body,
+        *(stored.body_stmt for stored in sites),
+        *ast.parse(behind).body,
+    ]
+    context = LaneLoopContext(block_id=1)
+    context.lane_body = [
+        *(stored.init_stmt for stored in sites),
+        *(stored.flush_stmt for stored in sites),
+    ]
+    context.vec_stores.extend(sites)
+    function = SimpleNamespace(
+        arguments=[
+            TensorArg(name, torch.empty(1), None) for name in ("x", "dst", "view")
+        ],
+        proven_disjoint_tensor_pairs=lambda: {
+            frozenset(("x", "dst")),
+            frozenset(("x", "view")),
+        },
+    )
+    demoted = demote_reordered_tile_vec_stores(
+        context, cast("Any", function), body, elementwise=elementwise
+    )
+    return [stored.tensor_name for stored in demoted]
+
+
+_DEVICE_POINTER = (
+    "cute.make_ptr(cutlass.BFloat16, cutlass.Int64(entry), cute.AddressSpace.gmem)"
+)
+# As the atomics spell the address of an element of ``x``.
+_ATOMIC_OF_X = (
+    "cute.arch.atomic_add((x.iterator + cute.crd2idx((row, rindex), x.layout))"
+    ".llvm_ptr, val=value, sem=sem)"
+)
+# A guarded packet load: both arms of its pointer are built on ``x``.
+_GUARDED_PACKET_OF_X = (
+    "again = cute.arch.load((x.iterator + row + lane_base if inside else x.iterator), "
+    "ir.VectorType.get([16], cutlass.Uint16.mlir_type))"
+)
+
+
+# One case per kind of access the rule tells apart: which tensor an address
+# is built on, whether it is the address of the lane's own element, an
+# address that is no tensor argument's in each form of access, and an
+# earlier collected store.
+@pytest.mark.parametrize(
+    ("ahead", "earlier", "restored"),
+    [
+        pytest.param(
+            "v = (x.iterator + row + rindex).load()",
+            None,
+            ["dst"],
+            id="a_tensor_proven_disjoint",
+        ),
+        # As an in-place update reads it.
+        pytest.param(
+            "v = (dst.iterator + row + rindex).load()",
+            None,
+            ["dst"],
+            id="the_element_the_lane_stores",
+        ),
+        pytest.param(
+            "v = (dst.iterator + row + gathered).load()",
+            None,
+            [],
+            id="another_element_of_the_stored_tensor",
+        ),
+        # The store's address is only a part of this one.
+        pytest.param(
+            "v = (dst.iterator + row + rindex - 1).load()",
+            None,
+            [],
+            id="the_element_before_the_one_the_lane_stores",
+        ),
+        pytest.param(
+            "v = (view.iterator + row + rindex).load()",
+            None,
+            [],
+            id="a_tensor_that_may_share_the_elements",
+        ),
+        # A stack tensor's element: ``x`` holds the pointers.
+        pytest.param(
+            f"entry = (x.iterator + row).load()\nv = ({_DEVICE_POINTER} + rindex).load()",
+            None,
+            [],
+            id="a_device_pointer",
+        ),
+        # The base of the address decides, not what its offset loads from.
+        pytest.param(
+            "v = (p + cutlass.Int32((x.iterator + rindex).load())).load()",
+            None,
+            [],
+            id="a_pointer_offset_by_an_element_of_a_disjoint_tensor",
+        ),
+        pytest.param(
+            "cute.arch.store(p + rindex, value)",
+            None,
+            [],
+            id="a_store_through_a_pointer",
+        ),
+        pytest.param(
+            "cute.arch.atomic_add((p + rindex).llvm_ptr, val=value, sem=sem)",
+            None,
+            [],
+            id="an_atomic_through_a_pointer",
+        ),
+        pytest.param(
+            "_cute_store_u16_vec(p + lane_base, values)",
+            None,
+            [],
+            id="a_packet_store_through_a_pointer",
+        ),
+        pytest.param(
+            f"cute.arch.store(x.iterator + row + rindex, value)\n{_ATOMIC_OF_X}",
+            None,
+            ["dst"],
+            id="a_store_and_an_atomic_of_a_tensor_proven_disjoint",
+        ),
+        # Both stores come back.
+        pytest.param(
+            "pass", "dst", ["dst", "dst"], id="an_earlier_store_of_the_elements"
+        ),
+        pytest.param(
+            "pass", "view", [], id="an_earlier_store_that_may_share_the_elements"
+        ),
+    ],
+)
+def test_what_a_roll_accesses_ahead_of_a_store_decides_its_restoration(
+    ahead: str, earlier: str | None, restored: list[str]
+) -> None:
+    assert _restored_stores(ahead, earlier, elementwise=True) == restored
+    # A tile lane's sites all come back: its nest is ordered afterwards.
+    assert _restored_stores(ahead, earlier, elementwise=False) == (
+        ["dst"] if earlier is None else ["dst", earlier]
+    )
+
+
+@pytest.mark.parametrize("elementwise", [False, True])
+@pytest.mark.parametrize(
+    ("behind", "restored"),
+    [
+        ("again = (x.iterator + row + rindex).load()", []),
+        (_ATOMIC_OF_X, []),
+        (_GUARDED_PACKET_OF_X, []),
+        (f"again = ({_DEVICE_POINTER} + rindex).load()", ["dst"]),
+        (f"({_DEVICE_POINTER} + rindex).store(value)", ["dst"]),
+        ("again = (p + cutlass.Int32((x.iterator + rindex).load())).load()", ["dst"]),
+        ("cute.arch.atomic_add((p + rindex).llvm_ptr, val=value, sem=sem)", ["dst"]),
+    ],
+    ids=[
+        "a_tensor_proven_disjoint",
+        "an_atomic_of_a_tensor_proven_disjoint",
+        "a_guarded_packet_of_a_tensor_proven_disjoint",
+        "a_load_through_a_device_pointer",
+        "a_store_through_a_device_pointer",
+        "a_pointer_offset_by_an_element_of_a_disjoint_tensor",
+        "an_atomic_through_a_pointer",
+    ],
+)
+def test_an_access_through_a_pointer_behind_a_store_restores_it(
+    behind: str, restored: list[str], elementwise: bool
+) -> None:
+    # A load or a store whose address is not built on a tensor argument may
+    # reach the stored elements, and names no tensor that says so: behind a
+    # collected store it would run ahead of the flush.  The rule is the tile
+    # lanes' as well as the roll's.
+    assert (
+        _restored_stores(
+            "v = (x.iterator + row + rindex).load()",
+            None,
+            elementwise=elementwise,
+            behind=behind,
+        )
+        == restored
+    )
+
+
+@pytest.mark.parametrize(
+    ("ahead", "restored"),
+    [
+        ("v = (x.iterator + row + rindex).load()", ["dst"]),
+        ("v = (dst.iterator + row + rindex).load()", ["dst"]),
+        ("v = (view.iterator + row + rindex).load()", []),
+        (f"({_DEVICE_POINTER} + rindex).store(value)", []),
+    ],
+    ids=[
+        "a_tensor_proven_disjoint",
+        "the_element_the_lane_stores",
+        "a_tensor_that_may_share_the_elements",
+        "a_device_pointer",
+    ],
+)
+def test_a_pointer_alone_restores_a_tile_lane_store_nothing_reaches_ahead(
+    ahead: str, restored: list[str]
+) -> None:
+    # A tile lane restores a store that a later statement names whatever
+    # precedes it, as it always did.  Where a pointer is all that follows,
+    # the store is restored only while the statements ahead of it leave the
+    # stored elements alone: restored, it runs ahead of them in the lane's
+    # next elements, and a view shifted against the stored one would read
+    # there what the element before it stored.
+    pointer = f"({_DEVICE_POINTER} + rindex).store(value)"
+    assert _restored_stores(ahead, None, elementwise=False, behind=pointer) == restored
+    assert _restored_stores(ahead, None, elementwise=False) == ["dst"]
+
+
+def test_a_packet_store_behind_which_a_pointer_is_accessed_stays_per_element() -> None:
+    # A stack tensor's rows are behind a device pointer, here the pointer of
+    # the rows the lane body has just stored.  A load or a store through it
+    # names no tensor argument, so nothing counted it as an access of the
+    # stored tensor and the packet's flush ran behind it: the reload read
+    # the rows from before the copy, and the copy overwrote the store that
+    # follows it.  Either returns the packet store to its per-element form.
+    x = torch.empty((32, 64), dtype=torch.bfloat16)
+    dst = torch.empty_like(x)
+    pointers = torch.tensor([dst.data_ptr()], dtype=torch.uint64)
+    for fn, accesses in (
+        (
+            _row_sums_of_the_copy_behind_a_pointer,
+            ["x packet load", "dst store", "barrier", "pointer load"],
+        ),
+        # A store through a pointer may reach ``x`` too, so ``x`` loads per
+        # element, behind a barrier.
+        (
+            _row_sums_and_a_negated_copy_through_a_pointer,
+            ["barrier", "x load", "dst store", "pointer store"],
+        ),
+    ):
+        bound, _arguments = _bind(
+            _dynamic_kernel(fn, static_shapes=True),
+            (x, torch.empty_like(x), pointers, dst),
+        )
+        code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+        assert _accesses(code, "x", "dst") == accesses, fn.__name__
+        assert "_reduction_store_vals_0" not in code
+
+
+def test_a_tile_lane_store_behind_which_a_pointer_is_accessed_stays_per_element() -> (
+    None
+):
+    # The rule is the tile lanes' too.  The store through the pointer names
+    # no tensor argument, so the packet of ``dst`` used to flush after the
+    # V-loop and overwrite it.  It returns the stores ahead of it to their
+    # lanes; the store of ``out`` behind it keeps its packet.
+    x = torch.empty((2, 1024), dtype=torch.bfloat16)
+    dst = torch.empty_like(x)
+    pointers = torch.tensor([dst.data_ptr()], dtype=torch.uint64)
+    bound, _arguments = _bind(
+        _dynamic_kernel(
+            _copies_and_a_negated_copy_through_a_pointer, static_shapes=True
+        ),
+        (x, torch.empty_like(x), pointers, dst),
+    )
+    code = bound.to_code(_tile_lane_config())
+    assert _accesses(code, "x", "dst", "out") == [
+        "x packet load",
+        "dst store",
+        "pointer store",
+        "out packet store",
+    ]
+    # ``x`` one element behind ``dst`` in one buffer, 14 bytes into its rows:
+    # it loads per element, and behind a restored store each load would
+    # read what the element before it stored.  The packet stays, as it was.
+    buffer = torch.empty((2, 1040), dtype=torch.bfloat16)
+    x, dst = buffer[:, 7:1031], buffer[:, 8:1032]
+    other = torch.empty((2, 1024), dtype=torch.bfloat16)
+    pointers = torch.tensor([other.data_ptr()], dtype=torch.uint64)
+    bound, _arguments = _bind(
+        _dynamic_kernel(
+            _copies_and_a_negated_copy_through_a_pointer, static_shapes=True
+        ),
+        (x, torch.empty_like(other), pointers, dst),
+    )
+    code = bound.to_code(_tile_lane_config())
+    assert _accesses(code, "x", "dst", "out") == [
+        "x load",
+        "pointer store",
+        "dst packet store",
+        "out packet store",
     ]
 
 
@@ -1599,6 +2203,132 @@ class TestCuteDynamicVectorReduction(TestCase):
             self.assertEqual(
                 torch.isnan(buffer).sum().item(), buffer.numel() - source.numel()
             )
+
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    def test_accesses_behind_a_packet_store_see_what_it_stored(self) -> None:
+        # Two lane bodies that access a tensor again after a store that
+        # could go as packets, and one that stores under a branch, each with
+        # the result the statements give in their order.  13 rows in tiles
+        # of 4 leave one row in the last tile.
+        #
+        # - A masked overwrite of the stored rows, in 70 of 72 columns, so
+        #   the last chunk of every row is stored per element: the view
+        #   holds ``abs(x)`` and the padding stays NaN.  The flush used to
+        #   write the negative values back.
+        # - A reload of the stored rows: their sums.  It used to read the
+        #   destination from before the store, NaN here.
+        # - A copy of the first tile's rows only: the other rows keep their
+        #   zeros.  The flush used to run outside the branch.
+        x = torch.randn(13, 64, device=DEVICE, dtype=torch.bfloat16)
+        wide = torch.randn(13, 72, device=DEVICE, dtype=x.dtype)[:, :70]
+        padded = torch.full((13, 72), float("nan"), device=DEVICE, dtype=x.dtype)
+        copy = torch.full_like(x, float("nan"))
+        first_tile = torch.zeros_like(x)
+        first_tile[:4] = x[:4]
+        for fn, source, dst, accesses, sums, stored in (
+            (
+                _row_sums_and_abs_copy,
+                wide,
+                padded[:, :70],
+                ["dst store", "dst store"],
+                wide.float().sum(dim=-1),
+                wide.abs(),
+            ),
+            (
+                _row_sums_of_the_stored_copy,
+                x,
+                copy,
+                ["dst store", "barrier", "dst load"],
+                x.float().sum(dim=-1),
+                x,
+            ),
+            (
+                _row_sums_and_first_tile_copy,
+                x,
+                torch.zeros_like(x),
+                ["dst store"],
+                x.float().sum(dim=-1),
+                first_tile,
+            ),
+        ):
+            bound = _kernel(fn, static_shapes=True).bind((source, dst))
+            config = _rolled_config(bound, rows=4, threads=2, vec=8, chunk=32)
+            bound.set_config(config)
+            code = bound.to_code(config)
+            self.assertIn("ir.VectorType.get([8], cutlass.Uint16.mlir_type)", code)
+            self.assertEqual(_accesses(code, "dst"), accesses, fn.__name__)
+            torch.testing.assert_close(
+                bound(source, dst), sums, atol=1e-4, rtol=1e-4, msg=fn.__name__
+            )
+            self.assertTrue(torch.equal(dst, stored), fn.__name__)
+        self.assertEqual(torch.isnan(padded).sum().item(), 13 * 2)
+
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    def test_accesses_through_a_pointer_behind_a_packet_store_see_what_it_stored(
+        self,
+    ) -> None:
+        # The rows a lane body has just stored, accessed again through a
+        # stack tensor's pointer to them.
+        #
+        # - A reload: the sums of the copy.  It used to read the destination
+        #   from before the store, NaN here.
+        # - A store of the negated rows: the destination holds them.  The
+        #   flush of the copy used to overwrite them.
+        x = torch.randn(13, 64, device=DEVICE, dtype=torch.bfloat16)
+        for fn, accesses, stored in (
+            (
+                _row_sums_of_the_copy_behind_a_pointer,
+                ["dst store", "barrier", "pointer load"],
+                x,
+            ),
+            (
+                _row_sums_and_a_negated_copy_through_a_pointer,
+                ["barrier", "dst store", "pointer store"],
+                -x,
+            ),
+        ):
+            dst = torch.full_like(x, float("nan"))
+            pointers = torch.tensor([dst.data_ptr()], dtype=torch.uint64, device=DEVICE)
+            arguments = (x, torch.empty_like(x), pointers, dst)
+            bound = _kernel(fn, static_shapes=True).bind(arguments)
+            config = _rolled_config(bound, rows=4, threads=2, vec=8, chunk=32)
+            bound.set_config(config)
+            self.assertEqual(
+                _accesses(bound.to_code(config), "dst"), accesses, fn.__name__
+            )
+            torch.testing.assert_close(
+                bound(*arguments),
+                x.float().sum(dim=-1),
+                atol=1e-4,
+                rtol=1e-4,
+                msg=fn.__name__,
+            )
+            self.assertTrue(torch.equal(dst, stored), fn.__name__)
+
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    def test_a_store_through_a_pointer_behind_a_tile_lane_packet_store_stays(
+        self,
+    ) -> None:
+        # A tile lane's packet store of ``dst`` and then a store of the
+        # negated rows through a pointer to them: ``dst`` holds the negated
+        # rows.  The packet's flush used to overwrite them.
+        x = torch.randn(2, 1024, device=DEVICE, dtype=torch.bfloat16)
+        dst = torch.full_like(x, float("nan"))
+        pointers = torch.tensor([dst.data_ptr()], dtype=torch.uint64, device=DEVICE)
+        arguments = (x, torch.empty_like(x), pointers, dst)
+        bound = _kernel(
+            _copies_and_a_negated_copy_through_a_pointer, static_shapes=True
+        ).bind(arguments)
+        config = _tile_lane_config()
+        bound.set_config(config)
+        self.assertEqual(
+            _accesses(bound.to_code(config), "dst"), ["dst store", "pointer store"]
+        )
+        self.assertTrue(torch.equal(bound(*arguments), x))
+        self.assertTrue(torch.equal(dst, -x))
 
     @pytest.mark.cuda
     @skipIfNotCUDA()

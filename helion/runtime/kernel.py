@@ -1188,9 +1188,20 @@ class _CompilerSeedSpecializationExtractor:
             # keeps the specialization cache coherent.
             return self.fact, 0
         if self.fact == "device_num_sm":
-            return self.fact, get_num_sm(device)
-        assert self.fact == "config_num_sm"
-        return self.fact, get_num_sm(device, reserved_sms=self.reserved_sms)
+            num_sm = get_num_sm
+        else:
+            assert self.fact == "config_num_sm"
+            num_sm = functools.partial(get_num_sm, reserved_sms=self.reserved_sms)
+        if device.type != "meta":
+            return self.fact, num_sm(device)
+        # A meta tensor cannot launch either, but a target model may answer
+        # for it (``get_num_sm`` patched or overridden), and the seeds then
+        # follow that count.  Without one the count is unknown, and the key
+        # is the one a CPU tensor gets.
+        try:
+            return self.fact, num_sm(device)
+        except (AssertionError, NotImplementedError):
+            return self.fact, 0
 
     def __call__(self, values: Sequence[object]) -> Hashable:
         if self.fact == "input_tensor_metadata":
