@@ -21,6 +21,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import mpp_matmul
 from helion._compiler.metal._constants import NIBBLE_PAD
 from helion._compiler.metal.metal_jit import _MetalKernel
 from helion._compiler.metal.metal_jit import _spans_fit
@@ -840,15 +841,19 @@ def test_stepped_words_carried_only_over_fixed_rows() -> None:
 
 def test_stepped_rows_past_the_live_ones_masked_by_word() -> None:
     """An M that the tile doesn't divide (508 rows over 64) zeroes the
-    gathered rows past the live ones with one mask per row, ANDed into each
-    of the row's words, not a select per element; a whole M has no mask."""
+    gathered rows past the live ones, where something reads them, with one
+    mask per row, ANDed into each of the row's words, not a select per
+    element; where nothing does (``mpp_matmul.rows_unobserved``, as in
+    ``w4a8_steps``) and at a whole M there is no mask."""
     config = helion.Config(
         block_sizes=[64, 64],
         num_warps=4,
         metal_mpp_stage_nibbles=3,
         metal_mpp_stage_buffers=2,
     )
-    partial = render_msl(w4a8_steps, _w4a8_args(508), config)
+    assert "_g0mk" not in render_msl(w4a8_steps, _w4a8_args(508), config)
+    with patch.object(mpp_matmul, "rows_unobserved", return_value=False):
+        partial = render_msl(w4a8_steps, _w4a8_args(508), config)
     assert "const uint _g0mk0 = " in partial and "const uint _g0mk1 = " in partial
     # One AND per word, into a masked copy the extracts read.
     assert "_g0w0_0m = _g0w0_0 & _g0mk0;" in partial
