@@ -1,17 +1,55 @@
 """What ``HeuristicSearch`` tries first on a CuTe kernel.
 
 The policy is measured, not designed: it comes from one-knob sweeps around
-the best compiler seed and around the tuned config of CuTe kernels
-(``benchmarks/cute/autotune_study``). This module is generated: the study's
-sweeps give a policy file, and
+the best compiler seed and around the tuned config of CuTe kernels, and from
+the configs that budgeted searches timed (``benchmarks/cute/autotune_study``).
+This module is generated: the study's measurements give a policy file, and
 
     python benchmarks/cute/autotune_study/policy_module.py POLICY.json
 
 prints this module from it (``./lint.sh`` then formats it). This one:
-policies/b200-bb33-budget100-round5.json, the sweeps of 56 kernels of
-33 better-benchmark ports on a B200 and moves measured in ten-config
-searches.
+policies/b200-fullset-round7.json, the sweeps of 56 kernels of 33
+better-benchmark ports on a B200, moves measured in ten-config searches and
+lead moves measured in 100-config searches of 842 kernels of the whole
+benchmark set.
 
+- ``lead_moves``: single changes tried ahead of ``moves`` in every search
+  and, in a search that starts from no seed (the kernel has none, the
+  compiler's or the user's, or none of them compiled and ran), ahead of the
+  loop geometry that such a search starts with (which left it no trial for
+  any move inside ten configs). As with ``moves``, a move for a knob a kernel
+  lacks costs that kernel nothing, and a branch tries each from its own
+  start: a lead move that lost on the incumbent costs every branch a trial
+  again. This policy's are the switches that gained most per attempt in
+  100-config searches of 842 kernels of the whole benchmark set on a B200,
+  over every timed config that changes one knob of the best config timed
+  before it (the gain per attempt is the mean log speedup over all attempts,
+  a loss counting as 0); its other moves gain 0.2% to 2.5% per attempt there.
+  flatten_loops false at every site gained 4.3% per attempt there (14
+  attempts, 4 faster) and is not one of them: no search has tried it ahead of
+  the other moves, where it costs a trial on every kernel whose incumbent
+  flattens a loop. ``cute_fp32_dot`` to ``"tf32_mma"``: 21 attempts on 21
+  kernels, 21 faster by 1% or more, gain per attempt 0.66 (1.93x at the
+  geometric mean). A kernel has the knob only where its dot_precision permits
+  tf32, so the move sets nothing that the kernel's search does not offer.
+  Without the move, 28 kernels (24 of them without compiler seeds:
+  chunk_cumsum_gc_helion and chunk_cumsum_gc_varlen_helion of the
+  linear-attention examples) end a ten-config search 2.27x behind a full
+  search at the geometric mean because nothing proposes it inside the budget:
+  a fifth of the whole set's shortfall at ten configs.
+  ``cute_fragment_padded_rows`` to ``True``: 10 attempts, 7 faster, 8.7% per
+  attempt. ``cute_fragment_vector_io`` to ``True``: 21 attempts, 16 faster,
+  5.1% per attempt. ``cute_mma_dag_warps`` to ``4``: 83 attempts on 67
+  kernels of 13 example modules (the linear-attention examples and others
+  that run their matmuls on the warp DAG), 43 faster, 4.3% per attempt, and
+  2.0% or more per attempt in each of the eight modules with five attempts or
+  more. The compiler's seeds have 8 or 2 warps there: the ten-config searches
+  ended on 8 or 2 on 45 kernels where the 100-config search and the full
+  search both chose 4, 1.18 of the full search's choice at the geometric
+  mean. ``cute_fragment_unrolled_loops`` to ``True``: 28 attempts, 14 faster,
+  4.1% per attempt. ``cute_fragment_packet_loads`` to ``True``: 13 attempts,
+  3 faster, 2.9% per attempt; in the ten-config searches 13 attempts, 8
+  faster, 9.8% per attempt.
 - ``moves``: single changes of the best seed that gained on at least two
   kernels, most gain per attempt first. A move for a knob a kernel lacks, or
   whose value changes none of its code, costs that kernel nothing. A move
@@ -51,17 +89,26 @@ searches.
 - ``bundles``: values the tuned configs of several kernels needed together
   and their best seed lacked.
 
-``CUTE_BURST_MOVES`` come before the others in a search that times its
-candidates as bursts of back-to-back calls behind one L2 flush
+``CUTE_BURST_MOVES`` are the first of the lead moves in a search that times
+its candidates as bursts of back-to-back calls behind one L2 flush
 (``benchmarking.times_replay_bursts``): what a kernel does about its launch
-shows there, and behind a flush before every call it does not. (Calls back
-to back without any flush, the ``off`` regime, were not measured: such a
-search gets the other moves alone.) A kernel of a few microseconds is bound
-by its launch: as a programmatic dependent its launch overlaps the call
-before it, which is worth 15-30% of a kernel under 3 us and nothing
-measurable from about 5 us on (``below_us``).
+shows there, and behind a flush before every call it does not. (Calls back to
+back without any flush, the ``off`` regime, were not measured: such a search
+gets the other moves alone.) A short kernel is bound by its launch, and as a
+programmatic dependent its launch overlaps the call before it. ``cute_pdl``
+to ``True``, while the incumbent reads under 20 us (``below_us``): pairs of
+timed configs of one search that differ in cute_pdl alone, in searches that
+time bursts (B200), by the reading without the dependent launch: under 3 us
+it is 1.29x faster (329 of 348 pairs faster by 2%), from 3 to 5 us 1.11x (92
+of 121), from 5 to 8 us 1.12x (68 of 94), from 8 to 12 us 1.04 at the median
+(55 of 87 faster, 9 slower by 2%) and from 12 to 20 us 1.02 at the median (17
+of 35 faster, 4 slower); from 20 to 35 us 13 of 76 are faster, and nothing
+above. An earlier bound of 5 us came from 12 kernels at 7 to 14 us. As a
+single change of the best config timed before it in the 100-config searches
+of 842 kernels of the whole benchmark set: 260 attempts, 107 faster, 5.0% per
+attempt (the mean log speedup over all attempts, a loss counting as 0).
 
-``sequence_moves`` come before the others in a search that reads its
+``sequence_moves`` come before every other move in a search that reads its
 candidates from the CUDA activity trace behind the kernels that run before
 them in a sequence (``benchmark_prelude.timed_behind``). The search says
 when: it settles on its timer after its first configs
@@ -121,6 +168,14 @@ CUTE_HEURISTIC_POLICY = HeuristicPolicy(
         HeuristicMove("cute_min_blocks_per_mp", to=4),
     ),
     sequence_moves=(HeuristicMove("cute_pdl", to=True, below_us=100.0),),
+    lead_moves=(
+        HeuristicMove("cute_fp32_dot", to="tf32_mma"),
+        HeuristicMove("cute_fragment_padded_rows", to=True),
+        HeuristicMove("cute_fragment_vector_io", to=True),
+        HeuristicMove("cute_mma_dag_warps", to=4),
+        HeuristicMove("cute_fragment_unrolled_loops", to=True),
+        HeuristicMove("cute_fragment_packet_loads", to=True),
+    ),
     walk_first=(
         "cute_defer_tile_reduce",
         "load_eviction_policies",
@@ -179,7 +234,7 @@ CUTE_HEURISTIC_POLICY = HeuristicPolicy(
 )
 
 CUTE_BURST_MOVES: tuple[HeuristicMove, ...] = (
-    HeuristicMove("cute_pdl", to=True, below_us=5.0),
+    HeuristicMove("cute_pdl", to=True, below_us=20.0),
 )
 
 
@@ -191,5 +246,5 @@ def cute_heuristic_policy(bursts: bool) -> HeuristicPolicy:
         return CUTE_HEURISTIC_POLICY
     return dataclasses.replace(
         CUTE_HEURISTIC_POLICY,
-        moves=(*CUTE_BURST_MOVES, *CUTE_HEURISTIC_POLICY.moves),
+        lead_moves=(*CUTE_BURST_MOVES, *CUTE_HEURISTIC_POLICY.lead_moves),
     )

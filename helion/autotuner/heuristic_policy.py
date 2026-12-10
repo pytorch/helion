@@ -1,12 +1,13 @@
 """What a backend tells :class:`~helion.autotuner.heuristic_search.HeuristicSearch`
 about its knobs.
 
-A policy is data: which single changes of the best seed to try first (and
-which ahead of those where the readings hold a launch gap), which
-knobs to walk early, which to leave alone, which structures to branch to and
-which knobs together lay a loop out on threads. A backend returns one from
-``BackendSearchSurface.heuristic_search_policy``; without one the search uses
-the default policy, which knows nothing.
+A policy is data: which single changes of the best seed to try first (which
+of them ahead of the others, and of the loop geometry in a search that
+starts from no seed, and which ahead of all where the readings hold a
+launch gap), which knobs to walk early, which to leave alone, which
+structures to branch to and which knobs together lay a loop out on threads.
+A backend returns one from ``BackendSearchSurface.heuristic_search_policy``;
+without one the search uses the default policy, which knows nothing.
 """
 
 from __future__ import annotations
@@ -34,7 +35,10 @@ class HeuristicMove:
     many values up or down its search values) and ``fill`` (set every site of
     a per-site list) is given. A move applies to every coordinate of ``key``
     that it changes; a ``step`` that helps is repeated while it helps when
-    ``follow`` is set.
+    ``follow`` is set. A per-site list is one coordinate that holds a value
+    per site. A knob with a coordinate of its own per block (a switch per
+    loop, say) is none: ``fill`` passes over it, as ``to`` passes over a
+    list, and ``to`` sets each of its coordinates in a config of its own.
 
     ``together`` names more knobs that a ``to`` move sets to the same value
     in the same config, where a kernel has them: switches that belong with
@@ -127,6 +131,18 @@ class LoopAxis:
     width nor steps the axis. Where the backend runs a loop on fewer threads
     than its config asks for and reads the width there (``folded``), a step
     of the width alone keeps the width it asks for.
+
+    A search that starts from no seed (the kernel has none, the compiler's
+    or the user's, or none of them compiled and ran) starts from a layout
+    of these loops that nothing chose. It times other layouts first
+    (``HeuristicSearch._run_layouts``): each loop with a ``size`` in turn
+    whole in a block (the largest size its knob searches within the
+    ``extent``) and read in lanes (the widest ``width``, on the ``threads``
+    that leave each thread that many elements), with the other loops at
+    their smallest size; and, for three such loops or more, every loop but
+    the first whole. The lanes of a loop that the config merges with others
+    (``merged``) are the merged loop's, read at its ``merged_width``. A
+    ``threads`` or ``width`` knob that the user pinned stays as it is.
     """
 
     # The loop's thread count.
@@ -137,7 +153,8 @@ class LoopAxis:
     width: Coordinate | None = None
     # The most elements the loop holds, where that bounds what a size
     # stands for (a chunk of a row's length or more is the whole padded
-    # row); 0: a size stands for itself.
+    # row); 0: a size stands for itself, and the largest one the knob
+    # searches for the whole loop.
     extent: int = 0
     # A switch that merges this loop with the others naming it, where it is
     # True, into one loop: the product of their sizes on the product of their
@@ -193,7 +210,8 @@ class HeuristicPolicy:
     ``BackendSearchSurface.heuristic_search_policy``.
     """
 
-    # Single changes tried first from the best seed, most promising first.
+    # Single changes tried first from the best seed, most promising first,
+    # after the ``lead_moves``.
     moves: tuple[HeuristicMove, ...] = ()
     # Knobs walked before the others, in this order.
     walk_first: tuple[str, ...] = ()
@@ -204,26 +222,46 @@ class HeuristicPolicy:
     branch_keys: tuple[str, ...] = ()
     # Whole structures to branch to: the values a branch starts with together.
     bundles: tuple[Mapping[str, object], ...] = ()
-    # The knobs of the loop geometry: walked first on a kernel without a seed
-    # (nothing chose the default's geometry) and inside every branch.
+    # The knobs of the loop geometry: walked in a search that starts from no
+    # seed (the kernel has none, the compiler's or the user's, or none of
+    # them compiled and ran: nothing chose the geometry it starts from)
+    # before any move but the ``lead_moves`` and ``sequence_moves``, and
+    # inside every branch.
     geometry: tuple[str, ...] = (
         "block_sizes",
         "num_threads",
         "num_warps",
         "reduction_loops",
     )
-    # Also walked early on a kernel without a seed, after the geometry.
+    # Also walked early in a search that starts from no seed, after the
+    # geometry.
     loop_structure: tuple[str, ...] = ("loop_orders", "flatten_loops")
     # The loops of this kernel that a config lays out on threads: what the
-    # geometry stage steps, and what keeps a lane loop's width dividing it.
+    # geometry stage steps, what keeps a lane loop's width dividing it, and
+    # what a search that starts from no seed times the layouts of
+    # (``LoopAxis``). The search takes them in this order, which matters to
+    # two things. The geometry stage steps them in it, within its cap of
+    # timed configs, and a step that wins changes the config the later axes
+    # step from. And the layouts take the first loop with a size for the
+    # outermost one: every sized loop but that one whole is every loop
+    # inside the outermost where the axes are listed from the outside in,
+    # and another layout, at the cost of a trial, where they are not.
     axes: tuple[LoopAxis, ...] = ()
-    # Single changes tried ahead of ``moves`` in a search whose candidate
-    # readings hold the gap between a candidate's launch and the kernel that
-    # runs before it in its sequence, and in no other search: what a config
-    # does about its launch shows in those readings alone. The backend says
-    # what the moves are; the search says when they are due, once it knows
-    # which timer reads its candidates (``HeuristicSearch._reads_launch_gaps``).
+    # Single changes tried ahead of ``lead_moves`` and ``moves`` in a search
+    # whose candidate readings hold the gap between a candidate's launch and
+    # the kernel that runs before it in its sequence, and in no other search:
+    # what a config does about its launch shows in those readings alone. The
+    # backend says what the moves are; the search says when they are due,
+    # once it knows which timer reads its candidates
+    # (``HeuristicSearch._reads_launch_gaps``).
     sequence_moves: tuple[HeuristicMove, ...] = ()
+    # Single changes tried ahead of ``moves`` in every search and in every
+    # branch, most promising first. A search that starts from no seed lays
+    # out and walks the loop geometry before it tries ``moves``, which can
+    # take a small budget whole: these are tried ahead of that geometry as
+    # well. They are for the few changes that gain most per attempt: each
+    # costs a trial wherever it changes the incumbent's config.
+    lead_moves: tuple[HeuristicMove, ...] = ()
 
     def describe(self) -> dict[str, object]:
         """The policy as plain data, the same in every process: what a
@@ -241,4 +279,5 @@ class HeuristicPolicy:
             "loop_structure": list(self.loop_structure),
             "axes": [axis.describe() for axis in self.axes],
             "sequence_moves": [move.describe() for move in self.sequence_moves],
+            "lead_moves": [move.describe() for move in self.lead_moves],
         }
