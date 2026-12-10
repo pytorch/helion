@@ -5,7 +5,6 @@ import dataclasses
 import logging
 import math
 from typing import TYPE_CHECKING
-from typing import Any
 from typing import TypeGuard
 from typing import cast
 
@@ -19,8 +18,6 @@ from torch.utils._sympy.functions import Min as SymbolicMin
 from .. import exc
 from .._dist_utils import _resolve_process_group
 from .._utils import indexing_uses_tensor_descriptor
-from ..language import memory_ops
-from ..language.atomic_ops import ATOMIC_OPS
 from .ast_extension import ExtendedAST
 from .ast_extension import create
 from .ast_extension import expr_from_string
@@ -48,7 +45,6 @@ from .device_function import SyncRole
 from .device_function import TensorArg
 from .device_function import TensorDescriptorArg
 from .host_function import HostFunction
-from .loop_dependency_checker import reaches_through_pointers
 from .program_id import _clone_ast_value
 from .program_id import _clone_stmt
 from .program_id import typed_program_id
@@ -733,56 +729,60 @@ def _access_allocations() -> dict[int, int]:
     }
 
 
-def _written_targets() -> list[Any]:
-    """The targets of this kernel's stores and atomic updates, on any rank,
-    from the device IR (so also in roots the codegen outlines): a tensor's
-    node, or a stack tensor (``reaches_through_pointers``)."""
-    return [
-        node.args[0]
-        for info in HostFunction.current().device_ir.graphs
-        for node in info.graph.nodes
-        if node.target is memory_ops.store or node.target in ATOMIC_OPS
-    ]
+def _launch_writes() -> frozenset[int] | None:
+    """The allocations (``_allocation``) the launch may write or atomically
+    update, on any rank: the write accesses of the barrier walk
+    (``loop_dependency_checker.graph_accesses``: stores, atomics and every
+    tensor an opaque op is given, such as an ``hl.inline_triton`` snippet's)
+    in every graph of the device IR, so also in roots the codegen outlines.
+    None when a write may reach any allocation: through device pointers (a
+    stack tensor's store, an opaque op given a pointer) or to a tensor behind
+    an ambiguous SSA join."""
+    from .loop_dependency_checker import _THROUGH_POINTERS
+    from .loop_dependency_checker import graph_accesses
 
-
-def _written_allocations() -> set[int]:
-    """The allocations this kernel stores to or atomically updates
-    (``_written_targets``)."""
-    return {_allocation(target.meta["val"]) for target in _written_targets()}
+    host = HostFunction.current()
+    graphs = host.device_ir.graphs
+    tensors: dict[int, torch.Tensor] = {}
+    storages = {
+        access.storage
+        for graph_id in range(len(graphs))
+        for access in graph_accesses(graphs, graph_id, tensors=tensors).accesses
+        if access.kind != "read"
+    }
+    written = [tensors[s] for s in storages if s != _THROUGH_POINTERS]
+    if _THROUGH_POINTERS in storages or any(
+        host.compiler_state.ssa_source(tensor) is None for tensor in written
+    ):
+        return None
+    return frozenset(map(_allocation, written))
 
 
 def _read_only_allocations() -> frozenset[int]:
-    """The allocations no access of the launch writes, so no in-kernel wait
-    orders a load of one: the barrier walk's accesses
-    (``loop_dependency_checker.graph_accesses``) only read them, and they are
-    not symmetric memory, which peers' kernels write unordered by this
-    launch.  Empty when a write reaches through pointers (a stack tensor's
-    store, an opaque op given a pointer) or the backend does not order
-    overlapping arguments as one allocation."""
+    """The allocations the launch reads (the barrier walk's accesses,
+    ``loop_dependency_checker.graph_accesses``) and does not write
+    (``_launch_writes``), so no in-kernel wait orders a load of one, and that
+    are not symmetric memory, which peers' kernels write unordered by this
+    launch.  Empty when a write may reach any allocation or the backend does
+    not order overlapping arguments as one allocation."""
     from .loop_dependency_checker import _THROUGH_POINTERS
     from .loop_dependency_checker import graph_accesses
 
     env, host = CompileEnvironment.current(), HostFunction.current()
-    if not env.backend.orders_overlapping_inputs:
+    if (
+        not env.backend.orders_overlapping_inputs
+        or (writes := _launch_writes()) is None
+    ):
         return frozenset()
     tensors: dict[int, torch.Tensor] = {}
-    accesses = [
-        access
+    reads = {
+        _allocation(tensors[access.storage])
         for root in host.device_ir.root_ids
         for access in graph_accesses(
             host.device_ir.graphs, root, tensors=tensors
         ).accesses
-    ]
-    if any(a.storage == _THROUGH_POINTERS and a.kind != "read" for a in accesses):
-        return frozenset()
-    reads, writes = (
-        {
-            _allocation(tensors[a.storage])
-            for a in accesses
-            if (a.kind == "read") == read and a.storage != _THROUGH_POINTERS
-        }
-        for read in (True, False)
-    )
+        if access.kind == "read" and access.storage != _THROUGH_POINTERS
+    }
     state = host.compiler_state
     symmetric = {
         env.input_storage_aliases.get(id(storage), id(storage))
@@ -3920,9 +3920,9 @@ def emit_cross_loop_schedule(
         )
         peer_key_ptrs = device_function.triton_persistent_state_args[-1]
 
-    writes_through_pointers = any(
-        reaches_through_pointers(target) for target in _written_targets()
-    )
+    # A write that may reach any allocation (``_launch_writes``) may reach a
+    # covered one no name threads.
+    writes_anywhere = _launch_writes() is None
 
     def descriptors() -> dict[str, int]:
         """Each tensor descriptor's name to the allocation it reaches."""
@@ -5657,7 +5657,7 @@ def emit_cross_loop_schedule(
                 ]
                 if (
                     covered
-                    and not writes_through_pointers
+                    and not writes_anywhere
                     and _threadable(
                         covered, root_body, argument_allocations, descriptors()
                     )
@@ -6955,11 +6955,11 @@ def emit_cross_loop_schedule(
         # Its per-task waits become token waits where one issued ahead of the
         # tasks before it cannot deadlock (DESIGN_waitform 3.3): no counter
         # shared with other ranks (deferred releases are WS or peer roots).
-        # Claimed loops keep their code (never pipelined).  A write through
-        # device pointers may reach a covered allocation no name threads.
+        # Claimed loops keep their code (never pipelined), nor do kernels
+        # whose writes may reach any allocation (``writes_anywhere``).
         token_form = (
             task_loop_pipelined
-            and not writes_through_pointers
+            and not writes_anywhere
             and not claimed
             and root not in claim_group_of
             and root not in ws_roots
