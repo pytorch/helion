@@ -1079,7 +1079,7 @@ def _rank_shifted_columns(x: torch.Tensor) -> torch.Tensor:
 @skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_peer_endpoints_keep_only_rank_free_ranges() -> None:
-    """On the peer graph (``td._rank_invariant``) every rank compiles its own
+    """On the peer graph (``peer_counter_graph``) every rank compiles its own
     constants into an index: the shifted columns may be any rank's, so a
     consumer waits for every producer of its row tile, while the row tiles,
     spanning their dimension on every rank, stay exact (and keyed)."""
@@ -1098,7 +1098,7 @@ def test_peer_endpoints_keep_only_rank_free_ranges() -> None:
         peer = dataclasses.replace(
             graph,
             accesses=tuple(
-                td._rank_invariant(access, graph.task_families[access.root])
+                dataclasses.replace(access, rank_invariant=True)
                 for access in graph.accesses
             ),
         )

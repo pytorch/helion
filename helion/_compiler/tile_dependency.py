@@ -5311,9 +5311,9 @@ class TileAccess:
     # The rank whose copy of a symmetric allocation a peer view reads or
     # writes; None is this rank's own copy.
     owner_rank: int | None = None
-    # An endpoint of the peer graph (``_rank_invariant``): every rank compiles
-    # its own constants into the index, so its footprint keeps only what no
-    # rank constant can move (``footprint``).
+    # An endpoint of the peer graph (``peer_counter_graph``): every rank
+    # compiles its own constants into the index, so its footprint keeps only
+    # what no rank constant can move (``_rank_free``).
     rank_invariant: bool = False
     dtype: torch.dtype | None = None
     # A prefetch-only root's load (its values only steer prefetches): it waits
@@ -5620,7 +5620,7 @@ class TileDependencyGraph:
         return dataclasses.replace(
             self,
             accesses=tuple(
-                _rank_invariant(access, self.task_families[access.root])
+                dataclasses.replace(access, rank_invariant=True)
                 if access.access_id in endpoints
                 else access
                 for access in self.accesses
@@ -8602,56 +8602,6 @@ def _subtract_regions(
 def _crosses_ranks(first: TileAccess, second: TileAccess) -> bool:
     """Whether another rank can run one of two aliasing accesses."""
     return first.owner_rank is not None or second.owner_rank is not None
-
-
-def _rank_invariant(access: TileAccess, family: TaskFamily) -> TileAccess:
-    """Widen every subscript but a full slice or a tile axis spanning its dimension.
-
-    Ranks compile their own rank constants into offsets and constant indices; a
-    spanning axis has offset 0 on every rank or its access is out of bounds.
-    """
-
-    def spans_dimension(position: int, block_id: int | None) -> bool:
-        axis = None if block_id is None else family.axis(block_id)
-        return (
-            axis is not None
-            and axis.canonical_origin
-            and isinstance(axis.extent, sympy.Expr)
-            and sympy.simplify(
-                axis.extent - access.tensor_shape[access.subscript_dims[position]]
-            )
-            == 0
-        )
-
-    spans = access.subscript_dense_spans or (None,) * len(access.subscript_dims)
-    kept = tuple(
-        full
-        or (
-            (span[1:] == (1, 0) if span is not None else (scale, offset) == (1, 0))
-            and spans_dimension(position, block if span is None else span[0])
-        )
-        for position, (full, block, scale, offset, span) in enumerate(
-            zip(
-                access.subscript_is_full_slice,
-                access.subscript_affine_block_ids,
-                access.subscript_index_scales,
-                access.subscript_offsets,
-                spans,
-                strict=True,
-            )
-        )
-    )
-    return dataclasses.replace(
-        access,
-        subscript_is_full_slice=tuple(
-            full or not keep
-            for full, keep in zip(access.subscript_is_full_slice, kept, strict=True)
-        ),
-        subscript_dense_spans=tuple(
-            span if keep else None for keep, span in zip(kept, spans, strict=True)
-        ),
-        rank_invariant=True,
-    )
 
 
 def _subtract_reaching_accesses(
