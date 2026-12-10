@@ -1247,6 +1247,9 @@ def test_a_counter_wait_orders_what_its_producer_waited_for() -> None:
     assert single.carries_ordered_roots
 
 
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_a_one_key_counter_keeps_its_producer_inline() -> None:
     """The K loop reads every head the merge writes: its wait is one counter of
     all 16 merge tasks. Publishing it is one address, like a root arrival, so
