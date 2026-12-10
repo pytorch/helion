@@ -1179,6 +1179,84 @@ these labelled lines.
   replaced `type` is no class any more.
 - Pinned by: none.
 
+## pallas-jax-local-output-writeback-needs-an-adapter
+
+- Area: Pallas JAX output writeback and ordinary Torch output allocation
+  when an initialized tensor is returned or the host reuses its local name.
+- What is wrong: the following kernel returns `[17, 17, 17, -73]` for
+  an int32 input with the ordinary Torch entry. With a JAX int32 input
+  its `jax_fn` raises at the launcher's in-place output writeback.
+
+  ```python
+  @helion.kernel(backend="pallas", config=helion.Config(block_sizes=[]))
+  def write_three(x):
+      y = torch.full((4,), -73, dtype=x.dtype, device=x.device)
+      for t in hl.tile(3, block_size=1):
+          y[t] = 17
+      return y
+  ```
+
+  The fresh `y` is a plain Torch tensor. The launcher materializes its
+  initial values as a JAX array, then expects an adapter for the writeback.
+  Supplying the initialized destination as a caller argument produces all
+  four expected words on both entries. A launcher variant that accepts
+  the plain tensor and leaves the wrapper's return binding intact
+  returned four copies of `-73` in the same check.
+  An ordinary annotated assignment also affects a fully written
+  empty buffer. Replace the factory above by
+  `y: torch.Tensor = torch.empty((4,), dtype=x.dtype, device=x.device)`
+  and write `y[t] = x[t] + 1` over all four elements. With an int32
+  input `[0, 1, 2, 3]`, the ordinary Torch entry returned
+  `[1, 2, 3, 4]`. Both static and dynamic JAX bindings raised the same
+  assertion. The equivalent unannotated assignment passed on both
+  entries with both settings.
+  Ordinary Torch also loses an initializer in the unannotated
+  reassignment `y = torch.empty((4,), ...); y = torch.full((4,), -73,
+  ...)` followed by the same three writes. The earlier allocation
+  records the name as output-only, and the later factory is retargeted
+  to Meta. Static and dynamic Torch and JAX each missed the final `-73`
+  on main. Annotating the first assignment preserves that sentinel on
+  the ordinary Torch entry, as the controls below check.
+- Since: reproduced on `main` at `03d1bdecc` using CPU Mosaic.
+- Why deferred: the JAX host wrapper needs an owner for the initialized
+  array whose identity survives writes, returned views and subsequent
+  launches. The existing adapter tracks caller arguments. This change
+  affects JAX output and alias handling independently of host range sizes.
+  A trial admitting annotated assignments in both output classification
+  and allocation retargeting fixed both four-word JAX bindings. It lost
+  a previously correct suffix word on six normal Torch bindings. These
+  used `y.fill_(-73)`, `y.reshape(4).fill_(-73)`, or rebound `y` to an
+  initialized tensor, before writing only the first three elements.
+  Each ran with static and dynamic shapes. Choosing between input-backed
+  and output-only transfers requires the defining allocation, host writes
+  through aliases and the reaching value at the device launch.
+- Pinned by: `test/test_pallas.py::TestPallasJaxFn::test_jax_fn_rebinds_inplace_output`
+  covers the working caller-owned case. The four-word fresh factory above
+  and both annotated factory spellings were checked separately.
+
+## pallas-consecutive-root-grids-branch-in-python
+
+- Area: Pallas program dispatch for two consecutive top-level loops.
+- What is wrong: use a width-128 tile loop to add one to a 256-element
+  int32 input, then a second width-128 tile loop to add two to another
+  128-element input. The generated program branches in Python on
+  `pl.program_id(0) < 2`. All three loop modes raise
+  `TracerBoolConversionError` during JAX tracing. The same dispatch
+  prevents execution when a second, independent root has a stepped child.
+- Since: reproduced on main `dc131531b` in the Pallas CPU interpreter.
+  On `03d1bdecc`, a literal four-row root and a second root using
+  `hl.grid(0, 12, step=4)` raised the same tracer error. Each single
+  root returned the expected words independently on CPU Mosaic.
+- Why deferred: root dispatch also controls each operand's window. On
+  this example the launcher assigns both inputs whole-array BlockSpecs.
+  Translating the Python branch to two `pl.when` guards still adds one
+  twice to each of the 256 words in the first input. A combined launch
+  needs branch-local root coordinates and transfers for different input
+  extents, or separately ordered launches with suitable argument and
+  alias lifetimes. Correcting a single root's DMA ownership leaves this
+  independent dispatch problem in place.
+- Pinned by: none.
+
 ## pallas-one-hot-products-spread-non-finite
 
 - Area: Pallas backend, the one-hot lowering of a load or a store with an
@@ -6787,6 +6865,190 @@ these labelled lines.
   through a 4 x 4 table over 4 elements, a table of the destination's first
   two lengths, with no store in between and no mask, and compares the result
   with PyTorch's.
+
+## host-fake-tensors-lose-pinned-cpu-allocation-state
+
+- Area: host type propagation for pinned CPU allocations, their views and
+  host control-flow joins. A CPU factory may precede a CUDA kernel.
+- What is wrong: with a nonempty CPU allocation made by
+  `torch.empty(2, pin_memory=True)`, native `is_pinned()` and
+  `is_pinned(device="cuda")` return true. The installed FakeTensor reports
+  false. The explicit `device="cpu"` query returns false on both.
+  A CUDA writer selecting two 128-word rows for a pin and one otherwise
+  writes only one row when bound on PyTorch 2.13 or 2.17. On 2.17,
+  `torch.arange(2**53, 2**53 + 3, dtype=torch.float32, pin_memory=True)`
+  has four native elements and three under FakeTensor. The 2.13/2.14
+  fake rejects that factory. Its direct storage pin query can also
+  refuse the internal Meta `aten.set_.source_Storage` operation,
+  which 2.17 accepts.
+- Since: reproduced on main at `38ba5406a` and `a283b7ae2`.
+- Why deferred: pinning is an allocator property shared by aliases.
+  Changing the pinned range’s fake length alone also changes programs
+  that currently return the correct result. For that same range `p`,
+  `1 if p.numel() == 4 and not p.is_pinned() else 2` gives two natively
+  and with the original fake. A GB300 trial that first required installed
+  admission and rebuilt a four-element pinned fake gave one, losing 128
+  written words in both a direct kernel and an opaque host helper.
+  A program that queries allocator state keeps the installed fake.
+  An incoming allocation or an unrelated factory can still have an
+  incorrect pinned bit during earlier host type propagation. A general
+  repair needs a storage-level allocator contract for joins, views,
+  sparse layouts and the queried accelerator.
+- Pinned by: `test/test_fake_tensor.py::test_host_arange_preserves_installed_pinned_factory_behavior`.
+
+## host-factory-default-device-can-differ-from-the-binding-device
+
+- Area: device selection for an ordinary host-side PyTorch factory in a
+  Helion kernel whose first device-bearing argument is nested.
+- What is wrong: call a kernel with `((cuda_backing,), carrier)`, where
+  `carrier` is a top-level tensor. Write two rows to the CUDA backing
+  when `p.device.type == "meta"` and one otherwise, after
+  `p = torch.empty(4)` in host code. The compiler types `p` on CUDA,
+  but the emitted factory uses `carrier.device`. A Meta carrier
+  returns a Meta tensor and writes one row instead of two. A CPU carrier
+  returns a CPU tensor and a CUDA carrier returns a CUDA tensor. Both
+  one-row controls are correct.
+- Since: reproduced on main at `a283b7ae2` on a GB300. With 128
+  columns, the Meta run leaves exactly 128 expected words untouched.
+- Why deferred: moving the default to the nested launch input changes
+  the observable device of currently working CPU and Meta allocations.
+  Typing all factories on the secondary tensor instead needs the
+  secondary device reflected in cached host decisions. The same binding
+  currently accepts equal-shape CPU and Meta carriers. Host factory
+  device choices also feed standalone output allocation and Inductor's
+  host-device read tracking. A named fresh range in a host shape
+  computation can supply its actual extent when placement changes.
+  A helper that forces a backed input size to a Python index can prevent
+  binding before a device launch. On `2ef1ac46b`, a helper returning
+  `torch.empty(operator.index(x.size(0) + p.numel()) // 3)` rejected
+  a dynamic six-element input. Reusing a speculative six-element
+  hint on a nine-element input missed 128 words on GB300. Preserving
+  this ordinary refusal requires no extra execution of the helper.
+- Pinned by: manually run the two-row `torch.empty` case above with
+  an eight-row backed CUDA buffer. The adjacent range case is
+  `test/test_grid.py::TestGrid::test_host_arange_uses_the_extent_of_the_emitted_factory`.
+
+## host-range-rank-changes-can-leave-device-indexing-specialized
+
+- Area: device indices of a host tensor allocated from a range's whole
+  shape when a PyTorch caller override changes the range's rank.
+- What is wrong: let `p = torch.arange(2**53, 2**53 + 3,
+  dtype=torch.float32, device=x.device)`, create
+  `y = torch.full(p.shape, -73, dtype=x.dtype, device=x.device)`, then
+  perform `y[..., c] = 17` in `hl.tile(y.size(-1), block_size=1)`.
+  A normal first call binds a one-dimensional device index. A subsequent
+  call on that binding under a TorchFunctionMode that returns a 2×3
+  range still writes just the first row. Three of six live GB300
+  words retained the sentinel. The normal first call on main left one
+  of its four live words unchanged.
+  A constexpr choice between this variable-rank allocation and a
+  fixed-shape allocation retains the same restriction. For the selected
+  variable allocation, eight fixed-grid writes of
+  `p.numel() - 3 * y[..., 0].numel()` all correctly returned zero
+  on main under the 2×3 override. Tracking the host count while
+  dropping the possible device-index rank produced eight threes.
+  A separate one-axis target `for (t,) in hl.tile(p.shape, block_size=[1])`
+  also keeps the bound rank. Main wrote three of four guarded words.
+  Writing an explicit one-axis extent `(p.numel(),)` allowed the
+  scalar host read to supply all four words in the checked compiler.
+- Since: reproduced on main at `7cb34b62a`.
+- Why deferred: device rank determines the axes represented in the
+  generated addressing and ellipsis expansion. Supporting a changing
+  rank requires a distinct device specialization or rank-polymorphic
+  address lowering. The named host extent correction preserves the
+  existing device-indexed whole-shape program. A whole-shape allocation
+  used only for a host scalar size query can read its actual result.
+- Pinned by: none for index rank. The maintained host-range caller-mode
+  test checks the scalar metadata case and its untouched guard words.
+
+## host-range-with-variable-placement-can-set-a-static-device-allocation-width
+
+- Area: register-local tensors made by `hl.full` or `hl.zeros` in a
+  device loop that obtains a static dimension from an emitted host range.
+- What is wrong: pass a CUDA output as `(out,)` and a separate CPU or
+  Meta tensor as `carrier`. Set `p = torch.arange(2**53, 2**53 + 3,
+  dtype=torch.float32, device=carrier.device)`, then `n = p.numel()`.
+  In `for t in hl.tile(8, block_size=8)`, store
+  `torch.sum(hl.full([t, n], 1, dtype=out.dtype), 1)` into `out[t]`.
+  The CPU range has four elements, but the static device tile can have
+  three columns. All eight live sums are three. The Meta range has
+  three elements and all eight sums are correct.
+- Since: reproduced on main at `2ef1ac46b` on GB300. Both placement
+  controls retained their complete programs and all backing guards
+  after the host-range correction.
+- Why deferred: a device-local allocation needs a fixed register layout
+  when its kernel is compiled. The emitted host range can subsequently
+  select either width through a secondary device. Compiling an
+  unconditional four-column tile changes the working Meta program.
+  Specializing a device register allocation on that emitted value
+  needs a launch-time variant or a layout that masks unused capacity
+  throughout its consumers. A local device factory that directly reads
+  `p.numel()` or its named width also remains on the installed path.
+- Pinned by: manually run the eight-sum fixture above with a
+  16-element output initialized to -73 and inspect its untouched suffix.
+
+## host-arange-out-can-misrepresent-caller-storage
+
+- Area: host `torch.arange(..., out=destination)` with mutable CPU or
+  CUDA storage, notably overlapping views and dynamic shapes.
+- What is wrong: on PyTorch 2.14, a range from `2**53` to `2**53 + 3`
+  with a float step of one expands an empty int64 `out` to four elements
+  on CPU and CUDA. The installed fake expands it to three. Even
+  `torch.arange(4, out=p)` on a contiguous `(2, 2)` tensor preserves
+  the native shape but can flatten the fake to `(4,)`. With dynamic
+  `(2, 2)` and `(3, 2)` calls the same code can require either rank.
+  At runtime the same-size strided out keeps its strides and storage
+  offset; a size mismatch resizes the original object. A GB300 kernel
+  selecting its row count by the returned panel rank left 128 of its
+  expected words untouched on main. A CUDA-first host wrapper may also
+  inject its CUDA device into a CPU output unless the call specifies
+  its device explicitly.
+- Since: reproduced on main at `38ba5406a` and `a283b7ae2`.
+- Why deferred: the mutable operation must preserve the caller’s object,
+  storage, layout, constants and warnings on both successful and rejected
+  calls. Arbitrary CPU arguments may already be pinned; see
+  `host-fake-tensors-lose-pinned-cpu-allocation-state`. An experimental
+  corrected shape for a pinned `(2, 2)` output turned
+  `1 if p.ndim == 2 and not p.is_pinned() else 2` from a correct two-row
+  writer into one row, with 128 wrong words. With a first argument on
+  CUDA, equal-sized secondary CPU and CUDA destinations reuse one bound
+  kernel. A device-dependent layout correction then produced different
+  results according to which destination was bound first. Adding an
+  allocator-mode guard also made an existing warmed CUDA binding miss
+  the cache during `torch.compile(fullgraph=True)` with
+  `torch_compile_fusion=False`. Main captured and ran that same program.
+  A repair therefore also needs destination-aware cache and capture
+  behavior, plus runtime layout handling when the eventual size can fit
+  or resize a symbolic output.
+- Pinned by: `test/test_fake_tensor.py::test_mutable_arange_keeps_the_installed_value_and_layout`.
+
+## host-range-metadata-in-general-python-can-retain-the-fake-count
+
+- Area: range-dependent host control, opaque collection results and tensor
+  metadata that feeds a CUDA program.
+- What is wrong: let `p = torch.arange(2**53, 2**53 + 3,
+  dtype=torch.float32, device=x.device)`. A Python helper returning
+  `tuple(range(p.numel()))` can expose its three fake entries to the
+  compiler even though its real result has four. Reading the final
+  member in a fixed eight-word writer returns two instead of three.
+  Selecting `x if p.numel() == 3 else x[::2]` can likewise bake in the
+  first stride. A four-lane sum of the selected view and the original
+  input had three wrong values.
+- Since: reproduced on main `03d1bdecc` on GB300.
+- Why deferred: a general correction has to preserve the executed
+  choices of Python helpers, aliased storage, rank-changing views and
+  caller modes across binding reuse. A trial that specialized a count
+  on CUDA fixed the two-view sum but kept four after a conditional
+  reassignment and after a caller resized the range to two. A warmed
+  caller mode returning three also wrote a fourth word. Treating all
+  observable layouts as runtime values made a previously valid
+  rank-changing conditional read dimension one of a vector. The
+  bounded shape correction leaves these host programs on the
+  installed compilation path. Handling their full effects and
+  specialization is a separate compiler project.
+- Pinned by: `test/test_grid.py::TestGrid::test_a_range_dependent_host_assignment_keeps_its_executed_length`
+  covers the working conditional reassignment. The two incorrect
+  numerical examples above were run separately.
 
 ## host-subscript-short-of-the-tensors-rank-is-an-internal-error
 
