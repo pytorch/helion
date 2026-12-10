@@ -1496,6 +1496,47 @@ def test_a_barrier_fence_covers_what_it_orders() -> None:
         }
 
 
+def _stores_its_coordinate(
+    x: torch.Tensor, table: torch.Tensor, i: torch.Tensor
+) -> torch.Tensor:
+    (n,) = x.size()
+    out = torch.empty_like(x)
+    for tile in hl.tile(n, block_size=16):
+        i[()] = 3
+        # Its subscript loads ``i``, which another thread stored.
+        table[i, tile] = x[tile]
+        out[tile] = x[tile] * i[()]
+    return out
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize("reads", [True, False])
+def test_a_coordinate_waits_where_its_ops_codegen_places_barriers(
+    reads: bool,
+) -> None:
+    # A store's subscript loads the rank-zero ``i`` another thread stored
+    # (``memory_effects``): the store takes the barrier where its codegen
+    # places one (``intra_loop_barriers_order_reads``, as Triton's); else
+    # (CuTe's) the hazard stays pending and the load of ``i`` takes it.
+    bound = _bind(
+        _stores_its_coordinate,
+        (torch.randn(256), torch.randn(8, 256), torch.tensor(1)),
+    )
+    device_ir = bound.host_function.device_ir
+    graphs = [info.copy() for info in device_ir.graphs]
+    with bound.env as env, bound.host_function:
+        backend = type(env.backend)
+        with patch.object(backend, "intra_loop_barriers_order_reads", reads):
+            mark_intra_loop_raw_barriers(graphs, device_ir.root_ids, env.backend)
+    marked = [
+        (node.target.__name__, node.args[0].name)
+        for info in graphs
+        for node in info.graph.nodes
+        if node.meta.get(INTRA_LOOP_RAW_BARRIER_META)
+    ]
+    assert marked == ([("store", "table")] if reads else [("load", "i")])
+
+
 def test_the_walk_meets_pending_accesses_in_issue_order() -> None:
     # The walk compares a node's accesses with the pending ones in the order
     # they were issued.  In a set's order, the nodes' and storages'

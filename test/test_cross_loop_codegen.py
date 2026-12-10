@@ -1869,6 +1869,49 @@ class TestOpaqueWritesAcrossRoots(TestCase):
                 self.assertLess(root.index("ld.acquire"), root.index("tl.load(tmp"))
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _store_then_coordinate(
+    x: torch.Tensor, table: torch.Tensor, i: torch.Tensor
+) -> torch.Tensor:
+    """The first root stores the rank-zero ``i``; the second reads row ``i``
+    of ``table``, which loads ``i`` as a coordinate."""
+    (n,) = x.size()
+    out = torch.empty_like(x)
+    out2 = torch.empty_like(x)
+    for tile in hl.tile(n, block_size=16):
+        i[()] = 3
+        out[tile] = x[tile]
+    for tile in hl.tile(n, block_size=16):
+        out2[tile] = table[i, tile]
+    return out2
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+class TestCoordinateReadsAcrossRoots(TestCase):
+    def test_a_later_root_waits_for_the_coordinate_it_loads(self) -> None:
+        """A rank-zero tensor in a subscript is a read of it at the op
+        (``memory_effects``): the second root depends on the first for ``i``
+        and waits before it loads it."""
+        with cuda_metadata_trace():
+            bound = cpu_bind(
+                _store_then_coordinate,
+                (torch.randn(256), torch.randn(8, 256), torch.tensor(1)),
+            )
+            config = {
+                **bound.config_spec.default_config().config,
+                "pid_type": "persistent_blocked",
+                "cross_loop_pipeline": "static",
+            }
+            code = bound.to_triton_code(helion.Config(**config))
+        graph = bound.host_function.device_ir.tile_dependency_graph
+        self.assertEqual([sorted(e.tensor_names) for e in graph.edges], [["i"]])
+        root = code[code.index("def tile_dependency_root_1(") :]
+        self.assertLess(root.index("ld.acquire"), root.index("tl.load(i)"))
+
+
 _TOKEN_CONFIG = {
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "static",
@@ -6408,6 +6451,11 @@ _ORACLE_ARGS = {
     ),
     "_two_roots_reading": lambda: (torch.randn(64, 128), torch.randn(64, 128)),
     "_snippet_then_read": lambda: (torch.randn(256), True),
+    "_store_then_coordinate": lambda: (
+        torch.randn(256),
+        torch.randn(8, 256),
+        torch.tensor(1),
+    ),
     "coalesced_multi_producer_join": lambda: (torch.randn(8, 4), torch.randn(8)),
     "computed_bound_chain": lambda: (torch.randn(16, 256), _live(16, 5)),
     "conditional_payload_completion_chain": lambda: (
@@ -6559,6 +6607,9 @@ _ORACLE_INEXACT = {
     # A snippet may write anywhere in tmp: no keyed form.
     "_snippet_then_read/dynamic": (0, 0, 1),
     "_snippet_then_read/static": (0, 0, 1),
+    # A coordinate is read whole: no keyed form.
+    "_store_then_coordinate/dynamic": (0, 0, 1),
+    "_store_then_coordinate/static": (0, 0, 1),
 }
 
 

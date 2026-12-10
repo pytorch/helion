@@ -238,7 +238,7 @@ def merge_reduction_dims(graphs: Sequence[GraphInfo]) -> set[int]:
                     for n in info.graph.nodes:
                         # A raw snippet or a distributed op may write any
                         # tensor it is given (``memory_effects``).
-                        for target, kind, _opaque in memory_effects(n):
+                        for target, kind, _reach in memory_effects(n):
                             if kind != "read":
                                 excluded_ids.update(
                                     _storage_ids(graphs, info.graph_id, target)

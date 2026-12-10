@@ -599,7 +599,6 @@ def prepare_integer_promotions(device_ir: DeviceIR, env: CompileEnvironment) -> 
     from ...language.memory_ops import load
     from ...language.memory_ops import store
     from ..loop_dependency_checker import graph_accesses
-    from ..loop_dependency_checker import implicit_index_reads
 
     nodes = [op for graph in device_ir.graphs for op in graph.graph.nodes]
     reads = [op for op in nodes if op.target is load]
@@ -617,17 +616,13 @@ def prepare_integer_promotions(device_ir: DeviceIR, env: CompileEnvironment) -> 
             sources = env.tensor_storage_provenance(tensor)
             return sources is None or any(storage in storages for storage, _ in sources)
 
-        host = HostFunction.current()
         tensors: dict[int, torch.Tensor] = {}
         for root in device_ir.root_ids:
             accesses = graph_accesses(device_ir.graphs, root, tensors=tensors)
             for access in accesses.accesses:
-                if any(
-                    may_read_output(index)
-                    for index in implicit_index_reads(access.node, host)
-                ):
-                    return False
-                if access.node is member_read or access.kind == "write":
+                # The member read's own access, not a coordinate it loads.
+                own = access.node is member_read and access.reach == "indexed"
+                if own or access.kind == "write":
                     continue
                 # Atomics read their destination. A second indirect target
                 # or an opaque pointer effect has no particular tensor here.
