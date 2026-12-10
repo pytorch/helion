@@ -18,7 +18,11 @@ every loop (``tile_dependency_oracle``), and:
 - every span of a memory op (``memory_op_spans``, the tile-dependency
   analysis's ``TileAccess.spans``) contains the in-bounds indices each task
   takes along its dimension and, for an access without an explicit mask, is
-  exactly them.
+  exactly them;
+- every scalar relation the tile-dependency analysis calls nondecreasing
+  (``_scalar_relation_is_nondecreasing``: a key's task order, a prefix's
+  bound) is a total function of its source points whose value never
+  decreases from one point to the next.
 """
 
 from __future__ import annotations
@@ -358,6 +362,30 @@ class _Contract:
                     break
             self.checked["spans"] += 1
 
+    def monotone(self, relation: td.CoordinateRelation) -> None:
+        (axis,) = relation.source_domain.axis_order
+        symbol = td.coordinate_axis_symbol(axis)
+        extent = oracle.integer(relation.source_domain.size_expr, self.hints)
+        values = np.zeros(extent, dtype=np.int64)
+        seen = np.zeros(extent, dtype=np.int64)
+        for piece in relation.pieces:
+            ((_axis, begin, end, step),) = piece.source_bounds_items
+            ((_target, value, _end, _step),) = piece.target_ranges
+            points = np.arange(
+                oracle.integer(begin, self.hints),
+                oracle.integer(end, self.hints),
+                step,
+                dtype=np.int64,
+            )
+            found = oracle.evaluate(value, {**self.hints, symbol: points})
+            values[points] = np.broadcast_to(found, points.shape)
+            seen[points] += 1
+        if (seen != 1).any():
+            self.fail(f"nondecreasing {relation}: points covered {seen.tolist()}")
+        elif (np.diff(values) < 0).any():
+            self.fail(f"nondecreasing {relation}: values {values.tolist()}")
+        self.checked["monotone"] += 1
+
     def division(self, node: torch.fx.Node) -> None:
         self.setup(DeviceFunction.current().codegen.codegen_graphs)
         values = self.values(node)
@@ -433,7 +461,19 @@ def _contract(kernel, args, config=None, megakernel=False) -> _Checked:
     """Lower ``kernel`` for ``args`` (block sizes 16 unless ``config``; 1 for
     "rows") and check every claim at each call ``_calls`` gives the binding
     serves; ``megakernel``: roots a cross-loop schedule orders."""
-    with cuda_metadata_trace() if megakernel else cpu_render_target():
+    nondecreasing = td._scalar_relation_is_nondecreasing
+    monotone: list[td.CoordinateRelation] = []
+
+    def nondecreasing_hook(relation: td.CoordinateRelation) -> bool:
+        found = nondecreasing(relation)
+        if found:
+            monotone.append(relation)
+        return found
+
+    with (
+        cuda_metadata_trace() if megakernel else cpu_render_target(),
+        mock.patch.object(td, "_scalar_relation_is_nondecreasing", nondecreasing_hook),
+    ):
         bound = cpu_bind(kernel, args)
         default = bound.config_spec.default_config().config
         block = 1 if config == "rows" else 16
@@ -493,6 +533,8 @@ def _contract(kernel, args, config=None, megakernel=False) -> _Checked:
             ),
         ):
             bound.to_code(merged)
+        for relation in monotone:
+            checked("monotone", lambda c, r=relation: c.monotone(r))
         # Every memory op's spans, as the tile-dependency analysis takes them.
         with bound.env, bound.host_function:
             graphs = bound.host_function.device_ir.graphs
@@ -659,6 +701,28 @@ def _global_block(out: torch.Tensor) -> None:
         out[t] = t.index
 
 
+def _windows(
+    x: torch.Tensor, width: hl.constexpr, offset: hl.constexpr, reverse: hl.constexpr
+) -> torch.Tensor:
+    """Each consumer task's nested iterations read the producer's tiles of 16
+    in its window of ``width`` tiles, ``offset`` elements in (the groups in
+    reverse order with ``reverse``): the readiness keys of the producer's
+    tiles are a floor of the tile, a scalar relation the schedule may call
+    nondecreasing."""
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    groups = (n - offset) // (16 * width)
+    for t in hl.tile(n, block_size=16):
+        tmp[t] = x[t] + 1
+    for g in hl.tile(groups, block_size=1):
+        for k in hl.tile(width, block_size=1):
+            group = g.begin + reverse * (groups - 1 - 2 * g.begin)
+            base = offset + group * 16 * width + k.begin * 16
+            out[base + hl.arange(16)] = hl.load(tmp, [base + hl.arange(16)]) * 2
+    return out
+
+
 def _ints(*shape: int) -> torch.Tensor:
     return torch.zeros(shape, dtype=torch.int32)
 
@@ -816,6 +880,25 @@ _DYNAMIC = {
 }
 
 
+# Megakernels whose schedule calls scalar relations nondecreasing (or not):
+# name: (kernel, args).
+_MONOTONE = {
+    f"windows:{width}x{offset}{'r' if reverse else ''}:{n}": (
+        _static(_windows),
+        (torch.randn(n), width, offset, reverse),
+    )
+    for width, offset, reverse, n in (
+        (4, 0, 1, 256),
+        (3, 0, 0, 240),
+        (3, 0, 1, 240),
+        (4, 32, 0, 288),
+        (2, 0, 0, 256),
+        (2, 16, 1, 272),
+        (1, 0, 0, 128),
+    )
+}
+
+
 # The oracle's cases at static shapes: a dynamic megakernel needs a fixed task
 # capacity these do not have.
 _ORACLE = sorted(n for n, case in CASES.items() if case[0].settings.static_shapes)
@@ -825,13 +908,19 @@ _ORACLE = sorted(n for n, case in CASES.items() if case[0].settings.static_shape
 @skipIfTileIR("TileIR does not support barrier operations")
 @skipIfRefEager("barriers are placed only in compiled mode")
 @pytest.mark.parametrize(
-    "name", sorted(_ADVERSARIAL) + sorted(_DYNAMIC) + [f"oracle:{n}" for n in _ORACLE]
+    "name",
+    sorted(_ADVERSARIAL)
+    + sorted(_DYNAMIC)
+    + sorted(_MONOTONE)
+    + [f"oracle:{n}" for n in _ORACLE],
 )
 def test_every_claim_holds_on_the_enumerated_values(name: str) -> None:
+    config = {"pid_type": "persistent_blocked", "cross_loop_pipeline": "static"}
     if name.startswith("oracle:"):
         kernel, args, _precision, _unchecked = CASES[name[7:]]
-        config = {"pid_type": "persistent_blocked", "cross_loop_pipeline": "static"}
         contract = _contract(kernel, args, config, megakernel=True)
+    elif name in _MONOTONE:
+        contract = _contract(*_MONOTONE[name], config, megakernel=True)
     else:
         contract = _contract(*{**_ADVERSARIAL, **_DYNAMIC}[name])
     assert not contract.failures, (contract.failures, contract.checked)

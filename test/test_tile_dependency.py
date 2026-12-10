@@ -31,6 +31,7 @@ from helion._compiler.tile_dependency import TileDependencyKind
 from helion._compiler.tile_dependency import _access_region
 from helion._compiler.tile_dependency import _CoordinateRelationPiece
 from helion._compiler.tile_dependency import _interval_hull
+from helion._compiler.tile_dependency import _monotonicity
 from helion._compiler.tile_dependency import _simplify_logical_expression
 from helion._compiler.tile_dependency import allocation_regions_may_overlap
 from helion._compiler.tile_dependency import block_symbol
@@ -1982,6 +1983,69 @@ class TestTileDependency(TestCase):
         self.assertIsNotNone(
             partition.rekey_fine(Incidence.from_fibers(identity, keys_by_item=identity))
         )
+
+    def test_a_monotone_direction_holds_between_consecutive_integers(self) -> None:
+        """``_monotonicity``, the one monotonicity prover (scalar task orders,
+        hulls, clips): on random expressions of x and a held s (sums,
+        products, floor / ceiling, FloorDiv and Mod by numbers, Min / Max,
+        negations), as built and simplified, each direction it claims holds
+        between consecutive integers of x, at every s tried."""
+        import random
+
+        from torch.utils._sympy.functions import Identity
+        from torch.utils._sympy.functions import Max as SymbolicMax
+        from torch.utils._sympy.functions import Min as SymbolicMin
+
+        x, s = sympy.symbols("x s", integer=True)
+        rng = random.Random(0)
+        # Integer-valued, as indices are: a fraction only inside a floor.
+        fractions = [sympy.Rational(1, 2), sympy.Rational(-3, 2), sympy.Rational(2, 3)]
+
+        def expression(depth: int) -> sympy.Expr:
+            if depth == 0 or rng.random() < 0.2:
+                return rng.choice([x, x, s, sympy.Integer(rng.randint(-4, 4))])
+            a = expression(depth - 1)
+            c = rng.choice([-3, -2, -1, 1, 2, 3, 4])
+            return rng.choice(
+                [
+                    lambda: a + expression(depth - 1),
+                    lambda: c * a,
+                    lambda: -a,
+                    lambda: a * expression(depth - 1),
+                    lambda: sympy.floor(a * rng.choice(fractions)),
+                    lambda: sympy.ceiling(a / 2),
+                    lambda: FloorDiv(a, rng.choice([2, 3, -2])),
+                    lambda: sympy.Mod(a, 3),
+                    lambda: sympy.Min(a, expression(depth - 1)),
+                    lambda: sympy.Max(a, expression(depth - 1)),
+                    lambda: SymbolicMin(a, expression(depth - 1)),
+                    lambda: SymbolicMax(a, expression(depth - 1)),
+                ]
+            )()
+
+        claims = 0
+        for _ in range(400):
+            built = expression(4)
+            for e in (built, sympy.simplify(built)):
+                direction = _monotonicity(e, x)
+                if direction is None:
+                    continue
+                claims += 1
+                for held in (-2, 0, 3):
+                    values = [e.xreplace({x: v, s: held}) for v in range(-9, 10)]
+                    steps = [b - a for a, b in itertools.pairwise(values)]
+                    self.assertTrue(
+                        all(
+                            (step * direction >= 0) if direction else step == 0
+                            for step in steps
+                        ),
+                        (e, direction, held, values),
+                    )
+        self.assertGreater(claims, 200)
+        # A number of unknown sign (torch's Identity) or none (I) proves no
+        # direction: 5 - x times it is not nondecreasing.
+        for unknown in (Identity(2), sympy.I):
+            self.assertIsNone(_monotonicity(unknown * (5 - x), x))
 
     def test_interval_hull_needs_provable_overlap(self) -> None:
         n = sympy.Symbol("n", integer=True, positive=True)

@@ -2167,62 +2167,6 @@ class CoordinateRelation:
         return upper
 
 
-def _expression_is_nondecreasing_in(
-    expression: sympy.Expr,
-    source_symbol: sympy.Symbol,
-) -> bool:
-    """Recognize the intentionally small monotone scalar expression grammar."""
-    expression = sympy.simplify(expression)
-    if source_symbol not in expression.free_symbols:
-        return not expression.free_symbols
-    if expression.free_symbols != {source_symbol}:
-        return False
-    if expression == source_symbol:
-        return True
-    if isinstance(expression, sympy.Add) or expression.func in (
-        sympy.Min,
-        sympy.Max,
-        SymbolicMin,
-        SymbolicMax,
-    ):
-        return all(
-            _expression_is_nondecreasing_in(term, source_symbol)
-            for term in expression.args
-        )
-    if isinstance(expression, sympy.Mul):
-        varying = tuple(
-            cast("sympy.Expr", factor)
-            for factor in expression.args
-            if source_symbol in factor.free_symbols
-        )
-        constant = sympy.prod(
-            factor
-            for factor in expression.args
-            if source_symbol not in factor.free_symbols
-        )
-        return (
-            not constant.free_symbols
-            and len(varying) == 1
-            and constant.is_nonnegative is True
-            and _expression_is_nondecreasing_in(varying[0], source_symbol)
-        )
-    if expression.func in (sympy.floor, sympy.ceiling):
-        return _expression_is_nondecreasing_in(
-            cast("sympy.Expr", expression.args[0]), source_symbol
-        )
-    if expression.func is FloorDiv:
-        numerator, denominator = expression.args
-        return (
-            not denominator.free_symbols
-            and denominator.is_integer is True
-            and denominator.is_positive is True
-            and _expression_is_nondecreasing_in(
-                cast("sympy.Expr", numerator), source_symbol
-            )
-        )
-    return False
-
-
 def _scalar_relation_is_nondecreasing(relation: CoordinateRelation) -> bool:
     """Prove monotonicity on every piece and across all piece boundaries."""
     if (
@@ -2270,7 +2214,7 @@ def _scalar_relation_is_nondecreasing(relation: CoordinateRelation) -> bool:
             or (previous_last is not None and first < previous_last)
             or (
                 end - begin > 1
-                and not _expression_is_nondecreasing_in(value, source_symbol)
+                and _monotonicity(sympy.simplify(value), source_symbol) not in (0, 1)
             )
         ):
             return False
@@ -3052,9 +2996,11 @@ def _monotonicity(expression: sympy.Expr, symbol: sympy.Symbol) -> int | None:
             sympy.Mul(*(f for f in arguments if symbol not in f.free_symbols)),
         )
         direction = _monotonicity(varying[0], symbol) if len(varying) == 1 else None
-        if direction is None or not constant.is_number or constant.is_zero:
+        # A number of unknown sign (or 0) gives no direction.
+        sign = 1 if constant.is_positive else -1 if constant.is_negative else None
+        if direction is None or not constant.is_number or sign is None:
             return None
-        return direction if constant.is_positive else -direction  # pyrefly: ignore [missing-attribute]
+        return direction * sign
     if expression.func in (sympy.floor, sympy.ceiling):
         return _monotonicity(arguments[0], symbol)
     # pyrefly: ignore [missing-attribute]
