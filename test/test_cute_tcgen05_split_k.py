@@ -263,11 +263,8 @@ class TestCuteTcgen05SplitK(RefEagerTestDisabled, TestCase):
         # More splits than K tiles.
         with self.assertRaises(helion.exc.InvalidConfig):
             bound.to_code(_config([128, 128, 64], 8))
-        # Persistent and clustered pipelines keep whole K loops.
-        with self.assertRaises(helion.exc.InvalidConfig):
-            bound.to_code(
-                _config([128, 128, 64], 2, pid_type="persistent_blocked", stages=2)
-            )
+        # A flat CTA pair keeps whole K loops (a persistent pid type splits
+        # them into scheduler units: test_cute_tcgen05_persistent_split_k).
         with self.assertRaises(
             (helion.exc.InvalidConfig, helion.exc.BackendUnsupported)
         ):

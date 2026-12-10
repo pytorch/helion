@@ -5,7 +5,9 @@ input, one with torch's c10 headers, one with a reduction's threadgroup
 scratch, one that writes part of an output the host zeroes, an MPP
 matmul over device views, and a fragment matmul on the M5's 16x16 atom.
 A dynamic-shape kernel's launch, captured once, reads its sizes at run
-time: it runs at several sizes, matching eager.
+time: it runs at several sizes, matching eager.  Launches of ``hl.barrier()``
+phases, per tile and ticketed, start their counters from MLX's zero fill on
+every call.
 Needs an Apple GPU and mlx."""
 
 from __future__ import annotations
@@ -20,9 +22,11 @@ import numpy as np
 import pytest
 import torch
 
+import helion
 from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import addmm_k_loop
+from helion._testing.metal import lane_copy
 from helion._testing.metal import mpp_only
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal_export import add_one
@@ -35,13 +39,13 @@ from helion._testing.metal_export import shift
 from helion._testing.metal_export import widen
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import views_epilogue
+from helion._testing.metal_phases import split_attention
+from helion._testing.metal_phases import split_rows_then_sum
 from helion._testing.metal_preamble import erf_of
 from helion.runtime import capture_metal_launches
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    import helion
 
 DEVICE = "mps"
 
@@ -107,6 +111,12 @@ class TestRunUnderMLX(unittest.TestCase):
 
     def test_elementwise(self) -> None:
         self._check(add_one, (torch.randn(40, 72, device=DEVICE),))
+
+    def test_vector_copy_of_constant_input(self) -> None:
+        # MLX binds the seven-element input as constant, the output as device.
+        x = torch.arange(7, dtype=torch.float32, device=DEVICE)
+        config = helion.Config(block_sizes=[8], num_threads=[2])
+        torch.testing.assert_close(self._check(lane_copy, (x,), config), x.cpu())
 
     def test_baked_scalar(self) -> None:
         self._check(shift, (torch.randn(1000, device=DEVICE), 3.0))
@@ -266,6 +276,94 @@ class TestRuntimeSizesUnderMLX(unittest.TestCase):
             lambda args, _: [mx.array(args[0].view(torch.int32).numpy())],
             lambda w: w.to(torch.float32) * 2,
         )
+
+
+@_requires_mps_and_mlx
+class TestPhasesUnderMLX(unittest.TestCase):
+    """A launch of ``hl.barrier()`` phases under MLX: its ticket counters an
+    output MLX zero-fills before every call, the buffers its phases hand on
+    outputs too.  Each call matches Helion's own launch bit for bit: four
+    calls in one graph, each with counters of its own, and three in a row
+    evaluated one at a time, where MLX hands the next call the buffers the
+    last one freed, counters it left non-zero included.  Every grid is far
+    larger than what the GPU keeps resident (4096 threadgroups)."""
+
+    def _check(
+        self,
+        kernel: helion.Kernel,
+        args: tuple[object, ...],
+        config: helion.Config,
+        result: str,
+    ) -> None:
+        """``kernel``'s one launch under MLX, against Helion's launch:
+        ``result`` names the output to compare."""
+        import mlx.core as mx
+
+        (launch,) = capture_metal_launches(kernel, args, config)
+        k = launch.to_mlx(init_value=None)
+        self.assertEqual(k.init_value, 0.0)
+        fn = mx.fast.metal_kernel(
+            name=k.name,
+            input_names=list(k.input_names),
+            output_names=list(k.output_names),
+            source=k.source,
+            header=k.header,
+        )
+        dtypes = {torch.float32: mx.float32, torch.int32: mx.int32}
+        inputs = [mx.array(t.detach().cpu().numpy()) for t in k.inputs]
+        at = k.output_names.index(result)
+
+        def call() -> mx.array:
+            return fn(
+                inputs=inputs,
+                grid=k.grid,
+                threadgroup=k.threadgroup,
+                output_shapes=[list(s) for s in k.output_shapes],
+                output_dtypes=[dtypes[d] for d in k.output_dtypes],
+                init_value=k.init_value,
+            )[at]
+
+        expected = kernel.bind(args).compile_config(config)(*args)
+        torch.mps.synchronize()
+        expected = expected.cpu()
+        together = [call() for _ in range(4)]
+        mx.eval(together)
+        in_turn = []
+        for _ in range(3):
+            out = call()
+            mx.eval(out)
+            in_turn.append(out)
+        for i, out in enumerate([*together, *in_turn]):
+            with self.subTest(call=i):
+                self.assertTrue(torch.equal(torch.from_numpy(np.array(out)), expected))
+
+    def test_split_rows(self) -> None:
+        """Split-K row sums over 256 row tiles of 16 chunks: per tile (the
+        last arriver of a row tile adds its chunks) and ticketed (phase 1's
+        threadgroups wait for all of phase 0)."""
+        x = torch.randn(4096, 1000, device=DEVICE)
+        for barrier in ("per_tile", "ticketed"):
+            config = helion.Config(
+                block_sizes=[16, 64], pid_type="flat", metal_barrier=barrier
+            )
+            with self.subTest(barrier=barrier):
+                out = torch.empty(4096, device=DEVICE)
+                self._check(split_rows_then_sum, (x, out, 16), config, "out")
+
+    def test_split_attention(self) -> None:
+        """Split-key attention, its partials and log-sum-exps handed from
+        phase 0 to phase 1's merge."""
+        q = torch.randn(1024, 64, device=DEVICE)
+        k = torch.randn(512, 64, device=DEVICE)
+        v = torch.randn(512, 64, device=DEVICE)
+        o = torch.empty(64, 1024, 64, device=DEVICE)
+        config = helion.Config(
+            block_sizes=[16, 64, 32],
+            num_threads=[16, 8, 8],
+            metal_matmul="scalar",
+            pid_type="flat",
+        )
+        self._check(split_attention, (q, k, v, o), config, "out")
 
 
 if __name__ == "__main__":

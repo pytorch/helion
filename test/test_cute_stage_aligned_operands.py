@@ -36,6 +36,7 @@ from helion._testing.cute_cp_async_a import gemm_into
 from helion._testing.cute_cp_async_a import keyword_addmm_gemm
 from helion._testing.cute_cp_async_a import residual_gemm
 from helion._testing.cute_cp_async_a import two_output_gemm
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -238,10 +239,92 @@ def test_odd_gemm_operands_are_staged_and_tma_proven() -> None:
     ]
     assert bound.host_function.backend_rewrote_ast
     # The TMA producers the staged layout unlocks are checked on a GPU by
-    # ``TestCuteStageAlignedOperandsGpu`` below; the CPU target renders the
-    # host prologue only.
+    # ``TestCuteStageAlignedOperandsGpu`` below. The generated host code
+    # makes each copy through a copy kernel of the module
+    # (``lower_host_staged_copies``):
     code = bound.to_code(bound.config_spec.default_config())
-    assert "constant_pad_nd(a, [0, 63])" in code
+    assert "constant_pad_nd" not in code
+    for name in ("a", "b"):
+        assert f"{name} if not {name}.is_neg() else torch.empty_strided(" in code
+        assert (
+            f"{name}_staged = torch.empty((1025, 1088), dtype={name}.dtype, "
+            f"device={name}.device)"
+        ) in code
+        assert f"{name} = {name}_staged[:, :1025]" in code
+
+
+# The persistent 128-row CTA pairs over 64-deep k-blocks.
+_PAIR128_CONFIG = helion.Config(
+    block_sizes=[1, 128, 64, 64],
+    pid_type="persistent_blocked",
+    tcgen05_cluster_m=2,
+    tcgen05_cta_group="two",
+)
+
+
+def test_k_major_rows_stage_through_a_copy_kernel_into_the_k_wide_view() -> None:
+    # bf16 [8, 197, 197] @ [8, 197, 64]: 394-byte K rows (2 mod 16) no
+    # TensorMap addresses. The host copies A into 256-column rows in one pass,
+    # through a copy kernel of the module, where ``constant_pad_nd`` filled
+    # the padded rows and then copied through PyTorch's generic strided copy
+    # (20 + 65 us at 768 matrices on GB300, ahead of a 23 us GEMM):
+    #     a_staged = torch.empty((8, 197, 256), dtype=a.dtype, device=a.device)
+    #     _launcher(_helion_stage_copy_0_helion_bmm_into, (...), a if not a.is_neg()
+    #               else torch.empty_strided(...).copy_(a), a_staged, ...)
+    #     a = a_staged[:, :, :197]
+    # The GEMM's TensorMap is built on the K-wide slice (K = 3 x 64 + 5), so
+    # the last box's K tail is TMA zero-fill: the pad columns, which the copy
+    # leaves unwritten past the 16-byte packet that covers K, are never read.
+    a = torch.empty((8, 197, 197), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((8, 197, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    out = torch.empty((8, 197, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind(bmm_into, a, b, out)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 59])[:, :, :197]"
+    ]
+    # (the flat one-CTA tcgen05 tile over 64-deep k-blocks)
+    config = bound.config_spec.normalized_config(
+        helion.Config(block_sizes=[1, 64, 64, 64])
+    )
+    code = bound.to_code(config)
+    assert "constant_pad_nd" not in code
+    kernel = "_helion_stage_copy_0_helion_bmm_into"
+    allocate = code.index(
+        "a_staged = torch.empty((8, 197, 256), dtype=a.dtype, device=a.device)"
+    )
+    copy = code.index(f"_launcher({kernel}, (")
+    view = code.index("a = a_staged[:, :, :197]")
+    gemm = code.index("_launcher(_helion_bmm_into, ")
+    assert allocate < copy < view < gemm
+    # (a negated view is materialized with its own strides first: the copy
+    # kernel reads the strides it was compiled for)
+    assert (
+        ", a if not a.is_neg() else torch.empty_strided(a.size(), a.stride(), "
+        "dtype=a.dtype, device=a.device).copy_(a), a_staged, block=(256, 1, 1)"
+    ) in code
+    # The GEMM loads the K-wide view through TMA.
+    (plan,) = (p for p in wrapper_plans(code) if p["kind"] == "tcgen05_ab_tma")
+    assert plan["k_total_size"] == 197
+    assert "tma_atom_a" in code
+    # The copy reads at most K elements of a row and stores whole 16-byte
+    # packets into the 256-column rows.
+    assert "if sc_col + sc_j < 197:" in code
+    assert "sc_row * 256 + sc_col, divby=8" in code
+    assert "num_bits_per_copy=128" in code
+    assert f"{kernel}._helion_cute_use_pdl = True" in code
+    # The persistent 128-row CTA pairs, which run tall ragged batches
+    # (``batched_pair128_matrix``), load the same K-wide view.
+    paired = bound.to_code(bound.config_spec.normalized_config(_PAIR128_CONFIG))
+    assert "CtaGroup.TWO" in paired
+    assert f"_launcher({kernel}, (" in paired
+    (plan,) = (p for p in wrapper_plans(paired) if p["kind"] == "tcgen05_ab_tma")
+    assert plan["k_total_size"] == 197
+    # An M-major operand keeps ``constant_pad_nd``, which re-lays it out
+    # K-major (the copy kernel copies rows of the operand's unit-stride axis).
+    wide = _bind(residual_gemm, *_x_transposed_args(1018, 640))
+    wide_code = wide.to_code(wide.config_spec.default_config())
+    assert "a = torch.constant_pad_nd(a, [0, 64])[:, :512]" in wide_code
+    assert "_helion_stage_copy_" not in wide_code
 
 
 def test_only_the_unaligned_operand_is_staged() -> None:
@@ -899,13 +982,22 @@ _bmm_into = helion.kernel(bmm_into, static_shapes=True)
 @onlyBackends(["cute"])
 @skipIfNotCUDA()
 class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
-    def _check(self, a: torch.Tensor, b: torch.Tensor, staged: tuple[str, ...]) -> None:
+    def _check(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        copied: tuple[str, ...] = (),
+        padded: tuple[str, ...] = (),
+    ) -> None:
+        # ``copied``: staged through the module's copy kernel (rows of the
+        # unit-stride axis); ``padded``: re-laid out by ``constant_pad_nd``.
         bound = _gemm.bind((a, b))
         config = bound.config_spec.default_config()
         code = bound.to_code(config)
         for name in ("a", "b"):
-            self.assertEqual(f"{name} = torch.constant_pad_nd(" in code, name in staged)
-        if staged:
+            self.assertEqual(f"{name}_staged = torch.empty(" in code, name in copied)
+            self.assertEqual(f"{name} = torch.constant_pad_nd(" in code, name in padded)
+        if copied or padded:
             self.assertIn("tma_tensor_a", code)
             self.assertIn("tma_tensor_b", code)
         bound.set_config(config)
@@ -914,12 +1006,30 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
     def test_odd_rows_both_operands(self) -> None:
         a = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)
-        self._check(a, b, ("a", "b"))
+        self._check(a, b, copied=("a", "b"))
 
     def test_odd_k_stages_a_only(self) -> None:
         a = torch.randn(512, 1025, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(1025, 512, device=DEVICE, dtype=torch.bfloat16)
-        self._check(a, b, ("a",))
+        self._check(a, b, copied=("a",))
+
+    def test_negated_view_operands_are_materialized_with_their_strides(
+        self,
+    ) -> None:
+        # A lazily negated view (``torch._neg_view``) is materialized with
+        # its own strides ahead of the copy kernel
+        # (``torch.empty_strided(...).copy_(a)``): the kernel reads the
+        # strides it was compiled for, which ``resolve_neg()`` would not keep
+        # for rows with gaps between them (strides (1026, 1) -> (1025, 1)),
+        # and the CuTe launcher takes no negated view. Dense and gapped rows.
+        b = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)
+        for storage in (
+            torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(1025, 1026, device=DEVICE, dtype=torch.bfloat16)[:, :1025],
+        ):
+            negated = torch._neg_view(storage)
+            self.assertTrue(negated.is_neg())
+            self._check(negated, b, copied=("a", "b"))
 
     def test_transposed_odd_operand(self) -> None:
         a = torch.randn(1025, 512, device=DEVICE, dtype=torch.bfloat16)
@@ -927,11 +1037,46 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
         # ``a.T`` ([512, 1025], strides (1, 512)) has 1024-byte outer strides
         # and stays in place; ``b.T`` ([1025, 512], strides (1, 1025)) has
         # 2050-byte outer strides and is relaid out row-major.
-        self._check(a.T, b.T, ("b",))
+        self._check(a.T, b.T, padded=("b",))
 
     def test_aligned_operands_untouched(self) -> None:
         a = torch.randn(1024, 1024, device=DEVICE, dtype=torch.bfloat16)
-        self._check(a, a, ())
+        self._check(a, a)
+
+    def test_batched_odd_rows_copy_through_the_copy_kernel(self) -> None:
+        # The copy kernel stages each matrix's 394-byte K rows (K = 197:
+        # three 64-deep k-blocks and a 5-column tail, which the K-wide view's
+        # TensorMap zero-fills) into 256-column rows ahead of the GEMM, bf16
+        # and fp16, from a contiguous batch and from rows 1 to 197 of
+        # [8, 198, 197] storage (a 2-byte base, a batch stride of 39006), on
+        # the default, a flat 64-row tile and the persistent 128-row CTA
+        # pairs; the outputs start as NaN.
+        storage = torch.randn(8, 198, 197, device=DEVICE, dtype=torch.bfloat16)
+        for a in (
+            torch.randn(8, 197, 197, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(8, 197, 197, device=DEVICE, dtype=torch.float16),
+            storage[:, 1:],
+        ):
+            b = torch.randn(8, 197, 64, device=DEVICE, dtype=a.dtype)
+            out = torch.empty(8, 197, 64, device=DEVICE, dtype=a.dtype)
+            bound = _bmm_into.bind((a, b, out))
+            configs = [
+                bound.config_spec.default_config(),
+                bound.config_spec.normalized_config(
+                    helion.Config(block_sizes=[1, 64, 64, 64])
+                ),
+                bound.config_spec.normalized_config(_PAIR128_CONFIG),
+            ]
+            for config in configs:
+                code = bound.to_code(config)
+                self.assertNotIn("constant_pad_nd", code)
+                self.assertIn("a_staged = torch.empty((8, 197, 256)", code)
+                bound.set_config(config)
+                out.fill_(float("nan"))
+                bound(a, b, out)
+                torch.testing.assert_close(
+                    out.float(), torch.bmm(a.float(), b.float()), rtol=2e-2, atol=5e-2
+                )
 
 
 @pytest.mark.cuda

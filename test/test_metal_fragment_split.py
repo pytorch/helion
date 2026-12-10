@@ -260,10 +260,18 @@ class TestFragmentSplit(TestCase):
             range_num_stages=[2],
         )
         msl = render_msl(nvfp4_rows, nvfp4_cpu_args(), config)
-        # SIMD group g's first tile is K 16 * g; its next, four tiles on.
-        self.assertRegex(msl, r"auto _early_0_next = x\[.* \+ _frag_sg \* 16 \+ ")
+        # SIMD group g's first tile is K 16 * g; its next, four tiles on: of
+        # x, and of the weight's words and scales, whose masks over whole
+        # tiles hold (``fragment_mma.whole_masks``).
+        for tensor, step in (
+            ("x", r"offset_\d+ \+ 64"),
+            ("wq", r"offset_\d+ / 8 \+ 8"),
+        ):
+            self.assertRegex(
+                msl, rf"auto _early_\d+_next = {tensor}\[.* \+ _frag_sg \* \d+ \+ "
+            )
+            self.assertRegex(msl, rf"  _early_\d+_next = {tensor}\[.* \+ {step}\];")
         self.assertRegex(msl, r"if \(offset_\d+ \+ 64 < 256\) \{")
-        self.assertRegex(msl, r"  _early_0_next = x\[.* \+ offset_\d+ \+ 64\];")
         x, y = _xy()
         msl = render_msl(filled, (x, y), fragment_config([16, 16, 16], num_warps=4))
         self.assertIn(

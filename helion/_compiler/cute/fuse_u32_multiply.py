@@ -197,7 +197,7 @@ def _emit_native_product(
     node: torch.fx.Node,
     product: _LimbProduct,
     word: str,
-) -> None:
+) -> torch.fx.Node:
     args: list[torch.fx.Node] = []
     instructions = [".reg .b32 product;"]
     operands: list[str] = []
@@ -228,20 +228,19 @@ def _emit_native_product(
         )
         replacement.meta = dict(node.meta)
     node.replace_all_uses_with(replacement)
+    return replacement
 
 
-def fuse_u32_multiply(graph: torch.fx.Graph) -> int:
-    """Replace proven int64 limb multiplication results, returning their count."""
-    changed = 0
+def fuse_u32_multiply(graph: torch.fx.Graph) -> dict[torch.fx.Node, torch.fx.Node]:
+    """Replace proven int64 limb multiplication results; return each replaced
+    node with its replacement."""
+    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     for node in list(graph.nodes):
         if (product := _match_low(node)) is not None:
-            _emit_native_product(graph, node, product, "lo")
+            replaced[node] = _emit_native_product(graph, node, product, "lo")
         elif (product := _match_high(node)) is not None:
-            _emit_native_product(graph, node, product, "hi")
-        else:
-            continue
-        changed += 1
-    if changed:
+            replaced[node] = _emit_native_product(graph, node, product, "hi")
+    if replaced:
         graph.eliminate_dead_code(is_impure_node=is_impure_node)
         graph.lint()
-    return changed
+    return replaced

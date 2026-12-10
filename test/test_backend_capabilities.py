@@ -4,6 +4,7 @@ predicates they replaced, the loop-graph walker descends for-loops only, and
 
 from __future__ import annotations
 
+import ast
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,7 @@ import torch
 from torch.fx import Graph
 
 import helion
+from helion import _compat
 from helion import exc
 from helion._compiler import backend_registry
 from helion._compiler.aten_lowering import AtenLowering
@@ -25,6 +27,7 @@ from helion._compiler.device_ir import iter_loop_graph_nodes
 from helion._compiler.per_thread_planning import _graph_used_block_ids
 from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import cpu_bind
+from helion.autotuner.config_spec import VALID_CROSS_LOOP_PIPELINES
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import NumThreadsSpec
@@ -57,11 +60,28 @@ class TestCapabilityHooks(unittest.TestCase):
             # The gluon backend answers as Triton, whose lowering it compiles.
             name = "triton" if registered == "gluon" else registered
             with self.subTest(backend=registered):
-                self.assertEqual(
-                    backend.reserved_device_names(),
-                    frozenset({"_"}) if name == "cute" else frozenset(),
-                )
+                reserved = backend.reserved_device_names()
+                if name == "metal":
+                    # A sample of each kind: the phase and reduction
+                    # namespaces, a helper the body calls by name, a vector
+                    # type name and a word of the MSL.
+                    self.assertLessEqual(
+                        {
+                            "helion_phase",
+                            "helion_red",
+                            "helion_bf16_cast",
+                            "uint4",
+                            "threadgroup",
+                        },
+                        reserved,
+                    )
+                else:
+                    self.assertEqual(
+                        reserved, {"cute": frozenset({"_"})}.get(name, frozenset())
+                    )
                 self.assertEqual(backend.output_only_names(), [])
+                # An MPS kernel takes no part in a process group.
+                self.assertEqual(backend.kernels_sync_across_ranks, name != "metal")
                 self.assertEqual(
                     backend.lowers_integer_powers, codegen_name in ("triton", "cute")
                 )
@@ -89,12 +109,33 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertEqual(
                     backend.lowers_chunk_unbind, name in ("triton", "cute")
                 )
+                self.assertEqual(backend.takes_stack_tensor_store_calls, name == "cute")
                 for pid_type in ("flat", "xyz", "persistent_interleaved"):
                     self.assertEqual(
                         backend.barrier_allows_pid_type(pid_type),
-                        pid_type in ("flat", "persistent_interleaved")
-                        and name == "cute",
+                        (
+                            pid_type in ("flat", "persistent_interleaved")
+                            and name == "cute"
+                        )
+                        or (pid_type == "flat" and name == "metal"),
                     )
+                # cross_loop_pipelines: cute lowers only the grid barrier;
+                # the Triton family adds the PTX static/dynamic pipelines on
+                # NVIDIA and narrows to the barrier on HIP.  Every other
+                # backend keeps the base default.
+                if name == "cute":
+                    expected_pipelines: tuple[str, ...] = ("barrier",)
+                elif name in ("triton", "gluon", "tileir"):
+                    expected_pipelines = (
+                        ("barrier",) if _compat.is_hip() else VALID_CROSS_LOOP_PIPELINES
+                    )
+                else:
+                    expected_pipelines = VALID_CROSS_LOOP_PIPELINES
+                self.assertEqual(backend.cross_loop_pipelines(), expected_pipelines)
+                if name in ("triton", "gluon", "tileir"):
+                    # the HIP narrowing, pinned platform-independently
+                    with patch("helion._compat.is_hip", return_value=True):
+                        self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
                 self.assertEqual(backend.supports_augmented_assign, name != "cute")
                 self.assertEqual(backend.folds_static_program_counts, name == "cute")
                 self.assertEqual(
@@ -167,10 +208,16 @@ class TestCapabilityHooks(unittest.TestCase):
         documented no-op defaults on every other backend: ``None`` / ``False``
         answers, the input returned unchanged, and no mutation of the lists
         they are handed.  The defaults never look at their arguments.  Metal
-        overrides ``rewrite_lowered_root`` and ``after_device_codegen`` for
-        the guards on a root's stores, which ``test_metal_multi_root.py``
-        tests; its ``after_device_codegen`` does nothing before a root was
-        lowered."""
+        overrides ``validate_codegen_config``, ``rewrite_lowered_root`` and
+        ``after_device_codegen`` for ``hl.barrier()`` and kernels with several
+        roots, which ``test_metal_phase_codegen.py`` and
+        ``test_metal_multi_root.py`` test; its ``after_device_codegen`` does
+        nothing before a root was lowered.  Its ``finish_device_loop_body``
+        records the thread axes a finished loop gave its blocks, for a
+        reduction after the loop, which ``test_metal_exited_reduction.py``
+        tests.  Its ``finalize_kernel_def`` records the alias checks of the
+        kernel's stores, which ``test_metal_repeated_loop.py`` tests, and its
+        ``new_device_state`` starts them empty."""
         arg = SimpleNamespace()
         ctx = SimpleNamespace(
             device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
@@ -185,17 +232,28 @@ class TestCapabilityHooks(unittest.TestCase):
                 if name != "metal":
                     self.assertFalse(backend.rewrite_lowered_root(arg, arg, body))
                     self.assertEqual(body, [arg])
+                    self.assertIsNone(backend.validate_codegen_config(arg, arg, arg))
                 # Metal's does nothing before a root was lowered.
                 self.assertIsNone(backend.after_device_codegen(arg, arg, arg))
                 self.assertIs(backend.explain_root_failure(arg, error), error)
-                self.assertIsNone(backend.validate_codegen_config(arg, arg, arg))
                 self.assertIsNone(backend.prepare_device_loop(arg, arg, arg))
                 outputs: list[object] = [arg]
-                self.assertIsNone(
-                    backend.finish_device_loop_body(arg, arg, outputs, {})
-                )
+                if name != "metal":
+                    self.assertIsNone(
+                        backend.finish_device_loop_body(arg, arg, outputs, {})
+                    )
                 self.assertEqual(outputs, [arg])
-                if name != "gluon":  # gluon finalizes its ring and pipelining
+                if name == "pallas":
+                    # pallas reads the kernel's name (it refuses a kernel
+                    # named like a helper its code calls) and leaves a kernel
+                    # of an ordinary name as it is
+                    kernel = ast.parse("def _helion_k():\n    pass").body[0]
+                    before = ast.dump(kernel)
+                    self.assertEqual(backend.finalize_kernel_def(kernel, [], ctx), [])
+                    self.assertEqual(ast.dump(kernel), before)
+                # gluon finalizes its ring and pipelining; Metal records the
+                # alias checks of the kernel's stores on its device function.
+                elif name not in ("gluon", "metal"):
                     self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
                 statements: list[object] = [arg]
                 result = backend.finalize_host_statements(arg, arg, statements)
@@ -237,7 +295,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertFalse(backend.roots_fissioned(arg))
                 self.assertIsNone(backend.new_env_state())
                 self.assertIsNone(backend.new_codegen_state())
-                self.assertIsNone(backend.new_device_state(arg))
+                # Metal's holds the storage pairs its launch checks, none yet.
+                self.assertEqual(
+                    backend.new_device_state(arg), {} if name == "metal" else None
+                )
                 surface = backend.config_spec_extension()
                 self.assertIsNone(surface.explain_unavailable_key("block_sizes", arg))
                 self.assertIsNone(

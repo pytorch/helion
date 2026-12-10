@@ -5,6 +5,7 @@ import functools
 import math
 import types
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import ClassVar
 from typing import Literal
 
@@ -17,6 +18,7 @@ from .kernel_args import _input_tree_leaves
 
 if TYPE_CHECKING:
     from typing import Callable
+    from typing import Iterator
 
     from ..runtime.settings import Settings
 
@@ -47,6 +49,9 @@ ACCURACY_POISON_BYTE = 0xDE
 _ALLOCATOR_SMALL_POOL_MAX_BYTES = 1 << 20
 # The allocator's smallest block.
 _ALLOCATOR_MIN_BLOCK_BYTES = 512
+# ``segment_pool_id`` of the allocator's own pool in a memory snapshot; a pool
+# the caller allocates into (``torch.cuda.use_mem_pool``) has another.
+_ALLOCATOR_OWN_POOL = (0, 0)
 
 
 def accuracy_poison_value(dtype: torch.dtype) -> torch.Tensor:
@@ -56,7 +61,51 @@ def accuracy_poison_value(dtype: torch.dtype) -> torch.Tensor:
     )[0]
 
 
-def poison_cached_device_memory(device: torch.device | None = None) -> None:
+def _free_block_sizes(segment: dict[str, Any], probe: int) -> Iterator[int]:
+    """The sizes of the blocks of ``segment`` that are free once the
+    allocation at address ``probe`` is released.
+
+    ``segment`` is an entry of ``torch.cuda.memory_snapshot()``, whose blocks
+    follow one another from the segment's address.  The allocator joins a
+    block it frees with the free blocks beside it, so the probe's block
+    counts with those as the one block they become.
+    """
+    at = segment["address"]
+    size = 0
+    for block in segment["blocks"]:
+        if block["state"] == "inactive" or at == probe:
+            size += block["size"]
+        elif size:
+            yield size
+            size = 0
+        at += block["size"]
+    if size:
+        yield size
+
+
+def unlisted_allocator_backend(device: torch.device | None = None) -> str | None:
+    """The CUDA allocator backend of this process when it lists no blocks.
+
+    ``poison_cached_device_memory`` finds the free blocks in a memory
+    snapshot, which torch's own caching allocator alone has
+    (``torch.cuda.memory.get_allocator_backend()`` is ``"native"``): under
+    ``backend:cudaMallocAsync`` or a pluggable allocator
+    (``torch.cuda.memory.change_current_allocator``)
+    ``torch.cuda.memory_snapshot()`` raises.  The name torch gives such a
+    backend; None for torch's own allocator, and where ``device`` (the
+    current CUDA device when None) is not a CUDA device.
+    """
+    if not torch.cuda.is_available():
+        return None
+    if device is not None and device.type != "cuda":
+        return None
+    backend = torch.cuda.memory.get_allocator_backend()
+    return None if backend == "native" else backend
+
+
+def poison_cached_device_memory(
+    device: torch.device | None = None, *, only_exact: bool = False
+) -> None:
     """Fill the caching allocator's free blocks on ``device`` with poison.
 
     A kernel's fresh ``torch.empty`` outputs come from these blocks.  The
@@ -80,6 +129,53 @@ def poison_cached_device_memory(device: torch.device | None = None) -> None:
     private pool) cannot be served from it, so it would allocate a new
     segment instead -- on every call, growing the reservation until the
     device is full.  CUDA / ROCm allocators only; a no-op elsewhere.
+
+    The blocks are listed from a memory snapshot taken while a probe
+    allocation is alive, whose segment tells the stream and the pool.  When
+    the device has no room for the probe, nothing is claimed: that failure
+    is the poison's own, not the run's that follows.
+
+    Under an allocator that is not torch's own (``backend:cudaMallocAsync``,
+    a pluggable allocator) nothing is claimed: freed-memory poisoning is
+    skipped because the allocator lists no blocks
+    (``unlisted_allocator_backend``; ``torch.cuda.memory_snapshot()`` raises
+    there).  The call returns before the probe, and the run that follows is
+    judged without the poison, as runs were before the poison existed.  A
+    search says so once per process
+    (``LocalBenchmarkProvider._warn_unpoisoned_allocator``).
+
+    Under torch's own allocator, the claims are exact where a request is
+    served, at the size asked for, from the smallest free block that holds
+    it.  That is known of one configuration, the allocator's default: no
+    setting of any name (the settings torch reports, those of
+    ``PYTORCH_ALLOC_CONF`` or set while running, are empty), when the probe
+    came from the allocator's own pool and the device has no expandable
+    segment (the settings do not tell: emptied, they leave
+    ``expandable_segments`` as it was).  There the probe's block is listed
+    as the free block it becomes once the probe is released
+    (``_free_block_sizes``): the listed sizes are those of the blocks that
+    are free when the claims are made, and the claims, the largest first
+    and held until all are made, each take a block of their size.
+
+    In every other configuration the blocks are listed and claimed as they
+    were before the default configuration got its own listing: as the
+    snapshot has them, the probe's block without the probe's bytes.  There
+    a claim is not always served from the block it was listed for.  Its
+    size may be one the allocator rounds up (``roundup_power2_divisions``),
+    its block one the allocator serves no request from (an expandable
+    segment's, once ``expandable_segments`` is off again), or the pool the
+    caller's, which may hand out its blocks whole
+    (``MemPool(no_split=True)``); a setting that changes none of this is
+    not told from one that does, and a torch that does not report its
+    settings counts as one with settings.  What these claims leave
+    unpoisoned, and the segment a missed claim can reserve on every call,
+    are recorded in KNOWN_GAPS.md
+    (``poison-claims-under-configured-allocator``).  With ``only_exact``
+    nothing is claimed in these configurations, for a caller that would
+    rather run without the poison than at that cost: the call returns
+    before the probe where the settings tell, and after an unfilled probe
+    where only the snapshot does (a pool of the caller's, an expandable
+    segment).
     """
     if not torch.cuda.is_available():
         return
@@ -87,14 +183,34 @@ def poison_cached_device_memory(device: torch.device | None = None) -> None:
         device = torch.device("cuda", torch.cuda.current_device())
     if device.type != "cuda":
         return
+    if unlisted_allocator_backend(device) is not None:
+        # No snapshot to list the free blocks from (it raises): nothing is
+        # allocated, and the run goes on without the poison.
+        return
     index = device.index if device.index is not None else torch.cuda.current_device()
-    # a block-sized probe, poisoned so that its own block is too once freed
-    probe = torch.full(
-        [_ALLOCATOR_MIN_BLOCK_BYTES],
-        ACCURACY_POISON_BYTE,
-        dtype=torch.uint8,
-        device=device,
-    )
+    # (a binding of ``torch._C``: where a torch does not have it, the
+    # allocator counts as configured, for its settings cannot be told)
+    read_settings = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+    exact = read_settings is not None and read_settings() == ""
+    if only_exact and not exact:
+        return
+    try:
+        # A block-sized probe. Its block is poisoned once it is freed: by
+        # the probe's own fill, or (only_exact, which either claims the
+        # block the probe joins or leaves the device as it found it) by
+        # that claim.
+        probe = (
+            torch.empty([_ALLOCATOR_MIN_BLOCK_BYTES], dtype=torch.uint8, device=device)
+            if only_exact
+            else torch.full(
+                [_ALLOCATOR_MIN_BLOCK_BYTES],
+                ACCURACY_POISON_BYTE,
+                dtype=torch.uint8,
+                device=device,
+            )
+        )
+    except torch.OutOfMemoryError:
+        return
     address = probe.data_ptr()
     segments = [s for s in torch.cuda.memory_snapshot() if s["device"] == index]
     del probe
@@ -111,15 +227,28 @@ def poison_cached_device_memory(device: torch.device | None = None) -> None:
         # nothing is cached to be recycled
         return
     stream, pool = probe_segment
+    # The snapshot is asked for what the settings do not tell: the pool the
+    # probe came from, and expandable segments.  An emptied settings string
+    # does not reset ``expandable_segments`` (it stays as it was), so empty
+    # settings are no word that the device has no such segment.
+    exact = (
+        exact
+        and pool == _ALLOCATOR_OWN_POOL
+        and not any(segment["is_expandable"] for segment in segments)
+    )
+    if only_exact and not exact:
+        return
     requests: list[int] = []
     for segment in segments:
         if segment["stream"] != stream or segment["segment_pool_id"] != pool:
             continue
         small = segment.get("segment_type") == "small"
-        for block in segment["blocks"]:
-            if block["state"] != "inactive":
-                continue
-            size = block["size"]
+        sizes = (
+            _free_block_sizes(segment, address)
+            if exact
+            else (b["size"] for b in segment["blocks"] if b["state"] == "inactive")
+        )
+        for size in sizes:
             if small:
                 full, rest = divmod(size, _ALLOCATOR_SMALL_POOL_MAX_BYTES)
                 requests.extend([_ALLOCATOR_SMALL_POOL_MAX_BYTES] * full)

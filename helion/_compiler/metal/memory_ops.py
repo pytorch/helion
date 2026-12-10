@@ -26,6 +26,9 @@ from . import mpp_matmul
 from .factored_dims import FactoredValue
 from .factored_dims import factored_load
 from .factored_dims import factored_store
+from .lane_fold import INSIDE_SLICE_GLOBAL
+from .lane_fold import load_mask_other
+from .lane_fold import tl_load
 
 if TYPE_CHECKING:
     from ..indexing_strategy import PerDimIndexing
@@ -103,7 +106,7 @@ def _position_lane_offset(
             f"{lanes.get(i, index)} * "
             f"{state.device_function.tensor_stride(tensor, i).name}"
             for i, index in enumerate(per_dim.dim_index_exprs)
-            if not env.known_equal(tensor.size(i), 1)
+            if lanes.get(i, index) != "0" and not env.known_equal(tensor.size(i), 1)
         )
     )
 
@@ -250,6 +253,33 @@ def _tile_index_load(
     )
 
 
+def _record_inside_slices(
+    state: CodegenState, tensor: torch.Tensor, subscript: list[object]
+) -> None:
+    """Record the index of each full ``:`` slice of *tensor* that no mask
+    bounds as a module global (``INSIDE_SLICE_GLOBAL``): it walks positions
+    0 to the dim's size, each inside the dim whatever else holds."""
+    dims = [k for k in subscript if k is not None]
+    if len(dims) != tensor.ndim or any(isinstance(k, torch.Tensor) for k in dims):
+        return
+    env = CompileEnvironment.current()
+    name = state.device_function.tensor_arg(tensor).name
+    for i, k in enumerate(dims):
+        size = tensor.size(i)
+        if k != slice(None) or env.known_equal(size, 1):
+            continue
+        block_id = env.allocate_reduction_dimension(size).block_id
+        if (
+            not state.codegen.active_device_loops.get(block_id)
+            or state.codegen.mask_var(block_id) is not None
+        ):
+            continue
+        index = state.codegen.index_var(block_id)
+        state.codegen.ensure_module_statements(
+            f"{INSIDE_SLICE_GLOBAL}{name}__{index} = {(name, index)!r}"
+        )
+
+
 @_decorators.codegen(load, "metal")
 def _(state: CodegenState) -> ast.AST | FactoredValue:
     # Metal delegates to the same PointerIndexingStrategy as Triton, except
@@ -293,7 +323,16 @@ def _(state: CodegenState) -> ast.AST | FactoredValue:
                 state, tensor, [*subscript], extra_mask, lanes, masks
             )
         strategy = device_fn.get_indexing_strategy(indexing_idx)
-        return strategy.codegen_load(
+        loaded = strategy.codegen_load(
             state, tensor, [*subscript], extra_mask, eviction_policy, None
         )
+        # Only a masked load keeps a slice's positions (``msl_ast_walker.
+        # select_masked_loads``), and a record keys the kernel's launch plans
+        # on its buffers' relations (``_MetalKernel._plan_keys_relations``).
+        if any(
+            (load := tl_load(node)) is not None and load_mask_other(load) is not None
+            for node in ast.walk(loaded)
+        ):
+            _record_inside_slices(state, tensor, [*subscript])
+        return loaded
     raise exc.BackendUnsupported("metal", f"load tensor type: {type(tensor)}")

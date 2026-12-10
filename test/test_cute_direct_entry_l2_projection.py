@@ -70,10 +70,13 @@ def test_direct_entry_projection_owns_only_its_mapped_root(
         "l2_groupings": values,
         "tcgen05_tvm_ffi_launch": True,
         "unrelated_coordinate": 7,
+        # A kernel's own tunable, named like an option of the pipeline.
+        "tcgen05_a_scale": 4,
     }
     repair._fix_target1_tvm_ffi_search_config(metadata, config)
     assert config["l2_groupings"] == expected
     assert config["unrelated_coordinate"] == 7
+    assert config["tcgen05_a_scale"] == 4
     assert values == original
     first = deepcopy(config)
     repair._fix_target1_tvm_ffi_search_config(metadata, config)

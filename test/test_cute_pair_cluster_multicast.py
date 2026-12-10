@@ -12,6 +12,7 @@ GPU, the numerics against torch and bitwise against the 2x1 pair.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -32,7 +33,7 @@ import helion.language as hl
 if TYPE_CHECKING:
     from torch import Tensor
 
-pytestmark = skipUnlessBackends(["cute"])
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 PAIR = {
     "pid_type": "persistent_interleaved",
@@ -53,6 +54,11 @@ CLUSTER_LINES = (
     "_launcher(",
     "_MAX_ACTIVE_CLUSTERS",
 )
+# Bulk TMA L2 prefetch runs only on ``cluster_n == 1`` (2x2 A multicast splits
+# A across the N pair, so ``cute_mma`` skips ``tcgen05_tma_l2_prefetch`` at
+# ``cluster_n == 2``).
+TMA_L2_PREFETCH_MARKER = "tcgen05_l2_tma_pf_"
+TMA_L2_PREFETCH_GUARD = "tcgen05_ab_producer_state.count == cutlass.Int32(0)"
 
 
 def gemm(x: Tensor, w: Tensor) -> Tensor:
@@ -106,14 +112,25 @@ def _bind(fn, m: int, n: int, k: int):
 
 
 def _cluster_lines_only(code_a: str, code_b: str) -> set[str]:
-    """Lines on one side only, asserted to be cluster lines; returns them."""
+    """Lines on one side only, asserted to be cluster lines (or 2x1-only bulk
+    TMA L2 prefetch lines on ``code_a``); returns them."""
     lines_a = {line.strip() for line in code_a.splitlines()}
     lines_b = {line.strip() for line in code_b.splitlines()}
+    only_a = lines_a - lines_b
+    has_prefetch = any(TMA_L2_PREFETCH_MARKER in line for line in only_a)
     changed = lines_a ^ lines_b
     assert changed
-    assert all(any(marker in line for marker in CLUSTER_LINES) for line in changed), (
-        changed
-    )
+    assert all(
+        any(marker in line for marker in CLUSTER_LINES)
+        or (
+            line in only_a
+            and (
+                TMA_L2_PREFETCH_MARKER in line
+                or (has_prefetch and TMA_L2_PREFETCH_GUARD in line)
+            )
+        )
+        for line in changed
+    ), changed
     return changed
 
 
@@ -139,8 +156,14 @@ def _assert_2x2_render(code: str) -> None:
         "tcgen05_ab_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
         "cutlass.pipeline.Agent.Thread, cutlass.Int32(2))"
     ) in code
-    # Each pair's V-leader issues the MMA and the release.
-    assert "block_idx_in_cluster()) % cutlass.Int32(2) == cutlass.Int32(0)" in code
+    # Each pair's V-leader issues the MMA and the release, and the V-leader
+    # guard wraps the entire MMA K-loop so follower CTAs skip it.
+    v_leader = (
+        "if cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) "
+        "% cutlass.Int32(2) == cutlass.Int32(0):"
+    )
+    assert v_leader in code
+    assert re.search(rf"{re.escape(v_leader)}\n\s+for tile_offset_\d+ in ", code)
     assert "_launcher(" in code
     launch = code[code.index("_launcher(") :]
     assert ", (2, 2, min(" in launch
@@ -203,9 +226,9 @@ def test_pair_fanout_admits_the_2x2_cluster() -> None:
     _assert_2x2_render(codes[2])
     # Two TMA-store rings (one per output) on both cluster shapes: the
     # epilogue is untouched; every line that exists on one side only is a
-    # cluster line.
+    # cluster line (or 2x1-only bulk TMA L2 prefetch).
     for code in codes.values():
-        assert code.count("cutlass.pipeline.PipelineTmaStore.create(num_stages=2") == 2
+        assert code.count("cutlass.pipeline.PipelineTmaStore.create(num_stages=2") == 1
         assert "tcgen05_tma_store_atom_1" in code
     _cluster_lines_only(codes[1], codes[2])
 
@@ -427,6 +450,7 @@ GPU_SHAPES = (
     GPU_SHAPES,
     ids=("4_clusters", "non_square", "80_clusters_capped", "bn64"),
 )
+@pytest.mark.cuda
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0), reason="requires the SM100 family")
 def test_gpu_pair_2x2_matches_torch_and_the_2x1_pair_bitwise(
@@ -466,6 +490,7 @@ def test_gpu_pair_2x2_matches_torch_and_the_2x1_pair_bitwise(
     ((1024, 1024, 512), (2048, 2560, 512)),
     ids=("16_clusters", "80_clusters_capped"),
 )
+@pytest.mark.cuda
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0), reason="requires the SM100 family")
 def test_gpu_pair_fanout_2x2_matches_the_2x1_fanout_bitwise(
@@ -498,6 +523,7 @@ def test_gpu_pair_fanout_2x2_matches_the_2x1_fanout_bitwise(
     assert torch.equal(outputs[2][1], outputs[1][1])
 
 
+@pytest.mark.cuda
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0), reason="requires the SM100 family")
 def test_gpu_one_tile_per_cta_2x2_grid_writes_past_the_co_resident_clusters() -> None:
@@ -532,6 +558,7 @@ def test_gpu_one_tile_per_cta_2x2_grid_writes_past_the_co_resident_clusters() ->
     )
 
 
+@pytest.mark.cuda
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((10, 0), reason="requires the SM100 family")
 def test_gpu_2x2_cluster_launch_repeats() -> None:

@@ -28,6 +28,19 @@ pass from merging element loads into a packet (the helpers of
 ``element_policy_loads.py``).  A 2-byte element (bf16, fp16, int16) takes
 every policy the same way, under ``cute_narrow_load_hints``.
 
+The passes that load element loads' values as packets after lowering (the
+lane vectorizer of ``affine_vector_io``, the literal-offset merge of
+``literal_offset_loads``, the shared-memory fill of ``staged_loads``) give
+the packet the hint its element loads carry, as the packets the load
+lowering emits carry their site's: a 4- or 8-byte placeholder's keywords
+(an L2 policy, which has no placeholder, stays with the element loads
+``cute_scalar_load_hints`` hints).  A 2-byte element load has no
+placeholder at all, so the load lowering records, under any config, the
+hint every load of a bf16, fp16 or int16 tensor names
+(``record_element_packet_policy``), and the packets of that tensor take it
+(``element_packet_policy``) through ``vector_helper``, ``load_kwargs`` or
+``masked_priority`` like any other packet.
+
 The load lowering threads the hint through its load-site facts
 (``CuteScalarLoadSite``, ``CuteVloopLoadFact``, the persistent branch-vec
 marker) as the ``eviction_suffix`` string: the ``cute.arch.load`` keyword
@@ -61,6 +74,7 @@ from .cache_hint_forms import L1_PRIORITY_QUALIFIERS
 from .cutedsl_compat import readonly_packet_load_supported
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
 
@@ -445,6 +459,39 @@ def element_load_hint(
     if narrow_elements and dtype in _NARROW_ELEMENT_DTYPES:
         return policy.l2_element_policy or policy.scalar_policy
     return None
+
+
+def record_element_packet_policy(
+    policies: dict[str, CachePolicy | None],
+    tensor: str,
+    dtype: torch.dtype,
+    policy: CachePolicy,
+) -> None:
+    """Record ``policy``, the hint of one load of the ``dtype`` tensor
+    ``tensor`` (its slot's, or the one the load spells out), for the packets
+    that replace the tensor's element loads after lowering
+    (``element_packet_policy``).
+
+    Only a bf16, fp16 or int16 tensor is recorded, whatever the config: its
+    element load has no placeholder to carry the hint, where a 4- or 8-byte
+    element load carries an L1 priority or the streaming operator on its
+    ``cute.arch.load`` placeholder, whose keywords such a packet keeps.  The
+    record is per tensor, since a plain element load does not show which
+    load slot it came from: once two loads of the tensor name different
+    hints it is None, and the tensor's packets take none."""
+    if dtype not in _NARROW_ELEMENT_DTYPES:
+        return
+    if policies.setdefault(tensor, policy) != policy:
+        policies[tensor] = None
+
+
+def element_packet_policy(
+    policies: Mapping[str, CachePolicy | None], tensor: str
+) -> CachePolicy:
+    """The hint of a packet that loads elements of ``tensor`` in place of its
+    element loads: the one every load of the tensor names
+    (``record_element_packet_policy``), else none."""
+    return policies.get(tensor) or CachePolicy.NONE
 
 
 def spelled_hint_excludes_element_hints(

@@ -533,6 +533,42 @@ def _tile_loop_path(
     return None
 
 
+def _root_paths_to_loop(
+    device_ir: DeviceIR, graphs: Sequence[GraphInfo], block_ids: list[int]
+) -> list[list[list[tuple[int, ...]]]]:
+    """For each root whose graphs hold the tile loop over ``block_ids``
+    (rolled reductions' loops aside), the tiles above each of its loops over
+    them, outermost first: the root's grid tile, then the tile loops around
+    it, as ``TileStrategyDispatch._root_branches`` assigns loops to roots."""
+    from .device_ir import ForLoopGraphInfo
+    from .device_ir import ReductionLoopGraphInfo
+    from .device_ir import control_flow_child_graph_ids
+
+    loop = list(block_ids)
+
+    def walk(
+        graph_id: int, path: list[tuple[int, ...]], found: list[list[tuple[int, ...]]]
+    ) -> None:
+        info = graphs[graph_id]
+        if isinstance(info, ForLoopGraphInfo) and not isinstance(
+            info, ReductionLoopGraphInfo
+        ):
+            if info.block_ids == loop:
+                found.append(path)
+            path = [*path, tuple(info.block_ids)]
+        for node in info.graph.nodes:
+            for child in control_flow_child_graph_ids(node):
+                walk(child, path, found)
+
+    roots = []
+    for root_id, grid in zip(device_ir.root_ids, device_ir.grid_block_ids, strict=True):
+        found: list[list[tuple[int, ...]]] = []
+        walk(root_id, [tuple(grid)], found)
+        if found:
+            roots.append(found)
+    return roots
+
+
 def _graph_used_block_ids(
     fn: DeviceFunction,
     block_ids: list[int],
@@ -887,7 +923,52 @@ def plan_per_thread_loop_strategy(
                 for grid_block_id in grid_block_ids
             )
 
-        consumed_grid_axes = grid_thread_axes(grid_ids) if is_device_loop else 0
+        # A device loop runs beside the grid tiles of its own root only: root
+        # loops never share a CTA, and the launch lays every root's grid tiles
+        # on the same axes.  Counting every root's grid axes left a device
+        # loop of a three-root kernel (a BatchNorm's statistics and normalize
+        # loops in each of three parts of a cat) no axis: it ran its whole
+        # tile in a lane loop, one thread per (x, chunk), and where one
+        # loop's stores are read back by the next the barrier pass refused
+        # the config.  The root is the first tile of the loop's path.  Where
+        # no path holds the loop (a backend without tile_loop_paths(), Metal)
+        # the backend decides (``Backend.loop_axes_above``) between every
+        # root's grid axes and, in the roots that run the loop, the axes of
+        # the grid and the tile loops around each of its uses, the most over
+        # a root's uses, when every such root counts the same, so the loop
+        # starts on one axis in all of them.  An axis past the third is one
+        # a backend that does not demote extra axes cannot launch (Metal's
+        # thread_index raises there).
+        consumed_grid_axes = 0
+        if is_device_loop:
+            path = _tile_loop_path(backend.tile_loop_paths(fn), block_ids)
+            if path:
+                consumed_grid_axes = grid_thread_axes(path[0])
+            else:
+
+                def axes_above(above: list[tuple[int, ...]]) -> int:
+                    return grid_thread_axes(above[0]) + sum(
+                        grid_thread_axes(
+                            set(level)
+                            - tile_loop_inactive_block_ids(
+                                fn, list(level), inactive_grid_block_ids
+                            )
+                        )
+                        for level in above[1:]
+                    )
+
+                def per_root() -> int | None:
+                    counts = {
+                        max(map(axes_above, uses))
+                        for uses in _root_paths_to_loop(
+                            device_ir, fn.codegen.codegen_graphs, block_ids
+                        )
+                    }
+                    return counts.pop() if len(counts) == 1 else None
+
+                consumed_grid_axes = backend.loop_axes_above(
+                    grid_thread_axes(grid_ids), per_root
+                )
         available_axes = max(0, 3 - reduction_axis_reserve - consumed_grid_axes)
 
         def takes_axis(i: int, threads: int) -> bool:

@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import math
+import os
+import sys
 import threading
 from typing import Any
 from typing import Callable
@@ -26,6 +28,12 @@ _patch_lock = threading.Lock()
 _patch_users = 0
 _patch_table: dict[Any, Any] | None = None
 _patch_entries: dict[Any, tuple[object, object]] = {}
+
+if sys.platform != "win32":
+    # A child forked while another thread holds the lock would inherit it
+    # held for good; the autotuner's render workers take it during code
+    # generation (``patch_inductor_lowerings``).
+    os.register_at_fork(after_in_child=_patch_lock._at_fork_reinit)  # pyrefly: ignore[missing-attribute]
 
 
 def keeps_negative_nan_literal(value: object) -> bool:

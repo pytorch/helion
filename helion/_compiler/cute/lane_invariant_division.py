@@ -21,10 +21,16 @@ mask ``index < extent`` and the bounds of its de-linearized coordinates
 then cost one compare per vector instead of one per lane: a Python
 remainder by a positive constant also has a known factor there (the gcd
 of its dividend's and the divisor), so the in-row bound ``r % d < d``
-compares the base's remainder.  The remainder gets it on its own, under
-integer casts or through a name bound to it, not inside a larger sum or
-product (``row * 192 + (r % 192)`` has no known factor).  Without the knob
-a remainder has factor 1, as before, and the code is the knob-off code.
+compares the base's remainder.  The remainder's factor carries through
+integer casts, names bound to it, and sums and products of integers
+(``row * 192 + (r % 192)`` has the gcd of 192 times ``row``'s factor and
+the remainder's), so a flat index rebuilt from a quotient and a remainder
+(an NCHW tensor's bound check ``c * HW + C * HW * (r // HW) + r % HW <
+numel``) compares its base too.  Without the knob a remainder alone keeps
+factor 1 and every comparison stays per lane, but a sum or product holding
+one is an integer expression all the same: ``k * (a % d)`` has the factor
+``k`` with or without it, so a quotient of a lane offset plus such a term
+divides its base either way (an integer identity, like every rewrite here).
 
 Facts are proved syntactically on the generated kernel body.  A name's known
 factor follows integer constants, constexpr values, sums (gcd), products and
@@ -98,6 +104,36 @@ if TYPE_CHECKING:
 
 # A constant this size reads the same through every integer cast.
 _INT32_MAX = (1 << 31) - 1
+_INT32_MIN = -(1 << 31)
+# The unsigned integer casts: a remainder of two such values is the floor
+# remainder of their bit patterns.
+_UNSIGNED_CASTS = frozenset(("cutlass.Uint32", "cutlass.Uint64"))
+
+
+@dataclasses.dataclass(frozen=True)
+class LaunchExtents:
+    """The launch's thread block and block grid where they are proven:
+    ``cute.arch.thread_idx()[i]`` lies in ``[0, threads[i])`` and
+    ``cute.arch.block_idx()[i]`` in ``[0, blocks[i])``; None where unknown."""
+
+    threads: tuple[int, int, int] | None = None
+    blocks: tuple[int, int, int] | None = None
+
+    def coordinate(self, call: str, axis: int) -> tuple[int, int] | None:
+        """The interval of the launch coordinate ``call()[axis]``."""
+        dims = {
+            "cute.arch.thread_idx": self.threads,
+            "cute.arch.block_idx": self.blocks,
+            "cute.arch.block_dim": self.threads,
+            "cute.arch.grid_dim": self.blocks,
+        }.get(call)
+        if dims is None or not 0 <= axis < 3 or dims[axis] < 1:
+            return None
+        if call in ("cute.arch.block_dim", "cute.arch.grid_dim"):
+            return dims[axis], dims[axis]
+        return 0, dims[axis] - 1
+
+
 # The operand of a comparison, operator or call, that a lane offset may hold
 # for the comparison to keep its answer once the offset becomes its base:
 # the first in ``offset < bound`` and ``offset >= bound``, the second in
@@ -139,6 +175,18 @@ def _is_python_mod(node: ast.expr) -> bool:
     return _python_mod_operands(node) is not None
 
 
+def _unsigned_remainder(node: ast.BinOp) -> bool:
+    """Whether ``node`` is ``cutlass.Uint32(a) % cutlass.Uint32(d)`` (or
+    Uint64): a remainder of unsigned operands, the floor remainder of the
+    dividend's bit pattern."""
+    return all(
+        isinstance(operand, ast.Call)
+        and call_path_str(operand.func) in _UNSIGNED_CASTS
+        and _cast_argument(operand) is not None
+        for operand in (node.left, node.right)
+    )
+
+
 @dataclasses.dataclass
 class _Facts:
     """What the straight-line code so far proves about names: which hold
@@ -158,6 +206,18 @@ class _Facts:
     # comparison of a lane offset with a multiple of the width compares the
     # offset's base.
     uniform_compares: bool
+    # The launch's proven extents, which bound its coordinates.
+    launch: LaunchExtents = LaunchExtents()
+    # An interval holding every value of an integer name, proved with every
+    # step inside Int32, so no wrapping arithmetic is in it
+    # (``bound_of``).  A remainder by a positive divisor spelled ``%``
+    # (CuTe's truncating ``arith.remsi``, a flat tile's de-linearized index)
+    # agrees with the floor remainder on a nonnegative one.
+    bounds: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    # The names whose value holds an unsigned operand (an unsigned cast, or a
+    # name already in this set): CuTe promotes the arithmetic around them to
+    # unsigned, so they and every expression reading them take no bound.
+    unsigned: set[str] = dataclasses.field(default_factory=set)
 
     def copy(self) -> _Facts:
         return _Facts(
@@ -167,12 +227,17 @@ class _Facts:
             dict(self.constant),
             self.merged,
             self.uniform_compares,
+            self.launch,
+            dict(self.bounds),
+            set(self.unsigned),
         )
 
     def empty_like(self) -> _Facts:
-        """No facts about any name, under this one's merged names and
-        comparison mode."""
-        return _Facts(set(), set(), {}, {}, self.merged, self.uniform_compares)
+        """No facts about any name, under this one's merged names, comparison
+        mode and launch extents."""
+        return _Facts(
+            set(), set(), {}, {}, self.merged, self.uniform_compares, self.launch
+        )
 
     def with_merged(self, names: Iterable[str]) -> set[str]:
         return with_merged_names(names, self.merged)
@@ -210,6 +275,83 @@ class _Facts:
             return None
         return value
 
+    def is_nonneg(self, node: ast.expr) -> bool:
+        """Whether the integer expression ``node`` is never negative, with no
+        step of it wrapping (``bound_of``)."""
+        bound = self.bound_of(node)
+        return bound is not None and bound[0] >= 0
+
+    def bound_of(self, node: ast.expr) -> tuple[int, int] | None:
+        """An interval holding every value of the integer expression
+        ``node``, or None: from constants, constexprs, the launch's proven
+        extents and the bounds of names, through casts, sums, differences,
+        products, and quotients and remainders of nonnegative values by
+        positive constants, with every intermediate interval inside Int32,
+        so that none of the arithmetic can have wrapped."""
+        if not self.is_integer(node) or self.holds_unsigned(node):
+            # An unsigned operand makes CuTe promote the arithmetic around it
+            # to unsigned, zero-extending its signed operands, which these
+            # intervals do not model (an unsigned remainder needs no bound,
+            # ``_unsigned_remainder``).
+            return None
+        bound = self._bound(node)
+        if bound is None or bound[0] < _INT32_MIN or bound[1] > _INT32_MAX:
+            return None
+        return bound
+
+    def holds_unsigned(self, node: ast.AST) -> bool:
+        """Whether ``node`` holds an unsigned cast or reads a name whose value
+        holds one (``unsigned``)."""
+        return any(
+            (isinstance(sub, ast.Call) and call_path_str(sub.func) in _UNSIGNED_CASTS)
+            or (isinstance(sub, ast.Name) and sub.id in self.unsigned)
+            for sub in ast.walk(node)
+        )
+
+    def _bound(self, node: ast.expr) -> tuple[int, int] | None:
+        value = self.constant_of(node)
+        if value is not None:
+            return value, value
+        if isinstance(node, ast.Call) and (argument := _cast_argument(node)):
+            # A signed cast keeps an Int32 value (``bound_of`` refuses the
+            # unsigned ones).
+            return self.bound_of(argument)
+        if isinstance(node, ast.Name):
+            return self.bounds.get(node.id)
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Call)
+            and not node.value.args
+            and not node.value.keywords
+            and isinstance(node.slice, ast.Constant)
+            and type(node.slice.value) is int
+        ):
+            call = call_path_str(node.value.func)
+            return self.launch.coordinate(call or "", node.slice.value)
+        if not isinstance(node, ast.BinOp):
+            return None
+        left = self.bound_of(node.left)
+        if left is None:
+            return None
+        if isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+            divisor = self.constant_of(node.right)
+            if divisor is None or divisor <= 0 or left[0] < 0:
+                return None
+            if isinstance(node.op, ast.FloorDiv):
+                return left[0] // divisor, left[1] // divisor
+            return (0, min(left[1], divisor - 1)) if left[1] >= divisor else left
+        right = self.bound_of(node.right)
+        if right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left[0] + right[0], left[1] + right[1]
+        if isinstance(node.op, ast.Sub):
+            return left[0] - right[1], left[1] - right[0]
+        if isinstance(node.op, ast.Mult):
+            products = [a * b for a in left for b in right]
+            return min(products), max(products)
+        return None
+
     def factor_of(self, node: ast.expr) -> int:
         """A positive integer dividing every value ``node`` takes (1 when
         nothing is known or ``node`` may not be an integer; 0 is the factor
@@ -246,7 +388,13 @@ class _Facts:
         traced = integer and self.is_traced(value)
         constant = self.constant_of(value) if integer else None
         factor = self.factor_of(value)
+        bound = self.bound_of(value) if integer else None
+        unsigned = self.holds_unsigned(value)
         self.forget((name,))
+        if unsigned:
+            self.unsigned.add(name)
+        if bound is not None:
+            self.bounds[name] = bound
         if integer:
             self.integer.add(name)
         if traced:
@@ -259,6 +407,8 @@ class _Facts:
     def forget(self, names: Iterable[str]) -> None:
         for name in self.with_merged(names):
             self.integer.discard(name)
+            self.bounds.pop(name, None)
+            self.unsigned.discard(name)
             self.traced.discard(name)
             self.factor.pop(name, None)
             self.constant.pop(name, None)
@@ -271,6 +421,9 @@ class _Facts:
             {name: value for name, value in self.constant.items() if name in names},
             self.merged,
             self.uniform_compares,
+            self.launch,
+            {name: bound for name, bound in self.bounds.items() if name in names},
+            self.unsigned & names,
         )
 
     def meet(self, other: _Facts) -> _Facts:
@@ -291,10 +444,23 @@ class _Facts:
             },
             self.merged,
             self.uniform_compares,
+            self.launch,
+            # A bound both sides agree on: a loop's carried integer that moves
+            # loses its bound at once instead of widening round after round,
+            # and its integer and factor facts converge as before.
+            {
+                name: bound
+                for name, bound in self.bounds.items()
+                if name in integer and other.bounds.get(name) == bound
+            },
+            # Unsigned on either side is unsigned after the join.
+            self.unsigned | other.unsigned,
         )
 
     def update(self, other: _Facts) -> None:
         self.integer |= other.integer
+        self.bounds.update(other.bounds)
+        self.unsigned |= other.unsigned
         self.traced |= other.traced
         self.factor.update(other.factor)
         self.constant.update(other.constant)
@@ -307,11 +473,59 @@ class _Facts:
             frozenset(self.traced),
             frozenset(self.factor.items()),
             frozenset(self.constant.items()),
+            frozenset(self.bounds.items()),
+            frozenset(self.unsigned),
         )
 
 
 # Passes over a loop body before giving up on the facts it carries.
 _CARRY_ROUNDS = 4
+
+
+@dataclasses.dataclass(frozen=True)
+class _LaneOffset:
+    """A lane offset ``base + lane``: ``base`` a multiple of ``width`` and
+    ``lane`` below it.  In a vector loop ``lane`` is the loop's lane and
+    ``width`` its extent; in a loop of chunked lanes (``divide_vector_bases``
+    with ``chunks``), ``base + (lane // W) * S + lane % W``, the chunk's
+    first element is the base and ``lane % W`` the lane, ``W`` the width."""
+
+    base: ast.expr
+    width: int
+    lane: ast.expr
+
+
+def _chunk_terms(node: ast.expr, lane: str) -> tuple[int, int] | None:
+    """``(W, S)`` of ``lane // W * S + lane % W`` (either order of the sum
+    and of the product), with ``W`` and ``S`` integer constants; else None."""
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Add):
+        return None
+    for chunk, within in ((node.left, node.right), (node.right, node.left)):
+        if not (
+            isinstance(within, ast.BinOp)
+            and isinstance(within.op, ast.Mod)
+            and isinstance(within.left, ast.Name)
+            and within.left.id == lane
+            and isinstance(within.right, ast.Constant)
+            and type(within.right.value) is int
+        ):
+            continue
+        width = within.right.value
+        if not isinstance(chunk, ast.BinOp) or not isinstance(chunk.op, ast.Mult):
+            continue
+        for quotient, stride in ((chunk.left, chunk.right), (chunk.right, chunk.left)):
+            if (
+                isinstance(quotient, ast.BinOp)
+                and isinstance(quotient.op, ast.FloorDiv)
+                and isinstance(quotient.left, ast.Name)
+                and quotient.left.id == lane
+                and isinstance(quotient.right, ast.Constant)
+                and quotient.right.value == width
+                and isinstance(stride, ast.Constant)
+                and type(stride.value) is int
+            ):
+                return width, stride.value
+    return None
 
 
 class _Rewriter:
@@ -322,8 +536,12 @@ class _Rewriter:
         in_trial: bool = False,
         carried_cache: dict[tuple[object, ...], _Facts] | None = None,
         load_predicate: Callable[[ast.IfExp], bool] | None = None,
+        chunks: bool = False,
     ) -> None:
         self.facts = facts
+        # ``divide_vector_bases``: whether a vector loop's lane offsets may
+        # be chunked (``_LaneOffset``).
+        self.chunks = chunks
         # ``uniform_load_predicates``: which conditional expressions are the
         # predicate of a load the V-loop sink may widen.  Set, the rewriter
         # compares bases in those tests only, leaves remainders alone and
@@ -403,10 +621,14 @@ class _Rewriter:
             factor = self.range_factor(loop.iter)
             if factor != 1:
                 facts.factor[target] = factor
+            if (bound := self.range_bound(loop.iter)) is not None:
+                facts.bounds[target] = bound
         elif isinstance(loop.iter, ast.Call) and (
             call_path_str(loop.iter.func) == "cutlass.range_constexpr"
         ):
             facts.integer.add(target)
+            if (bound := self.range_bound(loop.iter)) is not None:
+                facts.bounds[target] = bound
         return facts
 
     def carried_facts(
@@ -440,12 +662,24 @@ class _Rewriter:
         carried = self.facts.restricted(names)
         if not names:
             return carried
+        # A carried integer's value moves between iterations: its bound at
+        # entry seldom holds on the next one, and dropping it up front saves
+        # the round that would drop it (and nested loops' passes, whose
+        # entry facts would differ between those rounds).
+        carried.bounds.clear()
+        # Likewise the unsigned marks: where the body can make a carried name
+        # unsigned (it holds an unsigned cast or reads a marked name), every
+        # carried name starts marked, so the marks never spread one name per
+        # round and use up the rounds the integer and factor facts converge in.
+        if any(self.facts.holds_unsigned(statement) for statement in loop.body):
+            carried.unsigned |= names
         for _ in range(_CARRY_ROUNDS):
             trial = _Rewriter(
                 self.facts.copy(),
                 in_trial=True,
                 carried_cache=self.carried_cache,
                 load_predicate=self.load_predicate,
+                chunks=self.chunks,
             )
             trial.facts.forget(assigned)
             trial.facts.update(carried)
@@ -489,24 +723,82 @@ class _Rewriter:
             return 1
         return math.gcd(self.facts.factor_of(start), self.facts.factor_of(step))
 
-    def lane_offset_base(self, value: ast.expr, lane: str) -> ast.expr | None:
-        """``base`` of ``base + lane`` or ``base + cutlass.Int32(lane)`` (either
-        order), where ``value`` has the type of ``base``: a Python int lane
-        takes the base's type, an Int32 one that of a traced base (every
-        traced integer here is 32 or 64 bits wide)."""
+    def range_bound(self, iterator: ast.expr) -> tuple[int, int] | None:
+        """An interval holding every counter value of ``range([start, ]stop[,
+        step])``: from start's and stop's bounds and a constant step."""
+        if (
+            not isinstance(iterator, ast.Call)
+            or iterator.keywords
+            or len(iterator.args) not in (1, 2, 3)
+        ):
+            return None
+        args = iterator.args
+        start = self.facts.bound_of(args[0]) if len(args) > 1 else (0, 0)
+        stop = self.facts.bound_of(args[1] if len(args) > 1 else args[0])
+        step = self.facts.constant_of(args[2]) if len(args) == 3 else 1
+        if start is None or stop is None or step is None or step == 0:
+            return None
+        if step > 0:
+            return (start[0], max(start[0], stop[1] - 1))
+        return (min(start[1], stop[0] + 1), start[1])
+
+    def lane_offset_base(
+        self, value: ast.expr, lane: str, width: int
+    ) -> _LaneOffset | None:
+        """The offset ``base + lane`` or ``base + cutlass.Int32(lane)`` (either
+        order) of a vector loop of ``width`` lanes, where ``value`` has the
+        type of ``base``: a Python int lane takes the base's type, an Int32
+        one that of a traced base (every traced integer here is 32 or 64
+        bits wide).  Under ``chunks``, also a chunked lane ``base +
+        cutlass.Int32(lane // W * S + lane % W)`` with ``W`` a power of two
+        dividing ``width`` and ``S``: the offset of the chunk's first
+        element, ``base + cutlass.Int32(lane // W * S)``, plus ``lane % W``."""
         if not isinstance(value, ast.BinOp) or not isinstance(value.op, ast.Add):
             return None
+        whole = ast.Name(id=lane, ctx=ast.Load())
         for base, offset in ((value.left, value.right), (value.right, value.left)):
             if isinstance(offset, ast.Name) and offset.id == lane:
-                return base
+                return _LaneOffset(base, width, whole)
+            argument = _cast_argument(offset)
             if (
                 isinstance(offset, ast.Call)
                 and call_path_str(offset.func) == "cutlass.Int32"
-                and isinstance(argument := _cast_argument(offset), ast.Name)
-                and argument.id == lane
+                and argument is not None
                 and self.facts.is_traced(base)
             ):
-                return base
+                if isinstance(argument, ast.Name) and argument.id == lane:
+                    return _LaneOffset(base, width, whole)
+                terms = _chunk_terms(argument, lane) if self.chunks else None
+                if terms is None:
+                    continue
+                chunk, stride = terms
+                if chunk < 2 or chunk & (chunk - 1) or width % chunk or stride % chunk:
+                    continue
+                first = ast.BinOp(
+                    left=reparse_expr(base),
+                    op=ast.Add(),
+                    right=ast.Call(
+                        func=reparse_expr(offset.func),
+                        args=[
+                            ast.BinOp(
+                                left=ast.BinOp(
+                                    left=ast.Name(id=lane, ctx=ast.Load()),
+                                    op=ast.FloorDiv(),
+                                    right=ast.Constant(chunk),
+                                ),
+                                op=ast.Mult(),
+                                right=ast.Constant(stride),
+                            )
+                        ],
+                        keywords=[],
+                    ),
+                )
+                within = ast.BinOp(
+                    left=ast.Name(id=lane, ctx=ast.Load()),
+                    op=ast.Mod(),
+                    right=ast.Constant(chunk),
+                )
+                return _LaneOffset(first, chunk, within)
         return None
 
     def vector_body(
@@ -514,10 +806,10 @@ class _Rewriter:
         statements: list[ast.stmt],
         lane: str,
         width: int,
-        bases: dict[str, ast.expr],
+        bases: dict[str, _LaneOffset],
     ) -> None:
         # Lane-offset names (``bases``): ``name = base + lane`` with ``base``
-        # a multiple of the vector width, and the names ``offset_base``
+        # a multiple of the offset's width, and the names ``offset_base``
         # resolves (aliases and casts of them, and their shifts by integer
         # multiples of the width).
         for statement in statements:
@@ -528,21 +820,21 @@ class _Rewriter:
                 statement.value = self.divide_bases(statement.value, lane, bases, width)
                 # A recorded base reading the rebound name no longer holds.
                 rebound = self.facts.with_merged((target,))
-                for name, base in list(bases.items()):
-                    if rebound & names_read(base) or (
+                for name, offset in list(bases.items()):
+                    if rebound & names_read(offset.base) or (
                         name != target and name in rebound
                     ):
                         del bases[name]
                 value = statement.value
-                base = self.lane_offset_base(value, lane)
-                if base is None:
-                    base = self.offset_base(value, lane, bases, width)
+                offset = self.lane_offset_base(value, lane, width)
+                if offset is None:
+                    offset = self.offset_base(value, lane, bases, width)
                 if (
-                    base is not None
-                    and self.facts.factor_of(base) % width == 0
-                    and not rebound & names_read(base)
+                    offset is not None
+                    and self.facts.factor_of(offset.base) % offset.width == 0
+                    and not rebound & names_read(offset.base)
                 ):
-                    bases[target] = base
+                    bases[target] = offset
                 else:
                     bases.pop(target, None)
                 self.facts.bind(target, value)
@@ -550,8 +842,8 @@ class _Rewriter:
             # Any other statement may rebind names: forget the lane offsets
             # it touches and recurse with the facts it leaves.
             stored = self.facts.with_merged(names_stored_or_deleted(statement))
-            for name, base in list(bases.items()):
-                if name in stored or stored & names_read(base):
+            for name, offset in list(bases.items()):
+                if name in stored or stored & names_read(offset.base):
                     del bases[name]
             nested = self.nested_lane_loop(statement)
             if nested is not None:
@@ -579,7 +871,7 @@ class _Rewriter:
         *,
         lane: str,
         width: int,
-        bases: dict[str, ast.expr],
+        bases: dict[str, _LaneOffset],
     ) -> None:
         """``iteration`` for ``loop`` inside a vector loop, each of whose
         iterations runs for one lane: ``bases`` holds the lane offsets the
@@ -589,22 +881,29 @@ class _Rewriter:
         self.vector_body(loop.body, lane, width, dict(bases))
 
     def offset_base(
-        self, node: ast.expr, lane: str, bases: dict[str, ast.expr], width: int
-    ) -> ast.expr | None:
-        """The base of a lane-offset expression, or None: a lane-offset name,
+        self, node: ast.expr, lane: str, bases: dict[str, _LaneOffset], width: int
+    ) -> _LaneOffset | None:
+        """The lane offset of an expression, or None: a lane-offset name,
         under integer casts (which the base keeps: ``base + lane`` does not
-        wrap), or shifted by an integer multiple of the width that reads
+        wrap), or shifted by an integer multiple of its width that reads
         neither the lane nor a lane offset (``row * d + tile.index``, whose
         base is ``row * d + base``: the offset has its base's type)."""
         if isinstance(node, ast.Name):
-            return reparse_expr(bases[node.id]) if node.id in bases else None
+            offset = bases.get(node.id)
+            if offset is None:
+                return None
+            return _LaneOffset(reparse_expr(offset.base), offset.width, offset.lane)
         argument = _cast_argument(node)
         if argument is not None:
-            base = self.offset_base(argument, lane, bases, width)
-            if base is None:
+            offset = self.offset_base(argument, lane, bases, width)
+            if offset is None:
                 return None
             assert isinstance(node, ast.Call)
-            return ast.Call(func=reparse_expr(node.func), args=[base], keywords=[])
+            return _LaneOffset(
+                ast.Call(func=reparse_expr(node.func), args=[offset.base], keywords=[]),
+                offset.width,
+                offset.lane,
+            )
         if not isinstance(node, ast.BinOp) or not isinstance(
             node.op, (ast.Add, ast.Sub)
         ):
@@ -613,24 +912,28 @@ class _Rewriter:
         pairs = [(node.left, node.right, False)]
         if add:
             pairs.append((node.right, node.left, True))
-        for offset, shift, shift_first in pairs:
+        for operand, shift, shift_first in pairs:
             if (
                 names_read(shift) & {lane, *bases}
                 or not self.facts.is_integer(shift)
-                or self.facts.factor_of(shift) % width
-                or (base := self.offset_base(offset, lane, bases, width)) is None
+                or (offset := self.offset_base(operand, lane, bases, width)) is None
+                or self.facts.factor_of(shift) % offset.width
             ):
                 continue
             left, right = (
-                (reparse_expr(shift), base)
+                (reparse_expr(shift), offset.base)
                 if shift_first
-                else (base, reparse_expr(shift))
+                else (offset.base, reparse_expr(shift))
             )
-            return ast.BinOp(left=left, op=ast.Add() if add else ast.Sub(), right=right)
+            return _LaneOffset(
+                ast.BinOp(left=left, op=ast.Add() if add else ast.Sub(), right=right),
+                offset.width,
+                offset.lane,
+            )
         return None
 
     def divide_bases(
-        self, value: ast.expr, lane: str, bases: dict[str, ast.expr], width: int
+        self, value: ast.expr, lane: str, bases: dict[str, _LaneOffset], width: int
     ) -> ast.expr:
         """``value`` with each ``offset // d`` (``offset`` a lane-offset
         expression, ``d`` a positive multiple of the width) dividing the
@@ -644,7 +947,7 @@ class _Rewriter:
         # Inside the predicate of a load the sink may widen.
         predicate_depth = 0
 
-        def base_of(node: ast.expr) -> ast.expr | None:
+        def base_of(node: ast.expr) -> _LaneOffset | None:
             return self.offset_base(node, lane, bases, width)
 
         def compared_base(offset: ast.expr, bound: ast.expr) -> ast.expr | None:
@@ -653,16 +956,16 @@ class _Rewriter:
             # (``factor_of`` is 1 for a bound that may not be an integer.)
             if not (facts.uniform_compares or predicate_depth):
                 return None
-            if facts.factor_of(bound) % width:
+            found = base_of(offset)
+            if found is None:
+                # An offset spelled in place, ``base + lane`` (a remainder
+                # this rewrite turned into the base's remainder plus the lane).
+                found = self.lane_offset_base(offset, lane, width)
+                if found is None or facts.factor_of(found.base) % found.width:
+                    return None
+            if facts.factor_of(bound) % found.width:
                 return None
-            if (base := base_of(offset)) is not None:
-                return base
-            # An offset spelled in place, ``base + lane`` (a remainder this
-            # rewrite turned into the base's remainder plus the lane).
-            base = self.lane_offset_base(offset, lane)
-            if base is None or facts.factor_of(base) % width:
-                return None
-            return reparse_expr(base)
+            return reparse_expr(found.base)
 
         def compare_offset(operands: list[ast.expr], side: int | None) -> None:
             """Replace ``operands[side]``, a lane offset compared with the
@@ -711,11 +1014,35 @@ class _Rewriter:
                     isinstance(visited.op, ast.FloorDiv)
                     and divisor is not None
                     and divisor > 0
-                    and divisor % width == 0
                     and (dividend := base_of(visited.left)) is not None
+                    and divisor % dividend.width == 0
                 ):
-                    visited.left = dividend
+                    visited.left = dividend.base
                     rewriter._rewrites += 1
+                elif (
+                    isinstance(visited.op, ast.Mod)
+                    and load_predicate is None
+                    and divisor is not None
+                    and divisor > 0
+                    and (dividend := base_of(visited.left)) is not None
+                    and divisor % dividend.width == 0
+                    and (_unsigned_remainder(visited) or facts.is_nonneg(dividend.base))
+                ):
+                    # ``(base + lane) % d`` by CuTe's ``%``: the floor
+                    # remainder for unsigned operands (the bits of a base
+                    # that is a multiple of V take no carry from the lane,
+                    # wrapped or not), the truncating one (``arith.remsi``, a
+                    # flat tile's de-linearized index) for signed ones, equal
+                    # to it on a base proved nonnegative without wrapping.
+                    # Either way the base's remainder plus the lane, as for
+                    # ``_cute_python_mod`` below.
+                    visited.left = dividend.base
+                    rewriter._rewrites += 1
+                    return ast.BinOp(
+                        left=visited,
+                        op=ast.Add(),
+                        right=reparse_expr(dividend.lane),
+                    )
                 return visited
 
             def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -732,14 +1059,15 @@ class _Rewriter:
                 if (
                     divisor is None
                     or divisor <= 0
-                    or divisor % width
                     or (dividend := base_of(visited.args[0])) is None
+                    or divisor % dividend.width
                 ):
                     return visited
                 # The lane is a trace-time int, which keeps the remainder's type.
-                visited.args[0] = dividend
+                visited.args[0] = dividend.base
+                rewriter._rewrites += 1
                 return ast.BinOp(
-                    left=visited, op=ast.Add(), right=ast.Name(id=lane, ctx=ast.Load())
+                    left=visited, op=ast.Add(), right=reparse_expr(dividend.lane)
                 )
 
         result = BaseTerms().visit(value)
@@ -753,6 +1081,7 @@ def divide_vector_bases(
     constexpr_values: Mapping[str, int],
     rename_groups: Mapping[str, str] | None = None,
     compare_bases: bool = False,
+    launch: LaunchExtents | None = None,
 ) -> list[ast.stmt]:
     """Rewrite each lane quotient of a vector loop to its base's quotient,
     each lane remainder to its base's remainder plus the lane, and, with
@@ -765,8 +1094,8 @@ def divide_vector_bases(
     apart, so a name counts as assigned wherever a name merged with it is.
     """
     if _supported_body(body):
-        facts = _starting_facts(constexpr_values, rename_groups, compare_bases)
-        _Rewriter(facts).body(body)
+        facts = _starting_facts(constexpr_values, rename_groups, compare_bases, launch)
+        _Rewriter(facts, chunks=True).body(body)
     return body
 
 
@@ -774,9 +1103,11 @@ def _starting_facts(
     constexpr_values: Mapping[str, int],
     rename_groups: Mapping[str, str] | None,
     uniform_compares: bool,
+    launch: LaunchExtents | None = None,
 ) -> _Facts:
     """The facts a pass starts a kernel body with: its static constexpr
-    values, and the names ``ast_rename`` will merge."""
+    values, the names ``ast_rename`` will merge and the launch's proven
+    extents."""
     return _Facts(
         set(constexpr_values),
         set(),
@@ -784,6 +1115,12 @@ def _starting_facts(
         dict(constexpr_values),
         merged_names(rename_groups or {}),
         uniform_compares,
+        launch or LaunchExtents(),
+        {
+            name: (value, value)
+            for name, value in constexpr_values.items()
+            if _INT32_MIN <= value <= _INT32_MAX
+        },
     )
 
 
@@ -814,11 +1151,12 @@ def uniform_load_predicates(
     *,
     constexpr_values: Mapping[str, int],
     rename_groups: Mapping[str, str] | None = None,
-    load_predicate: Callable[[ast.IfExp], bool],
+    load_predicate: Callable[[ast.IfExp], bool] | None = None,
+    launch: LaunchExtents | None = None,
 ) -> dict[int, ast.For]:
     """Copies of ``body``'s vector loops in which the proof rewrote a
-    statement (a lane quotient anywhere, a recorded load's predicate), by
-    the ``id`` of the loop each replaces.
+    statement (a lane quotient or remainder anywhere, a recorded load's
+    predicate), by the ``id`` of the loop each replaces.
 
     For the V-loop sink, which runs before ``divide_vector_bases`` and
     declines a load under a mask that differs between the lanes: in a copy
@@ -827,14 +1165,24 @@ def uniform_load_predicates(
     conditional expression ``load_predicate`` accepts compares the base (a
     window or padding mask ``(i // d) % s + k`` of a gather at ``i + d * k``
     and the gather's own bound are then one value per aligned chunk of
-    ``i``).  ``body`` is left as it was; only the loops with a statement the
-    proof changed are returned.
+    ``i``).
+
+    For the affine vectorizer (``affine_vector_io``, no ``load_predicate``),
+    which runs before ``divide_vector_bases`` too and needs each pointer's
+    lane coefficient: an NCHW tensor read through a flat tile over (n, h, w),
+    at ``c * HW + (i // HW) * C * HW + i % HW``, has its lane under the
+    ``//`` and the ``%`` of every lane's pointer, which the copy's ``base //
+    HW`` and ``(base % HW) + lane`` leave with coefficient one (``HW`` a
+    multiple of the width).
+
+    ``body`` is left as it was; only the loops with a statement the proof
+    changed are returned.
     """
     if not _supported_body(body):
         return {}
     copies = [deep_clone(statement) for statement in body]
     pairs = list(_paired_loops(body, copies))
-    facts = _starting_facts(constexpr_values, rename_groups, False)
+    facts = _starting_facts(constexpr_values, rename_groups, False, launch)
     rewriter = _Rewriter(facts, load_predicate=load_predicate)
     rewriter.body(copies)
     return {

@@ -11,6 +11,32 @@ from __future__ import annotations
 import torch
 from torch._inductor.codegen.mps import DTYPE_TO_METAL as _INDUCTOR_DTYPE_TO_METAL
 
+#: The module global that marks a kernel compiled under its ``fast_math``
+#: setting (``MetalBackend.launcher_keyword_args``), which MSL emission reads:
+#: the max and min helpers it takes (``c10_helpers.FAST_HELPERS``) and its
+#: row values' folds (``EmitState.fast_folds``).
+FAST_MATH_GLOBAL = "_METAL_FAST_MATH"
+
+#: The module global that marks a kernel compiled with ``fp_contraction``
+#: off (``MetalBackend.launcher_keyword_args``): its MSL starts with
+#: ``#pragma clang fp contract(off)``, since Metal's compiler otherwise fuses
+#: a separately written float multiply and add into an FMA.
+NO_FP_CONTRACTION_GLOBAL = "_METAL_NO_FP_CONTRACTION"
+
+#: The module global that marks a kernel compiled with static shapes whose
+#: ``index_dtype`` is at most int32's range
+#: (``MetalBackend.launcher_keyword_args``): where every tensor's
+#: elements also lie within 2**31 of its base, MSL emission offsets the
+#: stepped form's views in 32 bits (``EmitState.index32``) and divides a K
+#: tile's offset in 32 bits where only indices read the quotient
+#: (``EmitState.quotients``).
+INDEX_32_GLOBAL = "_METAL_INDEX_32"
+
+#: The kernel parameter that holds a thread's index in its threadgroup's row
+#: when ``metal_flat_threadgroup`` dispatches the threads as one row
+#: (``metal_jit._generate_msl_kernel``), from which the kernel lays out ``tid``.
+FLAT_TID = "_flat_tid"
+
 # Metal SIMD-group width on all Apple GPUs.  ``c10/metal/reduction_utils.h``
 # hardcodes the same assumption (see its "simdgroup is 32" comment).
 SIMD_WIDTH = 32
@@ -25,6 +51,16 @@ MAX_THREADS_PER_THREADGROUP = 1024
 #: Threadgroup memory available to one threadgroup
 #: (``maxThreadgroupMemoryLength`` on Apple-silicon GPUs).
 MAX_THREADGROUP_MEMORY_BYTES = 32768
+
+#: Direct kernel argument slots, numbered 0 through 30. By-value scalars
+#: passed with setBytes use a slot as well as directly bound tensors.
+MAX_DIRECT_BUFFER_SLOTS = 31
+
+#: Bytes each row of a threadgroup tile of 4-bit codes staged as int8
+#: (``mpp_matmul.stages_nibbles``) pads past its K codes, which spreads the
+#: rows over threadgroup memory's banks (as MLX's ``quantized_nax.h`` pads its
+#: staged tiles).
+NIBBLE_PAD = 16
 
 #: A Metal threadgroup is three-dimensional:
 #: ``thread_position_in_threadgroup`` is a ``uint3``.  A kernel needing a

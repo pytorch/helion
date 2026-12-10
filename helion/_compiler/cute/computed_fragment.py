@@ -71,6 +71,7 @@ from .full_reduction_owner import requires_full_reduction_owner
 from .gathered_bf16_dot import gathered_bf16_dot
 from .gathered_launch import GATHERED_SEED_THREADS
 from .gathered_launch import gathered_launch_compatible
+from .gathered_page_finalization import emit_direct_gathered_page
 from .gathered_softmax import emit_gathered_softmax_preamble
 from .gathered_softmax import gathered_softmax_page
 from .handler_ops import integer_to_float_expr
@@ -78,6 +79,7 @@ from .handler_ops import scalar_value_dtype
 from .launch_shape import LINEAR_THREAD
 from .local_atomic import local_atomic_allocations
 from .local_atomic import prove_local_atomics
+from .matmul_utils import SHAPE_QUERY_TARGETS
 from .matmul_utils import cute_static_k_invariant_extent
 from .native_s2f6_contract import native_s2f6_asm_matches
 from .pure_producer_regions import pure_producer_plan
@@ -103,6 +105,7 @@ from .selection.ordered_selection import is_ordered_selection
 from .selection.ordered_selection import ordered_selection_args
 from .selection.ordered_selection import topk_outputs_keep_sort_lanes
 from .split_weighted_merge import emit_split_weighted_merge
+from .state import cute_env_state
 from .static_indexing import shape_only_indices
 from .static_indexing import static_tensor_index
 
@@ -662,9 +665,17 @@ class FragmentCompiler(
         *,
         output_indices: frozenset[int] | None = None,
         private_loop_outputs: dict[int, tuple[Node, Fragment]] | None = None,
+        allow_direct_store: bool = True,
     ) -> object:
         from .producer_cache import producer_cache_candidates
 
+        if (
+            allow_direct_store
+            and output_indices == frozenset()
+            and self.df.config.get("cute_gathered_page_direct_store")
+            and emit_direct_gathered_page(self, graph, values)
+        ):
+            return []
         if output_indices is None and self.df.config.get(
             "cute_fragment_half_mma", False
         ):
@@ -1561,7 +1572,10 @@ def computed_fragment_supported(
             seen.add(source)
             if source in sources:
                 return True
-            if source.target in (memory_ops.load, _tracing_ops._host_tensor):
+            if (
+                source.target in (memory_ops.load, _tracing_ops._host_tensor)
+                or source.target in SHAPE_QUERY_TARGETS
+            ):
                 continue
             if source in captures:
                 pending.append(captures[source])
@@ -2007,6 +2021,12 @@ def computed_fragment_specialization_facts(
     """Guard shape hints used as capacities before bound-cache publication."""
     if env.settings.static_shapes or ir.host_function is None:
         return frozenset()
+    attention = cute_env_state(env).bf16_kv_attention_match
+    if attention is not None and attention.lq is None:
+        # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``); its
+        # runtime-length launch reads the query length at run time and no fragment capacity is generated.  The
+        # plan's own layout facts are the source's specializations.
+        return frozenset()
     with ir.host_function:
         if computed_fragment_supported(
             env, ir.graphs
@@ -2242,12 +2262,18 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             physical_axes=physical_axes,
         )
     )
+    ir = cg.host_function.device_ir
+    parallel_merge_required = (
+        cg.device_function.config.get("cute_parallel_split_merge")
+        and root.graph_id == ir.root_ids[-1]
+    )
     fragment_schedule_required = (
         (
             cg.device_function.config.get("cute_fragment_private_scalar_loops", False)
             and root.graph_id
             in env.config_spec.cute_fragment_private_scalar_loop_root_ids
         )
+        or parallel_merge_required
         or capture_schedule_required
         or (
             cg.device_function.config.get("cute_fragment_scan", "serial")
@@ -2291,7 +2317,8 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     if state.lanes.gathered_phase_threads == GATHERED_SEED_THREADS:
         if emit_split_weighted_merge(cg):
             return True
-    ir = cg.host_function.device_ir
+    if parallel_merge_required:
+        raise exc.InvalidConfig("did not emit the configured parallel split merge")
     multiple_roots = len(ir.root_ids) != 1
     row_carry_required = (
         cg.device_function.config.get("cute_fragment_row_carry", False) is True
@@ -2780,6 +2807,14 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         raise exc.InvalidConfig(
             "the certified producer did not emit the configured asynchronous gathered page"
         )
+    if (
+        gathered_region is not None
+        and compiler.df.config.get("cute_gathered_page_direct_store")
+        and not compiler.used_gathered_direct_store
+    ):
+        raise exc.InvalidConfig(
+            "the gathered producer did not finalize its certified single-page partial"
+        )
     capacity = target_facts.per_cta_smem_capacity_bytes(compiler.env.device)
     if (
         required_owner
@@ -2883,6 +2918,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         )
     elif gathered_region is not None:
         cg.device_function.cute_state.lanes.gathered_phase_threads = compiler.threads
+        cg.device_function.cute_state.lanes.gathered_phase_smem_bytes = (
+            compiler.smem_bytes
+        )
     if compiler.needs_gathered_softmax_runtime:
         emit_gathered_softmax_preamble(cg)
     compiler.emit_mma_preamble()

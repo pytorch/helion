@@ -31,10 +31,12 @@ codegen folds away.
 from __future__ import annotations
 
 import ast
+import math
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import cast
 
+import sympy
 import torch
 
 from ...language._tracing_ops import _if
@@ -75,12 +77,16 @@ class TransposedAccess(NamedTuple):
 class BatchedLayoutStore(NamedTuple):
     """A store ``batched_layout_stores`` found, with the first load that
     disagrees with it: the block the load has on its contiguous dim, the
-    block on the store's own contiguous dim, the store's other blocks (its
-    batch tiles, in subscript order), then the stored tensor, its contiguous
-    dim, whether the store has an ``extra_mask`` and whether one of its
-    subscripts is a tile's index plus a scalar (``_shifted``), and the same
-    four of the load, of which only the subscript of its contiguous dim
-    counts as shifted."""
+    block on the store's own contiguous dim, the remaining batch tiles (in
+    subscript order of the store, or of the load for a 1-D flat-row store),
+    then the stored tensor, its contiguous dim, whether the store has an
+    ``extra_mask`` and whether one of its subscripts is a tile's index plus a
+    scalar (``_shifted``), the same four of the load (of which only the
+    subscript of its contiguous dim counts as shifted), ``load_blocks`` (the
+    block IDs indexing each dim of ``load_tensor``), and ``flat_row_shift_gcd``
+    (for a 1-D flat-row store, the GCD of all non-lane integer shift factors
+    across flat stores matching this pair, constraining packet width; None for
+    N-D direct stores)."""
 
     other: int
     contiguous: int
@@ -93,6 +99,8 @@ class BatchedLayoutStore(NamedTuple):
     load_lane_dim: int
     load_masked: bool
     load_shifted: bool
+    load_blocks: tuple[int, ...]
+    flat_row_shift_gcd: int | None = None
 
 
 def _tile_dims(fact: MemoryOpFact) -> tuple[int, int] | None:
@@ -265,13 +273,18 @@ def _shifted(node: torch.fx.Node, position: int | None = None) -> bool:
 def batched_layout_stores(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> list[BatchedLayoutStore]:
-    """The stores of rank 3 or more of the packet graphs
-    (``_packet_graph_ids``), every dim indexed by a tile of its own, whose
-    contiguous dim's tile is not the one a load of the same graph over the
-    same tiles has on its contiguous dim: a batched layout change (NCHW to
-    channels-last and back), once per tile a load has contiguous instead."""
+    """The stores of the packet graphs (``_packet_graph_ids``) — either N-D
+    stores of rank 3 or more with every dim indexed by a tile of its own, or
+    1-D flat-row shifted stores whose unit-stride tile matches a non-contiguous
+    dim of a rank-3+ load — whose contiguous dim's tile is not the one a load
+    of the same graph over the same tiles has on its contiguous dim: a batched
+    layout change (NCHW to channels-last and back), once per tile a load has
+    contiguous instead."""
     # The heuristics are imported while ``device_ir`` still is.
+    from ...language import memory_ops
     from ..device_ir import MEMORY_OP_FACT_META
+    from .indexing import _tile_index_block_id
+    from .indexing import match_cute_flat_row_tile_index
 
     spec = env.config_spec
     if spec.matmul_facts or len(device_ir.phases) > 1:
@@ -281,11 +294,43 @@ def batched_layout_stores(
         accesses: list[
             tuple[MemoryOpFact, tuple[int, tuple[int, ...]], torch.fx.Node]
         ] = []
+        flat_stores: list[tuple[torch.fx.Node, torch.Tensor, int, int]] = []
         for node in device_ir.graphs[graph_id].graph.nodes:
             for fact in node.meta.get(MEMORY_OP_FACT_META, ()):
                 dims = _batched_tile_dims(fact)
                 if dims is not None:
                     accesses.append((fact, dims, node))
+            if (
+                node.op == "call_function"
+                and node.target is memory_ops.store
+                and isinstance(node.args[0], torch.fx.Node)
+                and isinstance(node.args[1], (list, tuple))
+            ):
+                tensor = node.args[0].meta.get("val")
+                items = [item for item in node.args[1] if item is not None]
+                if (
+                    isinstance(tensor, torch.Tensor)
+                    and tensor.ndim == 1
+                    and len(items) == 1
+                    and tensor.stride(0) == 1
+                ):
+                    flat_match = match_cute_flat_row_tile_index(env, items[0])
+                    if flat_match is not None:
+                        tile_node, factors = flat_match
+                        bid = _tile_index_block_id(env, tile_node)
+                        if (
+                            bid is not None
+                            and factors
+                            and all(type(f) is int and f != 0 for f in factors)
+                        ):
+                            flat_stores.append(
+                                (
+                                    node,
+                                    tensor,
+                                    bid,
+                                    math.gcd(*(abs(cast("int", f)) for f in factors)),
+                                )
+                            )
         for fact, (lane_dim, blocks), node in accesses:
             if fact.kind != "store":
                 continue
@@ -316,24 +361,56 @@ def batched_layout_stores(
                         # ``load(tensor, index, extra_mask, eviction_policy)``.
                         load_node.args[2] is not None,
                         _shifted(load_node, load_dim),
+                        load_blocks,
+                    )
+                )
+        flat_by_pair: dict[tuple[int, int], int] = {}
+        for store_node, store_tensor, store_bid, shift_gcd in flat_stores:
+            for load, (load_dim, load_blocks), load_node in accesses:
+                other = load_blocks[load_dim]
+                if (
+                    load.kind != "load"
+                    or store_bid not in load_blocks
+                    or other == store_bid
+                ):
+                    continue
+                pair = (other, store_bid)
+                if pair in flat_by_pair:
+                    prev = found[flat_by_pair[pair]]
+                    prev_gcd = prev.flat_row_shift_gcd
+                    assert prev_gcd is not None
+                    found[flat_by_pair[pair]] = prev._replace(
+                        flat_row_shift_gcd=math.gcd(prev_gcd, shift_gcd)
+                    )
+                    continue
+                flat_by_pair[pair] = len(found)
+                found.append(
+                    BatchedLayoutStore(
+                        other,
+                        store_bid,
+                        tuple(b for b in load_blocks if b not in (other, store_bid)),
+                        store_tensor,
+                        0,
+                        store_node.args[3] is not None,
+                        False,
+                        cast("torch.fx.Node", load_node.args[0]).meta["val"],
+                        load_dim,
+                        load_node.args[2] is not None,
+                        _shifted(load_node, load_dim),
+                        load_blocks,
+                        shift_gcd,
                     )
                 )
     return found
 
 
-def root_tile_begins_at_multiple(
-    env: CompileEnvironment, device_ir: DeviceIR, block_id: int, multiple: int
-) -> bool:
-    """Whether ``block_id`` is a tile of a root loop that begins at a known
-    multiple of ``multiple``: what ``memory_ops._cute_tile_begins_at_multiple``
-    answers from the grid state during codegen, read from the root loop's
-    iterator for a seed.  A tile's packets start at its begin plus multiples
-    of their width, so those of ``hl.tile(3, n)`` all sit off their
-    alignment and the lowering stores scalars.  ``hl.tile(end)`` begins at
-    zero and ``hl.tile(begin, end)`` at the traced ``begin``, which counts
-    when it is zero or a static multiple; a begin read from a tensor is not
-    known, and neither is one of a call that does not spell its ranges out
-    (``hl.tile(*ranges)``).  The tile of a nested loop is not a root's."""
+def root_tile_begin(device_ir: DeviceIR, block_id: int) -> sympy.Expr | None:
+    """The traced begin of ``block_id``'s tiles, read from the iterator of
+    the root loop they tile: 0 for ``hl.tile(end)``, the ``begin`` of
+    ``hl.tile(begin, end)`` (its entry for ``block_id`` where the begins are
+    a list).  None where it is not known: a begin read from a tensor, one of
+    a call that does not spell its ranges out (``hl.tile(*ranges)``), and
+    the tile of a nested loop, which is not a root's."""
     # The heuristics are imported while ``type_info`` still is.
     from ..type_info import IterType
     from ..type_info import SequenceType
@@ -348,8 +425,10 @@ def root_tile_begins_at_multiple(
         block_ids = [cast("TileIndexType", tile).block_id for tile in tiles]
         if block_id not in block_ids:
             continue
+        # ``hl.tile(*ranges)`` spells no begin: the starred argument has no
+        # type to read one from.
         if any(isinstance(arg, ast.Starred) for arg in iterator.args):
-            return False
+            return None
         # ``hl.tile(begin_or_end, end_or_none=None, /, block_size=None)``.
         bounds = []
         for arg in iterator.args[:2]:
@@ -357,12 +436,25 @@ def root_tile_begins_at_multiple(
             assert type_info is not None
             bounds.append(type_info.proxy())
         if len(bounds) < 2 or bounds[1] is None:
-            return True
+            return sympy.Integer(0)
         begins = bounds[0]
         if isinstance(begins, (list, tuple, torch.Size)):
             begins = begins[block_ids.index(block_id)]
         if not isinstance(begins, (int, torch.SymInt)):
-            return False
-        begin = _to_sympy(begins)
-        return begin == 0 or env.known_multiple(begin, multiple)
-    return False
+            return None
+        return _to_sympy(begins)
+    return None
+
+
+def root_tile_begins_at_multiple(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int, multiple: int
+) -> bool:
+    """Whether ``block_id`` is a tile of a root loop that begins at a known
+    multiple of ``multiple``: what ``memory_ops._cute_tile_begins_at_multiple``
+    answers from the grid state during codegen, read from the root loop's
+    iterator for a seed (``root_tile_begin``).  A tile's packets start at
+    its begin plus multiples of their width, so those of ``hl.tile(3, n)``
+    all sit off their alignment and the lowering stores scalars.  The begin
+    counts when it is zero or a static multiple."""
+    begin = root_tile_begin(device_ir, block_id)
+    return begin is not None and (begin == 0 or env.known_multiple(begin, multiple))

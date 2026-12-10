@@ -91,6 +91,56 @@ Format a declared field instead, such as `f"shape: {record.tensor.shape}"`.
 Plain list and tuple concatenation or repetition also remain supported;
 these outer operations do not invoke the contained records' binary protocols.
 
+A CuTe grouped worklist (for example a config whose `tcgen05_grouped_mode` is
+`"worklist_nm"`) splits its work into items that each store on their own, so
+where the output shares memory with a tensor the kernel loads, a later item can
+load what an earlier item stored. Where the binding cannot prove a stored
+tensor separate from every tensor the kernel loads, the kernel still compiles,
+and each launch compares the byte spans of its tensor arguments, from a
+tensor's first element to its last: a call whose output's span overlaps
+another's raises `helion.exc.BackendUnsupported`, and needs an output with
+memory of its own. The comparison is of spans, so it also refuses an output
+that overlaps elements the kernel never loads, or whose elements lie between
+another tensor's; two tensors of one allocation whose spans do not overlap are
+accepted. A tensor that the kernel both loads and stores is one argument, which
+is not compared with itself, so that case is settled when the kernel is
+compiled: a kernel that stores into a tensor that its own tile loads, or
+updates one atomically, is not compiled as a grouped worklist. It takes the
+lowering that it has without one (or does not compile, where that lowering
+refuses it as well), and a config that names
+`tcgen05_grouped_mode="worklist_nm"` for it, valid for the kernel but for this
+store, raises `helion.exc.BackendUnsupported` when the kernel is compiled with
+it. An error that is raised ahead of this check, such as
+`helion.exc.InvalidConfig` from the validation of a config, is raised as
+before. The one
+such store that a worklist keeps is the product's into its left operand, where
+the product's load is the kernel's only load of that tensor. The comparison is
+the one that CuTe's MMA DAG kernels (the `cute_mma_dag` family) run at each
+launch. Inside a function
+compiled by `torch.compile` the binding sees example tensors in place of the
+function's buffers, so there a launch also runs the comparison where the
+output is neither a tensor that the kernel allocates nor a copy that the
+compiled function makes of an argument for the call.
+
+A CuTe kernel with a grouped layout, bound under static shapes with 32-bit
+row indices, can be planned from the sizes and strides of its trace. Where a
+binding is, it checks every call that it launches, in host code, before the
+kernel starts: a call under a torch function or dispatch mode of the caller's
+(a stock `with torch.device(...)` is none), a call with an instance of a
+`torch.Tensor` subclass, and a call with a tensor of another element type,
+sizes or strides than the binding was made for raise
+`helion.exc.BackendUnsupported`, which names the fact and the argument. Call
+the kernel outside the mode, or pass plain tensors
+(`x.as_subclass(torch.Tensor)`). Whether a call is checked depends on the call
+that made the cached binding: a binding that was made under such a mode or
+with a subclass is planned without those facts and checks nothing. The check
+runs where the bound kernel launches its calls and where a search begins; a
+replay of a CUDA graph runs no host code, a callable from
+`BoundKernel.compile_config` that is called directly is not checked, and
+neither is code launched without the binding (a dependency-free export, a
+kernel inside a function compiled by `torch.compile`), which is planned
+without those facts.
+
 When disjointness cannot be proved, optional optimizations are disabled. A
 lowering that requires independent buffers instead raises
 `helion.exc.BackendUnsupported` during binding or code generation. Unsafe or
@@ -345,15 +395,25 @@ Use artifact export after selecting a configuration when deploying an exact
 set of compiled programs and input signatures.
 
 Each case uses a supplied configuration and static tensor shapes. The loader
-checks runtime and device compatibility. Calls must match the exported tensor
-types, dtypes, shapes, strides, storage offsets and sizes, alias relationships,
-and scalar/container values. Unexported inputs raise an error rather than
-triggering compilation. This initial API targets Triton inference kernels with
-ordinary `torch.Tensor` or `torch.nn.Parameter` inputs with `requires_grad=False`.
-Tensor subclasses, conjugate/negative views, Torch modes, autocast, distributed
-kernels, tensor-descriptor indexing or prefetch, runtime input specialization,
-and NaN or bytes scalar values are unsupported. CPU examples can be exported
-for code inspection; execution requires accelerator tensors.
+requires the same Python patch version, full Torch and Triton versions,
+CUDA/ROCm build, platform, tensor-factory defaults, and target GPU identity.
+The manifest records the producing Helion package version when installed.
+Compatibility is determined by the artifact format and runtime checks.
+
+Calls follow the original positional-only and positional-or-keyword parameter
+kinds and defaults. They must match the exported tensor types, dtypes, devices
+(including indices), shapes, strides, storage offsets and sizes, object and
+storage alias relationships, and scalar/container values. A call outside the
+prepared cases raises an error. For deployment, include every signature the
+service can submit, or explicitly route other signatures to the native kernel.
+
+This initial API targets Triton inference kernels with ordinary `torch.Tensor`
+or `torch.nn.Parameter` inputs with `requires_grad=False`. Built-in default
+device contexts are supported when their effective device matches the export.
+Tensor subclasses, conjugate/negative views, other Torch modes, autocast,
+distributed kernels, tensor-descriptor indexing or prefetch, runtime input
+specialization, and NaN or bytes scalar values are unsupported. CPU examples
+can be exported for code inspection. Execution requires accelerator tensors.
 
 Unsupported dependencies on the original Python module and references to the
 process-local `torch.ops` registry are rejected at export.

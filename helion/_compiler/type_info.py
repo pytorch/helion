@@ -48,6 +48,7 @@ from ..autotuner.config_fragment import _same_scalar
 from ..autotuner.config_spec import BlockSizeSpec
 from ..autotuner.config_spec import NumThreadsSpec
 from ..language._decorators import _TENSOR_METHOD_REPLACEMENTS
+from ..language._decorators import bind_compiler_api_call
 from ..language._decorators import get_device_func_replacement
 from ..language._decorators import is_api_func
 from ..language.constexpr import ConstExpr
@@ -1023,8 +1024,12 @@ class TensorType(TypeInfo):
         super().__init__(origin)
         if origin.is_host() and CompileEnvironment.has_current():
             env = CompileEnvironment.current()
+            # The host code holds the tensor it was given and, in its place
+            # from here on, the one of the runtime layout.
+            env.register_host_tensor(fake_value)
             if env.tensor_has_runtime_layout(fake_value):
                 fake_value = env.runtime_layout_tensor(fake_value)
+                env.register_host_tensor(fake_value)
         self.fake_value = fake_value
         if origin.is_device():
             CompileEnvironment.current().add_kernel_tensor_size(
@@ -1221,7 +1226,9 @@ class TensorType(TypeInfo):
                 raise exc.RequiresTensorInAssignment(value)
         return self
 
-    def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
+    def propagate_getitem(
+        self, key: TypeInfo, origin: Origin, *, sample_integer_row: bool = False
+    ) -> TypeInfo:
         if origin.is_host():
             try:
                 # Suppress shape guards to prevent symbolic variables from
@@ -1239,6 +1246,11 @@ class TensorType(TypeInfo):
                             )
 
                         def example_index(item: object) -> object:
+                            if sample_integer_row and isinstance(item, torch.SymInt):
+                                # A proven native integer selects one row. Zero
+                                # is in bounds on any nonempty leading axis;
+                                # the actual offset is derived from index below.
+                                return 0
                             if isinstance(item, slice) and isinstance(
                                 item.step, torch.SymInt
                             ):
@@ -1345,7 +1357,9 @@ class TensorType(TypeInfo):
                 merged = self.fake_value.new_empty(shape)
             if host:
                 env.register_tensor_storage_join(
-                    merged, (self.fake_value, other.fake_value)
+                    merged,
+                    (self.fake_value, other.fake_value),
+                    same_origin=self.origin == other.origin,
                 )
                 if not common_strides:
                     # A host branch may select different layouts even when
@@ -1450,21 +1464,26 @@ class TensorAttributeType(TypeInfo):
 
                 def stride_type(value: int | torch.SymInt, dim: int) -> TypeInfo:
                     stride_origin = TensorStrideOrigin(self.tensor.origin, dim)
-                    if not CompileEnvironment.current().settings.static_shapes:
+                    env = CompileEnvironment.current()
+                    if not env.settings.static_shapes:
+                        known = env.known_stride(self.tensor.fake_value, dim)
+                        if known is not None:
+                            # Every call has this stride (the wrapper
+                            # allocates the layout, or the stride is
+                            # specialized): a literal, as with static shapes.
+                            return TypeInfo.from_example(known, stride_origin)
                         try:
                             source = stride_origin.to_source()
                         except NotImplementedError:
                             # Host-created layouts can also vary between
                             # calls. Their stride is replayed by the host,
                             # rather than extracted from a kernel argument.
-                            value = CompileEnvironment.current().cached_create_unbacked_symint(
+                            value = env.cached_create_unbacked_symint(
                                 ("host_tensor_stride", id(self.tensor.fake_value), dim),
-                                CompileEnvironment.current().size_hint(value),
+                                env.size_hint(value),
                             )
                         else:
-                            value = CompileEnvironment.current().input_symint(
-                                value, source
-                            )
+                            value = env.input_symint(value, source)
                     return TypeInfo.from_example(value, stride_origin)
 
                 if literal_args or literal_kwargs:
@@ -1901,13 +1920,47 @@ class CallableType(LiteralType):
             and origin.is_device()
         ):
             raise exc.UnsupportedSplitOperation(op="torch.tensor_split")
+        if (
+            self.value is torch.Tensor.stride
+            and args
+            and isinstance(args[0], TensorType)
+        ):
+            # ``torch.Tensor.stride(x, 0)`` is ``x.stride(0)``: without static
+            # shapes a symbol of the layout that a call has, or the literal
+            # that every call has, where the fake tensor's stride is that of
+            # the layout the kernel was bound with.
+            tensor = args[0]
+            return tensor.propagate_attribute(
+                "stride", AttributeOrigin(tensor.origin, "stride")
+            ).propagate_call(args[1:], kwargs, origin)
+        if (
+            self.value is getattr
+            and len(args) == 2
+            and not kwargs
+            and isinstance(args[0], TensorType)
+            and isinstance(args[1], LiteralType)
+            and args[1].value == "stride"
+        ):
+            # ``getattr(x, "stride")`` is ``x.stride``.
+            tensor = args[0]
+            return tensor.propagate_attribute(
+                "stride", AttributeOrigin(tensor.origin, "stride")
+            )
         if is_api_func(fn := self.value):
             if fn._is_device_only and origin.is_host():
                 raise exc.DeviceAPIOnHost(fn.__qualname__)
+            if "origin" in kwargs:
+                bind_compiler_api_call(fn, args, kwargs)
             if fn._cache_type and ExtendedAST.current()[-1]._type_info is not None:
                 return ExtendedAST.current()[-1]._type_info
             assert fn._type_function is not None
-            return fn._type_function(*args, **kwargs, origin=origin)
+            try:
+                return fn._type_function(*args, **kwargs, origin=origin)
+            except TypeError:
+                # Preserve the handler's own diagnostic for a correctly bound
+                # call. A Python binding error on the public API is user input.
+                bind_compiler_api_call(fn, args, kwargs)
+                raise
         if origin.is_host():
             native_record_result = _native_record_call(self.value, args, kwargs, origin)
             if native_record_result is not None:
@@ -2095,7 +2148,10 @@ class CallableType(LiteralType):
                             ),
                         )
                 if origin.is_host():
-                    return SymIntType.new_unbacked(origin)
+                    result = SymIntType.new_unbacked(origin)
+                    if operation is not None and not proxy_kwargs:
+                        env.record_host_helper_call(result.value, operation, proxy_args)
+                    return result
                 # In device code ``next_power_of_2`` would run on the tunables'
                 # hints (``next_power_of_2(foo + n)`` beside a dynamic ``n``),
                 # or on the hint of a value a helper computes from them;
@@ -2670,9 +2726,16 @@ class BlockSizeType(SymIntType):
 
     block_id: int
 
-    def __init__(self, origin: Origin, value: torch.SymInt, block_id: int) -> None:
+    def __init__(
+        self,
+        origin: Origin,
+        value: torch.SymInt,
+        block_id: int,
+        registration_key: tuple[tuple[int, int], int | None, int | None],
+    ) -> None:
         super().__init__(origin, value)
         self.block_id = block_id
+        self.registration_key = registration_key
 
     def __str__(self) -> str:
         return f"{type(self).__name__}({self.block_id})"

@@ -2,36 +2,51 @@
 
 A one-tile CTA whose A and B rows hold at most
 ``TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES`` 128-byte lines (a one-CTA tile up to
-``tcgen05_one_cta_l2_prefetch_max_lines``) prefetches all of them into L2 from
-its A/B-load warps before ``griddepcontrol_wait``
-(``cute_mma._build_operand_l2_prefetch``), and a flat one-CTA kernel's
+``tcgen05_one_cta_l2_prefetch_max_lines``) prefetches them into L2 from its
+A/B-load warps before ``griddepcontrol_wait``, K-major rows shared by several
+tiles split among them (``cute_mma._build_operand_l2_prefetch``), and a flat
+one-CTA kernel's
 epilogue warps prefetch its CTA's footprint there
 (``cute_mma._build_flat_operand_l2_prefetch``). A grid of larger footprints
 that leaves at least ``TCGEN05_PDL_L2_WARMUP_CTAS`` SMs idle, in its one wave
 or in the previous call's last wave, has its first CTAs warm the first
 k-blocks of every A and B row instead (``cute_mma._build_pdl_l2_warmup``).
 A grid of 2x2 clusters of at most one CTA per SM takes both as the pair grid
-does. Checked on the GB300 target (whose CPU model counts 148 SMs for the
-grid).
+does. A grid of whole tiles, at most two per CTA, whose CTAs each fill more
+than half an SM and mostly start late has each CTA bulk-prefetch the head of
+its first tile's K loop instead (``tcgen05_tma_l2_prefetch_kblocks``,
+``cute_mma._build_tma_l2_prefetch``). Checked on the GB300 target (whose CPU
+model counts 148 SMs for the grid).
 """
 
 from __future__ import annotations
 
+import ast
 import functools
 import types
+from unittest import mock
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute.cute_mma import _build_tma_l2_prefetch
+from helion._compiler.cute.cute_mma import _InitialPrefetchTmaArgs
 from helion._compiler.cute.cute_mma import _tcgen05_pdl_l2_warmup_kblocks
 from helion._compiler.cute.tcgen05_constants import tcgen05_last_wave_idle_sms
+from helion._compiler.cute.tcgen05_constants import tcgen05_tma_l2_prefetch_kblocks
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
+from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
+from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
 import helion.language as hl
+from helion.runtime.cute.host_wrappers.context import HostWrapperContext
+from helion.runtime.cute.host_wrappers.tcgen05 import emit_d_tma
+from helion.runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -47,7 +62,8 @@ def _default_code(m: int, n: int, k: int, **overrides: object) -> str:
 def test_a_small_one_tile_footprint_lands_in_l2_before_the_wait() -> None:
     # bf16 1500x384x384 on 72 pairs of 128x64: each CTA's 64 A rows and 32 B
     # rows hold 6 lines each (576 in all), prefetched by the TMA-load warp
-    # ahead of its dependent-launch wait.
+    # ahead of its dependent-launch wait, each shared row's lines split among
+    # the tiles that read it.
     code = _default_code(1500, 384, 384)
     pf = code.index("tcgen05_l2_pf_rank = ")
     wait = code.index("cute.arch.griddepcontrol_wait()", pf)
@@ -69,11 +85,26 @@ def test_a_small_one_tile_footprint_lands_in_l2_before_the_wait() -> None:
     assert (
         "cute.arch.prefetch((a.iterator + tcgen05_l2_pf_index * "
         "cutlass.Int64(a.layout.stride[0]) + cutlass.Int32(64) * "
-        "cutlass.Int32(tcgen05_l2_pf_k)).llvm_ptr, cache_level='L2')"
+        "tcgen05_l2_pf_k).llvm_ptr, cache_level='L2')"
     ) in block
-    assert "for tcgen05_l2_pf_k_1 in cutlass.range_constexpr(6):" in block
     assert (
         "b.iterator + tcgen05_l2_pf_index_1 * cutlass.Int64(b.layout.stride[1])"
+    ) in block
+    # A's rows are read by the 6 tiles along N, B's by the 12 along M: each
+    # tile prefetches one of a row's 6 lines, its index along the sharing
+    # axis mod 6.
+    assert (
+        "tcgen05_l2_pf_line = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_1, 64), 6)"
+    ) in block
+    assert "for tcgen05_l2_pf_r in cutlass.range_constexpr(1):" in block
+    assert (
+        "tcgen05_l2_pf_k = tcgen05_l2_pf_line + cutlass.Int32(6) * "
+        "cutlass.Int32(tcgen05_l2_pf_r)"
+    ) in block
+    assert (
+        "tcgen05_l2_pf_line_1 = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_0, 128), 6)"
     ) in block
     # Two A/B-load warps share the rows (64 lanes).
     two = _default_code(1500, 384, 384, tcgen05_warp_spec_ab_load_warps=2)
@@ -82,6 +113,29 @@ def test_a_small_one_tile_footprint_lands_in_l2_before_the_wait() -> None:
         "tcgen05_ab_load_rank"
     ) in two
     assert "for tcgen05_l2_pf_i in cutlass.range_constexpr(1):" in two
+
+
+def test_fewer_sharers_than_lines_take_turns_over_a_row() -> None:
+    # bf16 1500x256x384 on 48 pairs of 128x64: A's rows (6 lines) are read by
+    # the 4 tiles along N, so a tile takes two turns, lines t and t + 4 of
+    # its index t, and the last tiles' second turn falls past the row.  B's
+    # rows have 12 readers for their 6 lines: one turn.
+    code = _default_code(1500, 256, 384)
+    pf = code.index("tcgen05_l2_pf_rank = ")
+    block = code[pf : code.index("cute.arch.griddepcontrol_wait()", pf)]
+    assert (
+        "tcgen05_l2_pf_line = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_1, 64), 4)"
+    ) in block
+    assert "for tcgen05_l2_pf_r in cutlass.range_constexpr(2):" in block
+    assert (
+        "tcgen05_l2_pf_k = tcgen05_l2_pf_line + cutlass.Int32(4) * "
+        "cutlass.Int32(tcgen05_l2_pf_r)\n"
+        "                            if tcgen05_l2_pf_k < cutlass.Int32(6):\n"
+        "                                cute.arch.prefetch((a.iterator"
+    ) in block
+    assert "for tcgen05_l2_pf_r_1 in cutlass.range_constexpr(1):" in block
+    assert "if tcgen05_l2_pf_k_1 < " not in block
 
 
 def test_a_prefetching_one_tile_kernel_keeps_the_prefix_join() -> None:
@@ -193,7 +247,13 @@ def test_a_one_cta_tile_prefetches_its_own_rows() -> None:
         "tcgen05_l2_pf_index = tile_offset_0 + tcgen05_l2_pf_rank * cutlass.Int32(128)"
         " + tcgen05_l2_pf_row"
     ) in block
-    assert "for tcgen05_l2_pf_k in cutlass.range_constexpr(4):" in block
+    # (a row's 4 lines in turn by the tiles reading it: A's by the 6 along N,
+    # lines 0 and 1 by two of them, B's by the 12 along M)
+    assert (
+        "tcgen05_l2_pf_line = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_1, 64), 4)"
+    ) in block
+    assert "for tcgen05_l2_pf_r in cutlass.range_constexpr(1):" in block
     assert "for tcgen05_l2_pf_i_1 in cutlass.range_constexpr(2):" in block
 
 
@@ -372,8 +432,9 @@ def test_a_one_wave_2x2_cluster_warms_like_a_pair() -> None:
     assert "_helion_cute_cluster_shape = (2, 2, 1)" in band
     assert "for tcgen05_l2_warm_line in cutlass.range_constexpr(6):" in band
     # Several waves (bf16 1000x9216x2304: 144 tiles, 288 CTAs): the pair grid
-    # warms from the SMs its last wave leaves idle, the 2x2 grid, whose last
-    # wave is not the pair grid's, does not.
+    # warms from the SMs its last wave leaves idle (its M edge keeps it from
+    # the TMA prefetch of whole-tile grids), the 2x2 grid, whose last wave is
+    # not the pair grid's, does not.
     two_by_two = _code(
         1000,
         9216,
@@ -385,6 +446,7 @@ def test_a_one_wave_2x2_cluster_warms_like_a_pair() -> None:
     )
     pair = _code(1000, 9216, 2304, lhs_k_major=True, rhs_k_major=True, **tile)
     assert "tcgen05_l2_warm_line" in pair
+    assert "cute.prefetch(" not in pair
     assert "_helion_cute_cluster_shape = (2, 2, 1)" in two_by_two
     assert "tcgen05_l2_warm_" not in two_by_two
 
@@ -695,7 +757,7 @@ def test_the_first_ctas_warm_every_rows_first_k_blocks() -> None:
         # 20 idle SMs and rows of 45 lines over K: a long K loop on a
         # smaller grid
         (1000, 512, 2880),
-        # each CTA prefetches its whole footprint itself
+        # the one-tile prefetch covers each CTA's footprint
         (1500, 384, 384),
         # 4 CTAs: fewer than the warming CTAs, whose row blocks would leave
         # B unwarmed
@@ -840,37 +902,6 @@ def test_the_idle_sms_are_those_the_previous_calls_last_wave_leaves() -> None:
     assert idle(448, num_sm=152) == 8
 
 
-def test_a_multi_wave_grid_warms_from_its_last_wave_idle_sms() -> None:
-    # bf16 2048x3072x768 on the 256x256 pair: 96 tiles over the target's 74
-    # pairs, 22 in the second wave, so the next call's first CTAs start on
-    # the SMs the previous call's last wave leaves idle; its 8 warming CTAs
-    # take 640 rows each over all six k-blocks of the ring.
-    code = _code(
-        2048,
-        3072,
-        768,
-        lhs_k_major=True,
-        rhs_k_major=True,
-        block_sizes=[256, 256, 64],
-        tcgen05_tile_n=0,
-        tcgen05_cluster_m=2,
-        tcgen05_cta_group="two",
-        pid_type="persistent_interleaved",
-        tcgen05_ab_stages=6,
-    )
-    assert "_BLOCK_SIZE_1 = 256" in code
-    assert "if tcgen05_l2_warm_cta < cutlass.Int32(8):" in code
-    assert "for tcgen05_l2_warm_line in cutlass.range_constexpr(6):" in code
-    assert (
-        "tcgen05_l2_warm_row = tcgen05_l2_warm_cta * cutlass.Int32(640) + "
-        "tcgen05_l2_warm_local"
-    ) in code
-    # (several tiles per CTA: the release barrier's arrive stays at the
-    # first one)
-    assert "advance_to_next_work()" in code
-    assert code.count("cute.arch.mbarrier_arrive(tcgen05_l2_warm_release)") == 1
-
-
 FLAT_64x8 = {
     "block_sizes": [64, 8, 128],
     "pid_type": "flat",
@@ -996,3 +1027,665 @@ def test_a_one_cta_tile_prefetches_up_to_its_grids_window(
         **overrides,
     )
     assert ("cute.arch.prefetch(" in code) is prefetches
+
+
+def test_a_cta_alone_on_its_sm_tma_prefetches_its_first_k_blocks() -> None:
+    # bf16 1024x256x1024 on 128 one-CTA tiles of [64, 32, 128] with 8 stages:
+    # a 192 KB A/B ring, one CTA per SM, and most of the grid starts as the
+    # previous call's CTAs exit.  Between its first acquire and its
+    # dependent-launch wait the TMA-load warp bulk-prefetches the head of
+    # its tile's K loop, 4 of the 8 k-blocks (96 KB of the CTA's A and B
+    # boxes), one instruction per box, and no line of them one by one.  The
+    # 8 tiles along N reading A's box and the 16 along M reading B's take
+    # turns over the 4 k-blocks: each prefetches one k-block of each box.
+    code = _code(
+        1024,
+        256,
+        1024,
+        lhs_k_major=True,
+        rhs_k_major=True,
+        block_sizes=[64, 32, 128],
+        tcgen05_ab_stages=8,
+        **PERSISTENT_ONE_CTA,
+    )
+    pf = code.index("tcgen05_l2_tma_pf_first = ")
+    assert (
+        code.index(
+            "tcgen05_ab_pipeline.producer_acquire(tcgen05_ab_producer_state, True)"
+        )
+        < pf
+        < code.index("cute.arch.griddepcontrol_wait()")
+    )
+    assert (
+        "if tcgen05_ab_producer_state.count == cutlass.Int32(0):\n"
+        "            tcgen05_l2_tma_pf_first = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_1, 32), 4)\n"
+        "            for tcgen05_l2_tma_pf_r in cutlass.range_constexpr(1):\n"
+        "                tcgen05_l2_tma_pf_k = tcgen05_l2_tma_pf_first + "
+        "cutlass.Int32(4) * cutlass.Int32(tcgen05_l2_tma_pf_r)\n"
+        "                cute.prefetch(tma_atom_a, tma_gA[None, "
+        "tcgen05_l2_tma_pf_k])\n"
+        "            tcgen05_l2_tma_pf_first_1 = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_0, 64), 4)\n"
+    ) in code
+    assert "cute.prefetch(tma_atom_b, tma_gB[None, tcgen05_l2_tma_pf_k_1])" in code
+    assert "cute.arch.prefetch(" not in code
+    # Four stages (96 KB) fit twice on an SM: no bulk prefetch (and its 1536
+    # lines exceed the per-line prefetch's window).
+    four = _code(
+        1024,
+        256,
+        1024,
+        lhs_k_major=True,
+        rhs_k_major=True,
+        block_sizes=[64, 32, 128],
+        tcgen05_ab_stages=4,
+        **PERSISTENT_ONE_CTA,
+    )
+    assert "cute.prefetch(" not in four
+    # 96 CTAs of [64, 16, 128] (6 stages, 120 KB): most of the grid starts
+    # early, on the SMs the previous call leaves idle, and prefetches its
+    # rows line by line.
+    early = _code(
+        128,
+        768,
+        768,
+        lhs_k_major=True,
+        rhs_k_major=True,
+        block_sizes=[64, 16, 128],
+        tcgen05_ab_stages=6,
+        **PERSISTENT_ONE_CTA,
+    )
+    assert "cute.prefetch(" not in early
+    assert "tcgen05_l2_pf_line = " in early
+
+
+def test_a_two_tile_pair_grid_tma_prefetches_instead_of_warming() -> None:
+    # bf16 2048x3072x768 on the 256x256 pair with 6 stages (192 KB a CTA):
+    # 96 tiles over the target's 74 pairs, so a CTA runs one or two of them.
+    # The head of its first tile's K loop, 3 of the 12 k-blocks (32 KB each),
+    # is bulk-prefetched by the TMA-load warp ahead of the dependent-launch
+    # wait at that tile alone (the ring's count is 0 until its first stage
+    # commits), in turns with the tiles reading the same boxes, in place of
+    # the first CTAs' warm-up of every row, the second wave's included.
+    code = _code(
+        2048,
+        3072,
+        768,
+        lhs_k_major=True,
+        rhs_k_major=True,
+        block_sizes=[256, 256, 64],
+        tcgen05_tile_n=0,
+        tcgen05_cluster_m=2,
+        tcgen05_cta_group="two",
+        pid_type="persistent_interleaved",
+        tcgen05_ab_stages=6,
+    )
+    assert "advance_to_next_work()" in code
+    pf = code.index(
+        "if tcgen05_ab_producer_state.count == cutlass.Int32(0):\n"
+        "                tcgen05_l2_tma_pf_first = _helion_tc_pro.mod_nonneg("
+        "_helion_tc_pro.floordiv_nonneg(tile_offset_1, 256), 3)"
+    )
+    assert pf < code.index("cute.arch.griddepcontrol_wait()", pf)
+    assert code.count("cute.prefetch(tma_atom_a") == 1
+    assert "tcgen05_l2_warm_" not in code
+
+
+def test_the_tma_prefetch_depth_follows_the_byte_budget_and_the_grid() -> None:
+    def kblocks(**overrides: int) -> int:
+        # 1024x256x1024 on 128 one-CTA [64, 32, 128] tiles with 8 stages, on
+        # GB300's 152 SMs and 227 KB per CTA
+        args = {
+            "k_tiles": 8,
+            "stage_bytes": 24576,
+            "ab_ring_bytes": 8 * 24576,
+            "smem_capacity": 232448,
+            "work_ctas": 128,
+            "num_sm": 152,
+        }
+        return tcgen05_tma_l2_prefetch_kblocks(**{**args, **overrides})
+
+    # 4 k-blocks of 24 KB in the 96 KB
+    assert kblocks() == 4
+    assert kblocks(stage_bytes=16384) == 4
+    assert kblocks(stage_bytes=49152, ab_ring_bytes=4 * 49152) == 2
+    # at most half of K's k-blocks (256x512x512 on [64, 16, 128] tiles: 4
+    # k-blocks of 20 KB), at least one of a single k-block or one past the
+    # budget (256x256x128 on the pair: 64 KB a CTA)
+    assert kblocks(k_tiles=4, stage_bytes=20480, ab_ring_bytes=6 * 20480) == 2
+    assert kblocks(k_tiles=1) == 1
+    assert kblocks(stage_bytes=131072, ab_ring_bytes=2 * 131072) == 1
+    # a ring that fits twice on an SM
+    assert kblocks(ab_ring_bytes=4 * 24576) == 0
+    # an early grid (96 of 152 SMs), more than two tiles a CTA, no capacity
+    # (off CUDA)
+    assert kblocks(work_ctas=96) == 0
+    assert kblocks(work_ctas=305) == 0
+    assert kblocks(smem_capacity=0) == 0
+
+
+def test_tma_prefetch_needs_32_bit_coordinates() -> None:
+    # The bulk tensor prefetch takes 32-bit TMA coordinates, which the DSL
+    # passes to it unconverted.  The 1024x256x1024 kernel above, with its
+    # tensor layouts left to runtime values (64-bit coordinates): the host
+    # finalization empties the prefetch.
+    kwargs = {
+        "lhs_k_major": True,
+        "rhs_k_major": True,
+        "block_sizes": [64, 32, 128],
+        "tcgen05_ab_stages": 8,
+        **PERSISTENT_ONE_CTA,
+    }
+    with mock.patch(
+        "helion._compiler.cute.host_metadata.can_bake_tensor_shapes",
+        return_value=False,
+    ):
+        unbaked = _code(1024, 256, 1024, **kwargs)
+    assert "_helion_cute_disable_bake_tensor_shapes = True" in unbaked
+    assert (
+        "if tcgen05_ab_producer_state.count == cutlass.Int32(0):\n"
+        "            pass\n"
+        "        cute.arch.griddepcontrol_wait()"
+    ) in unbaked
+    assert "cute.prefetch(" not in unbaked
+    # A grouped program-id count past Int32 (its 128 tiles times a group of
+    # 2**24 reach 2**31) decodes 64-bit tile offsets: no prefetch.
+    wide = _code(1024, 256, 1024, l2_groupings=[2**24], **kwargs)
+    assert "cute.prefetch(" not in wide
+
+
+def test_tma_l2_prefetch_covers_non_k_major_operands() -> None:
+    # Bulk TMA prefetch uses each operand's TMA descriptor and partitioned
+    # view directly, so non-K-major (mixed-major and MN-major) operands take
+    # it on the same grids as K-major operands.
+    # bf16 64x6144x4096 with column-major A (a_k_major=False, b_k_major=True)
+    # on 192 one-CTA 64x32x128 tiles (8 AB stages, > half SM): 4 k-blocks
+    # prefetched ahead of griddepcontrol_wait (A shared by 192 N tiles, B by
+    # 1 M tile).
+    col_a = _code(
+        64,
+        6144,
+        4096,
+        lhs_k_major=False,
+        rhs_k_major=True,
+        block_sizes=[64, 32, 128],
+        tcgen05_tile_n=0,
+        tcgen05_ab_stages=8,
+        tcgen05_acc_stages=1,
+        tcgen05_c_stages=4,
+        tcgen05_c_store_mode="direct",
+        **PERSISTENT_ONE_CTA,
+    )
+    pf = col_a.index("tcgen05_l2_tma_pf_first = ")
+    assert pf < col_a.index("cute.arch.griddepcontrol_wait()", pf)
+    assert (
+        "_helion_tc_pro.mod_nonneg(_helion_tc_pro.floordiv_nonneg(tile_offset_1, 32), 4)"
+        in col_a
+    )
+    assert "cute.prefetch(tma_atom_a, tma_gA[None, tcgen05_l2_tma_pf_k])" in col_a
+    assert "cute.prefetch(tma_atom_b, tma_gB[None, tcgen05_l2_tma_pf_k_1])" in col_a
+    assert "cute.arch.prefetch(" not in col_a
+
+    # Mixed-major and MN-major orientations on both one-CTA and two-CTA grids
+    # emit bulk TMA prefetch in place of per-line prefetch (or no prefetch).
+    for lhs_k_major, rhs_k_major in ((False, True), (True, False), (False, False)):
+        one_cta = _code(
+            1024,
+            256,
+            1024,
+            lhs_k_major=lhs_k_major,
+            rhs_k_major=rhs_k_major,
+            block_sizes=[64, 32, 128],
+            tcgen05_ab_stages=8,
+            **PERSISTENT_ONE_CTA,
+        )
+        assert "cute.prefetch(tma_atom_a, tma_gA[None, " in one_cta
+        assert "cute.prefetch(tma_atom_b, tma_gB[None, " in one_cta
+        assert "cute.arch.prefetch(" not in one_cta
+
+        two_cta = _code(
+            2048,
+            3072,
+            768,
+            lhs_k_major=lhs_k_major,
+            rhs_k_major=rhs_k_major,
+            block_sizes=[256, 256, 64],
+            tcgen05_tile_n=0,
+            tcgen05_cluster_m=2,
+            tcgen05_cta_group="two",
+            pid_type="persistent_interleaved",
+            tcgen05_ab_stages=6,
+        )
+        assert "cute.prefetch(tma_atom_a, tma_gA[None, " in two_cta
+        assert "cute.prefetch(tma_atom_b, tma_gB[None, " in two_cta
+        assert "tcgen05_l2_warm_" not in two_cta
+
+    # One-wave 128x64 pair (1024x512x1024, 16 stages): K-major still keeps its
+    # PDL L2 warm-up, while non-K-major orientations (which do not warm) take
+    # bulk TMA prefetch instead of per-line prefetch.
+    pair_1w = {
+        "block_sizes": [128, 64, 64],
+        "tcgen05_tile_n": 0,
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cta_group": "two",
+        "pid_type": "persistent_interleaved",
+        "tcgen05_ab_stages": 16,
+    }
+    km = _code(1024, 512, 1024, lhs_k_major=True, rhs_k_major=True, **pair_1w)
+    assert "tcgen05_l2_warm_" in km and "cute.prefetch(" not in km
+    non_km = _code(1024, 512, 1024, lhs_k_major=False, rhs_k_major=True, **pair_1w)
+    assert "cute.prefetch(tma_atom_a, tma_gA[None, " in non_km
+    assert "cute.arch.prefetch(" not in non_km and "tcgen05_l2_warm_" not in non_km
+
+
+def test_tma_clipped_n_edge_and_m_paired_tma_l2_prefetch() -> None:
+    # Swapped 5120x1000x2880 shape on M-paired 512x144x64
+    # ab=5: N=1000 clips the 7th 144-wide tile in TMA hardware, so the wrapper
+    # plan records ``tma_clipped_edges=True`` (baking static tensor layouts and
+    # 32-bit TMA coordinates), and the TMA-load warp bulk-prefetches both A
+    # subtiles and B across k=0,1 (96 KiB // 41 KiB = 2 k-blocks).
+    mpair_n_edge = _code(
+        5120,
+        1000,
+        2880,
+        lhs_k_major=True,
+        rhs_k_major=True,
+        block_sizes=[512, 256, 64],
+        tcgen05_tile_n=144,
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_cta_group="two",
+        tcgen05_persistence_model="static_persistent",
+        pid_type="persistent_interleaved",
+        tcgen05_ab_stages=5,
+        tcgen05_acc_stages=2,
+        tcgen05_c_stages=2,
+        l2_groupings=[1],
+        cute_pdl=True,
+    )
+    assert "'tma_clipped_edges': True" in mpair_n_edge
+    assert "_helion_cute_disable_bake_tensor_shapes" not in mpair_n_edge
+    pf = mpair_n_edge.index("tcgen05_l2_tma_pf_first = ")
+    wait = mpair_n_edge.index("cute.arch.griddepcontrol_wait()", pf)
+    block = mpair_n_edge[pf:wait]
+    assert "cute.prefetch(tma_atom_a, tma_gA[None, tcgen05_l2_tma_pf_k])" in block
+    assert (
+        "cute.prefetch(tma_atom_a, tcgen05_msub_tma_gA[None, tcgen05_l2_tma_pf_k])"
+        in block
+    )
+    assert "cute.prefetch(tma_atom_b, tma_gB[None, tcgen05_l2_tma_pf_k_1])" in block
+    assert "tcgen05_l2_warm_" not in mpair_n_edge
+    assert "cute.arch.prefetch(" not in mpair_n_edge
+
+    # Whole-tile M-paired 512x144x64 ab=5 (N=1008 = 7 * 144) keeps wrapper
+    # plans free of ``tma_clipped_edges`` while still prefetching both A
+    # subtiles and B.
+    mpair_full = _code(
+        5120,
+        1008,
+        1024,
+        lhs_k_major=True,
+        rhs_k_major=True,
+        block_sizes=[512, 256, 64],
+        tcgen05_tile_n=144,
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_cta_group="two",
+        tcgen05_persistence_model="static_persistent",
+        pid_type="persistent_interleaved",
+        tcgen05_ab_stages=5,
+        tcgen05_acc_stages=2,
+        tcgen05_c_stages=2,
+        l2_groupings=[1],
+        cute_pdl=True,
+    )
+    assert "tma_clipped_edges" not in mpair_full
+    assert "cute.prefetch(tma_atom_a, tma_gA[None, " in mpair_full
+    assert "cute.prefetch(tma_atom_a, tcgen05_msub_tma_gA[None, " in mpair_full
+    assert "cute.prefetch(tma_atom_b, tma_gB[None, " in mpair_full
+
+    # Direct check of ``wrapper_plan_bakes_tensor_shapes`` for clipped edges.
+    partial_plan: dict[str, object] = {
+        "kind": "tcgen05_ab_tma",
+        "m_size": 5120,
+        "n_size": 1000,
+        "k_total_size": 2880,
+        "bm": 256,
+        "bn": 144,
+        "bk": 64,
+    }
+    assert not wrapper_plan_bakes_tensor_shapes(partial_plan)
+    assert wrapper_plan_bakes_tensor_shapes({**partial_plan, "tma_clipped_edges": True})
+    assert not wrapper_plan_bakes_tensor_shapes(
+        {**partial_plan, "tma_clipped_edges": True, "n_size": 0}
+    )
+    assert not wrapper_plan_bakes_tensor_shapes(
+        {**partial_plan, "tma_clipped_edges": True, "m_size": 1}
+    )
+    assert not wrapper_plan_bakes_tensor_shapes(
+        {**partial_plan, "tma_clipped_edges": True, "n_size": 1}
+    )
+
+    # Under 4x1 two-CTA B-multicast (two pairs per cluster holding disjoint
+    # halves of B), B sharer turns step over clusters (``bm * 2 = 1024``) so
+    # both pairs' B slices are prefetched for every k-block.
+    counter = iter(range(100))
+
+    def _fresh(prefix: str) -> str:
+        return f"{prefix}_{next(counter)}"
+
+    fake_fn = types.SimpleNamespace(
+        codegen=types.SimpleNamespace(
+            module_statements=[], ensure_module_statements=lambda *_: None
+        ),
+        module_helper_name=lambda *_: "_helion_tcgen05_prologue",
+    )
+    fake_plan = types.SimpleNamespace(
+        m_size=5120,
+        n_size=1000,
+        bm=512,
+        bn=144,
+        m_offset_var="tile_offset_0",
+        n_offset_var="tile_offset_1",
+        tcgen05_cluster_m=4,
+        tcgen05_is_two_cta=True,
+    )
+    fake_args = _InitialPrefetchTmaArgs(
+        tma_warp="tma_warp",
+        tma_producer_state="ab_prod",
+        tma_pipeline="ab_pipe",
+        tma_barrier_ptr="bar_ptr",
+        tma_atom_a="tma_atom_a",
+        tma_gA="tma_gA",
+        tma_sA="tma_sA",
+        tma_atom_b="tma_atom_b",
+        tma_gB="tma_gB",
+        tma_sB="tma_sB",
+        tma_b_mcast_mask="b_mask",
+        tma_a_mcast_mask="a_mask",
+        is_two_cta=True,
+        use_tma_b_mcast_mask=True,
+        tma_gA2="tcgen05_msub_tma_gA",
+        tma_sA2="tcgen05_msub_tma_sA",
+    )
+    rendered = ast.unparse(
+        _build_tma_l2_prefetch(
+            fake_plan,  # type: ignore[arg-type]
+            fake_args,
+            kblocks=2,
+            names=_fresh,
+            fn=fake_fn,  # type: ignore[arg-type]
+        )
+    )
+    assert "floordiv_nonneg(tile_offset_1, 144), 2)" in rendered
+    assert "floordiv_nonneg(tile_offset_0, 1024), 2)" in rendered
+    assert "cute.prefetch(tma_atom_a, tma_gA[None, " in rendered
+    assert "cute.prefetch(tma_atom_a, tcgen05_msub_tma_gA[None, " in rendered
+    assert "cute.prefetch(tma_atom_b, tma_gB[None, " in rendered
+
+
+@pytest.mark.parametrize(
+    ("shift", "expected_bits", "expects_async"),
+    (
+        (0, 128, True),
+        (4, 64, False),
+        (1, 16, False),
+    ),
+)
+def test_tma_clipped_partial_rowvec_narrows_copy_bits_for_unaligned_bias(
+    shift: int, expected_bits: int, expects_async: bool
+) -> None:
+    """Partial-output TMA rowvec staging narrows ``num_bits_per_copy`` to the
+    bias base pointer's proven alignment so baked static layouts pass CuTe's
+    alignment verifier, while keeping 128-bit ``cp.async`` lookahead only for
+    16-byte-aligned bases."""
+    m, n, k = 2048, 3000, 128
+    a = torch.empty(m, k, dtype=torch.bfloat16)
+    b = torch.empty(k, n, dtype=torch.bfloat16)
+    buf = torch.empty(n + 8, dtype=torch.bfloat16)
+    bias = buf[shift : shift + n]
+    out = torch.empty(m, n, dtype=torch.bfloat16)
+    with gb300_target(), forbid_cuda_work():
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "'tma_clipped_edges': True" in code
+    assert "_helion_cute_disable_bake_tensor_shapes" not in code
+    assert f"num_bits_per_copy={expected_bits}" in code
+    assert ("cute.arch.cp_async_wait_group(1)" in code) is expects_async
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shared_b_bf16_bmm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    batch, m, k = x.size()
+    _, n = w.size()
+    for tile_b, tile_m, tile_n in hl.tile([batch, m, n]):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_b, tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        out[tile_b, tile_m, tile_n] = acc.to(out.dtype)
+
+
+def test_tma_l2_prefetch_covers_batched_one_cta_grids() -> None:
+    # Rank-3 batched one-CTA persistent grids where both operands carry the
+    # batch axis take bulk TMA L2 prefetch through their batch-sliced TMA
+    # views, while keeping 2-D-only per-line prefetch and PDL L2 warm-up off.
+    with gb300_target(), forbid_cuda_work():
+        # bf16 8x64x4096x4096 on 128 one-CTA 64x256x64 tiles (ab=4, 160 KB >
+        # half SM): 2 k-blocks prefetched ahead of griddepcontrol_wait (A
+        # shared by 16 N tiles per batch, B by 1 M tile per batch).
+        a = torch.empty((8, 64, 4096), dtype=torch.bfloat16)
+        b = torch.empty((8, 4096, 4096), dtype=torch.bfloat16).transpose(1, 2)
+        out = torch.empty((8, 64, 4096), dtype=torch.bfloat16)
+        bound = plain_bmm_into._bind_isolated((a, b, out))
+        cfg = {
+            **bound.config_spec.default_config().config,
+            "block_sizes": [1, 64, 256, 64],
+            "pid_type": "persistent_blocked",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_ab_stages": 4,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "cute_pdl": True,
+        }
+        code = bound.to_code(helion.Config(**cfg))
+        pf = code.index("tcgen05_l2_tma_pf_first = ")
+        assert pf < code.index("cute.arch.griddepcontrol_wait()", pf)
+        assert (
+            "_helion_tc_pro.mod_nonneg("
+            "_helion_tc_pro.floordiv_nonneg(tile_offset_2, 256), 2)"
+        ) in code
+        assert "cute.prefetch(tma_atom_a, tma_gA[None, tcgen05_l2_tma_pf_k])" in code
+        assert "cute.prefetch(tma_atom_b, tma_gB[None, tcgen05_l2_tma_pf_k_1])" in code
+        assert "cute.arch.prefetch(" not in code
+        assert "tcgen05_l2_warm_" not in code
+
+        # Transposed bmm (8x4096x64x4096, column-major output) on 256 one-CTA
+        # 128x64x64 tiles (ab=7, 168 KB > half SM): 4 k-blocks prefetched.
+        bound_t = plain_bmm_into._bind_isolated(
+            transposed_bmm_args(8, 64, 4096, 4096, b_k_major=True)
+        )
+        cfg_t = {
+            **bound_t.config_spec.default_config().config,
+            "block_sizes": [1, 128, 64, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_ab_stages": 7,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 4,
+            "cute_pdl": True,
+        }
+        code_t = bound_t.to_code(helion.Config(**cfg_t))
+        pf_t = code_t.index("tcgen05_l2_tma_pf_first = ")
+        assert pf_t < code_t.index("cute.arch.griddepcontrol_wait()", pf_t)
+        assert "cute.prefetch(tma_atom_a, tma_gA[None, tcgen05_l2_tma_pf_k])" in code_t
+        assert (
+            "cute.prefetch(tma_atom_b, tma_gB[None, tcgen05_l2_tma_pf_k_1])" in code_t
+        )
+        assert "cute.arch.prefetch(" not in code_t
+        assert "tcgen05_l2_warm_" not in code_t
+
+        # Small 32-CTA batched grid (4 * 1 * 8 = 32 <= 2/3 * 148 SMs): stays
+        # off bulk prefetch, per-line prefetch, and warm-up.
+        small_a = torch.empty((4, 64, 512), dtype=torch.bfloat16)
+        small_b = torch.empty((4, 512, 512), dtype=torch.bfloat16).transpose(1, 2)
+        small_out = torch.empty((4, 64, 512), dtype=torch.bfloat16)
+        bound_small = plain_bmm_into._bind_isolated((small_a, small_b, small_out))
+        small_cfg = {
+            **bound_small.config_spec.default_config().config,
+            "block_sizes": [1, 64, 64, 64],
+            "pid_type": "persistent_blocked",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_ab_stages": 8,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "cute_pdl": True,
+        }
+        code_small = bound_small.to_code(helion.Config(**small_cfg))
+        assert "cute.prefetch(" not in code_small
+        assert "cute.arch.prefetch(" not in code_small
+        assert "tcgen05_l2_warm_" not in code_small
+
+        # Mixed-rank product (batched A times batch-shared 2-D B): stays off
+        # bulk TMA prefetch so the shared B is not prefetched once per batch.
+        b_shared = torch.empty((4096, 4096), dtype=torch.bfloat16).t()
+        bound_mixed = _shared_b_bf16_bmm._bind_isolated((a, b_shared, out))
+        mixed_cfg = {
+            **bound_mixed.config_spec.default_config().config,
+            "block_sizes": [1, 64, 256, 64],
+            "pid_type": "persistent_blocked",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_cluster_m": 1,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_ab_stages": 4,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "cute_pdl": True,
+        }
+        code_mixed = bound_mixed.to_code(helion.Config(**mixed_cfg))
+        assert "cute.prefetch(" not in code_mixed
+        assert "cute.arch.prefetch(" not in code_mixed
+        assert "tcgen05_l2_warm_" not in code_mixed
+
+        # Batched two-CTA pair (cluster_m=2, where one_shot_work_ctas is None):
+        # stays off bulk TMA prefetch, per-line prefetch, and warm-up.
+        pair_a = torch.empty((8, 512, 512), dtype=torch.bfloat16)
+        pair_b = torch.empty((8, 512, 512), dtype=torch.bfloat16).transpose(1, 2)
+        pair_out = torch.empty((8, 512, 512), dtype=torch.bfloat16)
+        bound_pair = plain_bmm_into._bind_isolated((pair_a, pair_b, pair_out))
+        pair_cfg = {
+            **bound_pair.config_spec.default_config().config,
+            "block_sizes": [1, 256, 256, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 1,
+            "tcgen05_cta_group": "auto",
+            "tcgen05_ab_stages": 6,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            "cute_pdl": True,
+        }
+        code_pair = bound_pair.to_code(helion.Config(**pair_cfg))
+        assert "cute.prefetch(" not in code_pair
+        assert "cute.arch.prefetch(" not in code_pair
+        assert "tcgen05_l2_warm_" not in code_pair
+
+
+def test_tma_clipped_edges_excludes_size_one_extents_and_dynamic_d_extents() -> None:
+    """Size-1 M or N on CtaGroup.TWO pure-TMA clipped-edge plans must not bake
+    static size-1 tensor layouts, and ``emit_d_tma`` keeps size-1 ``d_extents``
+    dynamic via ``cutlass.Int32(1)``."""
+    with gb300_target(), forbid_cuda_work():
+        # M=1 pure-TMA 2-CTA clipped-edge plan (emitted tma_clipped_edges before fix)
+        a_m1 = torch.empty(1, 256, dtype=torch.bfloat16)
+        b_m1 = torch.empty(256, 256, dtype=torch.bfloat16).t()
+        o_m1 = torch.empty(1, 256, dtype=torch.bfloat16)
+        code_m1 = plain_mm_into._bind_isolated((a_m1, b_m1, o_m1)).to_code(
+            helion.Config(
+                block_sizes=[128, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cta_group="two",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=4,
+                tcgen05_c_stages=2,
+                tcgen05_acc_stages=2,
+            )
+        )
+        assert "CtaGroup.TWO" in code_m1
+        assert "'kind': 'tcgen05_ab_tma'" in code_m1
+        assert "'kind': 'tcgen05_d_tma'" in code_m1
+        assert "'m_size': 1" in code_m1
+        assert "tma_clipped_edges" not in code_m1
+
+        # N=1 col-major output pure-TMA 2-CTA clipped-edge plan
+        a_n1 = torch.empty(512, 256, dtype=torch.bfloat16)
+        b_n1 = torch.empty(1, 256, dtype=torch.bfloat16).t()
+        o_n1 = torch.empty(1, 512, dtype=torch.bfloat16).t()
+        code_n1 = plain_mm_into._bind_isolated((a_n1, b_n1, o_n1)).to_code(
+            helion.Config(
+                block_sizes=[256, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cta_group="auto",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=4,
+                tcgen05_c_stages=2,
+                tcgen05_acc_stages=2,
+            )
+        )
+        assert "CtaGroup.TWO" in code_n1
+        assert "'kind': 'tcgen05_ab_tma'" in code_n1
+        assert "'kind': 'tcgen05_d_tma'" in code_n1
+        assert "'n_size': 1" in code_n1
+        assert "tma_clipped_edges" not in code_n1
+
+    # Padded destination larger than a size-1 GEMM keeps size-1 d_extents dynamic.
+    for d_extents, extra, expected_layout in (
+        ([1, 256], {}, "cute.make_layout((cutlass.Int32(1), 256),"),
+        ([256, 1], {}, "cute.make_layout((256, cutlass.Int32(1)),"),
+        (
+            [1, 256],
+            {"d_leading_passthrough": True},
+            "cute.make_layout((cutlass.Int32(1), 256, arg2_shape0),",
+        ),
+        (
+            [1, 256],
+            {"d_column_major": True, "rank3_mnl_tensor": True},
+            "cute.make_layout((cutlass.Int32(1), 256, 1),",
+        ),
+    ):
+        plan: dict[str, object] = {
+            "kind": "tcgen05_d_tma",
+            "bm": 128,
+            "bn": 128,
+            "c_stage_count": 2,
+            "output_dtype": "cutlass.BFloat16",
+            "kernel_args": ["tcgen05_tma_store_atom", "tcgen05_tma_store_tensor"],
+            "d_idx": 2,
+            "d_extents": d_extents,
+            **extra,
+        }
+        ctx = HostWrapperContext(
+            body=[],
+            call_args=[],
+            plan=plan,
+            num_sm=152,
+            schema_key=None,
+            device=None,
+            descriptors=None,
+        )
+        emit_d_tma(ctx, plan)
+        body = "\n".join(ctx.body)
+        assert expected_layout in body

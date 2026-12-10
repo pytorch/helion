@@ -29,6 +29,7 @@ from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
+from helion.autotuner.logger import classify_triton_exception
 import helion.language as hl
 import helion.runtime
 from helion.runtime.triton import launcher as triton_launcher
@@ -609,6 +610,59 @@ class TestTritonLauncher(unittest.TestCase):
             ):
                 triton_launcher._cluster_grid(kernel, grid, size)
 
+    def test_hip_refuses_a_grid_of_more_threads_than_it_counts(self) -> None:
+        """On ROCm a launch whose programs along x hold 2**32 threads or more
+        raises HIP_DISPATCH_REFUSED before it reaches Triton: ROCm 7.0 would
+        run the count modulo 2**32 and report success.  One program fewer
+        launches, as do an empty grid (nothing is dispatched), the same grid
+        of 32-thread waves and any grid on CUDA.  A program counts its
+        num_ctas blocks."""
+        launched: list[tuple[int, ...]] = []
+        kernel = SimpleNamespace(
+            run=lambda *args, grid, **kwargs: launched.append(grid)
+        )
+
+        def launch(
+            grid: tuple[int, ...], warp_size: int, hip: str | None, **options: int
+        ) -> None:
+            with (
+                patch.object(torch.version, "hip", hip),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(warp_size=warp_size),
+                ),
+            ):
+                triton_default_launcher(
+                    kernel, grid, num_warps=4, num_stages=1, **options
+                )
+
+        launch((2**24 - 1, 2), 64, "7.0")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"^{triton_launcher.HIP_DISPATCH_REFUSED}16777216 programs along x "
+            "of 256 threads are 4294967296 threads",
+        ) as refused:
+            launch((2**24, 2), 64, "7.0")
+        # A config's failure: the search skips it, and a baseline backs off.
+        self.assertEqual(classify_triton_exception(refused.exception), "debug")
+        launch((2**24, 0), 64, "7.0")
+        launch((2**24, 2), 32, "7.0")
+        launch((2**24, 2), 64, None)
+        # Triton launches num_ctas blocks for each program.
+        launch((2**23, 2), 64, "7.0")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"^{triton_launcher.HIP_DISPATCH_REFUSED}8388608 programs along x "
+            "of 512 threads are 4294967296 threads",
+        ):
+            launch((2**23, 2), 64, "7.0", num_ctas=2)
+        self.assertEqual(
+            launched,
+            [(2**24 - 1, 2), (2**24, 0), (2**24, 2), (2**24, 2), (2**23, 2)],
+        )
+
     def test_cross_loop_occupancy_failure_is_an_invalid_config(self) -> None:
         for message in (
             (
@@ -622,6 +676,10 @@ class TestTritonLauncher(unittest.TestCase):
             (
                 f"{triton_launcher.TENSOR_MEMORY_REFUSED}232448 bytes of dynamic "
                 "shared memory still put more than 1 CTAs on an SM"
+            ),
+            (
+                f"{triton_launcher.HIP_DISPATCH_REFUSED}16777216 programs along x "
+                "of 256 threads are 4294967296 threads"
             ),
         ):
             with (
@@ -810,6 +868,38 @@ class TestStreamQueue(unittest.TestCase):
         self.assertEqual(inlined_queue.stream_queue(2), mine)
         self.assertNotEqual(mine, theirs)
         self.assertEqual(inlined_queue.stream_queue(7), 7)
+
+
+@pytest.mark.cuda
+@onlyOn(["rocm"])
+@onlyBackends(["triton"])
+@skipIfRefEager("ref eager mode launches no Triton kernel")
+class TestHipDispatchLimit(unittest.TestCase):
+    def test_a_grid_of_2_to_the_32_threads_is_an_invalid_config(self) -> None:
+        """One-element programs of one wave over 2**32 threads' worth of
+        elements: ROCm 7.0 runs none of them and reports success.  Helion
+        refuses the launch; two-element programs, half the threads, run all
+        of the grid."""
+
+        @helion.kernel()
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        wave = torch.cuda.get_device_properties(torch.cuda.current_device()).warp_size
+        x = torch.zeros(2**32 // wave, dtype=torch.int8, device=DEVICE)
+        bound = add_one.bind((x,))
+        halved = bound.compile_config(helion.Config(block_sizes=[2], num_warps=1))
+        self.assertEqual(int(halved(x).sum()), x.numel())
+        whole = bound.compile_config(helion.Config(block_sizes=[1], num_warps=1))
+        with self.assertRaisesRegex(
+            helion.exc.InvalidConfig,
+            f"^{triton_launcher.HIP_DISPATCH_REFUSED}{x.numel()} programs along "
+            f"x of {wave} threads",
+        ):
+            whole(x)
 
 
 @pytest.mark.cuda

@@ -21,11 +21,17 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.backend import Backend
+from helion._compiler.backend_registry import get_backend
+from helion._compiler.backend_registry import get_backend_class
+from helion._compiler.backend_registry import list_backends
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.metal import metal_gpu_cores
 from helion._testing.search_harness import mock_kernel
 from helion.autotuner import PatternSearch
 from helion.autotuner import search_algorithms
@@ -45,6 +51,9 @@ from helion.autotuner.benchmark_worker import BenchmarkSubprocessError
 from helion.autotuner.benchmark_worker import BenchmarkTimeout
 from helion.autotuner.benchmark_worker import BenchmarkWorkerDied
 from helion.autotuner.benchmark_worker import BenchmarkWorkerUnkillable
+from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_spec import BlockSizeSpec
+from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.de_surrogate_hybrid import DESurrogateHybrid
 from helion.autotuner.differential_evolution import DifferentialEvolutionSearch
 from helion.autotuner.effort_profile import FinalSelectionConfig
@@ -55,17 +64,21 @@ from helion.autotuner.kernel_args import release_private_kernel_args
 from helion.autotuner.llm_search import LLMGuidedSearch
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.metrics import AutotuneMetrics
+from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.search_space_logger import canonical_config_id
 import helion.language as hl
 from helion.runtime.config_cache import ConfigCache
 from helion.runtime.config_cache import ConfigSet
 from helion.runtime.settings import Settings
+from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
     from pathlib import Path
     from typing_extensions import Self
+
+    from helion.autotuner.base_search import _AutotunableKernel
 
 
 class _FakeMeasurer:
@@ -1831,6 +1844,27 @@ class TestFinalSelection(TestCase):
             self.assertEqual(row["pinned"], member is seed)
             self.assertEqual(row["incumbent"], member is incumbent)
             self.assertFalse(row["screen_family_quota"])
+
+    def test_screen_keeps_a_releasing_twin_already_in_the_shortlist(self) -> None:
+        # A followed kernel's releasing twin that the search had shortlisted
+        # already (``_releasing_twins`` returns that finalist) ranks ninth at
+        # the screen, outside the top four: it still runs the rounds, where the
+        # preference band reads it; the tenth does not.
+        members = [_member(16 * (i + 1), 1.0 + 0.01 * i) for i in range(12)]
+        twin = members[8]
+        truth = {id(member): 1.0 + 0.01 * i for i, member in enumerate(members)}
+        policy = FinalSelectionConfig(
+            top_k=4, rounds=2, screen_rep_ms=200, screen_warmup_ms=50
+        )
+        search = _make_search(members, policy=policy)
+        measurer = _FakeMeasurer(lambda member, window: truth[id(member)])
+        with patch.object(search, "_final_selection_measurer", new=measurer):
+            search._run_final_selection(
+                members, set(), members[0], policy, twins=[twin]
+            )
+        rounds = measurer.measured()[len(members) :]
+        self.assertIn(twin, rounds)
+        self.assertNotIn(members[9], rounds)
 
     def test_screen_records_preserve_dropped_readings_and_failure_stage(self) -> None:
         members = [_member(16 * (i + 1), 0.5 + i) for i in range(8)]
@@ -5465,6 +5499,1066 @@ class TestFinalSelection(TestCase):
             self.assertEqual(
                 family._final_rebenchmark_cache_policy(),
                 plain._final_rebenchmark_cache_policy(),
+            )
+
+    def test_bank_cycle_rested_burst_breaks_sustained_tie(self) -> None:
+        # Rotating-bank search in L2-off mode with TARGET_REGIME=0 (no second
+        # L2 regime): finalists tied within tie_tolerance at sustained whose
+        # short search readings diverge run alternating rested burst windows
+        # (sleep 0.25 s, warmup=0, rep=5, l2_flush_mode=None), and the burst
+        # winner breaks the tie while keeping its sustained median as perf.
+        a = _member(32, 0.0732)
+        b = _member(64, 0.0702)
+        c = _member(128, 0.0750)
+        sustained = {id(a): 0.08008, id(b): 0.08050, id(c): 0.08500}
+        burst = {id(a): 0.0704, id(b): 0.0684, id(c): 0.0650}
+        policy = FinalSelectionConfig(
+            top_k=4,
+            rounds=2,
+            thermal_warmup_ms=0,
+            screen_rep_ms=0,
+            warmup_ms=500,
+            rep_ms=500,
+            tiebreak_rounds=2,
+            tie_tolerance=0.01,
+        )
+        search = _make_search([a, b, c], policy=policy)
+        search._input_bank_count = 4
+        measurer = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+
+        def model(member: PopulationMember, _window: int) -> float:
+            _, _, warmup_ms, rep_ms = measurer.windows[-1]
+            if (warmup_ms, rep_ms) == (0, 5):
+                return burst[id(member)]
+            return sustained[id(member)]
+
+        measurer.model = model
+        env = {
+            **_SHORTLIST_ALL,
+            "HELION_AUTOTUNE_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_FINAL_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_TARGET_REGIME": "0",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch.object(search, "_final_selection_measurer", new=measurer),
+            patch.object(base_search_module.time, "sleep") as sleep,
+            self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+        ):
+            search.log.level = logging.INFO
+            chosen = search.final_rebenchmark_best(a)
+        self.assertIs(chosen, b)
+        self.assertAlmostEqual(b.perf, 0.08050)
+        # No second L2 flush mode was passed (keeps bank-cycle l2_flush_mode="off")
+        self.assertEqual(measurer.second_windows, [])
+        burst_windows = [
+            w for w in measurer.windows if w[0] == "measure" and w[2:] == (0, 5)
+        ]
+        # Alternating order across 2 rounds over the tied pair (b, a); c excluded
+        # (b precedes a in survivors because its search perf 0.0702 < 0.0732).
+        self.assertEqual([w[1] for w in burst_windows], [b, a, a, b])
+        self.assertEqual(sleep.call_count, 4)
+        self.assertTrue(all(call.args == (0.25,) for call in sleep.call_args_list))
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["l2_flush_mode"], "off")
+        self.assertIsNone(metrics["second_l2_flush_mode"])
+        self.assertTrue(metrics["burst_tiebreak"])
+        self.assertEqual(metrics["selected_config_id"], canonical_config_id(b.config))
+        by_id = {cast("str", row["config_id"]): row for row in _rows(search)}
+        self.assertAlmostEqual(
+            cast("float", by_id[canonical_config_id(b.config)]["second_median_ms"]),
+            0.0684,
+        )
+        self.assertAlmostEqual(
+            cast("float", by_id[canonical_config_id(a.config)]["second_median_ms"]),
+            0.0704,
+        )
+        self.assertNotIn("second_median_ms", by_id[canonical_config_id(c.config)])
+        line = next(line for line in logs.output if "Final selection:" in line)
+        self.assertIn(
+            "the tie within 1.0% broken by 2 rounds of rested burst windows", line
+        )
+        self.assertIn("burst=0.0684[0.0684 0.0684]", line)
+        self.assertIn("burst=0.0704[0.0704 0.0704]", line)
+
+    def test_bank_cycle_rested_burst_gates_and_fallbacks(self) -> None:
+        cases: tuple[
+            tuple[
+                str,
+                int,
+                int,
+                tuple[int, int],
+                tuple[float, float],
+                tuple[float, float],
+                tuple[object, object],
+                int,
+                int,
+                bool,
+            ],
+            ...,
+        ] = (
+            # (label, banks, tiebreak_rounds, (warmup_ms, rep_ms), search_ab,
+            #  sus_ab, burst_ab, expected_burst_windows, expected_winner_idx,
+            #  expect_burst_flag)
+            (
+                "untied_sustained",
+                4,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.080, 0.082),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "agreeing_search",
+                4,
+                2,
+                (500, 500),
+                (0.0702, 0.0706),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "single_bank",
+                1,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "tiebreak_disabled",
+                4,
+                0,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "already_burst_policy",
+                4,
+                2,
+                (0, 5),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.070, 0.068),
+                0,
+                0,
+                False,
+            ),
+            (
+                "burst_ties_keeps_sustained",
+                4,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (0.0688, 0.0684),
+                4,
+                0,
+                True,
+            ),
+            (
+                "burst_failure_keeps_sustained",
+                4,
+                2,
+                (500, 500),
+                (0.073, 0.070),
+                (0.08008, 0.08050),
+                (IsolatedBenchmarkFailure("timeout"), 0.0684),
+                3,
+                0,
+                True,
+            ),
+        )
+        env = {
+            **_SHORTLIST_ALL,
+            "HELION_AUTOTUNE_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_FINAL_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_TARGET_REGIME": "0",
+        }
+        for (
+            label,
+            banks,
+            tb_rounds,
+            (warmup_ms, rep_ms),
+            search_ab,
+            sus_ab,
+            burst_ab,
+            exp_burst_windows,
+            exp_winner,
+            exp_flag,
+        ) in cases:
+            with self.subTest(label=label):
+                a = _member(32, search_ab[0])
+                b = _member(64, search_ab[1])
+                members = [a, b]
+                sus = {id(a): sus_ab[0], id(b): sus_ab[1]}
+                bst = {id(a): burst_ab[0], id(b): burst_ab[1]}
+                policy = FinalSelectionConfig(
+                    top_k=2,
+                    rounds=2,
+                    thermal_warmup_ms=0,
+                    screen_rep_ms=0,
+                    warmup_ms=warmup_ms,
+                    rep_ms=rep_ms,
+                    tiebreak_rounds=tb_rounds,
+                    tie_tolerance=0.01,
+                )
+                search = _make_search(members, policy=policy)
+                search._input_bank_count = banks
+                measurer = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+                primary_windows = 2 * len(members)
+
+                def model(
+                    member: PopulationMember,
+                    window: int,
+                    *,
+                    pw: int = primary_windows,
+                    s_map: dict[int, float] = sus,
+                    b_map: dict[int, object] = bst,
+                ) -> object:
+                    if window > pw:
+                        return b_map[id(member)]
+                    return s_map[id(member)]
+
+                measurer.model = model
+                with (
+                    patch.dict(os.environ, env),
+                    patch.object(search, "_final_selection_measurer", new=measurer),
+                    patch.object(base_search_module.time, "sleep") as sleep,
+                ):
+                    chosen = search.final_rebenchmark_best(a)
+                self.assertIs(chosen, members[exp_winner])
+                extra_windows = [w for w in measurer.windows if w[0] == "measure"][
+                    primary_windows:
+                ]
+                self.assertEqual(len(extra_windows), exp_burst_windows)
+                self.assertEqual(sleep.call_count, exp_burst_windows)
+                metrics = search._autotune_metrics.final_selection
+                assert metrics is not None
+                self.assertIsNone(metrics["second_l2_flush_mode"])
+                self.assertIs(metrics["burst_tiebreak"], exp_flag)
+
+    def test_bank_cycle_rested_burst_uses_settled_history_and_respects_budget(
+        self,
+    ) -> None:
+        env = {
+            **_SHORTLIST_ALL,
+            "HELION_AUTOTUNE_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_FINAL_L2_FLUSH": "0",
+            "HELION_AUTOTUNE_TARGET_REGIME": "0",
+        }
+        # 1a. Noisy high first search sample (0.0732) settled downward by
+        #     bank-cycle retiming to latest member.perf=0.0703 agrees with
+        #     rival's 0.0702 -> skips burst tiebreak.
+        a = _member(32, 0.0732)
+        a.perfs.extend([0.0702, 0.0703])
+        b = _member(64, 0.0702)
+        b.perfs.extend([0.0702, 0.0702])
+        policy = FinalSelectionConfig(
+            top_k=2,
+            rounds=2,
+            thermal_warmup_ms=0,
+            screen_rep_ms=0,
+            warmup_ms=500,
+            rep_ms=500,
+            tiebreak_rounds=2,
+            tie_tolerance=0.01,
+        )
+        search = _make_search([a, b], policy=policy)
+        search._input_bank_count = 4
+        sus = {id(a): 0.08008, id(b): 0.08050}
+        measurer = _FakeMeasurer(lambda member, _n: sus[id(member)], regime_label="off")
+        with (
+            patch.dict(os.environ, env),
+            patch.object(search, "_final_selection_measurer", new=measurer),
+            patch.object(base_search_module.time, "sleep") as sleep,
+        ):
+            chosen = search.final_rebenchmark_best(a)
+        self.assertIs(chosen, a)
+        self.assertEqual(sleep.call_count, 0)
+        self.assertIs(search._autotune_metrics.final_selection["burst_tiebreak"], False)  # type: ignore[index]
+
+        # 1b. Optimistic low first sample (0.0684) that settled upward to
+        #     member.perf=0.0704 diverges from rival's 0.0684 by 2.9% (even
+        #     though min(perfs) is 0.0684 for both) -> triggers burst tiebreak
+        #     and selects the faster burst rival b.
+        a_up = _member(32, 0.0684)
+        a_up.perfs.append(0.0704)
+        b_up = _member(64, 0.0684)
+        b_up.perfs.append(0.0684)
+        search_up = _make_search([a_up, b_up], policy=policy)
+        search_up._input_bank_count = 4
+        sus_up = {id(a_up): 0.08008, id(b_up): 0.08050}
+        bst_up = {id(a_up): 0.0704, id(b_up): 0.0684}
+        measurer_up = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+
+        def model_up(member: PopulationMember, _window: int) -> float:
+            _, _, w_ms, r_ms = measurer_up.windows[-1]
+            if (w_ms, r_ms) == (0, 5):
+                return bst_up[id(member)]
+            return sus_up[id(member)]
+
+        measurer_up.model = model_up
+        with (
+            patch.dict(os.environ, env),
+            patch.object(search_up, "_final_selection_measurer", new=measurer_up),
+            patch.object(base_search_module.time, "sleep") as sleep_up,
+        ):
+            chosen_up = search_up.final_rebenchmark_best(a_up)
+        self.assertIs(chosen_up, b_up)
+        self.assertEqual(sleep_up.call_count, 4)
+        self.assertIs(
+            search_up._autotune_metrics.final_selection["burst_tiebreak"],
+            True,  # type: ignore[index]
+        )
+
+        # 2. Budget sizing counts burst windows (including idle sleep): a 12 s
+        #    remaining budget with tiebreak_rounds=100 sheds the burst column
+        #    instead of running 200 unbudgeted burst windows.
+        a2 = _member(32, 0.0732)
+        b2 = _member(64, 0.0702)
+        heavy_tb = dataclasses.replace(policy, tiebreak_rounds=100)
+        budgeted = _make_search(
+            [a2, b2],
+            policy=heavy_tb,
+            budget_seconds=1000,
+            budget_elapsed=988.0,
+        )
+        budgeted._input_bank_count = 4
+        sus2 = {id(a2): 0.08008, id(b2): 0.08050}
+        measurer2 = _FakeMeasurer(
+            lambda member, _n: sus2[id(member)], regime_label="off"
+        )
+        with (
+            patch.dict(os.environ, env),
+            patch.object(budgeted, "_final_selection_measurer", new=measurer2),
+            patch.object(base_search_module.time, "sleep") as sleep2,
+            self.assertLogs(budgeted.log._logger, level=logging.INFO) as logs2,
+        ):
+            budgeted.log.level = logging.INFO
+            self.assertEqual(
+                budgeted._final_selection_sizing_policy().tiebreak_rounds, 100
+            )
+            chosen2 = budgeted.final_rebenchmark_best(a2)
+        self.assertIs(chosen2, a2)
+        self.assertEqual(sleep2.call_count, 0)
+        self.assertEqual(len(measurer2.measured()), 4)
+        self.assertTrue(
+            any(
+                "Final selection sized to" in line and "no burst tiebreak" in line
+                for line in logs2.output
+            )
+        )
+
+        # 3. Medium budget sheds the expensive screen first while preserving
+        #    the cheaper rested burst tie-break.
+        members3 = [
+            _member(32, 0.0732),
+            _member(64, 0.0702),
+            _member(96, 0.0790),
+            _member(128, 0.0820),
+            _member(160, 0.0850),
+        ]
+        screened_policy = FinalSelectionConfig(
+            top_k=2,
+            rounds=2,
+            thermal_warmup_ms=0,
+            screen_warmup_ms=500,
+            screen_rep_ms=500,
+            warmup_ms=500,
+            rep_ms=500,
+            tiebreak_rounds=2,
+            tie_tolerance=0.01,
+        )
+        probe = _make_search(members3, policy=screened_policy)
+        probe._input_bank_count = 4
+        with patch.dict(os.environ, env):
+            sizing = probe._final_selection_sizing_policy()
+            tb_win = probe._final_selection_tiebreak_window_s(sizing)
+            assert tb_win is not None
+            with_screen = sizing.estimated_seconds(5, tiebreak_window_s=tb_win)
+            no_screen = dataclasses.replace(sizing, screen_rep_ms=0).estimated_seconds(
+                5, tiebreak_window_s=tb_win
+            )
+        self.assertLess(no_screen, with_screen)
+        mid_remaining = (no_screen + with_screen) / 2.0
+        mid_search = _make_search(
+            members3,
+            policy=screened_policy,
+            budget_seconds=1000,
+            budget_elapsed=1000.0 - mid_remaining,
+        )
+        mid_search._input_bank_count = 4
+        sus3 = {
+            id(members3[0]): 0.08008,
+            id(members3[1]): 0.08050,
+            id(members3[2]): 0.08800,
+            id(members3[3]): 0.09000,
+            id(members3[4]): 0.09200,
+        }
+        bst3 = {id(members3[0]): 0.0704, id(members3[1]): 0.0684}
+        measurer3 = _FakeMeasurer(lambda member, _n: 0.0, regime_label="off")
+
+        def model3(member: PopulationMember, _window: int) -> float:
+            _, _, w_ms, r_ms = measurer3.windows[-1]
+            if (w_ms, r_ms) == (0, 5):
+                return bst3[id(member)]
+            return sus3[id(member)]
+
+        measurer3.model = model3
+        with (
+            patch.dict(os.environ, env),
+            patch.object(mid_search, "_final_selection_measurer", new=measurer3),
+            patch.object(base_search_module.time, "sleep") as sleep3,
+            self.assertLogs(mid_search.log._logger, level=logging.INFO) as logs3,
+        ):
+            mid_search.log.level = logging.INFO
+            chosen3 = mid_search.final_rebenchmark_best(members3[0])
+        self.assertIs(chosen3, members3[1])
+        self.assertEqual(sleep3.call_count, 4)
+        sized_line = next(
+            line for line in logs3.output if "Final selection sized to" in line
+        )
+        self.assertIn("no screen", sized_line)
+        self.assertNotIn("no burst tiebreak", sized_line)
+
+
+@contextlib.contextmanager
+def _seed_spread(
+    search: PopulationBasedSearch,
+    spread: float | None,
+    *,
+    top_k: int,
+    explicit: list[PopulationMember] = (),  # type: ignore[assignment]
+    model: Callable[[PopulationMember, int], object] | None = None,
+) -> Iterator[_FakeMeasurer]:
+    """Run ``search``'s final selection as on a backend whose
+    ``final_selection_seed_spread`` is ``spread``, with ``explicit`` pinned
+    by name and a shortlist of ``top_k`` ranked configs; the measurer's
+    steady windows repeat the search's readings unless ``model`` says
+    otherwise."""
+    search._explicit_finalist_configs = {member.config for member in explicit}
+    measurer = _FakeMeasurer(model or (lambda member, _n: member.perfs[0]))
+    with (
+        patch.dict(os.environ, {"HELION_AUTOTUNE_FINAL_REBENCHMARK_TOP_K": str(top_k)}),
+        patch.object(search, "_final_selection_measurer", new=measurer),
+        patch.object(search, "_final_selection_seed_spread", return_value=spread),
+    ):
+        yield measurer
+
+
+@pytest.mark.cpu_only
+class TestFinalSelectionSeedCut(TestCase):
+    """A backend's cut of the pinned compiler seeds the final selection
+    shortlists (``Backend.final_selection_seed_spread``)."""
+
+    def test_a_backends_spread_leaves_far_seeds_out_of_the_shortlist(self) -> None:
+        # Eight pinned seeds, read at these multiples of the search's best
+        # (a config the search found): the four within 1.25x keep their
+        # screen window, the four beyond it get none.
+        best, rival = _member(8, 1.00), _member(16, 1.02)
+        readings = [1.10, 1.01, 1.60, 1.24, 2.00, 1.20, 3.00, 1.40]
+        seeds = [_member(32 * (i + 1), perf) for i, perf in enumerate(readings)]
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search([best, rival, *seeds], policy=policy, pinned=seeds)
+        with (
+            _seed_spread(search, 1.25, top_k=2) as measurer,
+            self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+        ):
+            search.log.level = logging.INFO
+            self.assertIs(search.final_rebenchmark_best(best), best)
+        # the pinned seeds keep their order, ahead of the ranked configs
+        kept = [seeds[0], seeds[1], seeds[3], seeds[5]]
+        self.assertEqual(measurer.finalists, [*kept, best, rival])
+        cut = {id(seed) for seed in seeds} - {id(seed) for seed in kept}
+        self.assertFalse(any(id(member) in cut for member in measurer.measured()))
+        # one screen window each for the six shortlisted, in their order
+        self.assertEqual(measurer.measured()[:6], [*kept, best, rival])
+        (line,) = [line for line in logs.output if "pinned compiler seeds" in line]
+        self.assertIn("4 of 8 pinned compiler seeds read beyond 1.25x", line)
+        self.assertIn("and are left out", line)
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 4)
+        self.assertEqual(metrics["seed_spread"], 1.25)
+        self.assertEqual(metrics["shortlisted"], 6)
+
+    def test_the_cut_is_recorded_when_no_finalist_is_left(self) -> None:
+        # Every window of every finalist fails: the selection has nothing to
+        # return, and the record it leaves of the phase still says how its
+        # shortlist was cut.
+        best, rival = _member(8, 1.00), _member(16, 1.02)
+        seeds = [_member(32 * (i + 1), 1.5 + i) for i in range(6)]
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search([best, rival, *seeds], policy=policy, pinned=seeds)
+        with (
+            _seed_spread(
+                search,
+                1.25,
+                top_k=2,
+                model=lambda _member, _n: IsolatedBenchmarkFailure("error"),
+            ),
+            self.assertRaises(helion.exc.NoConfigFound),
+        ):
+            search.final_rebenchmark_best(best)
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertIsNone(metrics["selected_config_id"])
+        self.assertEqual(metrics["shortlisted"], 6)
+        self.assertEqual(metrics["seeds_cut"], 2)
+        self.assertEqual(metrics["seed_spread"], 1.25)
+
+    def test_without_a_spread_every_pinned_seed_is_shortlisted(self) -> None:
+        # The backends that name no spread (every one but CuTe) shortlist as
+        # before: each pinned seed, whatever the search read for it, and the
+        # record of the phase has no entry for a cut.
+        best, rival = _member(8, 1.00), _member(16, 1.02)
+        seeds = [_member(32 * (i + 1), 1.5 + i) for i in range(8)]
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search([best, rival, *seeds], policy=policy, pinned=seeds)
+        with (
+            _seed_spread(search, None, top_k=2) as measurer,
+            self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+        ):
+            search.log.level = logging.INFO
+            self.assertIs(search.final_rebenchmark_best(best), best)
+        self.assertEqual(measurer.finalists, [*seeds, best, rival])
+        self.assertFalse(any("pinned compiler seeds" in line for line in logs.output))
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertNotIn("seeds_cut", metrics)
+        self.assertNotIn("seed_spread", metrics)
+        # (and a search without a config spec's backend asks no backend)
+        bare = _make_search([best, rival, *seeds], policy=policy, pinned=seeds)
+        self.assertIsNone(bare._final_selection_seed_spread())
+
+    def test_the_best_seeds_stay_whatever_they_read(self) -> None:
+        # Every seed reads far behind a config the search found: the best
+        # four are shortlisted all the same, so the screen still has seeds to
+        # pick the best pinned one from, and that one reaches the rounds.
+        best, rival = _member(8, 1.00), _member(16, 1.01)
+        seeds = [_member(32 * (i + 1), 2.0 + 0.1 * i) for i in range(7)]
+        policy = FinalSelectionConfig(top_k=1, rounds=2)
+        search = _make_search([best, rival, *seeds], policy=policy, pinned=seeds)
+        with _seed_spread(search, 1.25, top_k=2) as measurer:
+            self.assertIs(search.final_rebenchmark_best(best), best)
+        self.assertEqual(
+            base_search_module._FINAL_SELECTION_SEED_FLOOR, 4, "the floor the cut keeps"
+        )
+        self.assertEqual(measurer.finalists, [*seeds[:4], best, rival])
+        rounds = [w[1] for w in measurer.windows if w[3] == policy.rep_ms][6:]
+        self.assertIn(seeds[0], rounds)
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 3)
+
+    def test_configs_pinned_by_name_keep_their_window(self) -> None:
+        # The user's seed configs, a caller's best-available seeds and the
+        # autotuning reference config were asked for by name: the cut is of
+        # the compiler's seeds, and neither takes one of the places it keeps.
+        best, rival = _member(8, 1.00), _member(16, 1.02)
+        default, user = _member(24, 2.5), _member(28, 4.0)
+        seeds = [_member(32 * (i + 1), 1.5 + 0.1 * i) for i in range(6)]
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search(
+            [best, rival, default, user, *seeds],
+            policy=policy,
+            pinned=[default, *seeds, user],
+        )
+        with _seed_spread(search, 1.25, top_k=2, explicit=[default, user]) as measurer:
+            self.assertIs(search.final_rebenchmark_best(best), best)
+        self.assertEqual(measurer.finalists, [default, *seeds[:4], user, best, rival])
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 2)
+
+    def test_a_seed_the_cut_left_out_still_defends_its_title(self) -> None:
+        # The search ended on a seed that a later phase re-timed beyond the
+        # spread: it is the incumbent, shortlisted like any incumbent, with
+        # its pin (a pinned seed within the tolerance wins the tie).
+        rival, other = _member(8, 1.00), _member(16, 1.01)
+        seeds = [_member(32 * (i + 1), 1.05 + 0.01 * i) for i in range(5)]
+        incumbent = _member(256, 1.40)
+        policy = FinalSelectionConfig(top_k=1, rounds=2)
+        search = _make_search(
+            [rival, other, *seeds, incumbent],
+            policy=policy,
+            pinned=[*seeds, incumbent],
+        )
+        steady = {id(incumbent): 0.90}
+        with (
+            _seed_spread(
+                search,
+                1.25,
+                top_k=2,
+                model=lambda member, _n: steady.get(id(member), member.perfs[0]),
+            ) as measurer,
+            self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+        ):
+            search.log.level = logging.INFO
+            selected = search.final_rebenchmark_best(incumbent)
+        self.assertEqual(measurer.finalists, [*seeds, rival, other, incumbent])
+        self.assertIs(selected, incumbent)
+        # The record counts the seeds the shortlist ended up without: this
+        # one is in it, so none is counted and no cut is logged.
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 0)
+        self.assertEqual(metrics["shortlisted"], 8)
+        self.assertFalse(any("pinned compiler seeds" in line for line in logs.output))
+        (row,) = [row for row in _rows(search) if row["incumbent"]]
+        self.assertTrue(row["pinned"])
+
+    def test_the_seed_of_a_defending_default_keeps_its_place(self) -> None:
+        # The code a kernel runs without autotuning defends its title in the
+        # rounds where the backend asks, which it can only as a finalist: the
+        # cut leaves the seed that stands for it in the shortlist, here the
+        # seed the search read furthest behind, outside the best four.
+        best, rival = _member(8, 1.00), _member(16, 1.01)
+        seeds = [_member(32 * (i + 1), 2.0 + 0.1 * i) for i in range(7)]
+        default = seeds[6]
+        # (a screen window of another length than a round's, to tell the two)
+        policy = FinalSelectionConfig(top_k=1, rounds=2, screen_rep_ms=200)
+        self.assertNotEqual(policy.screen_rep_ms, policy.rep_ms)
+
+        def selection(defends: bool) -> tuple[_FakeMeasurer, PopulationBasedSearch]:
+            search = _make_search([best, rival, *seeds], policy=policy, pinned=seeds)
+            if defends:
+                # what ``_prepare`` resolves on a backend that asks
+                search._defending_default = default.config
+            with _seed_spread(search, 1.25, top_k=2) as measurer:
+                self.assertIs(search.final_rebenchmark_best(best), best)
+            return measurer, search
+
+        measurer, search = selection(defends=True)
+        self.assertEqual(measurer.finalists, [*seeds[:4], default, best, rival])
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 2)
+        # ... and runs the rounds as the defender, whatever its screen reading
+        rounds = [w[1] for w in measurer.windows if w[3] == policy.rep_ms]
+        self.assertIn(default, rounds)
+        (row,) = [row for row in _rows(search) if row.get("defending_default")]
+        self.assertEqual(row["config_id"], canonical_config_id(default.config))
+        # Without a default that defends, the same seed is cut like any other.
+        measurer, search = selection(defends=False)
+        self.assertEqual(measurer.finalists, [*seeds[:4], best, rival])
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 3)
+
+    def test_a_seed_on_an_event_reading_keeps_its_place(self) -> None:
+        # The search moved to another timer, and two seeds of the initial
+        # population beyond that timer's reach kept their CUDA-event
+        # readings, which hold the launch's time on the host: 400 and 900
+        # beside a best of 1.00 on the search's timer. The cut compares
+        # readings of one timer, so both keep their place and take their
+        # first reading there in the screen window, where the one whose
+        # launch is all host time reads 0.90 and wins. The seeds that the
+        # search's timer read beyond the spread are left out as before.
+        best, rival = _member(8, 1.00), _member(16, 1.02)
+        readings = [1.10, 1.01, 1.60, 1.24, 400.0, 1.20, 900.0, 1.40]
+        seeds = [_member(32 * (i + 1), perf) for i, perf in enumerate(readings)]
+        host_bound, slow = seeds[4], seeds[6]
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search([best, rival, *seeds], policy=policy, pinned=seeds)
+        for seed in (host_bound, slow):
+            seed.event_readings_kept = len(seed.perfs)
+        self.assertTrue(search._reads_by_events_alone(host_bound))
+        self.assertFalse(search._reads_by_events_alone(seeds[2]))
+        steady = {id(host_bound): 0.90}
+        with (
+            _seed_spread(
+                search,
+                1.25,
+                top_k=2,
+                model=lambda member, _n: steady.get(id(member), member.perfs[0]),
+            ) as measurer,
+            self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+        ):
+            search.log.level = logging.INFO
+            self.assertIs(search.final_rebenchmark_best(best), host_bound)
+        kept = [seeds[0], seeds[1], seeds[3], host_bound, seeds[5], slow]
+        self.assertEqual(measurer.finalists, [*kept, best, rival])
+        lines = [line for line in logs.output if "pinned compiler seeds" in line]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("2 of 8 pinned compiler seeds read beyond 1.25x", lines[0])
+        self.assertIn(
+            "2 of 8 pinned compiler seeds kept a CUDA-event reading", lines[1]
+        )
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 2)
+        self.assertEqual(metrics["shortlisted"], 8)
+
+    def test_a_seed_read_on_the_searchs_timer_since_is_cut_by_that_reading(
+        self,
+    ) -> None:
+        # A member that kept its event readings and has since taken a
+        # reading on the search's timer is compared by it like any seed. A
+        # re-timing that failed (an infinite reading) is no such reading.
+        readings = [1.10, 1.01, 1.20, 1.24, 400.0, 500.0]
+        seeds = [_member(32 * (i + 1), perf) for i, perf in enumerate(readings)]
+        read_since, failed_since = seeds[4], seeds[5]
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search(seeds, policy=policy, pinned=seeds)
+        for seed in (read_since, failed_since):
+            seed.event_readings_kept = len(seed.perfs)
+        read_since.perfs.append(1.60)
+        failed_since.perfs.append(float("inf"))
+        self.assertFalse(search._reads_by_events_alone(read_since))
+        self.assertTrue(search._reads_by_events_alone(failed_since))
+        search._explicit_finalist_configs = set()
+        with patch.object(search, "_final_selection_seed_spread", return_value=1.25):
+            pinned, cut, count = search._shortlisted_pinned(seeds, 1.00)
+        self.assertEqual(cut, [read_since])
+        self.assertEqual(pinned, [*seeds[:4], failed_since])
+        self.assertEqual(count, 6)
+
+    def test_another_member_with_such_a_seeds_config_is_cut_by_its_own_reading(
+        self,
+    ) -> None:
+        # The mark belongs to a member, not to its config. A new member
+        # shares the config of a seed that kept its event reading and holds
+        # one reading of its own, on the search's timer: the mark is the
+        # kept member's, and a snapshot of that member carries it, so the
+        # new member is compared by its reading like any seed.
+        readings = [1.10, 1.01, 1.20, 1.24, 400.0]
+        seeds = [_member(32 * (i + 1), perf) for i, perf in enumerate(readings)]
+        kept = seeds[4]
+        kept.event_readings_kept = len(kept.perfs)
+        again = _member(32 * 5, 1.60)
+        self.assertEqual(again.config, kept.config)
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search(seeds, policy=policy, pinned=seeds)
+        snapshots: dict[helion.Config, PopulationMember] = {}
+        search._record_best_member_for_config(snapshots, kept.config, kept)
+        (snapshot,) = snapshots.values()
+        self.assertIsNot(snapshot, kept)
+        self.assertTrue(search._reads_by_events_alone(snapshot))
+        self.assertTrue(search._reads_by_events_alone(kept))
+        self.assertFalse(search._reads_by_events_alone(again))
+        search._explicit_finalist_configs = set()
+        with patch.object(search, "_final_selection_seed_spread", return_value=1.25):
+            pinned, cut, count = search._shortlisted_pinned([*seeds[:4], again], 1.00)
+        self.assertEqual(cut, [again])
+        self.assertEqual(pinned, seeds[:4])
+        self.assertEqual(count, 5)
+
+    def test_a_shortlist_too_short_to_screen_reads_such_a_seed_in_its_rounds(
+        self,
+    ) -> None:
+        # Three configs are shortlisted where the ranking keeps two: too few
+        # for a screen, so the ranking is by the search's readings, in which
+        # the seed still on its event reading (400: a launch that is all
+        # host time) stands last and is not the best pinned seed. That
+        # reading is none the ranking can use, so the rounds take the seed
+        # as well: they read it at 0.90 beside the others and it wins.
+        # A plan whose screen a budget shed keeps to its ranking, as its
+        # finalists are all the budget has.
+        for screen_rep_ms, expected in ((500, "seed"), (0, "best")):
+            with self.subTest(screen_rep_ms=screen_rep_ms):
+                best = _member(8, 1.00)
+                ahead, host_bound = _member(32, 1.01), _member(64, 400.0)
+                host_bound.event_readings_kept = len(host_bound.perfs)
+                policy = FinalSelectionConfig(
+                    top_k=2, rounds=2, screen_rep_ms=screen_rep_ms
+                )
+                search = _make_search(
+                    [best, ahead, host_bound],
+                    policy=policy,
+                    pinned=[ahead, host_bound],
+                )
+                with (
+                    _seed_spread(
+                        search,
+                        1.25,
+                        top_k=2,
+                        model=lambda member, _n: (
+                            0.90 if member.event_readings_kept else member.perfs[0]
+                        ),
+                    ) as measurer,
+                    self.assertLogs(search.log._logger, level=logging.INFO) as logs,
+                ):
+                    search.log.level = logging.INFO
+                    selected = search.final_rebenchmark_best(best)
+                self.assertEqual(len(measurer.finalists), 3)
+                self.assertFalse(policy.screens(len(measurer.finalists)))
+                (line,) = [
+                    line for line in logs.output if "kept a CUDA-event reading" in line
+                ]
+                if expected == "seed":
+                    self.assertIs(selected, host_bound)
+                    self.assertIn(host_bound, measurer.measured())
+                    self.assertIn(
+                        "a shortlist this short is not screened, and the rounds "
+                        "read them.",
+                        line,
+                    )
+                else:
+                    self.assertIs(selected, best)
+                    self.assertNotIn(host_bound, measurer.measured())
+                    self.assertIn("this selection runs without a screen", line)
+
+    def test_a_short_shortlist_reads_any_finalist_on_an_event_reading(self) -> None:
+        # The rule of the rounds is not the seeds' alone: every ranked
+        # finalist that still holds a CUDA-event reading runs the rounds of
+        # a shortlist that is too short to screen, pinned or not, on a
+        # backend that cuts its seeds and on one that does not. Here the
+        # search's own ranking shortlists a member of the initial population
+        # that kept its event reading (400: the second of the two configs
+        # the search holds beside its pinned seed). The ranking of the
+        # rounds puts it last, behind the best config and the seed, and the
+        # rounds take it all the same, one config more than the ranking
+        # gave them: they read it at 0.90 and it wins.
+        for spread in (1.25, None):
+            with self.subTest(spread=spread):
+                best = _member(8, 1.00)
+                seed, host_bound = _member(32, 1.01), _member(64, 400.0)
+                host_bound.event_readings_kept = len(host_bound.perfs)
+                policy = FinalSelectionConfig(top_k=2, rounds=2)
+                search = _make_search(
+                    [best, seed, host_bound], policy=policy, pinned=[seed]
+                )
+                with _seed_spread(
+                    search,
+                    spread,
+                    top_k=2,
+                    model=lambda member, _n: (
+                        0.90 if member.event_readings_kept else member.perfs[0]
+                    ),
+                ) as measurer:
+                    selected = search.final_rebenchmark_best(best)
+                self.assertEqual(measurer.finalists, [seed, best, host_bound])
+                self.assertFalse(policy.screens(len(measurer.finalists)))
+                self.assertIn(host_bound, measurer.measured())
+                self.assertIs(selected, host_bound)
+
+    def test_a_seed_the_cut_left_out_can_stand_for_its_family(self) -> None:
+        # The family quota keeps the best config of a body the cuts dropped,
+        # within its own spread of the best reading: a seed the backend's
+        # cut left out is such a config, like one ranked below the top k.
+        best = _family_member(8, "a", 1.00)
+        rival = _family_member(16, "a", 1.02)
+        seeds = [_family_member(32 * (i + 1), "a", 1.03 + 0.01 * i) for i in range(4)]
+        other_body = _family_member(512, "b", 1.20)
+        far_body = _family_member(1024, "c", 1.60)
+        policy = FinalSelectionConfig(top_k=2, rounds=2, family_spread=1.25)
+        search = _family_search(
+            [best, rival, *seeds, other_body, far_body],
+            policy=policy,
+            pinned=[*seeds, other_body, far_body],
+        )
+        with _seed_spread(search, 1.1, top_k=2) as measurer:
+            self.assertIs(search.final_rebenchmark_best(best), best)
+        # ``other_body`` reads beyond the backend's 1.1x and within the
+        # quota's 1.25x; ``far_body`` beyond both, and it alone is counted
+        # as left out. (With CuTe's spread, which equals the quota's, no
+        # seed beyond the one is within the other.)
+        self.assertEqual(measurer.finalists, [*seeds, best, rival, other_body])
+        metrics = search._autotune_metrics.final_selection
+        assert metrics is not None
+        self.assertEqual(metrics["seeds_cut"], 1)
+
+    def test_a_pin_that_passes_to_the_selected_config_keeps_what_it_was(self) -> None:
+        # The search's best is another config of a pinned kernel and stands
+        # for it in the final selection: the pin it takes over is the
+        # compiler's where the pinned config was the compiler's seed, and by
+        # name where that one was asked for by name.
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                kernel, rival = _member(32, 1.0), _member(64, 1.1)
+                minimized = _member(256, 1.0)
+                minimized.fn = kernel.fn
+                policy = FinalSelectionConfig(top_k=4, rounds=1, screen_rep_ms=0)
+                search = _make_search([kernel, rival], policy=policy, pinned=[kernel])
+                search.config_spec.backend = SimpleNamespace(
+                    default_final_selection_regime=lambda: None,
+                    collapses_generated_source_aliases=lambda config_spec: True,
+                )
+                search.benchmark_provider.settles_source_aliases = lambda: True
+                search._kernels = {}
+                with _seed_spread(
+                    search, None, top_k=4, explicit=[kernel] if explicit else []
+                ):
+                    search.final_rebenchmark_best(minimized)
+                self.assertIn(minimized.config, search._pinned_finalist_configs)
+                self.assertEqual(
+                    minimized.config in search._explicit_finalist_configs, explicit
+                )
+
+    def test_only_the_cute_backend_names_a_spread(self) -> None:
+        # Triton and the other backends shortlist every pinned seed, as they
+        # did: only CuTe, whose heuristics plant 50 to 170 seeds for a
+        # tcgen05 kernel, overrides the hook.
+        default = Backend.final_selection_seed_spread
+        for name in list_backends():
+            hook = get_backend_class(name).final_selection_seed_spread
+            self.assertEqual(hook is not default, name == "cute", name)
+        self.assertIsNone(get_backend("triton").final_selection_seed_spread())
+        self.assertEqual(get_backend("cute").final_selection_seed_spread(), 1.25)
+
+    def test_the_cache_key_names_the_cut(self) -> None:
+        # The cut decides which finalists are timed, so the key of a cached
+        # search result carries the spread and the floor where the backend
+        # names a spread, and is what it was on every other backend.
+        members = [_member(8, 1.00), _member(16, 1.02)]
+        policy = FinalSelectionConfig(top_k=2, rounds=2)
+        search = _make_search(members, policy=policy, pinned=members[:1])
+        with patch.object(search, "_final_selection_seed_spread", return_value=None):
+            plain = search._final_rebenchmark_cache_policy()
+        with patch.object(search, "_final_selection_seed_spread", return_value=1.25):
+            cut = search._final_rebenchmark_cache_policy()
+        self.assertNotIn("seed_cut", plain)
+        self.assertEqual(cut, {**plain, "seed_cut": {"spread": 1.25, "floor": 4}})
+
+    def test_a_pin_says_whether_it_was_made_for_a_compiler_seed(self) -> None:
+        # The populations pin the user's seed configs and the autotuning
+        # reference config by name and the compiler's seeds as the
+        # compiler's, also where a compiler seed names the config a user
+        # seed or the reference does.
+        values = ("a", "b", "c", "d", "e")
+        for strategy in InitialPopulationStrategy:
+            with (
+                self.subTest(strategy=strategy),
+                cpu_target(),
+                metal_gpu_cores(_get_backend()),
+            ):
+                backend = get_backend(_get_backend())
+                spec = ConfigSpec(
+                    backend=backend,
+                    target_device_capability=(10, 0),
+                    user_defined_tunables={"selected": EnumFragment(values)},
+                )
+                spec.compiler_seed_configs = [
+                    helion.Config(selected=value) for value in ("b", "c", "d", "a")
+                ]
+                settings = helion.Settings(
+                    backend=backend.name,
+                    autotune_log_level=0,
+                    autotune_log_details=False,
+                    autotune_log_search_space=False,
+                    autotune_seed_configs=[helion.Config(selected="d")],
+                )
+                kernel = SimpleNamespace(
+                    settings=settings,
+                    config_spec=spec,
+                    env=SimpleNamespace(process_group_name=None),
+                )
+                search = PatternSearch(
+                    cast("_AutotunableKernel", kernel),
+                    (),
+                    initial_population=4,
+                    copies=1,
+                    initial_population_strategy=strategy,
+                )
+                search._find_similar_cached_configs = (  # type: ignore[method-assign]
+                    lambda *args, **kwargs: []
+                )
+                search._generate_initial_population_flat()
+
+                def selected(configs: object) -> list[str]:
+                    return sorted(config["selected"] for config in configs)  # type: ignore[attr-defined]
+
+                self.assertEqual(
+                    selected(search._pinned_finalist_configs), ["a", "b", "c", "d"]
+                )
+                self.assertEqual(
+                    selected(search._explicit_finalist_configs), ["a", "d"]
+                )
+                # A pin whose caller does not say what it is for holds the
+                # config whatever the search reads for it, as every pin did;
+                # one made for a compiler seed adds nothing to that.
+                search.pin_finalist_config(helion.Config(selected="e"))
+                search.pin_finalist_config(
+                    helion.Config(selected="b"), compiler_seed=True
+                )
+                self.assertEqual(
+                    selected(search._explicit_finalist_configs), ["a", "d", "e"]
+                )
+
+    def test_an_override_without_the_keyword_takes_the_pins_made_by_name(self) -> None:
+        # ``pin_finalist_config`` gained the keyword. A subclass that
+        # overrides the method as it was takes the pins made by name without
+        # it; only a pin made for a compiler seed names the keyword.
+        pinned: list[helion.Config] = []
+
+        class Older(PopulationBasedSearch):
+            def pin_finalist_config(self, config: helion.Config) -> None:  # type: ignore[override]
+                pinned.append(config)
+
+        search = object.__new__(Older)
+        configs = [helion.Config(num_warps=2), helion.Config(num_warps=4)]
+        search.pin_finalist_configs(configs)
+        self.assertEqual(pinned, configs)
+        with self.assertRaises(TypeError):
+            search.pin_finalist_configs(configs, compiler_seed=True)
+
+    def test_a_callers_seed_that_does_not_transfer_is_left_out(self) -> None:
+        # A caller's best-available seed that does not transfer (two block
+        # sizes for a kernel of one) is logged and left out, as it always
+        # was, and leaves no pin; the one beside it is pinned by name.
+        with cpu_target():
+            backend = get_backend(_get_backend())
+            spec = ConfigSpec(backend=backend, target_device_capability=(10, 0))
+            spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=128))
+            settings = helion.Settings(
+                backend=backend.name,
+                autotune_log_level=0,
+                autotune_log_details=False,
+                autotune_log_search_space=False,
+            )
+            kernel = SimpleNamespace(
+                settings=settings,
+                config_spec=spec,
+                env=SimpleNamespace(process_group_name=None),
+            )
+            search = PatternSearch(
+                cast("_AutotunableKernel", kernel),
+                (),
+                initial_population=4,
+                copies=1,
+                initial_population_strategy=(
+                    InitialPopulationStrategy.FROM_BEST_AVAILABLE
+                ),
+            )
+            search._find_similar_cached_configs = (  # type: ignore[method-assign]
+                lambda *args, **kwargs: []
+            )
+            rejected = helion.Config(block_sizes=[8, 8])
+            with self.assertRaises(AssertionError):
+                search.config_gen.flatten(rejected)
+            search.set_best_available_seed_configs(
+                [rejected, helion.Config(block_sizes=[16])]
+            )
+            population = search._generate_initial_population_flat()
+            sizes = [
+                search.config_gen.unflatten(flat).block_sizes[0] for flat in population
+            ]
+            self.assertIn(16, sizes)
+            default = search.config_gen.unflatten(search.config_gen.default_flat())
+            self.assertEqual(
+                sorted(
+                    config.block_sizes for config in search._explicit_finalist_configs
+                ),
+                sorted([[16], default.block_sizes]),
             )
 
 

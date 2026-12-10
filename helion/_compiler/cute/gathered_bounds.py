@@ -2,14 +2,17 @@
 load's own ``extra_mask`` states.
 
 Role: general-purpose analysis of the memory lowering
-(``cute_guarded_lanes``, ``cute_predicated_element_loads``).
+(``cute_guarded_lanes``, ``cute_vloop_sink``, ``cute_predicated_element_loads``)
+and of the dead fill of a rolled reduction's packets
+(``memory_ops._cute_reduction_packet_fill_is_dead``, which models a
+coordinate the reduction's loop graph takes as an input: ``outer_value``).
 
 A load through a computed coordinate, ``x[tile_n, tile_h.index * 2 + 1,
 tile_c]``, is masked by the masks of the tiles its coordinates read and by an
 ``index < size`` term of each coordinate (a signed int32 compare; nothing
-checks ``index >= 0``).  Where the coordinate is an affine function of tile
-indices over static extents, its range on the lanes those masks admit is
-known: a tile's index lies in ``[begin, begin + numel)`` wherever the tile's
+checks ``index >= 0``).  Where the coordinate is a function of tile indices
+over static extents that the analysis models (below), its range on the
+lanes those masks admit is known: a tile's index lies in ``[begin, begin + numel)`` wherever the tile's
 mask holds, and on every lane of a tile whose mask the strategy elided.
 When the top of that range is below ``size`` the term repeats the tile masks,
 so the mask of the load goes without it: the packet guard then holds nothing
@@ -22,9 +25,10 @@ term that is true on every lane the other terms admit is left out.
 interval arithmetic, so a coordinate that can pass the dim (``index + 1``
 over the tile's own extent) keeps its term, and so does anything it does not
 model: a symbolic extent, a tile that does not begin at a static position, an
-intermediate that could leave the int32 range, and every operation other than
-``+``, ``-`` and ``*`` of tile indices and integers under ``None`` / ``:``
-views.
+intermediate that could leave the int32 range, a tile index a matmul operand
+re-materializes, and every operation other than ``+``, ``-`` and ``*`` of tile
+indices and integers, floor division and remainder of a nonnegative value by
+a positive int32, under ``None`` / ``:`` views and views that add unit dims.
 
 ``mask_bounded_gather_positions`` finds the term in the program's own mask
 instead (``cute_predicated_element_loads``): a padded window masks each tap
@@ -76,6 +80,7 @@ from .emitters.memory_access import _cute_remap_block_id
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from ..device_ir import GraphInfo
     from ..inductor_lowering import CodegenState
 
 _INT32_MIN = -(1 << 31)
@@ -108,12 +113,13 @@ def _tile_index_interval(
     if block_id is None:
         return None
     # An operand index override or a block remap replaces a tile's index
-    # while a matmul operand is re-materialized, and ``cute_guarded_lanes``
-    # is not offered to a kernel with a matmul (``guarded_lanes_offered``).
-    assert (
-        _cute_index_override(state, block_id) is None
-        and _cute_remap_block_id(state, block_id) == block_id
-    )
+    # while a matmul operand is re-materialized (``cute_vloop_sink`` is open
+    # on fragment-MMA kernels): not modeled.
+    if (
+        _cute_index_override(state, block_id) is not None
+        or _cute_remap_block_id(state, block_id) != block_id
+    ):
+        return None
     loops = state.codegen.active_device_loops.get(block_id)
     if not loops:
         return None
@@ -149,10 +155,39 @@ def _tile_index_interval(
     return _checked(begin, begin + extent - 1)
 
 
-def _interval(state: CodegenState, value: object, blocks: set[int]) -> _Interval | None:
+def outer_value(value: object, graphs: Sequence[GraphInfo]) -> object:
+    """``value``, or for an input of a rolled reduction's loop graph the node
+    of the enclosing graph it stands for, followed out.  Such a graph takes
+    loop invariants only (its results are the reductions; it carries nothing
+    from one trip to the next), so the input holds that node's value on
+    every trip; the inputs of other loops may be carries and stay as they
+    are.  ``graphs`` are the graphs being lowered
+    (``GenerateAST.codegen_graphs``)."""
+    # The device IR imports this module's importers (memory_ops): bind at
+    # call time.
+    from ..device_ir import ReductionLoopGraphInfo
+
+    while isinstance(value, torch.fx.Node) and value.op == "placeholder":
+        infos = [info for info in graphs if info.graph is value.graph]
+        if len(infos) != 1 or not isinstance(infos[0], ReductionLoopGraphInfo):
+            return value
+        value = infos[0].placeholder_to_outer_arg(value)
+    return value
+
+
+def _interval(
+    state: CodegenState,
+    value: object,
+    blocks: set[int],
+    through_loop_inputs: bool = False,
+) -> _Interval | None:
     """The range of an integer coordinate on the lanes the masks of the tiles
     it reads admit, or None when it is not modeled; the blocks of those
-    tiles join ``blocks``."""
+    tiles join ``blocks``.  With ``through_loop_inputs`` an input of a rolled
+    reduction's loop graph is the value of the enclosing graph it stands for
+    (``outer_value``)."""
+    if through_loop_inputs:
+        value = outer_value(value, state.codegen.codegen_graphs)
     if type(value) is int:
         return _checked(value, value)
     if not (isinstance(value, torch.fx.Node) and value.op == "call_function"):
@@ -163,7 +198,32 @@ def _interval(state: CodegenState, value: object, blocks: set[int]) -> _Interval
     if target is view_subscript:
         if not _is_broadcast_view(value):
             return None
-        return _interval(state, value.args[0], blocks)
+        return _interval(state, value.args[0], blocks, through_loop_inputs)
+    if target in _UNIT_DIM_VIEWS and _adds_unit_dims(value):
+        return _interval(state, value.args[0], blocks, through_loop_inputs)
+    if (
+        target in (torch.ops.aten.div.Tensor_mode, torch.ops.aten.remainder.Scalar)
+        and len(value.args) == 2
+        and type(divisor := value.args[1]) is int
+        and 0 < divisor <= _INT32_MAX
+    ):
+        # Of a nonnegative dividend, where floor and truncating division and
+        # Python's and C's remainder agree.
+        if target is torch.ops.aten.div.Tensor_mode and (
+            value.kwargs != {"rounding_mode": "floor"}
+        ):
+            return None
+        if target is torch.ops.aten.remainder.Scalar and value.kwargs:
+            return None
+        dividend = _interval(state, value.args[0], blocks, through_loop_inputs)
+        if dividend is None or dividend[0] < 0:
+            return None
+        low, high = dividend
+        if target is torch.ops.aten.div.Tensor_mode:
+            return _checked(low // divisor, high // divisor)
+        if high - low < divisor and low % divisor <= high % divisor:
+            return _checked(low % divisor, high % divisor)
+        return _checked(0, divisor - 1)
     if value.kwargs or len(value.args) != 2:
         return None
     if target not in (
@@ -172,8 +232,8 @@ def _interval(state: CodegenState, value: object, blocks: set[int]) -> _Interval
         torch.ops.aten.mul.Tensor,
     ):
         return None
-    left = _interval(state, value.args[0], blocks)
-    right = _interval(state, value.args[1], blocks)
+    left = _interval(state, value.args[0], blocks, through_loop_inputs)
+    right = _interval(state, value.args[1], blocks, through_loop_inputs)
     if left is None or right is None:
         return None
     if target is torch.ops.aten.add.Tensor:
@@ -184,12 +244,44 @@ def _interval(state: CodegenState, value: object, blocks: set[int]) -> _Interval
     return _checked(min(products), max(products))
 
 
+# The views that can add unit dims to a tensor (``_adds_unit_dims``).
+_UNIT_DIM_VIEWS = (
+    torch.ops.aten.view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten.unsqueeze.default,
+)
+
+
+def _adds_unit_dims(view: torch.fx.Node) -> bool:
+    """A view of a tensor (``_UNIT_DIM_VIEWS``) to its own shape with unit
+    dims added (``tile.index.reshape([tile, 1])``,
+    ``tile.index.unsqueeze(1)``): every element keeps its value and every
+    tile its dim."""
+    source = view.args[0]
+    before = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+    after = view.meta.get("val")
+    if not (isinstance(before, torch.Tensor) and isinstance(after, torch.Tensor)):
+        return False
+    kept = [size for size in after.shape if not (isinstance(size, int) and size == 1)]
+    old = [size for size in before.shape if not (isinstance(size, int) and size == 1)]
+    return len(kept) == len(old) and all(
+        a is b or a == b for a, b in zip(kept, old, strict=True)
+    )
+
+
 def proven_gather_positions(
-    state: CodegenState, tensor: torch.Tensor, subscript: Sequence[object]
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    *,
+    through_loop_inputs: bool = False,
+    require_nonnegative: bool = False,
 ) -> frozenset[int]:
     """The positions of ``subscript`` whose gathered coordinate stays below
     the size of its dim of ``tensor`` on every lane the masks of its tiles
-    admit (module docstring); empty when the load's FX node is not at hand."""
+    admit (module docstring); empty when the load's FX node is not at hand.
+    With ``through_loop_inputs`` a coordinate a rolled reduction's loop graph
+    receives from its enclosing graph is modeled there (``outer_value``)."""
     env = CompileEnvironment.current()
     fx_node = state.fx_node
     fx_index = (
@@ -210,11 +302,17 @@ def proven_gather_positions(
             size = tensor.shape[tensor_dim]
             blocks: set[int] = set()
             interval = (
-                _interval(state, fx_entry, blocks) if isinstance(size, int) else None
+                _interval(state, fx_entry, blocks, through_loop_inputs)
+                if isinstance(size, int)
+                else None
             )
-            # The term is the signed ``index < size`` alone: a coordinate
-            # that can go negative loses a term that was true there anyway.
-            if interval is not None and interval[1] < size:
+            # An ordinary load checks only the upper bound. A protected
+            # numerical coordinate must also stay nonnegative.
+            if (
+                interval is not None
+                and interval[1] < size
+                and (not require_nonnegative or interval[0] >= 0)
+            ):
                 # The mask of the load holds the masks of the tiles whose
                 # sizes are dims of the coordinate (``_cute_combined_mask``),
                 # and the operations modeled keep the dim of every tile they
@@ -397,7 +495,11 @@ def _coordinate_lanes(
 
 
 def mask_bounded_gather_positions(
-    state: CodegenState, tensor: torch.Tensor, subscript: Sequence[object]
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    *,
+    require_nonnegative: bool = False,
 ) -> frozenset[int]:
     """The positions of ``subscript`` whose gathered coordinate the load's
     own ``extra_mask`` keeps below the size of its dim of ``tensor`` (module
@@ -436,6 +538,7 @@ def mask_bounded_gather_positions(
                 if (
                     bound is not None
                     and bound <= size
+                    and (not require_nonnegative or (low is not None and low >= 0))
                     # The address reads the coordinate as an int32: the
                     # stated range is the coordinate's own only where that
                     # changes nothing.

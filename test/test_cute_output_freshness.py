@@ -1,6 +1,7 @@
 """Read-only host metadata keeps output allocation proofs without hiding effects.
 
-Covers ``hl.constexpr`` metadata and read-only expanded views.
+Covers ``hl.constexpr`` metadata, read-only expanded views and integer host
+helpers (``helion.cdiv``). The GPU side is ``test_cute_output_freshness_gpu``.
 """
 
 from __future__ import annotations
@@ -12,9 +13,12 @@ import torch
 
 import helion
 from helion._compiler.cute.promote_output_axis import _fresh_tensors
+from helion._compiler.cute.tcgen05_schedule_facts import analyze_native_gemm
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
+from helion._testing.cute_dense_tcgen05 import mm_padded_to_whole_tiles
+from helion._testing.cute_dense_tcgen05 import padded_mm_pair_config
 from helion._testing.cute_dense_tcgen05 import scaled_args
 from helion._testing.cute_dense_tcgen05 import vector_scaled_mm
 import helion.language as hl
@@ -194,6 +198,22 @@ def test_expand_preserves_tma_output_proof(
     )
     assert "PipelineTmaUmma.create" in source or "make_tma_umma_pipeline(" in source
     assert "PipelineTmaStore.create" in source
+
+
+def test_integer_helpers_keep_the_tma_output_proof() -> None:
+    """``helion.cdiv`` in the host code leaves the output a fresh allocation:
+    the matmul stores it, padded to whole 128-column tiles, through its
+    TensorMap, and the native GEMM facts own its store ring."""
+    bound = mm_padded_to_whole_tiles._bind_isolated(
+        (
+            torch.empty((1024, 512), dtype=torch.bfloat16),
+            torch.empty((512, 1000), dtype=torch.bfloat16),
+        )
+    )
+    assert bound.config_spec.tcgen05.matmul_operands_tma_provable
+    gemm = analyze_native_gemm(bound.env, bound.host_function.device_ir)
+    assert gemm is not None and gemm.owns_output_ring
+    assert "PipelineTmaStore.create" in bound.to_code(padded_mm_pair_config(bound))
 
 
 @pytest.mark.parametrize(

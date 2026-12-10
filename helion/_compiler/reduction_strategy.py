@@ -922,6 +922,12 @@ class PersistentReductionStrategy(ReductionStrategy):
         self._cute_reduction_lane_extent = 1
         self._cute_reduction_vec_width = 1
         self._cute_reduction_vec_chunks = 1
+        # A masked row of scalar lanes kept on more than one warp walks them
+        # in one constexpr loop (``plan_synthetic_lanes``).
+        self._cute_constexpr_lanes = False
+        # The row keeps its requested threads past one warp, holding its
+        # lanes in registers (``_plan_unrolled_masked_row``).
+        self._cute_unrolled_masked_row = False
         # The synthetic lane's V-loop and lane body, filled in by the
         # emitter's ``emit_synthetic_lane_preamble`` for the memory lowering
         # (``lane_loop_context.py``).

@@ -20,6 +20,7 @@ from helion._compiler.cute._ast_pass_utils import is_name_assign
 from helion._compiler.cute.analysis.online_pair import _assigned_name
 from helion._compiler.cute.analysis.online_pair import _find_sites
 from helion._compiler.cute.analysis.online_pair import _prove
+from helion._compiler.cute.analysis.online_pair import _Variables
 from helion._compiler.cute.register_row_tensor_copy import TensorCopyContext
 from helion._compiler.cute.register_row_tensor_copy import _original_vector_element
 from helion._compiler.cute.register_row_tensor_copy import prove_tensor_copy
@@ -104,7 +105,7 @@ def _plan(body, constants, context):
     if sites is None or len(sites) < 2:
         return None
     first, second = sites[:2]
-    if _prove(working, first, second) is None:
+    if _prove(working, first, second, _Variables(None)) is None:
         return None
     caches = {
         _assigned_name(statement)
@@ -113,7 +114,7 @@ def _plan(body, constants, context):
         and isinstance(statement.value, ast.Call)
         and ast.unparse(statement.value.func) == "cute.make_rmem_tensor"
     }
-    reduced = pair._reduced_values(working, first, str, caches)
+    reduced = pair._reduced_values(working, first, second, _Variables(None), caches)
     if reduced is None:
         return None
     _elements, chain, values = reduced

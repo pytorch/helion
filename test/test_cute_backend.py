@@ -58,6 +58,10 @@ from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_aux import cpu_codegen
+from helion._testing.cute_aux import two_residual_aux
+from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
+from helion._testing.cute_dense_tcgen05 import matmul_colvec_transposed
+from helion._testing.cute_dense_tcgen05 import matmul_residual_transposed
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
@@ -1286,7 +1290,9 @@ def cute_batched_dot_unsupported_epilogue_tcgen05(
                 acc=acc,
             )
         out[tile_b, tile_m, tile_n] = (
-            acc + torch.sin(residual[tile_b, tile_m, tile_n])
+            acc
+            + residual[tile_b, tile_m, tile_n]
+            + tile_m.index[None, :, None].to(torch.float32) * 0.01
         ).to(torch.bfloat16)
     return out
 
@@ -1312,7 +1318,9 @@ def cute_batched_dot_fixed_m_fragment_epilogue_tcgen05(
                 acc=acc,
             )
         out[tile_b, tile_m, tile_n] = (
-            acc + torch.sin(residual[tile_b, tile_m, tile_n])
+            acc
+            + residual[tile_b, tile_m, tile_n]
+            + tile_m.index[None, :, None].to(torch.float32) * 0.01
         ).to(torch.bfloat16)
     return out
 
@@ -1335,7 +1343,9 @@ def cute_batched_dot_literal_fragment_epilogue_tcgen05(
                 acc=acc,
             )
         out[tile_b, tile_m, tile_n] = (
-            acc + torch.sin(residual[tile_b, tile_m, tile_n])
+            acc
+            + residual[tile_b, tile_m, tile_n]
+            + tile_m.index[None, :, None].to(torch.float32) * 0.01
         ).to(torch.bfloat16)
     return out
 
@@ -13355,11 +13365,17 @@ class TestCuteBackend(TestCase):
             # one 256x256 CTA pair over a 160 x 256 matrix, two over 300 x
             # 256), whose role-local TMA producer and 3-D TMA store clip each
             # matrix's edges (test_cute_tcgen05_flat_edge_gpu.py's
-            # test_ragged_batched_matrices_run_one_pair_each); a matrix 128
-            # columns wide keeps the flat pipeline alone.
+            # test_ragged_batched_matrices_run_one_pair_each). A matrix 128
+            # columns wide whose M neither 64- nor 128-row tiles divide opens
+            # the CTA pairs too (the planner's batched_pair128_matrix): the
+            # 128-row pairs through the paired pipeline (three pair tiles over
+            # 300 rows, test_batched_128_row_pairs_over_tall_ragged_matrices)
+            # and the narrow-N 256x128 pair through the full-tile cluster_m=2
+            # search, whose choices this asserts.
             ragged_spec = search_spec(300, 128, 128)
             self.assertTrue(ragged_spec.tcgen05.search_enabled)
-            self.assertEqual(ragged_spec.tcgen05.cluster_m_search_choices, (1,))
+            self.assertTrue(ragged_spec.tcgen05.batched_pair128_matrix)
+            self.assertEqual(ragged_spec.tcgen05.cluster_m_search_choices, (1, 2))
             pair_spec = search_spec(160, 256, 128)
             self.assertTrue(pair_spec.tcgen05.search_enabled)
             self.assertEqual(pair_spec.tcgen05.cluster_m_search_choices, (1, 2))
@@ -13772,7 +13788,10 @@ class TestCuteBackend(TestCase):
             self.assertFalse(bound.config_spec.tcgen05.search_enabled)
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertNotIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 
@@ -13790,7 +13809,10 @@ class TestCuteBackend(TestCase):
             self.assertTrue(bound.config_spec.tcgen05.search_enabled)
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 
@@ -13806,7 +13828,10 @@ class TestCuteBackend(TestCase):
             config = bound.config_spec.default_config()
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertNotIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 
@@ -13824,7 +13849,10 @@ class TestCuteBackend(TestCase):
             config = bound.config_spec.default_config()
             code = bound.to_code(config)
             out = bound.compile_config(config)(*args)
-        expected = torch.bmm(args[0].float(), args[1].float()) + torch.sin(args[2])
+        m_idx = torch.arange(args[0].shape[1], device=DEVICE, dtype=torch.float32)[
+            None, :, None
+        ]
+        expected = torch.bmm(args[0].float(), args[1].float()) + args[2] + m_idx * 0.01
         self.assertIn("cute.gemm(", code)
         torch.testing.assert_close(out.float(), expected, atol=1e-1, rtol=1e-2)
 
@@ -14583,6 +14611,182 @@ class TestCuteBackend(TestCase):
             tcgen05_persistence_model="static_persistent",
         )
 
+    def test_matmul_mma_tcgen05_bf16_colvec_m_major_store_row_dependent(
+        self,
+    ) -> None:
+        # An M-major 16-bit store (the transposed product's ``out.t()``)
+        # loads TMEM with the 16-row atom, whose threads hold four rows of
+        # the 128-row epilogue tile even at epi_tile_m=128, on one CTA and
+        # on the CTA pair: the per-row bias must be read per element. Read
+        # as one scalar per subtile, rows 8 apart took one row's bias; the
+        # row-dependent bias catches that.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 512, 512, 256
+        x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        wt = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        b = (torch.arange(n, device=DEVICE, dtype=torch.float32) * 0.25).to(
+            torch.bfloat16
+        )
+        b_col = b.unsqueeze(1).expand(n, m)
+        ref = x.float() @ wt.float() + b.float()
+        for block_sizes, cluster_m in (([128, 128, 64], 1), ([256, 256, 64], 2)):
+            with self.subTest(block_sizes=block_sizes):
+                code, out = code_and_output(
+                    matmul_colvec_transposed,
+                    (x, wt, b_col),
+                    block_sizes=block_sizes,
+                    tcgen05_cluster_m=cluster_m,
+                    pid_type="persistent_blocked",
+                    tcgen05_persistence_model="static_persistent",
+                )
+                self.assertIn("COL_MAJOR", code)
+                torch.testing.assert_close(out.float(), ref, atol=0.5, rtol=1e-2)
+
+    def test_matmul_mma_tcgen05_bias_residual_takes_the_narrow_subtile(
+        self,
+    ) -> None:
+        # A bias row and a residual (and two residuals) on the 256x256 CTA
+        # pair take the (128, 32) epilogue subtile; with the epilogue-issued
+        # ring its stages and TMA box follow the subtile, which a (128, 64)
+        # box beside the (128, 32) stage would overrun.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 1024, 768, 512
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        bias = torch.randn(n, device=DEVICE, dtype=torch.bfloat16)
+        residual = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        other = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        pair = {
+            "block_sizes": [256, 256, 64],
+            "tcgen05_cluster_m": 2,
+            "pid_type": "persistent_blocked",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 5,
+            "tcgen05_c_stages": 2,
+        }
+        exact = a.float() @ b.float()
+        for aux_mode in ("epi_tma", "simt"):
+            with self.subTest(kernel="bias_residual", aux_mode=aux_mode):
+                out = torch.empty_like(residual)
+                code, _ = code_and_output(
+                    bias_residual_mm_into,
+                    (a, b, bias, residual, out),
+                    **pair,
+                    tcgen05_aux_load_mode=aux_mode,
+                )
+                self.assertIn(
+                    "tcgen05_epi_tile = (cute.make_layout(128), cute.make_layout(32))",
+                    code,
+                )
+                torch.testing.assert_close(
+                    out.float(),
+                    exact + bias.float() + residual.float(),
+                    atol=0.125,
+                    rtol=1e-2,
+                )
+        with self.subTest(kernel="two_residuals"):
+            # (two rings: the SMEM model prices them at the default subtile,
+            # so four AB stages)
+            code, out = code_and_output(
+                two_residual_aux,
+                (a, b, residual, other),
+                **{**pair, "tcgen05_ab_stages": 4},
+                tcgen05_aux_load_mode="epi_tma",
+            )
+            self.assertIn(
+                "tcgen05_epi_tile = (cute.make_layout(128), cute.make_layout(32))",
+                code,
+            )
+            torch.testing.assert_close(
+                out.float(),
+                exact + residual.float() + other.float(),
+                atol=0.125,
+                rtol=1e-2,
+            )
+
+    def test_matmul_mma_tcgen05_epi_tma_ring_runs_across_tiles(self) -> None:
+        # The epilogue-issued ring on the static persistent walk: each tile's
+        # last refills load the next tile's first stages, and that tile skips
+        # its prefetch. 192 pair tiles over the GPU's pairs (two or three per
+        # CTA pair) with swizzle 2, which pads the three N tiles to four: a
+        # padding slot is no next tile, so the tile after it prefetches its own
+        # stages (issued for the padding slot instead, they would stage another
+        # tile's residual under it). The bias row beside the residual splits
+        # each priced stage into two (128, 32) ones.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 16384, 768, 512
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        bias = torch.randn(n, device=DEVICE, dtype=torch.bfloat16)
+        residual = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        expected = a.float() @ b.float() + bias.float() + residual.float()
+        for block_n, ab_stages, aux_stages, ring in (
+            (256, 5, None, "num_stages=4,"),
+            # two (128, 32) subtiles per CTA on three stages: every refill
+            # streams the next tile's subtile
+            (64, 4, 3, "num_stages=3,"),
+        ):
+            with self.subTest(block_n=block_n):
+                out = torch.empty_like(residual)
+                code, _ = code_and_output(
+                    bias_residual_mm_into,
+                    (a, b, bias, residual, out),
+                    block_sizes=[256, block_n, 64],
+                    tcgen05_cluster_m=2,
+                    pid_type="persistent_blocked",
+                    tcgen05_persistence_model="static_persistent",
+                    tcgen05_ab_stages=ab_stages,
+                    tcgen05_c_stages=2,
+                    tcgen05_l2_swizzle_size=2,
+                    tcgen05_aux_load_mode="epi_tma",
+                    **(
+                        {} if aux_stages is None else {"tcgen05_aux_stages": aux_stages}
+                    ),
+                )
+                self.assertIn("_aux_lookahead_sched = ", code)
+                self.assertIn(f"PipelineTmaAsync.create({ring}", code)
+                torch.testing.assert_close(out.float(), expected, atol=0.125, rtol=1e-2)
+
+    def test_matmul_mma_tcgen05_bf16_hoisted_residual_m_major_store(self) -> None:
+        # The whole-fragment hoist of an exact-shape residual under an
+        # M-major 16-bit store: four rows per thread, so the hoisted slice is
+        # re-laid out onto the accumulator carrier. Loaded as it was, the
+        # chain add failed with ``profile of input tuples doesn't match: (8,
+        # (2, 2, 2))`` on one CTA and on the CTA pair.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 512, 512, 256
+        x = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        wt = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        res = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        ref = x.float() @ wt.float() + res.float()
+        for block_sizes, cluster_m in (([128, 128, 64], 1), ([256, 128, 64], 2)):
+            with self.subTest(block_sizes=block_sizes):
+                _, out = code_and_output(
+                    matmul_residual_transposed,
+                    (x, wt, res),
+                    block_sizes=block_sizes,
+                    tcgen05_cluster_m=cluster_m,
+                    pid_type="persistent_blocked",
+                    tcgen05_persistence_model="static_persistent",
+                    tcgen05_ab_stages=3,
+                    tcgen05_aux_fragment_hoist=True,
+                    tcgen05_aux_load_placement="pre_acc_wait",
+                    tcgen05_aux_load_mode="simt",
+                )
+                torch.testing.assert_close(out.float(), ref, atol=0.125, rtol=1e-2)
+
     def test_matmul_mma_tcgen05_epilogue_exact_aux_block_m64(self) -> None:
         # Exact-shape (full (m, n), non-broadcast) fused aux at block_m=64.
         # The per-thread fragment spans multiple M rows, so the plain
@@ -15054,15 +15258,45 @@ class TestCuteBackend(TestCase):
                 2,
             )
             self.assertNotIn("for tile_offset_2 in range(", code)
-            # relu(acc + bias) is a two-step chain: the row stays unstaged and
-            # is read from GMEM per subtile in its own dtype, and the epilogue
-            # keeps the default subtile.
+            # relu(acc + bias) reads the 16-bit bias as FP32 before relu, so it
+            # also stages the promoted FP32 row and takes the (128, 32) subtile.
             code = cute_matmul_mma_epilogue_relu_bias.bind((x, y, bias)).to_code(config)
-            self.assertNotIn("tcgen05_aux_rowvec_smem_layout_", code)
-            self.assertNotIn("(cute.make_layout(128), cute.make_layout(32))", code)
-            self.assertIn("compute_epilogue_tile_shape(", code)
-            self.assertNotIn("unroll=1", code)
-            self.assertEqual(code.count("for tile_offset_2 in range("), 2)
+            self.assertIn("tcgen05_aux_rowvec_smem_layout_", code)
+            self.assertIn("(cute.make_layout(128), cute.make_layout(32))", code)
+            self.assertEqual(
+                code.count(
+                    k_loop
+                    + "cutlass.Int32(512), cutlass.Int32(_BLOCK_SIZE_2), unroll=1):"
+                ),
+                2,
+            )
+
+            # A rounded 16-bit add (``acc.to(fp16) + bias``) does not widen the
+            # row to FP32, so it stays unstaged and keeps the default subtile.
+            @helion.kernel(backend="cute", static_shapes=True)
+            def cute_matmul_mma_epilogue_rounded_bias(
+                a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+            ) -> torch.Tensor:
+                m_dim, k_dim = a.size()
+                _, n_dim = b.size()
+                out = torch.empty([m_dim, n_dim], dtype=a.dtype, device=a.device)
+                for tile_m, tile_n in hl.tile([m_dim, n_dim]):
+                    acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                    for tile_k in hl.tile(k_dim):
+                        acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                    out[tile_m, tile_n] = acc.to(a.dtype) + c[tile_n]
+                return out
+
+            rounded_code = cute_matmul_mma_epilogue_rounded_bias.bind(
+                (x, y, bias)
+            ).to_code(config)
+            self.assertNotIn("tcgen05_aux_rowvec_smem_layout_", rounded_code)
+            self.assertNotIn(
+                "(cute.make_layout(128), cute.make_layout(32))", rounded_code
+            )
+            self.assertIn("compute_epilogue_tile_shape(", rounded_code)
+            self.assertNotIn("unroll=1", rounded_code)
+            self.assertEqual(rounded_code.count("for tile_offset_2 in range("), 2)
 
     def test_matmul_mma_tcgen05_promoted_subtile_only_with_the_stage(self) -> None:
         """The (128, 32) subtile follows the store lowering's staging admission.
@@ -15211,8 +15445,23 @@ class TestCuteBackend(TestCase):
             self.assertNotIn(narrow, code)
             self.assertNotIn("unroll=1", code)
             bias = torch.empty(2048, device=DEVICE, dtype=torch.float16)
+
+            @helion.kernel(backend="cute", static_shapes=True)
+            def cute_matmul_mma_epilogue_rounded_bias_local(
+                a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+            ) -> torch.Tensor:
+                m_dim, k_dim = a.size()
+                _, n_dim = b.size()
+                out = torch.empty([m_dim, n_dim], dtype=a.dtype, device=a.device)
+                for tile_m, tile_n in hl.tile([m_dim, n_dim]):
+                    acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                    for tile_k in hl.tile(k_dim):
+                        acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                    out[tile_m, tile_n] = acc.to(a.dtype) + c[tile_n]
+                return out
+
             code = render(
-                cute_matmul_mma_epilogue_relu_bias,
+                cute_matmul_mma_epilogue_rounded_bias_local,
                 (x, y, bias),
                 tcgen05_aux_load_placement="pre_acc_wait",
             )
@@ -15419,6 +15668,9 @@ class TestCuteBackend(TestCase):
             ).config_spec.autotune_seed_configs()
             if seed.config.get("tcgen05_cluster_n") == 2
             and seed.config["pid_type"] != "persistent_blocked"
+            and seed.config["block_sizes"][0] == 256
+            and seed.config.get("tcgen05_persistence_model", "static_persistent")
+            == "static_persistent"
         ]
         staged = sorted(
             (seed["block_sizes"][1], seed["block_sizes"][2], seed["tcgen05_ab_stages"])
@@ -15919,6 +16171,9 @@ class TestCuteBackend(TestCase):
             dict(seed.config)
             for seed in spec.autotune_seed_configs()
             if seed.config.get("tcgen05_cluster_n") == 2
+            and seed.config["block_sizes"][0] == 256
+            and seed.config.get("tcgen05_persistence_model", "static_persistent")
+            == "static_persistent"
         ]
 
         def staged(pid_type: str) -> list[tuple[object, ...]]:
@@ -15930,7 +16185,7 @@ class TestCuteBackend(TestCase):
                     seed.get("tcgen05_aux_load_placement"),
                 )
                 for seed in seed_configs
-                if seed["pid_type"] == pid_type
+                if seed["pid_type"] == pid_type and seed.get("tcgen05_c_stages", 2) == 2
             )
 
         # The multi-tile 256x128 pair seed keeps the stage next to its
@@ -15956,7 +16211,7 @@ class TestCuteBackend(TestCase):
         facts = tcgen05.rowvec_aux_facts
         assert facts is not None
         self.assertEqual(facts.output_itemsize, 2)
-        self.assertEqual([tuple(row) for row in facts.rows], [(4, False)])
+        self.assertEqual([tuple(row) for row in facts.rows], [(4, False, True)])
 
         def fits(bk: int, ab_stages: int) -> bool:
             return smem.rowvec_aux_stage_fits(
@@ -15980,7 +16235,7 @@ class TestCuteBackend(TestCase):
         ).config_spec._cute_tcgen05_config
         facts = bias_tcgen05.rowvec_aux_facts
         assert facts is not None
-        self.assertEqual([tuple(row) for row in facts.rows], [(2, True)])
+        self.assertEqual([tuple(row) for row in facts.rows], [(2, True, True)])
         self.assertTrue(
             smem.rowvec_aux_stage_fits(
                 bias_tcgen05,
@@ -15994,18 +16249,17 @@ class TestCuteBackend(TestCase):
         )
         self.assertEqual(seeds._two_cta_deep_ab_stages(bias_tcgen05, 64), 6)
 
-        # relu(acc + bias) is a two-step chain: the row is not promoted and
-        # takes no stage, the model charges 0 B, and the rings alone
-        # (229 376 B) fit within the 3 KiB headroom, so both 2x2 seeds keep
-        # the placement at the nominal depth.
+        # relu(acc + bias) is a two-step chain with a promoted 16-bit bias row
+        # (1024 B FP32 stage), fitting beside the full AB/C rings so both 2x2
+        # seeds keep pre_acc_wait at the nominal depth.
         chain_spec = cute_matmul_mma_epilogue_relu_bias.bind((x, y, bias)).config_spec
         chain_tcgen05 = chain_spec._cute_tcgen05_config
         facts = chain_tcgen05.rowvec_aux_facts
         assert facts is not None
-        self.assertEqual([tuple(row) for row in facts.rows], [(2, False)])
+        self.assertEqual([tuple(row) for row in facts.rows], [(2, True, True)])
         self.assertEqual(
             tcgen05_rowvec_stage_smem_bytes(rows=facts.rows, bn=256, epi_warps=4),
-            0,
+            1024,
         )
         self.assertTrue(
             smem.rowvec_aux_stage_fits(
@@ -16027,6 +16281,9 @@ class TestCuteBackend(TestCase):
             for seed in chain_spec.autotune_seed_configs()
             if seed.config.get("tcgen05_cluster_n") == 2
             and seed.config["pid_type"] != "persistent_blocked"
+            and seed.config["block_sizes"][0] == 256
+            and seed.config.get("tcgen05_persistence_model", "static_persistent")
+            == "static_persistent"
         )
         self.assertEqual(
             chain_seeds,
@@ -17044,6 +17301,11 @@ class TestCuteBackend(TestCase):
                 self.direct_pointers = None
                 self.direct_strides = None
                 self.total_clusters = int(runtime_tile_records.size(0))
+                self.source_last_group = 0
+                self.destination_rows = 0
+                self.destination_columns = 0
+                self.destination_last_start = 0
+                self.source_k = 0
 
             def tensors(self) -> tuple[torch.Tensor, ...]:
                 return (self.runtime_tile_records,)
@@ -19051,6 +19313,21 @@ class TestCuteBackend(TestCase):
             (full_tcgen05_plan, False, True),
             ({**full_tcgen05_plan, "n_size": 136}, False, False),
             (
+                {**full_tcgen05_plan, "n_size": 136, "tma_clipped_edges": True},
+                False,
+                True,
+            ),
+            (
+                {
+                    **full_tcgen05_plan,
+                    "n_size": 136,
+                    "m_size": 0,
+                    "tma_clipped_edges": True,
+                },
+                False,
+                False,
+            ),
+            (
                 {
                     **full_tcgen05_plan,
                     "orientation": "nm",
@@ -19419,7 +19696,9 @@ class TestCuteBackend(TestCase):
             torch.testing.assert_close(row_maxes, b.amax(-1), rtol=0, atol=0, msg=msg)
             width = max(da, db)
             self.assertEqual(code.count(f"group_span={width},"), 2, msg)
-        a = torch.randn(16, 32, device=DEVICE)
+        # Keep row sums away from zero so allowed fp32 reduction rounding
+        # does not amplify a / a.sum(-1, keepdim=True) past the 1e-4 tolerances.
+        a = torch.randn(16, 32, device=DEVICE) + 2.0
         b = torch.randn(16, 64, device=DEVICE) + 3.0
         code, (normalized, centered) = code_and_output(
             cute_branch_row_normalize_and_center, (a, b), block_sizes=[1, 1]
@@ -19498,7 +19777,9 @@ class TestCuteBackend(TestCase):
             )
             torch.testing.assert_close(row_maxes, b.amax(-1), rtol=0, atol=0, msg=msg)
         for da, db in [(32, 64), (32, 32)]:
-            a = torch.randn(16, da, device=DEVICE)
+            # Keep row sums away from zero so allowed fp32 reduction rounding
+            # does not amplify a / a.sum(-1, keepdim=True) past the 1e-4 tolerances.
+            a = torch.randn(16, da, device=DEVICE) + 2.0
             b = torch.randn(16, db, device=DEVICE)
             c = torch.randn(16, da + db, device=DEVICE)
             _code, (row_sums, row_maxes, row_mins) = code_and_output(

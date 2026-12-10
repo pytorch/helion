@@ -284,7 +284,10 @@ def test_two_ordinary_inputs_load_inside_the_packed_rows() -> None:
     Each expert's TensorMap is the template of the whole 160 KiB operand with
     its address and extents rewritten. It kept that operand's large allocation
     class, so loads that leave a short expert issued their out-of-bounds
-    requests up to 128 KiB past the packed rows.
+    requests up to 128 KiB past the packed rows. The rows' template still
+    keeps the class: the kernel starts a short expert's map far enough in
+    front of the expert that those 128 KiB are packed rows
+    (``tensormap_fetch_window``).
     """
     _require_runtime_cuda13_sm100()
     groups, rows, columns, reduction = 8, 640, 512, 128
@@ -309,6 +312,13 @@ def test_two_ordinary_inputs_load_inside_the_packed_rows() -> None:
     source = bound.to_code(config)
     for operand in ("a", "b"):
         assert f"init_tensormap_from_atom(tma_atom_{operand}" in source
+    # The kernel under test shifts its row maps and keeps their template's
+    # class (the rows are physical B); the weights' template takes the small
+    # class, and the output's has a clear of its own.
+    assert "tcgen05_grouped_tensormap_row_shift = " in source
+    rows_clear = "_cute_select_small_alloc_class(tcgen05_grouped_tensormap_b_smem_ptr, "
+    assert rows_clear not in source
+    assert rows_clear.replace("_b_smem_ptr", "_a_smem_ptr") in source
     bound.set_config(config)
     reference = torch.empty((rows, columns), dtype=torch.float64)
     for expert, (start, end) in enumerate(itertools.pairwise(routing)):
@@ -320,11 +330,7 @@ def test_two_ordinary_inputs_load_inside_the_packed_rows() -> None:
         torch.testing.assert_close(
             result.cpu(), reference.to(torch.bfloat16), atol=0, rtol=0
         )
-    if not touches.observable:
-        pytest.skip("the kernel's page touches are not observable here")
-    assert touches.past_end_pages == 0, (
-        f"read up to {touches.past_end_reach} bytes past the packed rows"
-    )
+    touches.require_inside("the packed rows")
 
 
 @pytest.mark.parametrize("source_m_tile", [128, 256])
@@ -397,7 +403,9 @@ def test_two_immutable_inputs_live_experts_and_cuda_graph_replay(
     def expected(routing: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         result = torch.full((rows, columns), float("nan"), dtype=torch.float64)
         covered = torch.zeros(rows, dtype=torch.bool)
-        logical_rows = torch.arange(rows, dtype=offset_dtype)
+        # The source's row indices, which a start and an extent meet in the
+        # indices' type.
+        logical_rows = torch.arange(rows, dtype=bound.env.index_dtype)
         for expert, (raw_start, raw_end) in enumerate(itertools.pairwise(routing)):
             start = torch.tensor(raw_start, dtype=offset_dtype)
             extent = torch.tensor(raw_end, dtype=offset_dtype) - start
@@ -426,12 +434,21 @@ def test_two_immutable_inputs_live_experts_and_cuda_graph_replay(
         ([-17, 1, 128, 128, 257, 512, rows, rows + 37, rows + 37], 0),
     ]
     if offset_dtype == torch.int64:
-        # The frontend visits only `rows` logical rows per expert. These wide
-        # negative intervals therefore leave the prefix unwritten. Their low
-        # Int32 bits are positive, exposing any narrowing before clipping.
+        # The frontend visits only `rows` logical rows per expert, at the
+        # bind's row indices. Under 32-bit row indices these wide negative
+        # entries meet them as their low 32 bits, rows 17 and 145: the first
+        # two experts store rows 17 to 255 and leave the prefix in front of
+        # row 17 unwritten. Under 64-bit row indices
+        # (``HELION_INDEX_DTYPE=int64``) the entries are the rows they hold,
+        # in front of row 0: the first two experts store nothing, and the
+        # prefix in front of row 256 stays unwritten.
         limit = (1 << 35) - 17
+        covered_start = 256 if bound.env.index_dtype == torch.int64 else 17
         routing_cases.append(
-            ([-limit, -limit + 128, 256, 256, 320, 400, 480, rows, rows], 256)
+            (
+                [-limit, -limit + 128, 256, 256, 320, 400, 480, rows, rows],
+                covered_start,
+            )
         )
     routing_cases.append((original, 0))
     for routing, covered_start in routing_cases:

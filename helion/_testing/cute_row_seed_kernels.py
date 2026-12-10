@@ -376,3 +376,106 @@ def masked_softmax_backward_rows(
         masked = row_mask.reshape([tile_z, 1, tile_x, rdim])  # pyrefly: ignore
         out[tile_z, tile_y, tile_x, :] = torch.where(masked, 0.0, dx).to(out.dtype)
     return out
+
+
+def row_norm_with_running_mean(x: torch.Tensor, stat: torch.Tensor) -> torch.Tensor:
+    """A row's mean-centred values, its mean also folded into ``stat`` in
+    place (a BatchNorm's running statistics): a buffer the kernel reads and
+    writes behind its reduction."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :].to(torch.float32)
+        mean = torch.mean(row, dim=-1)
+        out[tile, :] = (row - mean[:, None]).to(out.dtype)
+        stat[tile] = stat[tile] * 0.9 + mean * 0.1
+    return out
+
+
+def two_part_row_means(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The means of the rows of two tensors whose rows have one length, each
+    tensor in a root loop of its own over its rows, with a loop over each
+    row's elements: the kernel of a reduction over a cat's two parts that
+    helion.inductor emits as segment loops."""
+    mean_a = torch.empty(a.size(0), dtype=torch.float32, device=a.device)
+    mean_b = torch.empty(b.size(0), dtype=torch.float32, device=b.device)
+    for tile in hl.tile(a.size(0)):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(a.size(1)):
+            acc = acc + torch.sum(a[tile, tile_r].to(torch.float32), -1)
+        mean_a[tile] = acc / a.size(1)
+    for tile in hl.tile(b.size(0)):
+        acc = hl.zeros([tile], dtype=torch.float32)
+        for tile_r in hl.tile(b.size(1)):
+            acc = acc + torch.sum(b[tile, tile_r].to(torch.float32), -1)
+        mean_b[tile] = acc / b.size(1)
+    return mean_a, mean_b
+
+
+def two_run_row_norm(x: torch.Tensor, stat: torch.Tensor) -> torch.Tensor:
+    """Each row of a ``[rows, 2, n]`` tensor centred on its mean over its two
+    runs of ``n``, one load per run, the mean also folded into ``stat`` in
+    place: the persistent kernel helion.inductor emits for a BatchNorm over
+    two images, its runs unrolled."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        first = x[tile, 0, :].to(torch.float32)
+        second = x[tile, 1, :].to(torch.float32)
+        mean = torch.sum(first + second, -1) / (2 * x.size(2))
+        out[tile, 0, :] = (first - mean[:, None]).to(out.dtype)
+        out[tile, 1, :] = (second - mean[:, None]).to(out.dtype)
+        stat[tile] = stat[tile] * 0.9 + mean * 0.1
+    return out
+
+
+def batch_norm_training_flat_runs(
+    x: torch.Tensor,
+    running_var: torch.Tensor,
+    running_mean: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """A BatchNorm in training over a flat bf16 ``[32, 512, 4, 4]`` input with
+    a LeakyReLU, as helion.inductor emits it (better-benchmark
+    var_mean_3b8a231721ed): each channel's 512 elements, 32 runs of 16, read
+    and written through a flat index of the channel and of the row's
+    ``rdim`` (no reduction loop rolls the row), the running statistics read
+    ahead of the reductions and updated in place behind them."""
+    for tile_x in hl.tile(512):
+        rdim = hl.zeros([tile_x, 512]).size(1)
+        index = (
+            16 * tile_x.index.reshape([tile_x, 1])  # pyrefly: ignore
+            + 8192 * (hl.arange(rdim) // 16)
+            + hl.arange(rdim) % 16
+        )
+        v = x[index].to(torch.float32)
+        old_var = running_var[tile_x]
+        old_mean = running_mean[tile_x]
+        w = weight[tile_x]
+        b = bias[tile_x]
+        m = torch.sum(v, -1) / 512.0
+        centred = v - m.reshape([tile_x, 1])  # pyrefly: ignore
+        var = torch.sum(centred * centred, -1) / 512.0
+        r = torch.rsqrt(var + 1e-05)
+        y = centred * r.reshape([tile_x, 1]) * w.reshape([tile_x, 1])  # pyrefly: ignore
+        y = y + b.reshape([tile_x, 1])  # pyrefly: ignore
+        out[index] = torch.where(y > 0.0, y, y * 0.2).to(torch.bfloat16)
+        mean[tile_x] = m
+        rstd[tile_x] = r
+        running_var[tile_x] = var * 1.0019569471624266 * 0.1 + old_var * 0.9
+        running_mean[tile_x] = m * 0.1 + old_mean * 0.9
+
+
+def argmax_rows(x: torch.Tensor) -> torch.Tensor:
+    """Each row's argmax, whose combine stays within a warp: normalization
+    rolls its row past the reduction thread cap whatever the threads
+    (``cute_config_forms_wide_vector_row`` and
+    ``cute_config_forms_unrolled_masked_row`` decline it)."""
+    out = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.argmax(x[tile, :], dim=-1)
+    return out

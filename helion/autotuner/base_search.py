@@ -54,6 +54,7 @@ from .accuracy import keyable_accuracy_check
 from .benchmark_prelude import BenchmarkPrelude
 from .benchmark_prelude import PreludeSearchFailed
 from .benchmark_prelude import active_prelude
+from .benchmark_prelude import is_followed_in_sequence
 from .benchmark_provider import _COMPILER_SEED_TIMEOUT_RETRY_LIMIT
 from .benchmark_provider import CANDIDATE_WINDOW_MS
 from .benchmark_provider import BenchmarkProvider
@@ -71,7 +72,11 @@ from .benchmarking import _BENCHMARK_CUDAGRAPH_ENV
 from .benchmarking import _FINAL_L2_FLUSH_ENV
 from .benchmarking import _L2_FLUSH_ENV
 from .benchmarking import _TARGET_REGIME_ENV
+from .benchmarking import KERNEL_TRACE_TICK_US
+from .benchmarking import SEARCH_REPLAY_BATCH_US
 from .benchmarking import MirroredBenchmarkTrace
+from .benchmarking import ReplayTimerArgs
+from .benchmarking import _cudagraph_unavailable_reason
 from .benchmarking import _mirrored_bench_call_layout
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import clear_jit_fast_path_caches
@@ -80,10 +85,13 @@ from .benchmarking import do_bench_generic
 from .benchmarking import final_selection_l2_flush_mode
 from .benchmarking import final_selection_second_regime
 from .benchmarking import final_selection_target_regime
+from .benchmarking import graph_replay_reads
 from .benchmarking import interleaved_bench
 from .benchmarking import kernel_timer_available
 from .benchmarking import l2_flush_sweep
+from .benchmarking import launch_count
 from .benchmarking import mirrored_bench_generic
+from .benchmarking import replay_batch_tick
 from .benchmarking import untraced_regime
 from .compiler_refinement import MAX_REFINEMENT_TRIALS
 from .compiler_refinement import compiler_refinement_candidates
@@ -203,7 +211,17 @@ _FINAL_REBENCHMARK_MAX_SPREAD_DEFAULT = 1.5
 _FINAL_SELECTION_PREFERENCE_TOLERANCE_ENV = (
     "HELION_AUTOTUNE_FINAL_SELECTION_PREFERENCE_TOLERANCE"
 )
+# For a kernel another kernel of its sequence runs right behind
+# (``benchmark_prelude.followed_in_sequence``), the band is at least
+# ``_FOLLOWED_RELEASE_BAND_TICKS`` ticks of the trace clock
+# (``_followed_band``): the release costs the kernel one or two ticks of its
+# own reading and saves its successor 0.3-2 us of launch gap (a median 0.37
+# us over the 51 G02 train points whose second kernel launches as a
+# dependent).  At 1.5 ticks the twin of sum_00305945ce46_fb7c5a2a's first
+# kernel (2 ticks behind, GB300) stayed out and the graph read 4.16 us
+# against 3.42-3.44 with it.
 _FINAL_SELECTION_PREFERENCE_TOLERANCE_DEFAULT = 0.005
+_FOLLOWED_RELEASE_BAND_TICKS = 3.0
 _REBENCHMARK_TARGET_MS_DEFAULT = 200.0
 _REBENCHMARK_INTERLEAVED_REPEAT_MAX = 20_000
 # A search that times bank cycles re-times a member in this many windows of
@@ -229,6 +247,18 @@ _BANK_CYCLE_RETIMING_SHIFT_LOGGED = 0.02
 # share of the lower one, are counted in the sweep's debug line: the median
 # of a sweep's shifts does not see a single window that sits apart.
 _BANK_CYCLE_RETIMING_WINDOWS_APART = 0.01
+# Rested burst tie-break for power-capped sustained ties in rotating-bank
+# searches (``_input_bank_count > 1``, ``regime_label == "off"``, no second L2
+# regime). Under a device power cap, two finalists with equal energy per call
+# tie within ``tie_tolerance`` in 500+500 ms steady windows while one runs
+# several percent faster at unthrottled boost clocks (for example a 3.79-wave
+# 256x256 tile vs a 1.89-wave 512x256 tile on GB300 4096x4608x3584: tied
+# 81.17 vs 80.66 us sustained while 256x256 wins 69.29 vs 70.87 us burst).
+# Sleeping before each short burst window lets the power limiter recover to
+# boost clocks before taking the burst reading.
+_BURST_TIEBREAK_IDLE_S = 0.25
+_BURST_TIEBREAK_WARMUP_MS = 0
+_BURST_TIEBREAK_REP_MS = 5
 # The only env override of the harness-grade final selection (full effort):
 # the number of steady-window rounds, for A/B runs against the profile.
 # HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0 restores the single-pass final
@@ -239,6 +269,13 @@ _FINAL_SELECTION_ROUNDS_ENV = "HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS"
 # found, so a small budget must stay mostly search; the phase is then sized
 # to whatever is left when it starts (``FinalSelectionConfig.fit_to_seconds``).
 _FINAL_SELECTION_RESERVE_FRACTION = 0.25
+# Where a backend cuts the final selection's shortlist of pinned compiler
+# seeds by the search's readings (``Backend.final_selection_seed_spread``),
+# this many of them, the best the search read, are shortlisted whatever they
+# read: the best pinned seed keeps its place in the rounds, and the screen
+# keeps a few seeds to pick it from when every seed reads behind a config
+# the search found (``PopulationBasedSearch._shortlisted_pinned``).
+_FINAL_SELECTION_SEED_FLOOR = 4
 # Under a wall-clock budget the initial population spends at most this share
 # of the search phase (the budget minus the final-selection reserve) before it
 # is cut to the configs attempted so far, so the search generations that
@@ -531,6 +568,11 @@ class BaseSearch(BaseAutotuner):
     # a search takes every reading in its benchmark worker, as one that
     # reads its candidates from the trace does.
     _benchmark_prelude: BenchmarkPrelude | None = None
+    # Whether another kernel of the sequence runs right behind this search's
+    # kernel (``benchmark_prelude.followed_in_sequence``), read when the
+    # search is made: its final selection breaks ties by the backend's
+    # preference down to the trace clock's resolution.
+    _followed_in_sequence: bool = False
     # The config the search timed the returned kernel under, where it returns
     # a simpler config of that kernel (``_simplified_selected_config``): the
     # trace's trial rows are keyed by this one.
@@ -561,6 +603,7 @@ class BaseSearch(BaseAutotuner):
         self.settings: Settings = kernel.settings
         self._input_bank_count = self.settings.autotune_benchmark_input_banks
         self._benchmark_prelude = active_prelude()
+        self._followed_in_sequence = is_followed_in_sequence()
         if isinstance(self.settings.autotune_config_overrides, StructuralConfig):
             raise StructuralPolicyError(
                 "Policy-bearing autotune overrides must be supplied before "
@@ -720,15 +763,26 @@ class BaseSearch(BaseAutotuner):
                     settings.autotune_benchmark_subprocess
                 ),
                 "autotune_benchmark_timeout": settings.autotune_benchmark_timeout,
-                # Rendering candidates in forked workers (a backend without a
-                # precompile pool keeping the fork mode) changes no result.
+                # Whether candidates are rendered in forked workers (a backend
+                # without a precompile pool keeping the fork mode) is not in
+                # the key. It was left out as changing no result; rendering
+                # ahead in workers can change how far a search with a budget
+                # gets, and on a kernel without static shapes the source a
+                # search times (KNOWN_GAPS.md,
+                # to-code-specializes-sizes-for-later-configs). The key stays
+                # as it is, so the entries stored under it keep loading.
                 "autotune_precompile": (
                     settings.autotune_precompile
                     if self.config_spec.backend.supports_precompile()
                     else None
                 ),
-                # The number of precompile processes or render workers changes
-                # no result; the entry stays (as None) so existing keys hold.
+                # The number of precompile processes or render workers is not
+                # in the key either. It can change how far a search with a
+                # budget gets, and for render workers the timed source of
+                # such a kernel: a worker renders from the parent's state at
+                # its fork, so how many start ahead of the parent's own
+                # renders matters. The entry stays (as None) so existing
+                # keys hold.
                 "autotune_precompile_jobs": None,
                 "autotune_ignore_errors": settings.autotune_ignore_errors,
                 "autotune_best_of_k": settings.autotune_best_of_k,
@@ -863,7 +917,10 @@ class BaseSearch(BaseAutotuner):
                     kernel_name=kernel_name,
                     specialization_key=specialization_key,
                     hardware=hardware_spec,
-                    config_overrides=self.settings.autotune_config_overrides or None,
+                    config_overrides=self.config_spec.effective_overrides(
+                        self.settings.autotune_config_overrides or {}
+                    )
+                    or None,
                     advanced_controls_files=self.settings.autotune_search_acf or None,
                 )
                 self._search_space_tracker = SearchSpaceTracker(report)
@@ -973,10 +1030,14 @@ class BaseSearch(BaseAutotuner):
         keeps_minimum = longest + self._minimum_final_selection_seconds() - reserve
         return min(longest, max(cap - reserve, keeps_minimum))
 
-    def _autotune_budget_exceeded(self) -> bool:
+    def _autotune_budget_state(self) -> tuple[float, float, float, float] | None:
+        """``(budget, elapsed, reserve, in_flight)`` in seconds: the autotune
+        budget, what is used of it, what the phase in progress leaves for
+        the final selection and for the generation in flight; ``None``
+        without a budget."""
         budget = self.settings.autotune_budget_seconds
         if budget is None or self._autotune_budget_start is None:
-            return False
+            return None
         elapsed = time.perf_counter() - self._autotune_budget_start
         reserve = (
             0.0 if self._budget_reserve_released else self._budget_reserve_seconds()
@@ -984,6 +1045,22 @@ class BaseSearch(BaseAutotuner):
         in_flight = (
             self._in_flight_hold_back_seconds(budget, reserve) if reserve > 0 else 0.0
         )
+        return budget, elapsed, reserve, in_flight
+
+    def _autotune_budget_left_seconds(self) -> float | None:
+        """The time until ``_autotune_budget_exceeded`` says the budget is
+        used up, at least zero; ``None`` without a budget."""
+        state = self._autotune_budget_state()
+        if state is None:
+            return None
+        budget, elapsed, reserve, in_flight = state
+        return max(0.0, budget - reserve - in_flight - elapsed)
+
+    def _autotune_budget_exceeded(self) -> bool:
+        state = self._autotune_budget_state()
+        if state is None:
+            return False
+        budget, elapsed, reserve, in_flight = state
         if elapsed < budget - reserve - in_flight:
             return False
         # "best-so-far" holds even when nothing has been measured yet: the
@@ -1525,7 +1602,10 @@ class BaseSearch(BaseAutotuner):
                         specialization_key=specialization_key,
                         hardware=hardware_spec,
                         config_overrides=(
-                            self.settings.autotune_config_overrides or None
+                            self.config_spec.effective_overrides(
+                                self.settings.autotune_config_overrides or {}
+                            )
+                            or None
                         ),
                         advanced_controls_files=(
                             self.settings.autotune_search_acf or None
@@ -1825,6 +1905,11 @@ class PopulationMember:
             of an earlier candidate's reading in a search that reads its
             candidates from the trace: the copy and a later reading are not
             two readings of one config (``pattern_search.rereading_spread``).
+        event_readings_kept (int | None): How many CUDA-event readings the
+            member held when the search moved to another timer and left it
+            on them (``_move_search_state_to_trace``); ``None`` for every
+            other member. The readings behind them in ``perfs`` are the
+            other timer's (``_reads_by_events_alone``).
     """
 
     fn: Callable[..., object]
@@ -1845,6 +1930,7 @@ class PopulationMember:
     ] = "unknown"
     compile_time: float | None = None
     timer_readings_from: int = 0
+    event_readings_kept: int | None = None
 
     @property
     def perf(self) -> float:
@@ -2053,8 +2139,15 @@ class _InProcessFinalSelectionMeasurer:
         process_group_name: str | None,
         log: AutotuningLogger,
         l2_flush_mode: str | None = None,
+        timer_kwargs: Mapping[str, object] | None = None,
     ) -> None:
         self.fns = list(fns)
+        # What the steady bench takes for a per-call flushed window besides
+        # the window: the graph replays of a search that settled on them
+        # (``PopulationBasedSearch._replay_timer_kwargs``), so its finalists
+        # are read on the timer that ranked its candidates. Another regime's
+        # windows are timed as that regime says.
+        self.timer_kwargs = dict(timer_kwargs or {})
         # the private clones stay alive (with their sacrificial clone) until exit
         self.args: _PrivateBenchmarkArgs | Sequence[object] | None = args
         self.args_by_fn: list[Sequence[object]] = (
@@ -2110,7 +2203,10 @@ class _InProcessFinalSelectionMeasurer:
         kwargs: dict[str, object] = {}
         # a timer that knows the regimes takes the window's, else its own
         if self.l2_flush_mode is not None:
-            kwargs["l2_flush_mode"] = l2_flush_mode or self.l2_flush_mode
+            regime = l2_flush_mode or self.l2_flush_mode
+            kwargs["l2_flush_mode"] = regime
+            if regime == "call":
+                kwargs.update(self.timer_kwargs)
         try:
             timing = self.steady_bench(
                 run,
@@ -2163,7 +2259,10 @@ class PopulationBasedSearch(BaseSearch):
     # ``Backend.autotune_short_kernel_below_us`` of the kernel's backend, read
     # at construction: a search whose initial population's best config reads
     # below this many microseconds times every later candidate from the CUDA
-    # activity trace (``_settle_candidate_timer``). ``None``: the backend
+    # activity trace (``_settle_candidate_timer``), and one that times its
+    # candidates in this process from batched graph replays, below this or a
+    # replay batch's kernel time, whichever is larger
+    # (``_settle_on_graph_replays``). ``None``: the backend
     # names no bound, and the event timer reads every kernel. An algorithm
     # that reads no initial population (``benchmark_initial_population``; the
     # LLM-guided search times every batch as it comes) never reaches that
@@ -2176,6 +2275,13 @@ class PopulationBasedSearch(BaseSearch):
     # differential-evolution search counts a move of the best within it as
     # no improvement (``DifferentialEvolutionSearch._stop_tolerance``).
     traces_candidates: bool = False
+    # Whether this search settled on batched CUDA graph replays in this
+    # process (``_settle_on_graph_replays``): the timer of a short kernel's
+    # search whose candidates are not timed in the benchmark worker, where
+    # the trace timer cannot run. Its candidates, re-timings and final
+    # selection are then read from replays, and its steps within their
+    # repeatability are ties as on the trace (``reads_kernel_durations``).
+    replays_candidates: bool = False
     _candidate_timer_settled: bool = False
 
     def __init__(
@@ -2425,6 +2531,15 @@ class PopulationBasedSearch(BaseSearch):
             # kernel). A result any other kernel cached before that rule
             # stays the winner of the search that made it, so its key stays
             # as well.
+            seed_spread = self._final_selection_seed_spread()
+            if seed_spread is not None:
+                # Which pinned compiler seeds the final selection shortlists
+                # (``_shortlisted_pinned``): only on a backend that names a
+                # spread, so every other backend's key is what it was.
+                policy["seed_cut"] = {
+                    "spread": seed_spread,
+                    "floor": _FINAL_SELECTION_SEED_FLOOR,
+                }
         return policy
 
     @staticmethod
@@ -2477,15 +2592,27 @@ class PopulationBasedSearch(BaseSearch):
     def _final_selection_shortlist_estimate(self) -> int:
         """Longest shortlist ``final_rebenchmark_best`` can hand the selection:
         the retained ``top_k``, the pinned seeds, the incumbent (appended
-        when a later phase re-timed it above the shortlist's numbers) and
-        the family quota's representatives where the spec names family
-        knobs."""
+        when a later phase re-timed it above the shortlist's numbers), a
+        followed kernel's releasing twin (``_twin_survivors``) and the
+        family quota's representatives where the spec names family knobs."""
         return (
             self._final_rebenchmark_top_k()
             + len(self._pinned_finalist_configs)
             + 1
+            + self._twin_survivors()
             + self._final_selection_sizing_policy().family_finalists
         )
+
+    def _twin_survivors(self) -> int:
+        """1 for a followed kernel whose backend can name a releasing twin
+        for its spec (``Backend.names_releasing_twins``), else 0: the
+        finalist ``_releasing_twins`` may add and the rounds keep."""
+        from .._compiler.backend_registry import get_backend_class
+
+        if not self._followed_in_sequence:
+            return 0
+        backend = get_backend_class(self.settings.backend)
+        return int(backend.names_releasing_twins(self.config_spec))
 
     def _final_selection_family_keys(self) -> tuple[str, ...]:
         """The config knobs whose values pick a distinct kernel body
@@ -2493,30 +2620,71 @@ class PopulationBasedSearch(BaseSearch):
         names none, which disables the final selection's family quota."""
         return tuple(self.config_spec.final_selection_family_keys)
 
+    def _final_selection_burst_tiebreak_eligible(
+        self,
+        regime: str,
+        second: str | None,
+        policy: FinalSelectionConfig,
+    ) -> bool:
+        """Whether ``policy`` in ``regime`` (with second L2 regime ``second``)
+        can run the rotating-bank rested burst tie-break column."""
+        return (
+            second is None
+            and policy.tiebreak_rounds > 0
+            and regime == "off"
+            and self._input_bank_count > 1
+            and (
+                policy.warmup_ms > _BURST_TIEBREAK_WARMUP_MS
+                or policy.rep_ms > _BURST_TIEBREAK_REP_MS
+            )
+        )
+
+    def _final_selection_tiebreak_window_s(
+        self, policy: FinalSelectionConfig
+    ) -> float | None:
+        """Per-window duration of the second column for budget sizing, or
+        ``None`` when the second column uses full steady windows."""
+        backend_regime = self._backend_final_regime()
+        regime = final_selection_l2_flush_mode(backend_regime)
+        second = final_selection_second_regime(regime, backend_regime)
+        if not self._final_selection_burst_tiebreak_eligible(regime, second, policy):
+            return None
+        burst_ms = _BURST_TIEBREAK_WARMUP_MS + min(
+            policy.rep_ms, _BURST_TIEBREAK_REP_MS
+        )
+        return _BURST_TIEBREAK_IDLE_S + burst_ms / 1000.0 + policy.WINDOW_OVERHEAD_S
+
     def _final_selection_sizing_policy(self) -> FinalSelectionConfig:
         """The policy the phase is sized by under a budget: the profile's,
-        less the second regime's column when the regimes call for none
-        (``final_selection_second_regime``), so a per-call flushed selection
-        (the default) neither reserves search time for a column it never
-        takes nor sheds rounds to fit one, and less the family quota where
-        the spec names no family knob. The cache policy keeps the
-        profile's fields (``_final_rebenchmark_cache_policy``), so the key
-        ignores the regime environment variables. The regimes are read from
-        the environment and the backend here, a superset of what the
-        measurer will honour (an upper bound): a timer without regimes (a
-        backend's own bench) still reserves the column under ``replay``, and
-        ``kernel`` and ``call`` reserve a second column for each other
-        without asking the worker whether it can trace (``_traceable``: the
-        probe is a profiling session in the worker that times the search, so
-        only the selection itself and the timer choice of a search that
-        would move, ``_settle_candidate_timer``, ask).
+        less the second column when neither a second L2 regime
+        (``final_selection_second_regime``) nor rotating-bank rested burst
+        tie-breaking applies, so a per-call flushed selection (the default)
+        neither reserves search time for a column it never takes nor sheds
+        rounds to fit one, and less the family quota where the spec names no
+        family knob. The cache policy keeps the profile's fields
+        (``_final_rebenchmark_cache_policy``), so the key ignores the regime
+        environment variables. The regimes are read from the environment and
+        the backend here, a superset of what the measurer will honour (an
+        upper bound): a timer without regimes (a backend's own bench) still
+        reserves the column under ``replay``, and ``kernel`` and ``call``
+        reserve a second column for each other without asking the worker
+        whether it can trace (``_traceable``: the probe is a profiling session
+        in the worker that times the search, so only the selection itself and
+        the timer choice of a search that would move,
+        ``_settle_candidate_timer``, ask).
         """
         policy = self.final_selection
         assert policy is not None
         backend_regime = self._backend_final_regime()
         regime = final_selection_l2_flush_mode(backend_regime)
         second = final_selection_second_regime(regime, backend_regime)
-        if policy.tiebreak_rounds > 0 and second is None:
+        if (
+            policy.tiebreak_rounds > 0
+            and second is None
+            and not self._final_selection_burst_tiebreak_eligible(
+                regime, second, policy
+            )
+        ):
             policy = dataclasses.replace(policy, tiebreak_rounds=0)
         # the family quota admits nothing where the spec names no family knob
         if policy.family_finalists > 0 and not self._final_selection_family_keys():
@@ -2532,6 +2700,8 @@ class PopulationBasedSearch(BaseSearch):
             policy.estimated_seconds(
                 self._final_selection_shortlist_estimate(),
                 self._defending_finalists(),
+                twins=self._twin_survivors(),
+                tiebreak_window_s=self._final_selection_tiebreak_window_s(policy),
             ),
             _FINAL_SELECTION_RESERVE_FRACTION * budget,
         )
@@ -2539,9 +2709,13 @@ class PopulationBasedSearch(BaseSearch):
     def _minimum_final_selection_seconds(self) -> float:
         if not self._final_selection_enabled():
             return 0.0
-        smallest = self._final_selection_sizing_policy().budget_ladder()[-1]
+        sizing = self._final_selection_sizing_policy()
+        smallest = sizing.budget_ladder()[-1]
         return smallest.estimated_seconds(
-            self._final_selection_shortlist_estimate(), self._defending_finalists()
+            self._final_selection_shortlist_estimate(),
+            self._defending_finalists(),
+            twins=self._twin_survivors(),
+            tiebreak_window_s=self._final_selection_tiebreak_window_s(sizing),
         )
 
     def _final_selection_plan(self, shortlist: int) -> FinalSelectionConfig | None:
@@ -2557,10 +2731,21 @@ class PopulationBasedSearch(BaseSearch):
             remaining = budget - (time.perf_counter() - self._autotune_budget_start)
             sizing = self._final_selection_sizing_policy()
             defending = self._defending_finalists()
-            plan = sizing.fit_to_seconds(remaining, shortlist, defending)
+            twins = self._twin_survivors()
+            tb_window_s = self._final_selection_tiebreak_window_s(sizing)
+            plan = sizing.fit_to_seconds(
+                remaining,
+                shortlist,
+                defending,
+                twins=twins,
+                tiebreak_window_s=tb_window_s,
+            )
             if plan is None:
                 smallest = sizing.budget_ladder()[-1].estimated_seconds(
-                    shortlist, defending
+                    shortlist,
+                    defending,
+                    twins=twins,
+                    tiebreak_window_s=tb_window_s,
                 )
                 self.log(
                     f"Final selection skipped: {remaining:.0f}s of the "
@@ -2569,14 +2754,17 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 policy = None
             elif plan != sizing:
+                dropped_second = (
+                    ", no burst tiebreak" if tb_window_s is not None else ", one regime"
+                )
                 self.log(
                     f"Final selection sized to the {remaining:.0f}s left of the "
                     f"{budget}s budget: up to "
-                    f"{plan.finalists(shortlist, defending)} finalists x "
+                    f"{plan.finalists(shortlist, defending, twins=twins)} finalists x "
                     f"{plan.rounds} rounds"
                     + (", no screen" if sizing.screens(shortlist) else "")
                     + (
-                        ", one regime"
+                        dropped_second
                         if plan.tiebreak_rounds == 0 < sizing.tiebreak_rounds
                         else ""
                     )
@@ -2587,8 +2775,9 @@ class PopulationBasedSearch(BaseSearch):
                     )
                 )
                 policy = plan
-            # else the whole plan fits: the profile's policy runs as is (the
-            # column the sizing left out cannot run in this regime anyway)
+            # else the whole plan fits: the profile's policy runs as is (any
+            # second column the sizing left out cannot run in this regime or
+            # bank mode anyway)
         return sync_object(
             policy, process_group_name=self.kernel.env.process_group_name
         )
@@ -2797,7 +2986,10 @@ class PopulationBasedSearch(BaseSearch):
                 alias.config in self._pinned_finalist_configs
                 and not self._is_source_alias(kernel)
             ):
-                self.pin_finalist_config(kernel.config)
+                self._pin_finalist(
+                    kernel.config,
+                    compiler_seed=alias.config not in self._explicit_finalist_configs,
+                )
                 self._record_best_member_for_config(
                     self._pinned_finalist_members, kernel.config, kernel
                 )
@@ -3188,11 +3380,20 @@ class PopulationBasedSearch(BaseSearch):
         ``ConfigSpec.compiler_default_config``. Explicit seed configs are not
         suppressed by cache-skip settings. No random configs are added.
 
+        A config the spec refuses is left out, the default included (under
+        an override its other fields do not go with:
+        ``ConfigGeneration.default_flat_config_pair``).
+
         Returns:
-            A list of unique FlatConfig values for the initial population.
-            Minimum size is 1 (default), plus any valid unique explicit/compiler
-            seed configs and up to autotune_best_available_max_configs cached
-            configs.
+            A list of unique FlatConfig values for the initial population:
+            the default where the spec accepts it, plus any valid unique
+            explicit/compiler seed configs and up to
+            autotune_best_available_max_configs cached configs. Empty where
+            the default is refused and the kernel has no seed and no cached
+            config: a caller that pads the start with random configs fills
+            it with them, and one that does not tries its random fallback
+            where it has one, and logs a line when it continues with it
+            (``benchmark_initial_population``).
         """
         projected = generation is not None and generation._initial_sampling
         generation = self.config_gen if generation is None else generation
@@ -3201,6 +3402,10 @@ class PopulationBasedSearch(BaseSearch):
         seen: MutableSet[Config] = ConfigSet()
         result: list[FlatConfig] = []
         pinned_configs: MutableSet[Config] = ConfigSet()
+        # (the user's and the caller's seeds and the autotuning reference
+        # config, also where a compiler seed names the same config:
+        # ``pin_finalist_config``)
+        explicit_configs: MutableSet[Config] = ConfigSet()
 
         # User seed configs are explicit requests, so try them before compiler-owned
         # seeds, the raw default, and cached configs while still deduplicating
@@ -3208,6 +3413,7 @@ class PopulationBasedSearch(BaseSearch):
         for flat, transferred_config in generation.user_seed_flat_config_pairs(
             self._autotune_seed_configs(), self.log
         ):
+            explicit_configs.add(transferred_config)
             if transferred_config not in seen:
                 seen.add(transferred_config)
                 pinned_configs.add(transferred_config)
@@ -3248,18 +3454,24 @@ class PopulationBasedSearch(BaseSearch):
                 # config than the one handed over, which it then never
                 # times.
                 self.untimed_best_available_seeds.append(config)
+            explicit_configs.add(transferred_config)
             if transferred_config not in seen:
                 seen.add(transferred_config)
                 pinned_configs.add(transferred_config)
                 result.append(flat)
 
-        default_flat = generation.default_flat()
-        default_config = generation.unflatten(default_flat)
-        if default_config not in seen:
-            seen.add(default_config)
-            pinned_configs.add(default_config)
-            result.append(default_flat)
+        # (no default where the spec refuses it, under an override its other
+        # fields do not go with: the seeds and the cached configs remain)
+        default = generation.default_flat_config_pair(self.log)
+        if default is not None:
+            default_flat, default_config = default
+            explicit_configs.add(default_config)
+            if default_config not in seen:
+                seen.add(default_config)
+                pinned_configs.add(default_config)
+                result.append(default_flat)
         self._pinned_finalist_configs.update(pinned_configs)
+        self._explicit_finalist_configs.update(explicit_configs)
         self.log("Starting with seed/default configs")
 
         cached_entries = (
@@ -3349,7 +3561,7 @@ class PopulationBasedSearch(BaseSearch):
             population,
             self.config_gen,
             cached_configs=cached_configs,
-            pin=self.pin_finalist_config,
+            pin=functools.partial(self.pin_finalist_config, compiler_seed=True),
         )
         self.compiler_coverage_outcomes = outcomes
         for outcome in outcomes:
@@ -3409,7 +3621,7 @@ class PopulationBasedSearch(BaseSearch):
             member.fn = result.fn
             member.status = result.status
             member.compile_time = result.compile_time
-            if self.traces_candidates and member.status == "deduplicated":
+            if self.reads_kernel_durations and member.status == "deduplicated":
                 # Settled with a copy of its kernel's reading: no reading of
                 # this member's own, and no pair with the first one it takes
                 # (``rereading_spread``).
@@ -3607,8 +3819,9 @@ class PopulationBasedSearch(BaseSearch):
 
         Once the population has a reading, the search chooses the timer of
         its candidates (``_settle_candidate_timer``). A search that settles
-        on the CUDA activity trace reads every member with a reading once
-        more there, which replaces the member's CUDA-event readings, and
+        on the CUDA activity trace reads every member with a reading within
+        reach of the best (``_settled_reach``) once more there, which
+        replaces the member's CUDA-event readings, and
         drops from ``members`` and ``visited`` the configs whose kernel the
         trace read in neither of two passes: a caller that kept its own
         list of the population holds configs that are no longer in it. A
@@ -3650,11 +3863,19 @@ class PopulationBasedSearch(BaseSearch):
             if compile_error is not None:
                 raise compile_error
             return members
-        self.log.warning(
-            f"None of the {len(members)} seed/default/cache configs compiled or "
-            "ran (the backend may not support the default config for this "
-            f"kernel); continuing with {len(fallback)} random configs."
-        )
+        if members:
+            self.log.warning(
+                f"None of the {len(members)} seed/default/cache configs compiled "
+                "or ran (the backend may not support the default config for "
+                f"this kernel); continuing with {len(fallback)} random configs."
+            )
+        else:
+            # (nothing was tried: the default is not valid and the kernel
+            # has no seed and no cached config)
+            self.log.warning(
+                "The start holds no seed, default or cached config; continuing "
+                f"with {len(fallback)} random configs."
+            )
         self._benchmark_initial_batch(
             fallback,
             desc="Random fallback population",
@@ -3694,15 +3915,17 @@ class PopulationBasedSearch(BaseSearch):
         candidate, an event-timed sample also holds the candidate's launch
         on the host (``do_bench``), which the trace leaves out.
         The initial population moves with it: every member with a reading
-        is read once more, on the trace (``_read_on_settled_timer``), before
-        anything compares it with a traced candidate, and a member the trace
-        cannot read leaves ``members`` and ``visited``. It keeps the events
+        within the trace's reach (``_settled_reach``: one replay batch of
+        kernel time, and beyond it as far as the trace could read a member
+        within the re-timing threshold of the best) is read once more, on
+        the trace (``_read_on_settled_timer``), before anything compares it
+        with a traced candidate, and a member the trace cannot read leaves
+        ``members`` and ``visited``. It keeps the events
         when, without a prelude, the best reading is at or above the bound,
         for a ratio objective, in another L2 regime than the per-call flush,
         under ``HELION_BENCHMARK_CUDAGRAPH=1`` (``do_bench`` then times a
-        candidate's graph replay and traces nothing), when the population
-        was not timed in the benchmark worker, when that worker cannot time
-        the re-timings from the trace (``_kernel_timer_usable``: a
+        candidate's graph replay and traces nothing), when that worker
+        cannot time the re-timings from the trace (``_kernel_timer_usable``: a
         wall-clock worker, a process group, a build without CUDA activity,
         another tool holding the activity API, and ``autotune_benchmark_fn``,
         under which the re-timings run the user's function in this
@@ -3712,6 +3935,11 @@ class PopulationBasedSearch(BaseSearch):
         is used up (the search then times no further candidate) or when it
         runs out before the population has moved, and when the trace reads
         none of the population's kernels (``_read_on_settled_timer``).
+
+        A search whose population was not timed in a benchmark worker
+        cannot trace (a profiling session stays out of this process). It
+        moves to batched CUDA graph replays in this process instead, below
+        a bound of its own (``_settle_on_graph_replays``).
 
         Whether the worker can trace is asked last, of a search that would
         move otherwise. The first answer runs a profiling session in the
@@ -3742,6 +3970,18 @@ class PopulationBasedSearch(BaseSearch):
             return
         self._candidate_timer_settled = True
         provider = self.benchmark_provider
+        # A search without a benchmark worker times in this process, where
+        # an event sample holds the launch's host time: its bound is a
+        # replay batch's kernel time (``_settle_on_graph_replays``).
+        in_process = (
+            isinstance(provider, LocalBenchmarkProvider)
+            and not provider.benchmark_worker_started()
+        )
+        bound = (
+            max(self.short_kernel_below_us, SEARCH_REPLAY_BATCH_US)
+            if in_process
+            else self.short_kernel_below_us
+        )
         if (
             self.performance_unit != "ms"
             # (behind a prelude a kernel of any length moves to the trace:
@@ -3749,13 +3989,12 @@ class PopulationBasedSearch(BaseSearch):
             # ``do_bench``)
             or not (
                 self._benchmark_prelude is not None
-                or self.best_perf_so_far * 1000.0 < self.short_kernel_below_us
+                or self.best_perf_so_far * 1000.0 < bound
             )
             or _resolve_l2_flush_mode(None) != "call"
             # every candidate would be a graph replay, which is not traced
             or _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, default=False)
             or not isinstance(provider, LocalBenchmarkProvider)
-            or not provider.benchmark_worker_started()
             # a handoff session ranks and returns every reading it observed
             # (``HandoffPoint.measurements``), which none can read again
             or _active_handoff.get() is not None
@@ -3763,6 +4002,10 @@ class PopulationBasedSearch(BaseSearch):
             # covers; a search that is over it times no further candidate
             or self._autotune_budget_exceeded()
         ):
+            return
+        if in_process:
+            # no profiling session may run in this process
+            self._settle_on_graph_replays(members, visited, bound)
             return
         # Asked last: the first answer runs a profiling session in the
         # worker (``worker_kernel_timer_available``), which leaves the
@@ -3809,6 +4052,137 @@ class PopulationBasedSearch(BaseSearch):
             "activity trace"
         )
 
+    @property
+    def reads_kernel_durations(self) -> bool:
+        """Whether this search settled on a timer that reads a kernel's
+        duration without its launch latency, in steps far below the event
+        clock's: the CUDA activity trace (``traces_candidates``) or batched
+        graph replays (``replays_candidates``). Either resolves steps
+        smaller than its readings repeat to, so the paths of such a search
+        count those as ties (``pattern_search.trace_tie_tolerance``)."""
+        return self.traces_candidates or self.replays_candidates
+
+    def candidate_timer_tick(self, perf: float) -> float:
+        """The relative step of a reading of ``perf`` on the timer this
+        search settled on (``reads_kernel_durations``): a step of the
+        trace's clock, or of one batched-replay sample."""
+        if self.replays_candidates:
+            return replay_batch_tick(perf)
+        if math.isfinite(perf) and perf > 0.0:
+            return KERNEL_TRACE_TICK_US / (perf * 1000.0)
+        return 0.0
+
+    def _settle_on_graph_replays(
+        self,
+        members: list[PopulationMember],
+        visited: MutableSet[Config] | None,
+        bound_us: float,
+    ) -> None:
+        """The timer choice of a search whose candidates are timed in this
+        process (``_settle_candidate_timer`` found no benchmark worker:
+        ``autotune_benchmark_subprocess`` is off, the arguments cannot cross
+        the process boundary, or ``torch.distributed`` is initialized) and
+        whose best initial config reads below ``bound_us``: the backend's
+        bound, and at least one replay batch of kernel time
+        (``SEARCH_REPLAY_BATCH_US``).
+
+        The trace timer runs in the benchmark worker only (a profiling
+        session stays attached to its process), so such a search read every
+        candidate between two CUDA events around one flushed launch. That
+        sample also holds the launch's time on the host whenever the device
+        has finished the flush before the launch is queued (``do_bench``),
+        which a compiled CuTe launch always has, and in a process like this
+        that time is tens of microseconds and moves by several from sample
+        to sample. In one GB300 process nine configs of a grouped projection
+        that run 35-45 us read 56-61 us, each within +-8 us and in no order
+        of their durations, and those of a 20-23 us projection read 62-67
+        us; the search returned a three-stage pipeline 15 us behind the best
+        config. A kernel of a few hundred microseconds does not hide that
+        time either, hence the bound of a batch rather than the backend's.
+        From here on the search reads batched CUDA graph replays instead:
+        one graph of [flush, launch] pairs against a graph of the flushes
+        (``do_bench``'s ``default_cudagraph``), with batches long enough to
+        resolve a fraction of a percent (``SEARCH_REPLAY_BATCH_US``). A
+        replay holds no host time, and every launch still meets a flushed
+        L2: the same configs repeat within 0.3 us there, in the order of
+        their durations.
+
+        The initial population moves with it, as to the trace
+        (``_read_on_settled_timer``). The search keeps the events where the
+        replays cannot be compared with every other reading it takes: a
+        kernel with a process group (its ranks launch in lockstep), the
+        user's re-timing function, a backend with its own timer, rotating
+        input banks, ``HELION_BENCHMARK_CUDAGRAPH=0``, a device without
+        CUDA graphs, and a best config whose launch cannot be captured (one
+        that synchronizes with the host). A later candidate that cannot be
+        captured is read with events, above the replays, never below. A
+        re-timing and a final-selection window read a member from a batched
+        replay or give it no reading
+        (``LocalBenchmarkProvider.replay_timer_kwargs``): the member keeps
+        the reading it has, a finalist misses that round, and one member
+        without a replay does not put the others of its pass on single
+        calls (``interleaved_bench``). A candidate's window starts without
+        the L2 lines that earlier windows pinned (``do_bench``); a re-timing
+        pass does not displace them between its members, which read with
+        the lines any of them pinned (``interleaved_bench``), so a config
+        can read lower in a pass than it did as a candidate.
+        It keeps them under ``autotune_l2_flush_sweep`` as well: a batch of
+        [flush, sweep, launch] against one of [flush, sweep] reads hinted
+        launches low, so graph replays are single ones there
+        (``_build_batched_replays``), each with its graph launch inside,
+        and nothing of what the batches resolve is left.
+        """
+        provider = self.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        best = min(
+            (member for member in members if member.perfs),
+            key=lambda member: member.perf,
+            default=None,
+        )
+        if (
+            _cudagraph_unavailable_reason() is not None
+            or best is None
+            or not math.isfinite(best.perf)
+            or self._benchmark_prelude is not None
+            or self.settings.autotune_l2_flush_sweep
+            or self.kernel.env.process_group_name is not None
+            or self.settings.autotune_benchmark_fn is not None
+            or self._steady_bench() is not do_bench
+            or self.config_spec.backend.get_interleaved_bench() is not None
+            or self._input_bank_count > 1
+            # (a provider that times in the worker but started none: its
+            # re-timings would run there, with CUDA events)
+            or provider.steady_window_benchmark_available()
+            or not graph_replay_reads(
+                functools.partial(best.fn, *self._shared_benchmark_args())
+            )
+        ):
+            return
+        best_us = self.best_perf_so_far * 1000.0
+        provider.replay_search_candidates = True
+        self.replays_candidates = True
+        if not self._read_on_settled_timer(members, visited):
+            provider.replay_search_candidates = False
+            self.replays_candidates = False
+            reason = (
+                "the autotune budget ran out before CUDA graph replays had "
+                "read every initial config"
+                if self._autotune_budget_exceeded()
+                else "CUDA graph replays read none of the initial configs"
+            )
+            self.log(
+                f"The best initial config reads {best_us:.1f} us (under "
+                f"{bound_us:g} us), but {reason}: timing this search's "
+                "candidates with CUDA events"
+            )
+            return
+        self.log(
+            f"The best initial config reads {best_us:.1f} us (under "
+            f"{bound_us:g} us) and this search times its candidates in this "
+            "process: timing them by batched CUDA graph replays (best there: "
+            f"{self.best_perf_so_far * 1000.0:.1f} us)"
+        )
+
     def _read_on_settled_timer(
         self,
         members: list[PopulationMember],
@@ -3818,7 +4192,17 @@ class PopulationBasedSearch(BaseSearch):
         search is settling on; ``False`` when the trace read none of them
         (or none of them has a reading to move) and when the autotune budget
         ran out before the move was through, so the search stays on the
-        events.
+        events. A search that times in this process moves to batched graph
+        replays the same way (``_settle_on_graph_replays``): what is said of
+        the trace below holds for them, with two differences. Their
+        re-timings are passes in this process that cannot stop between two
+        kernels: under a budget a pass has what is left of the budget as
+        its time, in place of the hook before each kernel (``rebenchmark``),
+        and still reads every kernel it was given once. And a pass reads a
+        member from a batched replay or not at all (``interleaved_bench``):
+        a member whose launch cannot be captured, or whose samples the
+        flushes leave nothing of, has no reading of that pass, as a member
+        whose window the trace cannot read.
 
         Their readings so far are CUDA-event readings, 4-5 us above what the
         trace reads for the same kernel on a B200. A search re-times only
@@ -3829,20 +4213,60 @@ class PopulationBasedSearch(BaseSearch):
         neighbours, a search without a verification pass (differential
         evolution) compared event-read parents with traced children, and a
         surrogate was fit on labels of both scales. Every member with a
-        finite reading is read here, whatever the threshold, one timing per
-        kernel (``_rebenchmark_kernels``), a population with a single such
-        kernel included (``allow_single``), and a member whose reading fails
-        (a timeout, a window whose trace cannot be read:
+        finite reading within the other timer's reach is read here
+        (``_settled_reach``): each one the events read within one replay
+        batch of kernel time (``benchmarking.SEARCH_REPLAY_BATCH_US``),
+        and beyond a batch each one that the other timer could read within
+        the re-timing threshold of the best. One timing per kernel
+        (``_rebenchmark_kernels``), a population with a single such kernel
+        included (``allow_single``), and a member whose reading fails (a
+        timeout, a window whose trace cannot be read:
         ``benchmarking.KernelTraceUnreadable``) is read a second time.
 
-        Under ``autotune_budget_seconds`` the two passes are timing work
+        A member beyond that reach is not read. It keeps its event reading:
+        an upper bound of what the other timer would read for it, of a
+        batch of kernel time or more, and beyond the re-timing threshold of
+        the best reading as far as the events bound the other timer (they
+        do where no launch of the member costs the host more than the best
+        member's whole event reading: ``_settled_reach``). So it ranks
+        behind every config within that threshold: the only ones that the
+        re-timings which ask ``should_rebenchmark`` read again, and the
+        only ones that can rank first. (The single-pass final verification
+        takes its shortlist by a spread of its own and always keeps the
+        pinned seeds and the incumbent, as the final selection times the
+        best seed and the incumbent: a kept member that is one of those
+        is read there, on the settled timer.) Among the configs
+        beyond the threshold the kept readings give no order: one can stand
+        below the reading of a member that was read (a call of more
+        launches has a longer reach: beside a best of 1000 us and a
+        threshold of 1.5, a one-launch member at 2550 us is kept and a
+        two-launch member at 3450 us is read, which can then read above
+        2550), and above a later config that reads within the launch's
+        addition of it. The reach counts what the events add once for every
+        kernel a member's call launches, since they time such a call with
+        the host's gaps between its launches. Reading a member beyond the
+        reach costs what its kernel takes, many times over where one pass
+        batches every kernel alike: in one GB300 search of a grouped
+        projection whose best config takes 37 us, the configs of the
+        initial population that take 76 to 180 ms kept the pass busy for
+        144 s of a 180 s budget, and no generation ran.
+
+        The reach is taken from the best reading, so the members are read
+        in rounds. One round reads a population whose best member by the
+        events is read by the trace: its reading there is no higher, and
+        the reach only shrinks. Where that member gives no reading, the
+        reach is taken again from the members still waiting and from what
+        the trace has read, and another round reads the members it adds.
+
+        Under ``autotune_budget_seconds`` the passes are timing work
         the budget covers, as it covers the candidates'. The caller runs
         them where the provider asks the budget hook before each kernel
         (``LocalBenchmarkProvider.isolated_timings_within_budget``), and
-        the second pass is not started once the budget is used up: a
-        failed reading can cost a whole benchmark timeout, and so would
-        its repeat. When the budget is used up and a member is still
-        without a trace reading, the move is undone (``_hold_readings``):
+        neither the second pass of a round nor a later round is started
+        once the budget is used up: a failed reading can cost a whole
+        benchmark timeout, and so would its repeat. When the budget is
+        used up and a member within reach is still without a trace
+        reading, the move is undone (``_hold_readings``):
         every member holds its event readings again, the best reading and
         the final selection's history are as they were, and the search
         stays on the events like one whose budget ran out before the move.
@@ -3850,7 +4274,7 @@ class PopulationBasedSearch(BaseSearch):
         came first in the population and drop the others, the fastest by
         events possibly among them, and a search over its budget times no
         candidate to make up for them. A search without a budget reads
-        every kernel as described above.
+        every kernel within reach as described above.
 
         A re-timing that leaves a sticky device error in the worker is a
         failure of the kernel, not a reading of the trace. Its member reads
@@ -3860,7 +4284,7 @@ class PopulationBasedSearch(BaseSearch):
         a population moves with, and it stays where the search keeps the
         events, also in a move that is undone (``_hold_readings``).
 
-        Where no member has a trace reading after both passes, the trace
+        Where no member has a trace reading after every round, the trace
         does not read this kernel's windows (calls that launch no kernel,
         say), every later candidate would fail the same way, and the search
         keeps the events and every reading it has. Otherwise this is the one
@@ -3868,18 +4292,32 @@ class PopulationBasedSearch(BaseSearch):
         reading past it (``_move_search_state_to_trace``): a member the
         trace read holds trace readings only, one whose re-timing failed
         holds that failure alone, and one it did not read has no reading in
-        this search and leaves the population.
+        this search and leaves the population. The members beyond reach are
+        the exception: they hold the event readings they had, every one of
+        a replay batch of kernel time or more and beyond the bound of
+        ``_settled_reach``. The search ranks and compares them with the
+        members that were read, and what holds of those comparisons is
+        that bound, under its assumption: a kept member stands behind
+        every config within the threshold, and in no order among the
+        configs beyond it.
         """
-        read = [
+        timed = [
             member for member in members if member.perfs and math.isfinite(member.perf)
         ]
-        kernels = {id(member): self._kernel_holder(member, read) for member in read}
+        kernels = {id(member): self._kernel_holder(member, timed) for member in timed}
+        # What the events read for each member (asked of the kernel, as
+        # below: an alias holds its kernel's reading), and the most they add
+        # to a launch (``_settled_reach``).
+        by_events = {id(member): kernels[id(member)].perf for member in timed}
+        addition = min(by_events.values(), default=inf)
         events = {
-            id(member): len(member.perfs) for member in (*read, *kernels.values())
+            id(member): len(member.perfs) for member in (*timed, *kernels.values())
         }
         # (a re-timing also gives the population's aliases their kernels'
         # readings: ``_rebenchmark_kernels``)
-        undo = self._hold_readings((*read, *kernels.values(), *self.population))
+        undo = self._hold_readings((*timed, *kernels.values(), *self.population))
+        # The members handed to a pass so far.
+        read: list[PopulationMember] = []
 
         def unread() -> list[PopulationMember]:
             # Asked of the kernel: a source alias is read when the member
@@ -3892,33 +4330,143 @@ class PopulationBasedSearch(BaseSearch):
                 if len(kernels[id(member)].perfs) == events[id(kernels[id(member)])]
             ]
 
-        def traced() -> bool:
-            # Whether the trace read a kernel: it has a new reading, and
-            # that is a duration (a re-timing that failed leaves an infinite
-            # one).
-            return any(
-                len(kernel.perfs) > events[id(kernel)] and math.isfinite(kernel.perf)
-                for kernel in kernels.values()
+        def traced_best() -> float:
+            # The best reading the trace gave a kernel, infinite while it
+            # read none: a kernel is read when it has a new reading that is
+            # a duration (a re-timing that failed leaves an infinite one).
+            return min(
+                (
+                    kernels[id(member)].perf
+                    for member in read
+                    if len(kernels[id(member)].perfs) > events[id(kernels[id(member)])]
+                ),
+                default=inf,
             )
 
-        self._rebenchmark_kernels(
-            read, desc="Reading the initial population on the trace", allow_single=True
+        def waiting() -> list[PopulationMember]:
+            handed = {id(member) for member in read}
+            return [member for member in timed if id(member) not in handed]
+
+        def within_reach() -> list[PopulationMember]:
+            # The members not handed to a pass yet that are within the
+            # trace's reach of its best reading. Before it
+            # read any kernel, what the events read best among them stands
+            # for that reading, which is below it once that member is read;
+            # where it gives no reading the next round asks again, so a
+            # population whose best member by the events cannot be read
+            # still moves with the members behind it.
+            pending = waiting()
+            best = traced_best()
+            if not math.isfinite(best):
+                best = min((by_events[id(member)] for member in pending), default=inf)
+            return [
+                member
+                for member in pending
+                if by_events[id(member)]
+                <= self._settled_reach(addition, best, launch_count(member.fn))
+            ]
+
+        desc = "Reading the initial population " + (
+            "by graph replays" if self.replays_candidates else "on the trace"
         )
-        if unread() and not self._autotune_budget_exceeded():
-            self._rebenchmark_kernels(
-                unread(),
-                desc="Reading the initial population on the trace again",
-                allow_single=True,
-            )
-        if not traced():
+        # One round reads a population whose best member the trace reads as
+        # the events did, or below. A later round is not started once the
+        # budget is used up, like the second pass of a round.
+        while batch := within_reach():
+            if read and self._autotune_budget_exceeded():
+                break
+            read.extend(batch)
+            self._rebenchmark_kernels(batch, desc=desc, allow_single=True)
+            handed = {id(member) for member in batch}
+            again = [member for member in unread() if id(member) in handed]
+            if again and not self._autotune_budget_exceeded():
+                self._rebenchmark_kernels(
+                    again, desc=f"{desc} again", allow_single=True
+                )
+        if not math.isfinite(traced_best()):
             return False
-        if unread() and self._autotune_budget_exceeded():
+        if (unread() or within_reach()) and self._autotune_budget_exceeded():
             undo()
             return False
+        kept = waiting()
+        if kept:
+            nearest = min(by_events[id(member)] for member in kept)
+            self.log(
+                f"{len(kept)} of the {len(timed)} initial configs read "
+                f"{nearest * 1000.0:.1f} us or more with CUDA events, beyond a "
+                f"replay batch of kernel time ({SEARCH_REPLAY_BATCH_US:g} us) "
+                "and beyond the reach of the best "
+                f"({traced_best() * 1000.0:.1f} us): they are not read again "
+                "and keep those readings"
+            )
         self._move_search_state_to_trace(
-            read, unread(), kernels, events, members, visited
+            read, unread(), kernels, events, members, visited, kept
         )
         return True
+
+    def _settled_reach(self, addition: float, best: float, launches: int = 1) -> float:
+        """The CUDA-event reading beyond which a member of the initial
+        population is not read again when the search moves to another timer
+        (``_read_on_settled_timer``): ``addition`` is the best event reading
+        of the population, ``best`` the best reading of the other timer and
+        ``launches`` the kernels that one call of the member launches
+        (``benchmarking.launch_count``).
+
+        An event pair reads what the trace and the graph replays read plus
+        what the pair adds to each launch of the call: the launch latency
+        and, in this process, the launch's time on the host. For a call of
+        several launches that includes the host's gaps between them, which
+        the events time eagerly and the other timers leave out
+        (``benchmarking._launches_several_kernels``). The bound takes
+        ``addition`` as the most the events add to one launch: the kernel
+        that the events read fastest takes no negative time. So a member
+        that the events read beyond ``launches * addition + threshold *
+        best`` reads beyond ``threshold`` times ``best`` on the other timer
+        too. ``threshold`` is the search's re-timing threshold
+        (``should_rebenchmark``), and at least 1: beyond it no re-timing
+        that asks ``should_rebenchmark`` would read the member again, and
+        nothing could rank it first, whichever timer read it (a pinned
+        seed or the incumbent is read by the final verification wherever
+        it stands). This is a bound under one assumption, not
+        a measurement: no launch of a member adds more than ``addition``,
+        what the best member's launch adds and its duration together.
+
+        The assumption fails where the host's work for a launch differs by
+        config, as it does for a kernel whose launch the host prepares in
+        a wrapper of the config's own. In one GB300 search of a grouped
+        projection the events read the best member at 24.1 us, which put
+        the bound at 60.3 us, and the config with the shortest kernel at
+        62.3 us: graph replays read that config at 2.4 us and the search's
+        winner at 3.3 us, and the search had left the faster one on its
+        event reading. So the bound decides nothing below one replay batch
+        of kernel time (``benchmarking.SEARCH_REPLAY_BATCH_US``): a member
+        that the events read within a batch is read again whatever the
+        bound says. Under that duration the events do not rank this
+        search's configs, which is why it changes timers
+        (``_settle_on_graph_replays``: host time of tens of microseconds,
+        which a kernel of a few hundred does not hide), so they exclude
+        none either. Reading such a member is not cheap by itself: a pass
+        replays one batch size for all its members, sized by the fastest
+        (``benchmarking._build_batched_replays``), so one sample of a
+        member near a batch of kernel time holds that many launches of it
+        (64 launches of an 850 us kernel are 54 ms). The pass's budget
+        bounds it, which lowers the samples of the pass down to one of
+        each member (``benchmarking._budgeted_batch_samples``). Beyond a
+        batch the bound decides, with its assumption: a member it leaves
+        out read at least a batch between two events, and could rank near
+        the best only if its launches kept the host busy for nearly all of
+        that.
+
+        Before the other timer has read a kernel, ``best`` is at most
+        ``addition``, which gives ``1 + threshold`` times the best event
+        reading: that reaches beyond a batch where the best config reads
+        above 410 us (at the default threshold of 1.5), and for a call of
+        several launches sooner.
+        """
+        threshold = max(1.0, self.settings.get_rebenchmark_threshold())
+        return max(
+            launches * addition + threshold * best, SEARCH_REPLAY_BATCH_US / 1000.0
+        )
 
     def _reading_registries(self) -> list[MutableMapping[Config, PopulationMember]]:
         """The mappings that hold snapshots of members with their readings:
@@ -3981,13 +4529,16 @@ class PopulationBasedSearch(BaseSearch):
         events: Mapping[int, int],
         members: list[PopulationMember],
         visited: MutableSet[Config] | None,
+        kept: Sequence[PopulationMember] = (),
     ) -> None:
-        """Leave no CUDA-event reading in the search's state, after the
-        members ``read`` of the initial population ``members`` were read on
-        the trace (``_read_on_settled_timer``; ``kernels[id(member)]`` is
-        the member that holds a member's kernel, ``events[id(member)]`` the
-        number of event readings a member holds, ``unread`` the members
-        whose kernel the trace read in neither pass).
+        """Leave no CUDA-event reading in the search's state within the
+        trace's reach (``_settled_reach``), after the members ``read``
+        of the initial population ``members`` were read on the trace
+        (``_read_on_settled_timer``; ``kernels[id(member)]`` is the member
+        that holds a member's kernel, ``events[id(member)]`` the number of
+        event readings a member holds, ``unread`` the members whose kernel
+        the trace read in neither pass, ``kept`` the members beyond that
+        reach, which keep their event readings: the last item).
 
         - A member the trace read keeps its trace readings only, so
           whatever ranks it from here on (a comparison, the final
@@ -4020,9 +4571,27 @@ class PopulationBasedSearch(BaseSearch):
           the next config with that code is timed.
         - What the algorithm keeps besides its members goes
           (``_discard_event_readings``).
+        - A member of ``kept`` holds its event readings, its entries and
+          its record as they are: every one of them is a replay batch of
+          kernel time or more and, under the assumption of
+          ``_settled_reach``, beyond the re-timing threshold of the best
+          reading, so above every reading within it (not above every
+          member that was read: ``_read_on_settled_timer``). A reading it
+          takes later is the first of its own on the trace
+          (``timer_readings_from``).
         """
         unread_ids = {id(member) for member in unread}
         traced = [member for member in read if id(member) not in unread_ids]
+        registries = self._reading_registries()
+        for member in kept:
+            member.timer_readings_from = len(member.perfs)
+            # (the mark is the member's, and so is each snapshot's: every
+            # reading taken before the move is an event reading)
+            member.event_readings_kept = len(member.perfs)
+            for registry in registries:
+                entry = registry.get(member.config)
+                if entry is not None:
+                    entry.event_readings_kept = len(entry.perfs)
         for member in traced:
             kernel = kernels[id(member)]
             if kernel is member:
@@ -4033,7 +4602,6 @@ class PopulationBasedSearch(BaseSearch):
                 member.perfs[:] = [kernel.perf]
                 member.timer_readings_from = 1
         members[:] = [member for member in members if id(member) not in unread_ids]
-        registries = self._reading_registries()
         for member in read:
             for registry in registries:
                 registry.pop(member.config, None)
@@ -4053,11 +4621,15 @@ class PopulationBasedSearch(BaseSearch):
             for member in unread:
                 provider.forget_source_reading(member.fn)
         if unread:
+            timer = (
+                "CUDA graph replays"
+                if self.replays_candidates
+                else "The CUDA activity trace"
+            )
             self.log.warning(
-                f"The CUDA activity trace read {len(unread)} of the initial "
-                "configs in neither of two passes: this search reads its "
-                "candidates from the trace, so they leave its initial "
-                f"population (the first: {unread[0].config})"
+                f"{timer} read {len(unread)} of the initial configs in neither "
+                "of two passes: this search reads its candidates there, so "
+                f"they leave its initial population (the first: {unread[0].config})"
             )
         self._discard_event_readings()
 
@@ -4318,14 +4890,64 @@ class PopulationBasedSearch(BaseSearch):
         )[top_k:]:
             del self._benchmarked_members[config]
 
-    def pin_finalist_config(self, config: Config) -> None:
-        """Always include a seed/default config in final verification if benchmarked."""
+    def _reads_by_events_alone(self, member: PopulationMember) -> bool:
+        """Whether ``member`` holds no reading of the timer this search
+        settled on: a member of the initial population beyond that timer's
+        reach, which kept its CUDA-event readings
+        (``PopulationMember.event_readings_kept``) and has taken no reading
+        since. Such a reading holds the launch's time on the host, which
+        the search's timer leaves out, so the two are not readings of one
+        scale.
+
+        The mark is the member's own, and a snapshot of the member carries
+        it: another member with the same config has its own readings and no
+        mark."""
+        held = member.event_readings_kept
+        return held is not None and not any(
+            math.isfinite(perf) for perf in member.perfs[held:]
+        )
+
+    @functools.cached_property
+    def _explicit_finalist_configs(self) -> ConfigSet:
+        """The pinned configs that a backend's cut of the final selection's
+        shortlist leaves alone (``_shortlisted_pinned``): every pin but the
+        ones made for a compiler seed (``pin_finalist_config``)."""
+        return ConfigSet()
+
+    def pin_finalist_config(
+        self, config: Config, *, compiler_seed: bool = False
+    ) -> None:
+        """Always include a seed/default config in final verification if benchmarked.
+
+        ``compiler_seed`` marks a pin made for a config the compiler
+        proposed (a seed of its heuristics, a config of its coverage), which
+        nobody asked for by name. Where a backend cuts the final selection's
+        shortlist by the search's readings
+        (``Backend.final_selection_seed_spread``), a config that only such
+        pins hold loses its place once the search reads it beyond the
+        backend's spread (``_shortlisted_pinned``). Every other pin (a user
+        seed config, a caller's best-available seed, the autotuning
+        reference config, any caller that does not say) holds the config
+        in the shortlist whatever the search read for it."""
         # Snapshot: configs are mutated in place after being added (see
         # _record_best_member_for_config), which would corrupt this set.
         self._pinned_finalist_configs.add(config)
+        if not compiler_seed:
+            self._explicit_finalist_configs.add(config)
 
-    def pin_finalist_configs(self, configs: Sequence[Config]) -> None:
+    def pin_finalist_configs(
+        self, configs: Sequence[Config], *, compiler_seed: bool = False
+    ) -> None:
         for config in configs:
+            self._pin_finalist(config, compiler_seed=compiler_seed)
+
+    def _pin_finalist(self, config: Config, *, compiler_seed: bool) -> None:
+        """``pin_finalist_config``, with the keyword named only for a
+        compiler seed: a subclass that overrides the method as it was before
+        the keyword existed still takes every pin made by name."""
+        if compiler_seed:
+            self.pin_finalist_config(config, compiler_seed=True)
+        else:
             self.pin_finalist_config(config)
 
     def _final_rebenchmark_backend(self) -> Backend | None:
@@ -4410,17 +5032,39 @@ class PopulationBasedSearch(BaseSearch):
             _FINAL_SELECTION_PREFERENCE_TOLERANCE_DEFAULT,
         )
 
-    def _tolerance_from_env(self, name: str, default: float) -> float:
+    @staticmethod
+    def _followed_band(member: PopulationMember) -> float:
+        """The share of ``member``'s reading that
+        ``_FOLLOWED_RELEASE_BAND_TICKS`` ticks of the trace clock make, the
+        reading taken as milliseconds (0 for a reading that is not finite and
+        positive)."""
+        if not math.isfinite(member.perf) or member.perf <= 0:
+            return 0.0
+        return (
+            _FOLLOWED_RELEASE_BAND_TICKS * KERNEL_TRACE_TICK_US / (member.perf * 1000.0)
+        )
+
+    @staticmethod
+    def _env_tolerance(name: str) -> float | None:
+        """The tolerance ``name`` holds (a finite float of at least 0), None
+        when it is unset or invalid."""
         raw = os.getenv(name)
-        if raw is None:
-            return default
         try:
-            tolerance = float(raw)
+            tolerance = float(raw) if raw is not None else math.nan
         except ValueError:
-            self.log.warning(f"Ignoring invalid {name}={raw!r}; using {default}.")
-            return default
-        if not math.isfinite(tolerance) or tolerance < 0:
-            self.log.warning(f"Ignoring invalid {name}={raw!r}; using {default}.")
+            return None
+        return tolerance if math.isfinite(tolerance) and tolerance >= 0 else None
+
+    def _tolerance_env_is_set(self, name: str) -> bool:
+        """Whether ``name`` holds a tolerance _tolerance_from_env() takes,
+        not only whether it is set."""
+        return self._env_tolerance(name) is not None
+
+    def _tolerance_from_env(self, name: str, default: float) -> float:
+        tolerance = self._env_tolerance(name)
+        if tolerance is None:
+            if (raw := os.getenv(name)) is not None:
+                self.log.warning(f"Ignoring invalid {name}={raw!r}; using {default}.")
             return default
         return tolerance
 
@@ -4472,11 +5116,71 @@ class PopulationBasedSearch(BaseSearch):
             )
         return kept
 
+    def _releasing_twins(
+        self,
+        finalists: Sequence[PopulationMember],
+        known: Mapping[Config, PopulationMember],
+    ) -> list[PopulationMember]:
+        """The releasing twin of the fastest finalist (``Backend.releasing_twin``),
+        timed, for a kernel another kernel of its sequence runs right behind
+        (``_followed_in_sequence``), when the search did not time it already.
+
+        The preference band of such a kernel
+        (``_prefer_backend_preference_within_tolerance``) takes a releasing
+        finalist within ``_FOLLOWED_RELEASE_BAND_TICKS`` ticks of the trace
+        clock of the fastest, but only a finalist: a search that ends in a
+        region of non-releasing configs returns one of them, and the kernel
+        behind it launches late.  The twin is compared with the finalists and
+        the search's timed configs in its canonical form (the search fills
+        every field: a knob-on config keeps its placement): a twin that is a
+        finalist already is returned as that finalist (the caller adds only
+        new members, and the screen keeps the twin either way), and one the
+        search timed joins the finalists without being timed again.  In
+        better-benchmark's sum_00305945ce46_fb7c5a2a (a [128, 4096] bf16
+        kernel ahead of a second one, GB300) the search's finalists sat at
+        2.46-2.53 us, none releasing; the graph read 4.16 us with the fastest
+        of them and 3.42-3.44 us with its releasing twin (3.49 with the config
+        an earlier search had chosen).  One more config to compile and time.
+        """
+        from .._compiler.backend_registry import get_backend_class
+
+        live = [member for member in finalists if math.isfinite(member.perf)]
+        if not live:
+            return []
+        fastest = min(live, key=self._finalist_history_perf)
+        twin = get_backend_class(self.settings.backend).releasing_twin(
+            fastest.config, self.config_spec
+        )
+        if twin is None:
+            return []
+        member = self.make_unbenchmarked(self.config_gen.flatten(twin))
+        if member is None:
+            return []
+        for other in finalists:
+            if _config_key(other.config) == _config_key(member.config):
+                return [other] if math.isfinite(other.perf) else []
+        timed = known.get(member.config)
+        if timed is None:
+            self.benchmark_population(
+                [member], desc="Releasing twin", raise_if_no_viable_config=False
+            )
+            timed = member
+        # A twin whose kernel a finalist holds already (a source alias: the
+        # knob changed nothing in its code) would time that kernel twice.
+        if (
+            not timed.perfs
+            or not math.isfinite(timed.perf)
+            or any(other.fn is timed.fn for other in finalists)
+        ):
+            return []
+        return [timed]
+
     def _prefer_backend_preference_within_tolerance(
         self,
         after: PopulationMember,
         live: Sequence[PopulationMember],
         tie: Callable[[PopulationMember], float] = _no_tie,
+        reference: PopulationMember | None = None,
     ) -> PopulationMember:
         """Among the live finalists within the preference tolerance of the
         fastest one, the config the backend ranks first wins
@@ -4520,11 +5224,40 @@ class PopulationBasedSearch(BaseSearch):
         best_rank = preference(after)
         if best_rank == 0:
             return after
+        # The band is measured from ``reference`` (the fastest finalist,
+        # which ``after`` is unless a pinned seed took the tie first,
+        # ``_select_finalist``); a preferred config must rank ahead of after.
+        reference = after if reference is None else reference
         tolerance = self._final_selection_preference_tolerance()
+        followed_band = self._followed_in_sequence and not self._tolerance_env_is_set(
+            _FINAL_SELECTION_PREFERENCE_TOLERANCE_ENV
+        )
+        if followed_band and math.isfinite(reference.perf) and reference.perf > 0:
+            # A kernel that another kernel of its sequence runs right behind
+            # pays for a release it lacks in its successor's launch, which
+            # its own timing cannot see: alone, the releasing twin of a
+            # config reads one tick of the trace clock (32 ns) slower, so
+            # the 0.5% band misses it on every kernel under 6.4 us, while
+            # the successor launches 0.3-2 us earlier behind it.  In
+            # better-benchmark's sum_8a2f10cdd825_c5bb71a2 (a where with a
+            # store and a sum over r, then the sum of its partials, GB300)
+            # the graph read 13.13 us with the first kernel releasing
+            # (13.31 us of kernels) and 14.34-14.57 us without it (12.59-
+            # 12.67 us of kernels).  Within _FOLLOWED_RELEASE_BAND_TICKS
+            # ticks of the trace clock, the preference decides, over the
+            # backend's whole ranking: on CuTe the release, its spread pad and
+            # the store policy, each a cost or saving that only the kernels
+            # around this one see.
+            # An explicit HELION_AUTOTUNE_FINAL_SELECTION_PREFERENCE_TOLERANCE
+            # stands as given; an invalid one is ignored, as
+            # _tolerance_from_env() logs.
+            tolerance = max(tolerance, self._followed_band(reference))
+        # A tolerance of 0 leaves the band to the exact ties of the reference,
+        # the reference itself included where a pinned seed took the tie.
         band = [
             member
             for member in live
-            if member is not after and member.perf <= after.perf * (1.0 + tolerance)
+            if member is not after and member.perf <= reference.perf * (1.0 + tolerance)
         ]
         preferred = [member for member in band if preference(member) < best_rank]
         if not preferred:
@@ -4534,7 +5267,7 @@ class PopulationBasedSearch(BaseSearch):
             "Final selection preferred a config the backend ranks ahead within "
             f"{tolerance:.2%} of the fastest finalist: "
             f"{self.format_performance(chosen.perf)} vs "
-            f"{self.format_performance(after.perf)}"
+            f"{self.format_performance(reference.perf)}"
         )
         return chosen
 
@@ -4613,7 +5346,13 @@ class PopulationBasedSearch(BaseSearch):
         ]
         if behind and self._collapses_source_aliases():
             if any(member.config in self._pinned_finalist_configs for member in behind):
-                self.pin_finalist_config(best.config)
+                self._pin_finalist(
+                    best.config,
+                    compiler_seed=not any(
+                        member.config in self._explicit_finalist_configs
+                        for member in behind
+                    ),
+                )
             candidates = [member for member in candidates if member.fn is not best.fn]
             candidates.append(best)
         candidates = self._one_member_per_kernel(candidates)
@@ -4661,6 +5400,18 @@ class PopulationBasedSearch(BaseSearch):
             if member.config not in pinned_configs
         ]
         ranked = sorted(remaining, key=self._finalist_history_perf)
+        # (the search's best reading, of a pinned config or not)
+        best_reading = min(
+            (self._finalist_history_perf(member) for member in by_config.values()),
+            default=inf,
+        )
+        # The compiler seeds that a backend's cut takes out of the pinned
+        # places (none on a backend without one). One of them can still be
+        # shortlisted below, as the incumbent or for its family.
+        seeds = 0
+        cut_seeds: list[PopulationMember] = []
+        if use_final_selection:
+            pinned, cut_seeds, seeds = self._shortlisted_pinned(pinned, best_reading)
         finalists = [*pinned, *ranked[:top_k]]
         # The incumbent defends its title even when later phases re-timed it
         # above the shortlist's search numbers.
@@ -4672,44 +5423,100 @@ class PopulationBasedSearch(BaseSearch):
             # readings rank below the cut still gets its screen window (and
             # its rounds when it survives the screen), see
             # ``FinalSelectionConfig.family_finalists``. The incumbent's
-            # family is represented already.
+            # family is represented already. A seed the backend's cut left
+            # out stands for its family like any config below the cut.
             assert self.final_selection is not None
+            below_cut = [member for member in ranked[top_k:] if member is not incumbent]
+            if cut_seeds:
+                below_cut = sorted(
+                    [
+                        *below_cut,
+                        *(member for member in cut_seeds if member is not incumbent),
+                    ],
+                    key=self._finalist_history_perf,
+                )
             finalists.extend(
                 self._family_representatives(
                     "shortlist",
                     [member.config for member in finalists],
                     [
                         (member, member.config, self._finalist_history_perf(member))
-                        for member in ranked[top_k:]
-                        if member is not incumbent
+                        for member in below_cut
                     ],
-                    best=min(
-                        (
-                            self._finalist_history_perf(member)
-                            for member in by_config.values()
-                        ),
-                        default=inf,
-                    ),
+                    best=best_reading,
                     policy=self.final_selection,
                 )
             )
-        if len(finalists) < 2:
+        # The search's own pick, before a releasing twin joins.
+        before = min(finalists, key=performance, default=None)
+        twins = (
+            self._releasing_twins(finalists, by_config)
+            if self._followed_in_sequence
+            else []
+        )
+        finalists.extend(
+            twin for twin in twins if not any(twin is other for other in finalists)
+        )
+        if len(finalists) < 2 or before is None:
             live_finalists = [
                 member for member in finalists if math.isfinite(member.perf)
             ]
             return min(live_finalists, key=performance, default=fallback)
 
-        before = min(finalists, key=performance)
         if use_final_selection:
             self._warn_ignored_final_rebenchmark_envs()
             plan = self._final_selection_plan(len(finalists))
             if plan is None:
                 return fallback
+            seed_spread = self._final_selection_seed_spread()
+            # (the seeds the cut took out that no other rule put back)
+            shortlisted = {id(member) for member in finalists}
+            left_out = sum(id(member) not in shortlisted for member in cut_seeds)
+            if left_out:
+                assert seed_spread is not None
+                self.log(
+                    f"Final selection shortlist: {left_out} of {seeds} pinned "
+                    f"compiler seeds read beyond {seed_spread:g}x of the search's "
+                    f"best reading ({self.format_performance(best_reading)}) and "
+                    "are left out."
+                )
+            # (the cut compares readings of the search's timer only:
+            # ``_shortlisted_pinned``)
+            by_events = sum(
+                member.config not in self._explicit_finalist_configs
+                and self._reads_by_events_alone(member)
+                for member in pinned
+            )
+            if seed_spread is not None and by_events:
+                if plan.screens(len(finalists)):
+                    reader = "the screen reads them"
+                elif plan.screen_rep_ms > 0:
+                    reader = (
+                        "a shortlist this short is not screened, and the "
+                        "rounds read them"
+                    )
+                else:
+                    reader = (
+                        "this selection runs without a screen, and the rounds "
+                        "read the ones their ranking takes"
+                    )
+                self.log(
+                    f"Final selection shortlist: {by_events} of {seeds} pinned "
+                    "compiler seeds kept a CUDA-event reading (the search's "
+                    "timer did not read the config again) and stay shortlisted "
+                    f"whatever it says: {reader}."
+                )
             after = self._run_final_selection(
                 finalists,
                 pinned_configs,
                 before if incumbent is None else incumbent,
                 plan,
+                twins=twins,
+                # (how the shortlist the table reports was cut; the table is
+                # written also where no finalist is left to return)
+                seed_cut=None
+                if seed_spread is None
+                else {"seed_spread": seed_spread, "seeds_cut": left_out},
             )
         else:
             # Finalists have already survived the normal benchmark path. Time
@@ -4722,7 +5529,7 @@ class PopulationBasedSearch(BaseSearch):
             use_isolated = self._final_rebenchmark_use_isolated()
             finalists = self._within_final_rebenchmark_spread(
                 finalists,
-                [*pinned, *([incumbent] if incumbent is not None else [])],
+                [*pinned, *([incumbent] if incumbent is not None else []), *twins],
             )
             if len(finalists) < 2:
                 live_finalists = [
@@ -4743,13 +5550,7 @@ class PopulationBasedSearch(BaseSearch):
             ]
             if not live_finalists:
                 raise exc.NoConfigFound
-            after = self._prefer_pinned_within_tolerance(
-                self._prefer_backend_preference_within_tolerance(
-                    min(live_finalists, key=performance), live_finalists
-                ),
-                live_finalists,
-                pinned_configs,
-            )
+            after = self._select_finalist(live_finalists, pinned_configs)
         if _config_key(after.config) != _config_key(before.config):
             self.log(
                 "Final verification selected a different config: "
@@ -4757,6 +5558,82 @@ class PopulationBasedSearch(BaseSearch):
                 f"{self.format_performance(after.perf)}"
             )
         return after
+
+    def _final_selection_seed_spread(self) -> float | None:
+        """The factor of the search's best reading beyond which the final
+        selection takes a pinned compiler seed out of its shortlist
+        (``Backend.final_selection_seed_spread``); None, which shortlists
+        every pinned seed, on a backend that names none and for a search
+        built without a config spec."""
+        backend = self._final_rebenchmark_backend()
+        return None if backend is None else backend.final_selection_seed_spread()
+
+    def _shortlisted_pinned(
+        self, pinned: list[PopulationMember], best: float
+    ) -> tuple[list[PopulationMember], list[PopulationMember], int]:
+        """The pinned configs that keep their place in the final selection's
+        shortlist, in their order; the compiler seeds that lose it, best
+        first; and how many of the pinned configs are compiler seeds.
+
+        A pinned config is shortlisted whatever the search read for it, and
+        every shortlisted config costs a screen window when the selection
+        screens. Where the backend names a spread
+        (``Backend.final_selection_seed_spread``), a compiler seed whose
+        reading (the one the shortlist is ranked by) is beyond that factor
+        of ``best``, the search's best reading, loses the place: the search
+        timed it, and a config that much behind does not win the steady
+        windows. The best ``_FINAL_SELECTION_SEED_FLOOR`` seeds (by that
+        same reading, an event reading where a seed holds no other) keep
+        theirs whatever they read, so the rounds always have a best pinned
+        seed, and so does every config that another pin holds
+        (``pin_finalist_config``). So does the seed that stands for a
+        defending default's kernel (``_stands_for_defending_default``):
+        that code runs the rounds whatever the search read for it, which it
+        can only as a finalist. A seed that lost its place can still be
+        shortlisted as the search's incumbent or for its family
+        (``final_rebenchmark_best``).
+
+        The cut compares readings of one timer. In a search that moved to
+        the trace or to graph replays, a seed of the initial population
+        beyond that timer's reach still holds its CUDA-event reading
+        (``_reads_by_events_alone``), which is the kernel's time plus the
+        launch's time on the host: beside a best reading that leaves the
+        host out it says nothing of the kernel, so such a seed keeps its
+        place, and the selection reads it beside the other finalists, with
+        the timer of its own windows (the search's, unless the selection
+        names a regime of its own, ``HELION_AUTOTUNE_FINAL_L2_FLUSH``): in
+        its screen window where the shortlist is screened, and in the
+        rounds where the shortlist is too short for a screen
+        (``_run_final_selection``, whose rule covers every ranked finalist
+        on such a reading, pinned or not). Where a budget shed the screen,
+        the ranking decides, and such a seed can stay unread. (Such a seed
+        read a replay batch of kernel time or more between two events,
+        ``_settled_reach``.)
+        """
+        spread = self._final_selection_seed_spread()
+        if spread is None or not math.isfinite(best):
+            return pinned, [], 0
+        seeds = sorted(
+            (
+                member
+                for member in pinned
+                if member.config not in self._explicit_finalist_configs
+            ),
+            key=self._finalist_history_perf,
+        )
+        cut = [
+            member
+            for member in seeds[_FINAL_SELECTION_SEED_FLOOR:]
+            if self._finalist_history_perf(member) > best * spread
+            and not self._reads_by_events_alone(member)
+            and not self._stands_for_defending_default(member)
+        ]
+        cut_ids = {id(member) for member in cut}
+        return (
+            [member for member in pinned if id(member) not in cut_ids],
+            cut,
+            len(seeds),
+        )
 
     def _family_representatives(
         self,
@@ -4811,6 +5688,42 @@ class PopulationBasedSearch(BaseSearch):
             )
         return admitted
 
+    def _select_finalist(
+        self,
+        live: Sequence[PopulationMember],
+        pinned_configs: MutableSet[Config],
+        tie: Callable[[PopulationMember], float] = _no_tie,
+    ) -> PopulationMember:
+        """The fastest of ``live`` by ``(perf, tie)`` after the two tie rules,
+        the backend's preference
+        (``_prefer_backend_preference_within_tolerance``) and the pinned
+        seed's (``_prefer_pinned_within_tolerance``), ``tie`` applied to each
+        step (a pinned seed would otherwise win a tie of medians whatever its
+        rounds read).  A followed kernel takes the pinned seed's first and
+        the preference last, its band still measured from the fastest, so a
+        pinned seed that is the fastest finalist cannot undo the release of
+        its twin (``_releasing_twins``); every other kernel keeps the
+        preference first.  (Under a warm ranking regime, set by environment,
+        the cold tiebreak column, ``_break_tie_by_second_column``, can still
+        pick the seed back: the twin's cold reading cannot see its
+        successor's gain either.)"""
+        fastest = min(live, key=lambda member: (member.perf, tie(member)))
+        if self._followed_in_sequence:
+            return self._prefer_backend_preference_within_tolerance(
+                self._prefer_pinned_within_tolerance(
+                    fastest, live, pinned_configs, tie=tie
+                ),
+                live,
+                tie=tie,
+                reference=fastest,
+            )
+        return self._prefer_pinned_within_tolerance(
+            self._prefer_backend_preference_within_tolerance(fastest, live, tie=tie),
+            live,
+            pinned_configs,
+            tie=tie,
+        )
+
     def _prefer_pinned_within_tolerance(
         self,
         after: PopulationMember,
@@ -4843,6 +5756,17 @@ class PopulationBasedSearch(BaseSearch):
     def _steady_bench(self) -> Callable[..., float | tuple[float, ...]]:
         """The backend's steady-window timer, or the generic ``do_bench``."""
         return self.config_spec.backend.get_do_bench() or do_bench
+
+    def _replay_timer_kwargs(self, timer: object) -> ReplayTimerArgs:
+        """What an in-process ``timer`` takes to read from the graph replays
+        this search settled on (``replays_candidates``); nothing otherwise
+        (``LocalBenchmarkProvider.replay_timer_kwargs``)."""
+        provider = self.benchmark_provider
+        if not self.replays_candidates or not isinstance(
+            provider, LocalBenchmarkProvider
+        ):
+            return {}
+        return provider.replay_timer_kwargs(timer)
 
     def _private_benchmark_args(self, count: int) -> _PrivateBenchmarkArgs:
         """Private clones of the kernel arguments for ``count`` candidates.
@@ -5005,6 +5929,7 @@ class PopulationBasedSearch(BaseSearch):
             process_group_name=self.kernel.env.process_group_name,
             log=self.log,
             l2_flush_mode=l2_flush_mode,
+            timer_kwargs=self._replay_timer_kwargs(self._steady_bench()),
         )
 
     @_retry_without_private_copies
@@ -5014,12 +5939,16 @@ class PopulationBasedSearch(BaseSearch):
         pinned_configs: MutableSet[Config],
         incumbent: PopulationMember,
         policy: FinalSelectionConfig,
+        twins: Sequence[PopulationMember] = (),
+        *,
+        seed_cut: Mapping[str, object] | None = None,
     ) -> PopulationMember:
         """Pick the returned config with interleaved harness-grade windows.
 
         The shortlist is screened once in the sustained clock regime (when it
         is long enough to be worth it), the best ``top_k`` survivors plus the
-        best pinned seed and the ``incumbent`` then run ``rounds`` rounds of
+        best pinned seed, the ``incumbent`` and the releasing ``twins``
+        (``_releasing_twins``) then run ``rounds`` rounds of
         steady windows whose order alternates every round, and the median
         across rounds decides (see ``FinalSelectionConfig``). The kernel of
         a promoted default runs the rounds too, where the backend asks and
@@ -5030,9 +5959,16 @@ class PopulationBasedSearch(BaseSearch):
         under an explicit target regime) run ``policy.tiebreak_rounds`` more
         rounds in it, and that column breaks the tie (selects outright under
         the explicit target, whose medians then become the finalists' perf).
+        In a rotating-bank ``off`` selection with no second L2 regime,
+        finalists tied within ``policy.tie_tolerance`` at sustained clocks
+        whose settled search readings diverge by more than
+        ``policy.tie_tolerance`` instead run ``policy.tiebreak_rounds``
+        alternating rested burst rounds to break the tie without altering the
+        recorded sustained perf.
         Every decision that depends on a reading is taken by rank 0 and
         broadcast, so distributed ranks time the same finalist in every
-        window.
+        window. ``seed_cut`` is what the caller records of a backend's cut
+        of the shortlist: it goes into the phase's record with the table.
         """
         start = time.perf_counter()
         count = len(finalists)
@@ -5040,6 +5976,13 @@ class PopulationBasedSearch(BaseSearch):
         # source aliases that the screen drops. Keep the original readings.
         search_perfs = [
             member.perfs[0] if member.perfs else None for member in finalists
+        ]
+        # Latest settled search reading (``member.perf``, not the low-water
+        # ``_finalist_history_perf``): bank-cycle re-timing updates ``perf`` to
+        # the median of its search windows, so an optimistic first sample that
+        # later settled higher still reflects its settled search latency.
+        settled_search_perfs = [
+            member.perf if math.isfinite(member.perf) else inf for member in finalists
         ]
         screen: list[float | None] = [None] * count
         screen_attempted = [False] * count
@@ -5056,6 +5999,7 @@ class PopulationBasedSearch(BaseSearch):
         second: list[list[float]] = [[] for _ in range(count)]
         second_failures: list[Literal["error", "timeout"] | None] = [None] * count
         second_regime: str | None = None
+        burst_tiebreak = False
         select_by_second = False
         group: list[int] = []
         family_survivors: list[int] = []
@@ -5150,6 +6094,10 @@ class PopulationBasedSearch(BaseSearch):
             samples: list[list[float]],
             failed: list[Literal["error", "timeout"] | None],
             regime: str | None,
+            *,
+            warmup_ms: int = policy.warmup_ms,
+            rep_ms: int = policy.rep_ms,
+            idle_s: float = 0.0,
         ) -> None:
             for round_index in range(rounds):
                 # A finalist that failed, timed out or missed a reading in
@@ -5169,9 +6117,9 @@ class PopulationBasedSearch(BaseSearch):
                 for index in order:
                     if index in disqualified:
                         continue
-                    reading = take(
-                        index, policy.warmup_ms, policy.rep_ms, regime, failed
-                    )
+                    if idle_s > 0.0:
+                        time.sleep(idle_s)
+                    reading = take(index, warmup_ms, rep_ms, regime, failed)
                     if reading is not None:
                         samples[index].append(reading)
 
@@ -5232,8 +6180,20 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 # All ranks report the evidence that rank 0 used for the cut,
                 # even if another rank saw a different reading or failure.
-                search_perfs, screen, screen_failures, rank_perfs = sync_object(
-                    (search_perfs, screen, screen_failures, rank_perfs),
+                (
+                    search_perfs,
+                    settled_search_perfs,
+                    screen,
+                    screen_failures,
+                    rank_perfs,
+                ) = sync_object(
+                    (
+                        search_perfs,
+                        settled_search_perfs,
+                        screen,
+                        screen_failures,
+                        rank_perfs,
+                    ),
                     process_group_name=process_group_name,
                 )
                 # Failed warmups were not screened, so these observations are
@@ -5287,6 +6247,32 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 if defender is not None and defender not in survivors:
                     survivors.append(defender)
+                # So does a releasing twin (``_releasing_twins``): it is there
+                # for the preference band, which reads it in the rounds.
+                for twin in twins:
+                    twin_index = finalists.index(twin)
+                    if twin_index in alive and twin_index not in survivors:
+                        survivors.append(twin_index)
+                # A ranked finalist still on its CUDA-event readings
+                # (``_reads_by_events_alone``: any of them, a pinned compiler
+                # seed or a config the search's ranking shortlisted, on a
+                # backend that cuts its seeds or not) has no reading this
+                # ranking can use: where the shortlist is too short to
+                # screen, it is ranked by a reading that holds the launch's
+                # host time, and the rounds are the only windows left to
+                # read it beside the other finalists, with the selection's
+                # timer. Such a shortlist is ``top_k + 1`` configs at the
+                # most, so the rounds take at most one config more than the
+                # ranking gave them. Where a budget shed the screen
+                # (``screen_rep_ms`` 0) the plan's finalists are all the
+                # budget has, and the ranking stands.
+                if not screened and policy.screen_rep_ms > 0:
+                    survivors.extend(
+                        index
+                        for index in ranked
+                        if index not in survivors
+                        and self._reads_by_events_alone(finalists[index])
+                    )
                 # The family quota: the best-ranked config of a body the cut
                 # dropped runs the rounds too (the screen is one window, the
                 # rounds a median of four at the sustained clock). The seed,
@@ -5311,20 +6297,23 @@ class PopulationBasedSearch(BaseSearch):
                 )
                 run_rounds(survivors, policy.rounds, readings, failures, None)
 
+                def eligible_medians() -> dict[int, float]:
+                    round_quarantined = quarantine_targets(failures)
+                    return {
+                        index: median
+                        for index, median in complete_medians(
+                            readings, failures, policy.rounds
+                        ).items()
+                        if id(finalists[index]) not in round_quarantined
+                    }
+
                 if policy.tiebreak_rounds > 0:
                     second_regime = self._final_selection_second_regime(regime_label)
                 if second_regime is not None:
                     select_by_second = final_selection_target_regime() != "auto"
-                    round_quarantined = quarantine_targets(failures)
                     group = sync_object(
                         self._final_selection_second_group(
-                            {
-                                index: median
-                                for index, median in complete_medians(
-                                    readings, failures, policy.rounds
-                                ).items()
-                                if id(finalists[index]) not in round_quarantined
-                            },
+                            eligible_medians(),
                             policy,
                             select_by_second=select_by_second,
                         ),
@@ -5337,6 +6326,35 @@ class PopulationBasedSearch(BaseSearch):
                         second_failures,
                         second_regime,
                     )
+                elif self._final_selection_burst_tiebreak_eligible(
+                    regime_label, second_regime, policy
+                ):
+                    tied = self._final_selection_second_group(
+                        eligible_medians(),
+                        policy,
+                        select_by_second=False,
+                    )
+                    group = sync_object(
+                        tied
+                        if self._burst_tiebreak_warranted(
+                            tied, settled_search_perfs, policy
+                        )
+                        else [],
+                        process_group_name=process_group_name,
+                    )
+                    if len(group) > 1:
+                        burst_tiebreak = True
+                        second_regime = "burst"
+                        run_rounds(
+                            group,
+                            policy.tiebreak_rounds,
+                            second,
+                            second_failures,
+                            None,
+                            warmup_ms=_BURST_TIEBREAK_WARMUP_MS,
+                            rep_ms=min(policy.rep_ms, _BURST_TIEBREAK_REP_MS),
+                            idle_s=_BURST_TIEBREAK_IDLE_S,
+                        )
         except BenchmarkWorkerUnkillable as error:
             self._record_unkillable(finalists, error)
             # Worker benchmarks are local: the provider disables them when
@@ -5423,6 +6441,7 @@ class PopulationBasedSearch(BaseSearch):
                 second_results=second_results,
                 second_group=group,
                 second_regime=second_regime,
+                burst_tiebreak=burst_tiebreak,
                 select_by_second=select_by_second,
                 selected_by=selected_by if selected is not None else None,
                 family_indices=family_survivors,
@@ -5434,6 +6453,7 @@ class PopulationBasedSearch(BaseSearch):
                 rank_perfs=rank_perfs,
                 screen_failures=screen_failures,
                 warmup_status=warmup_status,
+                seed_cut=seed_cut,
             )
 
         live = [
@@ -5504,26 +6524,9 @@ class PopulationBasedSearch(BaseSearch):
             }
             return lambda member: means.get(id(member), 0.0)
 
-        def pick(
-            live: Sequence[PopulationMember],
-            tie: Callable[[PopulationMember], float],
-        ) -> PopulationMember:
-            """The fastest of ``live`` by ``(perf, tie)``, then the backend's
-            preference among equal ranks and the pinned preference. The
-            tie-break applies to each step: a pinned seed would otherwise
-            win a tie of medians whatever its rounds read."""
-            return self._prefer_pinned_within_tolerance(
-                self._prefer_backend_preference_within_tolerance(
-                    min(live, key=lambda member: (member.perf, tie(member))),
-                    live,
-                    tie=tie,
-                ),
-                live,
-                pinned_configs,
-                tie=tie,
-            )
-
-        after = pick(live, round_mean(reported_readings))
+        after = self._select_finalist(
+            live, pinned_configs, round_mean(reported_readings)
+        )
 
         # Group eligibility was proved before timing. Keep that invariant
         # explicit when consuming its authoritative second-regime results.
@@ -5553,7 +6556,9 @@ class PopulationBasedSearch(BaseSearch):
                 live_second = [member for member in timed if math.isfinite(member.perf)]
                 if live_second:
                     # the same pick, with that column's rounds as tie-break
-                    after = pick(live_second, round_mean(reported_second))
+                    after = self._select_finalist(
+                        live_second, pinned_configs, round_mean(reported_second)
+                    )
                     selected_by = second_regime
             if selected_by != second_regime:
                 self.log.warning(
@@ -5590,6 +6595,32 @@ class PopulationBasedSearch(BaseSearch):
             if median <= best * (1.0 + policy.tie_tolerance)
         ]
         return tied if len(tied) > 1 else []
+
+    @staticmethod
+    def _burst_tiebreak_warranted(
+        tied: Sequence[int],
+        settled_search_perfs: Sequence[float],
+        policy: FinalSelectionConfig,
+    ) -> bool:
+        """Whether finalists tied in sustained bank-cycle windows diverge enough
+        in their settled search readings (``member.perf``) to warrant rested
+        burst tie-break rounds.
+
+        Requires at least two tied finalists with finite positive settled
+        search readings whose spread exceeds ``policy.tie_tolerance``; when
+        search timings already agree (or the sustained winner stands alone), no
+        burst rounds run.
+        """
+        if len(tied) < 2:
+            return False
+        readings = [
+            reading
+            for index in tied
+            if math.isfinite(reading := settled_search_perfs[index]) and reading > 0
+        ]
+        if len(readings) < 2:
+            return False
+        return max(readings) > min(readings) * (1.0 + policy.tie_tolerance)
 
     def _break_tie_by_second_column(
         self,
@@ -5657,10 +6688,12 @@ class PopulationBasedSearch(BaseSearch):
         second_results: Sequence[IsolatedBenchmarkTiming] | None = None,
         second_group: Sequence[int] = (),
         second_regime: str | None = None,
+        burst_tiebreak: bool = False,
         select_by_second: bool = False,
         selected_by: str | None = None,
         family_indices: Sequence[int] = (),
         defender: int | None = None,
+        seed_cut: Mapping[str, object] | None = None,
     ) -> None:
         """Log the final selection's table and record its rows in the
         search's metrics.
@@ -5809,40 +6842,43 @@ class PopulationBasedSearch(BaseSearch):
                 f"screen={screen_text} search={search_text}{family_text}"
                 f"{quarantine_text} {config_id}"
             )
+        second_window_desc = (
+            "rested burst windows" if burst_tiebreak else f"L2 {second_regime} windows"
+        )
         if second_regime is None:
             second_clause = ""
         elif select_by_second and selected_by == second_regime:
             second_clause = (
-                f" by {policy.tiebreak_rounds} rounds of L2 {second_regime} windows"
+                f" by {policy.tiebreak_rounds} rounds of {second_window_desc}"
             )
         elif select_by_second:
             second_clause = (
                 f" by the L2 {regime_label} column (no eligible complete reading in "
-                f"{policy.tiebreak_rounds} rounds of L2 {second_regime} windows)"
+                f"{policy.tiebreak_rounds} rounds of {second_window_desc})"
             )
         elif len(second_eligible) > 1 and any(
             finalists[index] is selected for index in second_eligible
         ):
             second_clause = (
                 f", the tie within {policy.tie_tolerance:.1%} broken by "
-                f"{policy.tiebreak_rounds} rounds of L2 {second_regime} windows"
+                f"{policy.tiebreak_rounds} rounds of {second_window_desc}"
             )
         elif second_eligible:
             second_clause = (
                 f", the tie within {policy.tie_tolerance:.1%} unresolved: no "
                 f"eligible complete comparison in {policy.tiebreak_rounds} rounds "
-                f"of L2 {second_regime} windows"
+                f"of {second_window_desc}"
             )
         elif second_timed:
             second_clause = (
                 f", the tie within {policy.tie_tolerance:.1%} unresolved: no "
-                f"complete reading in {policy.tiebreak_rounds} rounds of L2 "
-                f"{second_regime} windows"
+                f"complete reading in {policy.tiebreak_rounds} rounds of "
+                f"{second_window_desc}"
             )
         else:
             second_clause = (
-                f", no tie within {policy.tie_tolerance:.1%} for L2 "
-                f"{second_regime} windows to break"
+                f", no tie within {policy.tie_tolerance:.1%} for "
+                f"{second_window_desc} to break"
             )
         selected_text = (
             self.format_performance(selected.perf)
@@ -5871,7 +6907,8 @@ class PopulationBasedSearch(BaseSearch):
                 else {"prelude_steps": len(self._benchmark_prelude.steps)}
             ),
             "l2_flush_mode": regime_label,
-            "second_l2_flush_mode": second_regime,
+            "second_l2_flush_mode": None if burst_tiebreak else second_regime,
+            "burst_tiebreak": burst_tiebreak,
             "target_regime": final_selection_target_regime(),
             "selected_by": selected_by,
             "shortlisted": len(finalists),
@@ -5882,6 +6919,7 @@ class PopulationBasedSearch(BaseSearch):
             else None,
             "shortlist_rows": shortlist_rows,
             "rows": rows,
+            **({} if seed_cut is None else seed_cut),
         }
 
     def compare(self, a: PopulationMember, b: PopulationMember) -> int:
@@ -5951,7 +6989,7 @@ class PopulationBasedSearch(BaseSearch):
             allow_single: Re-time a single member too. A re-timing compares
                 members, so one member alone needs none (the default); a
                 pass that moves the readings to another timer
-                (``_read_on_settled_timer``) reads every member.
+                (``_read_on_settled_timer``) reads every member it names.
         """
         if len(members) < (1 if allow_single else 2):
             return
@@ -6135,8 +7173,18 @@ class PopulationBasedSearch(BaseSearch):
                     # and the capped repeat count can take minutes of wall
                     # clock. Keep the whole pass near the sequential-window
                     # budget it replaced (target_ms per candidate).
+                    max_total_ms = target_ms * len(members)
+                    replay_kwargs = self._replay_timer_kwargs(interleaved_benchmark)
+                    left = self._autotune_budget_left_seconds()
+                    if replay_kwargs and left is not None:
+                        # A pass of replays in this process cannot ask the
+                        # budget between two kernels, as the worker's
+                        # timings do (``isolated_timings_within_budget``):
+                        # it has what is left of the budget as its time,
+                        # within which it still reads every kernel once.
+                        max_total_ms = min(max_total_ms, left * 1000.0)
                     interleaved_kwargs: dict[str, object] = {
-                        "max_total_ms": target_ms * len(members)
+                        "max_total_ms": max_total_ms
                     }
                     if interleaved_benchmark is interleaved_bench:
                         # the batched graph timer agrees its batch over the
@@ -6144,6 +7192,8 @@ class PopulationBasedSearch(BaseSearch):
                         interleaved_kwargs["process_group_name"] = (
                             self.kernel.env.process_group_name
                         )
+                    # (a search that settled on graph replays re-times there)
+                    interleaved_kwargs.update(replay_kwargs)
                     benchmark_function = functools.partial(
                         interleaved_benchmark, **interleaved_kwargs
                     )
@@ -6173,6 +7223,7 @@ class PopulationBasedSearch(BaseSearch):
                         rep=rep_ms,
                         return_mode="median",
                         process_group_name=self.kernel.env.process_group_name,
+                        **self._replay_timer_kwargs(steady_bench),
                     )
                     if isinstance(timing, tuple):
                         timing = timing[0]
@@ -6186,6 +7237,23 @@ class PopulationBasedSearch(BaseSearch):
                 new_timings,
                 desc=desc,
             )
+        if self.replays_candidates:
+            # Both timers return ``inf`` for a call that a batched graph
+            # replay did not read (``interleaved_bench`` under
+            # ``replay_batch_us``, ``do_bench`` under ``replay_batch_only``:
+            # ``_replay_timer_kwargs``): a launch that cannot be captured, a
+            # batch that cannot, samples of which the flushes left nothing.
+            # That is no reading (``None``, as a window the trace cannot
+            # read is in the worker): the member keeps the reading it has,
+            # and a population that moves to the replays reads it again or
+            # leaves it behind (``_read_on_settled_timer``). A kernel that
+            # fails raises.
+            new_timings = [
+                None
+                if isinstance(timing, float) and not math.isfinite(timing)
+                else timing
+                for timing in new_timings
+            ]
         resolved_timings, failure_statuses = self._resolve_isolated_rebenchmark_results(
             members, new_timings
         )
@@ -7085,6 +8153,7 @@ class PopulationBasedSearch(BaseSearch):
             status=current.status,
             compile_time=current.compile_time,
             timer_readings_from=current.timer_readings_from,
+            event_readings_kept=current.event_readings_kept,
         )
         self._selected_member = current
         self.log(f"Finishing phase complete: final config={current.config}")

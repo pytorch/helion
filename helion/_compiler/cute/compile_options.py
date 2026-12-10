@@ -50,24 +50,40 @@ CONFIG_COMPILE_OPTION_KEYS = tuple(option.key for option in _CONFIG_COMPILE_OPTI
 
 
 def config_compile_options(config: Config, *, ptxas_options: Sequence[str] = ()) -> str:
-    """The options of ``config``, behind the one the kernel's settings choose:
+    """The options of ``config``, behind the ones the kernel's settings choose:
     under ``Settings.cute_exact_division`` ``/`` is the IEEE division, where
-    the launcher's default is Triton's ``div.full.f32``."""
+    the launcher's default is Triton's ``div.full.f32``, under
+    ``Settings.fp_contraction=False`` libNVVM contracts no multiply and add
+    into an FMA (``-fma=0``), and ``Settings.cute_ptxas_opt_level`` is
+    ptxas's ``-O`` level, ``--ptxas-options='-O2'`` where ptxas would
+    assemble at its own -O3."""
     # Both modules import the backends, which import this one.
     from ...runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
+    from ...runtime.cute.compile_cache import NO_FP_CONTRACTION_COMPILE_OPTION
     from ..compile_environment import CompileEnvironment
 
+    settings = CompileEnvironment.current().settings
     values = [
         (option, option.format_value(config.get(option.key)))
         for option in _CONFIG_COMPILE_OPTIONS
     ]
+    level = settings.cute_ptxas_opt_level
     ptxas = [
+        *([f"-O{level}"] if level is not None else []),
+        # Without contraction, libNVVM (-fma=0) writes every multiply and add
+        # rounded (mul.rn.f32, add.rn.f32), which ptxas never contracts;
+        # --fmad=false also keeps ptxas from contracting the unrounded ones
+        # inline assembly can write (mul.f32x2), as Triton's
+        # enable_fp_fusion=False does.
+        *(["--fmad=false"] if not settings.fp_contraction else []),
         *ptxas_options,
         *(value for option, value in values if option.ptxas and value),
     ]
     options = []
-    if CompileEnvironment.current().settings.cute_exact_division:
+    if settings.cute_exact_division:
         options.append(IEEE_DIVISION_COMPILE_OPTION)
+    if not settings.fp_contraction:
+        options.append(NO_FP_CONTRACTION_COMPILE_OPTION)
     for option, value in values:
         if option.ptxas:
             if ptxas:

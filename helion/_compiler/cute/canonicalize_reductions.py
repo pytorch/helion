@@ -78,8 +78,12 @@ def _independent_combines(
     return combines
 
 
-def canonicalize_reductions(ir: DeviceIR) -> None:
-    """Let builtin hl.reduce use the same masks, carries and layouts as aten."""
+def canonicalize_reductions(ir: DeviceIR) -> dict[torch.fx.Node, torch.fx.Node]:
+    """Let builtin hl.reduce use the same masks, carries and layouts as aten.
+
+    Returns each replaced result (the ``hl.reduce``, or its ``getitem`` of a
+    tuple) with the aten reduction that replaces it."""
+    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     for info in ir.graphs:
         graph = info.graph
         for node in list(graph.nodes):
@@ -143,9 +147,12 @@ def canonicalize_reductions(ir: DeviceIR) -> None:
                     replacements[index] = replacement
             if is_tuple:
                 for user in users:
+                    replaced[user] = replacements[user.args[1]]
                     user.replace_all_uses_with(replacements[user.args[1]])
                     graph.erase_node(user)
             else:
+                replaced[node] = replacements[0]
                 node.replace_all_uses_with(replacements[0])
             graph.erase_node(node)
         graph.lint()
+    return replaced

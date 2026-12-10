@@ -1,0 +1,547 @@
+"""Tests for ``hoist_vector_broadcast_loads`` (straddling broadcast hoist)."""
+
+from __future__ import annotations
+
+import ast
+import textwrap
+
+import pytest
+import torch
+
+import helion
+from helion._compiler.cute.hoist_vector_broadcast_loads import (
+    hoist_vector_broadcast_loads,
+)
+from helion._compiler.cute.lane_invariant_division import LaunchExtents
+from helion._testing import DEVICE
+from helion._testing import skipIfNotCUDA
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+import helion.language as hl
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
+
+_META = torch.device("meta")
+
+
+def _run_pass(
+    source: str,
+    *,
+    tensors: dict[str, torch.Tensor] | None = None,
+    disjoint: set[frozenset[str]] | None = None,
+    constexpr_values: dict[str, int] | None = None,
+    launch: LaunchExtents | None = None,
+) -> str:
+    tree = ast.parse(textwrap.dedent(source))
+    counter = 0
+
+    def new_var(prefix: str) -> str:
+        nonlocal counter
+        name = prefix if counter == 0 else f"{prefix}_{counter}"
+        counter += 1
+        return name
+
+    if tensors is None:
+        tensors = {
+            "in0": torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+            "in1": torch.empty((2048,), dtype=torch.float32, device=_META),
+            "out0": torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META),
+        }
+    if disjoint is None:
+        disjoint = {frozenset(("in1", "out0")), frozenset(("in0", "out0"))}
+    if constexpr_values is None:
+        constexpr_values = {"_BLOCK_SIZE_0_1_2": 4096}
+    if launch is None:
+        launch = LaunchExtents(threads=(256, 1, 1), blocks=(3136, 1, 1))
+    rewritten = hoist_vector_broadcast_loads(
+        tree.body,
+        tensors=tensors,
+        proven_disjoint_tensor_pairs=disjoint,
+        constexpr_values=constexpr_values,
+        launch=launch,
+        new_var=new_var,
+    )
+    return ast.unparse(ast.Module(body=rewritten, type_ignores=[]))
+
+
+def test_form_b_hoists_above_blocked_outer_lane_loop() -> None:
+    src = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 16
+    for lane in cutlass.range_constexpr(2):
+        lane_base = offsets_base + cutlass.Int32(lane) * 8
+        _tile_store_vals = []
+        for vec_lane in cutlass.range_constexpr(8):
+            offsets = lane_base + cutlass.Int32(vec_lane)
+            indices_1 = cutlass.Int32(cutlass.Uint32(cutlass.Int32(cutlass.Uint32(offsets) // cutlass.Uint32(49))) % cutlass.Uint32(2048))
+            mask = True
+            tmp1 = (in1.iterator + cutlass.Int32(indices_1) * cutlass.Int32(in1.layout.stride[0])).load() if mask else cutlass.Float32(0)
+            _tile_store_vals.append(cutlass.BFloat16(tmp1).bitcast(cutlass.Uint16))
+        _cute_store_u16_vec(out0.iterator + cutlass.Int32(lane_base), _tile_store_vals)
+    """
+    out = _run_pass(src)
+    assert "_straddle_q0 = cutlass.Uint32(offsets_base) // cutlass.Uint32(49)" in out
+    assert out.index("_straddle_q0") < out.index(
+        "for lane in cutlass.range_constexpr(2):"
+    )
+    assert "cutlass.Int32(34)" in out  # 49 - (16 - 1) == 34
+    assert "49 - (lane * 8 + vec_lane)" in out
+    assert out.count("// cutlass.Uint32(49)") == 1
+    assert "indices_1 =" not in out
+
+
+def test_form_b_picks_the_lane_base_used_by_offsets() -> None:
+    # Two `X = B + lane * 8` bindings precede the V-loop; the pass must pick
+    # the base `48` of `b` (which `offsets` actually uses), not `0` of `a`.
+    src = """
+    for lane in cutlass.range_constexpr(2):
+        a = 0 + cutlass.Int32(lane) * 8
+        b = 48 + cutlass.Int32(lane) * 8
+        for vec_lane in cutlass.range_constexpr(8):
+            offsets = b + cutlass.Int32(vec_lane)
+            indices_1 = offsets // 49 % 2048
+            tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            y = tmp1 + tmp1
+    """
+    out = _run_pass(src)
+    assert "_straddle_q0 = cutlass.Uint32(48) // cutlass.Uint32(49)" in out
+    assert "cutlass.Uint32(0)" not in out
+
+
+def test_form_b_falls_back_to_form_a_when_divisor_smaller_than_outer_span() -> None:
+    # Inner divisor 9 < L * V = 16, but 9 >= V = 8 -> Form A inside `for lane`.
+    src = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 16
+    for lane in cutlass.range_constexpr(2):
+        lane_base = offsets_base + cutlass.Int32(lane) * 8
+        _tile_store_vals = []
+        for vec_lane in cutlass.range_constexpr(8):
+            offsets = lane_base + cutlass.Int32(vec_lane)
+            indices_1 = offsets // 9 % 64
+            mask = True
+            tmp1 = (in1.iterator + cutlass.Int32(indices_1) * cutlass.Int32(in1.layout.stride[0])).load() if mask else cutlass.Float32(0)
+            _tile_store_vals.append(cutlass.BFloat16(tmp1).bitcast(cutlass.Uint16))
+        _cute_store_u16_vec(out0.iterator + cutlass.Int32(lane_base), _tile_store_vals)
+    """
+    out = _run_pass(src)
+    assert out.index("for lane in cutlass.range_constexpr(2):") < out.index(
+        "_straddle_q0"
+    )
+    assert out.index("_straddle_q0") < out.index(
+        "for vec_lane in cutlass.range_constexpr(8):"
+    )
+    assert "cutlass.Int32(2)" in out  # 9 - (8 - 1) == 2
+
+
+def test_form_b_falls_back_to_form_a_when_store_may_alias() -> None:
+    src = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 16
+    for lane in cutlass.range_constexpr(2):
+        lane_base = offsets_base + cutlass.Int32(lane) * 8
+        _tile_store_vals = []
+        for vec_lane in cutlass.range_constexpr(8):
+            offsets = lane_base + cutlass.Int32(vec_lane)
+            indices_1 = offsets // 49 % 2048
+            tmp1 = (in1.iterator + cutlass.Int32(indices_1) * cutlass.Int32(in1.layout.stride[0])).load()
+            _tile_store_vals.append(cutlass.BFloat16(tmp1).bitcast(cutlass.Uint16))
+        _cute_store_u16_vec(out0.iterator + cutlass.Int32(lane_base), _tile_store_vals)
+    """
+    # Empty disjoint pairs: out0 store in outer_loop may alias in1, so Form B
+    # declines, while inner v_loop has no memory store and Form A still fires.
+    out = _run_pass(src, disjoint=set())
+    assert out.index("for lane in cutlass.range_constexpr(2):") < out.index(
+        "_straddle_q0"
+    )
+    assert out.index("_straddle_q0") < out.index(
+        "for vec_lane in cutlass.range_constexpr(8):"
+    )
+
+
+def test_masked_lt_emits_overflow_free_guards() -> None:
+    src = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 16
+    for lane in cutlass.range_constexpr(2):
+        lane_base = offsets_base + cutlass.Int32(lane) * 8
+        for vec_lane in cutlass.range_constexpr(8):
+            offsets = lane_base + cutlass.Int32(vec_lane)
+            indices_1 = offsets // 49 % 2048
+            mask = offsets < 12845056
+            tmp1 = (in1.iterator + cutlass.Int32(indices_1) * cutlass.Int32(in1.layout.stride[0])).load() if mask else cutlass.Float32(0)
+            y = tmp1 + tmp1
+    """
+    out = _run_pass(src)
+    assert "< cutlass.Int32(12845056)" in out
+    # (12845056 - 1) // 49 == 262143
+    assert "< cutlass.Uint32(262143)" in out
+    assert "if mask else cutlass.Float32(0)" in out
+
+
+def test_multi_divisor_common_base_and_policy_load() -> None:
+    src = """
+    pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        idx0 = offsets // 98
+        idx1 = offsets // 49 % 2
+        tmp1 = _cute_scalar_policy_load(in1.iterator + cutlass.Int32(idx0) * cutlass.Int32(in1.layout.stride[0]) + cutlass.Int32(idx1), cutlass.Float32, 'last')
+        y = tmp1 + cutlass.Float32(idx1)
+    """
+    out = _run_pass(src)
+    assert out.count("// cutlass.Uint32(49)") == 1
+    assert "// cutlass.Uint32(2)" in out
+    assert out.count("_cute_scalar_policy_load(") == 2
+    # idx1 is still used by `y = tmp1 + cutlass.Float32(idx1)`, so it stays as a select.
+    assert "idx1 = " in out
+    assert "idx0 = " not in out
+
+
+def test_int64_and_int32_offsets_preserve_their_own_quotient_types() -> None:
+    # Int64 offsets preserve Int64 on an uncast `offsets // 49`.
+    src_i64 = """
+    pid_flat = cutlass.Int64(cute.arch.block_idx()[0])
+    offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        indices_1 = offsets // 49 % 2048
+        tmp1 = (in1.iterator + indices_1).load()
+        y = tmp1 + tmp1
+    """
+    out_i64 = _run_pass(src_i64)
+    assert "cutlass.Int64(_straddle_q0" in out_i64
+    assert "cutlass.Int64(_straddle_q1" in out_i64
+
+    # Int32 offsets stay Int32 (never widened to Int64, preserving Int32 wrap).
+    src_i32 = """
+    offsets_base = cutlass.Int32(98)
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        q = offsets // 49
+        product = q * cutlass.Int32(1073741824)
+        idx = product // cutlass.Int32(1073741824) + 2
+        tmp = (in1.iterator + idx).load()
+        y = tmp + tmp
+    """
+    out_i32 = _run_pass(src_i32)
+    assert "cutlass.Int32(_straddle_q0" in out_i32
+    assert "cutlass.Int64(" not in out_i32
+
+    # A Python int outside Int32 range promotes via Numeric._from_python_value
+    # to Int64, so `2147483648 - cutlass.Int32(2147483550)` is Int64 (not Int32).
+    src_large_pyint = """
+    offsets_base = 2147483648 - cutlass.Int32(2147483550)
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        q = offsets // 49
+        product = q * cutlass.Int32(1073741824)
+        idx = product // cutlass.Int32(1073741824) + 2
+        tmp = (in1.iterator + idx).load()
+        y = tmp + tmp
+    """
+    out_large_pyint = _run_pass(src_large_pyint)
+    assert "cutlass.Int64(_straddle_q0" in out_large_pyint
+    assert "cutlass.Int64(_straddle_q1" in out_large_pyint
+
+    # Arithmetic done entirely in Python stays a Python int (`98`), so meeting
+    # `cutlass.Int32(vec_lane)` converts `98` to Int32 (not Int64).
+    src_pure_pyint = """
+    offsets_base = 2147483648 - 2147483550
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        q = offsets // 49
+        product = q * cutlass.Int32(1073741824)
+        idx = product // cutlass.Int32(1073741824) + 2
+        tmp = (in1.iterator + idx).load()
+        y = tmp + tmp
+    """
+    out_pure_pyint = _run_pass(src_pure_pyint)
+    assert "cutlass.Int32(_straddle_q0" in out_pure_pyint
+    assert "cutlass.Int64(" not in out_pure_pyint
+
+
+def test_none_launch_extents_do_not_crash() -> None:
+    # Dynamic/persistent/cluster kernels have `LaunchExtents()` (threads=None,
+    # blocks=None) and still assign `block_idx()[0]` / `thread_idx()[0]`.
+    src = """
+    pid_shared = cutlass.Int32(cute.arch.block_idx()[0])
+    tid = cutlass.Int32(cute.arch.thread_idx()[0])
+    offsets_base = pid_shared * _BLOCK_SIZE_0_1_2 + tid * 8
+    for vec_lane in cutlass.range_constexpr(8):
+        offsets = offsets_base + cutlass.Int32(vec_lane)
+        indices_1 = offsets // 49 % 64
+        tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+    """
+    expected = ast.unparse(ast.parse(textwrap.dedent(src)))
+    actual = _run_pass(src, launch=LaunchExtents())
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "src", "kwargs"),
+    [
+        (
+            "multiple_of_vec_width",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 16 % 64
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            """,
+            {},
+        ),
+        (
+            "divisor_smaller_than_vec_width",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 5 % 64
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            """,
+            {},
+        ),
+        (
+            "nonzero_range_constexpr_start",
+            """
+            offsets_base = 0
+            for vec_lane in cutlass.range_constexpr(8, 16):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 9 % 64
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            """,
+            {},
+        ),
+        (
+            "aliasing_in_loop_store",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 49 % 64
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+                (out0.iterator + offsets).store(tmp1)
+            """,
+            {"disjoint": set()},
+        ),
+        (
+            "unknown_call_in_loop",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 49 % 64
+                cute.arch.sync_threads()
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            """,
+            {},
+        ),
+        (
+            "unbounded_blocks",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 49 % 64
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            """,
+            {"launch": LaunchExtents(threads=(256, 1, 1), blocks=None)},
+        ),
+        (
+            "int32_overflow_in_base",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 49 % 64
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            """,
+            {"launch": LaunchExtents(threads=(256, 1, 1), blocks=(1 << 20, 1, 1))},
+        ),
+        (
+            "arbitrary_extra_mask",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 49 % 64
+                extra = indices_1 >= 3
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load() if extra else cutlass.Float32(0)
+            """,
+            {},
+        ),
+        (
+            "non_constant_fill_orelse",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 49 % 64
+                mask = True
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load() if mask else in0.iterator.load()
+            """,
+            {},
+        ),
+        (
+            "target_read_after_loop",
+            """
+            pid_flat = cutlass.Int32(cute.arch.block_idx()[0])
+            offsets_base = pid_flat * _BLOCK_SIZE_0_1_2 + cutlass.Int32(cute.arch.thread_idx()[0]) * 8
+            for vec_lane in cutlass.range_constexpr(8):
+                offsets = offsets_base + cutlass.Int32(vec_lane)
+                indices_1 = offsets // 49 % 64
+                tmp1 = (in1.iterator + cutlass.Int32(indices_1)).load()
+            sink = tmp1
+            """,
+            {},
+        ),
+    ],
+)
+def test_refusals_leave_ast_unchanged(
+    name: str, src: str, kwargs: dict[str, object]
+) -> None:
+    expected = ast.unparse(ast.parse(textwrap.dedent(src)))
+    actual = _run_pass(src, **kwargs)  # type: ignore[arg-type]
+    assert actual == expected, f"{name} unexpectedly modified AST"
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    fp_contraction=False,
+)
+def _bcast_3d_kernel(
+    a0: torch.Tensor,
+    p1: torch.Tensor,
+    p2: torch.Tensor,
+    out0: torch.Tensor,
+) -> None:
+    for tz, ty, tx in hl.tile(a0.shape):
+        x = a0[tz, ty, tx].to(torch.float32)
+        out0[tz, ty, tx] = ((x - p1[ty]) * p2[ty]).to(torch.bfloat16)
+
+
+def test_codegen_e2e_vector_widths_and_policy_hints() -> None:
+    a0 = torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META)
+    p1 = torch.empty((2048,), dtype=torch.float32, device=_META)
+    p2 = torch.empty((2048,), dtype=torch.float32, device=_META)
+    out0 = torch.empty((128, 2048, 49), dtype=torch.bfloat16, device=_META)
+    bk = cpu_bind(_bcast_3d_kernel, (a0, p1, p2, out0))
+
+    cfg_v8 = helion.Config(
+        block_sizes=[4, 16, 64],
+        num_threads=[1, 4, 64],
+        cute_vector_widths=[1, 1, 8],
+        cute_lane_layouts=["blocked", "blocked", "blocked"],
+        flatten_loops=[True],
+        cute_proven_bounds=True,
+        cute_scalar_load_hints=True,
+        load_eviction_policies=["first", "last", "last"],
+    )
+    code_v8 = bk.to_triton_code(cfg_v8)
+    assert "_straddle_q0" in code_v8
+    assert code_v8.count("// cutlass.Uint32(49)") == 1
+    assert "_cute_scalar_policy_load(" in code_v8
+    assert "_cute_element_policy_load_if(" in code_v8
+
+    cfg_v16 = helion.Config(
+        block_sizes=[4, 32, 32],
+        num_threads=[1, 8, 32],
+        cute_vector_widths=[1, 1, 16],
+        cute_lane_layouts=["blocked", "blocked", "blocked"],
+        flatten_loops=[True],
+        cute_proven_bounds=True,
+    )
+    code_v16 = bk.to_triton_code(cfg_v16)
+    assert "_straddle_q0" in code_v16
+    assert code_v16.count("// cutlass.Uint32(49)") == 1
+    assert "cutlass.Int32(34)" in code_v16
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_hoisted_straddling_broadcast_loads_bit_exact() -> None:
+    # Covers Form B unconditional + policy hints, Form B masked partial tail,
+    # Form A masked partial tail, and Form A fallback when inner dim < L * V.
+    torch.manual_seed(0)
+    cases = [
+        (
+            (32, 128, 49),
+            helion.Config(
+                block_sizes=[4, 16, 64],
+                num_threads=[1, 4, 64],
+                cute_vector_widths=[1, 1, 8],
+                cute_lane_layouts=["blocked", "blocked", "blocked"],
+                flatten_loops=[True],
+                cute_proven_bounds=True,
+                cute_scalar_load_hints=True,
+                load_eviction_policies=["first", "last", "last"],
+            ),
+            True,
+        ),
+        (
+            (16, 64, 49),
+            helion.Config(
+                block_sizes=[4, 16, 64],
+                num_threads=[1, 4, 64],
+                cute_vector_widths=[1, 1, 8],
+                cute_lane_layouts=["blocked", "blocked", "blocked"],
+                flatten_loops=[True],
+                cute_proven_bounds=True,
+            ),
+            True,
+        ),
+        (
+            (13, 37, 49),
+            helion.Config(
+                block_sizes=[4, 16, 64],
+                num_threads=[1, 4, 64],
+                cute_vector_widths=[1, 1, 8],
+                cute_lane_layouts=["blocked", "blocked", "blocked"],
+                flatten_loops=[True],
+                cute_proven_bounds=False,
+            ),
+            False,
+        ),
+        (
+            (7, 19, 9),
+            helion.Config(
+                block_sizes=[4, 16, 64],
+                num_threads=[1, 4, 64],
+                cute_vector_widths=[1, 1, 8],
+                cute_lane_layouts=["blocked", "blocked", "blocked"],
+                flatten_loops=[True],
+                cute_proven_bounds=False,
+            ),
+            False,
+        ),
+    ]
+    for shape, cfg, expect_form_b in cases:
+        a0 = torch.randn(shape, dtype=torch.bfloat16, device=DEVICE)
+        p1 = torch.randn(shape[1], dtype=torch.float32, device=DEVICE)
+        p2 = torch.randn(shape[1], dtype=torch.float32, device=DEVICE)
+        out = torch.empty_like(a0)
+        expected = ((a0.float() - p1[None, :, None]) * p2[None, :, None]).to(
+            torch.bfloat16
+        )
+
+        bound = _bcast_3d_kernel._bind_isolated((a0, p1, p2, out))
+        code = bound.to_code(cfg)
+        assert "_straddle_q0" in code
+        if expect_form_b:
+            assert "49 - (lane_0_1_2 * 8 + vec_lane_0_1_2)" in code
+        bound.compile_config(cfg)(a0, p1, p2, out)
+
+        assert torch.equal(out.view(torch.uint16), expected.view(torch.uint16))

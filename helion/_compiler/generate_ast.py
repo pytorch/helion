@@ -5,6 +5,7 @@ import collections
 import contextlib
 import dataclasses
 import logging
+import re
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import cast
@@ -16,12 +17,16 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import exc
 from ..language._decorators import is_api_func
+from . import host_tensor_placeholders
 from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
 from .ast_extension import NodeVisitor
+from .ast_extension import clone_ast
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
+from .ast_read_writes import ReadWrites
+from .ast_read_writes import ast_rename
 from .ast_read_writes import dead_assignment_elimination
 from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import definitely_does_not_have_side_effects
@@ -48,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterator
+    from collections.abc import Mapping
 
     from torch.fx.node import Node
 
@@ -140,7 +146,10 @@ def _is_pure_scalar_expr(expr: ast.expr) -> bool:
 
 
 def _drop_dead_lane_derived_assignments(
-    body: list[ast.AST], preamble: list[ast.AST], lane_names: set[str]
+    body: list[ast.AST],
+    preamble: list[ast.AST],
+    lane_names: set[str],
+    rename_groups: Mapping[str, str],
 ) -> None:
     """Delete the dead assignments computed from lane-loop definitions.
 
@@ -148,55 +157,71 @@ def _drop_dead_lane_derived_assignments(
     lowering of what it took over (the masks of its operand loads and of the
     store its epilogue performs, the K loop's copies of them) still reads the
     per-element coordinates, which nothing defines any more: executed, those
-    statements fail at launch.  Only pure scalar assignments that no
-    statement reads are deleted (each becomes ``pass``).
-    """
-    from .ast_read_writes import ReadWrites
+    statements fail at launch.  Only pure scalar assignments whose value
+    reaches no other statement are deleted (each becomes ``pass``).
 
-    def target(node: ast.AST) -> str | None:
+    Names are not yet variables here.  ``rename_groups`` maps each name that
+    the final rename merges with others to its group's name
+    (``DeviceFunction.variable_renames``): a loop or branch that carries a
+    value binds it under one name and reads it under another.  So what is
+    read is asked of variables: an assignment is dead when its variable
+    reaches no statement other than pure scalar assignments that are dead
+    themselves (a carried value's snapshots).
+    """
+
+    def variable(name: str) -> str:
+        return rename_groups.get(name, name)
+
+    module = ast.Module(body=cast("list[ast.stmt]", body), type_ignores=[])
+    # The pure scalar assignments: the name each binds and the names it reads.
+    pure: list[tuple[ast.Assign, str, dict[str, int]]] = []
+    for node in ast.walk(module):
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
+            and isinstance(target := node.targets[0], ast.Name)
             and _is_pure_scalar_expr(node.value)
         ):
-            return node.targets[0].id
-        return None
-
-    module = ast.Module(body=cast("list[ast.stmt]", body), type_ignores=[])
+            pure.append((node, target.id, ReadWrites.from_ast(node.value).reads))
+    # Derived: computed from a lane-loop definition, through any number of
+    # pure scalar assignments.
+    readers: dict[str, list[str]] = collections.defaultdict(list)
+    for _node, name, reads in pure:
+        for read in reads:
+            readers[read].append(name)
     derived = set(lane_names)
-    changed = True
-    while changed:
-        changed = False
-        for node in ast.walk(module):
-            name = target(node)
-            if (
-                name is not None
-                and name not in derived
-                and set(ReadWrites.from_ast(cast("ast.Assign", node).value).reads)
-                & derived
-            ):
+    todo = list(lane_names)
+    while todo:
+        for name in readers.get(todo.pop(), ()):
+            if name not in derived:
                 derived.add(name)
-                changed = True
-    removable = derived - lane_names
+                todo.append(name)
+    # Live: the variables that the other statements read, then those that a
+    # pure scalar assignment of a live variable reads, and so on.
+    counts = collections.Counter(ReadWrites.from_list([*preamble, *body]).reads)
+    read_by: dict[str, list[str]] = collections.defaultdict(list)
+    for _node, name, reads in pure:
+        counts.subtract(reads)
+        read_by[variable(name)].extend(reads)
+    live: set[str] = set()
+    todo = [name for name, count in counts.items() if count > 0]
+    while todo:
+        if (found := variable(todo.pop())) not in live:
+            live.add(found)
+            todo.extend(read_by.get(found, ()))
+    dead = {
+        id(node)
+        for node, name, _reads in pure
+        if name in derived and name not in lane_names and variable(name) not in live
+    }
 
     class DropDead(ast.NodeTransformer):
-        def __init__(self, reads: set[str]) -> None:
-            self.reads = reads
-            self.changed = False
-
         def visit_Assign(self, node: ast.Assign) -> ast.AST:
-            name = target(node)
-            if name in removable and name not in self.reads:
-                self.changed = True
+            if id(node) in dead:
                 return ast.copy_location(ast.Pass(), node)
             return node
 
-    while True:
-        drop = DropDead(set(ReadWrites.from_list([*preamble, *body]).reads))
-        drop.visit(module)
-        if not drop.changed:
-            break
+    DropDead().visit(module)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -236,6 +261,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # The backend's per-pass state (``Backend.new_codegen_state``); the
         # CuTe backend reads it through ``cute.state.cute_codegen_state``.
         self.backend_state: object | None = backend.new_codegen_state()
+        # A lowering may retain a prior expression to validate the type of
+        # a raw selection. Named device-register copies keep that witness.
+        self._type_witnesses: dict[str | ast.AST, ast.AST] = {}
         config = backend.codegen_config(config)
         self.codegen_graphs = (
             func.device_ir.build_codegen_graphs(config)
@@ -245,6 +273,12 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         self.host_statements: list[ast.AST] = []
         self.module_statements: list[ast.stmt] = []
         self._ensured_module_sources: set[str] = set()
+        # The placeholders of host tensors that device code does not load
+        # (``host_tensor_placeholders``), one per host expression and
+        # operation, allocated in the device function's namespace; and the
+        # record's entry of each: placeholder -> (host expression, operation).
+        self._host_tensor_placeholders: dict[tuple[str, str | None], str] = {}
+        self.unloaded_host_tensors: dict[str, tuple[str, str]] = {}
         self.statements_stack: list[list[ast.AST]] = [self.host_statements]
         self.on_device = False
         self.active_device_loops: dict[int, list[DeviceLoopOrGridState]] = (
@@ -532,7 +566,35 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             return loops[-1].strategy.mask_var(block_idx)
         return None
 
-    def ensure_module_statements(self, source: str) -> None:
+    def unloaded_host_tensor_placeholder(
+        self, host_name: str, operation: str | None
+    ) -> str:
+        """The name printed for the host tensor whose host expression is
+        ``host_name``: nothing defines it, so the backend's compiler fails
+        where it compiles a use of it. ``operation`` is a use of the tensor
+        (``unloaded_host_tensor_operation``): its first use that takes its
+        value, or, where only addressing prints it, its first use; None only
+        for a node without uses, which dead-code elimination removes. Each
+        operation has a name of its own, so where the sides of an ``if`` use
+        the tensor in different operations, the compiler's failure names the
+        side that it compiles (a side that it does not compile names
+        nothing)."""
+        name = self._host_tensor_placeholders.get((host_name, operation))
+        if name is None:
+            name = self.device_function.new_var(
+                host_tensor_placeholders.PREFIX + host_name
+            )
+            self._host_tensor_placeholders[host_name, operation] = name
+            if operation is not None:
+                self.unloaded_host_tensors[name] = (host_name, operation)
+        return name
+
+    def is_host_tensor_placeholder(self, name: str) -> bool:
+        return name in self._host_tensor_placeholders.values()
+
+    def ensure_module_statements(
+        self, source: str, *, generated_helpers: bool = False
+    ) -> None:
         """Append the module-level statements of ``source`` (an import or a
         helper a lowering needs once per generated module) the first time
         they are requested; later requests of the same text are no-ops."""
@@ -540,7 +602,17 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             return
         self._ensured_module_sources.add(source)
         for statement in ast.parse(source).body:
+            if generated_helpers:
+                self.device_function.mark_generated_module_statement(statement)
             self.module_statements.append(statement)
+
+    def type_witness(self, value: ast.AST) -> ast.AST:
+        key = value.id if isinstance(value, ast.Name) else value
+        return self._type_witnesses.get(key, value)
+
+    def record_type_witness(self, value: str | ast.AST, original: ast.AST) -> None:
+        key = value.id if isinstance(value, ast.Name) else value
+        self._type_witnesses[key] = original
 
     def append_statement(
         self,
@@ -557,6 +629,12 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         if isinstance(stmt, str):
             stmt = statement_from_string(stmt)
         body.append(stmt)
+        if self._type_witnesses and isinstance(stmt, ast.Assign):
+            original = self.type_witness(stmt.value)
+            if original is not stmt.value:
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        self.record_type_witness(target, original)
         owner_node = self._statement_owner_fx_node
         if owner_node is not None and self._track_statement_owners:
             self._statements_by_owner_node_id.setdefault(id(owner_node), []).append(
@@ -677,6 +755,26 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         )
 
         return [import_stmt, seed_buffer_stmt]
+
+    def lift_pointwise(self, expr: ast.AST) -> ast.Name:
+        result = self.lift(expr)
+        if not self._type_witnesses or isinstance(expr, ast.Name):
+            return result
+        # Only pure scalar operations come through this method. Rebuild
+        # them with their previous carriers for a later raw selection;
+        # address calculations, loads, stores and side effects stay on
+        # their normal emission paths. Named intermediate expressions
+        # keep the witness linear for a repeatedly used pointwise value.
+        renames: dict[str, str] = {}
+        for name in ReadWrites.from_ast(expr).reads:
+            source = self._type_witnesses.get(name)
+            if source is not None:
+                renames[name] = self.lift(source, dce=True, prefix="type_source").id
+        if renames:
+            raw_expr = ast_rename(cast("ast.AST", clone_ast(expr)), renames)
+            raw = self.lift(raw_expr, dce=True, prefix="type_source")
+            self.record_type_witness(result, raw)
+        return result
 
     def lift(self, expr: ast.AST, *, dce: bool = False, prefix: str = "v") -> ast.Name:
         if isinstance(expr, ast.Name):
@@ -1241,6 +1339,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                         self.device_function.body,
                         self.device_function.preamble,
                         self.suppressed_lane_names,
+                        self.device_function.variable_renames(),
                     )
                 if self.device_function.pid is not None:
                     persistent_body = self.device_function.pid.setup_persistent_kernel(
@@ -1326,8 +1425,10 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     self.device_function.config,
                 )
             )
-        elif isinstance(type_info, SequenceType) and all(
-            isinstance(x, TileIndexType) for x in type_info.unpack()
+        elif (
+            isinstance(type_info, SequenceType)
+            and type_info.element_types
+            and all(isinstance(x, TileIndexType) for x in type_info.unpack())
         ):
             values = [
                 value
@@ -1549,6 +1650,38 @@ def generate_ast(
                 config = repaired
 
 
+def _unloaded_host_tensor_record(
+    codegen: GenerateAST, statements: list[ast.stmt]
+) -> list[ast.stmt]:
+    """The record of the placeholders of unloaded host tensors that the
+    module's device ``statements`` hold (a lowering may have replaced one: a
+    rank-0 index entry is loaded), for the launchers' error
+    (``host_tensor_placeholders.raise_unloaded_host_tensor``). A placeholder
+    stands as a name in Python code, and in the text of device code that a
+    backend writes into a string (``Backend.device_code_in_strings``)."""
+    in_strings = codegen.backend.device_code_in_strings
+    names: set[str] = set()
+    texts: list[str] = []
+    for statement in statements:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            elif (
+                in_strings
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+            ):
+                texts.append(node.value)
+    record = {
+        name: entry
+        for name, entry in codegen.unloaded_host_tensors.items()
+        if name in names or any(re.search(rf"\b{name}\b", text) for text in texts)
+    }
+    if not record:
+        return []
+    return [host_tensor_placeholders.record_statement(record)]
+
+
 def _generate_ast(
     func: HostFunction,
     config: Config,
@@ -1586,7 +1719,12 @@ def _generate_ast(
                 continue
             return generator.generate(func, config, emit_repro_caller, transforms)
         if len(func.device_ir.phases) > 1:
-            if not str(config.pid_type).startswith("persistent"):
+            pid_type = str(config.pid_type)
+            # A backend that launches the phases in order itself keeps the pid
+            # type it does that under (``Backend.barrier_allows_pid_type``).
+            if not pid_type.startswith(
+                "persistent"
+            ) and not env.backend.barrier_allows_pid_type(pid_type):
                 raise exc.BarrierRequiresPersistent(config.pid_type)
         codegen = GenerateAST(
             func,
@@ -1762,20 +1900,27 @@ def _generate_ast(
                 call_def = [func.codegen_call_function()]
                 main_def = [emit_main_def()]
 
+            # Lowering a helper can request module-level code of its own.
+            helper_functions = codegen.device_function.codegen_helper_functions()
             module_body: list[ast.stmt] = []
             for stmt in (
                 *func.codegen_imports(),
                 *codegen.module_statements,
-                *codegen.device_function.codegen_helper_functions(),
+                *helper_functions,
                 *kernel_def,
                 *post_kernel_metadata_statements,
-                host_def,
-                *call_def,
-                *main_def,
             ):
                 assert isinstance(stmt, ast.stmt)
                 module_body.append(stmt)
+            if codegen.unloaded_host_tensors:
+                # Ahead of the host function, which a repro caller calls; the
+                # host function itself holds the tensors.
+                module_body.extend(_unloaded_host_tensor_record(codegen, module_body))
+            for stmt in (host_def, *call_def, *main_def):
+                assert isinstance(stmt, ast.stmt)
+                module_body.append(stmt)
             result = ast.Module(module_body, [])
+            codegen.device_function.finish_module_helper_names(result)
             existing_imports = {
                 ast.unparse(stmt)
                 for stmt in result.body

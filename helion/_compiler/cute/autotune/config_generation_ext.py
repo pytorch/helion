@@ -39,6 +39,7 @@ from typing import NamedTuple
 from typing import cast
 
 from ...._utils import next_power_of_2
+from ....autotuner.benchmark_prelude import active_prelude
 from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_spec import fit_thread_count
 from ....autotuner.search_surface import ConfigGenerationExtension
@@ -95,6 +96,7 @@ from ..pdl_release import capture_policy_available
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import fit_reduction_threads
 from ..reduction_lanes import sequence_tile_holds_warp_lanes
+from ..search_surface import RegisterRunThreadsSpec
 from ..thread_budget import MAX_THREADS_PER_BLOCK
 from ..thread_budget import tile_level_axes
 from ..tile_packing import packed_grid_block
@@ -121,6 +123,7 @@ if TYPE_CHECKING:
     from ....autotuner.config_fragment import ConfigSpecFragment
     from ....autotuner.config_generation import ConfigGeneration
     from ....autotuner.config_generation import FlatConfig
+    from ....autotuner.config_spec import ConfigSpec
     from ....runtime.config import Config
     from ...backend import Backend
     from ..cute_flash import FlashStructuralLeaf
@@ -136,6 +139,19 @@ if TYPE_CHECKING:
 # start every copy of a pattern search and to fill a differential evolution's
 # first generation's choice of parents.
 MIN_SEEDS_WITHOUT_RANDOM_DRAWS = 16
+
+
+def launch_release_measured(config_spec: ConfigSpec) -> bool:
+    """Whether the search running now can rank ``cute_pdl_release="launch"``:
+    the kernel's searches sample it, which the bind decides from its
+    cycle-regime setting (``ConfigSpec.timed_in_sequence_cycles``,
+    ``search_surface.launch_release_observed``), and this one times its
+    candidates behind an active benchmark prelude, in back-to-back cycles
+    of the prelude's work and the candidate.  Read for each candidate a
+    search makes or admits (``CuteConfigGenerationExtension.
+    repair_flat_config``, ``search_surface._hold_proposed_launch_release``),
+    never into the search space, whose fingerprints the bind records."""
+    return config_spec.timed_in_sequence_cycles and active_prelude() is not None
 
 
 def cute_generation_extension(
@@ -1069,6 +1085,37 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
             tuple((layout[key][0][0], value) for key, value in policy.items()),
         )
 
+    @functools.cached_property
+    def _release_slot(self) -> int | None:
+        """The flat slot of ``cute_pdl_release``; None where the search has
+        none."""
+        layout = self.generation._key_to_flat_indices
+        if "cute_pdl_release" not in layout:
+            return None
+        return layout["cute_pdl_release"][0][0]
+
+    def _keep_launch_release_behind_a_prelude(self, flat_config: FlatConfig) -> None:
+        """Read ``cute_pdl_release="launch"`` as ``auto`` in a flat config of
+        a search that does not time its candidates in back-to-back cycles
+        behind a benchmark prelude (``launch_release_measured``).
+
+        Only such a search sees what that release changes, the launch of
+        the kernel the sequence runs next (``search_surface.pdl_fields``).
+        A kernel with the cycle-regime setting that its harness tunes alone
+        (no prelude could be built, or the provider refused it) samples it
+        all the same, and a seed or a cached config can name it in any
+        search; an isolated timing cannot rank it against the release after
+        the wait, so the search keeps the latter, which cannot cascade.  A
+        fixed override still pins ``launch``: overrides are layered over the
+        repaired config."""
+        slot = self._release_slot
+        if (
+            slot is not None
+            and flat_config[slot] == "launch"
+            and not launch_release_measured(self.generation.config_spec)
+        ):
+            flat_config[slot] = CUTE_PDL_RELEASE_DEFAULT
+
     def _keep_capture_policy(self, flat_config: FlatConfig) -> None:
         """Give a flat config of the proved paired schedule the default
         dependent-launch policy (``_kept_capture_policy``)."""
@@ -1173,10 +1220,15 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
             for i, spec in enumerate(config_spec.block_sizes)
             if i < len(block_indices)
         }
+        # A register run axis's slot (``RegisterRunThreadsSpec``) holds 0, a
+        # thread per run, or 1, one thread for every run: no count the repairs
+        # and the shrink may halve or cut.  They take the axis as the
+        # fixed-size axis it is, a thread per run, as before it had the slot.
         num_thread_index_by_id = {
             spec.block_id: num_thread_indices[i]
             for i, spec in enumerate(config_spec.num_threads)
             if i < len(num_thread_indices)
+            and not isinstance(spec, RegisterRunThreadsSpec)
         }
         num_thread_block_pairs = [
             (num_thread_indices[i], block_index_by_id[spec.block_id])
@@ -1339,7 +1391,9 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         lane-loop axis's too (the per-thread planner counts them), and
         normalization halves a tile that leaves a persistent reduction fewer
         than two threads.  An axis asks for its ``num_threads`` (``0``, auto,
-        a thread per element); a fixed-size axis has no slot and is auto.
+        a thread per element); a fixed-size axis has no count and is auto (a
+        register run axis's slot, ``RegisterRunThreadsSpec``, holds 0 or 1,
+        no count, and counts as a thread per run).
         Once halving stops, a launch axis whose threads pass what it takes
         (64 on CUDA's z), which code generation refuses, gets its widest
         count cut to fit (``_cut_to_axis_limits``), and the tile is counted
@@ -1437,7 +1491,8 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         (the draw's, or one the repair makes explicit), the auto count of a
         tile that two reductions' axes push onto z and a flattened tile's
         threads there can all pass it.  A fixed-size axis has no count to
-        cut."""
+        cut, a register run axis neither: its slot holds 0 or 1
+        (``RegisterRunThreadsSpec``), which a cut would leave invalid."""
         if count.lane_loop:
             return False
         slots = self._threads
@@ -1822,6 +1877,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         (``_repair_release_lead``) and for a deeper raw V ring on a
         persistent partition (``_repair_value_ring``)."""
         self._keep_capture_policy(flat_config)
+        self._keep_launch_release_behind_a_prelude(flat_config)
         self._repair_release_lead(flat_config)
         self._repair_packet_prefetch(flat_config)
         self._repair_reduction_pipeline_depth(flat_config)
@@ -1985,7 +2041,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                     if position == len(axes):
                         axes.append({})
                     # A fixed-size axis has no thread count to repair (a
-                    # negative key, no flat slot).
+                    # negative key; a register run axis's slot is no count).
                     index = thread_index_by_id.get(axis.block_id, -1 - axis.block_id)
                     axes[position][index] = axis.extent
             return axes

@@ -140,6 +140,20 @@ class BackendSearchSurface:
         """The chunk a too-large rolled reduction loop is capped to."""
         return min(max_chunk, block_threshold)
 
+    def keeps_wide_persistent_reduction(
+        self, config_spec: ConfigSpec, config: Mapping[str, object], block_id: int
+    ) -> bool:
+        """Whether ``config`` keeps the reduction over ``block_id`` persistent
+        although its extent passes the backend's reduction thread cap: its
+        threads hold several of its elements each.  Normalization then leaves
+        a persistent ``reduction_loops`` entry unrolled and the strategy
+        dispatch does not force a loop (``TileStrategyDispatch``), except
+        where it normalizes with ``_wide_persistent_rows`` False, as
+        ``BoundKernel.render_rolled_fallback`` does for a config whose
+        persistent form the backend refuses: that rolls the reduction as
+        without this hook.  The default rolls every such reduction."""
+        return False
+
     def normalize_reduction_threads(
         self,
         config_spec: ConfigSpec,
@@ -147,7 +161,15 @@ class BackendSearchSurface:
         *,
         fix_invalid: bool,
         register_tiles: bool,
+        override_persistence: bool,
+        wide_persistent_rows: bool,
     ) -> None:
+        """Fit the reductions of ``config`` to the backend's thread budget;
+        ``override_persistence`` keeps the None of one the override marks
+        persistent (``ReductionLoopSpec.override_persistent``), and
+        ``wide_persistent_rows`` that of one the backend holds in registers
+        on fewer threads than its elements
+        (``keeps_wide_persistent_reduction``)."""
         return
 
     def normalize_after_defaults(

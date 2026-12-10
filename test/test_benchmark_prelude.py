@@ -35,6 +35,7 @@ from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import KernelSequence
+from helion.autotuner.benchmark_prelude import LoadedPrelude
 from helion.autotuner.benchmark_prelude import PreludeFailed
 from helion.autotuner.benchmark_prelude import PreludeOutput
 from helion.autotuner.benchmark_prelude import PreludeRefused
@@ -266,6 +267,67 @@ def test_a_prelude_makes_its_calls_in_order_and_hands_on_what_they_made(
     )
 
 
+def test_a_prelude_copy_runs_the_same_work_on_copies_of_the_callers_tensors(
+    kernels: types.ModuleType,
+) -> None:
+    sequence, tensors = _sequence(kernels)
+    buffer, x = tensors["buffer"], tensors["x"]
+    loaded = sequence.prelude(
+        (tensors["scaled"].view(4, 3)[1:], tensors["pairs"][1], buffer)
+    ).loaded()
+    copy = loaded.copy()
+    originals = {t.untyped_storage().data_ptr() for t in loaded.caller_tensors()}
+    copied = copy.caller_tensors()
+    # (x for the first step, the buffer the second fills and the timed call
+    # reads)
+    assert len(originals) == 2
+    assert originals.isdisjoint(t.untyped_storage().data_ptr() for t in copied)
+    loaded.run()
+    copy.run()
+    assert loaded.args is not None and copy.args is not None
+    for own, other in zip(loaded.args, copy.args, strict=True):
+        assert torch.equal(own, other)
+    # The buffer the second step fills is the one the timed call reads, in
+    # the copy as in the original; the original's buffer is left alone.
+    buffer.zero_()
+    copy.run()
+    assert copy.args[2].untyped_storage().data_ptr() in {
+        t.untyped_storage().data_ptr() for t in copied
+    }
+    assert torch.equal(copy.args[2], torch.full((4,), 3.0))
+    assert torch.equal(buffer, torch.zeros(4))
+    x.mul_(10.0)
+    copy.run()
+    assert torch.equal(
+        copy.args[0], (torch.arange(12.0).reshape(3, 4) * 2.0).view(4, 3)[1:]
+    )
+
+
+def test_a_prelude_copy_copies_what_a_callback_captures(
+    kernels: types.ModuleType,
+) -> None:
+    # An epilogue's operand captured in a closure is an operand of the step
+    # too: the copy reads its own clone of it, which shares storage with the
+    # copy of the same tensor among the plain arguments.
+    bias = torch.arange(4.0)
+
+    def epilogue(t: torch.Tensor) -> torch.Tensor:
+        return t + bias
+
+    loaded = LoadedPrelude([(kernels.total, (bias, epilogue))], [])
+    copy = loaded.copy()
+    (plain, callback) = copy._steps[0][1]
+    assert callback is not epilogue
+    (cell,) = callback.__closure__
+    clone = cell.cell_contents
+    assert clone.untyped_storage().data_ptr() != bias.untyped_storage().data_ptr()
+    assert clone.untyped_storage().data_ptr() == plain.untyped_storage().data_ptr()
+    assert torch.equal(clone, bias)
+    assert {t.untyped_storage().data_ptr() for t in loaded.caller_tensors()} == {
+        bias.untyped_storage().data_ptr()
+    }
+
+
 def test_a_saved_prelude_runs_alike_where_it_is_loaded(
     kernels: types.ModuleType, tmp_path: Path
 ) -> None:
@@ -350,6 +412,17 @@ def test_a_prelude_that_cannot_cross_says_so(tmp_path: Path) -> None:
     prelude = BenchmarkPrelude((PreludeStep(local, (torch.ones(2),)),), ())
     with pytest.raises(PreludeUnsupported, match="cannot reach the benchmark worker"):
         prelude.save(str(tmp_path / "prelude.pt"))
+
+
+def test_the_prelude_regime_setting_takes_flush_or_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HELION_AUTOTUNE_PRELUDE_REGIME", raising=False)
+    assert Settings().autotune_prelude_regime == "flush"
+    monkeypatch.setenv("HELION_AUTOTUNE_PRELUDE_REGIME", "cycle")
+    assert Settings().autotune_prelude_regime == "cycle"
+    with pytest.raises(ValueError, match="flush, cycle"):
+        Settings(autotune_prelude_regime="cycles")
 
 
 def test_timed_behind_names_a_prelude_inside_its_block_only() -> None:
@@ -512,6 +585,32 @@ def test_do_bench_refuses_a_prelude_in_a_regime_without_a_flush_per_call(
         )
 
 
+def test_events_behind_a_flushs_markers_without_an_after_are_foreign_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[flush, marker] twice learns the flush's events; events behind each
+    marker are another process's work unless the caller issued them there
+    (``after``), and the flush is then learned with them counted apart."""
+    marker = benchmarking._TRACE_MARKER
+    device = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(benchmarking, "_trace_marker", lambda: None)
+
+    def trace(*names: str) -> None:
+        monkeypatch.setattr(
+            benchmarking,
+            "_cuda_kernel_events",
+            lambda run: [SimpleNamespace(name=name) for name in names],
+        )
+
+    trace("f", "f", marker, "f", "f", marker)
+    assert benchmarking._traced_flush_events(lambda: None, device) == (2, 0, 6)
+    trace("f", "f", marker, "x", "f", "f", marker, "x")
+    assert benchmarking._traced_flush_events(lambda: None, device) == (0, 0, 8)
+    assert benchmarking._traced_flush_events(
+        lambda: None, device, after=lambda: None
+    ) == (2, 1, 8)
+
+
 def test_a_traced_window_behind_a_prelude_reads_the_candidates_kernels_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -585,6 +684,294 @@ def test_a_traced_window_behind_a_prelude_reads_the_candidates_kernels_only(
     assert released == ["buffer"]
     assert candidate_window(behind, work) == pytest.approx(0.007)
     assert released == ["buffer"]
+
+
+def test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Behind a sequence's work (``KernelSequenceWork``, what the benchmark
+    worker loads) a window is [flush, marker, work, call] per call, and a
+    sample runs from the end of the work's last kernel to the end of the
+    call's: the launch gap after the work counts, and a call launched as a
+    dependent, which starts under the work's tail, adds only what runs past
+    the work's end. Under the old reading both calls read their own 7 us.
+    A dependent that slows the work's last kernel pays for it: its sample
+    starts where that kernel alone ends (its start plus its duration alone,
+    the median of the runs of the work alone that close the session), so it
+    ranks by the sequence's span. A drift of the work between sessions does
+    not enter the samples. A call behind a run of the work shorter than
+    alone may read zero or less: its sample stands, and only a window whose
+    samples' median, or the statistic it is read by, is zero or less has no
+    reading."""
+    pytest.importorskip("triton")
+    # (name, gap after the previous kernel's end in ns, negative under it,
+    # duration in ns)
+    log: list[tuple[str, int, int]] = []
+
+    def launch(name: str, nanoseconds: int, gap: int = 10) -> Callable[[], None]:
+        return lambda: log.append((name, gap, nanoseconds))
+
+    def traced(run: Callable[[], None]) -> list[benchmarking._TraceEvent]:
+        log.clear()
+        run()
+        events, end = [], 0
+        for name, gap, nanoseconds in log:
+            start = end + gap
+            events.append(benchmarking._TraceEvent(name, start, start + nanoseconds))
+            end = max(end, start + nanoseconds)
+        return events
+
+    monkeypatch.setattr(benchmarking, "_kernel_timer_preconditions", lambda group: True)
+    monkeypatch.setattr(benchmarking, "_flush_trace", None)
+    monkeypatch.setattr(
+        benchmarking, "_trace_marker", launch(benchmarking._TRACE_MARKER, 1)
+    )
+    monkeypatch.setattr(benchmarking, "_cuda_kernel_events", traced)
+    event = SimpleNamespace(record=lambda: None, elapsed_time=lambda end: 1.0)
+    device = SimpleNamespace(
+        Event=lambda enable_timing: event, synchronize=lambda: None
+    )
+    flush = launch("flush", 1_000_000)
+
+    class Work(benchmarking.KernelSequenceWork):
+        def run(self) -> None:
+            log.append(("producer", 10, 500_000))
+            log.append(("producer", 10, 300_000))
+
+    def window(
+        candidate: Callable[[], None],
+        prelude: object,
+        return_mode: str = "median",
+        **kwargs: object,
+    ) -> object:
+        # (the flush alone: the work runs after the marker)
+        return benchmarking._do_bench_kernel_durations(
+            candidate,
+            flush,
+            device,
+            warmup=0,
+            rep=1,
+            quantiles=None,
+            return_mode=return_mode,
+            fixed_repetitions=3,
+            prelude=prelude,  # pyrefly: ignore[bad-argument-type]
+            **kwargs,  # pyrefly: ignore[bad-argument-type]
+        )
+
+    work = Work()
+    plain = launch("candidate", 7_000, gap=1_000)
+    assert window(plain, work) == pytest.approx(0.008)
+    assert benchmarking._sequence_work_traces[work] == 2
+    # the plain flush's footprint, shared with every other window
+    assert benchmarking._flush_trace == 1
+    dependent = launch("candidate", 7_000, gap=-2_000)
+    assert window(dependent, work) == pytest.approx(0.005)
+
+    def slowing() -> None:
+        # A dependent whose early start slows the work's last kernel by 5 us:
+        # it starts 6 us under that slowed tail and ends 5 us past it.  From
+        # the work's end it would read 5 us, ahead of the plain call's 8,
+        # although the sequence takes 2 us longer than the plain one's.
+        name, gap, nanoseconds = log[-1]
+        log[-1] = (name, gap, nanoseconds + 5_000)
+        log.append(("candidate", -6_000, 11_000))
+
+    assert window(slowing, work) == pytest.approx(0.010)
+
+    class Drifting(benchmarking.KernelSequenceWork):
+        """Work that runs ``scale`` times its first speed."""
+
+        def __init__(self) -> None:
+            self.scale = 1.0
+
+        def run(self) -> None:
+            log.append(("producer", 10, round(500_000 * self.scale)))
+            log.append(("producer", 10, round(300_000 * self.scale)))
+
+    def delaying() -> None:
+        # A dependent that delays the work's last kernel by 2 us, starting 2
+        # us under the slowed tail and ending 7 us past it: the sequence ends
+        # 1 us later than the plain launch's, so it reads 1 us more.
+        name, gap, nanoseconds = log[-1]
+        log[-1] = (name, gap, nanoseconds + 2_000)
+        log.append(("candidate", -2_000, 9_000))
+
+    # Every session takes the span of the work alone from its own runs,
+    # so a drift of the work between windows does not enter the samples. A
+    # span learned in the first window would charge the plain launch the 8 us
+    # its work slowed by in the second (16 us), and would read the dependent
+    # 2 us faster than the plain launch in the third, whose work runs faster
+    # (7 us: from the delayed end of the work, before the learned span).
+    drifting = Drifting()
+    assert window(plain, drifting) == pytest.approx(0.008)
+    drifting.scale = 1.01
+    assert window(plain, drifting) == pytest.approx(0.008)
+    drifting.scale = 0.99
+    assert window(plain, drifting) == pytest.approx(0.008)
+    assert window(delaying, drifting) == pytest.approx(0.009)
+
+    class Settling(benchmarking.KernelSequenceWork):
+        """Work whose last kernel runs ``extra`` ns longer from the fourth
+        run of a session on: the runs of the work alone, which close the
+        session, read it longer than the three timed calls' work did."""
+
+        def __init__(self, extra: int) -> None:
+            self.extra = extra
+
+        def run(self) -> None:
+            runs = sum(1 for name, _gap, _ns in log if name == "producer") // 2
+            log.append(("producer", 10, 500_000))
+            log.append(("producer", 10, 300_000 + (self.extra if runs >= 3 else 0)))
+
+    # The alone runs read the last kernel 2 us longer: the plain launch reads
+    # 2 us less (6 us), as every call of the window does, so the dependent
+    # that slows the work still ranks behind it (5 us longer: 3 against 5 us,
+    # whose sequence ends 2 us later). With 12 us longer every call reads -4
+    # us: the window has no reading rather than the fastest.
+    assert window(plain, Settling(2_000)) == pytest.approx(0.006)
+    assert window(plain, Settling(5_000)) == pytest.approx(0.003)
+    assert window(slowing, Settling(5_000)) == pytest.approx(0.005)
+    with pytest.raises(benchmarking.KernelTraceUnreadable, match="zero or less"):
+        window(plain, Settling(12_000), unreadable_reads_infinite=False)
+
+    class Varying(benchmarking.KernelSequenceWork):
+        """Work whose last kernel runs ``shifts`` ns longer than alone in the
+        three timed calls of a session, and as long as alone in the runs
+        alone that close it: a long GEMM's spread from call to call."""
+
+        def __init__(self, *shifts: int) -> None:
+            self.shifts = shifts
+
+        def run(self) -> None:
+            runs = sum(1 for name, _gap, _ns in log if name == "producer") // 2
+            shift = self.shifts[runs] if runs < 3 else 0
+            log.append(("producer", 10, 500_000))
+            log.append(("producer", 10, 300_000 + shift))
+
+    # A 3 us call 1 us behind work whose last kernel varies by 5 us: behind
+    # the short run it reads -1 us, which left the window without a reading.
+    # Its sample stands beside the others' 9 and 4 us, and the window reads
+    # their median, 4 us.
+    short = launch("candidate", 3_000, gap=1_000)
+    jittering = Varying(-5_000, 5_000, 0)
+    assert window(short, jittering, return_mode="all") == pytest.approx(
+        [-0.001, 0.009, 0.004]
+    )
+    assert window(short, jittering) == pytest.approx(0.004)
+    # (a dependent that slows the work pays for it there too: 5, 15, 10 us)
+    assert window(slowing, jittering) == pytest.approx(0.010)
+    # Behind a run 20 us short the call reads -16 us beside 4 and 4: the
+    # median reads 4 us, but the mean (-2.67 us) and the minimum would rank
+    # as the fastest, so a window read by them has no reading.
+    lopsided = Varying(-20_000, 0, 0)
+    assert window(short, lopsided) == pytest.approx(0.004)
+    for mode in ("mean", "min"):
+        with pytest.raises(benchmarking.KernelTraceUnreadable, match="zero or less"):
+            window(short, lopsided, return_mode=mode, unreadable_reads_infinite=False)
+    # A window whose calls launch nothing past the work has no reading, and
+    # neither has one whose calls end inside the work's tail: they add
+    # nothing to the span, and their own end minus the work's reads -0.15 ms.
+    with pytest.raises(benchmarking.KernelTraceUnreadable, match="could not split"):
+        window(lambda: None, work, unreadable_reads_infinite=False)
+    with pytest.raises(
+        benchmarking.KernelTraceUnreadable, match="ended inside its work's tail"
+    ):
+        window(
+            launch("candidate", 100_000, gap=-250_000),
+            work,
+            unreadable_reads_infinite=False,
+        )
+
+    # do_bench hands the trace timer the flush alone behind such work, and
+    # the work with the flush behind any other prelude.
+    runtime = pytest.importorskip("triton.runtime")
+    flushes: list[object] = []
+    monkeypatch.setattr(
+        runtime.driver,
+        "_active",
+        SimpleNamespace(
+            get_device_interface=lambda: device,
+            get_empty_cache_for_benchmark=lambda: "buffer",
+            clear_cache=lambda buffer: None,
+        ),
+    )
+    monkeypatch.setattr(benchmarking, "_release_l2_pins", lambda buffer: None)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+
+    def recorded(
+        fn: object, clear_cache: object, di: object, **kwargs: object
+    ) -> float:
+        flushes.append(clear_cache)
+        return 1.0
+
+    monkeypatch.setattr(benchmarking, "_do_bench_kernel_durations", recorded)
+    for prelude in (work, LoggedPrelude([])):
+        benchmarking.do_bench(
+            lambda: None,
+            fixed_repetitions=1,
+            pre_warmed=True,
+            l2_flush_mode="kernel",
+            prelude=prelude,  # pyrefly: ignore[bad-argument-type]
+        )
+    alone, behind = flushes
+    # (the flush is the driver's clear_cache on its buffer)
+    assert isinstance(alone, functools.partial) and alone.args == ("buffer",)
+    assert isinstance(behind, functools.partial)
+    assert behind.func is benchmarking._flush_then_prelude
+
+
+def test_sequence_work_that_differs_from_run_to_run_has_no_trace_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The events of a sequence's work after the marker are learned once
+    per prelude; work whose two runs differ has no trace reading."""
+    pytest.importorskip("triton")
+    log: list[str] = []
+
+    def traced(run: Callable[[], None]) -> list[benchmarking._TraceEvent]:
+        log.clear()
+        run()
+        return [
+            benchmarking._TraceEvent(name, index, index + 1)
+            for index, name in enumerate(log)
+        ]
+
+    monkeypatch.setattr(
+        benchmarking, "_trace_marker", lambda: log.append(benchmarking._TRACE_MARKER)
+    )
+    monkeypatch.setattr(benchmarking, "_cuda_kernel_events", traced)
+    monkeypatch.setattr(
+        benchmarking, "_make_l2_cache_clearer", lambda: lambda: log.append("flush")
+    )
+    monkeypatch.setattr(benchmarking, "_flush_trace", None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    class Work(benchmarking.KernelSequenceWork):
+        def __init__(self, launches: list[int]) -> None:
+            self.launches = launches
+
+        def run(self) -> None:
+            log.extend(["producer"] * self.launches.pop(0))
+
+    steady = Work([2, 2])
+    assert benchmarking.prelude_trace_unready_reason(steady) is None
+    assert benchmarking._sequence_work_traces[steady] == 2
+    assert steady not in benchmarking._prelude_flush_traces
+    # (learned once: a second question traces nothing)
+    assert benchmarking.prelude_trace_unready_reason(steady) is None
+    varying = Work([2, 3])
+    reason = benchmarking.prelude_trace_unready_reason(varying)
+    assert reason is not None and "not the same" in reason
+    assert benchmarking._sequence_work_traces[varying] == -1
+
+
+def test_the_worker_loads_a_sequence_s_work() -> None:
+    """The benchmark worker's prelude is the kernel calls before the
+    candidate in its sequence, so the trace timer reads candidates behind
+    it from the end of that work; better-benchmark's ``ReleaseL2Pins``
+    (the sweep its cold timer runs behind) is no such work."""
+    assert issubclass(benchmark_job.LoadedPrelude, benchmarking.KernelSequenceWork)
+    assert not issubclass(LoggedPrelude, benchmarking.KernelSequenceWork)
 
 
 def test_work_that_differs_from_run_to_run_has_no_trace_reading(
@@ -711,6 +1098,48 @@ def test_a_benchmark_job_times_its_candidate_behind_the_saved_prelude(
     prelude.run()
     assert behind["call"]() == expected
     assert seen[-1][0] != seen[0][0]
+
+
+def test_a_benchmark_job_in_the_cycle_regime_times_its_candidate_in_cycles(
+    monkeypatch: pytest.MonkeyPatch, kernels: types.ModuleType, tmp_path: Path
+) -> None:
+    sequence, tensors = _sequence(kernels)
+    trusted = (tensors["scaled"], tensors["buffer"])
+    path = str(tmp_path / "cycle_prelude.pt")
+    sequence.prelude(trusted).save(path)
+    cycles: list[tuple[object, ...]] = []
+
+    def time_cycles(
+        fn: object,
+        prelude: object,
+        *,
+        rep: float,
+        warmup: int,
+        fixed_repetitions: int | None,
+    ) -> float:
+        cycles.append((fn, prelude, rep, warmup, fixed_repetitions))
+        return 3.0
+
+    def candidate(scaled: torch.Tensor, buffer: torch.Tensor) -> float:
+        return float(scaled.sum() + buffer.sum())
+
+    calls = _job_stand_ins(monkeypatch, candidate, trusted)
+    monkeypatch.setattr(benchmark_job, "time_sequence_cycles", time_cycles)
+    job = benchmark_job.BenchmarkJob(
+        None,
+        "unused",
+        warmup=2,
+        rep=40,
+        fixed_repetitions=3,
+        prelude_path=path,
+        prelude_regime="cycle",
+    )
+    assert job() == 3.0
+    assert cycles == [(candidate, load_prelude(path), 40, 2, 3)] and calls == []
+    # Without a prelude the regime names nothing: the job times its
+    # candidate as it always did.
+    assert benchmark_job.BenchmarkJob(None, "unused", prelude_regime="cycle")() == 5.0
+    assert len(cycles) == 1 and len(calls) == 1
 
 
 def test_a_prelude_that_fails_before_the_candidate_runs_says_so(
@@ -1041,6 +1470,11 @@ def test_a_provider_hands_its_preludes_file_to_every_worker_job(
         len, warmup=1, rep=50, l2_flush_mode="kernel"
     )
     assert [job.prelude_path for job in jobs] == [None, "prelude.pt"]
+    # and the search's regime behind it
+    assert [job.prelude_regime for job in jobs] == ["flush", "flush"]
+    provider.settings = Settings(autotune_prelude_regime="cycle")
+    provider._run_subprocess_benchmark_job(len, warmup=1, rep=50)
+    assert jobs[-1].prelude_regime == "cycle"
     # Its finalists share the prelude's tensors: no private copies.
     provider._benchmark_prelude = BenchmarkPrelude((PreludeStep(len, ((),)),), ())
     provider._private_argument_copies_disabled = False
@@ -1082,9 +1516,11 @@ def test_a_search_behind_a_prelude_reads_in_the_worker(
     with pytest.raises(exc.AutotuneError, match="behind a benchmark prelude"):
         search.mirrored_rebenchmark([object(), object()], desc="refinement")
 
-    def policy(prelude: BenchmarkPrelude | None) -> tuple[str, bool]:
+    def policy(
+        prelude: BenchmarkPrelude | None, regime: str = "flush"
+    ) -> tuple[str, bool]:
         stand_in = SimpleNamespace(
-            settings=Settings(),
+            settings=Settings(autotune_prelude_regime=regime),
             _benchmark_provider_cls=LocalBenchmarkProvider,
             _benchmark_prelude=prelude,
             _search_policy_cacheable=True,
@@ -1115,6 +1551,17 @@ def test_a_search_behind_a_prelude_reads_in_the_worker(
 
     key = behind(kernels.scale, x, 2.0, timed=(PreludeOutput(0, 0, (4, 3), (3, 1), 0),))
     assert key not in (policy(None)[0], policy(prelude)[0])
+    # The cycle regime's winners have keys of their own behind the same
+    # work; a search without a prelude keeps its key in either regime.
+    cycle_key, cacheable = policy(
+        BenchmarkPrelude(
+            (PreludeStep(kernels.scale, (x, 2.0)),),
+            (PreludeOutput(0, 0, (4, 3), (3, 1), 0),),
+        ),
+        "cycle",
+    )
+    assert cacheable and cycle_key != key
+    assert policy(None, "cycle") == policy(None)
     assert key == behind(
         kernels.scale,
         torch.zeros(4, 3),

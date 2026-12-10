@@ -23,6 +23,7 @@ from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -124,38 +125,53 @@ def _m_pair_seeds(spec: object) -> list[dict[str, object]]:
 
 @onlyBackends(["cute"])
 class TestCuteTcgen05MPairSeeds(TestCase):
-    def _assert_deep_m_pair_seeds(self, args: tuple[torch.Tensor, ...]) -> None:
+    def _assert_deep_m_pair_seeds(
+        self, args: tuple[torch.Tensor, ...], *, multi_wave: bool = False
+    ) -> None:
         spec = _bind(_make_plain_gemm(), args).config_spec
         tcgen05 = spec._cute_tcgen05_config
         self.assertTrue(repair._m_pair_block_m_is_valid(tcgen05))
         m_pair = _m_pair_seeds(spec)
         deep = [seed for seed in m_pair if seed["block_sizes"][2] == 64]
         shallow = [seed for seed in m_pair if seed["block_sizes"][2] == 128]
+        non_fb_shallow = [
+            seed for seed in shallow if not seed.get("tcgen05_fallback_cluster")
+        ]
+        non_fb_deep = [
+            seed for seed in deep if not seed.get("tcgen05_fallback_cluster")
+        ]
         # The bk=128 pair seeds (2x1 and the 2x2 super-tile) come first and
         # keep their shallow ring; the deep ring follows on both clusters.
-        self.assertEqual(len(shallow), 2)
+        # Multi-wave 512x256 grids (>= 1 slot per 4 SMs) also emit the
+        # complete-arena ab=4 c=2 l2=[4] pair and fallback-cluster twins.
+        self.assertEqual(len(non_fb_shallow), 2)
+        self.assertEqual(len(shallow), 3 if multi_wave else 2)
         self.assertEqual(
-            [seed["tcgen05_cluster_n"] for seed in deep],
-            [2, 1],
+            [seed["tcgen05_cluster_n"] for seed in non_fb_deep],
+            [2, 1, 2, 1] if multi_wave else [2, 1],
         )
+        self.assertEqual(len(deep), 7 if multi_wave else 2)
         all_seeds = [dict(seed.config) for seed in spec.autotune_seed_configs()]
         self.assertLess(
-            max(all_seeds.index(seed) for seed in shallow),
-            min(all_seeds.index(seed) for seed in deep),
+            max(all_seeds.index(seed) for seed in non_fb_shallow),
+            min(all_seeds.index(seed) for seed in non_fb_deep),
         )
-        for seed in deep:
+        for seed in non_fb_deep:
             self.assertEqual(
                 seed["block_sizes"], [PAIR_BM, TCGEN05_TWO_CTA_BLOCK_N, 64]
             )
             self.assertEqual(seed["pid_type"], "persistent_interleaved")
             self.assertEqual(seed["tcgen05_cluster_m"], 2)
-            # Three 48 KiB stages plus the four-deep (128, 32) C ring fit
-            # the 199 KiB AB budget; four stages do not fit even a two-deep
-            # ring.
-            self.assertEqual(seed["tcgen05_ab_stages"], 3)
+            expected_shapes = {(3, 4, 1), (4, 2, 4)} if multi_wave else {(3, 4, 1)}
+            self.assertIn(
+                (
+                    seed["tcgen05_ab_stages"],
+                    seed["tcgen05_c_stages"],
+                    seed["l2_groupings"][0],
+                ),
+                expected_shapes,
+            )
             self.assertEqual(seed["tcgen05_acc_stages"], 2)
-            self.assertEqual(seed["tcgen05_c_stages"], 4)
-            self.assertEqual(seed["l2_groupings"], [1])
             self.assertEqual(seed["indexing"], ["tensor_descriptor"] * 3)
             # Like every tcgen05 seed where the knob is searched (sm_100).
             self.assertIs(seed["cute_pdl"], True)
@@ -280,7 +296,10 @@ class TestCuteTcgen05MPairSeeds(TestCase):
     ) -> None:
         x = torch.empty([4096, 4096], dtype=torch.bfloat16)
         y = torch.empty([4096, 4096], dtype=torch.bfloat16)
-        self._assert_deep_m_pair_seeds((x, y))
+        # 4096^3 has 64 2x2 512x256 slots (>= 37 on 148-SM B200), so it is
+        # multi-wave and also receives the ab=4 c=2 l2=[4] pair and fallback
+        # twins.
+        self._assert_deep_m_pair_seeds((x, y), multi_wave=True)
 
     def test_a_k_tail_seeds_the_deep_pair_ring(self) -> None:
         """K = 31 x 64 + 32: the TMA producer issues the partial last K tile
@@ -302,14 +321,6 @@ class TestCuteTcgen05MPairSeeds(TestCase):
                 ),
             ),
             (
-                _make_bias_gemm(),
-                (
-                    torch.empty([2048, 4096], dtype=torch.float16),
-                    torch.empty([4096, 2048], dtype=torch.float16),
-                    torch.empty([2048, 2048], dtype=torch.float16),
-                ),
-            ),
-            (
                 _make_batched_gemm(),
                 (
                     torch.empty([4, 1024, 512], dtype=torch.float16),
@@ -325,6 +336,26 @@ class TestCuteTcgen05MPairSeeds(TestCase):
                 any(seed["block_sizes"][2] == 64 for seed in _m_pair_seeds(spec)),
                 [tuple(t.shape) for t in args],
             )
+        # 2-D residual aux epilogues on whole 512-row grids now receive M-pair
+        # deep seeds (including epi_tma and CLC variants).
+        aux_spec = _bind(
+            _make_bias_gemm(),
+            (
+                torch.empty([2048, 4096], dtype=torch.float16),
+                torch.empty([4096, 2048], dtype=torch.float16),
+                torch.empty([2048, 2048], dtype=torch.float16),
+            ),
+        ).config_spec
+        aux_deep = seeds._m_pair_deep_seed_configs(aux_spec._cute_tcgen05_config)
+        self.assertTrue(
+            any(s.config.get("tcgen05_aux_load_mode") == "epi_tma" for s in aux_deep)
+        )
+        self.assertTrue(
+            any(
+                s.config.get("tcgen05_persistence_model") == "clc_persistent"
+                for s in aux_deep
+            )
+        )
 
     def test_deep_pair_seeds_need_the_b200_smem_budget(self) -> None:
         """Without a recorded AB budget the ring cannot be sized: no seeds."""
@@ -335,6 +366,37 @@ class TestCuteTcgen05MPairSeeds(TestCase):
         self.assertEqual(len(seeds._m_pair_deep_seed_configs(tcgen05)), 2)
         with patch.object(tcgen05, "ab_stages_three_search_constraints", None):
             self.assertEqual(seeds._m_pair_deep_seed_configs(tcgen05), [])
+
+    def test_m_pair_refuses_dedicated_c_input_producer_warp(self) -> None:
+        """M-paired block_m=512 refuses a dedicated c_input producer warp
+        (aux_producer only produces one 256-row tile per work tile)."""
+        with cpu_target():
+            bound = _make_bias_gemm()._bind_isolated(
+                (
+                    torch.empty([2048, 4096], dtype=torch.bfloat16),
+                    torch.empty([4096, 2048], dtype=torch.bfloat16),
+                    torch.empty([2048, 2048], dtype=torch.bfloat16),
+                )
+            )
+            cfg = helion.Config(
+                block_sizes=[512, 256, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=2,
+                tcgen05_acc_stages=2,
+                tcgen05_c_stages=2,
+                tcgen05_strategy="role_local_with_scheduler",
+                tcgen05_warp_spec_scheduler_warps=1,
+                tcgen05_warp_spec_c_input_warps=1,
+            )
+            with self.assertRaisesRegex(
+                helion.exc.BackendUnsupported, "c_input producer warp"
+            ):
+                bound.to_code(cfg)
+            repaired = dict(cfg.config)
+            bound.config_spec.normalize(repaired, _fix_invalid=True)
+            self.assertEqual(repaired["block_sizes"][0], 256)
 
 
 if __name__ == "__main__":

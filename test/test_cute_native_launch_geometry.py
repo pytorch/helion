@@ -49,8 +49,13 @@ def _capture_plans() -> Iterator[
     plans: list[tuple[CuteDeviceFunctionState, CuteTcgen05MatmulPlan]] = []
     original = CuteDeviceFunctionState.register_tcgen05_matmul_plan
 
-    def register(state: CuteDeviceFunctionState, plan: CuteTcgen05MatmulPlan) -> None:
-        original(state, plan)
+    def register(
+        state: CuteDeviceFunctionState,
+        plan: CuteTcgen05MatmulPlan,
+        *,
+        graph: torch.fx.Graph,
+    ) -> None:
+        original(state, plan, graph=graph)
         plans.append((state, plan))
 
     with patch.object(

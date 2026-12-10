@@ -165,6 +165,11 @@ def _old_tcgen05_cluster(config: Mapping[str, object], key: str) -> int:
     return max(1, min(2, _old_tcgen05_config_int(config, key, 1)))
 
 
+def _old_tcgen05_cluster_m(config: Mapping[str, object], key: str) -> int:
+    value = _old_tcgen05_config_int(config, key, 1)
+    return 4 if value == 4 else max(1, min(2, value))
+
+
 def _old_tcgen05_epi_warp_groups(config: Mapping[str, object]) -> int:
     groups = _old_tcgen05_config_int(config, TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1)
     return groups if groups in TCGEN05_EPI_WARP_GROUP_CHOICES else 1
@@ -269,7 +274,7 @@ _PARITY: dict[str, tuple[str, _Reader, _Reader]] = {
     "cluster_m_knob": (
         knobs.CLUSTER_M_KEY,
         knobs.cluster_m_knob,
-        lambda c: _old_tcgen05_cluster(c, knobs.CLUSTER_M_KEY),
+        lambda c: _old_tcgen05_cluster_m(c, knobs.CLUSTER_M_KEY),
     ),
     "cluster_n_knob": (
         knobs.CLUSTER_N_KEY,
@@ -354,8 +359,10 @@ def test_reader_rules_are_distinct() -> None:
     # layer's reader is any positive int.
     assert knobs.launch_epi_warp_groups_knob({"tcgen05_epi_warp_groups": 8}) == 1
     assert knobs.epi_warp_groups_knob({"tcgen05_epi_warp_groups": 8}) == 8
-    # Clamping, not refusing: 3 is read as the two-CTA extent.
+    # Clamping, not refusing: 3 is read as the two-CTA extent, while 4 is
+    # preserved for 4x1 two-pair B-multicast clusters on cluster_m.
     assert knobs.cluster_m_knob({"tcgen05_cluster_m": 3}) == 2
+    assert knobs.cluster_m_knob({"tcgen05_cluster_m": 4}) == 4
     assert knobs.cluster_n_knob({"tcgen05_cluster_n": 0}) == 1
 
 

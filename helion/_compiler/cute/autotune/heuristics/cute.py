@@ -38,8 +38,12 @@ from torch.fx import Node
 
 from ....._utils import prev_power_of_2
 from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
+from .....autotuner.config_spec import _CUTE_VECTOR_WIDTH_CHOICES
 from .....autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from .....autotuner.config_spec import get_valid_eviction_policies
+from .....exc import InvalidConfig
+from .....language._gelu_tanh_approx import _gelu_erf
+from .....language._gelu_tanh_approx import _gelu_tanh_approx
 from .....language._tracing_ops import _host_tensor
 from .....language.inline_asm_ops import inline_asm_elementwise
 from .....language.memory_ops import load as language_load
@@ -76,13 +80,16 @@ from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import _tile_index_block
 from ...flat_gather_lane import row_is_multiple_of
 from ...fuse_two_pass_loads import FORWARDED_DTYPES
+from ...grouped_ab_k import physical_grouped_ab_k
 from ...grouped_d_shift import d_shift_searched
 from ...grouped_full_coverage import FULL_COVERAGE_PIPELINES
 from ...grouped_full_coverage import full_coverage_index_domain
 from ...grouped_full_coverage import full_coverage_pipeline_supported
 from ...grouped_full_coverage import full_coverage_smem_upper_bound
+from ...grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ...grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ...grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
+from ...grouped_panel_raster import grouped_device_panel_index_domain
 from ...grouped_row_union import PAIRED_CLC
 from ...grouped_row_union import PAIRED_CLC_SCHEDULE
 from ...grouped_row_union import SCHEDULE_KEY as GROUPED_ROW_UNION_SCHEDULE_KEY
@@ -120,10 +127,14 @@ from ...sweep_values import MIN_SAVED_COST
 from ...sweep_values import _pure_asm_instructions
 from ...tcgen05_config import TCGEN05_GROUPED_DYNAMIC_AB4_STAGE
 from ...tcgen05_config import facts
+from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
+from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
@@ -131,19 +142,26 @@ from ...tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE
 from ...tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE_LOCAL
+from ...tcgen05_constants import TCGEN05_GROUPED_MIXED_ROWS_SEED_ROW_TILES
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_DYNAMIC
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_STATIC
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
+from ...tcgen05_constants import TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
+from ...tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
+from ...tcgen05_constants import TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE
 from ...tcgen05_constants import TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CLC_MAX_CLUSTERS
 from ...tcgen05_constants import TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_COMMON_K_BLOCK_PAIRS
 from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_MAX
+from ...tcgen05_constants import TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
+from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
+from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES
@@ -157,12 +175,24 @@ from ...tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
 from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_BOTH_FORMS_INSTRUCTIONS
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_EXPENSIVE_LIBRARY_CALLS
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_LOOPED
+from ...tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_UNROLLED
 from ...tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
+from ...tcgen05_constants import tcgen05_grouped_mn_bind_unseeded
+from ...tcgen05_constants import tcgen05_grouped_mn_seed_smem_bytes
+from ...tcgen05_constants import tcgen05_grouped_mn_tile_unseeded
+from ...tcgen05_constants import tcgen05_grouped_nm_seed_smem_bytes
+from ...tcgen05_constants import tcgen05_grouped_worklist_block_sizes
 from ...tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ...tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ...tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
+from ...tcgen05_constants import tcgen05_worklist_program_tile
 from ...thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ...thread_budget import MAX_THREADS_PER_BLOCK
+from ...tile_packing import TILES_PER_BLOCK_CHOICES
 from ...unpadded_rows import unpadded_row_layout
 from ..config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
 from ..config_keys import CUTE_CHUNK_PREPARE_SCHEDULE_KEY
@@ -172,6 +202,7 @@ from ..config_keys import CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY
 from ..config_keys import CUTE_GDN_RECURRENCE_MMA_M_KEY
 from ..config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
 from ..config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
+from ..config_keys import CUTE_MASKED_PACKETS_KEY
 from ..config_keys import _cute_chunk_recurrence_config_is_safe
 from ..flash_surface import cute_flash_gated_seed_configs
 from ..flash_surface import cute_flash_seed_configs
@@ -199,6 +230,7 @@ log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -1056,6 +1088,7 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         device_ir: DeviceIR,
         *,
         packet_bytes: int = 16,
+        block_id: int | None = None,
     ) -> Config | None:
         """One ``packet_bytes`` vector per thread across a warp-aligned CTA.
 
@@ -1063,22 +1096,36 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         V exactly covers each thread's slice, so the layout needs
         ``num_threads = N / V`` on the reduction block.  Requires a persistent
         (unrolled) static power-of-two extent -- a dynamic extent is masked and
-        never vectorized, whatever its size hint -- and at least one full warp
-        of threads.  ``packet_bytes=32`` seeds the SM100 32-byte packet (half
-        the threads, one LDG.256 per thread: batch_softmax's 1024-wide fp16
-        rows run at quack's speed with 64 threads x V16 where 128 x V8 is 5%
-        and the rolled forms 10-25% slower).
+        never vectorized, whatever its size hint -- and whole warps of threads,
+        at least one and at most the reduction thread cap: the threads, not
+        the extent, meet the cap.  ``packet_bytes=32`` seeds the SM100 32-byte
+        packet (half the threads, one LDG.256 per thread: batch_softmax's
+        1024-wide fp16 rows run at quack's speed with 64 threads x V16 where
+        128 x V8 is 5% and the rolled forms 10-25% slower).
+
+        ``block_id`` is the reduced row, by default the block of the kernel's
+        reduction loop.  A row with a loop is left persistent (``None`` in
+        its ``reduction_loops`` slot); past the cap it takes the layout where
+        the normalized seed stays persistent and gets no seed where it rolls
+        (``two_packet_rolled_row_seed_config`` seeds the rolled form).  It
+        stays persistent where ``cute_config_forms_wide_vector_row`` keeps it
+        so (2048 bf16 elements on 256 threads of one 16-byte packet), and
+        where the row's ``reduction_loops`` slot is pinned
+        (``persistent_reason``), which normalization never rolls.  A row
+        without one (``CuteLooplessVectorRowHeuristic``) is persistent at any
+        width, so only its ``N / V`` threads must fit the budget, and the
+        seed names no loop.
         """
         spec = env.config_spec
-        rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
         max_threads = spec.max_reduction_threads or 1024
-        block_id = rl_spec.block_id
+        if block_id is None:
+            block_id = cast("ReductionLoopSpec", spec.reduction_loops[0]).block_id
+        looped = block_id in spec.reduction_loops.valid_block_ids()
         extent = _cute_static_block_extent(env, block_id)
         if extent is None:
             return None
         if (
-            extent > max_threads
-            or extent & (extent - 1)
+            extent & (extent - 1)
             or block_id not in spec.num_threads.valid_block_ids()
             or block_id not in spec.cute_vector_widths.valid_block_ids()
         ):
@@ -1094,18 +1141,78 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         if vec not in choices or extent % vec:
             return None
         threads = extent // vec
-        if threads < 32 or threads % 32:
+        if threads < 32 or threads % 32 or threads > max_threads:
             return None
         seed: dict[str, Any] = {
             "block_sizes": [1] * len(spec.block_sizes),
             "num_threads": _seq_config_list(spec.num_threads, {block_id: threads}),
-            "reduction_loops": [None],
-            "cute_vector_widths": _seq_config_list(
-                spec.cute_vector_widths, {block_id: vec}
-            ),
-            **cls._row_reload_entries(spec, block_id),
         }
-        return Config(**seed)
+        if looped:
+            seed["reduction_loops"] = _seq_config_list(
+                spec.reduction_loops, {block_id: None}
+            )
+        seed["cute_vector_widths"] = _seq_config_list(
+            spec.cute_vector_widths, {block_id: vec}
+        )
+        seed.update(cls._row_reload_entries(spec, block_id))
+        config = Config(**seed)
+        if looped and extent > max_threads:
+            # Past the cap, normalization rolls a row that
+            # ``cute_config_forms_wide_vector_row`` declines (an argmax's, a
+            # kernel of several roots'): without this check 64 x 2048 bf16
+            # argmax rows get two more seeds that normalize to its loop of 32,
+            # and two root loops of 2048-wide sums two that normalize to a
+            # loop of 1024.  No train or carried kernel has one;
+            # test_a_row_past_the_cap_that_rolls_takes_no_one_vector_seed
+            # pins the argmax rows.
+            try:
+                normalized = spec.normalized_config(config)
+            except InvalidConfig:
+                return None
+            if (
+                spec.reduction_loops.config_get(normalized.reduction_loops, block_id, 0)
+                is not None
+                or spec.num_threads.config_get(normalized.num_threads, block_id, 0)
+                != threads
+            ):
+                return None
+        return config
+
+    @classmethod
+    def past_cap_vector_row_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """The one-vector rows ``get_seed_configs`` plants for a row whose
+        reduction loop slot is past the reduction thread cap
+        (``multiwarp_vector_row_seed_config``: the 16-byte packet and, on
+        SM100, the 32-byte one), none for a row within the cap.
+        ``postprocess_seed_configs`` drops them where the seeds before them
+        take row-stream retention twins."""
+        spec = env.config_spec
+        if not spec.reduction_loops:
+            return []
+        block_id = cast("ReductionLoopSpec", spec.reduction_loops[0]).block_id
+        extent = _cute_static_block_extent(env, block_id)
+        if extent is None or extent <= (spec.max_reduction_threads or 1024):
+            return []
+        return cls.vector_row_seed_configs(env, device_ir)
+
+    @classmethod
+    def vector_row_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, block_id: int | None = None
+    ) -> list[Config]:
+        """The one-vector rows of ``multiwarp_vector_row_seed_config`` over
+        ``block_id``, in the order ``get_seed_configs`` plants them: the
+        16-byte packet, then, where the target loads them, the 32-byte one
+        (twice the vector width, so never the same seed)."""
+        seeds = [
+            cls.multiwarp_vector_row_seed_config(
+                env, device_ir, packet_bytes=packet_bytes, block_id=block_id
+            )
+            for packet_bytes in (16, 32)
+            if packet_bytes == 16 or _loads_32_byte_packets(env.config_spec)
+        ]
+        return [seed for seed in seeds if seed is not None]
 
     ROLLED_ROW_PACKETS_PER_THREAD = 2
 
@@ -1366,13 +1473,8 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         if primary is None:
             return None
         seeds = [primary]
-        for packet_bytes in (16, 32):
-            if packet_bytes == 32 and not _loads_32_byte_packets(env.config_spec):
-                continue
-            alternate = cls.multiwarp_vector_row_seed_config(
-                env, device_ir, packet_bytes=packet_bytes
-            )
-            if alternate is not None and alternate not in seeds:
+        for alternate in cls.vector_row_seed_configs(env, device_ir):
+            if alternate not in seeds:
                 seeds.append(alternate)
         rolled = cls.two_packet_rolled_row_seed_config(env, device_ir)
         if rolled is not None and rolled not in seeds:
@@ -1629,6 +1731,9 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
     backend = "cute"
     priority = 30
     promote_seed_to_default = True
+    # The narrower tile of a short grid depends on the SM count
+    # (_short_grid_tile).
+    CACHE_SPECIALIZATION_FACTS = frozenset({"device_num_sm"})
     VECTOR_THREADS = 8
 
     @classmethod
@@ -1669,6 +1774,17 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
         if vec <= 1:
             return None
         tile_block = min(int(numel), cls.VECTOR_THREADS * vec)
+        if tile_block == int(numel):
+            # An extent of fewer than VECTOR_THREADS vectors is tiled by the
+            # widest power of two that divides it, as block sizes are powers of
+            # two: a column sum over 48 bf16 columns takes 16 (three tiles of
+            # two vector threads). The extent itself, block_sizes=[48], is no
+            # block size; as the promoted default it failed every config
+            # before the first ran ("config[block_sizes][0] must be a power
+            # of two, got 48").
+            tile_block = prev_power_of_2(tile_block)
+            while tile_block > vec and int(numel) % tile_block:
+                tile_block //= 2
         if tile_block % vec or (int(numel) % tile_block):
             return None
         tile_threads = tile_block // vec
@@ -1744,7 +1860,9 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
-        """``[primary, primary + schedule knobs, finer tile + schedule knobs]``.
+        """``[primary, primary + schedule knobs, finer tile + schedule knobs,
+        narrower tile + schedule knobs]`` (``_short_grid_tile``: for a grid of
+        fewer CTAs than half the SMs).
 
         The primary stays the autotune-off default.  The alternates make the
         schedule knobs searchable (``_flat_fields`` offers a knob only when a
@@ -1786,7 +1904,96 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
                 {tile_block_id: tile_threads, reduction_block_id: finer},
             )
             alternates.append(Config.from_dict(finer_seed))
+        narrow = cls._short_grid_tile(env, device_ir, geometry)
+        if narrow is not None:
+            narrow_block, narrow_vec = narrow
+            narrow_seed = deepcopy(primary.config) | cls.SCHEDULE_KNOBS
+            narrow_seed["block_sizes"] = [
+                narrow_block if block_id == tile_block_id else 1
+                for block_id in spec.block_sizes.valid_block_ids()
+            ]
+            narrow_seed["cute_vector_widths"] = _seq_config_list(
+                spec.cute_vector_widths, {tile_block_id: narrow_vec}
+            )
+            alternates.append(Config.from_dict(narrow_seed))
         return [primary, *alternates]
+
+    @classmethod
+    def _short_grid_tile(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        geometry: tuple[int, int, int, int, int, int],
+    ) -> tuple[int, int] | None:
+        """``(tile block, vector width)`` of a narrower register tile for a
+        grid of fewer CTAs than half the SMs (the tiles of the vectorized
+        block times the CTAs of the grid's other blocks,
+        ``_other_block_ctas()``): the tile and its vectors halved together,
+        the same vector and reduction threads taking half the columns each,
+        while the grid stays that short and the vectors keep two elements or
+        more; None when the tile already fills that many CTAs. The primary's
+        eight vector threads of 16-byte vectors leave a column sum over a few
+        hundred columns a dozen CTAs, too few to fill the GPU."""
+        tile_block_id, tile_block, _tile_threads, _reduction, _threads, vec = geometry
+        num_sm = _device_num_sm(env)
+        if num_sm is None:
+            return None
+        numel = int(env.block_sizes[tile_block_id].numel)
+        other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+        if other_ctas is None:
+            return None
+        # The primary's tile divides the extent, and so does each half of it:
+        # the tile is its vector threads' packets, of 4 elements or more.
+        block, width = tile_block, vec
+        while numel // block * other_ctas < num_sm // 2 and width > 2:
+            block //= 2
+            width //= 2
+        if block == tile_block:
+            return None
+        return block, width
+
+
+def _device_num_sm(env: CompileEnvironment) -> int | None:
+    """The SM count of the kernel's device, or None where the device has
+    none to report (a CPU bind, a mocked host)."""
+    from .....runtime import get_num_sm
+
+    try:
+        return get_num_sm(env.device)
+    except (AssertionError, NotImplementedError):
+        return None
+
+
+def _other_block_ctas(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> int | None:
+    """The CTAs of the grid's blocks other than ``block_id``: one per element
+    of each tunable block, as the seeds that tile one block give the others,
+    and one per tile of a block of fixed size (``hl.tile(n, block_size=1)``,
+    which has no autotuner block size). None for a kernel of several root
+    loops, whose launch adds the roots' grids (``ForEachProgramID``)."""
+    if len(device_ir.grid_block_ids) != 1:
+        return None
+    tunable = {item.block_id: item.size_hint for item in env.config_spec.block_sizes}
+    ctas = 1
+    for other in device_ir.grid_block_ids[0]:
+        if other == block_id:
+            continue
+        if other in tunable:
+            ctas *= tunable[other]
+            continue
+        info = env.block_sizes[other]
+        if not isinstance(info.size, (int, torch.SymInt)):
+            continue
+        extent = env.size_hint(info.size)
+        source = info.block_size_source
+        block = (
+            env.size_hint(source.value)
+            if isinstance(source, FixedBlockSizeSource)
+            else 1
+        )
+        ctas *= -(-extent // max(block, 1))
+    return ctas
 
 
 def _cute_tile_seed_vec_width_for_dtype(dtype: torch.dtype | None) -> int:
@@ -2853,6 +3060,51 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
     WIDE_THREADS = 64
 
     @classmethod
+    def _is_light_nested_indirect_reduction(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, inner_block_id: int
+    ) -> bool:
+        """Whether ``inner_block_id`` is a static-shape nested tile loop with
+        at most two graph placeholders in a kernel that has an indirect flat
+        load.
+
+        Heavy multi-accumulator loops (e.g. 5-state Welford ``var_mean``)
+        keep their default bounds behavior because forcing
+        ``cute_proven_bounds`` there regressed Welford kernel time on GB300.
+        """
+        from ....device_ir import ForLoopGraphInfo
+
+        if not env.settings.static_shapes:
+            return False
+        if not CuteSiblingRowHeuristic._has_indirect_row_load(env.config_spec):
+            return False
+        loops = [
+            g
+            for g in device_ir.graphs
+            if isinstance(g, ForLoopGraphInfo) and g.block_ids == [inner_block_id]
+        ]
+        return bool(loops) and all(
+            len(g.graph.find_nodes(op="placeholder")) <= 2 for g in loops
+        )
+
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        # Light indirect flat-indexed nested tile reductions (e.g. NCHW
+        # channels-last sums indexing through // and % inside an explicit inner
+        # tile loop) benefit from eliminating signed Python div/mod helpers via
+        # cute_proven_bounds; dynamic-shape bindings, pointwise 2D grids, and
+        # >2-placeholder loops stay unchanged.
+        spec = env.config_spec
+        axis = _cute_tile_vector_axis(env, device_ir)
+        if axis is not None and cls._is_light_nested_indirect_reduction(
+            env, device_ir, axis[1]
+        ):
+            enable_cute_proven_bounds(spec)
+            return frozenset({"input_tensor_metadata"})
+        return frozenset()
+
+    @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         return _cute_tile_vector_axis(env, device_ir) is not None
 
@@ -2895,6 +3147,9 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
             and inner_block_id in spec.cute_lane_layouts.valid_block_ids()
         ):
             shapes.append((cls.WIDE_BLOCK, cls.WIDE_THREADS))
+        seed_proven_bounds = spec.supports_config_key(
+            "cute_proven_bounds"
+        ) and cls._is_light_nested_indirect_reduction(env, device_ir, inner_block_id)
         seeds: list[Config] = []
         for block, threads in shapes:
             if _row_lanes_hold_tile(spec, threads):
@@ -2917,6 +3172,8 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
                 seed["cute_lane_layouts"] = _seq_config_list(
                     spec.cute_lane_layouts, {inner_block_id: "strided"}
                 )
+            if seed_proven_bounds:
+                seed["cute_proven_bounds"] = True
             seeds.append(Config(**seed))
         return seeds
 
@@ -3543,9 +3800,9 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         from ...collective_matmul import has_collective_tmem_operand_candidate
 
         spec = env.config_spec
-        # Those search families do not carry collective controls. Their
-        # flatten/unflatten path would silently turn these into unrelated
-        # native-MMA seeds instead of measuring the requested collective.
+        # These families own their seed policies. The grouped worklist may
+        # add flat warp seeds for its own proved contraction; the generic
+        # collective recipes below need not survive its search surface.
         if spec.tcgen05.search_enabled or spec.cute_flash_search_enabled:
             return []
         axes, sites = cls._placements(env, device_ir)
@@ -4021,6 +4278,41 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
 
     @classmethod
+    def _has_indirect_row_load(cls, spec: ConfigSpec) -> bool:
+        """Whether a load in the kernel uses a computed/indirect index (such as
+        a flattened NCHW index expression) that emits a tensor-size guard."""
+        return any(
+            fact.kind == "load" and None in fact.subscript_block_ids
+            for fact in spec.memory_op_facts
+        )
+
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        spec = env.config_spec
+        if (
+            not env.settings.static_shapes
+            or spec.matmul_facts
+            or spec.reduction_loops
+            or not cls._has_indirect_row_load(spec)
+        ):
+            return frozenset()
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None or len(plan[1]) < 2:
+            return frozenset()
+        row_block_id, inner_block_ids = plan
+        block_ids = {row_block_id, *inner_block_ids}
+        if len(spec.block_sizes) != len(block_ids) or any(
+            len(item.block_ids) != 1 for item in spec.block_sizes
+        ):
+            return frozenset()
+        if {item.block_id for item in spec.block_sizes} != block_ids:
+            return frozenset()
+        enable_cute_proven_bounds(spec)
+        return cls.CACHE_SPECIALIZATION_FACTS
+
+    @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         return bool(cls.get_seed_configs(env, device_ir))
 
@@ -4107,6 +4399,17 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
         for threads in (256, 128, 512):
             if row_extent % (threads * vec) == 0 and row_extent // threads <= 64:
                 candidates.append((1, row_extent, threads))
+        # 1024 threads hold a row of 8192 bf16 elements (4096 float32) as one
+        # packet each. Fewer threads fold several packets per thread, which
+        # the CuTe backend refuses where the row's tail is masked ("cross-lane
+        # reduction fold"): a BatchNorm over 6144 elements per channel that
+        # updates its running statistics in place behind the reduction
+        # (better-benchmark's var_mean_0c1c9fc832f4_2a5a9625) renders only
+        # the three narrow seeds below, 11.9-35.4 us on GB300, and the 1024
+        # thread seed, 5.1 us (its best searched config: 5.0 us). Only that
+        # row, one packet per thread, takes it, after the seeds above.
+        if row_extent == 1024 * vec:
+            candidates.append((1, row_extent, 1024))
         if row_extent <= 2048 and row_extent % (32 * vec) == 0:
             candidates.append((4, row_extent, 32))
         wide_chunk = min(1024, high)
@@ -4117,38 +4420,38 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
         cache_policies = _cute_reread_cache_policies(spec, inner_block_ids)
 
         seeds: list[Config] = []
+        proven_bounds = spec.cute_proven_bounds_enabled and not jagged
         for rows, columns, threads in candidates:
             if not (
                 row_fragment.low <= rows <= row_fragment.high and low <= columns <= high
             ):
                 continue
-            seeds.append(
-                Config.from_dict(
+            seed_dict: dict[str, object] = {
+                "block_sizes": _seq_config_list(
+                    spec.block_sizes,
                     {
-                        "block_sizes": _seq_config_list(
-                            spec.block_sizes,
-                            {
-                                row_block_id: rows,
-                                **dict.fromkeys(inner_block_ids, columns),
-                            },
-                        ),
-                        "num_threads": _seq_config_list(
-                            spec.num_threads,
-                            {
-                                row_block_id: rows,
-                                **dict.fromkeys(inner_block_ids, threads),
-                            },
-                        ),
-                        "cute_vector_widths": _seq_config_list(
-                            spec.cute_vector_widths, dict.fromkeys(inner_block_ids, vec)
-                        ),
-                        "cute_lane_layouts": _seq_config_list(
-                            spec.cute_lane_layouts,
-                            dict.fromkeys(inner_block_ids, "strided"),
-                        ),
-                    }
-                )
-            )
+                        row_block_id: rows,
+                        **dict.fromkeys(inner_block_ids, columns),
+                    },
+                ),
+                "num_threads": _seq_config_list(
+                    spec.num_threads,
+                    {
+                        row_block_id: rows,
+                        **dict.fromkeys(inner_block_ids, threads),
+                    },
+                ),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, dict.fromkeys(inner_block_ids, vec)
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts,
+                    dict.fromkeys(inner_block_ids, "strided"),
+                ),
+            }
+            if proven_bounds and rows == 1 and columns == row_extent:
+                seed_dict["cute_proven_bounds"] = True
+            seeds.append(Config.from_dict(seed_dict))
             if any(cache_policies):
                 seeds.append(
                     Config.from_dict(
@@ -4192,6 +4495,261 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
                     )
                 )
         return dedupe_configs([*seeds, *packet_seeds])
+
+
+class _SeedListHeuristic(AutotunerHeuristic):
+    """A heuristic whose seed is the first of its ``get_seed_configs``,
+    eligible where it plants any."""
+
+    backend = "cute"
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return bool(cls.get_seed_configs(env, device_ir))
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls.get_seed_configs(env, device_ir)
+        return seeds[0] if seeds else None
+
+
+def _strided_row_seed(
+    spec: ConfigSpec,
+    grid_ids: Collection[int],
+    rows: Collection[int],
+    threads: int,
+    vec: int,
+    **values: object,
+) -> Config:
+    """One row per CTA: one thread on each grid block of ``grid_ids`` with a
+    thread slot, and ``threads`` threads of ``vec``-element packets on
+    strided lanes along each block of ``rows``; ``values`` hold the block
+    sizes and loops."""
+    thread_ids = spec.num_threads.valid_block_ids()
+    return Config.from_dict(
+        {
+            **values,
+            "num_threads": _seq_config_list(
+                spec.num_threads,
+                {
+                    **{b: 1 for b in grid_ids if b in thread_ids},
+                    **dict.fromkeys(rows, threads),
+                },
+            ),
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths, dict.fromkeys(rows, vec)
+            ),
+            "cute_lane_layouts": _seq_config_list(
+                spec.cute_lane_layouts, dict.fromkeys(rows, "strided")
+            ),
+        }
+    )
+
+
+class CuteSegmentRootRowHeuristic(_SeedListHeuristic):
+    """Row seeds for a kernel of several roots, each a row grid whose tile
+    loops pass over rows of one extent.
+
+    helion.inductor emits a reduction over a cat's parts along a pointwise
+    axis as one root per part (segment loops), as DenseNet's BatchNorm
+    over a cat of 64 + 5 * 32 channels. The roots' grid and loop blocks are
+    config entries of their own, shared by the roots over parts of one
+    length (that kernel's six roots have 6 block sizes, 3 for the part of 64
+    and 3 for the five of 32): few random configs give all six roots
+    layouts that compile together (1 of 20 random configs of that kernel
+    rendered, measured before the roots of one length shared their blocks),
+    and no other heuristic seeds the kernel. Every root gets the
+    same row config instead: one row per CTA (a grid tile of 1 on every grid
+    axis) and the rounded row as one chunk or two, a packet per thread,
+    strided lanes. That kernel runs 4.33 us at the two-chunk seed, where
+    the cat's one root with a masked load per part runs 8.06 us at its best
+    searched config (GB300)."""
+
+    name = "cute_segment_root_rows"
+    priority = 108
+    CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        spec = env.config_spec
+        roots = [tuple(ids) for ids in device_ir.grid_block_ids]
+        if spec.matmul_facts or spec.reduction_loops or len(roots) < 2:
+            return []
+        paths = tile_loop_paths(device_ir, device_ir.graphs)
+        if not paths or any(len(path) != 2 or len(path[1]) != 1 for path in paths):
+            return []
+        # Every root a row grid with tile loops of their own, one block each.
+        if {path[0] for path in paths} != set(roots):
+            return []
+        grid_ids = tuple(dict.fromkeys(b for ids in roots for b in ids))
+        inner_ids = tuple(dict.fromkeys(path[1][0] for path in paths))
+        if set(grid_ids) & set(inner_ids):
+            return []
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        if set(block_specs) != {*grid_ids, *inner_ids} or any(
+            len(item.block_ids) != 1 for item in spec.block_sizes
+        ):
+            return []
+        hints = {block_specs[block_id].size_hint for block_id in inner_ids}
+        if len(hints) != 1 or not _CuteColumnSeedHeuristic._lane_knobs(spec, inner_ids):
+            return []
+        vec = min(
+            _cute_tile_seed_vec_width_for_dtype(
+                _cute_tile_inner_block_dtype(env, device_ir, block_id)
+            )
+            for block_id in inner_ids
+        )
+        if vec <= 1:
+            return []
+        if any(
+            not (fragment.low <= 1 <= fragment.high)
+            for fragment in (block_specs[b]._fragment(spec) for b in grid_ids)
+        ):
+            return []
+        inner_fragments = [block_specs[b]._fragment(spec) for b in inner_ids]
+        low = max(fragment.low for fragment in inner_fragments)
+        high = min(fragment.high for fragment in inner_fragments)
+        (hint,) = hints
+        row_extent = 1 << (max(1, hint) - 1).bit_length()
+        return [
+            _strided_row_seed(
+                spec,
+                grid_ids,
+                inner_ids,
+                chunk // vec,
+                vec,
+                block_sizes=_seq_config_list(
+                    spec.block_sizes,
+                    {**dict.fromkeys(grid_ids, 1), **dict.fromkeys(inner_ids, chunk)},
+                ),
+            )
+            for chunk in dict.fromkeys((row_extent // 2, row_extent))
+            if 32 <= chunk // vec <= 1024 and low <= chunk <= high
+        ]
+
+
+def _row_runs(device_ir: DeviceIR) -> int:
+    """The most runs of one tensor that a kernel's loads read side by side:
+    loads in one graph of one tensor, with a full slice, whose subscripts
+    agree but for one integer index, as ``x[tile, 0, :]`` through
+    ``x[tile, 15, :]`` read 16 runs.  1 when no two loads do."""
+    runs: dict[tuple[object, ...], set[int]] = collections.defaultdict(set)
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            if node.op != "call_function" or node.target is not language_load:
+                continue
+            tensor, subscript = node.args[0], node.args[1]
+            if not isinstance(subscript, (list, tuple)):
+                continue
+            ints = [i for i, entry in enumerate(subscript) if type(entry) is int]
+            if len(ints) != 1 or not any(isinstance(e, slice) for e in subscript):
+                continue
+            # Slices are unhashable before Python 3.12.
+            key = (
+                info.graph_id,
+                tensor,
+                *(
+                    None
+                    if i == ints[0]
+                    else str(entry)
+                    if isinstance(entry, slice)
+                    else entry
+                    for i, entry in enumerate(subscript)
+                ),
+            )
+            runs[key].add(subscript[ints[0]])
+    return max((len(found) for found in runs.values()), default=1)
+
+
+class CuteRowRunsHeuristic(_SeedListHeuristic):
+    """Packet seeds for a persistent row that loads several runs of one
+    tensor.
+
+    helion.inductor reads a BatchNorm's rdim, N runs of H * W contiguous
+    elements per channel that split 16-byte packets, as one load per run
+    over a persistent run, ``x[tile, 0, :]`` through ``x[tile, N - 1, :]``,
+    and adds the runs' values before each reduction (its unrolled runs).
+    The default persistent row (``reduction_loops`` None) of a run that is
+    no power of two renders as one warp of scalar lanes, and no other
+    heuristic seeds a vector layout for it.  One loop chunk of the run's
+    power of two with a packet per thread reads every run in vector loads
+    instead, and the runs stay in registers through the statistics.  The
+    unrolled runs of
+    better-benchmark's var_mean_0c1c9fc832f4_f584d38d (training BatchNorm
+    over an NCHW [16, 128, 28, 28] bf16, 16 runs of 784 per channel,
+    in-place running statistics; helion.inductor now reads such runs of
+    whole packets flat) ran best with a chunk of 1024 over 256 threads of 4
+    elements, and those of 0c1c9fc832f4_56f0f473 (8 runs of 784 over 512
+    channels) over 128 threads of 8: which packet wins depends on the runs
+    and the channels, so every packet width is a seed.
+
+    Seeds: a grid tile of 1 on every grid axis (one row per CTA), the run's
+    power of two as one chunk, a thread per packet for packets of 16 bytes
+    and narrower down to 2 elements, from 32 to the reduction's most
+    threads, and strided lanes.
+    """
+
+    name = "cute_row_runs"
+    priority = 109
+    CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
+
+    @staticmethod
+    def packet_layouts(
+        spec: ConfigSpec, chunk: int, widest: int
+    ) -> list[tuple[int, int]]:
+        """``(threads, vector width)`` of a chunk of ``chunk`` elements on a
+        thread per packet, for packets of ``widest`` elements and its halves
+        down to 2, from a warp to the reduction's most threads."""
+        max_threads = spec.max_reduction_threads or 1024
+        return [
+            (chunk // vec, vec)
+            for vec in (widest >> shift for shift in range(widest.bit_length()))
+            if vec >= 2 and 32 <= chunk // vec <= max_threads
+        ]
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        spec = env.config_spec
+        if not _has_one_sized_reduction_loop(spec) or _row_runs(device_ir) < 2:
+            return []
+        rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
+        if rl_spec.pinned:
+            return []
+        rdim = rl_spec.block_id
+        grid_ids = {b for ids in device_ir.grid_block_ids for b in ids}
+        # Every block a grid block that takes one row per CTA.
+        if {item.block_id for item in spec.block_sizes} != grid_ids or any(
+            not (item._fragment(spec).low <= 1 <= item._fragment(spec).high)
+            for item in spec.block_sizes
+        ):
+            return []
+        if not _CuteColumnSeedHeuristic._lane_knobs(spec, (rdim,)):
+            return []
+        widest = _cute_tile_seed_vec_width_for_dtype(
+            _cute_tile_inner_block_dtype(env, device_ir, rdim)
+        )
+        chunk = next_power_of_2(rl_spec.size_hint)
+        fragment = rl_spec._fragment(spec)
+        if widest <= 1 or not fragment.low <= chunk <= fragment.high:
+            return []
+        return [
+            _strided_row_seed(
+                spec,
+                grid_ids,
+                (rdim,),
+                threads,
+                vec,
+                block_sizes=[1] * len(spec.block_sizes),
+                reduction_loops=[chunk],
+            )
+            for threads, vec in cls.packet_layouts(spec, chunk, widest)
+        ]
 
 
 def _dependent_launch(spec: ConfigSpec) -> dict[str, bool]:
@@ -4953,6 +5511,75 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
     SEED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
     @classmethod
+    def _shape_seeds(
+        cls,
+        spec: ConfigSpec,
+        plan: tuple[int, int, torch.Tensor],
+        shapes: tuple[tuple[int, int | None, int | None], ...],
+        vec: int | None = None,
+        blocks: Mapping[int, int] | None = None,
+        **knobs: object,
+    ) -> list[Config]:
+        """A seed of ``plan``'s column and reduced tiles for each shape
+        ``(column threads, row threads, rows per chunk)`` the tiles'
+        fragments hold, every other block one split (or its size in
+        ``blocks``) on one thread: the column tile that many packets wide,
+        the whole loop's rows per chunk for None rows, and
+        ``_column_row_threads`` row threads for None threads.  Packets are 16
+        bytes unless ``vec`` gives their width in elements; ``knobs`` go into
+        every seed."""
+        column_block_id, reduced_block_id, source = plan
+        if vec is None:
+            vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        column_fragment = block_specs[column_block_id]._fragment(spec)
+        reduced_fragment = block_specs[reduced_block_id]._fragment(spec)
+        column_extent = next_power_of_2(max(1, block_specs[column_block_id].size_hint))
+        whole = next_power_of_2(max(1, block_specs[reduced_block_id].size_hint))
+        splits = {
+            item.block_id: 1
+            for item in spec.block_sizes
+            if item.block_id not in (column_block_id, reduced_block_id)
+        }
+        seeds: list[Config] = []
+        for column_threads, fixed_threads, chunk_rows in shapes:
+            columns = column_threads * vec
+            rows = min(chunk_rows or whole, whole, reduced_fragment.high)
+            row_threads = (
+                _column_row_threads(min(128, 512 // column_threads), rows)
+                if fixed_threads is None
+                else fixed_threads
+            )
+            if not (
+                columns <= column_extent
+                and column_fragment.low <= columns <= column_fragment.high
+                and reduced_fragment.low <= rows
+                and rows >= row_threads
+            ):
+                continue
+            seeds.append(
+                cls._seed(
+                    spec,
+                    column_block_id,
+                    reduced_block_id,
+                    vec,
+                    {
+                        **splits,
+                        **(blocks or {}),
+                        column_block_id: columns,
+                        reduced_block_id: rows,
+                    },
+                    {
+                        **splits,
+                        column_block_id: column_threads,
+                        reduced_block_id: row_threads,
+                    },
+                    **knobs,
+                )
+            )
+        return seeds
+
+    @classmethod
     def _match(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> tuple[int, int, torch.Tensor] | None:
@@ -4972,23 +5599,54 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
         )
 
     @classmethod
+    def _seed_vec(
+        cls, env: CompileEnvironment, column_block_id: int, source: torch.Tensor
+    ) -> int | None:
+        """Widest power-of-two vector width (at least 2, up to 16 bytes) that
+        divides both the column tile's extent and ``source``'s non-last strides;
+        None when no aligned vector width of 2 or more divides them."""
+        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        while vec >= 2:
+            if env.specialized_multiple(
+                env.block_sizes[column_block_id].numel, vec
+            ) and all(
+                env.specialized_multiple(source.stride(dim), vec)
+                for dim in range(source.ndim - 1)
+            ):
+                return vec
+            vec //= 2
+        return None
+
+    @classmethod
     def _plan(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> tuple[int, int, torch.Tensor] | None:
         """The match when sinking can fire for this binding: the column
-        tile's extent and the source's other strides are multiples of the
-        seed vector width (one aligned V-wide chunk per row)."""
+        tile's extent and the source's other strides are multiples of an
+        aligned vector width of at least two elements (``_seed_vec``)."""
         match = cls._match(env, device_ir)
         if match is None:
             return None
         column_block_id, _reduced_block_id, source = match
-        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
-        if not (
-            env.specialized_multiple(env.block_sizes[column_block_id].numel, vec)
-            and all(
-                env.specialized_multiple(source.stride(dim), vec)
-                for dim in range(source.ndim - 1)
+        full_vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        vec = cls._seed_vec(env, column_block_id, source)
+        if vec is None:
+            return None
+        # Sub-16B seeds multiply column threads and divide row threads by
+        # full_vec // vec under cute_vloop_sink=True.  Multi-accumulator
+        # carried reductions (e.g. 5-state Welford var_mean) suffer higher
+        # register and combine pressure under that narrower row layout, so
+        # keep sub-16B seeds for light (<= 2 carried state) reduction loops.
+        if (
+            vec < full_vec
+            and max(
+                (
+                    len(graph_info.graph.find_nodes(op="placeholder"))
+                    for graph_info in device_ir.graphs
+                ),
+                default=0,
             )
+            > 2
         ):
             return None
         return match
@@ -5040,7 +5698,7 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
         if isinstance(env.block_sizes[column_block_id].size, torch.SymInt) or any(
             isinstance(source.stride(dim), torch.SymInt) for dim in range(source.ndim)
         ):
-            return cls.CACHE_SPECIALIZATION_FACTS
+            return frozenset({"input_tensor_metadata"})
         return frozenset()
 
     @classmethod
@@ -5064,27 +5722,33 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
     exist in the space (lanes and the vector along the contiguous grid axis)
     only pay off together with ``cute_vloop_sink``, which interchanges the
     grid axis' constexpr vector loop into the row loops so each thread issues
-    one 16-byte vector load per row.  Seed that layout: a few threads along
-    the contiguous grid axis owning one vector each (32-64 contiguous bytes
-    per row per CTA), the remaining threads along the reduced axis with a
-    strided lane layout, the whole reduced extent per CTA, sinking on and
-    the row lane loop unrolled.  Sinking and the unroll depth become
-    searchable knobs once seeded.
+    one 8- or 16-byte vector load per row.  Seed that layout: a few threads
+    along the contiguous grid axis owning one vector each (32-64 contiguous
+    bytes per row per CTA for wide grids, plus 16- and 8-byte tiles when the
+    narrowest 2 * vec tile under-fills the device's SMs), the remaining
+    threads along the reduced axis with a strided lane layout, the whole
+    reduced extent per CTA, sinking on and the row lane loop unrolled.
+    Sinking and the unroll depth become searchable knobs once seeded.
     """
 
     name = "cute_column_reduction"
     priority = 46
+    CACHE_SPECIALIZATION_FACTS: ClassVar[
+        frozenset[CompilerHeuristicSpecializationFact]
+    ] = frozenset({"device_num_sm", "input_tensor_metadata"})
 
     @classmethod
     def _match(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> tuple[int, int, torch.Tensor] | None:
-        """``(grid_block_id, reduced_block_id, source)`` when the kernel reduces
-        a ``[reduced, grid]`` tile loaded from the 2-D 16/32-bit input
-        ``source`` along its serial device-loop axis, the grid tile has a zero
-        origin, ``source`` is contiguous along the grid axis and the seed
-        vector fits one transaction: what sinking needs independently of this
-        binding's extents and strides (``_plan`` checks those)."""
+        """``(grid_block_id, reduced_block_id, source)`` when the kernel's
+        single grid loop tiles one zero-origin axis, its single device loop
+        reduces ``[reduced, grid]`` tiles, and that loop loads a rank >= 2
+        16/32-bit input ``source`` (preferring the reduction's direct 2-D
+        source modulo casts, then falling back to the first qualifying stride-1
+        rank >= 2 load for transformed or higher-rank inputs): what sinking
+        needs independently of this binding's extents and strides (``_plan``
+        checks those)."""
         spec = env.config_spec
         nest = _device_loop_reduction(env, device_ir)
         if nest is None or len(nest[0]) != 1:
@@ -5098,10 +5762,39 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
             return None
         grid_symbol = _symint_sympy_expr(env.block_sizes[grid_block_id].var)
         reduced_symbol = _symint_sympy_expr(env.block_sizes[reduced_block_id].var)
+        reduces_rows = False
+        fallback: tuple[int, int, torch.Tensor] | None = None
         for node in calls:
+            if node.target is language_load:
+                if fallback is not None:
+                    continue
+                tensor, subscript = _load_operands(node)
+                loaded = _shape_exprs(node.meta.get("val"))
+                if not (
+                    tensor is not None
+                    and tensor.ndim >= 2
+                    and tensor.dtype in cls.SEED_DTYPES
+                    and isinstance(subscript, (list, tuple))
+                    and len(subscript) == tensor.ndim
+                    and isinstance(subscript[-1], torch.fx.Node)
+                    and loaded is not None
+                    and reduced_symbol in loaded
+                ):
+                    continue
+                column = subscript[-1].meta.get("val")
+                stride = tensor.stride(-1)
+                if (
+                    isinstance(column, torch.SymInt)
+                    and isinstance(stride, int)
+                    and stride == 1
+                    and _symint_sympy_expr(column) == grid_symbol
+                ):
+                    fallback = (grid_block_id, reduced_block_id, tensor)
+                continue
             # The sum over the ``[reduced, grid]`` tile's rows.
             if _reduced_sizes(node, reduced_symbol) != [reduced_symbol, grid_symbol]:
                 continue
+            reduces_rows = True
             source = cast("Node", node.args[0])
             while (
                 source.op == "call_function"
@@ -5111,20 +5804,19 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
                 and isinstance(source.args[0], torch.fx.Node)
             ):
                 source = source.args[0]
-            loaded = source.meta.get("val")
-            tensor, _ = _load_operands(source)
-            if not (
+            loaded_val = source.meta.get("val")
+            direct_tensor, _ = _load_operands(source)
+            if (
                 source.target is language_load
-                and isinstance(loaded, torch.Tensor)
-                and loaded.dtype in cls.SEED_DTYPES
-                and tensor is not None
-                and tensor.ndim == 2
+                and isinstance(loaded_val, torch.Tensor)
+                and loaded_val.dtype in cls.SEED_DTYPES
+                and direct_tensor is not None
+                and direct_tensor.ndim == 2
+                and isinstance(direct_tensor.stride(1), int)
+                and direct_tensor.stride(1) == 1
             ):
-                continue
-            column_stride = tensor.stride(1)
-            if isinstance(column_stride, int) and column_stride == 1:
-                return grid_block_id, reduced_block_id, tensor
-        return None
+                return grid_block_id, reduced_block_id, direct_tensor
+        return fallback if reduces_rows else None
 
     @classmethod
     def get_seed_configs(
@@ -5135,10 +5827,15 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
             return []
         grid_block_id, reduced_block_id, source = plan
         spec = env.config_spec
-        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        full_vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        vec = cls._seed_vec(env, grid_block_id, source)
+        if vec is None:
+            return []
+        scale = full_vec // vec
         block_specs = {item.block_id: item for item in spec.block_sizes}
         grid_fragment = block_specs[grid_block_id]._fragment(spec)
         reduced_fragment = block_specs[reduced_block_id]._fragment(spec)
+        grid_hint = max(1, block_specs[grid_block_id].size_hint)
         reduced_hint = max(1, block_specs[reduced_block_id].size_hint)
         # The whole reduced extent per CTA (one serial trip), capped by the
         # fragment so the seed stays reachable for very tall inputs.
@@ -5149,20 +5846,36 @@ class CuteColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         # vector.  The half-width vector (four grid threads owning 8-byte
         # vectors, 128 row threads) keeps that sector with twice the rows in
         # flight per CTA and was the measured best at 1024^2 and 4096^2.
-        for grid_threads, cta_threads, vec_divisor in (
+        shapes: list[tuple[int, int, int]] = [
             (2, 512, 1),
             (4, 512, 1),
             (2, 256, 1),
             (4, 512, 2),
-        ):
+        ]
+        # When the narrowest 2 * vec column tile leaves SMs idle (e.g. a 256-
+        # or 512-column float32 sum on a 152-SM GPU gives 32 or 64 CTAs at 8
+        # columns per CTA), also seed one-packet (2 x vec/2) and half-packet
+        # (1 x vec/2) column tiles so CTAs fill the GPU with 8-byte vectors.
+        num_sm = _device_num_sm(env)
+        if num_sm is not None and num_sm > 0 and grid_hint // (2 * full_vec) < num_sm:
+            shapes.append((2, 256, 2))
+            if grid_hint // full_vec < num_sm:
+                shapes.append((1, 256, 2))
+        for base_grid_threads, cta_threads, vec_divisor in shapes:
             seed_vec = vec // vec_divisor
             if seed_vec < 2:
                 continue
+            grid_threads = base_grid_threads * scale
             columns = grid_threads * seed_vec
             row_threads = _column_row_threads(cta_threads // grid_threads, rows)
+            while row_threads > rows and row_threads > 1:
+                row_threads //= 2
             if not (
                 grid_fragment.low <= columns <= grid_fragment.high
                 and reduced_fragment.low <= rows <= reduced_fragment.high
+                and row_threads >= 1
+                and rows % row_threads == 0
+                and grid_threads * row_threads >= 32
             ):
                 continue
             seeds.append(
@@ -5205,11 +5918,48 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
     match takes any such loop nest, so batched column sums (``x[tile_b,
     tile_r, tile_c]`` summed over the rows) and broadcast-sum contractions
     (``torch.sum(a[tm, tk][:, :, None] * b[tk, tn][None, :, :], dim=1)``)
-    get these seeds too; seeds only add configs.
+    get these seeds too; seeds only add configs.  A loop that evaluates erf
+    or tanh (a GELU backward fused into the split's first kernel) also gets
+    a seed of half-width packets with packed fp32 math (``_polynomial_seed``).
     """
 
     name = "cute_split_column_reduction"
     priority = 99
+    # The fewest CTAs a grid of two splits per CTA keeps for the two-split
+    # seed: several per SM of a B200 or GB300.
+    TWO_SPLIT_MIN_CTAS = 1024
+
+    @staticmethod
+    def _folded_shapes(
+        spec: ConfigSpec,
+        plan: tuple[int, int, torch.Tensor],
+        shapes: tuple[tuple[int, int | None, int | None], ...],
+        vec: int | None = None,
+    ) -> tuple[tuple[int, int | None, int | None], ...]:
+        """``shapes`` for ``_shape_seeds`` with, where ``plan``'s column tile
+        is narrower than every shape's packets but a packet wide or
+        more, the column threads each shape has no columns for folded into
+        its row threads: a fixed row thread count multiplied by the fold,
+        which keeps the CTA's threads, and a computed one (None) left to be
+        computed for the folded shape.  The channels-last BatchNorm backward
+        sums of GhostNet over 8 bf16 channels, one 16-byte packet per row,
+        whose first kernel otherwise starts its search from no seed.  On GB300
+        (``[16384, 392, 8]`` splits, trace timer), its search picked 8 x 8 x 8
+        threads over 4- and 2-element packets, 82.4 us; folded, ``(2, 16,
+        128)`` becomes one column thread over 32 row threads, 63.7 us, and
+        ``(4, None, None)`` one over 128 row threads, 70.8 us (stock
+        Inductor's kernel, 60.1 us warm)."""
+        column_block_id, _, source = plan
+        if vec is None:
+            vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        column = spec.block_sizes.block_id_lookup(column_block_id)
+        fit = next_power_of_2(max(1, column.size_hint)) // vec
+        if not fit or any(threads <= fit for threads, _, _ in shapes):
+            return shapes
+        return tuple(
+            (fit, None if row_threads is None else row_threads * (threads // fit), rows)
+            for threads, row_threads, rows in shapes
+        )
 
     @classmethod
     def _match(
@@ -5291,17 +6041,23 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
             return []
         column_block_id, reduced_block_id, source = plan
         spec = env.config_spec
-        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
-        block_specs = {item.block_id: item for item in spec.block_sizes}
-        column_fragment = block_specs[column_block_id]._fragment(spec)
-        reduced_fragment = block_specs[reduced_block_id]._fragment(spec)
-        column_extent = next_power_of_2(max(1, block_specs[column_block_id].size_hint))
-        whole = next_power_of_2(max(1, block_specs[reduced_block_id].size_hint))
-        splits = {
-            item.block_id: 1
-            for item in spec.block_sizes
-            if item.block_id not in (column_block_id, reduced_block_id)
-        }
+        full_vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        vec = cls._seed_vec(env, column_block_id, source)
+        if vec is None:
+            return []
+        scale = full_vec // vec
+        base_shapes: tuple[tuple[int, int | None, int | None], ...] = tuple(
+            (
+                col_threads * scale,
+                None if row_threads is None else max(1, row_threads // scale),
+                rows,
+            )
+            for col_threads, row_threads, rows in (
+                (2, 16, 128),
+                (4, None, None),
+                (4, 8, 128),
+            )
+        )
         # (column threads, row threads, rows per chunk), measured on B200 for
         # the bf16 BatchNorm backward sums of 2384-row splits over 32 channels
         # (sum_sum_643db2887a01) and the Welford partials of 680-row splits
@@ -5312,43 +6068,310 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         # threads came second on the first (139 us) and 4 x 8 threads with 16
         # rows each on the second (65 us).  ``None`` is that whole split per
         # chunk, its 128 row threads halved (``_column_row_threads``) for the
-        # rows the chunk gets once clamped.
-        shapes: tuple[tuple[int, int | None, int | None], ...] = (
-            (2, 16, 128),
-            (4, None, None),
-            (4, 8, 128),
+        # rows the chunk gets once clamped.  When the column extent or stride
+        # only divides a narrower vector width (``vec < full_vec``), column
+        # threads scale up and row threads scale down to keep 32-64 contiguous
+        # bytes per row per CTA.
+        seeds = cls._shape_seeds(
+            spec,
+            plan,
+            cls._folded_shapes(spec, plan, base_shapes, vec=vec),
+            vec=vec,
         )
-        seeds: list[Config] = []
-        for column_threads, fixed_threads, chunk_rows in shapes:
-            columns = column_threads * vec
-            rows = min(chunk_rows or whole, whole, reduced_fragment.high)
-            row_threads = (
-                _column_row_threads(128, rows)
-                if fixed_threads is None
-                else fixed_threads
-            )
-            if not (
-                columns <= column_extent
-                and column_fragment.low <= columns <= column_fragment.high
-                and reduced_fragment.low <= rows
-                and rows >= row_threads
-            ):
-                continue
-            seeds.append(
-                cls._seed(
-                    spec,
-                    column_block_id,
-                    reduced_block_id,
-                    vec,
-                    {**splits, column_block_id: columns, reduced_block_id: rows},
-                    {
-                        **splits,
-                        column_block_id: column_threads,
-                        reduced_block_id: row_threads,
-                    },
+        # Two splits per thread: the split axis the loop nest tiles last
+        # (Inductor's split of the rows, beside the column tile) at a block
+        # of 2 held as a vector of two, so that each thread walks two
+        # splits' rows at once, over the 4 x 16 threads of chunks of 64
+        # rows, where the grid keeps TWO_SPLIT_MIN_CTAS CTAs or more.
+        # Measured on GB300 (trace timer) for the fused add, two stores and
+        # channel sum of better-benchmark's sum_66751dee67d6 ([128, 8, 392,
+        # 80] fp32 split sums of an H/W-swapped channels-last pair, kernel
+        # 0; 2560 CTAs): 70.1 us with cute_accumulate_stores (its coverage
+        # witness), 68.4 with deferred tile reduce too, where the shapes
+        # above read 109.7-152.3 us with the knob and the best search
+        # configs 64.3-66.0; one split per thread at the same threads 89.9
+        # us, two splits at 8 row threads x 128 rows 80.9 us.  On bf16
+        # split sums of 1024-3072 such CTAs it ranks second or third among
+        # the seeds (sum_3a6aa9bca77f, sum_652074457206, sum_2f4a2365eba8),
+        # on smaller grids it halves an already short grid (sum_4a4493837e6e's
+        # 49 splits x 12 column tiles: 10.4 us, the best seed 4.8 us).
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        splits = [
+            b for b in block_specs if b not in (column_block_id, reduced_block_id)
+        ]
+        if splits:
+            inner_split = max(splits)
+            ctas = math.prod(
+                -(-block_specs[block_id].size_hint // tile)
+                for block_id, tile in (
+                    *((b, 2 if b == inner_split else 1) for b in splits),
+                    (column_block_id, 4 * full_vec),
                 )
             )
+            split_fragment = block_specs[inner_split]._fragment(spec)
+            if (
+                ctas >= cls.TWO_SPLIT_MIN_CTAS
+                and split_fragment.low <= 2 <= split_fragment.high
+            ):
+                seeds += cls._shape_seeds(
+                    spec,
+                    plan,
+                    ((4 * scale, max(1, 16 // scale), 64),),
+                    vec=vec,
+                    blocks={inner_split: 2},
+                    cute_vector_widths=_seq_config_list(
+                        spec.cute_vector_widths,
+                        {column_block_id: vec, inner_split: 2},
+                    ),
+                )
+        polynomial = cls._polynomial_seed(env, device_ir, plan, vec=vec)
+        if polynomial is not None:
+            seeds.append(polynomial)
         return dedupe_configs(seeds)
+
+    # The device-loop targets whose fp32 forms are polynomial evaluations of
+    # a dozen or more instructions per element (``cute.math.erf``,
+    # ``cute.math.tanh``): the aten ops and the single nodes ``F.gelu``
+    # becomes in device code (``helion/language/_gelu_tanh_approx.py``).
+    _POLYNOMIAL_MATH: ClassVar[tuple[object, ...]] = (
+        torch.ops.aten.erf.default,
+        torch.ops.aten.tanh.default,
+        _gelu_erf,
+        _gelu_tanh_approx,
+    )
+
+    @classmethod
+    def _polynomial_seed(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        plan: tuple[int, int, torch.Tensor],
+        *,
+        vec: int | None = None,
+    ) -> Config | None:
+        """A seed of half-width packets when the split's loop evaluates erf or
+        tanh, as a GELU backward fused into the split's first kernel does::
+
+            for tile_s, tile_c in hl.tile([splits, C]):
+                acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+                for tile_r in hl.tile(rows):
+                    x = x_in[tile_s, tile_r, tile_c].to(torch.float32)
+                    y = g[tile_s, tile_r, tile_c] * (
+                        0.5 * (1 + torch.erf(x * 0.7071)) + x * pdf(x)
+                    )
+                    y_out[tile_s, tile_r, tile_c] = y.to(torch.bfloat16)
+                    acc = acc + torch.sum(y, -2)
+
+        Those polynomials, not memory, bound the kernel, and a 16-byte packet
+        holds twice the values each thread keeps live through them.  So: 8-byte
+        packets on 4 column threads, 8 row threads over chunks of 64 rows (a
+        warp per CTA), the column vector sunk and its row loop unrolled 8 deep,
+        and, where the kernel offers them, packed fp32 pairs
+        (``cute_pair_lane_math``), the tile sum combined once
+        (``cute_defer_tile_reduce``) and the stores in the accumulating pass
+        (``cute_accumulate_stores``).
+
+        Measured on GB300 (trace timer, one process), it beats the searched
+        config of five better-benchmark split sums over 128-row splits (the
+        commit that added it has the table): sum_139a3020e8bf_58ff2bc5
+        ([64, 128, 3072] bf16, the case above) 33.4 us against 34.6, where
+        16-byte packets read 37.4 us, and the shape without packed pairs
+        38.3, without the single combine 37.5.  Over splits of 256-512 rows,
+        and for sigmoid or exp loops, it loses (by 9-130%) to configs the
+        search finds itself; seeds only add configs.  Under ``fast_math`` erf
+        and tanh take their approximate forms (and packed pairs are not
+        offered), so the 16-byte seeds stand alone.
+        """
+        if env.settings.fast_math:
+            return None
+        nest = _device_loop_reduction(env, device_ir)
+        if nest is None or not any(
+            node.target in cls._POLYNOMIAL_MATH for node in nest[2]
+        ):
+            return None
+        _column_block_id, reduced_block_id, source = plan
+        spec = env.config_spec
+        knobs: dict[str, object] = {}
+        if spec.cute_pair_lane_math_sites:
+            knobs["cute_pair_lane_math"] = True
+        if reduced_block_id in spec.cute_carried_tile_sum_blocks:
+            knobs["cute_defer_tile_reduce"] = True
+        if spec.cute_accumulate_store_sites:
+            knobs["cute_accumulate_stores"] = True
+        # SEED_DTYPES are 16- and 32-bit: a half packet holds 4 or 2.
+        full_vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        half = (full_vec if vec is None else vec) // 2
+        if half < 2:
+            return None
+        scale = (full_vec // 2) // half
+        seeds = cls._shape_seeds(
+            spec,
+            plan,
+            ((4 * scale, max(1, 8 // scale), 64),),
+            vec=half,
+            blocks=None,
+            **knobs,
+        )
+        return seeds[0] if seeds else None
+
+
+class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
+    """Seed a split column reduction whose loop reads its columns through a
+    flat gather contiguous along the column tile (cute/flat_gather_lane.py),
+    which ``cute_vloop_sink`` loads in 16-byte packets as it does a tile: the
+    first kernel of a split sum that helion.inductor reindexes a copy onto,
+    storing every element it gathers. The heads merge of an attention output
+    beside its sum over the rows (better-benchmark's sum_2f4a2365eba8 and
+    sum_76fb9946e296, kernel 0 of [256, 512, 64] bf16)::
+
+        for tile_z, tile_y, tile_x in hl.tile([256, 4, 64]):
+            acc = hl.zeros([tile_z, tile_y, tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(128):
+                tmp0 = in0[
+                    (
+                        64
+                        * (
+                            (
+                                tile_r.index.reshape([tile_r, 1])
+                                + 128 * tile_z.index.reshape([tile_z, 1, 1, 1])
+                            )
+                            % 512
+                        )
+                        + 32768 * tile_y.index.reshape([tile_y, 1, 1])
+                        + 131072 * (tile_z.index.reshape([tile_z, 1, 1, 1]) // 4)
+                    )
+                    + tile_x.index
+                ].to(torch.float32)
+                tmp2 = tmp0 * tmp1
+                out0[tile_z, tile_y, tile_r, tile_x] = tmp2.to(torch.bfloat16)
+                acc = acc + torch.sum(tmp2, -2)
+            out1[tile_z, tile_y, tile_x] = acc
+
+    ``CuteSplitColumnReductionHeuristic`` takes tile loads only, and without
+    a seed the search is a draw: on GB300 two of eight cold searches of the
+    2f4a2365eba8 kernel above ended at 8.0 and 11.1 us, against 5.3-6.9 for
+    the others, all on scalar lanes (the search floors the split axis at 4
+    splits per CTA, ``raise_grid_block_minimums``). Seed one split per CTA,
+    the column tile as 8 threads of 16-byte packets (64 bf16 columns),
+    ``ROW_THREADS`` row threads with a strided lane layout over the split's
+    rows (up to ``ROWS`` per chunk), sinking on and the row lane loop
+    unrolled 8 deep, as the column seeds do: 6.34 us for that kernel
+    (trace timer, kernel alone), against 7.50 for its best past search
+    config and 7.3-8.6 for the split column heuristic's shapes (the commit
+    that added it has the other kernels).
+    """
+
+    name = "cute_gathered_split_column"
+    # After the others (a seed only).
+    priority = 107
+    COLUMN_THREADS = 8
+    ROW_THREADS = 16
+    ROWS = 128
+
+    @classmethod
+    def _match(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, torch.Tensor] | None:
+        """``(column_block_id, reduced_block_id, source)`` when the kernel's
+        single grid loop tiles two or more axes, its single device loop
+        reduces the rows of tiles that span every grid axis, no load of it
+        is the split column heuristic's, and it loads the 16/32-bit
+        ``source`` through one gathered index ``row + tile.index`` of a grid
+        tile, the column, on a stride-1 dim."""
+        if CuteSplitColumnReductionHeuristic._match(env, device_ir) is not None:
+            return None
+        nest = _device_loop_reduction(env, device_ir)
+        if nest is None or len(nest[0]) < 2:
+            return None
+        grid_blocks, reduced_block_id, calls = nest
+        if not cls._lane_knobs(env.config_spec, (*grid_blocks, reduced_block_id)):
+            return None
+        grid_symbols = {
+            _symint_sympy_expr(env.block_sizes[block_id].var)
+            for block_id in grid_blocks
+        }
+        reduced_symbol = _symint_sympy_expr(env.block_sizes[reduced_block_id].var)
+        match: tuple[int, int, torch.Tensor] | None = None
+        reduces_rows = False
+        for node in calls:
+            if node.target is language_load:
+                tensor, subscript = _load_operands(node)
+                if (
+                    match is not None
+                    or tensor is None
+                    or tensor.dtype not in cls.SEED_DTYPES
+                    or not isinstance(subscript, (list, tuple))
+                    or len(subscript) != tensor.ndim
+                ):
+                    continue
+                gathers = [
+                    (dim, index)
+                    for dim, index in enumerate(subscript)
+                    if isinstance(index, Node)
+                    and isinstance(index.meta.get("val"), torch.Tensor)
+                ]
+                if len(gathers) != 1:
+                    continue
+                ((dim, index),) = gathers
+                stride = tensor.stride(dim)
+                if not (isinstance(stride, int) and stride == 1):
+                    continue
+                split = flat_gather_lane.match_flat_gather_lane(index, env)
+                if (
+                    split is not None
+                    and split.lane_block_id in grid_blocks
+                    and split.lane_block_id
+                    not in device_ir.noncanonical_task_origin_block_ids
+                ):
+                    match = (split.lane_block_id, reduced_block_id, tensor)
+                continue
+            sizes = _reduced_sizes(node, reduced_symbol)
+            if (
+                sizes is not None
+                and len(sizes) == len(grid_blocks) + 1
+                and set(sizes) - {reduced_symbol} == grid_symbols
+            ):
+                reduces_rows = True
+        return match if reduces_rows else None
+
+    @classmethod
+    def _plan(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, torch.Tensor] | None:
+        """The match when sinking can load the gather in packets of the
+        seed's width for this binding (``flat_gather_sink_vec_width``: rows of
+        whole packets, an aligned base, the same width for every gather of the
+        loop) and the column tile's extent is a multiple of the packet: an
+        unsunk V-loop wraps the whole body and repeats its serial work per
+        lane."""
+        match = cls._match(env, device_ir)
+        if match is None:
+            return None
+        column_block_id, reduced_block_id, source = match
+        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        sunk = flat_gather_lane.flat_gather_sink_vec_width(
+            env, device_ir, {column_block_id}, {reduced_block_id}
+        )
+        # The sink proves one packet width for every gather of the loop (16
+        # bytes of the widest dtype): a seed of other packets would not sink.
+        if sunk != vec or not env.specialized_multiple(
+            env.block_sizes[column_block_id].numel, vec
+        ):
+            return None
+        return match
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        plan = cls._plan(env, device_ir)
+        if plan is None:
+            return []
+        return cls._shape_seeds(
+            env.config_spec,
+            plan,
+            ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),),
+        )
 
 
 class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
@@ -5568,6 +6591,190 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
         )
 
 
+class CuteTransposedColumnReductionHeuristic(AutotunerHeuristic):
+    """Seed a device-loop column sum whose input is contiguous along the
+    reduced rows: the copy of a permuted tensor and its sums over the
+    permuted dim, which helion.inductor emits for ``x.permute(...)``'s clone
+    and the sum that follows it::
+
+        for tile_y, tile_x in hl.tile([Y, X]):
+            acc = hl.zeros([tile_y, tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(R):
+                v = x[tile_y, tile_r, tile_x].to(torch.float32)  # x: r stride 1
+                out[tile_y, tile_r, tile_x] = v.to(torch.bfloat16)  # out: x stride 1
+                acc = acc + torch.sum(v, -2)
+            sums[tile_y, tile_x] = acc
+
+    The column heuristics put the column tile on the input's stride-1 dim,
+    which here is the reduced one, so none seeds the kernel, and its fast
+    layout is a narrow corner of the space: a register transpose that reads
+    whole sectors along ``r`` and writes whole sectors along ``x``.  Seed it:
+    ``ROW_THREADS`` threads along the loop tile, each loading one packet of
+    it (32 bytes on SM100+, ``target_facts.widest_packet_bytes``), and
+    ``COLUMN_THREADS`` threads along the column tile, one column each, so a
+    warp's store of a row writes 16 consecutive columns; one element of every
+    other grid axis per CTA.  Measured on GB300 (trace timer) on the first
+    kernels of better-benchmark's sum_3759dcabdc6f_687c0b28 ([32, 128, 1024]
+    bf16, r contiguous) and sum_35b8acdece58_1e7ad64a: 5.22 and 3.71 us,
+    against 6.4-7.3 and 3.5-4.4 us for the configs unseeded searches ended
+    on; its neighbors lose (64-row tiles 8.96 / 5.60 us, 32 columns 8.42 /
+    6.30, 8 columns 6.53 / 4.00, 16-byte packets 9.41 / 5.47).
+
+    The packet halves until the loop's extent, the input's base address and
+    its other strides are multiples of it (``_packet_layout_aligned``), down
+    to one-element lanes, which a loop that does not start at 0 also takes.
+    The tiles clamp to short extents (a power of two that the extent holds).
+    Any reduction of the loop's tile matches (an ``amax`` as well as a sum):
+    the layout is the loads' and the stores', whatever combines the values.
+    """
+
+    name = "cute_transposed_column_reduction"
+    backend = "cute"
+    priority = 106
+    ROW_THREADS = 2
+    COLUMN_THREADS = 16
+    SEED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+    @classmethod
+    def _match(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, torch.Tensor, int] | None:
+        """``(column_block_id, reduced_block_id, source, dim)`` when the
+        kernel's single grid loop holds a single device loop that loads the
+        16/32-bit float ``source`` with the loop's tile on its stride-1 dim
+        ``dim`` and a grid tile, the column, on another dim (the grid tile on
+        the smallest of those strides), and reduces values over the loop's
+        tile that keep the column innermost.  A row sum over the loop's tile (the
+        reduced tile innermost, as in ``x[tile_m, tile_r].sum(-1)``) reads
+        rows already contiguous and is the row heuristics' case."""
+        nest = _device_loop_reduction(env, device_ir)
+        if nest is None:
+            return None
+        grid_blocks, reduced_block_id, calls = nest
+        spec = env.config_spec
+        if not all(
+            {*grid_blocks, reduced_block_id}.issubset(sequence.valid_block_ids())
+            for sequence in (spec.num_threads, spec.cute_vector_widths)
+        ):
+            return None
+        reduced_symbol = _symint_sympy_expr(env.block_sizes[reduced_block_id].var)
+        grid_symbols = {
+            _symint_sympy_expr(env.block_sizes[block_id].var): block_id
+            for block_id in grid_blocks
+        }
+
+        def tile_block(index: object) -> int | None:
+            if not isinstance(index, Node):
+                return None
+            value = index.meta.get("val")
+            if not isinstance(value, torch.SymInt):
+                return None
+            symbol = _symint_sympy_expr(value)
+            if symbol == reduced_symbol:
+                return reduced_block_id
+            return grid_symbols.get(symbol)
+
+        match: tuple[int, int, torch.Tensor, int] | None = None
+        # The innermost dims of the values the loop reduces over its tile:
+        # a column sum keeps a grid tile innermost (``torch.sum(v, -2)`` of a
+        # ``[tile_y, tile_r, tile_x]`` value), a row sum the reduced tile.
+        innermost: set[object] = set()
+        for node in calls:
+            if node.target is language_load:
+                tensor, subscript = _load_operands(node)
+                if not (
+                    match is None
+                    and tensor is not None
+                    and tensor.dtype in cls.SEED_DTYPES
+                    and isinstance(subscript, (list, tuple))
+                    and len(subscript) == tensor.ndim
+                ):
+                    continue
+                blocks = [tile_block(index) for index in subscript]
+                strides = [tensor.stride(dim) for dim in range(tensor.ndim)]
+                if not all(isinstance(stride, int) for stride in strides):
+                    continue
+                lane_dims = [
+                    dim
+                    for dim in range(tensor.ndim)
+                    if blocks[dim] == reduced_block_id and strides[dim] == 1
+                ]
+                columns = sorted(
+                    (cast("int", strides[dim]), cast("int", blocks[dim]))
+                    for dim in range(tensor.ndim)
+                    if blocks[dim] in grid_blocks and cast("int", strides[dim]) > 1
+                )
+                if len(lane_dims) == 1 and columns:
+                    match = (columns[0][1], reduced_block_id, tensor, lane_dims[0])
+                continue
+            sizes = _reduced_sizes(node, reduced_symbol)
+            if sizes:
+                innermost.add(sizes[-1])
+        if match is None:
+            return None
+        column_symbol = _symint_sympy_expr(env.block_sizes[match[0]].var)
+        return match if column_symbol in innermost else None
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return cls.get_seed_config(env, device_ir) is not None
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        match = cls._match(env, device_ir)
+        if match is None:
+            return None
+        column_block_id, reduced_block_id, source, dim = match
+        spec = env.config_spec
+        packet_bytes = target_facts.widest_packet_bytes(spec.target_device_capability)
+        vec = max(1, packet_bytes // source.dtype.itemsize)
+        if reduced_block_id in device_ir.noncanonical_task_origin_block_ids:
+            # (``hl.tile(3, rows)``: no lane base is a multiple of a width)
+            vec = 1
+        while vec > 1 and not (
+            env.block_sizes[reduced_block_id].known_multiple(vec)
+            and _packet_layout_aligned(env, source, dim, vec)
+        ):
+            vec //= 2
+        row_fragment = spec.block_sizes.block_id_lookup(reduced_block_id)._fragment(
+            spec
+        )
+        column_fragment = spec.block_sizes.block_id_lookup(column_block_id)._fragment(
+            spec
+        )
+        rows = max(row_fragment.low, min(cls.ROW_THREADS * vec, row_fragment.high))
+        columns = max(
+            column_fragment.low, min(cls.COLUMN_THREADS, column_fragment.high)
+        )
+        vec = max(1, min(vec, rows))
+        others = {
+            item.block_id: 1
+            for item in spec.block_sizes
+            if item.block_id not in (column_block_id, reduced_block_id)
+        }
+        return Config.from_dict(
+            {
+                "block_sizes": _seq_config_list(
+                    spec.block_sizes,
+                    {**others, column_block_id: columns, reduced_block_id: rows},
+                ),
+                "num_threads": _seq_config_list(
+                    spec.num_threads,
+                    {
+                        **others,
+                        column_block_id: columns,
+                        reduced_block_id: max(1, rows // vec),
+                    },
+                ),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, {reduced_block_id: vec}
+                ),
+            }
+        )
+
+
 class CuteStridedReductionHeuristic(AutotunerHeuristic):
     """Coalesced seeds for a reduction over a strided full slice beside a
     contiguous grid tile (a channels-last spatial mean or BatchNorm-ReLU pool:
@@ -5638,6 +6845,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     def _narrow_tile_shape(
         cls,
         env: CompileEnvironment,
+        device_ir: DeviceIR,
         tile_block_id: int,
         vec: int,
         tile_threads: int,
@@ -5657,19 +6865,14 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         a chunk stays shorter than the ``rows`` reduced);
         ``(tile threads, reduction threads, rows per chunk, lane unroll)``.
         """
-        from .....runtime import get_num_sm
-
-        try:
-            num_sm = get_num_sm(env.device)
-        except (AssertionError, NotImplementedError):
+        num_sm = _device_num_sm(env)
+        if num_sm is None:
             return None
         spec = env.config_spec
         extent = spec.block_sizes.block_id_lookup(tile_block_id).size_hint
-        other_ctas = math.prod(
-            item.size_hint
-            for item in spec.block_sizes
-            if item.block_id != tile_block_id
-        )
+        other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+        if other_ctas is None:
+            return None
         target = cls.NARROW_MIN_CTAS_PER_SM * num_sm
         default_columns = tile_threads * vec
         if num_sm <= 0 or other_ctas * -(-extent // default_columns) >= target:
@@ -6022,7 +7225,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         # The narrow seed joins when the first seed launches too few CTAs;
         # the one-chunk seed extends the 128-row-chunk shape.
         narrow = cls._narrow_tile_shape(
-            env, tile_block_id, vec, shapes[0][0], rl_spec.size_hint
+            env, device_ir, tile_block_id, vec, shapes[0][0], rl_spec.size_hint
         )
         if narrow is not None:
             shapes.append(narrow)
@@ -6058,6 +7261,26 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 row_lane_choices,
             ),
         ]
+        # When even the narrow 1-thread-per-column seed maxes out threads per
+        # CTA (MAX_THREADS_PER_BLOCK) and still underfills half the device's
+        # SMs (e.g. C=116 bf16 at vec=4 -> 29 CTAs of 1024 threads on 152 SMs),
+        # add a half-packet twin (vec // 2) to double grid concurrency.
+        if (
+            narrow is not None
+            and narrow[0] == 1
+            and narrow[1] == MAX_THREADS_PER_BLOCK
+            and vec >= 4
+        ):
+            num_sm = _device_num_sm(env)
+            extent = spec.block_sizes.block_id_lookup(tile_block_id).size_hint
+            other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+            if (
+                num_sm is not None
+                and num_sm > 0
+                and other_ctas is not None
+                and other_ctas * -(-extent // vec) < num_sm // 2
+            ):
+                packet_shapes.append((*narrow, vec // 2, 1))
         hint_streams = spec.supports_config_key("load_eviction_policies")
         for (
             tile_threads,
@@ -6343,7 +7566,18 @@ class CuteRolledRowLoadsFirstHeuristic(AutotunerHeuristic):
         under ``cute_proven_bounds``: its complete chunks then run apart and
         lose their bounds predicates (``peel_partial_chunks``), 21.25 instead
         of 24.6 instructions per element in BERT's folded cross-entropy
-        backward (30522 = 14 * 2048 + 1850)."""
+        backward (30522 = 14 * 2048 + 1850).
+
+        A row shorter than the chunk also gets the seed with the chunk of the
+        row's own power of two, one trip of the rolled loop, which the seed
+        cannot express: its chunk normalizes such a row to a persistent one.
+        Both forms render beside a buffer the kernel updates in place behind
+        its reduction (a BatchNorm's running statistics), the persistent
+        row's write-back behind a CTA barrier (``insert_deferred_barriers``).
+        A BatchNorm over an NCHW [8, 2048, 7, 7] bf16 image (rows of 392
+        elements, better-benchmark's var_mean_0c1c9fc832f4_c99f0cec) runs
+        the one-trip seed in 4.13 us on GB300, where its other seeds take
+        8.5-10.2 us and two full searches ended at 3.90 and 4.86."""
         seed = cls.get_seed_config(env, device_ir)
         if seed is None:
             return []
@@ -6354,10 +7588,16 @@ class CuteRolledRowLoadsFirstHeuristic(AutotunerHeuristic):
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
         extent = env.specialize_expr(env.block_sizes[rl_spec.block_id].numel)
         chunk = cast("list[int]", seed.config["reduction_loops"])[0]
+        if not isinstance(extent, (int, sympy.Integer)):
+            return [seed]
+        if int(extent) < chunk:
+            trip = next_power_of_2(int(extent))
+            if trip == chunk:
+                return [seed]
+            return [seed, Config.from_dict({**seed.config, "reduction_loops": [trip]})]
         if (
             not spec.cute_proven_bounds_enabled
-            or not isinstance(extent, (int, sympy.Integer))
-            or int(extent) <= chunk
+            or int(extent) == chunk
             or int(extent) % chunk == 0
         ):
             return [seed]
@@ -6458,12 +7698,16 @@ def _unit_dims(tensor: torch.Tensor) -> list[int]:
 
 
 def _stride_one_loads(
-    graph: torch.fx.Graph, among: Collection[torch.fx.Node] | None = None
+    graph: torch.fx.Graph,
+    among: Collection[torch.fx.Node] | None = None,
+    *,
+    stores: bool = False,
 ) -> list[tuple[torch.Tensor, list[sympy.Expr | None], int]]:
     """``(tensor, sizes, unit_dim)`` for each load in ``graph`` of a tensor
-    (each of ``among`` only, when given) and each dimension ``unit_dim``
-    that may be its stride-1 dimension (``_unit_dims``).  ``sizes`` are the
-    loaded value's sizes as sympy expressions per dimension of the tensor
+    (each of ``among`` only, when given; each store instead with
+    ``stores``) and each dimension ``unit_dim`` that may be its stride-1
+    dimension (``_unit_dims``).  ``sizes`` are the loaded (stored) value's
+    sizes as sympy expressions per dimension of the tensor
     (``None`` where static, or where a scalar index drops the dimension), so
     a tile's symbol names the dimension it walks.  The subscripts align
     them: a scalar index (``bias[0, ...]``) takes no dimension of the value,
@@ -6472,15 +7716,16 @@ def _stride_one_loads(
     for node in graph.nodes:
         if (
             node.op != "call_function"
-            or node.target is not language_load
+            or node.target is not (language_store if stores else language_load)
             or (among is not None and node not in among)
-            or len(node.args) < 2
+            or len(node.args) < (3 if stores else 2)
             or not isinstance(node.args[0], torch.fx.Node)
             or not isinstance(node.args[1], (list, tuple))
         ):
             continue
+        stored = node.args[2] if stores else node
         tensor = node.args[0].meta.get("val")
-        value = node.meta.get("val")
+        value = stored.meta.get("val") if isinstance(stored, torch.fx.Node) else None
         if not (isinstance(tensor, torch.Tensor) and isinstance(value, torch.Tensor)):
             continue
         sizes: list[sympy.Expr | None] = []
@@ -6696,6 +7941,183 @@ class CuteGridLaneJamHeuristic(AutotunerHeuristic):
             "cute_grid_lane_jam": True,
         }
         return Config(**seed)
+
+
+# Threads along the lane axis of a ``CuteJammedColumnStoreHeuristic`` seed,
+# each with one packet's lanes: 8 and 4 (x tiles of 64 and 32 bf16 columns),
+# then the fallbacks that keep a seed at every static shape.
+_COLUMN_STORE_THREADS = (8, 4)
+_COLUMN_STORE_FALLBACK_THREADS = (2, 1)
+# The CTA a ``CuteJammedColumnStoreHeuristic`` seed may ask for.
+_COLUMN_STORE_MAX_THREADS = 1024
+
+
+class CuteJammedColumnStoreHeuristic(_SeedListHeuristic):
+    """Seed jammed lanes where a device loop loads along its own axis and
+    stores along a grid axis.
+
+    better-benchmark's 471fe712 (``out0[y, r, x] = in0[y, r, x] * c`` and the
+    sum over r) reads ``in0`` contiguous along r and writes ``out0``
+    contiguous along x.  Its searched configs put one x per thread and r on
+    32-byte packets: every ``out0`` store is 2 bytes, the warp's store
+    requests outnumber its loads by 16 to 1 and it stalls on the store queue
+    (ncu: lg_throttle 3083 cycles per warp against Triton's 86).  This seed
+    gives each thread one packet's x as blocked grid lanes (8 bf16), puts the
+    loop's chunk on threads of 32-byte packets along r and turns on
+    ``cute_grid_lane_jam``: the lanes' loads of one x stay 32-byte packets
+    along r, and the lanes' stores of one r become one 16-byte packet along
+    x (``jam_grid_lanes._vectorize_stores``), a transpose in registers.  On a
+    GB300 that took 471fe712's kernel from 16.2-17.4 us to 14.3 (64 columns
+    on 8 threads) and G02's 687c0b28 from 4.98 to 4.58 (32 on 4); two seeds
+    give both tiles.  It plants where a tile loop directly in the root loads
+    a tensor whose stride-1 dimension the loop walks and stores a tensor
+    whose stride-1 dimension a grid axis tiles (``_plan``), at every static
+    shape: the tiles that divide the lane axis, else the widest of
+    ``_COLUMN_STORE_FALLBACK_THREADS`` that does (one thread of
+    ``_packet_lanes`` lanes always does), so that the knob is searchable at
+    every shape (``autotune_multi`` needs one search space).  The loop's
+    packets are the widest the target moves (32 bytes from sm_100, 16
+    before), and a seed's CTA stays within ``_COLUMN_STORE_MAX_THREADS``.
+    The jam proves the rest and leaves anything else rolled."""
+
+    name = "cute_jammed_column_store"
+    priority = 110
+
+    @classmethod
+    def _plan(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, int, int] | None:
+        """``(lane_block, lanes, loop_block, width)``: the grid axis whose
+        tile a device loop's store has on its tensor's stride-1 dimension,
+        the lanes of one packet of that tensor along it, the loop's block and
+        the loop's vector width (the target's widest packet of the tensors it
+        loads along its own axis, within the vector width choices).  One
+        root, one device loop directly in it, both a walked load and such a
+        store in the loop, static lanes; None else."""
+        from ....device_ir import ForLoopGraphInfo
+        from ....device_ir import ReductionLoopGraphInfo
+
+        spec = env.config_spec
+        if (
+            spec.matmul_facts
+            or spec.reduction_loops
+            or len(device_ir.grid_block_ids) != 1
+        ):
+            return None
+        grid = device_ir.grid_block_ids[0]
+        paths = tile_loop_paths(device_ir, device_ir.graphs)
+        if not paths or any(len(path) != 2 or len(path[1]) != 1 for path in paths):
+            return None
+        symbols = {
+            _symint_sympy_expr(env.block_sizes[block_id].var): block_id
+            for block_id in grid
+        }
+        loops = [
+            graph
+            for graph in device_ir.graphs
+            if isinstance(graph, ForLoopGraphInfo)
+            and not isinstance(graph, ReductionLoopGraphInfo)
+            and len(graph.block_ids) == 1
+        ]
+        if len(loops) != 1:
+            return None
+        (loop,) = loops
+        loop_block = loop.block_ids[0]
+        loop_symbol = _symint_sympy_expr(env.block_sizes[loop_block].var)
+        walked = [
+            tensor
+            for tensor, sizes, unit in _stride_one_loads(loop.graph)
+            if sizes[unit] == loop_symbol
+        ]
+        stored: list[tuple[int, torch.Tensor, int]] = []
+        for tensor, sizes, unit in _stride_one_loads(loop.graph, stores=True):
+            symbol = sizes[unit]
+            if symbol is not None and symbol in symbols:
+                stored.append((symbols[symbol], tensor, unit))
+        if not walked or not stored:
+            return None
+        lane_block, tensor, unit = stored[0]
+        lanes = _packet_lanes(env, tensor, unit, lane_block)
+        if lanes is None:
+            return None
+        # One packet of the widest the target moves (32 bytes from sm_100,
+        # 16 before) per lane of the loop, within the vector width choices.
+        packet_bytes = target_facts.widest_packet_bytes(spec.target_device_capability)
+        width = max(
+            1,
+            min(
+                max(_CUTE_VECTOR_WIDTH_CHOICES),
+                *(packet_bytes // walk.dtype.itemsize for walk in walked),
+            ),
+        )
+        return lane_block, lanes, loop_block, width
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        spec = env.config_spec
+        return cls._plan(env, device_ir) is not None and all(
+            item.block_id in sequence.valid_block_ids()
+            for sequence in (spec.num_threads, spec.cute_vector_widths)
+            for item in spec.block_sizes
+        )
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        plan = cls._plan(env, device_ir)
+        if plan is None:
+            return None
+        lane_block, lanes, loop_block, width = plan
+        spec = env.config_spec
+        extents = {item.block_id: item.size_hint for item in spec.block_sizes}
+        chunk = _key_chunk(extents[loop_block], width)
+        loop_threads = max(1, chunk // width)
+
+        def fits(lane_threads: int) -> bool:
+            # The jam needs the lane axis unmasked (a tile that divides it),
+            # and the CTA no more than its thread limit.
+            return (
+                extents[lane_block] % (lanes * lane_threads) == 0
+                and lane_threads * loop_threads <= _COLUMN_STORE_MAX_THREADS
+            )
+
+        choices = [t for t in _COLUMN_STORE_THREADS if fits(t)]
+        if not choices:
+            # A seed at every static shape keeps the knob searchable there
+            # (``autotune_multi`` needs one search space): the widest
+            # fallback the lane axis takes unmasked (one thread of
+            # ``lanes``, which divide it, always does).
+            choices = [next(t for t in _COLUMN_STORE_FALLBACK_THREADS if fits(t))]
+        seeds: list[Config] = []
+        for lane_threads in choices:
+            tile = lanes * lane_threads
+            blocks: dict[int, int] = {}
+            threads: dict[int, int] = {}
+            widths: dict[int, int] = {}
+            layouts: dict[int, str] = {}
+            for item in spec.block_sizes:
+                block_id = item.block_id
+                layouts[block_id] = "blocked"
+                if block_id == lane_block:
+                    blocks[block_id] = tile
+                    threads[block_id] = lane_threads
+                elif block_id == loop_block:
+                    blocks[block_id] = chunk
+                    threads[block_id] = loop_threads
+                    widths[block_id] = min(width, chunk)
+                else:
+                    blocks[block_id] = 1
+                    threads[block_id] = 1
+            seed: dict[str, Any] = {
+                "block_sizes": [blocks[item.block_id] for item in spec.block_sizes],
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(spec.cute_vector_widths, widths),
+                "cute_lane_layouts": _seq_config_list(spec.cute_lane_layouts, layouts),
+                "cute_grid_lane_jam": True,
+            }
+            seeds.append(Config(**seed))
+        return seeds
 
 
 # The operations whose results ``fuse_two_pass_loads`` carries from a looped
@@ -7802,7 +9224,7 @@ _TCGEN05_GROUPED_B200_HIGH_RESERVED_SMS = 52
 _TCGEN05_GROUPED_B200_PANEL_RESERVED_SMS = 20
 # Grouped tcgen05 lowering is supported on both Blackwell compute capabilities;
 # target-specific seed ranking remains separate from this architecture gate.
-_TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = frozenset({"sm100", "sm103"})
+_TCGEN05_GROUPED_SUPPORTED_CAPABILITIES = TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
 # The bound-kernel key already carries device kind and capability. Registering
 # every policy identity as a named promotion target adds the exact product name,
 # so two products on the same architecture cannot reuse different ranked seeds.
@@ -7810,6 +9232,13 @@ _TCGEN05_GROUPED_TARGET_IDENTITIES = grouped_worklist_target_identities()
 assert {
     capability for _kind, _name, capability in _TCGEN05_GROUPED_TARGET_IDENTITIES
 } <= _TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
+
+# The AB ring and the consumer register ceiling of the N,M worklist's direct
+# seed (the K64 ``direct`` entry of ``_tcgen05_grouped_worklist_seed_family``).
+# The ``retire_idle`` seed of ``_tcgen05_grouped_device_tile_seeds`` takes
+# both: a launch whose workers all have work runs as the direct seed does.
+_TCGEN05_GROUPED_WORKLIST_DIRECT_AB_STAGES = 7
+_TCGEN05_GROUPED_WORKLIST_DIRECT_CONSUMER_REGS = 240
 
 
 def _tcgen05_grouped_worklist_config(
@@ -7831,7 +9260,7 @@ def _tcgen05_grouped_worklist_config(
         else 2
     )
     values: dict[str, object] = {
-        "block_sizes": [256, 128, block_k],
+        "block_sizes": tcgen05_grouped_worklist_block_sizes(block_k),
         "l2_groupings": [1],
         "loop_orders": [[0, 1, 2]],
         "num_stages": 7,
@@ -8026,7 +9455,12 @@ def _tcgen05_grouped_worklist_seed_family(
             "high_reserved": _tcgen05_grouped_worklist_config(
                 source_m_tile, 64, 7, 240, reserved_sms=high_reservation
             ),
-            "direct": _tcgen05_grouped_worklist_config(source_m_tile, 64, 7, 240),
+            "direct": _tcgen05_grouped_worklist_config(
+                source_m_tile,
+                64,
+                _TCGEN05_GROUPED_WORKLIST_DIRECT_AB_STAGES,
+                _TCGEN05_GROUPED_WORKLIST_DIRECT_CONSUMER_REGS,
+            ),
             "panel4": _tcgen05_grouped_worklist_config(
                 source_m_tile,
                 64,
@@ -8247,7 +9681,76 @@ def _tcgen05_grouped_worklist_source_analysis(
 _TCGEN05_GROUPED_WORKLIST_AUTOMATIC_SEED_LIMIT = 8
 # Seed ranking leaves room for CuTe pipeline bookkeeping beyond the explicit
 # shared arena. Final codegen/resource validation still decides admissibility.
-_TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM = 1024
+_TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM = TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
+
+
+def _grouped_worklist_families_within_footprint(
+    spec: ConfigSpec,
+    families: Sequence[Sequence[Config]],
+    preferred: Config | None,
+) -> tuple[list[list[Config]], Config | None]:
+    """``families`` without the candidates whose N,M ring takes more than
+    its per-CTA footprint (``grouped_worklist_nm_ring_exceeds_footprint``),
+    and the preferred seed of their ranking.
+
+    A family is ranked for the operands; the footprint also counts the
+    bind's destination and its device group tables, so an FP32 output of
+    16-bit operands holds one stage less than the family's deepest candidate
+    asks for, at every row count. Such a candidate was a seed that
+    normalization refused, and it is not listed: the family's next
+    candidates take its place in the ranking.
+
+    The seed that leads the ranking (``preferred``, or the first candidate
+    of the first family) is the one a bind's default is promoted from, and
+    normalization repairs a default: where that seed is refused, the default
+    was the same config at the ring normalization gives it
+    (``grouped_worklist_nm_repaired_ring``). The seed is listed that way, in
+    its place, so the default does not move. Where even that ring is past
+    the footprint (normalization gives three stages to a config it admits
+    no ring of, without judging them, and the code generator refused the
+    default), the leading seed has no ring to be listed at and is dropped
+    like any other: a bind none of whose candidates fits is left without a
+    worklist seed and with the default it has without one."""
+    state = spec._cute_tcgen05_config
+
+    def refused(config: Config) -> bool:
+        return smem.grouped_worklist_nm_ring_exceeds_footprint(state, config.config)
+
+    lead = (
+        preferred
+        if preferred is not None
+        else next((family[0] for family in families if family), None)
+    )
+    # What the leading seed is listed as: itself, itself at its repaired
+    # ring, or nothing.
+    listed_lead = lead
+    if lead is not None and refused(lead):
+        listed_lead = Config.from_dict(
+            {
+                **lead.config,
+                "tcgen05_ab_stages": smem.grouped_worklist_nm_repaired_ring(
+                    state, lead.config, cast("int", lead.config["tcgen05_ab_stages"])
+                ),
+            }
+        )
+        if refused(listed_lead):
+            listed_lead = None
+    kept = [
+        dedupe_configs(
+            [
+                listed
+                for config in family
+                for listed in (
+                    listed_lead
+                    if config == lead
+                    else (None if refused(config) else config),
+                )
+                if listed is not None
+            ]
+        )
+        for family in families
+    ]
+    return kept, (listed_lead if preferred is not None else None)
 
 
 def _bounded_grouped_worklist_seed_families(
@@ -8280,6 +9783,7 @@ def _tcgen05_grouped_output_ring_seeds(
     dtype_bytes: int,
     capacity_bytes: int,
     output_dtype_bytes: int | None = None,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     """Cover the alternate output ring for device-metadata mailbox schedules.
 
@@ -8287,6 +9791,11 @@ def _tcgen05_grouped_output_ring_seeds(
     existing seeds all use C2, so random configurations cannot sample a complete
     C4 schedule. Add one C4/default-register witness per existing two-CTA
     source-M/BK geometry, retaining the original seed prefix at the caller.
+
+    A witness is priced beside its ring and beside what the bind's own store
+    keeps in shared memory (``output_staging``), whichever takes more: a
+    worklist whose lanes store its values keeps no ring, and its witness
+    runs on the operand ring that fits beside what it does keep.
     """
     budget = capacity_bytes - _TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM
     if group_count <= 0 or dtype_bytes != 2 or budget <= 0:
@@ -8309,21 +9818,25 @@ def _tcgen05_grouped_output_ring_seeds(
         # worklist tile, which differs from the logical [256, 128] config tile.
         ab_stages = min(cast("int", seed.config["tcgen05_ab_stages"]), 3)
         while ab_stages > 0:
-            required = tcgen05_grouped_worklist_smem_bytes(
-                group_count=group_count,
-                device_split_sizes=True,
-                sched_stage_count=cast(
-                    "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
-                ),
-                bm=profile.mma_m,
-                bn=profile.mma_n,
-                bk=block_k,
-                dtype_bytes=dtype_bytes,
-                output_dtype_bytes=output_dtype_bytes,
-                ab_stages=ab_stages,
-                acc_stages=cast("int", seed.config["tcgen05_acc_stages"]),
-                c_stages=4,
-                cluster_m=profile.cluster_m,
+            required = max(
+                tcgen05_grouped_worklist_smem_bytes(
+                    group_count=group_count,
+                    device_split_sizes=True,
+                    sched_stage_count=cast(
+                        "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
+                    ),
+                    bm=profile.mma_m,
+                    bn=profile.mma_n,
+                    bk=block_k,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    ab_stages=ab_stages,
+                    acc_stages=cast("int", seed.config["tcgen05_acc_stages"]),
+                    c_stages=4,
+                    cluster_m=profile.cluster_m,
+                    output_staging=staging,
+                )
+                for staging in {TCGEN05_GROUPED_OUTPUT_RING, output_staging}
             )
             if required <= budget:
                 values = dict(seed.config)
@@ -8334,6 +9847,98 @@ def _tcgen05_grouped_output_ring_seeds(
                 result.append(Config.from_dict(values))
                 break
             ab_stages -= 1
+    return dedupe_configs(result)
+
+
+def _tcgen05_grouped_deep_ring_seeds(
+    seeds: Sequence[Config],
+    *,
+    group_count: int,
+    k: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+) -> list[Config]:
+    """One deepest-ring witness per N,M device profile among ``seeds``.
+
+    The N,M profiles are seeded at up to seven AB stages, the depth the
+    worklist admitted before its exact footprint bounded the ring. A
+    weight-streaming contraction gains from every further stage, so each
+    physical profile (CTA group, row tile, MMA M, operand K tile and the
+    weights' descriptor kind) gets one more seed: its deepest existing one,
+    at the deepest ring that fits the device and that the reduction can
+    fill. A profile already seeded at that depth adds nothing. The ring is
+    priced beside an output ring and beside what the bind's own store keeps
+    in shared memory (``output_staging``), whichever takes more.
+    """
+    budget = capacity_bytes - _TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM
+    if min(group_count, k, dtype_bytes, output_dtype_bytes) <= 0 or budget <= 0:
+        return []
+    deepest: dict[tuple[int, int, int, int, bool], Config] = {}
+    for seed in seeds:
+        values = seed.config
+        block_sizes = values.get("block_sizes")
+        ab_stages = values.get("tcgen05_ab_stages")
+        if (
+            values.get("tcgen05_grouped_worklist_orientation", "nm") != "nm"
+            or not isinstance(block_sizes, list)
+            or len(block_sizes) != 3
+            or type(ab_stages) is not int
+            or values.get("tcgen05_c_stages", 2) != 2
+            or values.get("tcgen05_acc_stages", 2) != 2
+            # Two resident CTAs per SM share the capacity one ring is sized to.
+            or values.get("num_sm_multiplier", 1) != 1
+        ):
+            continue
+        block_k = physical_grouped_ab_k(values, block_sizes[2])
+        profile = resolve_tcgen05_grouped_worklist_mma_profile(values, block_k=block_k)
+        if profile is None:
+            continue
+        key = (
+            profile.cluster_m,
+            profile.source_m_tile,
+            profile.mma_m,
+            block_k,
+            values.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True,
+        )
+        held = deepest.get(key)
+        if held is None or ab_stages > cast("int", held.config["tcgen05_ab_stages"]):
+            deepest[key] = seed
+    result: list[Config] = []
+    for (cluster_m, source_m_tile, mma_m, block_k, _), seed in deepest.items():
+        ab_stages = min(TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES, k // block_k)
+        while ab_stages > cast("int", seed.config["tcgen05_ab_stages"]) and (
+            max(
+                tcgen05_grouped_worklist_smem_bytes(
+                    group_count=group_count,
+                    device_split_sizes=True,
+                    sched_stage_count=cast(
+                        "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
+                    ),
+                    bm=mma_m,
+                    bn=source_m_tile,
+                    bk=block_k,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    ab_stages=ab_stages,
+                    acc_stages=2,
+                    c_stages=2,
+                    cluster_m=cluster_m,
+                    output_staging=staging,
+                )
+                for staging in {TCGEN05_GROUPED_OUTPUT_RING, output_staging}
+            )
+            > budget
+        ):
+            ab_stages -= 1
+        # The worklist ring starts at four stages; shallower depths are the
+        # plain pipeline's, which the profile's own seeds cover.
+        if ab_stages < 4 or ab_stages <= cast("int", seed.config["tcgen05_ab_stages"]):
+            continue
+        deep = deepcopy(seed)
+        deep.config["tcgen05_ab_stages"] = ab_stages
+        result.append(deep)
     return dedupe_configs(result)
 
 
@@ -8349,12 +9954,18 @@ def _tcgen05_grouped_device_tile_seeds(
     capacity_bytes: int,
     source_m_tile: int,
     physical_k: int | None = None,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     """Seed complete device pipelines using their physical allocation sizes.
 
     Physical rows and the CTA group determine each ring's actual footprint.
     Cover both a deep ring and an independent ONE ring that can occupy two
     CTAs per SM; kernel names and routing-vector contents are irrelevant.
+
+    A ring is priced beside an output ring and beside what the bind's own
+    store keeps in shared memory (``output_staging``), whichever takes more
+    (``tcgen05_grouped_nm_seed_smem_bytes``): no seed is deeper than the
+    footprint its render is held to.
     """
     if (
         min(groups, n, k, dtype_bytes, output_dtype_bytes) <= 0
@@ -8391,19 +10002,18 @@ def _tcgen05_grouped_device_tile_seeds(
             if profile is None:
                 continue
 
+            # The price that a proof ahead of the seeds asks of the row
+            # clusters it needs (``tcgen05_grouped_nm_tile_unseeded``: a
+            # program's admission), so that the two cannot part.
             footprint = partial(
-                tcgen05_grouped_worklist_smem_bytes,
-                group_count=groups,
-                device_split_sizes=True,
-                sched_stage_count=1,
-                bm=profile.mma_m,
-                bn=profile.mma_n,
-                bk=effective_k,
+                tcgen05_grouped_nm_seed_smem_bytes,
+                groups=groups,
+                source_m_tile=source_m_tile,
+                block_k=effective_k,
+                cluster_m=cluster_m,
                 dtype_bytes=dtype_bytes,
                 output_dtype_bytes=output_dtype_bytes,
-                acc_stages=2,
-                c_stages=2,
-                cluster_m=cluster_m,
+                output_staging=output_staging,
             )
 
             max_stages = min(7, k // effective_k)
@@ -8413,6 +10023,38 @@ def _tcgen05_grouped_device_tile_seeds(
                 continue
             config.config["tcgen05_ab_stages"] = max_stages
             result.append(config)
+            if (
+                spec._cute_tcgen05_config.grouped_retire_idle_supported
+                and cluster_m == 2
+                and block_k == 64
+                and physical_k is None
+                and source_m_tile == TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+            ):
+                idle = deepcopy(config)
+                idle.config[TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY] = "retire_idle"
+                result.append(idle)
+                # ... and on the ring and the register ceiling of the
+                # worklist's direct seed, where the budget of this family's
+                # physical sizes stops a stage short of it: a launch whose
+                # workers all have work contracts as that seed does, and the
+                # ring is what it gives up (two contractions of 24,576 rows
+                # and their movers in a complete step on GB300: 4,307 us on
+                # seven stages, 4,347 on six).
+                direct_stages = min(
+                    _TCGEN05_GROUPED_WORKLIST_DIRECT_AB_STAGES, k // effective_k
+                )
+                if (
+                    direct_stages > max_stages
+                    # (the stage takes the budget's headroom, not more than
+                    # the device has: past it the config is refused)
+                    and footprint(ab_stages=direct_stages) <= capacity_bytes
+                ):
+                    direct = deepcopy(idle)
+                    direct.config["tcgen05_ab_stages"] = direct_stages
+                    direct.config[TCGEN05_CONSUMER_REGS_CONFIG_KEY] = (
+                        _TCGEN05_GROUPED_WORKLIST_DIRECT_CONSUMER_REGS
+                    )
+                    result.append(direct)
             immutable_supported = (
                 b_major == "k"
                 and n % profile.mma_m == 0
@@ -8454,30 +10096,148 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
+    rows: int | None = 0,
+    established: bool = False,
 ) -> list[Config]:
     """Seed resource-checked physical M,N tiles on typed device worklists.
 
     These are additive proposals. Row geometry, output buffering, and optional
-    worker balancing remain choices measured by the autotuner.
+    worker balancing remain choices measured by the autotuner. The plain seed
+    of each tile comes first, then every tile's variants.
+
+    ``rows`` is the binding's row count, a ranking hint (0: unknown). Where
+    the groups average a 256-row tile or more, the plain seeds lead with the
+    256-row tiles, the tile whose ring holds the most operand columns first;
+    otherwise they come in tile order. A worklist that places its rows
+    (``output_staging``: a staged subtile) ranks the tiles of one height by
+    the run of a row a lane stores at a time, then by ring depth, and leads
+    the 256-row tiles at the ring its staged subtile admits. None, for a
+    kernel without static shapes, leaves the seeds in the order they had:
+    no plain seed leads.
+
+    Every tile takes the deepest operand ring that fits beside an output ring.
+    A worklist whose lanes store its values keeps less than that ring in
+    shared memory (``output_staging``: one staged subtile for placed rows,
+    nothing for a program), and where that admits a deeper operand ring the
+    tile gets a second seed with it: both depths are measured.  One staging
+    can take more than the ring: a program that stores into rows of a flat
+    buffer keeps the source's first row of every group, eight bytes a group,
+    which is more than a tile's ring of two stages from 1,043 groups on (the
+    128x224 tile; most tiles from 2,067).  A tile's seeds then stop at the
+    ring that fits beside that table, so that no seed is deeper than the
+    footprint its config is held to
+    (``_grouped_worklist_nm_ab_config_mismatch``), and a tile without two
+    operand stages beside the table has no seed
+    (``tcgen05_grouped_mn_tile_unseeded``, which a proof ahead of the seeds
+    asks of the tiles it needs).
+
+    Full-allocation A needs the pure worklist proof on a fresh output, or on
+    a caller's output behind the launch alias guard. A worklist with neither
+    runs the same physical tiles on the worklist's mutable descriptors, so
+    its seeds leave the option out instead of leaving M,N out: the
+    orientation, its widths and its deep rings stay in the search. A
+    worklist whose lanes store its values themselves (placed rows, a
+    program) has no output descriptor: under its proof the seeds keep
+    full-allocation A.
+
+    Weights that are the transposed view of stored ones (``b_major == "n"``,
+    the worklist's MN-major B: an input gradient) take the same tiles on the
+    mutable descriptors, at a bind that is offered the M,N worklist on them
+    (``grouped_device_mn_major_b_offered``: static shapes, compact operands,
+    every tensor proven within the reach of the row indices, a destination
+    whose base is proved and whose last row is known to fit the index type,
+    and no statement of the kernel's own beside the worklist) and none
+    elsewhere: the launch reads such weights through the descriptor
+    it rewrites for every group and refuses the immutable ones beside them.
+    A stage of those weights is a column tile to a row of shared memory, so
+    only the column tiles that are whole 128-byte swizzle units are seeded
+    (a condition of ``tcgen05_grouped_mn_tile_unseeded``, which the proofs
+    ahead of the seeds ask too):
+    a 224-column tile of 2-byte elements reads at a fraction of the
+    bandwidth (the input gradient of 24,576 rows by 6,144 columns on a
+    GB300: 632 us for 539 under 256 columns).
+
+    Their tiles are independent, so a config may name a panel of column
+    tiles for them (``grouped_named_mn_panel_supported``); the panel policies
+    are searched on K-major weights only. Every tile of transposed weights
+    therefore also gets one seed in panels of eight column tiles: in its own
+    order the worklist walks a group's row tiles fast, and each wave reads
+    all of the group's rows again, which the wide rows of an input gradient
+    do not leave in the L2 (the same contraction: 547 us in the worklist's
+    order, 513 to 516 in panels of 8 to 32).
+
+    ``established`` asks for the list as a bind had it before the plain seeds
+    led and before an edge shape lost the variants of its two N peers: the
+    same seeds in the same order, for a bind that keeps the worklist plan it
+    had (one that is not proven,
+    ``Tcgen05GroupedWorklistAnalysis.index_reach_proven``).
 
     A tile carries the bounded D shift, and is sized for its fixed
-    descriptors, only where a search proposes the shift
-    (``grouped_d_shift.d_shift_searched``). Otherwise it is the same tile
-    sized with its three mutable descriptors, and it stores through its
-    group's own descriptor, based on the group's first row inside the output.
+    descriptors, only where a search proposes the shift on a fresh output
+    (``grouped_d_shift_search_enabled``: the fresh-output proof and
+    ``grouped_d_shift.d_shift_searched``); the guard admits no shift into a
+    caller's output. Otherwise it is the same tile sized with its three
+    mutable descriptors, and it stores through its group's own descriptor,
+    based on the group's first row inside the output.
     """
     shifted = spec._cute_tcgen05_config.grouped_d_shift_search_enabled
+    transposed = b_major == "n"
+    immutable = not transposed and (
+        spec._cute_tcgen05_config.grouped_d_shift_supported
+        or spec._cute_tcgen05_config.grouped_guarded_d_shift_supported
+    )
+    # A worklist whose lanes store its values (placed rows, a program) has no
+    # output descriptor: under its proof it keeps the immutable inputs alone.
+    inputs_immutable = (
+        not transposed
+        and spec._cute_tcgen05_config.grouped_mn_full_allocation_supported
+    )
+    named_panels = (
+        transposed and spec._cute_tcgen05_config.grouped_named_mn_panel_supported
+    )
+    # A placed worklist stores a group's rows in runs of one destination
+    # (the rows that stay, then the rows that leave), and a launch works on a
+    # window of neighbouring tiles. Where a group is many row tiles tall its
+    # own order (a group's row tiles fast) reads all of the group's rows
+    # again in every wave, and a panel runs the rows of one destination
+    # after those of the other: the stores of a destination behind a link
+    # then fill whole rounds, with nothing cheaper under them. Each 256-row
+    # tile of such a worklist gets one seed in panels of eight column tiles
+    # whose rows come from the two halves of a group in turn
+    # (``GROUPED_MIXED_ROWS_KEY``), at the ring of the tile's leader.
+    # Measured inside a two-rank training step of 24,576 rows whose second
+    # destination is the peer's memory (GB300, microseconds of the kernel).
+    # Stored weights, 256x224, 14 column tiles: with four groups of 6,144
+    # rows 257 to 260 in the worklist's order, 285 to 291 in panels of eight
+    # and 256 to 266 with the mixed rows; with all rows in two of the groups
+    # 284 to 288, 291 to 301 and 256 to 263. Transposed weights, 256x256 in
+    # panels of eight: 509 to 511 and, with the mixed rows, 503 to 505; two
+    # groups, 515 to 519 and 495 to 505. One device alone does not see the
+    # difference (the rows it waits for are stored at the other one), so a
+    # search of one device keeps the order only where the kernel states it.
+    mixed_panels = (
+        output_staging == TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE
+        and spec._cute_tcgen05_config.grouped_named_mn_panel_supported
+        and rows is not None
+        and rows >= TCGEN05_GROUPED_MIXED_ROWS_SEED_ROW_TILES * 256 * groups
+    )
+    # (the M,N worklist on weights stored along N: where the bind is offered it)
+    mn_major_b_offered = spec._cute_tcgen05_config.grouped_device_mn_major_b_offered
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
-        or not spec._cute_tcgen05_config.grouped_d_shift_supported
         or not spec._cute_tcgen05_config.matmul_operands_tma_provable
-        or min(groups, n, k, capacity_bytes) <= 0
-        or dtype_bytes != 2
-        or output_dtype_bytes not in (2, 4)
-        or b_major != "k"
-        or n % 32
-        or k % 64
-        or groups * n > (1 << 31) - 1
+        or tcgen05_grouped_mn_bind_unseeded(
+            groups=groups,
+            n=n,
+            k=k,
+            b_major=b_major,
+            dtype_bytes=dtype_bytes,
+            output_dtype_bytes=output_dtype_bytes,
+            capacity_bytes=capacity_bytes,
+            mn_major_b_offered=mn_major_b_offered,
+        )
+        is not None
         or not all(
             _block_size_value_reachable(spec, index, size)
             for index, size in enumerate((256, 128, 64))
@@ -8485,9 +10245,77 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     ):
         return []
 
+    def panel_admitted(row_tile: int, column_tile: int, cluster_n: int) -> bool:
+        """Whether the lowering takes a panel of this tile: the index domain
+        of its raster at the binding's rows. The pure worklist's proof bounds
+        its output, and with it the domain; a worklist that places its rows
+        has destinations of their own row count, which bound nothing here.
+        Unknown rows (0, or None for a kernel without static shapes) exclude
+        no seed: such a bind keeps the panel seeds it had, and so does one
+        that keeps the list it had (``established``)."""
+        if established or rows is None or rows <= 0:
+            return True
+        return grouped_device_panel_index_domain(
+            groups, rows, n, row_tile, column_tile, cluster_n
+        )
+
+    def deepest_ring(
+        row_tile: int, column_tile: int, c_stages: int, staging: str
+    ) -> int:
+        """The deepest operand ring of a tile that fits beside ``staging``."""
+        stages = TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
+        while stages >= 2 and (
+            tcgen05_grouped_mn_seed_smem_bytes(
+                groups=groups,
+                row_tile=row_tile,
+                column_tile=column_tile,
+                dtype_bytes=dtype_bytes,
+                output_dtype_bytes=output_dtype_bytes,
+                ab_stages=stages,
+                c_stages=c_stages,
+                immutable=shifted,
+                output_staging=staging,
+            )
+            > capacity_bytes
+        ):
+            stages -= 1
+        return stages
+
     seeds: list[Config] = []
+    # The first seed of every tile, in tile order.
+    leaders: list[Config] = []
+    # Per tile: the bytes of a row one lane stores at a time (the width of an
+    # epilogue subtile), and the tile's first seed at the deeper ring the
+    # kernel's own staging admits, where it admits one.
+    row_runs: dict[tuple[int, int], int] = {}
+    deep_leaders: dict[tuple[int, int], Config] = {}
     for row_tile in (128, 256):
         for column_tile in (128, 192, 224, 256):
+            # A tile has seeds where two operand stages of it fit beside an
+            # output ring and beside the bind's own staging.  The proofs
+            # ahead of the seeds ask this function of the tiles they need (a
+            # program's admission, placed rows), so the seeds ask it too:
+            # the depths below give the same answer at two C stages, and the
+            # two cannot part.
+            if (
+                tcgen05_grouped_mn_tile_unseeded(
+                    groups=groups,
+                    n=n,
+                    k=k,
+                    b_major=b_major,
+                    dtype_bytes=dtype_bytes,
+                    output_dtype_bytes=output_dtype_bytes,
+                    capacity_bytes=capacity_bytes,
+                    row_tile=row_tile,
+                    column_tile=column_tile,
+                    immutable=shifted,
+                    output_staging=output_staging,
+                    mn_major_b_offered=mn_major_b_offered,
+                )
+                is not None
+            ):
+                continue
+            led = False
             epi_m, epi_n = tcgen05_grouped_worklist_epilogue_shape(
                 bm=row_tile,
                 bn=column_tile,
@@ -8495,38 +10323,35 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                 output_dtype_bytes=output_dtype_bytes,
                 orientation="mn",
             )
+            row_runs[row_tile, column_tile] = epi_n * output_dtype_bytes
             subtiles = (row_tile // 2 // epi_m) * (column_tile // epi_n)
             preferred_c_stages = max(
                 value for value in (2, 3, 4) if value == 2 or subtiles % value == 0
             )
             for cluster_n in (1, 2):
-                if cluster_n == 2 and n % (column_tile * cluster_n):
+                # Two N peers only where codegen runs them: whole clusters of
+                # two physical tiles over an even count of the seed's logical
+                # 128-column tiles. The repair gives any other pair one peer,
+                # the seed above, but the seeds are also read as they are:
+                # the search takes its choices of N peers from them.
+                if cluster_n == 2 and not repair.mn_worklist_n_pair_is_whole(
+                    n, column_tile, 128
+                ):
                     continue
                 for c_stages in (2, 3, 4):
                     if c_stages != 2 and subtiles % c_stages:
                         continue
-                    ab_stages = 32
-                    while ab_stages >= 2:
-                        required = tcgen05_grouped_worklist_smem_bytes(
-                            group_count=groups,
-                            device_split_sizes=True,
-                            sched_stage_count=1,
-                            bm=row_tile,
-                            bn=column_tile,
-                            bk=64,
-                            dtype_bytes=dtype_bytes,
-                            output_dtype_bytes=output_dtype_bytes,
-                            ab_stages=ab_stages,
-                            acc_stages=2,
-                            c_stages=c_stages,
-                            cluster_m=2,
-                            orientation="mn",
-                            immutable_ab_tensormaps=shifted,
-                            immutable_d_tensormap=shifted,
-                        )
-                        if required <= capacity_bytes:
-                            break
-                        ab_stages -= 1
+                    # (beside the bind's own staging, and no deeper than
+                    # beside an output ring)
+                    staged = deepest_ring(
+                        row_tile, column_tile, c_stages, output_staging
+                    )
+                    ab_stages = min(
+                        staged,
+                        deepest_ring(
+                            row_tile, column_tile, c_stages, TCGEN05_GROUPED_OUTPUT_RING
+                        ),
+                    )
                     if ab_stages < 2:
                         continue
                     candidate = _tcgen05_grouped_worklist_config(
@@ -8540,11 +10365,22 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                             "cute_min_blocks_per_mp": 1,
                             "tcgen05_grouped_worklist_orientation": "mn",
                             "tcgen05_grouped_worklist_mma_n": column_tile,
-                            TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY: True,
                         }
                     )
-                    if shifted:
-                        candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
+                    if immutable:
+                        candidate.config[
+                            TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
+                        ] = True
+                        if shifted:
+                            candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
+                    elif inputs_immutable:
+                        candidate.config[
+                            TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
+                        ] = True
+                    leads = not led
+                    if leads:
+                        leaders.append(candidate)
+                        led = True
                     variants = [candidate]
                     if spec._cute_tcgen05_config.grouped_balanced_workers_supported:
                         balanced = deepcopy(candidate)
@@ -8553,9 +10389,53 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                         )
                         variants.append(balanced)
                     seeds.extend(variants)
+                    # (the staging of a lane store does not depend on the
+                    # output ring's depth: one deeper seed a tile and cluster)
+                    if c_stages == 2 and staged > ab_stages:
+                        deep = deepcopy(candidate)
+                        deep.config["tcgen05_ab_stages"] = staged
+                        seeds.append(deep)
+                        if leads:
+                            deep_leaders[row_tile, column_tile] = deep
+                    # Two N peers on an edge shape (rows that do not fill the
+                    # logical M tile: a 128-row buffer) run the split
+                    # full/fringe scheduler, which takes no L2 swizzle and no
+                    # second panel width: codegen refuses both, and the
+                    # repair returns such a sample to the plain seed above.
+                    edge_pair = (
+                        not established
+                        and cluster_n == 2
+                        and facts._has_any_matmul_fact_edge_tile(
+                            spec._cute_tcgen05_config, candidate.config
+                        )
+                    )
+                    paneled = panel_admitted(row_tile, column_tile, cluster_n)
+                    if paneled and named_panels and cluster_n == 1 and c_stages == 2:
+                        panel = deepcopy(candidate)
+                        panel.config[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = 8
+                        seeds.append(panel)
                     if (
-                        spec._cute_tcgen05_config.grouped_device_mn_swizzle_supported
+                        paneled
+                        and mixed_panels
+                        and row_tile == 256
+                        and cluster_n == 1
+                        and c_stages == 2
+                    ):
+                        mixed = deepcopy(
+                            deep_leaders.get((row_tile, column_tile), candidate)
+                        )
+                        mixed.config.update(
+                            {
+                                TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 8,
+                                GROUPED_MIXED_ROWS_KEY: True,
+                            }
+                        )
+                        seeds.append(mixed)
+                    if (
+                        paneled
+                        and spec._cute_tcgen05_config.grouped_device_mn_swizzle_supported
                         and c_stages == preferred_c_stages
+                        and not edge_pair
                     ):
                         for variant in variants:
                             for swizzle in (4, 8):
@@ -8574,7 +10454,231 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                                     }
                                 )
                                 seeds.append(adaptive)
-    return dedupe_configs(seeds)
+    # One seed of every tile leads the list. A search that measures only its
+    # head (a time budget, a population smaller than the seeds) then reads
+    # each tile shape before the variants of any, and a reader of the first
+    # seed alone (a pipeline that joins this worklist with its producer)
+    # takes that tile. On a contraction whose groups fill 256-row tiles those
+    # tiles are the fastest: half the tiles for the same rows, and the column
+    # operand loaded once for twice the rows. Among tiles of one height the
+    # ring that holds the most operand columns (stages times the column tile)
+    # leads: 224 columns at seven stages ahead of 256 at six. Measured on
+    # 2,048 rows of four groups with a placed store, microseconds a launch:
+    # 256x192 37.6, 256x224 37.7, 256x128 38.1, 128x192 39.6, 128x224 39.9.
+    #
+    # A placed store is ranked by what its lanes store instead. A lane holds
+    # one row of a staged subtile and stores it as one run: of the 256-row
+    # tiles of BF16, 128 bytes at 192 and 256 columns (64-column subtiles)
+    # and 64 bytes at 128 and 224 columns. A destination behind a link
+    # takes the longer runs faster, and one in local memory takes both
+    # alike, so the tiles with the longest runs lead, the deepest ring
+    # first, and the 256-row ones at the ring their staged subtile leaves
+    # room for (a stage more than beside an output ring was faster on
+    # every tile). Measured inside a two-rank call of 512-row groups whose
+    # second destination is the peer's memory, 256x192 at seven stages
+    # against 256x224 at seven: 50.1 against 56.4 microseconds of the
+    # kernel, 4.5% of the call; 256x192 at six stages gave 3% of it back.
+    # The 128-row tiles keep their seeds: the first of them is such a
+    # worklist's default.
+    if rows is None or established:
+        return dedupe_configs(seeds)
+    if rows >= 256 * groups:
+
+        def tile(seed: Config) -> tuple[int, int]:
+            return (
+                cast("int", seed[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY]),
+                cast("int", seed[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY]),
+            )
+
+        if output_staging == TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE:
+            leaders = [
+                deep_leaders.get(tile(seed), seed) if tile(seed)[0] == 256 else seed
+                for seed in leaders
+            ]
+            leaders.sort(
+                key=lambda seed: (
+                    -tile(seed)[0],
+                    -row_runs[tile(seed)],
+                    -cast("int", seed["tcgen05_ab_stages"]),
+                )
+            )
+        else:
+            leaders.sort(
+                key=lambda seed: (
+                    -tile(seed)[0],
+                    -cast("int", seed["tcgen05_ab_stages"]) * tile(seed)[1],
+                )
+            )
+    return dedupe_configs([*leaders, *seeds])
+
+
+def _tcgen05_grouped_placed_row_seeds(seeds: list[Config]) -> list[Config]:
+    """The seeds of a worklist whose rows are placed through a table.
+
+    Such a worklist's lanes store its rows themselves
+    (``grouped_row_placement``), which only the M,N orientation renders: each
+    of its lanes holds one row. The N,M worklists are left out, and so are
+    the M,N seeds that differ in the depth of the output ring alone, which a
+    placed store does not have.
+
+    Where the M,N seeds hold the 192-column tile on 128 rows it leads,
+    whatever the rows of a group: the M,N tile the searches of plain
+    worklists settle on. The seeds behind it keep the order of the M,N
+    seeds, which puts the 256-row tiles first where the groups average 256
+    rows or more (``_tcgen05_grouped_mn_device_tile_seeds``). That order was
+    measured with a placed store, so on such a shape the leading seed is
+    not the tile it prefers: 39.6 us against 37.6 for 256x192 on 2,048 rows
+    of four groups. The 256-row tiles are the seeds a search reads next.
+
+    The M,N seeds hold the tiles that fit the shared memory beside the
+    groups' layout, each sized on its own: where the 192-column tile does
+    not fit, the seeds keep their order and a narrower tile leads. The seed
+    that leads is the bind's default where the heuristic promotes one
+    (``should_promote``). It promotes none where the families that it ranks
+    have no ring beside the group tables of some thousands of groups: such
+    a bind has these seeds and the plain default of the search surface.
+
+    A placed bind has M,N seeds. One this heuristic would leave without
+    (896 rows, whose row block cannot be 256; operands no TensorMap
+    addresses; M,N tiles that ``_tcgen05_grouped_mn_device_tile_seeds``
+    leaves out) is not placed: the store proof declines it
+    (``cute_mma._placed_rows_bind_is_seeded``), and the kernel keeps its
+    generic lowering with that lowering's seeds and default. That proof runs
+    ahead of the search surface and restates what this heuristic and the
+    planner ask of a bind, so a change of what gets an M,N seed here goes
+    with one there: the test of the two together is
+    ``test_the_seeding_proof_declines_what_gets_no_worklist_seed``
+    (``test/test_cute_grouped_row_placement.py``).
+    """
+    placed = [
+        seed
+        for seed in seeds
+        if seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        or (
+            seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and seed.get("tcgen05_c_stages", 2) == 2
+        )
+    ]
+
+    def leads(seed: Config) -> bool:
+        return (
+            seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and seed.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY) == 192
+            and seed.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY, 128) == 128
+            and seed.get("tcgen05_cluster_n", 1) == 1
+        )
+
+    return sorted(placed, key=lambda seed: not leads(seed))
+
+
+def _tcgen05_grouped_program_seeds(
+    seeds: list[Config],
+    tiles: frozenset[tuple[bool, int]],
+    *,
+    library_calls: int = 0,
+    instructions: int = 0,
+    exclusive: bool = True,
+) -> list[Config]:
+    """The seeds of a worklist that stores a program of its accumulator.
+
+    Its epilogue lanes compute and store the program themselves
+    (``grouped_worklist_program``), so the kernel has no output ring: every
+    worklist seed takes the one ring depth, and seeds that differed in it
+    alone are one seed. ``tiles`` are the (N,M orientation, physical column
+    tile) pairs whose lanes hold what each output of the program reads; a
+    worklist of another tile is left out.
+
+    ``exclusive`` says the program is its root's one effect, a store into an
+    output that is fresh or behind the launch guard
+    (``Tcgen05GroupedWorklistAnalysis.program_exclusive``). The worklist's
+    seeds are listed by sizes and prices; a one-CTA worklist and immutable
+    weights (``tcgen05_grouped_full_allocation_a``) also need that proof
+    when they are rendered, so without it (a program of several stores)
+    those seeds are left out.
+
+    ``library_calls`` are the math library calls an output of the program
+    pays (``program_library_calls``). From
+    ``TCGEN05_WORKLIST_PROGRAM_EXPENSIVE_LIBRARY_CALLS`` of them on, one pass of four
+    epilogue warps over a tile outlasts the tile's matmul, which runs one
+    tile ahead of them at most: the first seed of every M,N tile then gets a
+    twin whose program runs on two groups of epilogue warps
+    (``tcgen05_epi_warp_groups``). The twins follow the last of those first
+    seeds, so the seeds of one group keep their order and the default.
+
+    ``instructions`` are what an output of the program is estimated to pay
+    (``program_instructions``). From
+    ``TCGEN05_WORKLIST_PROGRAM_BOTH_FORMS_INSTRUCTIONS`` on, the lanes'
+    unrolled code is near the size where a kernel stops keeping it at hand
+    (``tcgen05_worklist_program_subtiles``): the same first seeds then get a
+    twin that names the looped form, and their twins on two groups one for
+    each form, behind the twins of the groups. One group is not seeded in
+    the unrolled form: a program of this size walks every subtile of its
+    tile there, and that form won nowhere it was measured (the constant's
+    comment).
+    """
+    programs: list[Config] = []
+    for seed in seeds:
+        # A seed of another mode (the flat collective seeds of a small bind)
+        # does not execute the grouped program.
+        if (
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            != TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ):
+            continue
+        if tcgen05_worklist_program_tile(seed) not in tiles:
+            continue
+        if not exclusive and (
+            seed.get("tcgen05_cluster_m", 1) == 1
+            or seed.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+        ):
+            continue
+        if seed.get("tcgen05_c_stages", 2) != 2:
+            seed = Config.from_dict({**seed.config, "tcgen05_c_stages": 2})
+        programs.append(seed)
+    programs = dedupe_configs(programs)
+    groups = library_calls >= TCGEN05_WORKLIST_PROGRAM_EXPENSIVE_LIBRARY_CALLS
+    forms = instructions >= TCGEN05_WORKLIST_PROGRAM_BOTH_FORMS_INSTRUCTIONS
+    if not groups and not forms:
+        return programs
+    # The first seed of every M,N tile, by its position.
+    leaders: dict[tuple[object, object], int] = {}
+    for index, seed in enumerate(programs):
+        if (
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+            and seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+        ):
+            leaders.setdefault(
+                (
+                    seed.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY),
+                    seed.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY),
+                ),
+                index,
+            )
+    if not leaders:
+        return programs
+    cut = max(leaders.values()) + 1
+    twins = [
+        Config.from_dict(
+            {**programs[index].config, TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 2}
+        )
+        for index in leaders.values()
+        if groups
+    ]
+    if forms:
+        looped = (TCGEN05_WORKLIST_PROGRAM_SUBTILES_LOOPED,)
+        both = (*looped, TCGEN05_WORKLIST_PROGRAM_SUBTILES_UNROLLED)
+        twins += [
+            Config.from_dict(
+                {**seed.config, TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY: form}
+            )
+            for seed, named in (
+                *((programs[index], looped) for index in leaders.values()),
+                *((twin, both) for twin in twins),
+            )
+            for form in named
+        ]
+    return dedupe_configs([*programs[:cut], *twins, *programs[cut:]])
 
 
 def _tcgen05_grouped_prefix_adaptive_n_m128_seeds(spec: ConfigSpec) -> list[Config]:
@@ -8704,6 +10808,7 @@ def _tcgen05_grouped_source128_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     return _tcgen05_grouped_device_tile_seeds(
         spec,
@@ -8715,6 +10820,7 @@ def _tcgen05_grouped_source128_seeds(
         output_dtype_bytes=output_dtype_bytes,
         capacity_bytes=capacity_bytes,
         source_m_tile=TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+        output_staging=output_staging,
     )
 
 
@@ -8728,6 +10834,7 @@ def _tcgen05_grouped_physical_k_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    output_staging: str = TCGEN05_GROUPED_OUTPUT_RING,
 ) -> list[Config]:
     if not spec._cute_tcgen05_config.grouped_ab_k_fusion_supported:
         return []
@@ -8751,6 +10858,7 @@ def _tcgen05_grouped_physical_k_seeds(
                 capacity_bytes=capacity_bytes,
                 source_m_tile=source_m_tile,
                 physical_k=128,
+                output_staging=output_staging,
             )
         ]
     )
@@ -8792,6 +10900,133 @@ def _tcgen05_grouped_worklist_reviewed_rows(
     return policy.reviewed_worklist_rows()
 
 
+def _host_seed_takes_fixed_descriptor(seed: Config, *, n: int, k: int) -> bool:
+    """Whether a host worklist seed runs on the fixed full-allocation
+    descriptors: N a whole number of the seed's physical MMA M tiles and K
+    of its K tiles (the planner's ``tcgen05_grouped_fixed_tensormaps``). A
+    seed whose profile does not resolve counts as one."""
+    values = seed.config
+    block_sizes = values.get("block_sizes")
+    if not isinstance(block_sizes, list) or len(block_sizes) != 3:
+        return True
+    block_k = physical_grouped_ab_k(values, block_sizes[2])
+    profile = resolve_tcgen05_grouped_worklist_mma_profile(values, block_k=block_k)
+    return profile is None or (n % profile.mma_m == 0 and k % block_k == 0)
+
+
+def _nm_seed_immutable_input_tile(seed: Config) -> int | None:
+    """The physical tile along the packed rows of an N,M device worklist
+    seed that runs on an immutable input descriptor: full-allocation A, or a
+    one-CTA worklist, whose packed input has one (the planner's
+    ``grouped_worklist_one_cta``). None for any other seed."""
+    values = seed.config
+    if values.get("tcgen05_grouped_worklist_orientation", "nm") != "nm":
+        return None
+    block_sizes = values.get("block_sizes")
+    if not isinstance(block_sizes, list) or len(block_sizes) != 3:
+        return None
+    block_k = physical_grouped_ab_k(values, block_sizes[2])
+    profile = resolve_tcgen05_grouped_worklist_mma_profile(values, block_k=block_k)
+    if profile is None or not (
+        profile.cluster_m == 1
+        or values.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+    ):
+        return None
+    return profile.mma_n
+
+
+def _nm_seeds_on_admitted_inputs(
+    seeds: Sequence[Config], analysis: Tcgen05GroupedWorklistAnalysis
+) -> list[Config]:
+    """``seeds`` without the N,M device worklist seeds whose immutable input
+    descriptor the planner refuses for this bind.
+
+    The planner gives an N,M device worklist an immutable input descriptor
+    only where the root loop holds the contraction and its store alone and
+    the output is fresh or guarded (``immutable_inputs_proved``), and for a
+    packed input inside its signed index domain
+    (``grouped_packed_input_in_index_domain``). Beside a statement, into any
+    other output (a view of an input; a caller's output of a kernel without
+    static shapes, which the launch guard does not cover), or over a larger
+    input, every compile of such a seed is refused. Full-allocation A puts
+    the weights on an immutable descriptor as well, which the planner builds
+    over grouped weights alone: for a matrix that the groups share
+    (``shared_rhs``) every compile of a full-allocation-A seed is refused,
+    whatever the output. The bind is given none of them: not the ones that
+    the families list for every bind, and no deeper copy.
+    """
+    from ...cute_mma import grouped_packed_input_in_index_domain
+
+    def refused(seed: Config) -> bool:
+        tile = _nm_seed_immutable_input_tile(seed)
+        if tile is None:
+            return False
+        if (
+            analysis.shared_rhs
+            and seed.config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+        ):
+            return True
+        return not (
+            analysis.immutable_inputs_proved
+            and grouped_packed_input_in_index_domain(analysis, tile)
+        )
+
+    return [seed for seed in seeds if not refused(seed)]
+
+
+def _grouped_warp_mma_search_supported(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    analysis: Tcgen05GroupedWorklistAnalysis,
+) -> bool:
+    """Admit flat warp knobs independently of ranking and heuristic settings."""
+    from ...collective_matmul import fact_admits_collective_site
+
+    if not (
+        env.config_spec.cute_collective_knobs_enabled
+        and analysis.device_layout_kind == "offsets"
+        and analysis.seed_facts.b_major == "k"
+    ):
+        return False
+    # The grouped proof requires exactly one half-precision matmul: ask the
+    # site the collective heuristic placed for it.
+    _, sites = CuteCollectiveMatmulHeuristic._placements(env, device_ir)
+    return any(
+        fact_admits_collective_site(
+            env, device_ir, site, root=root, k_block_id=k, k_factor=factor
+        )
+        for site, root, k, factor in sites
+    )
+
+
+def _small_grouped_warp_seeds(
+    spec: ConfigSpec,
+    analysis: Tcgen05GroupedWorklistAnalysis,
+) -> list[Config]:
+    """Add bounded seeds; structural eligibility alone exposes their knobs."""
+    hints = analysis.seed_facts
+    if not (
+        spec.tcgen05.grouped_warp_mma_search_supported
+        and 0 < hints.packed_m_hint <= 256
+        and 32 <= hints.k_hint <= 1024
+        and 32 <= hints.n_hint <= 1024
+    ):
+        return []
+    return _filter_reachable_block_size_configs(
+        spec,
+        [
+            Config(
+                block_sizes=[64, n, 32],
+                num_threads=[128 // n, n, 1],
+                loop_orders=[[0, 1, 2]],
+                pid_type="flat",
+                cute_collective_mma=True,
+            )
+            for n in (32, 64)
+        ],
+    )
+
+
 class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
     """Rank grouped-worklist configs for validated Blackwell products.
 
@@ -8824,6 +11059,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         if fact is None:
             return frozenset()
         from ...cute_mma import analyze_tcgen05_grouped_worklist
+        from ...cute_mma import worklist_schedule_reads_layout
 
         analysis = analyze_tcgen05_grouped_worklist(
             env,
@@ -8875,15 +11111,141 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             dtype=fact.lhs_dtype,
             b_major="row" if seed_facts.b_major == "n" else "col",
         )
+        # The footprint of a ring counts the bind's device group tables and
+        # the dtype of its output, which these facts hold. They are
+        # registered ahead of every reader below: the ranking that decides
+        # whether the row pair is offered asks the footprint.
+        if seed_facts.groups_hint > 0:
+            facts.register_grouped_worklist_smem_facts(
+                spec.tcgen05,
+                group_count=seed_facts.groups_hint,
+                device_split_sizes=seed_facts.device_split_sizes,
+                output_dtype_bytes=(analysis.output_dtype or fact.lhs_dtype).itemsize,
+                output_staging=analysis.output_staging,
+            )
         spec._cute_tcgen05_config.grouped_device_worklist_supported = (
             seed_facts.device_split_sizes
+        )
+        spec._cute_tcgen05_config.grouped_device_rhs_n_major = (
+            seed_facts.device_split_sizes and seed_facts.b_major == "n"
+        )
+        spec._cute_tcgen05_config.grouped_device_mn_major_b_offered = (
+            seed_facts.device_split_sizes and analysis.mn_major_b_offered
+        )
+        # A worklist, of the device or of the host, loads A and the weights
+        # and stores its output through TensorMaps only: where this bind
+        # gives one of the three a layout no TensorMap addresses, the planner
+        # refuses each of its configs. Such a bind keeps the tiles, the seeds
+        # and the no-autotuning default it has without the worklist. The
+        # inputs carry the operand proof alone
+        # (``matmul_inputs_tma_provable``): ``matmul_operands_tma_provable``
+        # also asks the dense kernels' store proof of the output, which a
+        # worklist does not need (its store is judged by
+        # ``store_tma_addressable``) and which a segmented schedule's output
+        # fails while its worklist renders.
+        spec._cute_tcgen05_config.grouped_device_worklist_tma_provable = (
+            spec._cute_tcgen05_config.matmul_inputs_tma_provable
+            and analysis.store_tma_addressable
+        )
+        # A kernel that is not proven (a tensor of it out of the reach of
+        # its row indices, a size or stride that the bind holds as a
+        # symbol, any kernel without static shapes; under either index
+        # type, host code that its key does not hold; under 64-bit row
+        # indices every kernel, since no key holds the caller there) keeps
+        # the worklist plan it had: its seeds, its promoted default and its
+        # prefix-adaptive recipes, without what is withheld from a bind's
+        # layouts below and in ``_eligible_inputs``. The default such a bind
+        # has without its worklist seeds is the generic lowering's, which
+        # compiles and addresses a tensor out of reach outside its storage;
+        # with them the default compiles or is refused as it was. Nothing
+        # that is added here is offered to it.
+        keeps_plan = not analysis.index_reach_proven
+        # What a bind's layouts must give before anything is added to its
+        # worklist: the planner takes them, which ``_eligible_inputs`` asks
+        # of a bind of proven reach as well, and the worklist's schedule
+        # reads the layout in the type of the row indices, a rule asked of
+        # the function that owns it (a bind whose layout no schedule reads
+        # keeps the seeds it had, each refused where it is compiled). The
+        # reach of the block sizes, which ``_eligible_inputs`` asks too, is
+        # not read here: the pair below opens it, and a bind whose author
+        # keeps the worklist's tile out of reach gets no seed, so that the
+        # flat warp fields it is given below stay at their defaults.
+        seeded = (
+            not keeps_plan
+            and spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
+            and analysis.operands_compact
+            and worklist_schedule_reads_layout(
+                env,
+                analysis.metadata_tensor.dtype,
+                host_worklist=not seed_facts.device_split_sizes,
+            )
+        )
+        # The collective path runs a statement beside the contraction once a
+        # thread (it refuses a per-element store under every worklist config
+        # and refuses a print of a per-element load), and no proof of the worklist
+        # looks at one. A bind with one keeps the worklist configs it had:
+        # normalization reads this for the N,M ring, and the guarded-output
+        # proof behind ``guarded_d_shift_supported`` and
+        # ``retire_idle_supported`` asks the same of the graphs.
+        spec._cute_tcgen05_config.grouped_worklist_owns_every_write = (
+            analysis.owns_every_write
+        )
+        # A kernel without static shapes keeps the worklist configs it had
+        # in the same way: the Inductor lowering binds it at placeholder
+        # strides and may render its code for a graph that keeps a stride
+        # of the destination symbolic, while the worklist's store needs
+        # contiguous columns and rows a multiple of 16 bytes apart. The
+        # bind cannot see that; with static shapes no such render exists.
+        # Such a kernel is offered nothing that is added here: no flat warp
+        # field, no reopened tile, no guarded output.
+        spec._cute_tcgen05_config.grouped_worklist_traced_strides_hold = (
+            env.settings.static_shapes
+        )
+        # A kernel one of whose tensors is not proven to lie within the reach
+        # of its row indices, known to lie out of it or not, or whose bind
+        # is not held: the bind keeps the worklist configs it had and is
+        # offered nothing that is added here (``keeps_plan``). The rows and
+        # the base of a held bind's destination are held by the same proof
+        # (``cute_mma._held_bind_proven``).
+        spec._cute_tcgen05_config.grouped_worklist_index_reach_proven = (
+            analysis.index_reach_proven
+        )
+        # A worklist over a table of records whose store has the mask of its
+        # loads stores zero into rows that the source does not store, at
+        # every N,M depth it had: normalization gives it no depth beyond
+        # them. (Nothing else that is added here reaches such a kernel: the
+        # seeds below and the guarded output ask a device layout.)
+        spec._cute_tcgen05_config.grouped_worklist_stores_unloaded_rows = (
+            analysis.stores_unloaded_rows
+        )
+        added = (
+            analysis.owns_every_write and env.settings.static_shapes and not keeps_plan
+        )
+        spec._cute_tcgen05_config.grouped_warp_mma_search_supported = (
+            seeded
+            and added
+            and _grouped_warp_mma_search_supported(env, device_ir, analysis)
         )
         spec._cute_tcgen05_config.grouped_ab_k_fusion_supported = (
             analysis.ab_k_fusion_supported
         )
         spec._cute_tcgen05_config.grouped_d_shift_supported = analysis.d_shift_supported
+        spec._cute_tcgen05_config.grouped_operand_row_view = analysis.operand_row_view
         spec._cute_tcgen05_config.grouped_d_shift_search_enabled = (
-            analysis.d_shift_supported and d_shift_searched()
+            analysis.d_shift_supported
+            and not analysis.operand_row_view
+            and d_shift_searched()
+        )
+        spec._cute_tcgen05_config.grouped_guarded_d_shift_supported = (
+            seeded and analysis.guarded_d_shift_supported
+        )
+        spec._cute_tcgen05_config.grouped_row_placement = analysis.row_placement
+        spec._cute_tcgen05_config.grouped_worklist_program = analysis.program
+        spec._cute_tcgen05_config.grouped_worklist_program_tiles = (
+            analysis.program_tiles
+        )
+        spec._cute_tcgen05_config.grouped_mn_full_allocation_supported = (
+            analysis.mn_full_allocation_supported
         )
         # The pure typed device-worklist palette can exceed the nominal search
         # population as physical layouts/panel policies compose. Keep its legal
@@ -8899,6 +11261,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         )
         # The same native K64 proof supplies closed work ownership, a fresh
         # output, live compact metadata, and signed input/output allocations.
+        spec._cute_tcgen05_config.grouped_retire_idle_supported = (
+            seeded and analysis.retire_idle_supported
+        )
         spec._cute_tcgen05_config.grouped_balanced_workers_supported = (
             analysis.d_shift_supported
         )
@@ -8908,6 +11273,81 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             and seed_facts.device_split_sizes
             and seed_facts.b_major == "k"
         )
+        # (the panels below are added to a kernel with static shapes whose
+        # reach is proven; any other bind names the pure worklist's panels
+        # alone)
+        panels_added = env.settings.static_shapes and analysis.index_reach_proven
+        spec._cute_tcgen05_config.grouped_program_mn_panel_supported = (
+            panels_added
+            and analysis.program_k64_supported
+            and analysis.device_layout_kind == "offsets"
+            and seed_facts.device_split_sizes
+            and seed_facts.b_major == "k"
+        )
+        # A config may also name the panel where the proof holds behind the
+        # launch guard, and on transposed weights (MN-major B): the order of
+        # the tiles reads neither operand's layout, with a program in the
+        # epilogue as without one. The seeds and the panel policies stay
+        # those of the pure worklist on K-major weights.
+        spec._cute_tcgen05_config.grouped_named_mn_panel_supported = (
+            panels_added
+            and (
+                analysis.guarded_k64_supported
+                or analysis.d_shift_supported
+                or analysis.program_k64_supported
+            )
+            and analysis.device_layout_kind == "offsets"
+            and seed_facts.device_split_sizes
+        )
+        # The extents the panel seeds below are admitted at
+        # (``panel_admitted``); a sample's panel is judged at the same ones.
+        # A bind the panels are not added to has none: its panel seeds and
+        # its samples stay the ones it had.
+        extents = (seed_facts.groups_hint, seed_facts.packed_m_hint, seed_facts.n_hint)
+        spec._cute_tcgen05_config.grouped_panel_extents = (
+            extents if panels_added and min(extents) > 0 else None
+        )
+        if (
+            seed_facts.device_split_sizes
+            and analysis.device_layout_kind == "offsets"
+            # (a bind that gets no worklist seed keeps its tile)
+            and (
+                seeded
+                and added
+                or (
+                    analysis.scalar_offset_pair
+                    and spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
+                    and analysis.operands_compact
+                    and worklist_schedule_reads_layout(
+                        env, analysis.metadata_tensor.dtype, host_worklist=False
+                    )
+                )
+            )
+            # The pair is a worklist that the bind's seeds did not reach. It
+            # is offered to a search, and the bind's default stays the tile
+            # it has (``should_promote``): only where every effect in the
+            # worklist's root loop is the worklist's own store, where the
+            # kernel has static shapes, and either an ordinary hold or the
+            # separately keyed integer and checked config protects the launch.
+        ):
+            from ...tcgen05_config.surface import expose_grouped_offset_m_pair
+
+            # The offer stands where the bind's families then rank a seed,
+            # which the facts above cannot say: a candidate is ranked only
+            # within its footprint, and the device group tables of a bind
+            # of some thousands of groups leave its families no ring
+            # (``_grouped_worklist_families_within_footprint``). The
+            # footprint reads the facts registered above, so this is asked
+            # after them.
+            expose_grouped_offset_m_pair(
+                spec._cute_tcgen05_config,
+                seeded=partial(cls._ranks_a_seed, env, device_ir),
+            )
+            if (
+                analysis.scalar_offset_pair
+                and spec.tcgen05.grouped_offset_m_pair_reopened
+            ):
+                spec.tcgen05.grouped_scalar_offset_pair_reopened = True
         from ...grouped_prefix_adaptive_n import (
             grouped_prefix_adaptive_n_analysis_eligible,
         )
@@ -8941,9 +11381,21 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         # through the bounded D shift, so ``is_eligible``,
         # ``_tcgen05_grouped_prefix_adaptive_n_seeds`` and
         # ``surface.flat_fields`` also ask ``grouped_d_shift_search_enabled``.
-        model.grouped_prefix_adaptive_n_search_enabled = bool(prefix_profiles) and all(
-            _block_size_value_reachable(spec, index, size)
-            for index, size in enumerate((256, 128, 64))
+        model.grouped_prefix_adaptive_n_search_enabled = (
+            bool(prefix_profiles)
+            # (the recipes are device worklists, which the planner refuses on
+            # a bind whose store no TensorMap addresses and on one whose A or
+            # weights are not compact: neither proof of theirs above reads
+            # where the output starts in its storage, and their layout test
+            # passes any stride of a dimension of one element)
+            and (
+                keeps_plan
+                or (analysis.store_tma_addressable and analysis.operands_compact)
+            )
+            and all(
+                _block_size_value_reachable(spec, index, size)
+                for index, size in enumerate((256, 128, 64))
+            )
         )
         if analysis.input_kind == "external_worklist":
             from ...grouped_worklist import (
@@ -8956,13 +11408,6 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 grouped_tensor=analysis.grouped_tensor,
                 packed_tensor=analysis.packed_tensor,
                 reviewed_rows=_tcgen05_grouped_worklist_reviewed_rows(env),
-            )
-        if seed_facts.groups_hint > 0:
-            facts.register_grouped_worklist_smem_facts(
-                spec.tcgen05,
-                group_count=seed_facts.groups_hint,
-                device_split_sizes=seed_facts.device_split_sizes,
-                output_dtype_bytes=(analysis.output_dtype or fact.lhs_dtype).itemsize,
             )
         # A coordinate without any carrier would perturb the old random domain
         # even when additive coverage has no declaration. Share the complete
@@ -8984,6 +11429,44 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         if env.settings.disable_autotuner_heuristics:
             return frozenset({"input_tensor_metadata"})
         return cls.CACHE_SPECIALIZATION_FACTS
+
+    @classmethod
+    def _ranks_a_seed(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        """Whether the bind's families rank a seed (``_ranked_seeds``), the
+        one its default is promoted from, as ``register_facts`` asks with the
+        256-row pair on offer (``expose_grouped_offset_m_pair``).
+
+        The registry generates seeds under a guard: a seed builder that
+        raises is logged, and the bind is left without this heuristic's
+        seeds and compiles. This question runs the family builders outside
+        that guard and is answered the same way: a bind whose seeds cannot
+        be ranked has none."""
+        try:
+            eligible = cls._eligible_inputs(env, device_ir)
+            if eligible is None:
+                return False
+            _, analysis = eligible
+            source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
+                env, analysis
+            )
+            return bool(source_m_tiles) and bool(
+                cls._ranked_seeds(
+                    env,
+                    analysis,
+                    source_m_tiles,
+                    reviewed_rows,
+                    offering_offset_pair=True,
+                )[0]
+            )
+        except Exception as error:
+            log.debug(
+                "Autotuner heuristic %s failed while ranking the seeds of an "
+                "offered row pair: %s",
+                cls.name,
+                error,
+                exc_info=True,
+            )
+            return False
 
     @classmethod
     def _eligible_inputs(
@@ -9020,6 +11503,22 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             )
             <= 0
             or analysis.seed_facts.n_hint % 32 != 0
+            # (``register_facts``: no worklist config of this bind renders,
+            # so none is seeded and none becomes the default; the planner
+            # refuses each worklist config, of either worklist kind, of a
+            # bind whose A or weights are not compact. A kernel whose reach
+            # is not proven keeps its seeds all the same (as does one that
+            # is not held, ``_held_bind_proven``), and with them the
+            # refusal of its default: the default it has without them is the
+            # generic lowering's, which compiles and addresses a tensor out
+            # of reach outside its storage)
+            or not (
+                not analysis.index_reach_proven
+                or (
+                    spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
+                    and analysis.operands_compact
+                )
+            )
         ):
             return None
         if (
@@ -9030,23 +11529,58 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             return None
         return fact, analysis
 
+    @staticmethod
+    def _at_a_k_block_that_stands(
+        analysis: Tcgen05GroupedWorklistAnalysis, configs: Iterable[Config]
+    ) -> list[Config]:
+        """The seeds of ``configs`` without those of a K block under
+        which a statement beside the product runs for every row or
+        column of a root tile: code generation refuses a worklist with
+        such a K block, so no seed has one, in whichever list builds
+        it. A kernel whose every K block that a worklist of it can
+        have (in its K block size's reach, dividing its K extent) is
+        such a one has no analysis
+        (``analyze_tcgen05_grouped_worklist``), and is not seeded here."""
+        return [
+            config
+            for config in configs
+            if cast("list[int]", config.config["block_sizes"])[2]
+            not in analysis.seed_facts.per_element_block_k
+        ]
+
     @classmethod
-    def _seed_configs(
+    def _ranked_seeds(
         cls,
         env: CompileEnvironment,
-        device_ir: DeviceIR,
-    ) -> list[Config]:
-        eligible = cls._eligible_inputs(env, device_ir)
-        if eligible is None:
-            return _tcgen05_grouped_prefix_adaptive_n_seeds(env.config_spec)
-        fact, analysis = eligible
+        analysis: Tcgen05GroupedWorklistAnalysis,
+        source_m_tiles: Sequence[int],
+        reviewed_rows: tuple[tuple[int, int, int, int], ...] | None,
+        *,
+        offering_offset_pair: bool = False,
+    ) -> tuple[list[Config], list[list[Config]]]:
+        """The seeds that the families of ``source_m_tiles`` rank for the
+        bind, and the families as they are ranked for its operands.
+
+        The first of the ranked seeds is the one the bind's default is
+        promoted from. A proven bind whose layout a worklist schedule reads
+        (``worklist_schedule_reads_layout``) is ranked no candidate
+        past its footprint (``_grouped_worklist_families_within_footprint``),
+        so its ranking may be empty: the device group tables of a bind of
+        some thousands of groups leave its families no ring."""
+        from ...cute_mma import worklist_schedule_reads_layout
+
         spec = env.config_spec
         seed_facts = analysis.seed_facts
-        source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
-            env, analysis
+        at_a_k_block_that_stands = partial(cls._at_a_k_block_that_stands, analysis)
+        reopened_scalar_pair = analysis.scalar_offset_pair and (
+            offering_offset_pair or spec.tcgen05.grouped_offset_m_pair_reopened
         )
-        if not source_m_tiles:
-            return _tcgen05_grouped_prefix_adaptive_n_seeds(spec)
+        keeps_plan = not (analysis.index_reach_proven or reopened_scalar_pair)
+        reads_layout = worklist_schedule_reads_layout(
+            env,
+            analysis.metadata_tensor.dtype,
+            host_worklist=not seed_facts.device_split_sizes,
+        )
         families: list[list[Config]] = []
         target_policy = get_grouped_worklist_target_policy(
             None
@@ -9107,13 +11641,17 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         ),
                     )
                 family = dedupe_configs(mailbox_family)
-            family = [
+            # A K block that does not divide the K extent has no seed, and
+            # neither has one under which a statement beside the product runs
+            # for every row or column of a root tile: a family's bound is
+            # spent on the seeds that stay.
+            family = at_a_k_block_that_stands(
                 config
                 for config in family
                 if seed_facts.k_hint
                 % cast("list[int]", config.config["block_sizes"])[2]
                 == 0
-            ]
+            )
             family = _filter_reachable_block_size_configs(spec, family)
             if (
                 preferred_target_seed is None
@@ -9122,9 +11660,96 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             ):
                 preferred_target_seed = family_target_seed
             families.append(family)
+        # No candidate is ranked whose ring needs more memory than the
+        # device has beside this bind's destination and group tables. (The
+        # seed builders of ``_seed_configs`` are given the capacity
+        # themselves and read the families as they were; a kernel that
+        # is not proven keeps the ranking it had, and so does a bind
+        # whose layout no worklist schedule reads.)
+        ranked_families: Sequence[Sequence[Config]] = families
+        if not keeps_plan and reads_layout:
+            ranked_families, preferred_target_seed = (
+                _grouped_worklist_families_within_footprint(
+                    spec, families, preferred_target_seed
+                )
+            )
         seeds = _bounded_grouped_worklist_seed_families(
-            families,
+            ranked_families,
             preferred_config=preferred_target_seed,
+        )
+        return seeds, families
+
+    @classmethod
+    def _seed_configs(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+    ) -> list[Config]:
+        eligible = cls._eligible_inputs(env, device_ir)
+        if eligible is None:
+            return _tcgen05_grouped_prefix_adaptive_n_seeds(env.config_spec)
+        fact, analysis = eligible
+        spec = env.config_spec
+        seed_facts = analysis.seed_facts
+        at_a_k_block_that_stands = partial(cls._at_a_k_block_that_stands, analysis)
+        source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
+            env, analysis
+        )
+        if not source_m_tiles:
+            return _tcgen05_grouped_prefix_adaptive_n_seeds(spec)
+        # A bind whose root loop holds an effect beside the worklist's store
+        # keeps the seeds it had and gets none of the families added below
+        # them (the deepest rings, the plain M,N seeds, the flat warp seeds;
+        # ``retire_idle`` needs the guarded-output proof, which such a bind
+        # has not). The collective path decides about such a statement when
+        # it generates the code: it keeps one over values uniform across the
+        # tile and refuses one that reads per-element coordinates, under
+        # every worklist config. The proofs here do not look at it, so what
+        # is new is offered only where the worklist owns every effect of
+        # its root loop and only to a kernel with static shapes
+        # (``grouped_worklist_traced_strides_hold``).
+        # A kernel that is not proven keeps the worklist plan it had
+        # (``register_facts``): the seeds as they were listed for it, in
+        # their order, with none withheld and none added, so that its
+        # default and what compiling it gives stay what they were.
+        # A bind whose layout no worklist schedule reads in the type of its
+        # row indices (``worklist_schedule_reads_layout``: any layout under
+        # unsigned row indices, for one) keeps the seeds it had as well,
+        # each refused where it is compiled: a seed that is added below
+        # would be refused the same way, so none is listed for it, and its
+        # M,N seeds stay in the order they had.
+        from ...cute_mma import worklist_schedule_reads_layout
+
+        # A newly opened scalar-keyed pair is subject to the same operand
+        # and footprint filters; the general proof still owns other additions.
+        scalar_pair = (
+            analysis.scalar_offset_pair and spec.tcgen05.grouped_offset_m_pair_reopened
+        )
+        keeps_plan = not (analysis.index_reach_proven or scalar_pair)
+        reads_layout = worklist_schedule_reads_layout(
+            env,
+            analysis.metadata_tensor.dtype,
+            host_worklist=not seed_facts.device_split_sizes,
+        )
+        added = (
+            analysis.owns_every_write
+            and env.settings.static_shapes
+            and analysis.index_reach_proven
+            and reads_layout
+        )
+        seeds, families = cls._ranked_seeds(
+            env, analysis, source_m_tiles, reviewed_rows
+        )
+        # (``should_promote``: the default is promoted from the seed that
+        # leads this ranking, and from no seed of the builders below)
+        spec._cute_tcgen05_config.grouped_worklist_seed_ranked = bool(seeds) or not any(
+            families
+        )
+        # (where that displaces a default that would have been promoted,
+        # ``should_promote`` says so, and the kernels of the bind state the
+        # reach of its row indices: ``cute_mma.launch_index_reach``)
+        spec._cute_tcgen05_config.grouped_worklist_default_refused = (
+            analysis.sink_can_be_read
         )
         if seed_facts.device_split_sizes:
             seeds = dedupe_configs(
@@ -9143,18 +11768,26 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        output_staging=analysis.output_staging,
                     ),
                 ]
             )
-            source128_seeds = _tcgen05_grouped_source128_seeds(
-                spec,
-                groups=seed_facts.groups_hint,
-                n=seed_facts.n_hint,
-                k=seed_facts.k_hint,
-                b_major=seed_facts.b_major,
-                dtype_bytes=fact.lhs_dtype.itemsize,
-                output_dtype_bytes=(analysis.output_dtype or fact.lhs_dtype).itemsize,
-                capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+            # (the search choices that these seeds open go with the seeds that
+            # stay)
+            source128_seeds = at_a_k_block_that_stands(
+                _tcgen05_grouped_source128_seeds(
+                    spec,
+                    groups=seed_facts.groups_hint,
+                    n=seed_facts.n_hint,
+                    k=seed_facts.k_hint,
+                    b_major=seed_facts.b_major,
+                    dtype_bytes=fact.lhs_dtype.itemsize,
+                    output_dtype_bytes=(
+                        analysis.output_dtype or fact.lhs_dtype
+                    ).itemsize,
+                    capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+                    output_staging=analysis.output_staging,
+                )
             )
             spec._cute_tcgen05_config.grouped_source128_search_enabled = bool(
                 source128_seeds
@@ -9176,6 +11809,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        output_staging=analysis.output_staging,
                     ),
                 ]
             )
@@ -9203,9 +11837,64 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                                 env.device
                             ),
                             source_m_tile=source_m_tile,
+                            output_staging=analysis.output_staging,
                         ),
                     ]
                 )
+        if (
+            not seed_facts.device_split_sizes
+            and not analysis.store_fits_fixed_descriptor
+            and not keeps_plan
+            and reads_layout
+        ):
+            # The fixed full-allocation descriptor of a host worklist maps a
+            # compact D[M, N] of the operands' dtype, and the launcher
+            # refuses any other at every launch: a bind whose destination is
+            # known not to be one gets no seed that takes that descriptor
+            # (and so no such default). A kernel that is not proven
+            # keeps them: they compile as they did, the launcher refuses the
+            # destination, and the default the kernel has without them is
+            # the generic lowering's. A bind whose rows no worklist schedule
+            # reads keeps them as well: no worklist config of it compiles,
+            # on that descriptor or off it.
+            seeds = [
+                seed
+                for seed in seeds
+                if not _host_seed_takes_fixed_descriptor(
+                    seed, n=seed_facts.n_hint, k=seed_facts.k_hint
+                )
+            ]
+        if seed_facts.device_split_sizes and not keeps_plan and reads_layout:
+            # A profile on an immutable input descriptor compiles for a
+            # fresh or a guarded output alone, over a packed input inside
+            # the planner's index domain: for any other bind its seeds are
+            # refused at every compile, and are not listed. (A kernel that
+            # is not proven keeps its list, and so does a bind whose layout
+            # no worklist schedule reads: those seeds are refused where
+            # they are compiled.)
+            seeds = _nm_seeds_on_admitted_inputs(seeds, analysis)
+        if seed_facts.device_split_sizes and added:
+            # Appended after every established N,M seed, whose order and
+            # default are unchanged: one deeper copy of each profile that
+            # the bind is left with.
+            seeds = dedupe_configs(
+                [
+                    *seeds,
+                    *_tcgen05_grouped_deep_ring_seeds(
+                        seeds,
+                        group_count=seed_facts.groups_hint,
+                        k=seed_facts.k_hint,
+                        dtype_bytes=fact.lhs_dtype.itemsize,
+                        output_dtype_bytes=(
+                            analysis.output_dtype or fact.lhs_dtype
+                        ).itemsize,
+                        capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
+                            env.device
+                        ),
+                        output_staging=analysis.output_staging,
+                    ),
+                ]
+            )
         if spec._cute_tcgen05_config.grouped_d_shift_search_enabled:
             shifted = []
             for seed in seeds:
@@ -9214,7 +11903,15 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
                     shifted.append(candidate)
             seeds = dedupe_configs([*seeds, *shifted])
-        if seed_facts.device_split_sizes:
+        # (the launcher's host wrapper runs a matrix that the groups share on
+        # the N,M route only: it refuses each M,N tile after its render; a
+        # bind with an effect beside the worklist keeps the M,N seeds of the
+        # fresh-output proof, the ones it had)
+        if (
+            seed_facts.device_split_sizes
+            and (keeps_plan or not analysis.shared_rhs)
+            and (added or spec._cute_tcgen05_config.grouped_d_shift_supported)
+        ):
             seeds = dedupe_configs(
                 [
                     *seeds,
@@ -9231,23 +11928,107 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        output_staging=analysis.output_staging,
+                        # (a kernel without static shapes keeps the list
+                        # it had, in its order)
+                        rows=(
+                            seed_facts.packed_m_hint
+                            if env.settings.static_shapes
+                            else None
+                        ),
+                        established=keeps_plan or not reads_layout,
                     ),
                 ]
             )
-        return dedupe_configs([*seeds, *_tcgen05_grouped_prefix_adaptive_n_seeds(spec)])
+        # Every list above builds its seeds from the K block choices: the
+        # device-split lists, the shifted copies and the prefix recipes are
+        # held here to what the families were held to. (The flat seeds
+        # below are no worklists and are not asked.)
+        seeds = at_a_k_block_that_stands(seeds)
+        if seeds and added:
+            # Keep the primary worklist schedule; add the inexpensive flat
+            # alternatives before the larger native scheduling portfolio.
+            seeds[1:1] = _small_grouped_warp_seeds(spec, analysis)
+        seeds = dedupe_configs(
+            [
+                *seeds,
+                *at_a_k_block_that_stands(
+                    _tcgen05_grouped_prefix_adaptive_n_seeds(spec)
+                ),
+            ]
+        )
+        if analysis.row_placement:
+            seeds = _tcgen05_grouped_placed_row_seeds(seeds)
+        if analysis.program:
+            seeds = _tcgen05_grouped_program_seeds(
+                seeds,
+                analysis.program_tiles,
+                library_calls=analysis.program_library_calls,
+                instructions=analysis.program_instructions,
+                exclusive=analysis.program_exclusive,
+            )
+            # A program's seeds are the ones of the tiles its lanes hold,
+            # whichever builder listed them. Its first fitting worklist stays
+            # the promoted default even when a scalar config can exchange
+            # the program's paired panels.
+            state = spec._cute_tcgen05_config
+            if keeps_plan:
+                # A bind that keeps its plan lists the candidates of its
+                # N,M families without judging their rings, ahead of the
+                # device tiles that were priced. A candidate whose ring
+                # takes more than its footprint is refused where it is
+                # normalized or rendered, and would be the default: the
+                # seeds within the footprint go first, in their order.
+                seeds = sorted(
+                    seeds,
+                    key=lambda seed: smem.grouped_worklist_nm_ring_exceeds_footprint(
+                        state, seed.config
+                    ),
+                )
+            state.grouped_worklist_seed_ranked = bool(seeds)
+        return seeds
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:
         fact = _tcgen05_grouped_worklist_fact(env)
-        return (
+        state = env.config_spec._cute_tcgen05_config
+        promoted = (
             (
                 tcgen05_runtime_n_ptx_compatible()
-                or env.config_spec._cute_tcgen05_config.grouped_device_worklist_supported
+                or state.grouped_device_worklist_supported
             )
             and fact is not None
             and fact.static_k is not None
+            # The default is the seed that leads the ranking of the bind's
+            # families. Where they rank none (each candidate is past its
+            # footprint), the first seed listed is another builder's
+            # witness, which was never a default: the bind keeps the one it
+            # has without the worklist.
+            and state.grouped_worklist_seed_ranked
+            # A 128-row buffer whose row tile was reopened to the CTA pair
+            # (``expose_grouped_offset_m_pair``) has the pair among its
+            # seeds and keeps the default it has without them: a call
+            # without autotuning runs the tile it ran, and a search reaches
+            # the pair through its seeds.
+            and not state.grouped_offset_m_pair_reopened
             and super().should_promote(env)
         )
+        # A bind every grouped schedule of which is refused where it is
+        # compiled (something is known against the output of a matrix
+        # that its groups share) keeps the default it has without the
+        # worklist, which compiles: a call without autotuning runs. Where
+        # that takes the place of a worklist that would have been promoted,
+        # the bind's launches are held to the reach of its row indices
+        # (``cute_mma.launch_index_reach``); a bind for which no worklist
+        # would have been promoted anyway (one of the conditions above
+        # fails for it: a K extent that the fact holds as no number, say)
+        # is launched as it was. The static-shapes setting does not decide
+        # it: a kernel without static shapes that meets the conditions is
+        # held as one with them is.
+        state.grouped_worklist_default_displaced = bool(
+            promoted and state.grouped_worklist_default_refused
+        )
+        return bool(promoted and not state.grouped_worklist_default_refused)
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -10365,7 +13146,9 @@ class CuteTcgen05ThreadLocalEpilogueHeuristic(AutotunerHeuristic):
         )
         if block_sizes is None:
             return None
-        return Config(
+        from ...cute_mma import tcgen05_fragment_epilogue_masked
+
+        seed = Config(
             block_sizes=block_sizes,
             num_stages=2,
             num_warps=8,
@@ -10377,6 +13160,11 @@ class CuteTcgen05ThreadLocalEpilogueHeuristic(AutotunerHeuristic):
             tcgen05_c_stages=2,
             tcgen05_num_epi_warps=4,
         )
+        if tcgen05_fragment_epilogue_masked(device_ir.graphs):
+            # A row-masked store is predicated per lane, which only the
+            # register-direct store does: the TMA store is refused for it.
+            seed.config[TCGEN05_C_STORE_MODE_CONFIG_KEY] = TCGEN05_C_STORE_MODE_DIRECT
+        return seed
 
 
 class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
@@ -10388,6 +13176,8 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         spec = env.config_spec
+        if spec.tcgen05.dual_b_count > 1:
+            return False
         constraints = spec.tcgen05.cluster_m2_search_constraints
         if constraints is None or constraints.one_wave_only:
             # One-wave-only shapes seed their narrow tiles from the config
@@ -10584,13 +13374,8 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
         fact = facts[0]
         if fact.static_m is None or fact.static_n is None:
             return True
-        from .....runtime import get_num_sm
-
-        try:
-            num_sm = get_num_sm(env.device)
-        except (AssertionError, NotImplementedError):
-            return True
-        if num_sm <= 0:
+        num_sm = _device_num_sm(env)
+        if num_sm is None or num_sm <= 0:
             return True
         clusters = (fact.static_m // TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M) * (
             fact.static_n // TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
@@ -10746,6 +13531,15 @@ def _reversed_root_loop_orders(env: CompileEnvironment) -> list[object] | None:
     if not overrides:
         return None
     return _seq_config_list(spec.loop_orders, overrides)
+
+
+def _tile_layout(seed: Config) -> tuple[str, ...]:
+    """The keys of a pointwise seed that fix its tile's layout: its tiles,
+    threads, loop order and flattening."""
+    return tuple(
+        repr(seed.config.get(key))
+        for key in ("block_sizes", "num_threads", "loop_orders", "flatten_loops")
+    )
 
 
 class CutePointwiseVecHeuristic(AutotunerHeuristic):
@@ -11147,6 +13941,26 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         if not spec.pointwise_facts:
             return []
         fact = spec.pointwise_facts[0]
+        if spec.cute_pointer_packet_sites:
+            # Rows at device addresses are no tensors of the kernel, so the
+            # fact has not seen their elements, and beside them it takes a
+            # table of one address a row for an operand of the tile: a kernel
+            # that moves nothing else would size its packets by a one-byte
+            # element, and one with more rows than columns by the 8-byte
+            # addresses. The packet's element is the widest among those rows
+            # and the tensors indexed along a contiguous block.
+            along = [
+                memory_fact.dtype.itemsize
+                for memory_fact in spec.memory_op_facts
+                if memory_fact.dtype is not None
+                and any(
+                    block_id in fact.contig_block_ids
+                    for block_id in memory_fact.subscript_block_ids
+                )
+            ]
+            fact = fact._replace(
+                storage_itemsize=max([spec.cute_pointer_packet_itemsize, *along])
+            )
         if not spec.block_sizes:
             return []
         if not fact.contig_block_ids:
@@ -11346,6 +14160,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # vector loads precede the packet's arithmetic and stores follow
         # it. Only 1-D tiles split FP32 width eight into two 128-bit transfers.
         # Keep wide/unrolled seeds as alternatives for bandwidth work.
+        plain_packets: list[dict[str, Any]] = []
         for threads in (128, 256):
             for packet_width in (4, 8):
                 if extent % packet_width or (
@@ -11360,10 +14175,39 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                     spec.cute_vector_widths, {vec_block: packet_width}
                 )
                 seeds.append(Config.from_dict(packet))
+                # Rows at device addresses are another launch's operands: the
+                # kernel cannot tell who reads them next, and the hints the
+                # primary's plain alternate drops are as much a guess on
+                # these tiles.  Their full-width packets also come without
+                # hints.  A gate over 2,048 rows of 6,144 bf16 columns at
+                # device addresses, in a complete step on GB300: 459 us a
+                # step at one packet a thread on 1,024 columns without
+                # hints, 495 with them, 463 on the primary's two packets a
+                # thread; over 24,576 rows 3,016, 3,501 and 3,080.
+                if spec.cute_pointer_packet_sites and packet_width == full_vec:
+                    plain_packet = deepcopy(packet)
+                    # A kernel whose loads all name their policy has no hint
+                    # to drop: the tile above is the plain one already.
+                    if plain_packet.pop("load_eviction_policies", None):
+                        seeds.append(Config.from_dict(plain_packet))
+                    plain_packets.append(plain_packet)
         seeds.extend(cls._wide_row_packet_seeds(env, fact, candidates, vec_block))
         seeds.extend(cls._broadcast_hoist_seeds(env, fact, candidates, vec_block))
-        if flatten and narrow:
-            seeds.extend(cls._row_tile_seeds(env, fact, candidates, vec_block, primary))
+        packet_tiles = cls._packet_tile_seeds(
+            env, device_ir, fact, candidates, vec_block
+        )
+        if narrow:
+            row_tiles = cls._row_tile_seeds(
+                env, fact, candidates, vec_block, primary, flattened=flatten
+            )
+            if not flatten:
+                # A packet tile below with the same layout already holds the
+                # tile (with a y of 8, its rows on y walked in the same order).
+                layouts = {_tile_layout(seed) for seed in packet_tiles}
+                row_tiles = [
+                    seed for seed in row_tiles if _tile_layout(seed) not in layouts
+                ]
+            seeds.extend(row_tiles)
         if spec.cute_proven_bounds_enabled:
             # Keep the complete existing family and its order. Add independent
             # true counterparts so ordinary cold search can compare the proof
@@ -11423,9 +14267,123 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 if not seed.config.get("cute_rng_packet", False)
             )
         # Last, so the families above keep their seeds and their order.
+        seeds.extend(packet_tiles)
         seeds.extend(
-            cls._packet_tile_seeds(env, device_ir, fact, candidates, vec_block)
+            seed
+            for seed in cls._masked_row_seeds(
+                env, candidates, vec_block, primary, plain_packets
+            )
+            if all(seed.config != previous.config for previous in seeds)
         )
+        return seeds
+
+    # The threads a row takes in a launch whose rows may all be off.
+    MASKED_ROW_THREADS = 32
+
+    @classmethod
+    def _masked_row_seeds(
+        cls,
+        env: CompileEnvironment,
+        candidates: list[int],
+        vec_block: int,
+        primary: Config,
+        plain_packets: list[dict[str, Any]],
+    ) -> list[Config]:
+        """The tiles of a kernel whose packets through device pointers are
+        masked (``cute_masked_packet_sites`` where those accesses take
+        packets, ``cute_pointer_packet_sites``), with
+        ``cute_masked_packets``.
+
+        The knob puts each packet under the mask of its own access: a row
+        whose masks are off moves nothing and runs nothing, where without it
+        one false mask sends the row's fragment through the element loop.
+        It is a field of such a kernel's search, off in every other seed;
+        these name it.  A kernel whose index type gives its device pointers
+        no packets has the field and none of these seeds.
+
+        * The primary's tile without eviction hints, its bounds proven, its
+          lanes strided where a thread has several packets: rows that move
+          under masks of their own (a store only some launches need, a row
+          gathered under one count and rewritten under another).
+        * That tile on half the threads, where half is still a warp: a
+          launch whose rows are off in most calls and compute when they are
+          on.  A launch whose rows are all off pays for the blocks it starts
+          and for their threads, not for bytes.
+        * The one-packet tiles without hints (``plain_packets``): rows that
+          compute under their masks in every call (a gate that renews one
+          row of four in most epochs: 9.2 us a step over 2,048 rows of 6,144
+          bf16 columns on 1,024 columns a block, 11.4 on the primary's
+          tile).
+        * Where the tile is the kernel's one free block and the rows are a
+          grid axis of one row a tile, the tile on a warp a row with as many
+          rows a CTA as divide the row count (``cute_tiles_per_block``): the
+          cheapest launch of rows that are off, for rows that only move
+          bytes when they are on.
+
+        24,576 rows of 3,072 bf16 columns on GB300.  A gather in a complete
+        call, nothing moving: 34 us at a block of 256 threads a row and 40
+        more in the element loops under their false masks, 4 us a warp a
+        row.  A gate of two such rows alone on a device, nothing moving and
+        every row computing: 22.0 and 143.3 us at 128 threads a row, 17.7 and
+        247.9 a warp a row with eight rows a CTA.
+        """
+        spec = env.config_spec
+        if (
+            not spec.cute_masked_packet_sites
+            or not spec.cute_pointer_packet_sites
+            or primary.config.get("flatten_loops")
+            or vec_block not in spec.num_threads.valid_block_ids()
+        ):
+            return []
+        base: dict[str, Any] = deepcopy(primary.config)
+        base.pop("load_eviction_policies", None)
+        if spec.cute_proven_bounds_enabled:
+            base["cute_proven_bounds"] = True
+        base[CUTE_MASKED_PACKETS_KEY] = True
+        block = math.prod(primary.block_sizes)
+        width = cast("list[int]", base["cute_vector_widths"])[
+            spec.cute_vector_widths.block_id_to_index(vec_block)
+        ]
+
+        def tile(threads: int) -> dict[str, Any]:
+            values = deepcopy(base)
+            values["num_threads"] = _seq_config_list(
+                spec.num_threads, {vec_block: threads}
+            )
+            if (
+                block >= 2 * threads * width
+                and vec_block in spec.cute_lane_layouts.valid_block_ids()
+            ):
+                values["cute_lane_layouts"] = _seq_config_list(
+                    spec.cute_lane_layouts, {vec_block: "strided"}
+                )
+            return values
+
+        threads = math.prod(max(1, count) for count in primary.num_threads)
+        seeds = [Config.from_dict(tile(threads))]
+        if threads >= 2 * cls.MASKED_ROW_THREADS:
+            seeds.append(Config.from_dict(tile(threads // 2)))
+        for packet in plain_packets:
+            masked = deepcopy(packet)
+            if spec.cute_proven_bounds_enabled:
+                masked["cute_proven_bounds"] = True
+            masked[CUTE_MASKED_PACKETS_KEY] = True
+            seeds.append(Config.from_dict(masked))
+        counts = spec.cute_tile_pack_counts
+        if (
+            len(candidates) == 1
+            and counts
+            and spec.supports_config_key("cute_tiles_per_block")
+        ):
+            packed = tile(min(cls.MASKED_ROW_THREADS, threads))
+            pack = max(
+                choice
+                for choice in TILES_PER_BLOCK_CHOICES
+                if all(count % choice == 0 for count in counts.values())
+            )
+            if pack > 1:
+                packed["cute_tiles_per_block"] = pack
+            seeds.append(Config.from_dict(packed))
         return seeds
 
     # N-D packet tile seed: the bytes of a lane's packet and the threads per
@@ -11847,6 +14805,8 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         candidates: list[int],
         vec_block: int,
         primary: Config,
+        *,
+        flattened: bool,
     ) -> list[Config]:
         """One tile per row of a contiguous axis too narrow for the CTA.
 
@@ -11873,6 +14833,30 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         search's block sizes (its CTAs exceed the grid budget), so the
         search reaches them only through this seed; its tiles of 16 rows
         ran 100-123 us.
+
+        A primary that keeps the tile axes (``flattened`` False: the group
+        reads its tile indices, or has no flatten group) tiles the contiguous
+        axis alone, so a narrow axis leaves its CTA a few threads: a Swin
+        window shift over ``[57344, 7, 128]`` bf16 (better-benchmark's
+        var_mean_a4aad49412c5_2038fe94) got CTAs of 16 threads, one packet
+        each.  There the row tile fills the CTA from the outer axes for a row
+        whose tile takes fewer packets than a warp has threads, the rows the
+        primary's CTA leaves part of its warp idle on: no flat offset is
+        decoded, so a
+        power-of-two row and a row of fewer than ``ROW_TILE_MIN_LANES`` lanes
+        take it too, and the rows go to the innermost outer axis whose
+        extent they divide (a 7-wide one would leave an eighth of the CTA
+        masked off), else to the one the flattened case takes, and the tile
+        walks its contiguous axis fastest (its lanes on thread x).  A row
+        whose tile takes a warp of packets or more gets none: the primary's
+        CTA fills its
+        warps, and its rows per CTA are the search's to tune: planted there
+        anyway, the 128-thread tile pulled searches into slower landings (the
+        same window shift at 256 channels, 32 packets a row, and kernels of
+        32 to 64 packets a row such as better-benchmark's
+        sum_20ba1158c4b0_ee4b9eab and var_mean_5ec2187b5869_3b387564).
+        ``_tile_seed_configs`` plants no row tile a packet tile of the same
+        layout holds.
         """
         spec = env.config_spec
         layout = cls._packet_layout(
@@ -11885,22 +14869,30 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         lanes = row_tile // vec
         if (
             # A power-of-two row splits a flat offset with shifts and masks.
-            row_tile == inner
+            (flattened and row_tile == inner)
             or row_tile - inner > row_tile * cls.ROW_TILE_MASKED_FRACTION
-            or lanes < cls.ROW_TILE_MIN_LANES
+            or (flattened and lanes < cls.ROW_TILE_MIN_LANES)
             or not fragments[vec_block].low <= row_tile <= fragments[vec_block].high
         ):
+            return []
+        if not flattened and lanes >= WARP_THREADS:
+            # A row whose tile takes a warp of packets or more: the primary's
+            # CTA fills its warps.
             return []
         # A row narrower than the primary's CTA of packets spans fewer than
         # ``NT`` lanes, a power of two: at most ``ROW_TILE_THREADS``.
         rows = cls.ROW_TILE_THREADS // lanes
+        fitting = [
+            axis for axis in reversed(candidates[:-1]) if rows <= fragments[axis].high
+        ]
         outer = next(
             (
                 axis
-                for axis in reversed(candidates[:-1])
-                if rows <= fragments[axis].high
+                for axis in fitting
+                if not flattened
+                and spec.block_sizes.block_id_lookup(axis).size_hint % rows == 0
             ),
-            None,
+            fitting[0] if fitting else None,
         )
         if outer is None:
             return []
@@ -11922,6 +14914,12 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             values["load_eviction_policies"] = deepcopy(evictions)
         if spec.cute_pair_lane_math_sites:
             values["cute_pair_lane_math"] = True
+        if not flattened and (orders := _reversed_root_loop_orders(env)) is not None:
+            # Several rows share the CTA: walk the contiguous axis fastest, so
+            # that its lanes are thread x and a warp reads whole rows (the
+            # identity order puts the rows on thread x: a warp then reads 64
+            # bytes of each of 8 rows), as the packet tiles above do.
+            values["loop_orders"] = orders
         return [Config(**values)]
 
     # Wide row packets: bytes per lane load, lanes across the contiguous axis,
@@ -12082,13 +15080,19 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         ``hw`` and ``n`` takes its smallest tile.  That smallest tile grows
         with the grid (16 images of a 512-image batch), so where the other
         axes leave the rows no thread, or the rows do not fit their axis,
-        the next outer axis in that order takes the rows instead.  Where none
-        fits there is no seed: a thread walking the other axes' smallest
-        tiles instead holds 1024 elements (16 query rows of gpt-oss's sink
-        softmax under 8 heads), and that softmax's normalize ran 5.7x slower
-        than its autotuned config.  The seed is the layout and CTAs-per-SM
-        hint that cold full autotunes of repvgg's BatchNorm epilogue
-        converged on.
+        the next outer axis in that order takes the rows instead.  On a 3-D
+        tile where no outer axis fits with the search floors
+        ``fragments[other].low``, the innermost outer axis ``outer[-1]``
+        (consecutive rows right above ``vec_block``) is retried with the outer
+        batch axis at its true ``min_size`` (e.g. one image per CTA), provided
+        ``HOIST_ROWS_PER_THREAD`` rows per thread fit on ``outer[-1]``; on
+        512x196x256 bf16 GRN apply, that ``[1, 64, 128]`` seed runs 1.99x
+        faster than the flattened seed on H100 (45.4 vs 90.4 us).  Where none
+        fits there is no seed: a thread walking the other axes' smallest tiles
+        instead holds 1024 elements (16 query rows of gpt-oss's sink softmax
+        under 8 heads), and that softmax's normalize ran 5.7x slower than its
+        autotuned config.  The seed is the layout and CTAs-per-SM hint that
+        cold full autotunes of repvgg's BatchNorm epilogue converged on.
         """
         spec = env.config_spec
         # One axis leaves no outer axis to hold the rows: no layout to search.
@@ -12147,7 +15151,32 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             ):
                 break
         else:
-            return []
+            # On a 3-D tile where the search floor ``fragments[other].low``
+            # (e.g. 16 on a 512-image batch) left no room for the rows, retry
+            # the innermost outer axis ``outer[-1]`` (consecutive rows right
+            # above ``vec_block``) with the single batch axis at its true
+            # ``min_size`` (e.g. 1 image per CTA).
+            if len(candidates) != 3:
+                return []
+            row = outer[-1]
+            if not any(
+                vec_block in ids and row not in ids and None not in ids for ids in loads
+            ):
+                return []
+            batch_bid = outer[0]
+            batch_size = next_power_of_2(
+                max(1, spec.block_sizes.block_id_lookup(batch_bid).min_size)
+            )
+            if batch_size > fragments[batch_bid].high:
+                return []
+            others = {batch_bid: batch_size}
+            row_threads = cls.HOIST_THREADS // (lanes * batch_size)
+            row_min = next_power_of_2(
+                max(1, spec.block_sizes.block_id_lookup(row).min_size)
+            )
+            rows = row_threads * cls.HOIST_ROWS_PER_THREAD
+            if row_threads < 1 or not row_min <= rows <= fragments[row].high:
+                return []
         layouts = {
             bid: kind
             for bid, kind in ((row, "blocked"), (vec_block, "strided"))
@@ -12554,6 +15583,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         from ...cute_mma import host_function_exact_aux_tma_provable
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
+        from ...cute_mma import host_function_matmul_output_staging
 
         # Codegen proves a pointer-preserving host view operand through its
         # input's exact metadata (``input_view_copy_facts``), which this hook
@@ -12575,6 +15605,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             output_matches = host_function_matmul_output_matches_extents(
                 env, host_function
             )
+            output_staging = host_function_matmul_output_staging(env, host_function)
             # The staged aux modes (``tma`` / ``epi_tma``) bulk-load every
             # exact-shape auxiliary operand through a row-major TensorMap;
             # the same proof over those operands keeps both modes off the
@@ -12590,8 +15621,32 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             cp_async_a = cp_async_a_layouts is not None
         finally:
             env.compiler_fact_specialization_facts = saved
-        env.config_spec.tcgen05.matmul_operands_tma_provable = provable
-        env.config_spec.tcgen05.matmul_inputs_tma_provable = inputs_provable
+        tcgen05_state = env.config_spec.tcgen05
+        tcgen05_state.matmul_operands_tma_provable = provable
+        tcgen05_state.matmul_inputs_tma_provable = inputs_provable
+        if tcgen05_state.unbatched_pair128_m_edge and not provable:
+            # The bound base-pointer proof declined TMA (e.g. a zero-offset
+            # tensor whose data_ptr() is not 16-byte aligned). Restore the
+            # flat surface (effective pre-cap K ceiling and disallowed
+            # persistent pid_types) as if the unbatched 128-row pair M-edge
+            # admission had not fired.
+            tcgen05_state.unbatched_pair128_m_edge = False
+            tcgen05_state.output_edge_persistent_admitted = False
+            flat_k = tcgen05_state.unbatched_pair128_m_edge_flat_max_k
+            if flat_k is not None and tcgen05_state.matmul_block_ids is not None:
+                with contextlib.suppress(KeyError):
+                    k_id = tcgen05_state.matmul_block_ids[2]
+                    k_spec = env.config_spec.block_sizes.block_id_lookup(k_id)
+                    k_spec.max_size = flat_k
+            if any(
+                pid not in ("persistent_blocked", "persistent_interleaved")
+                for pid in env.config_spec.allowed_pid_types
+            ):
+                for persistent_pid in ("persistent_blocked", "persistent_interleaved"):
+                    env.config_spec.disallow_pid_type(
+                        persistent_pid,
+                        reason="unbatched pair128 M-edge requires TMA-aligned operands",
+                    )
         env.config_spec.tcgen05.cp_async_a_provable = cp_async_a
         if cp_async_a_layouts is not None:
             env.config_spec.tcgen05.cp_async_a_min_block_k = max(
@@ -12599,10 +15654,13 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             )
         env.config_spec.tcgen05.exact_aux_tma_provable = aux_provable
         env.config_spec.tcgen05.matmul_output_matches_extents = output_matches
+        env.config_spec.tcgen05.matmul_output_staging = output_staging
         return facts
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        if env.config_spec.tcgen05.dual_b_count > 1:
+            return False
         return seeds.full_tile_direct_entry_seed_eligible(env.config_spec.tcgen05)
 
     @classmethod

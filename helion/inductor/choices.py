@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
+import weakref
 
 import sympy
 import torch
@@ -12,6 +14,7 @@ from torch._inductor import config as inductor_config
 from torch._inductor.choices import FusionScore
 from torch._inductor.choices import InductorChoices
 from torch._inductor.choices import Sortable
+from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import InputBuffer
@@ -20,23 +23,43 @@ from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
+from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
+from torch._inductor.runtime.runtime_utils import next_power_of_2
+from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
+from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.scheduler import refresh_group_node_dependencies
 from torch._inductor.utils import sympy_product
+from torch._inductor.utils import sympy_subs
 from torch._inductor.virtualized import V
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import Identity
 
 from .._compiler.backend import Backend
 from .._compiler.backend_registry import get_backend
 from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
+from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
+from .codegen.kernel import ONE_TRIP_PACKET_BYTES
+from .codegen.kernel import PARTS_KEPT_WHOLE
+from .codegen.kernel import RDIM_SEGMENT_MIN
+from .codegen.kernel import RDIM_SEGMENTS_MAX
+from .codegen.kernel import SPLIT_LAYOUT
+from .codegen.kernel import UNROLL_RUNS_MAX
+from .codegen.kernel import HelionKernel
+from .codegen.kernel import binade_sums_exact
+from .codegen.kernel import kept_whole
+from .codegen.tiling import REDUCTION_RUNS_MAX
+from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
+from .support import MIX_ORDER_REDUCTION
+from .support import factory_names_rdim
 from .support import mix_order_split
-from .support import names_rdim
 from .support import numerics_modes
 from .support import python_wrapper
 
@@ -44,9 +67,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
 
-    from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+    from torch._inductor.codegen.simd import SIMDScheduling
     from torch._inductor.ir import IRNode
-    from torch._inductor.scheduler import BaseSchedulerNode
     from torch._inductor.scheduler import Scheduler
 
 
@@ -68,33 +90,50 @@ LOOPED_REDUCTIONS = OrderedSet(
 
 # The longest rdim of an online-softmax reduction that the CuTe backend reads as
 # one block all the same, in a kernel that reads each rdim again after it
-# (rereads_softmax_rdim()): its max, its sum of exps and the rest each pass over
-# an rdim the autotuner can keep in registers (cute_reduction_reloads), or in a
+# (rereads_rdim()): its max, its sum of exps and the rest each pass over an rdim
+# the autotuner can keep in registers (cute_reduction_reloads), or in a
 # cluster's, where the loop reads it twice. Rdims of 262144 (a softmax over
 # [8192, 262144] bf16) are the longest measured faster so.
 PERSISTENT_SOFTMAX_RDIM = 2**18
+# The same for a Welford reduction, as a LayerNorm's var_mean before the pass
+# that normalizes each element: one block computes the mean, then the sum of
+# squared deviations from it and the normalized values, each over an rdim the
+# autotuner can keep in registers, where the loop reads the rdim twice (its
+# Welford pass, then the normalize pass). A LayerNorm with dropout over rdims
+# of 1536 ([4096, 1536] bf16, its RNG draws in the normalize pass) took half
+# the time of the loop (GB300).
+PERSISTENT_WELFORD_RDIM = 2**18
+# The longest rdim stock Inductor's persistent kernel takes under
+# config.triton.multi_kernel, as better-benchmark's inductor_cdmk compiles it:
+# InductorChoices.should_use_persistent_reduction()'s threshold (1024 elements
+# for a ReductionHint.INNER reduction, 64 otherwise), which multi_kernel raises
+# 16-fold (stock_persistent_variant() asks that rule of a kernel's features;
+# HelionChoices.parts_stay_persistent() asks it while lowering, where only the
+# split's inner_reduction is known).
+STOCK_PERSISTENT_RDIM = {"inner": 1024 * 16, "other": 64 * 16}
 
 
-def rereads_softmax_rdim(features: SIMDKernelFeatures) -> bool:
-    """Whether a kernel with an online softmax reads each rdim again after it:
-    another reduction over the rdim or a value of each element of it that
-    depends on the softmax's results, as the output of softmax(x, -1) or the
-    sum of it. Its loop then reads the rdim twice, where one block reads it
-    once; a kernel that only reduces the rdim, as cross-entropy's max and
-    log-sum-exp, reads it once either way, and one block of 262144 lanes is
-    slower than the loop for them. So does one that also writes a
-    value of each element the softmax's results do not reach, as the logits
-    y = x * 2 that a cross-entropy of y returns beside its loss: the loop
-    writes it in the pass that reduces the rdim."""
+def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
+    """Whether a kernel with a reduction of ``reduction_type`` (an online
+    softmax or a Welford reduction) reads each rdim again after it: another
+    reduction over the rdim or a value of each element of it that depends on
+    the reduction's results, as the output of softmax(x, -1) or the sum of it,
+    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
+    where one block reads it once; a kernel that only reduces the rdim, as
+    cross-entropy's max and log-sum-exp, reads it once either way, and one
+    block of 262144 lanes is slower than the loop for them. So does one that
+    also writes a value of each element the reduction's results do not reach,
+    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
+    the loop writes it in the pass that reduces the rdim."""
     total = sympy.Mul(features.numel, features.reduction_numel)
     nodes = features.scheduler_nodes()
-    # The buffers the softmax's results reach, in kernel order: its own, then
+    # The buffers the reduction's results reach, in kernel order: its own, then
     # those of the nodes that read one of them.
     reached = OrderedSet(
         name
         for node in nodes
         if isinstance(node.node, ComputedBuffer)
-        and node.node.get_reduction_type() == "online_softmax_reduce"
+        and node.node.get_reduction_type() == reduction_type
         for name in node.get_buffer_names()
     )
     for node in nodes:
@@ -110,6 +149,37 @@ def rereads_softmax_rdim(features: SIMDKernelFeatures) -> bool:
     return False
 
 
+def rereads_one_pass_rdim(features: SIMDKernelFeatures) -> bool:
+    """Whether a kernel of sums, maxes and the like, none in LOOPED_REDUCTIONS
+    or split, reads its rdim again after a reduction over it (rereads_rdim())
+    and the rdim fits one pass of a Metal threadgroup, one element a thread
+    (MAX_THREADS_PER_THREADGROUP). Triton's rule loops such a kernel above 64
+    elements unless its reduction hint is INNER, and the loop stores each
+    value its second pass reads: T5's attention backward, whose position bias
+    is read with a stride along the rdim, wrote the softmax backward's fp32
+    [8, 8, 1024, 1024] product in the first pass and read it in the second,
+    256 MiB each way. One block keeps it in registers. A longer rdim keeps the
+    loop, the form the Metal backend's heuristics seed and default (one row
+    per threadgroup, counted scans)."""
+    if not V.graph.sizevars.statically_known_leq(
+        features.reduction_numel, MAX_THREADS_PER_THREADGROUP
+    ):
+        return False
+    types = OrderedSet[str]()
+    for node in features.scheduler_nodes():
+        if not isinstance(node.node, ComputedBuffer):
+            continue
+        if node.node._split_size is not None:
+            return False
+        if (reduction_type := node.node.get_reduction_type()) is not None:
+            types.add(reduction_type)
+    return (
+        bool(types)
+        and not any(t in LOOPED_REDUCTIONS for t in types)
+        and any(rereads_rdim(features, t) for t in types)
+    )
+
+
 # The shortest contiguous run a split reduction's chunk is made of
 # (HelionChoices.layout_split()): over fewer values, the first kernel's
 # partials cost about what its reductions over r do.
@@ -121,6 +191,101 @@ MIN_SPLIT_RUN = 32
 # 8], 8192 values, keeps its one kernel, whose launch the second's would
 # double.
 MIN_LAYOUT_SPLIT_VALUES = 2**20
+# Below WIDE_LAYOUT_SPLIT_VALUES values, the layout split under the CuTe
+# backend also needs an rdim longer than MAX_UNSPLIT_RDIM
+# (layout_split_pays()): the unsplit kernel
+# reduces each output in one CTA, which reads a short rdim faster than the
+# split's two kernels and launch, and a long one slower (it then also has
+# fewer than 256 outputs to spread over the SMs). BatchNorms in training
+# over NCHW bf16 on a GB300 (full autotune, trace timer, unsplit vs split):
+# rdims of 1568-6144 over 192-1024 channels 0.68-0.86x the split's time
+# ([8, 1024, 14, 14] 6.19 vs 7.36 us, [96, 256, 8, 8] 5.26 vs 7.44, [8, 640,
+# 16, 16] 3.94 vs 5.81); rdims of 9408-32768 over 32-160 channels mostly
+# 1.25-2.2x ([16, 96, 28, 28] 10.25 vs 6.44, [128, 32, 16, 16] 14.35 vs
+# 6.67), two of seven searches drawing a faster unsplit config; from 2.3M
+# values the split wins ([18, 512, 16, 16] 10.06 vs 7.58). For BatchNorms
+# in training these figures are out of date: batch_norm_stays_whole() now
+# keeps them whole below WHOLE_BATCH_NORM_VALUES, and [18, 512, 16, 16]
+# (with its running statistics, a residual and a ReLU) reads 4.03 us with
+# its one kernel against 7.35 split.
+WIDE_LAYOUT_SPLIT_VALUES = 2**21
+MAX_UNSPLIT_RDIM = 8192
+# Under the CuTe backend, a BatchNorm in training keeps its one kernel where
+# layout_split_pays() would split it (batch_norm_stays_whole()), below
+# WHOLE_BATCH_NORM_VALUES values over at most WHOLE_BATCH_NORM_OUTPUTS
+# channels: since the measurements above, its one kernel, which loops over
+# the rdim, has become faster than the split's three kernels. Both bounds
+# come from 24 train points of the better-benchmark corpus, BatchNorms in
+# training over NCHW bf16 on a GB300 (full autotune, trace timer, median of
+# 3 processes; the one kernel's time over the split's):
+#
+#   values  channels  shape: one / split
+#   1.0M    32        [128, 32, 16, 16]: 0.69 and 0.91 (two graphs)
+#   1.8M    72        [32, 72, 28, 28]: 0.60
+#   2.9M    116       [128, 116, 14, 14]: 0.63
+#   3.1M    128       [96, 128, 16, 16]: 0.57
+#   3.2M    128, 512  [32, 128, 28, 28]: 0.61, [32, 512, 14, 14]: 0.53
+#   3.2M    2048      [32, 2048, 7, 7]: 1.05
+#   3.6M    192, 576  [96, 192, 14, 14]: 0.79, [32, 576, 14, 14]: 0.53
+#   4.5M    960       [96, 960, 7, 7]: 0.88
+#   5.8M    232       [128, 232, 14, 14]: 0.89
+#   6.4M    256-1024  [32, 256, 28, 28]: 0.81, [128, 256, 14, 14]: 0.84,
+#                     [32, 1024, 14, 14]: 0.68
+#   7.2M    384       [96, 384, 14, 14]: 0.90
+#   12.8M   512-2048  [128, 512, 14, 14]: 1.02, [32, 512, 28, 28]: 0.96,
+#                     [128, 2048, 7, 7]: 1.45
+#   25.7M   1024      [128, 1024, 14, 14]: 1.30
+#   51.4M   512       [128, 512, 28, 28]: 1.15
+#
+# [32, 512, 14, 14]'s one kernel (4.70 us) is also faster than stock
+# Inductor's persistent kernel (4.74). The values bound falls between 7.2M,
+# where every point but the 2048-channel one wins, and 12.8M, where the
+# advantage is gone. The outputs bound rests on one point, [32, 2048, 7, 7],
+# against 0.68 at 1024 channels and 0.88 at 960: a conservative edge. A
+# BatchNorm over a cat (2.45) and two sums (2.32, 1.09) keep the split. A
+# BatchNorm backward's sums (gradient_sum_of_normalize()) take the same
+# bounds on the evidence of NCHW bf16 points of 2.1M-4.2M values (128 images
+# of 16 x 16 over 64-128 channels), whose one kernel ran 6-30% faster than
+# the split (GB300); past that the bounds are the forward's.
+WHOLE_BATCH_NORM_VALUES = 2**23
+WHOLE_BATCH_NORM_OUTPUTS = 1024
+# The fewest channels per SM for which a BatchNorm in training whose channel
+# one trip cannot hold keeps its persistent kernel (fills_the_sms()). That
+# kernel puts each channel on one CTA, and past ONE_TRIP_PACKET_BYTES its runs
+# unroll into a block that holds the whole channel in registers
+# (one_trip_runs()): each CTA runs alone on its SM, its loads, block sums and
+# stores one after the other, where the layout split spreads N x C runs over
+# the SMs. A bf16 [8, 256, 56, 56] with a residual, 256 channels (1.7 per SM)
+# of 25088 values on the 152 SMs of a GB300, read 9.4 us in its one kernel
+# where the split's three kernels took 8.0 to 8.5 us (11.9 against 11.3 us for
+# the graph; better-benchmark's var_mean_0c1c9fc832f4_39fb619f, each at its
+# searched configs). The bound is that point's side of 2 channels per SM: no
+# train point of the corpus has a channel one trip cannot hold at more, and
+# where it is unmeasured, at 2 channels per SM or more, the one kernel the
+# earlier rules chose stays.
+PERSISTENT_CHANNELS_PER_SM = 2
+# The Welfords HelionKernel reads by runs when it is persistent and unrolls them
+# (HelionKernel.rdim_runs(), unroll_runs()).
+WELFORD_RUN_REDUCTIONS = OrderedSet([torch.ops.aten.var_mean])
+# The reductions HelionKernel reads as a tile of their runs (rdim_runs()):
+# those whose partials of the runs combine as their blocks' do.
+RUN_REDUCTIONS = OrderedSet(
+    [
+        torch.ops.aten.sum,
+        torch.ops.aten.mean,
+        torch.ops.aten.prod,
+        torch.ops.aten.amax,
+        torch.ops.aten.amin,
+        torch.ops.aten.any,
+    ]
+)
+
+# The most chunks a layout split takes where no count of them is within a
+# factor of 2 of Inductor's split, as a multiple of that split
+# (HelionChoices.split_runs()): the reduction over the partials, which
+# Inductor does not split again (create_multilayer_helper()), reads that many
+# per output.
+MAX_SPLIT_RUNS_OVERSHOOT = 16
 
 
 def contiguous_run(value: torch.Tensor, dims: Sequence[int]) -> int:
@@ -216,6 +381,382 @@ def dot_reads_k_whole(features: SIMDKernelFeatures) -> bool:
     )
 
 
+def memory_order(
+    index: sympy.Expr, variables: Sequence[sympy.Symbol], ranges: dict[Any, Any]
+) -> list[sympy.Symbol] | None:
+    """`variables` (those of more than one element) in the order of their
+    strides in `index`, outermost first, when `index` lays them out in C order
+    and contiguous, each element once at an offset of 0: 100352*y + c + 64*r
+    over y of 1024, c of 64 and r of 1568 is [y, r, c]. None for any other
+    index: a stride that leaves gaps or overlaps, a // or %, an offset."""
+    index = sympy.expand(index.replace(Identity, lambda arg: arg))
+    index = index.xreplace({v: sympy.S.Zero for v in variables if ranges[v] == 1})
+    kept = [v for v in variables if ranges[v] != 1]
+    # A symbolic range (a dynamic size) fails the int() below.
+    if not all(isinstance(ranges[v], (int, sympy.Integer)) for v in kept):
+        return None
+    strides = {v: index.coeff(v) for v in kept}
+    if not all(isinstance(s, sympy.Integer) and s > 0 for s in strides.values()):
+        return None
+    if sympy.expand(index - sum(s * v for v, s in strides.items())) != 0:
+        return None
+    order = sorted(kept, key=lambda v: -strides[v])
+    step = 1
+    for v in reversed(order):
+        if strides[v] != step:
+            return None
+        step *= int(ranges[v])
+    return order
+
+
+def body_indices(node: SchedulerNode, name: str, *, stores: bool) -> list[sympy.Expr]:
+    """The indices at which `node`'s loop body accesses buffer `name`: its
+    stores (with `stores`), then its loads."""
+    body = node._body
+    kinds = (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION) if stores else ()
+    return [
+        body.indexing_exprs[entry.index_name]
+        for kind in (*kinds, MemoryUsageType.LOAD)
+        for entry in body.memory_usage[kind]
+        if entry.buffer_name == name
+    ]
+
+
+def shared_inner_loop(snodes: list[SchedulerNode], name: str) -> int | None:
+    """The position, among the loops of the nodes of a pointwise node all
+    reindexed onto a reduction's loops, of the loop along the contiguous dim
+    of buffer `name`, read from the first node that accesses it; None when
+    none does in a layout of its loops (memory_order())."""
+    for sn in snodes:
+        body = sn._body
+        iter_vars = list(body.iter_vars)
+        shared = body_indices(sn, name, stores=True)
+        order = memory_order(shared[0], iter_vars, body.var_ranges) if shared else None
+        if order:
+            return iter_vars.index(order[-1])
+    return None
+
+
+def transposes_onto(node: SchedulerNode, name: str, inner_loop: int) -> bool:
+    """Whether `node`, reindexed onto a reduction's loops, accesses some buffer
+    other than `name` (the buffer the reduction shares) along loop
+    `inner_loop`, the one along the contiguous dim of `name`
+    (shared_inner_loop()), with a stride of more than one element, while
+    another of its loops is the buffer's contiguous dim: a transposing copy.
+    A node of a fused one that does not access `name` itself is checked
+    against the loop of the node that does.
+
+    The [32, 4, 128, 768] copy of sum_35b8acdece58 reads its input contiguous
+    along r (x0[z, y, r, x] at 393216*z + 128*y + r + 512*x) and writes the
+    buffer the split sum over r reads contiguous along x. On its own the copy is
+    a pointwise kernel, which the CuTe backend tiles with a transpose through
+    shared memory (7.6 us on GB300), and the split reads the copy back (3.1
+    us). Fused, the reduction kernel reads x0 512 elements apart along x, one
+    element of each 32-byte sector it fetches, in 18.0 us."""
+    body = node._body
+    iter_vars = list(body.iter_vars)
+    inner = iter_vars[inner_loop]
+    loops = [v for v in iter_vars if body.var_ranges[v] != 1]
+    origin: dict[sympy.Expr, Any] = dict.fromkeys(loops, sympy.S.Zero)
+    for entry in (
+        body.memory_usage[MemoryUsageType.LOAD]
+        + body.memory_usage[MemoryUsageType.STORE]
+    ):
+        if entry.buffer_name == name:
+            continue
+        # The index's step along each loop from the first element: the
+        # input's view's strides, which a // or % of the reindexed loops
+        # (512*p1 + 393216*(p0//4) + ModularIndexing(128*p0 + p2, 1, 512) for
+        # the copy above) keeps from sympy's coefficients.
+        index = body.indexing_exprs[entry.index_name]
+        first = sympy_subs(index, origin)
+        steps = {
+            v: sympy_subs(index, {**origin, v: 1}) - first  # pyrefly: ignore [unsupported-operation]
+            for v in loops
+        }
+        step = steps.get(inner)
+        if (
+            isinstance(step, sympy.Integer)
+            and abs(step) > 1
+            and any(steps[v] == 1 for v in loops if v != inner)
+        ):
+            return True
+    return False
+
+
+def reindex_onto_reduction(
+    scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> int:
+    """With cuda_backend "helion", reindex a pointwise node onto the loops of
+    a reduction it shares a buffer with, when both access the buffer once per
+    element in different orders, so that the two fuse; the bytes the fusion
+    then saves (Scheduler.score_fusion_memory()), or 0 when it declines. The
+    scheduler asks can_fuse() of every candidate pair, and keeps the loops
+    of a pair it accepts whether or not it fuses it later: a pointwise node
+    that no reduction takes gets its own loops back before it is emitted
+    (restore_unfused_reindex()), where its kernel would otherwise walk the
+    reduction's order, the r of each split innermost.
+
+    The first kernel of a split sum over r reads the [x, r] buffer a pointwise
+    node writes in an order of its own: the SiLU backward that writes the
+    channels-last [128, 64, 112, 112] output y of better-benchmark's
+    sum_4a4493837e6e, whose channel sums Inductor splits in 1024 chunks of
+    1568 elements along r for the 64 channels (c), writes y[p] over a flat p and reads
+    it back at 100352*y + c + 64*r. Inductor fuses a pointwise node into a
+    reduction only where their accesses already match (or match after a
+    permutation of the loops, or after a flat reindex, which keeps the
+    order), so it runs three kernels and reads y back:
+
+        for tile_x in hl.tile(102760448):                    # y = f(x0, x1)
+            out0[tile_x] = tmp8.to(torch.bfloat16)
+        for tile_y, tile_x in hl.tile([1024, 64]):           # partial sums
+            for tile_r in hl.tile(1568):
+                tmp0 = in0[tile_y, tile_r, tile_x].to(torch.float32)
+                acc = acc + torch.sum(tmp0, -2)
+
+    The pointwise node's loops, reindexed to the buffer's dims in memory order
+    ([1024, 1568, 64]) and permuted to the reduction's ([1024, 64, 1568]),
+    write y where the reduction reads it, so the two become one kernel that
+    computes y, stores it and sums it:
+
+        for tile_y, tile_x in hl.tile([1024, 64]):
+            for tile_r in hl.tile(1568):
+                tmp0 = in0[tile_y, tile_r, tile_x].to(torch.float32)
+                ...
+                out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
+                acc = acc + torch.sum(tmp8, -2)
+
+    which reads x0 and x1 and writes y once each, as the separate pointwise
+    kernel does, and no longer reads y.
+
+    Declines unless the pointwise node (or every node of a fused one, all of
+    one iteration) and the reduction, a node of its own, access one buffer as
+    contiguous C-order layouts of all their loops (memory_order()): a
+    pointwise node that writes or reads the buffer once per element in some
+    order of its loops, a reduction that reads it once per element. That is
+    what makes the reindex a bijection between their iterations. A pointwise
+    node that mutates or aliases a buffer keeps its loops too."""
+    device = node1.get_device()
+    if not (
+        device is not None
+        and device.type == "cuda"
+        and inductor_config.cuda_backend == "helion"
+        and node1.is_reduction() != node2.is_reduction()
+    ):
+        return 0
+    pointwise, reduction = (node2, node1) if node1.is_reduction() else (node1, node2)
+    if not isinstance(reduction, SchedulerNode) or reduction._body is None:
+        return 0
+    if not all(isinstance(sn, SchedulerNode) for sn in pointwise.get_nodes()):
+        return 0
+    # Only a reduction that depends on the pointwise node (reads its output,
+    # directly or through other nodes, whose fusion the scheduler's cycle
+    # check then decides) takes it. Two nodes that only read a common input
+    # fuse horizontally, which Inductor decides on its own count of their
+    # shared data (InductorChoices.can_fuse_horizontal()), 0 here: the
+    # reindex would be rolled back.
+    if not pointwise.get_operation_names() & reduction.ancestors:
+        return 0
+    # Only the first kernel of a split takes the pointwise node (Inductor
+    # marks it, _split_size, with config.triton.mix_order_reduction on, its
+    # default outside fbcode): its chunks give the fused kernel a tile_r loop
+    # and the grid of a pointwise kernel. A reduction over its whole rdim in
+    # one kernel keeps its producer apart, whatever reads its result: the GELU
+    # backward and sums over y of better-benchmark's sum_139a3020e8bf over
+    # [2048, 10240] fused into one persistent kernel that loads all of y for
+    # each tile_x (in0[:, tile_x]) of both inputs and took 37.0 us, against
+    # 25.3 us for the pointwise kernel and 5.0 us for the sums over y that
+    # read its output back (GB300).
+    if not (
+        isinstance(reduction.node, ComputedBuffer)
+        and reduction.node._split_size is not None
+    ):
+        return 0
+    # The reindex sticks once the pair passes can_fuse(), which the scheduler
+    # asks of every candidate pair before it picks one: a pointwise node that
+    # reads another pointwise node's output, not yet fused with it, keeps its
+    # loops, which that fusion needs. Reindexed onto a split mean's first
+    # kernel, the SiLU of a BatchNorm's output y = silu(bn(x)) (y read by the
+    # mean) fused with the split instead of with bn, and bn's fp32 output was
+    # stored and read back where y alone, in bf16, had been. Once bn and silu
+    # are one node, its inputs are the graph's or reductions' and the reindex
+    # takes both, when their loops have one size: with
+    # config.loop_ordering_after_fusion off, Inductor fuses pointwise nodes
+    # of one numel that keep loops of different sizes, and such a group keeps
+    # its kernel.
+    for dep in pointwise.unmet_dependencies:
+        # A buffer's defining op is the node that wrote it, never a fused group.
+        producer = scheduler.name_to_buf[dep.name].defining_op
+        if isinstance(producer, SchedulerNode) and not producer.is_reduction():
+            return 0
+    snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
+    if pointwise.has_aliasing_or_mutation() or any(
+        sn._sizes != snodes[0]._sizes for sn in snodes
+    ):
+        return 0
+    # A pointwise node that loads under a mask (a cat's inputs, a pad's
+    # source: the masked subblocks of its body) keeps its loops. The q, k and
+    # v that sum_6d68a671ec4a concatenates and permutes before its sums
+    # come from three inputs, each under a mask of the reindexed loops,
+    #     tmp0 = 128*tile_y.index + (tile_r.index + 128*tile_z.index) // 197
+    #     tmp5 = hl.load(in0, [...], extra_mask=tmp0 < 128)
+    # which the CuTe reduction kernel evaluates and loads one element at a
+    # time: 23.5 us fused, against 5.6 us for the pointwise kernel, which
+    # loads its flat tiles in packets, and 3.0 us for the split's first
+    # kernel (GB300). A pad's source in sum_30fd5c612a69 lost 6-19% the
+    # same way.
+    if any(masked_loads(sn) for sn in pointwise.get_nodes()):
+        return 0
+    body = reduction._body
+    red_vars = [*body.iter_vars, *body.reduce_vars]
+    red_ranges = body.var_ranges
+    total = sympy_product(red_ranges.values())
+    pw_sizes = snodes[0]._sizes
+    if pw_sizes[1] or not V.graph.sizevars.statically_known_equals(
+        sympy_product(pw_sizes[0]), total
+    ):
+        return 0
+    common = sorted(
+        pointwise.read_writes.buffer_names() & reduction.read_writes.buffer_names(),
+        key=lambda name: (
+            -V.graph.sizevars.optimization_hint(
+                V.graph.get_buffer(name).get_numel(), fallback=0
+            )
+        ),
+    )
+    plan = None
+    for name in common:
+        red_indices = body_indices(reduction, name, stores=False)
+        if not red_indices or any(i != red_indices[0] for i in red_indices):
+            continue
+        red_order = memory_order(red_indices[0], red_vars, red_ranges)
+        if red_order is None:
+            continue
+        for sn in snodes:
+            pw_indices = body_indices(sn, name, stores=True)
+            if not pw_indices or any(i != pw_indices[0] for i in pw_indices):
+                continue
+            pw_vars = list(sn._body.iter_vars)
+            pw_order = memory_order(pw_indices[0], pw_vars, sn._body.var_ranges)
+            if pw_order is not None:
+                plan = (name, red_order, pw_vars, pw_order)
+                break
+        if plan is not None:
+            break
+    if plan is None:
+        return 0
+    shared, red_order, pw_vars, pw_order = plan
+    states = [(sn, sn.snapshot_loop_state()) for sn in snodes]
+    group = pointwise.group
+
+    def restore() -> int:
+        for sn, state in states:
+            sn.restore_loop_state(state)
+        if isinstance(pointwise, FusedSchedulerNode):
+            pointwise.group = group
+            refresh_group_node_dependencies(pointwise)
+        return 0
+
+    # 1. The pointwise loops in the shared buffer's memory order (loops of one
+    # element first), so that the flat index of the loops is the element's.
+    in_memory_order = [
+        *(i for i, v in enumerate(pw_vars) if v not in pw_order),
+        *(pw_vars.index(v) for v in pw_order),
+    ]
+    # 2. The flat index cut into the reduction's dims, in memory order, and
+    # 3. those dims permuted into the reduction's loop order.
+    red_dims = [red_ranges[v] for v in red_order]
+    red_loops = [v for v in red_vars if red_ranges[v] != 1]
+    to_reduction = [red_order.index(v) for v in red_loops]
+    for sn in snodes:
+        if in_memory_order != sorted(in_memory_order):
+            sn.apply_new_loop_order(in_memory_order)
+        sn.apply_loop_reindexing(red_dims)
+        if to_reduction != sorted(to_reduction):
+            sn.apply_new_loop_order(to_reduction)
+    inner_loop = shared_inner_loop(snodes, shared)
+    if inner_loop is None or any(
+        transposes_onto(sn, shared, inner_loop) for sn in snodes
+    ):
+        return restore()
+    if not inductor_config.loop_ordering_after_fusion:
+        # The reduction's dependencies are normalized then, and the
+        # reindexed ones are not (apply_loop_reindexing()), which
+        # score_fusion_memory() compares exactly; no loop is reordered
+        # later (Scheduler._try_reindex_pointwise_for_reduction() does the
+        # same).
+        for sn in snodes:
+            sn.refresh_dependencies(normalize=True, need_clear_tiling_cache=False)
+    if isinstance(pointwise, FusedSchedulerNode):
+        pointwise.group = snodes[0].group
+        refresh_group_node_dependencies(pointwise)
+    score = scheduler.score_fusion_memory(node1, node2)
+    if score <= 0:
+        return restore()
+    names = frozenset(pointwise.get_operation_names())
+    for sn, state in states:
+        # The loops before the first reindex of the node, kept until a
+        # reduction takes it or its kernel is emitted
+        # (restore_unfused_reindex()).
+        _UNFUSED_REINDEX.setdefault(sn, (names, state))
+    return score
+
+
+# The pointwise nodes reindex_onto_reduction() reindexed: the operation names
+# of the node it reindexed them as (a fused group or the node), and each one's
+# loops before. Neither holds a scheduler node, so an entry no kernel claims
+# goes with its node and its scheduler.
+_UNFUSED_REINDEX: weakref.WeakKeyDictionary[
+    SchedulerNode, tuple[frozenset[str], tuple[Any, ...]]
+] = weakref.WeakKeyDictionary()
+
+
+def fused_reindex(node: BaseSchedulerNode) -> None:
+    """Forget the loops before the reindex of the nodes of `node` when it
+    holds a reduction: they fused as reindexed."""
+    if node.is_reduction():
+        for sn in node.get_nodes():
+            if isinstance(sn, SchedulerNode):
+                _UNFUSED_REINDEX.pop(sn, None)
+
+
+def restore_unfused_reindex(node: BaseSchedulerNode) -> None:
+    """Give the nodes of a pointwise kernel that reindex_onto_reduction()
+    reindexed, and no reduction then took, their own loops back, when the
+    kernel holds the nodes reindexed together and only them, and forget the
+    loops of every node of the kernel: its loops are final once it is
+    emitted. A kernel that fused them with other nodes keeps the loops they
+    fused with."""
+    nodes = [sn for sn in node.get_nodes() if isinstance(sn, SchedulerNode)]
+    entries = [_UNFUSED_REINDEX.pop(sn, None) for sn in nodes]
+    if node.is_reduction() or not entries or any(e is None for e in entries):
+        return
+    names = frozenset(node.get_operation_names())
+    if any(entry[0] != names for entry in entries if entry is not None):
+        return
+    for sn, entry in zip(nodes, entries, strict=True):
+        assert entry is not None
+        sn.restore_loop_state(entry[1])
+    if isinstance(node, FusedSchedulerNode):
+        refresh_group_node_dependencies(node)
+
+
+def holds_reduction_prologue(node: BaseSchedulerNode) -> bool:
+    """Whether `node` holds a pointwise node one of its reductions reads, a
+    producer fused before it (reindex_onto_reduction()): Inductor's
+    mix-order codegen emits every pointwise node of a pair's non-contiguous
+    node after the pair's reductions, as their epilogue
+    (SIMDScheduling._split_mix_order_reduction_epilogue()); the contiguous
+    node's run before them."""
+    nodes = node.get_nodes()
+    reductions = [sn for sn in nodes if sn.is_reduction()]
+    return any(
+        not sn.is_reduction() and sn.get_operation_names() & reduction.ancestors
+        for sn in nodes
+        for reduction in reductions
+    )
+
+
 def static_layout(node: IRNode) -> bool:
     """Whether node's sizes are constants, as HelionKernel's tiles need
     (supports_tiling()), and for a buffer or view, its offset and the strides of
@@ -264,6 +805,812 @@ def is_pad(node: IRNode) -> bool:
     )
 
 
+def masked_loads(sn: BaseSchedulerNode) -> int:
+    """How many masked subblocks (ops.masked(): a cat's parts, a pad's
+    source) the body of pointwise node `sn` has; 0 for any other node."""
+    if not (isinstance(sn, SchedulerNode) and sn._body is not None):
+        return 0
+    return 0 if sn.is_reduction() else len(sn._body.subblocks)
+
+
+# The comparisons of an Inductor loop body (its op_counts).
+COMPARISONS = ("lt", "le", "gt", "ge", "eq", "ne")
+
+
+def segments_masked_parts(node: BaseSchedulerNode) -> bool:
+    """Whether `node` is a pointwise node, or a group of them, with one
+    member that loads under a mask (masked_loads()), computing one cat
+    whose parts are all it loads under a mask: 2 to RDIM_SEGMENTS_MAX equal
+    parts of RDIM_SEGMENT_MIN or more elements along one dim, a masked
+    subblock each (Inductor's pointwise_cat()), which the kernel of `node`
+    emits as segments of that dim whose loads carry no mask
+    (HelionKernel.pointwise_segments()). That kernel cuts an axis at every
+    comparison of an index with an integer in any member
+    (HelionKernel.note_predicate()), and gets no segments when another
+    comparison cuts a second axis, when two cats cut theirs where the cuts
+    leave unequal segments, or when the cat is read through a gather. So the
+    cat's own masks, a >= and a < per part as pointwise_cat() builds them,
+    must be all the members compare, and none may index indirectly: z =
+    torch.where(w < 4608, cat, 0) over a W index w fuses as before, in the
+    cat's node or beside it. The count is deliberately conservative: a
+    comparison of values (a ReLU backward's <=) keeps the veto off as well,
+    and its cat fuses as before. A pad, a cat of unequal parts and other
+    masked loads keep their masks in a kernel of their own too."""
+    members = node.get_nodes()
+    if any(sn.is_reduction() for sn in members):
+        # A group that holds a reduction is no pointwise kernel: whether its
+        # cat fuses into a reduction that loops is masked_into_looped_split()'s
+        # call.
+        return False
+    cats = [sn for sn in members if masked_loads(sn)]
+    if len(cats) != 1:
+        return False
+    (sn,) = cats
+    masked = masked_loads(sn)
+    bodies = [m._body for m in members if isinstance(m, SchedulerNode)]
+    if (
+        len(bodies) != len(members)
+        or sn.node is None
+        or any(body is None or body.indirect_vars for body in bodies)
+        or sum(body.op_counts[op] for body in bodies if body for op in COMPARISONS)
+        != 2 * masked
+    ):
+        return False
+    origins = [
+        origin
+        for origin in sn.node.get_origins()
+        if origin.target is torch.ops.aten.cat.default
+    ]
+    if len(origins) != 1:
+        return False
+    cat = origins[0]
+    parts = cast("list[torch.fx.Node]", cat.args[0])
+    # A post-grad pass may pass dim as a keyword (normalization_aten_pass).
+    dim = cast("int", cat.args[1] if len(cat.args) > 1 else cat.kwargs.get("dim", 0))
+    # A symbolic size (a SymInt, which does not hash) is no length: a dynamic
+    # cat fails "TypeError: unhashable type: non-nested SymInt" without this,
+    # rather than "Unsupported: dynamic_shape".
+    sizes = OrderedSet(
+        size if isinstance(size := part.meta["val"].shape[dim], int) else None
+        for part in parts
+    )
+    return (
+        masked == len(parts)
+        and 2 <= len(parts) <= RDIM_SEGMENTS_MAX
+        and len(sizes) == 1
+        and isinstance(size := next(iter(sizes)), int)
+        and size >= RDIM_SEGMENT_MIN
+    )
+
+
+def looped_split_first_kernel(node: BaseSchedulerNode) -> bool:
+    """Whether `node` holds the first kernel of a split reduction (Inductor's
+    _split_size) whose chunks are longer than UNROLLED_RDIM_MAX values. Such
+    a kernel keeps Triton's rule (HelionChoices.should_use_persistent_reduction()),
+    under which it loops over chunks that long whatever its reduction hint.
+    The rule loops over shorter chunks too for a hint other than INNER (past
+    64 values): those first kernels are not held here."""
+    return any(
+        isinstance(sn, SchedulerNode)
+        and isinstance(sn.node, ComputedBuffer)
+        and sn.node._split_size is not None
+        and V.graph.sizevars.statically_known_gt(
+            sympy_product(sn.node.get_reduction_size()), UNROLLED_RDIM_MAX
+        )
+        for sn in node.get_nodes()
+    )
+
+
+def reads_long_runs(node: BaseSchedulerNode) -> bool:
+    """Whether `node` holds reductions whose kernel reads their runs as a
+    tile, runs of more than UNROLLED_RDIM_MAX values that it reads in a loop
+    or in a block Helion rolls, as a looped split's first kernel reads its
+    chunks: HelionKernel.rdim_runs(), asked of the kernel of the nodes of
+    `node` (a kernel with an argmax reads the flat rdim). Not a Welford's,
+    whose runs HelionKernel.rdim_runs() takes only to unroll them in a
+    persistent kernel without masked parts, which loops over no run."""
+    if not node.is_reduction() or isinstance(node, FusedMixOrderReductions):
+        return False
+    if any(
+        isinstance(sn, SchedulerNode)
+        and cast("ComputedBuffer", sn.node).get_reduction_type() == "welford_reduce"
+        for sn in node.get_nodes()
+    ):
+        return False
+    # masked_into_looped_split() asks on a CUDA device with cuda_backend
+    # "helion": HelionScheduling, a SIMD backend, whose group is the node's
+    # numel and reduction numel.
+    scheduling = cast(
+        "SIMDScheduling", V.graph.scheduler.get_backend(node.get_device())
+    )
+    numel, rnumel = cast("tuple[sympy.Expr, sympy.Expr]", node.group[1])
+    node_schedule = scheduling.generate_node_schedule(node.get_nodes(), numel, rnumel)
+    features = SIMDKernelFeatures(node_schedule, numel, rnumel)
+    runs = HelionKernel.rdim_runs(features)
+    return runs is not None and runs[1] > UNROLLED_RDIM_MAX
+
+
+def reduction_beside_parts_kept_whole(
+    node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> bool:
+    """Whether fusing node1 and node2 puts another reduction into the kernel of
+    a BatchNorm over a cat of channels that HelionChoices.parts_stay_persistent()
+    kept as one kernel (kept_whole()). The lowering gave up the layout split for
+    one persistent block, which HelionScheduling.rolls_factory_rdim() holds only
+    while the kernel's sums add 16-bit values (HelionKernel.rdim_sums_exact).
+    With the sum of squares of the same cat beside it,
+
+        x = torch.cat([a, b], 1)  # bf16 [4, 64 + 32, 56, 56]
+        return F.batch_norm(x, m, v, w, b, True), x.float().square().sum((0, 2, 3))
+
+    the one kernel would add float32 squares too and loop over every part
+    behind its mask (for tile_r in hl.tile(12544): ...), the form that took
+    25.4 us where the block took 4.27; the sum takes a kernel of its own."""
+
+    def marked(node: BaseSchedulerNode) -> bool:
+        return any(
+            isinstance(snode, SchedulerNode) and kept_whole(snode)
+            for snode in node.get_nodes()
+        )
+
+    def other_reduction(node: BaseSchedulerNode) -> bool:
+        return any(
+            snode.is_reduction()
+            and not (isinstance(snode, SchedulerNode) and kept_whole(snode))
+            for snode in node.get_nodes()
+        )
+
+    return (marked(node1) and other_reduction(node2)) or (
+        marked(node2) and other_reduction(node1)
+    )
+
+
+def masked_into_looped_split(
+    node1: BaseSchedulerNode, node2: BaseSchedulerNode
+) -> bool:
+    """Whether fusing node1 and node2 puts the cat of equal parts a pointwise
+    node computes under masks (segments_masked_parts()) into a reduction
+    kernel that loops over chunks or runs of more than UNROLLED_RDIM_MAX
+    values, a split's first kernel (looped_split_first_kernel()) or a
+    reduction over runs (reads_long_runs()). The pointwise kernel emits a
+    cat's equal parts as segments of their axis, whose loads carry no mask
+    and serve every part (HelionScheduling.with_pointwise_segments()); the loop
+    evaluates each part's masked loads per element, and each part's own:
+    sum_9680481803dd's GLU backward, the cat of two [4, 64, 95696] halves
+    computed from three inputs and its sum over N and W, took 100.9 us in one
+    kernel over 512 runs of 95696, against 40.3 us for the cat's kernel and
+    11.0 us for the split's first kernel reading its output (GB300). A
+    persistent first kernel, of chunks of up to UNROLLED_RDIM_MAX, emits the
+    parts as segments too: sum_456bcf55ec29's cat of two [4, 1024, 372]
+    halves stays in its split's first kernel. A reduction over runs reads
+    them the same way: the GLU backward of sum_39ea00f83135, the cat of two
+    [4, 256, 5802] halves and its sum over N and W, took 29.1 us with the cat
+    in the kernel that reads the 4 runs of 5802 of each channel as a tile,
+    where the layout split's first kernel had taken 24.06 us with it. A
+    pad's source, or a cat of unequal parts, keeps its masked loads in a
+    kernel of its own as well, and fuses: the loop then saves the pass that
+    reads its output back. (A looped kernel's segment loops,
+    HelionKernel.pointwise_segments(), take no rdim that an index divides or
+    that the kernel reads as runs, as the chunks and runs above are; the
+    veto does not ask for them.)"""
+    # HelionChoices handles every compile once helion.inductor is imported:
+    # stock Inductor keeps its fusion.
+    device = node1.get_device()
+    if not (
+        device is not None
+        and device.type == "cuda"
+        and inductor_config.cuda_backend == "helion"
+    ):
+        return False
+    return any(
+        segments_masked_parts(pointwise)
+        and (looped_split_first_kernel(reduction) or reads_long_runs(reduction))
+        for pointwise, reduction in ((node1, node2), (node2, node1))
+    )
+
+
+# The aten reductions of a post-grad graph (reads_reduction()).
+REDUCTIONS_OF_GRAPH = OrderedSet(
+    [
+        *RUN_REDUCTIONS,
+        torch.ops.aten.var,
+        torch.ops.aten.var_mean,
+        torch.ops.aten.std,
+        torch.ops.aten.std_mean,
+        torch.ops.aten.max,
+        torch.ops.aten.min,
+        torch.ops.aten.argmax,
+        torch.ops.aten.argmin,
+        torch.ops.aten.logsumexp,
+        torch.ops.prims.var,
+    ]
+)
+# The FX nodes reads_reduction() looks through before it gives up (and
+# answers yes).
+READS_REDUCTION_NODES = 64
+
+
+def reads_reduction(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` computes on the result of a reduction: one
+    among the nodes its inputs are computed from, followed through up to
+    READS_REDUCTION_NODES nodes (a graph that has more counts as one that
+    does)."""
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    stack = list(node.all_input_nodes)
+    while stack:
+        current = stack.pop()
+        if current in seen or current.op != "call_function":
+            continue
+        if len(seen) >= READS_REDUCTION_NODES:
+            # Past the cap, as 80 ops (x * 1.0001 + 0.5, 40 times) before
+            # x.sum((0, 2)) of [4, 1024, 512]: counted as reading one, the
+            # sum takes the layout split's two kernels, where the walk to its
+            # end would find none and read the runs as a tile in one kernel.
+            return True
+        seen.add(current)
+        target = current.target
+        if (
+            isinstance(target, torch._ops.OpOverload)
+            and target.overloadpacket in REDUCTIONS_OF_GRAPH
+        ):
+            return True
+        stack.extend(current.all_input_nodes)
+    return False
+
+
+# The FX users normalized_by() follows from a reduction before it gives up
+# (and answers no): the normalization reads the statistics a few nodes after
+# them (getitem, a broadcast, rsqrt(var + eps)).
+NORMALIZED_BY_NODES = 16
+# The most nodes normalize_region() takes in. One BatchNorm backward's
+# region (its two sums, a ReLU mask, the mean's subtraction, the scales and
+# dx) holds about 30; a whole-model graph adds what g is computed from (a
+# ResNet's residual stream, about 3 nodes a block above it) and, where the
+# input gradients of several BatchNorms are added (a pre-activation ResNet's
+# identity adds), their backwards as well.
+REGION_NODES = 4096
+# The FX node meta key under which normalize_region() keeps a sum's region,
+# which each sum of the region shares.
+NORMALIZE_REGION = "helion_normalize_region"
+
+
+# The dtype conversions input_sources() looks through: a bf16 BatchNorm's
+# var_mean reads x converted to float32, and its normalization reads x itself,
+# sub(arg0_1, getitem_1), whose promotion converts it.
+CONVERSIONS = OrderedSet(
+    [torch.ops.prims.convert_element_type.default, torch.ops.aten._to_copy.default]
+)
+
+
+def input_sources(node: torch.fx.Node) -> list[torch.fx.Node]:
+    """FX node `node`'s input, then the value each conversion converts."""
+    sources = node.all_input_nodes[:1]
+    while sources and sources[-1].target in CONVERSIONS and sources[-1].all_input_nodes:
+        sources.append(sources[-1].all_input_nodes[0])
+    return sources
+
+
+def normalized_by(node: torch.fx.Node) -> bool:
+    """Whether the input of FX node `node`, a var_mean, is read again by a
+    node that reads `node`'s outputs too, among the first NORMALIZED_BY_NODES
+    nodes computed from them: the normalization of a BatchNorm or LayerNorm,
+    (x - mean) * rsqrt(var + eps), which reads the rdim again after its
+    statistics and makes their kernel persistent under the CuTe backend
+    (PERSISTENT_WELFORD_RDIM, rereads_rdim()). The input counts before its
+    dtype conversions as well (input_sources()). The graph's output, which
+    may return the input beside its statistics, computes nothing from them."""
+    sources = input_sources(node)
+    computed: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue = list(node.users)
+    while queue and len(computed) < NORMALIZED_BY_NODES:
+        current = queue.pop(0)
+        if current in computed or current.op == "output":
+            continue
+        computed.add(current)
+        queue.extend(current.users)
+    return any(
+        user is not node and user in computed
+        for source in sources
+        for user in source.users
+    )
+
+
+def gradient_sum_of_normalize(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` is a sum over dims that its result normalizes
+    again: a node of the input's size, among the first NORMALIZED_BY_NODES
+    computed from the sum (breadth first, the graph's output left out),
+    combines it with a value computed within a few pointwise steps
+    (operand_sweep()) from a value of that size the sum adds up, as the
+    input gradient of a BatchNorm or LayerNorm in training does with its two
+    sums, sum(g) and sum(g * (x - mean)):
+
+        dx = (g - sum(g) / n - (x - mean) * sum(g * (x - mean)) * rstd**2 / n) * w * rstd
+
+    Its one kernel reads g and x again after the sums, as a BatchNorm's
+    normalize reads x again after its statistics (normalized_by())."""
+    numels = sum_numels(node) if is_sum(node) else None
+    if numels is None:
+        return False
+    numel = numels[0]
+    operands = operand_sweep(node.all_input_nodes[0], OrderedSet())
+    full_operands = OrderedSet(n for n in operands if full_size(n, numel))
+    computed: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue = list(node.users)
+    while queue and len(computed) < NORMALIZED_BY_NODES:
+        current = queue.pop(0)
+        if current in computed or current.op == "output":
+            continue
+        computed.add(current)
+        queue.extend(current.users)
+    for current in computed:
+        if not full_size(current, numel):
+            continue
+        others = [n for n in current.all_input_nodes if n not in computed]
+        if any(operand_sweep(other, computed) & full_operands for other in others):
+            return True
+    return False
+
+
+def full_size(node: torch.fx.Node, numel: int) -> bool:
+    """Whether FX node `node` is a tensor of `numel` elements, its size
+    static (a symbolic one would take a guard to compare)."""
+    value = node.meta.get("val")
+    return (
+        isinstance(value, torch.Tensor)
+        and isinstance(value.numel(), int)
+        and value.numel() == numel
+    )
+
+
+def gradient_sums_stay_whole(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` is a sum of a BatchNorm's input gradient that
+    keeps its one kernel on 16-bit values: its region (normalize_region())
+    reads 16-bit values (sums_16bit_reads()), and one of the region's sums
+    of as many values into as many outputs as `node` is a gradient sum of a
+    normalize (gradient_sum_of_normalize()). Every such sum of the region,
+    the region being the same from each of its sums, answers alike: the two
+    sums of a backward keep one kernel or take the layout split together."""
+    key = sum_numels(node) if is_sum(node) else None
+    if key is None:
+        return False
+    region = normalize_region(node)
+    if region is None or not sums_16bit_reads(node, region):
+        return False
+    if key not in region.normalizes:
+        region.normalizes[key] = any(
+            gradient_sum_of_normalize(other)
+            for other in region.nodes
+            if is_sum(other) and sum_numels(other) == key
+        )
+    return region.normalizes[key]
+
+
+def is_sum(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` is an aten.sum of a tensor."""
+    return (
+        isinstance(node.target, torch._ops.OpOverload)
+        and node.target.overloadpacket is torch.ops.aten.sum
+        and bool(node.all_input_nodes)
+    )
+
+
+def sum_numels(node: torch.fx.Node) -> tuple[int, int] | None:
+    """The numels of FX node `node`'s input and of its result, or None
+    unless both are static."""
+    value, result = node.all_input_nodes[0].meta.get("val"), node.meta.get("val")
+    if isinstance(value, torch.Tensor) and isinstance(result, torch.Tensor):
+        numels = value.numel(), result.numel()
+        if all(isinstance(numel, int) for numel in numels):
+            return numels
+    return None
+
+
+def in_region(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` can join a region (normalize_region()): a
+    pointwise op or one of NORMALIZE_VIEW_OPS, which a kernel computes from
+    what it reads, or a sum."""
+    target = node.target
+    return node.op == "call_function" and (
+        target in NORMALIZE_VIEW_OPS
+        or (
+            isinstance(target, torch._ops.OpOverload)
+            and (
+                torch.Tag.pointwise in target.tags
+                or target.overloadpacket is torch.ops.aten.sum
+            )
+        )
+    )
+
+
+@dataclasses.dataclass
+class NormalizeRegion:
+    """A region of sums (normalize_region()) and what it reads."""
+
+    nodes: OrderedSet[torch.fx.Node]
+    # Whether a cat or a pad is among the tensors it reads.
+    masked_parts: bool
+    # The dtypes of the floating tensors of static size it reads, by numel.
+    read_dtypes: dict[int, OrderedSet[torch.dtype]]
+    # gradient_sums_stay_whole()'s answers, by sum_numels().
+    normalizes: dict[tuple[int, int], bool]
+
+
+def normalize_region(node: torch.fx.Node) -> NormalizeRegion | None:
+    """The region of FX node `node`, a sum, or None past REGION_NODES nodes:
+    the nodes that can join it (in_region()) reached from `node` through
+    their operands, and through the users of the nodes computed from a sum.
+    It holds the sums, what they add up and is computed from (g and x of a
+    BatchNorm backward, and what g is computed from), and what is computed
+    from them (dx, which combines a backward's two sums); a user of g that
+    computes nothing from a sum, such as a ResNet's shortcut add, stays out.
+    Graph inputs and the outputs of other ops (a convolution's, a getitem's,
+    a cat's) are what it reads.
+
+    The region is the same from each of its sums: a path between two sums
+    runs through nodes computed from a sum only (a node computed from none
+    has no sum among its inputs), and backwards it takes a user of such a
+    node, or an operand, so each sum reaches the other. The region is kept
+    in each sum's meta (NORMALIZE_REGION), and a region past the cap is past
+    it from each of its sums."""
+    if NORMALIZE_REGION in node.meta:
+        return node.meta[NORMALIZE_REGION]
+    found: OrderedSet[torch.fx.Node] = OrderedSet()
+    computed: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue: list[tuple[torch.fx.Node, bool]] = [(node, True)]
+    complete = True
+    while queue:
+        current, from_sum = queue.pop()
+        if not in_region(current):
+            continue
+        if current not in found:
+            if len(found) == REGION_NODES:
+                complete = False
+                break
+            found.add(current)
+            queue.extend((operand, False) for operand in current.all_input_nodes)
+        if (from_sum or is_sum(current)) and current not in computed:
+            # Computed from a sum: what it computes joins the region too.
+            computed.add(current)
+            queue.extend((user, True) for user in current.users)
+    region = None
+    if complete:
+        reads = OrderedSet(
+            operand
+            for current in found
+            for operand in current.all_input_nodes
+            if operand not in found
+        )
+        read_dtypes: dict[int, OrderedSet[torch.dtype]] = {}
+        for read in reads:
+            value = read.meta.get("val")
+            if isinstance(value, torch.Tensor) and value.is_floating_point():
+                numel = value.numel()
+                # A read of symbolic size is no full-size read of a static sum.
+                if isinstance(numel, int):
+                    read_dtypes.setdefault(numel, OrderedSet()).add(value.dtype)
+        region = NormalizeRegion(
+            found,
+            any(read.target in MASKED_PART_OPS for read in reads),
+            read_dtypes,
+            {},
+        )
+    for current in found:
+        if is_sum(current):
+            current.meta[NORMALIZE_REGION] = region
+    return region
+
+
+def sums_16bit_reads(
+    node: torch.fx.Node, region: NormalizeRegion | None = None
+) -> bool:
+    """Whether the full-size tensors that `region`, FX node `node`'s
+    (normalize_region()) if None, reads are float16 or bfloat16, none of
+    them a cat or a pad: the tensors of the input size of `node`, a sum,
+    that the region reads, g and x of a BatchNorm's input gradient, the same
+    for both of its sums. Its one kernel sums them in float32 as accurately
+    as stock Inductor's kernel does; float64 values keep the layout split (a
+    float64 BatchNorm backward over [32, 512, 16, 16] had dx's "offset"
+    error at 1.96 float64 spacings as one kernel, against stock's 0.31 and
+    the split's 0.34; H100, sweep_variants.py), and float32 values keep it
+    too, where the sweep found the one kernel as accurate as the split but
+    not everywhere as stock. A cat or a pad among the reads (a BatchNorm
+    over DenseNet's cat of channels) is read behind its masks, in every
+    part, where the layout split reads each part's runs as views
+    (parts_stay_persistent())."""
+    if region is None:
+        region = normalize_region(node)
+    numels = sum_numels(node)
+    if region is None or region.masked_parts or numels is None:
+        return False
+    dtypes = region.read_dtypes.get(numels[0], OrderedSet())
+    return bool(dtypes) and all(
+        dtype in (torch.float16, torch.bfloat16) for dtype in dtypes
+    )
+
+
+def operand_sweep(
+    start: torch.fx.Node, stop: OrderedSet[torch.fx.Node]
+) -> OrderedSet[torch.fx.Node]:
+    """`start` and the values it is computed from by pointwise ops, views and
+    conversions (computed_in_kernel()), breadth first through at most
+    NORMALIZED_BY_NODES nodes, not entering `stop`: what one sweep of a
+    kernel over `start`'s elements reads or computes."""
+    found: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue = [start]
+    while queue and len(found) < NORMALIZED_BY_NODES:
+        current = queue.pop(0)
+        if current in found or current in stop:
+            continue
+        found.add(current)
+        if computed_in_kernel(current):
+            queue.extend(current.all_input_nodes)
+    return found
+
+
+# The view ops a BatchNorm's normalize reads its statistics through (the
+# [1, C, 1, 1] statistics squeezed for the running statistics and unsqueezed
+# for the normalize), which rdim_operand_bytes() walks past as it does past
+# pointwise ops.
+NORMALIZE_VIEW_OPS = OrderedSet(
+    [
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.expand.default,
+    ]
+)
+# The most nodes rdim_operand_bytes() walks from a var_mean's outputs, and the
+# most reads_back_to() reads back from each operand to see whether the operand
+# comes from those outputs through another kernel.
+RDIM_OPERAND_NODES = 4 * NORMALIZED_BY_NODES
+
+
+def computed_in_kernel(node: torch.fx.Node) -> bool:
+    """Whether a kernel computes FX node `node` from what it reads, rather
+    than reading it as some kernel stored it: a pointwise op, a getitem or
+    one of NORMALIZE_VIEW_OPS, against a graph input or the output of a
+    convolution, a matmul, a reduction or a copy_."""
+    target = node.target
+    return node.op == "call_function" and (
+        target is operator.getitem
+        or target in NORMALIZE_VIEW_OPS
+        or (
+            isinstance(target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in target.tags
+        )
+    )
+
+
+def reads_back_to(
+    operand: torch.fx.Node, node: torch.fx.Node, ends: OrderedSet[torch.fx.Node]
+) -> bool:
+    """Whether FX node `operand` is computed from a node of `ends`, nodes
+    computed from FX node `node`: a breadth-first walk of its inputs that
+    leaves out the nodes before `node` in the graph, which nothing computed
+    from `node` can precede (a graph input, a block's residual computed
+    before its BatchNorm). Past RDIM_OPERAND_NODES nodes after `node` it
+    answers yes, so rdim_operand_bytes() counts no operand it could not
+    clear."""
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue = [operand]
+    while queue:
+        current = queue.pop(0)
+        if current in ends:
+            return True
+        if current in seen or current < node:
+            continue
+        if len(seen) == RDIM_OPERAND_NODES:
+            return True
+        seen.add(current)
+        queue.extend(current.all_input_nodes)
+    return False
+
+
+def rdim_operand_bytes(node: torch.fx.Node) -> int:
+    """The bytes of an element of each tensor that the one kernel of FX node
+    `node`, a var_mean whose statistics normalize its input, reads along its
+    rdim: the input as stored (input_sources()) and every other operand of
+    the input's size that the pointwise ops and views computed from the
+    statistics read (getitem, the normalize, a ResNet block's residual added
+    after it, the ReLU), each tensor once. These are the buffers whose
+    packets one trip over the flat rdim keeps (one_trip_runs()). The walk
+    stays in that kernel: it stops at a node with an operand computed from
+    the kernel's values through another kernel (reads_back_to(): the next
+    block's residual add, whose other operand a convolution and its
+    BatchNorm compute from this block's output, or a squeeze-and-excitation
+    product, whose scale a mean over the output computes), after
+    RDIM_OPERAND_NODES nodes, and at every node a kernel does not compute
+    from what it reads (computed_in_kernel(): a copy_ into a running
+    statistic, a convolution)."""
+    source = input_sources(node)[-1]
+    value = source.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return 0
+    computed: OrderedSet[torch.fx.Node] = OrderedSet([node])
+    operands: OrderedSet[torch.fx.Node] = OrderedSet([source])
+    queue = list(node.users)
+    while queue and len(computed) < RDIM_OPERAND_NODES:
+        current = queue.pop(0)
+        if current in computed or not computed_in_kernel(current):
+            continue
+        others = [
+            operand for operand in current.all_input_nodes if operand not in computed
+        ]
+        if any(reads_back_to(operand, node, computed) for operand in others):
+            continue
+        computed.add(current)
+        queue.extend(current.users)
+        for operand in others:
+            other = operand.meta.get("val")
+            if not isinstance(other, torch.Tensor) or other.numel() != value.numel():
+                continue
+            # A conversion of a stored tensor (a graph input, a convolution's
+            # output) reads that tensor in its own dtype; a conversion of a
+            # value a kernel computes (another BatchNorm's output, added as a
+            # downsampling block's residual) counts in the converted dtype.
+            if operand.target in CONVERSIONS and operand.all_input_nodes:
+                stored = input_sources(operand)[-1]
+                if not computed_in_kernel(stored):
+                    operand = stored
+            operands.add(operand)
+    return sum(
+        cast("torch.Tensor", operand.meta["val"]).dtype.itemsize
+        for operand in operands
+        if isinstance(operand.meta.get("val"), torch.Tensor)
+    )
+
+
+def fills_the_sms(
+    node: torch.fx.Node,
+    runs: int,
+    reduction_numel: int,
+    numel: int,
+    device: torch.device,
+    one_trip: bool = True,
+) -> bool:
+    """Whether the one kernel of FX node `node`, a var_mean (or, without
+    `one_trip`, a BatchNorm backward's sum, gradient_sum_of_normalize()) over
+    `numel` channels of `runs` runs and `reduction_numel` values whose
+    statistics normalize its input, keeps the SMs of `device` busy. Its persistent
+    kernel (an rdim of up to PERSISTENT_WELFORD_RDIM) puts each channel on
+    one CTA and unrolls up to UNROLL_RUNS_MAX runs into one block; where one
+    trip over the rdim cannot hold its packets either (next_power_of_2(
+    reduction_numel) times rdim_operand_bytes() past ONE_TRIP_PACKET_BYTES,
+    one_trip_runs()), that block holds the whole channel in registers and its
+    CTA runs alone on its SM, so the channels need to be at least
+    PERSISTENT_CHANNELS_PER_SM per SM. A loop over the rdim (also with
+    config.triton.persistent_reductions off), more runs read flat, or a
+    channel one trip holds keep the SMs busy as they are. The two sums of a
+    BatchNorm backward read different operands (g, and g and x), which would
+    weigh one trip differently for each: without `one_trip` the channel count
+    alone decides, the same for both, so their kernel stays one."""
+    if (
+        runs > UNROLL_RUNS_MAX
+        or reduction_numel > PERSISTENT_WELFORD_RDIM
+        or not inductor_config.triton.persistent_reductions
+    ):
+        return True
+    if (
+        one_trip
+        and next_power_of_2(reduction_numel) * rdim_operand_bytes(node)
+        <= ONE_TRIP_PACKET_BYTES
+    ):
+        return True
+    sms = DeviceProperties.create(device).multi_processor_count
+    return numel >= PERSISTENT_CHANNELS_PER_SM * sms
+
+
+# The ops whose output is masked parts (ops.masked()): a cat's, a pad's.
+MASKED_PART_OPS = OrderedSet(
+    [torch.ops.aten.cat.default, torch.ops.aten.constant_pad_nd.default]
+)
+
+
+def reads_masked_parts(node: torch.fx.Node) -> bool:
+    """Whether the input of FX node `node`, before its dtype conversions
+    (input_sources()), is a cat or a pad: a BatchNorm over a cat of channels,
+    whose kernel reads masked parts, which HelionKernel.rdim_runs() does not
+    unroll (masked_parts())."""
+    sources = input_sources(node)
+    return bool(sources) and sources[-1].target in MASKED_PART_OPS
+
+
+def cat_of_kept_dim(node: torch.fx.Node) -> bool:
+    """Whether the input of FX node `node`, a var_mean, before its dtype
+    conversions (input_sources()), is a cat along a dim the var_mean keeps:
+    a BatchNorm over a cat of channels (DenseNet's), whose masked parts cut
+    its kernel's pointwise axis, where a cat along a reduced dim would cut
+    the rdim."""
+    sources = input_sources(node)
+    if not sources or sources[-1].target is not torch.ops.aten.cat.default:
+        return False
+    cat = sources[-1]
+    value = cat.meta.get("val")
+    dims = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    if not isinstance(value, torch.Tensor) or not isinstance(dims, (list, tuple)):
+        return False
+    rank = value.dim()
+    cat_dim = cat.args[1] if len(cat.args) > 1 else cat.kwargs.get("dim", 0)
+    reduced = [dim for dim in dims if isinstance(dim, int)]
+    if not isinstance(cat_dim, int) or len(reduced) != len(dims):
+        return False
+    return cat_dim % rank not in {dim % rank for dim in reduced}
+
+
+def late_rdim_reads(node: torch.fx.Node) -> int:
+    """How many tensors of the size of FX node `node`'s input, a var_mean's,
+    the first NORMALIZED_BY_NODES nodes of that size computed from its
+    statistics read beside them and that input: the residual a BatchNorm's
+    output adds, relu(batch_norm(x)) + r, which its one kernel would read
+    along the rdim only after its reductions (HelionScheduling.late_reads()).
+    The statistics' own nodes, their running copies and the per-channel
+    weight and bias, are smaller; they are walked through but not counted
+    (a BatchNorm in training reaches r's add 20 nodes after its var_mean,
+    the 7th of its input's size)."""
+    sources = input_sources(node)
+    value = sources[0].meta.get("val") if sources else None
+    if not isinstance(value, torch.Tensor):
+        return 0
+    numel = value.numel()
+
+    def full(current: torch.fx.Node) -> bool:
+        other = current.meta.get("val")
+        return isinstance(other, torch.Tensor) and other.numel() == numel
+
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    computed: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue = list(node.users)
+    while (
+        queue
+        and len(computed) < NORMALIZED_BY_NODES
+        and len(seen) < 4 * NORMALIZED_BY_NODES
+    ):
+        current = queue.pop(0)
+        if current in seen or current.op == "output":
+            continue
+        seen.add(current)
+        if full(current):
+            computed.add(current)
+        queue.extend(current.users)
+    reads: OrderedSet[torch.fx.Node] = OrderedSet(
+        arg
+        for current in computed
+        for arg in current.all_input_nodes
+        if arg is not node and arg not in seen and arg not in sources and full(arg)
+    )
+    return len(reads)
+
+
+def batch_norm_over_parts(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` is a BatchNorm's var_mean in training (its
+    statistics normalize its input, normalized_by()) over a cat along a dim
+    it keeps (cat_of_kept_dim()): DenseNet's BatchNorm over a cat of
+    channels."""
+    return (
+        isinstance(node.target, torch._ops.OpOverload)
+        and node.target.overloadpacket in WELFORD_RUN_REDUCTIONS
+        and normalized_by(node)
+        and cat_of_kept_dim(node)
+    )
+
+
+def batch_norm_in_training(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` is a BatchNorm's var_mean in training: a
+    var_mean whose statistics normalize its input (normalized_by()), not over
+    a cat or a pad (reads_masked_parts()). HelionChoices.reads_runs() and
+    HelionChoices.batch_norm_stays_whole() keep such a reduction's one kernel
+    where the layout split would pay."""
+    return (
+        isinstance(node.target, torch._ops.OpOverload)
+        and node.target.overloadpacket in WELFORD_RUN_REDUCTIONS
+        and normalized_by(node)
+        and not reads_masked_parts(node)
+    )
+
+
 class HelionChoices(InductorChoices):
     """Inductor's heuristics, with the changes the methods below make for
     cuda_backend "helion". The first: the matmuls a Helion kernel emits are
@@ -300,6 +1647,10 @@ class HelionChoices(InductorChoices):
             config.native_matmul
             and python_wrapper()
             and not numerics_modes()
+            # Under emulate_precision_casts the product is cuBLAS's (eager's
+            # own mm), as with stock Inductor, whose native matmul is off:
+            # a dot would sum K in another order.
+            and not inductor_config.emulate_precision_casts
             and mat1.get_dtype() in MATMUL_DTYPES
             and static_layout(mat1)
             and static_layout(mat2)
@@ -495,16 +1846,23 @@ class HelionChoices(InductorChoices):
         test_split_reduction_loops); a chunk past UNROLLED_RDIM_MAX that no
         input's full rdim names loops anyway
         (HelionScheduling.create_kernel_choices()). With the CuTe backend, an
-        online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM is one block all
-        the same in a kernel that reads
-        each rdim again after it (rereads_softmax_rdim()), which the autotuner can
-        keep in registers across those passes; a kernel that only reduces the
-        rdim, as cross-entropy's, keeps the loop, which reads it once. Other
+        online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM, and a Welford rdim
+        of up to PERSISTENT_WELFORD_RDIM, is one block all the same in a kernel
+        that reads each rdim again after it (rereads_rdim()), which the
+        autotuner can keep in registers across those passes; a kernel that only
+        reduces the rdim, as cross-entropy's, keeps the loop, which reads it
+        once. With the Metal backend, a kernel of sums, maxes and the like over
+        an rdim one threadgroup reads in one pass is one block where it reads
+        the rdim again after the reduction (rereads_one_pass_rdim()). Other
         devices and backends keep Triton's rule, and
         config.triton.persistent_reductions off still asks for loops. The kernel
-        keeps an rdim it cannot write as one block in a loop, whatever this says
-        (names_rdim()), and so does an rdim past UNROLLED_RDIM_MAX that no
-        input's full rdim names (HelionScheduling.create_kernel_choices())."""
+        keeps an rdim it cannot write as one block in a loop, whatever this says:
+        a short rdim (factory_names_rdim()) of a tile's runs or a
+        welford_reduce (HelionKernel.should_use_persistent_reduction()), or one that
+        no input's full rdim names, and so does an rdim past UNROLLED_RDIM_MAX
+        that no input's full rdim names (HelionScheduling.create_kernel_choices()),
+        unless Helion can roll its factory dim
+        (HelionScheduling.rolls_factory_rdim())."""
         if dot_keeps_k_loop(features):
             return False
         devices = {
@@ -519,14 +1877,15 @@ class HelionChoices(InductorChoices):
             and not cooperative_reduction
         ):
             looped = LOOPED_REDUCTIONS
-            if (
-                config.backend == "cute"
-                and V.graph.sizevars.statically_known_leq(
-                    features.reduction_numel, PERSISTENT_SOFTMAX_RDIM
-                )
-                and rereads_softmax_rdim(features)
-            ):
-                looped = looped - OrderedSet(["online_softmax_reduce"])
+            if config.backend == "cute":
+                for reduction_type, longest in (
+                    ("online_softmax_reduce", PERSISTENT_SOFTMAX_RDIM),
+                    ("welford_reduce", PERSISTENT_WELFORD_RDIM),
+                ):
+                    if V.graph.sizevars.statically_known_leq(
+                        features.reduction_numel, longest
+                    ) and rereads_rdim(features, reduction_type):
+                        looped = looped - OrderedSet([reduction_type])
             if not any(
                 isinstance(node.node, ComputedBuffer)
                 and (
@@ -536,6 +1895,15 @@ class HelionChoices(InductorChoices):
                 for node in features.scheduler_nodes()
             ):
                 return True
+        if (
+            devices == {"mps"}
+            and config.backend == "metal"
+            and inductor_config.cuda_backend == "helion"
+            and inductor_config.triton.persistent_reductions
+            and not cooperative_reduction
+            and rereads_one_pass_rdim(features)
+        ):
+            return True
         return InductorChoices.should_use_persistent_reduction(
             features, cooperative_reduction
         ) or dot_reads_k_whole(features)
@@ -544,23 +1912,56 @@ class HelionChoices(InductorChoices):
     def mix_order_reductions(
         node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        """Whether, with cuda_backend "helion", node1 and node2 reduce one
-        [x, r] array along both dims, over r at each x and over x at each r,
-        which HelionScheduling fuses into one kernel that reads the array once
+        """Whether, with cuda_backend "helion" before PyTorch 2.17,
+        helion.inductor fuses node1 and node2 itself: they reduce one [x, r]
+        array along both dims, over r at each x and over x at each r, which
+        HelionScheduling fuses into one kernel that reads the array once
         (codegen_mix_order_reduction()). RMSNorm's backward reads grad and x
         in its reduction over r, sum(grad * w * x, -1), and in its weight's
         gradient, sum(grad * x * rstd, 0), over x: unfused, the second reads
         them again. Inductor's check (MixOrderReduction.can_fuse()), which
-        it applies to its Triton kernels only: sibling reductions that read a
-        common buffer in full, one over a contiguous r of up to 16384, the
+        before PyTorch 2.17 it applies to its Triton kernels only: sibling
+        reductions that read a common buffer in full, one over a contiguous
+        r of up to 16384, the
         other a sum or product in a float dtype, over enough data that the
         second read would not come from L2 (5 * 2**20 elements, with an x of
         4096 or more), with config.triton.mix_order_reduction on. Helion's
-        conditions: an rdim Helion reads as one block (names_rdim()) and a
-        split of x that divides it (mix_order_split()). Neither node may
-        already be in a mix-order kernel."""
+        conditions (takes_mix_order_pair()): an rdim a factory names
+        (factory_names_rdim()) and a split of x that divides it
+        (mix_order_split()). Neither node may already be in a mix-order
+        kernel, nor may the node that is not contiguous
+        (FusedMixOrderReductions' node2) hold a producer of its reductions
+        (holds_reduction_prologue()). helion.inductor takes such a pair in
+        can_fuse(), can_fuse_horizontal(), score_fusion() and HelionScheduling's
+        can_fuse_horizontal() and fuse(). From PyTorch 2.17 on, Inductor's
+        own fusion hooks take it, as they take Triton's (SIMDScheduling's
+        can_fuse(), InductorChoices' can_fuse_horizontal() and score_fusion(),
+        Scheduler.score_fusion_memory(), BaseScheduling.fuse()): its check
+        reads a feature that HelionScheduling declares and ends by asking the
+        scheduling for Helion's conditions (can_fuse_mix_order()), and this is
+        False."""
+        if MIX_ORDER_REDUCTION is not None:
+            return False
+        if not HelionChoices.mix_order_candidates(node1, node2):
+            return False
+        # Inductor's check before that, whose gate on the Triton backend
+        # (_is_gpu_triton_backend()) is all that keeps it from Helion's
+        # kernels.
+        with inductor_config.patch(cuda_backend="triton"):
+            if not MixOrderReduction.can_fuse(node1, node2):
+                return False
+        return HelionChoices.takes_mix_order_pair(node1, node2)
+
+    @staticmethod
+    def mix_order_candidates(
+        node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Whether node1 and node2 are reductions of Helion's CUDA backend,
+        neither already in a mix-order kernel: what mix_order_reductions()
+        asks before Inductor's check, and from PyTorch 2.17 on what
+        can_fuse_mix_order() asks at the end of it."""
         device = node1.get_device()
-        if not (
+        return (
             node1.is_reduction()
             and node2.is_reduction()
             and device is not None
@@ -571,20 +1972,25 @@ class HelionChoices(InductorChoices):
                 for node in (node1, node2)
                 for n in node.get_nodes()
             )
-        ):
-            return False
-        # Inductor's check, whose gate on the Triton backend
-        # (_is_gpu_triton_backend()) is all that keeps it from Helion's
-        # kernels.
-        with inductor_config.patch(cuda_backend="triton"):
-            if not MixOrderReduction.can_fuse(node1, node2):
-                return False
+        )
+
+    @staticmethod
+    def takes_mix_order_pair(
+        node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Helion's conditions on a pair of candidates
+        (mix_order_candidates()) that passes Inductor's check, as
+        mix_order_reductions() lists them."""
+        device = node1.get_device()
+        assert device is not None
         contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
+        if holds_reduction_prologue(node2 if contiguous is node1 else node1):
+            return False
         xnumel, rnumel = MixOrderReduction.get_numel_rnumel(contiguous)
         return (
             isinstance(xnumel, sympy.Integer)
             and isinstance(rnumel, sympy.Integer)
-            and names_rdim(rnumel)
+            and factory_names_rdim(int(rnumel))
             and mix_order_split(int(xnumel), device) is not None
         )
 
@@ -596,13 +2002,27 @@ class HelionChoices(InductorChoices):
         shared_data_score: int,
     ) -> bool:
         """InductorChoices.can_fuse(), which declines nodes that share no data
-        by its count: a mix-order pair (mix_order_reductions()) reads a common
-        buffer along different dims, which the count misses. It counts for the
-        pair the elements of its array, as Inductor counts its Triton pairs."""
+        by its count: a mix-order pair that helion.inductor fuses itself
+        (mix_order_reductions(), before PyTorch 2.17) reads a common buffer
+        along different dims, which the count misses. It counts for the pair
+        the elements of its array, as Inductor counts the pairs it fuses. A
+        pointwise node and a reduction that access a buffer in different
+        orders share no data either until the pointwise node is reindexed onto
+        the reduction's loops (reindex_onto_reduction()). A pointwise node
+        computing a cat of equal parts stays out of a reduction kernel that
+        loops over long chunks or runs (masked_into_looped_split()), and a
+        reduction stays out of a BatchNorm over a cat kept as one kernel
+        (reduction_beside_parts_kept_whole())."""
+        if masked_into_looped_split(node1, node2) or (
+            reduction_beside_parts_kept_whole(node1, node2)
+        ):
+            return False
         if HelionChoices.mix_order_reductions(node1, node2):
             shared_data_score = max(
                 shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
             )
+        elif shared_data_score == 0:
+            shared_data_score = reindex_onto_reduction(scheduler, node1, node2)
         return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
 
     @staticmethod
@@ -612,8 +2032,10 @@ class HelionChoices(InductorChoices):
         node2: BaseSchedulerNode,
         shared_data_score: int,
     ) -> bool:
-        """InductorChoices.can_fuse_horizontal(), and a mix-order pair
-        (mix_order_reductions()) whatever the data it shares."""
+        """InductorChoices.can_fuse_horizontal(), and a mix-order pair that
+        helion.inductor fuses itself (mix_order_reductions(), before PyTorch
+        2.17) whatever the data it shares, as Inductor takes the pairs it
+        fuses."""
         return HelionChoices.mix_order_reductions(
             node1, node2
         ) or InductorChoices.can_fuse_horizontal(
@@ -624,13 +2046,14 @@ class HelionChoices(InductorChoices):
     def score_fusion(
         scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> Sortable:
-        """InductorChoices.score_fusion(), which ranks a mix-order pair
-        (mix_order_reductions()) by the elements of its array, as Inductor
-        ranks its Triton pairs (MixOrderReduction.get_fusion_score()), with
-        the template and node-type scores Inductor gives them. Its
-        buffer-overlap score stays the one InductorChoices computed, where
-        Inductor's score_fusion_memory() gives such a pair 0: it only breaks
-        ties of the memory score."""
+        """InductorChoices.score_fusion(), which ranks a mix-order pair that
+        helion.inductor fuses itself (mix_order_reductions(), before PyTorch
+        2.17) by the elements of its array, as Inductor ranks the pairs it
+        fuses (MixOrderReduction.get_fusion_score()), with the template and
+        node-type scores Inductor gives them. Its buffer-overlap score stays
+        the one InductorChoices computed, where Inductor's
+        score_fusion_memory() gives such a pair 0: it only breaks ties of the
+        memory score."""
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
@@ -674,26 +2097,31 @@ class HelionChoices(InductorChoices):
         )
         if device.type != "cuda" or inductor_config.cuda_backend != "helion":
             return split
-        layout = HelionChoices.layout_split(reduction_numel_hint, numel_hint)
+        layout = HelionChoices.layout_split(reduction_numel_hint, numel_hint, split)
+        node = V.graph.current_node
         if layout is not None and (
-            split > 1 or reduction_numel_hint * numel_hint >= MIN_LAYOUT_SPLIT_VALUES
+            split > 1
+            or (
+                HelionChoices.layout_split_pays(reduction_numel_hint, numel_hint)
+                and not HelionChoices.reads_runs(
+                    layout, reduction_numel_hint, numel_hint, device
+                )
+                and not HelionChoices.batch_norm_stays_whole(
+                    layout, reduction_numel_hint, numel_hint, device, inner_reduction
+                )
+            )
         ):
-            if split <= layout:
-                return layout
-            # Fewer runs than Inductor's chunks, which it counts to fill the
-            # GPU: each run cut into k chunks, k a divisor of the run, so that
-            # the chunks number about Inductor's and each stays in one run, a
-            # tile of a view all the same. x.mean((0, 2, 3)) of an NCHW
-            # [8, 32, 256, 256], 8 runs of 65536 per channel, takes Inductor's
-            # 16 chunks as 2 per run,
-            #     for tile_z, tile_y, tile_x in hl.tile([32, 8, 2]):
-            #         for tile_r in hl.tile(32768):
-            #             tmp0 = in0[tile_z, tile_y, tile_x, tile_r]
-            # 26 us on a B200 (quick autotune), where one chunk per run,
-            # hl.tile([32, 8]) over runs of 65536, took 53 us.
-            run = reduction_numel_hint // layout
-            pieces = [d for d in sympy.divisors(run) if layout * d <= 2 * split]
-            return layout * min(pieces, key=lambda d: abs(layout * d - split))
+            # The split's first kernel reduces runs of the input, where stock
+            # Inductor reduces the whole rdim or its own chunks of it: where it
+            # is persistent, its Welford takes the loop's scaled mean where the
+            # sum of a run overflows (HelionKernel.welford()). layout_split()
+            # read the node. The mark is that kernel's shape, its numel and
+            # rdim (HelionKernel.first_kernel_of_layout_split()).
+            node.meta[SPLIT_LAYOUT] = (
+                numel_hint * layout,
+                reduction_numel_hint // layout,
+            )
+            return layout
         if split <= 1 or reduction_numel_hint % split == 0:
             return split
         divisors = [
@@ -704,7 +2132,164 @@ class HelionChoices(InductorChoices):
         return min(divisors, key=lambda d: abs(d - split), default=split)
 
     @staticmethod
-    def layout_split(reduction_numel: int, numel: int) -> int | None:
+    def layout_split_pays(reduction_numel: int, numel: int) -> bool:
+        """Whether a reduction Inductor would not split reads enough values
+        for the layout split's second kernel to pay: MIN_LAYOUT_SPLIT_VALUES
+        or more. Under the CuTe backend, whose unsplit kernel loads an NCHW
+        flat tile's lanes as packets and reduces each output in one CTA,
+        WIDE_LAYOUT_SPLIT_VALUES or more, or MIN_LAYOUT_SPLIT_VALUES or more
+        over rdims longer than MAX_UNSPLIT_RDIM; the evidence for that bound
+        (WIDE_LAYOUT_SPLIT_VALUES) is the CuTe backend's alone."""
+        values = reduction_numel * numel
+        if config.backend != "cute":
+            return values >= MIN_LAYOUT_SPLIT_VALUES
+        return values >= WIDE_LAYOUT_SPLIT_VALUES or (
+            values >= MIN_LAYOUT_SPLIT_VALUES and reduction_numel > MAX_UNSPLIT_RDIM
+        )
+
+    @staticmethod
+    def batch_norm_stays_whole(
+        runs: int,
+        reduction_numel: int,
+        numel: int,
+        device: torch.device,
+        inner_reduction: bool,
+    ) -> bool:
+        """Whether the reduction V.graph.current_node lowers, which Inductor
+        would not split and whose layout split would pay (layout_split_pays()),
+        is a BatchNorm in training that keeps its one kernel under the CuTe
+        backend: fewer than WHOLE_BATCH_NORM_VALUES values over at most
+        WHOLE_BATCH_NORM_OUTPUTS outputs (whole_batch_norm_fits()), and,
+        over a plain input (batch_norm_in_training()), where that kernel keeps
+        the SMs busy over its `runs` runs (fills_the_sms()), over a cat of
+        channels (batch_norm_over_parts()) where that kernel is persistent
+        (parts_stay_persistent()). A sum of a BatchNorm's input gradient
+        over 16-bit values (gradient_sums_stay_whole()) keeps it on the same
+        values and outputs bounds where its channels keep the SMs busy
+        (fills_the_sms() without one trip, the same for both sums)."""
+        if not HelionChoices.whole_batch_norm_fits(reduction_numel, numel):
+            return False
+        node = V.graph.current_node
+        if node is not None and batch_norm_over_parts(node):
+            whole = HelionChoices.parts_stay_persistent(
+                node, reduction_numel, inner_reduction
+            )
+            # HelionScheduling.rolls_factory_rdim() holds the rdim as the one
+            # block judged here (HelionKernel.parts_kept_whole()); a lowering
+            # that judges otherwise clears the mark.
+            node.meta[PARTS_KEPT_WHOLE] = whole
+            return whole
+        if node is None:
+            return False
+        if batch_norm_in_training(node):
+            return fills_the_sms(node, runs, reduction_numel, numel, device)
+        return gradient_sums_stay_whole(node) and fills_the_sms(
+            node, runs, reduction_numel, numel, device, one_trip=False
+        )
+
+    @staticmethod
+    def parts_stay_persistent(
+        node: torch.fx.Node, reduction_numel: int, inner_reduction: bool
+    ) -> bool:
+        """Whether the one kernel of FX node `node`, a BatchNorm over a cat of
+        channels (batch_norm_over_parts()), reads its rdim of `reduction_numel`
+        values as one persistent block, the form stock Inductor's persistent
+        kernel takes (each part loaded behind its channel range, flat over the
+        rdim): stock compiles it persistent (STOCK_PERSISTENT_RDIM), the
+        backend holds that masked rdim in one block
+        (Backend.prefers_persistent_padded_reduction()), and the cat's values
+        sum exactly within a binade in any order (binade_sums_exact(): bf16 and
+        fp16). DenseNet's BatchNorm over a cat of 64 + 32 bf16 channels of 4
+        images of 56 x 56 (rdim 12544): its layout split's three kernels ran
+        7.12 us, the one persistent kernel 3.66 us (GB300, cold full searches).
+        Past either bound the one kernel would loop over the rdim with every
+        part behind its mask, and the layout split, which reads each part's
+        runs as views, pays: 128 images of 16 x 16 (rdim 32768) keep their
+        split. A float32 cat keeps it too: the CuTe backend sums a thread's
+        lanes of the block in one chain where stock's Triton kernel sums in a
+        tree (KNOWN_GAPS.md's cute-persistent-lane-sums-chain), and the float32
+        cat of the shape above, one block, had a constant channel's output
+        1006 float32 spacings off at its searched config (stock's 245), where
+        the layout split's partial sums keep it exact."""
+        value = input_sources(node)[-1].meta.get("val")
+        stock = STOCK_PERSISTENT_RDIM["inner" if inner_reduction else "other"]
+        return (
+            isinstance(value, torch.Tensor)
+            and binade_sums_exact(value.dtype, reduction_numel)
+            and reduction_numel <= stock
+            # A tensor its output adds, read only after the reductions, would
+            # make the backend keep its default for the block, a loop over
+            # every part behind its mask (late_rdim_reads()); the layout split
+            # reads each part's runs as views.
+            and not late_rdim_reads(node)
+            and get_backend(config.backend).prefers_persistent_padded_reduction(
+                reduction_numel, masked=True
+            )
+        )
+
+    @staticmethod
+    def whole_batch_norm_fits(reduction_numel: int, numel: int) -> bool:
+        """The sizes at which a BatchNorm in training keeps its one kernel
+        under the CuTe backend (batch_norm_stays_whole()): fewer than
+        WHOLE_BATCH_NORM_VALUES values over at most WHOLE_BATCH_NORM_OUTPUTS
+        outputs."""
+        return (
+            config.backend == "cute"
+            and reduction_numel * numel < WHOLE_BATCH_NORM_VALUES
+            and numel <= WHOLE_BATCH_NORM_OUTPUTS
+        )
+
+    @staticmethod
+    def reads_runs(
+        runs: int, reduction_numel: int, numel: int, device: torch.device
+    ) -> bool:
+        """Whether the reduction V.graph.current_node lowers, over `runs` runs
+        of its input (layout_split()), is one HelionKernel reads as a tile of
+        its runs (HelionKernel.rdim_runs()): a sum, mean, prod, amax, amin or
+        any over at most REDUCTION_RUNS_MAX runs. Where Inductor would not split
+        such a reduction and the layout split would pay (layout_split_pays()),
+        it keeps its one kernel rather than take the layout split: the sum over
+        N and W of a [4, 1024, 364] bf16 tensor beside its masked copy (Demucs's
+        sum_a05c10ed018a, whose 1.5M values over rdims of 1456
+        layout_split_pays() now leaves unsplit under the CuTe backend before
+        this is asked) read the runs side by side in one kernel of 2.30 us on a
+        GB300, where the split's two kernels took 1.82 and 1.09 us and a launch.
+        Under the CuTe backend, not one whose input reads another reduction (the
+        sum of (x - x.mean(...)) ** 2, a variance): HelionKernel.rdim_runs()
+        leaves such a kernel to the flat rdim there, and the layout split, where
+        it pays, reads its runs as views. Also under the CuTe backend, a
+        var_mean over at most UNROLL_RUNS_MAX runs whose statistics normalize
+        its input (normalized_by()), a BatchNorm in training, and not over a
+        cat or a pad (reads_masked_parts()), where its kernel keeps the SMs
+        busy (fills_the_sms()): its persistent kernel reads each run as a
+        load of its own (unroll_runs()), or its flat rdim where the
+        runs are whole packets that one trip keeps (flat_packet_runs()), as
+        for an NCHW [16, 128, 28, 28] bf16 with its running statistics
+        (better-benchmark's var_mean_0c1c9fc832f4_f584d38d), which ran faster
+        than the layout split's three kernels (GB300). The layout split pays
+        for a var_mean that only reduces, whose loop over the rdim
+        HelionKernel.rdim_runs() reads flat, and for one over a cat or a pad,
+        whose runs it does not unroll (masked_parts())."""
+        # layout_split() took the node's op, an aten reduction.
+        node = cast("torch.fx.Node", V.graph.current_node)
+        target = cast("torch._ops.OpOverload", node.target)
+        if target.overloadpacket in WELFORD_RUN_REDUCTIONS:
+            return (
+                config.backend == "cute"
+                and runs <= UNROLL_RUNS_MAX
+                and reduction_numel <= PERSISTENT_WELFORD_RDIM
+                and not reads_reduction(node)
+                and batch_norm_in_training(node)
+                and fills_the_sms(node, runs, reduction_numel, numel, device)
+            )
+        return (
+            runs <= REDUCTION_RUNS_MAX
+            and target.overloadpacket in RUN_REDUCTIONS
+            and not (config.backend == "cute" and reads_reduction(node))
+        )
+
+    @staticmethod
+    def layout_split(reduction_numel: int, numel: int, split: int) -> int | None:
         """The split of the reduction V.graph.current_node lowers into chunks
         of one contiguous run of its input each (contiguous_run()), as
         Inductor asks whether to split it: sum, var_mean and the like over N,
@@ -720,13 +2305,24 @@ class HelionChoices(InductorChoices):
 
         rather than in0[3136*tile_x + 802816*(tile_r.index // 3136) + ...],
         whose division and remainder keep the loads from being vectors. The
-        split is asked of whether Inductor would split (Helion cannot reduce
-        over N and H * W apart in one kernel; reduction_split_factor() takes
-        it where Inductor would not only for MIN_LAYOUT_SPLIT_VALUES values
-        or more), but not of the second reduction, over the partials, nor of another reduction than the
-        node's own: None then, and when the run is the whole reduction (a
-        contiguous rdim), shorter than MIN_SPLIT_RUN, or the input's layout is
-        not static."""
+        split is asked of whether Inductor would split (one kernel reduces
+        over N and H * W apart only as a tile of their runs,
+        HelionKernel.rdim_runs(); reduction_split_factor() takes the split
+        where Inductor would not only where layout_split_pays(), and not
+        where the kernel reads the runs as that tile, reads_runs(), nor for a
+        BatchNorm in training that keeps its one kernel,
+        batch_norm_stays_whole()), but not of the second reduction, over the
+        partials, nor of another reduction than the node's own: None then,
+        and when the run is the whole reduction (a contiguous rdim), shorter
+        than MIN_SPLIT_RUN, or the input's layout is not static.
+
+        Where Inductor's `split` asks for more chunks than there are runs,
+        each run is cut into equal pieces (split_runs()): the first kernel
+        then has about Inductor's parallelism, and each chunk is still one
+        contiguous piece of a run, a tile of a view. The sum over N and W of
+        [4, 128, 23212], whose 4 runs per channel Inductor would split in 7,
+        is split in 8 chunks of 11606: 1024 rdims for the first kernel where
+        512 rdims of 23212 left the 152 SMs of a GB300 half idle."""
         node = V.graph.current_node
         if node is None or node.op != "call_function" or isinstance(node.target, str):
             return None
@@ -754,7 +2350,51 @@ class HelionChoices(InductorChoices):
             or not MIN_SPLIT_RUN <= run < rnumel
         ):
             return None
-        return rnumel // run
+        return HelionChoices.split_runs(rnumel // run, run, split)
+
+    @staticmethod
+    def split_runs(runs: int, run: int, split: int) -> int:
+        """The number of chunks of a layout split of `runs` contiguous runs
+        of `run` values each, where Inductor's split asks for `split` chunks:
+        the runs as they are when there are as many, else each run cut into
+        k equal pieces (k a divisor of the run that leaves MIN_SPLIT_RUN
+        values or more per piece), so that no chunk crosses a run and the
+        first kernel reads the chunks as a tile of a view. Of the counts of
+        chunks that gives:
+
+        - the nearest to `split` within a factor of 2 of it, the window
+          reduction_split_factor() also moves Inductor's split within to
+          divide an rdim: x.mean((0, 2, 3)) of an NCHW [8, 32, 256, 256],
+          8 runs of 65536 per channel, takes Inductor's 16 chunks as 2 per
+          run (26 us on a B200, quick autotune, where one chunk per run took
+          53 us); 4 runs of 23212 = 4 * 7 * 829 at a split of 64 take 56
+          chunks of 1658, not 112. The nearest can lie below `split` and,
+          before sm100, leave chunks that Inductor splits again (4 runs of
+          20000 at a split of 10 take 8 chunks of 10000, past its 8192
+          threshold for their 64 outputs), as reduction_split_factor()'s
+          pieces did before this rule;
+        - where the run's divisors skip that window, the fewest that reach
+          `split`, up to MAX_SPLIT_RUNS_OVERSHOOT times it: the sum over N
+          and W of a bf16 [4, 8, 371372] (better-benchmark's
+          sum_a200e61c94a5), 4 runs of 371372 = 4 * 227 * 409 per channel at
+          Inductor's split of 76, takes 908 chunks of 1636, two kernels with
+          no division (4.8 us for the first on a GB300). The most below the
+          window, 16 chunks of 92843, leave chunks Inductor splits again, in
+          5 of 18569 under a tail mask, read through // and % of a flat view,
+          with a third kernel (13.0 us for the first);
+        - else the most up to twice `split`: 3 runs of 3165152 = 2**5 * 98911
+          at a split of 203 take 96 chunks, not 296733 of 32 values, whose
+          partials the second kernel would read 296733 per output."""
+        if runs >= split:
+            return runs
+        counts = [runs * k for k in sympy.divisors(run) if run // k >= MIN_SPLIT_RUN]
+        near = [c for c in counts if split <= 2 * c <= 4 * split]
+        if near:
+            return min(near, key=lambda c: abs(c - split))
+        above = [c for c in counts if split <= c <= MAX_SPLIT_RUNS_OVERSHOOT * split]
+        if above:
+            return min(above)
+        return max(c for c in counts if c <= 2 * split)
 
     def uuid(self) -> None:
         # The FX graph cache key already holds what these choices read:

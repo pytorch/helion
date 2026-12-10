@@ -35,6 +35,7 @@ def _codegen() -> GenerateAST:
     codegen._statements_by_owner_node_id = {}
     codegen._codegen_results_by_owner_node_id = {}
     codegen._track_statement_owners = True
+    codegen._type_witnesses = {}
     codegen.referenced_thread_block_dims = [1, 1, 1]
     codegen.statements_stack = [[]]
     codegen.device_function = cast(

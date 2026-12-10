@@ -403,9 +403,14 @@ class _Interpreter:
             name = call_path_str(node.func)
             if name in _OPERATOR_COMPARISONS and len(node.args) == 2:
                 return self.compare(_OPERATOR_COMPARISONS[name], *node.args)
+            if name == "_cute_python_mod" and len(node.args) == 2:
+                return self.binary(
+                    ast.BinOp(left=node.args[0], op=ast.Mod(), right=node.args[1]),
+                    floored_mod=True,
+                )
         return None
 
-    def binary(self, node: ast.BinOp) -> _Value:
+    def binary(self, node: ast.BinOp, *, floored_mod: bool = False) -> _Value:
         left = self.eval(node.left)
         right = self.eval(node.right)
         if isinstance(node.op, ast.BitAnd) and not (
@@ -427,7 +432,28 @@ class _Interpreter:
                 return left.scaled(cast("int", right.const))
             return _Affine(left.const * right.const)
         if isinstance(node.op, (ast.FloorDiv, ast.Mod)):
-            if left.symbols or right.symbols:
+            if right.symbols:
+                return None
+            if left.symbols:
+                # Floored ``//`` (``floordivsi``) and ``_cute_python_mod``
+                # allow pulling exact multiples of ``d > 0`` out for any
+                # integer symbol values, whereas raw ``%`` lowers to truncating
+                # ``arith.remsi`` and must not apply when symbols can be < 0.
+                if (
+                    (isinstance(node.op, ast.FloorDiv) or floored_mod)
+                    and isinstance(right.const, int)
+                    and right.const > 0
+                    and all(c % right.const == 0 for _, c in left.symbols)
+                ):
+                    value = _floor_divide(left.const, right.const, node.op)
+                    if value is None:
+                        return None
+                    if isinstance(node.op, ast.Mod):
+                        return _Affine(value)
+                    return _Affine(
+                        value,
+                        tuple((name, c // right.const) for name, c in left.symbols),
+                    )
                 return None
             value = _floor_divide(left.const, right.const, node.op)
             return None if value is None else _Affine(value)

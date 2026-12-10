@@ -181,7 +181,9 @@ from .... import exc
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
+from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
+from ...ast_read_writes import ReadWrites
 from ..address_maps import AddressMaps
 from ..address_maps import Load
 from ..address_maps import _tighter
@@ -216,6 +218,7 @@ from .statements import _simple_statements
 from .statements import _Statement
 from .statements import _structural_markers
 from .statements import _thread_axis_reads
+from .statements import runs_once_outside_lane
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -229,6 +232,11 @@ log = logging.getLogger(LOGGER_NAME)
 
 
 _BARRIER_CALL = "cute.arch.sync_threads"
+# On a statement of a persistent lane nest that must run after a CTA barrier
+# the lane reduction's expansion leaves no place for in the nest
+# (``_defer_past_lane_reduces``): ``insert_deferred_barriers`` puts the barrier
+# before it once the nest is expanded.
+HELION_BARRIER_BEFORE_ATTR = "_helion_barrier_before"
 
 
 def is_barrier(node: ast.AST) -> bool:
@@ -655,7 +663,15 @@ def add_thread_barriers(
     with ``BackendUnsupported`` instead; a branch marked uniform across the
     CTA is no such control flow, and a pair on its two sides never meets.
     So is any pair needing a barrier in a body holding a ``_helion_*``
-    placeholder (``_compiler_markers``), which a later pass rewrites.
+    placeholder (``_compiler_markers``) whose expansion may move the body's
+    statements: every placeholder but a dropout's ``_helion_uniform_gt``,
+    replaced where it stands, and a ``_helion_lane_reduce`` that a lane loop
+    inside a device loop of the nest owns, whose split rewrites that lane
+    loop alone (``_lane_reduces_confined``).  A persistent nest's own lane
+    reductions are the one exception that moves statements: a pair the
+    split keeps in order defers its barrier past them
+    (``_defer_past_lane_reduces``), and ``insert_deferred_barriers`` places
+    it once the nest is expanded.
 
     Every loop of the nest runs its body once per iteration on every thread
     with nothing between the iterations.  The device loop whose body the
@@ -744,7 +760,10 @@ def add_thread_barriers(
     # ``_helion_lane_reduce``, a collective matmul's
     # ``_helion_pending_collective_mma``), moving its statements between the
     # passes it builds and refusing a barrier among the ones it stages: the
-    # accesses are checked as for any body, but a barrier they need rejects it.
+    # accesses are checked as for any body, but a barrier they need rejects
+    # it, unless every placeholder of the nest moves none of its statements,
+    # or the placeholders are the nest's own lane reductions and every such
+    # barrier defers past them (``_defer_past_lane_reduces``; see below).
     placeholders = _structural_markers([leaf.statement.node for leaf in leaves])
     statements = [leaf.statement for leaf in leaves]
     # The closures run over simple statements: a compound leaf (a device
@@ -1734,6 +1753,10 @@ def add_thread_barriers(
                 return True
         return False
 
+    # Whether a pair across the iterations of a device loop got a barrier:
+    # one placed between its iterations, which no deferral past a lane
+    # loop's reductions orders.
+    wrap_placed = False
     for first, second, level, tail, sequential, tensors in wraps:
         if separated(first, second, level) and (sequential or first_only(first, level)):
             continue
@@ -1757,19 +1780,383 @@ def add_thread_barriers(
             )
             position = index + 1
         placed[id(block)].append(position)
-    if placeholders:
-        if any(placed[id(block)] for block in blocks):
-            raise exc.BackendUnsupported(
-                "cute",
-                "threads sharing a tile axis race on a tensor in a body a later "
-                f"pass rewrites ({', '.join(sorted(placeholders))}), where the "
-                "barrier ordering them cannot be placed",
+        wrap_placed = True
+    # The pass expanding a placeholder rewrites the lane loop holding it.  A
+    # placeholder inside a device loop of this nest (a leaf of its own, whose
+    # lane loops were emitted and given their barriers with its body) leaves
+    # this nest's statement lists as they are, so a barrier among them stays
+    # where it is placed.  A BatchNorm in training whose one-channel tiles
+    # loop over N * H * W (the statistics loop holds the reduction's
+    # placeholder) reads its running statistics after that loop and writes
+    # them back before the normalize loop, threads sharing a channel apart:
+    #
+    #     for tile_offset_1 in range(0, 3136, _BLOCK_SIZE_1):   # holds _helion_lane_reduce
+    #         ...
+    #     tmp72 = (in1.iterator + indices_0 * in1.layout.stride[0]).load()
+    #     ...
+    #     cute.arch.sync_threads()   # placed: no thread writes in1 before all read it
+    #     (in1.iterator + indices_0 * in1.layout.stride[0]).store(cutlass.Float32(v_74))
+    #
+    # A dropout's ``_helion_uniform_gt(word, uniform, p)`` is replaced where it
+    # stands, an expression (``lower_uniform_comparisons``): it moves no
+    # statement either.
+    rewritten = set().union(
+        *(
+            _structural_markers([leaf.statement.node])
+            - (
+                {_HELION_LANE_REDUCE_MARKER}
+                if _lane_reduces_confined(leaf.statement.node)
+                else set()
             )
+            for leaf in leaves
+        )
+    )
+    rewritten = {
+        marker for marker in rewritten if not marker.startswith(_UNIFORM_GT_MARKER)
+    }
+    if rewritten:
+        if any(placed[id(block)] for block in blocks) and (
+            wrap_placed
+            or not _defer_past_lane_reduces(items, scopes, blocks, rewritten)
+        ):
+            raise _unplaced_barrier(rewritten)
         return
     for block in blocks:
         for position in sorted(placed[id(block)]):
             log.debug("thread barrier placed %s", _describe(block, position))
         block.insert(placed[id(block)])
+
+
+_UNIFORM_GT_MARKER = "_helion_uniform_gt"
+
+
+def _unplaced_barrier(markers: Iterable[str]) -> exc.BackendUnsupported:
+    """The refusal of a race the barrier ordering it cannot be placed for, in
+    a body whose ``markers`` a later pass rewrites."""
+    return exc.BackendUnsupported(
+        "cute",
+        "threads sharing a tile axis race on a tensor in a body a later pass "
+        f"rewrites ({', '.join(sorted(markers))}), where the barrier ordering "
+        "them cannot be placed",
+    )
+
+
+def insert_deferred_barriers(body: list[ast.stmt]) -> list[ast.stmt]:
+    """``body`` with a CTA barrier before each statement that holds a
+    statement ``_defer_past_lane_reduces`` marked, once the persistent nest is
+    expanded: the marked statement itself, or the guard around it (an owner
+    guard, ``if thread_idx % 32 < 1: <store>``), in a statement list every
+    thread of the CTA runs (the kernel's body, a device loop's or a
+    CTA-uniform branch's).  A barrier there orders every access of the
+    statement after every thread's earlier accesses, a marked device loop's
+    or CTA-uniform branch's included.  A guard holds marked statements with
+    no mark below them and no loop, beside register arithmetic only (an
+    owner guard holds its store alone), so the pair's first access is never
+    inside it.  Marks below a device loop or a CTA-uniform branch are
+    visited in its body, after the barrier before the statement when it is
+    marked too.  Marked statements in a row share one barrier when nothing
+    between them may touch memory: the deferral marks no statement that
+    starts a pair of its own.  A mark anywhere else (inside a lane loop,
+    under a branch a thread may skip other than in such a guard) is refused,
+    as the barrier pass would have refused it before."""
+
+    def marked(node: ast.AST) -> bool:
+        return any(
+            getattr(sub, HELION_BARRIER_BEFORE_ATTR, False) for sub in ast.walk(node)
+        )
+
+    def own(stmt: ast.stmt) -> bool:
+        return getattr(stmt, HELION_BARRIER_BEFORE_ATTR, False)
+
+    def below(stmt: ast.stmt) -> list[ast.stmt]:
+        return [
+            child
+            for child in ast.walk(stmt)
+            if isinstance(child, ast.stmt) and child is not stmt
+        ]
+
+    def held(stmt: ast.stmt) -> bool:
+        # A marked statement a guard may hold: no mark below it, no loop.
+        return (
+            own(stmt)
+            and not any(marked(child) for child in below(stmt))
+            and not any(
+                isinstance(child, (ast.For, ast.While))
+                for child in [stmt, *below(stmt)]
+            )
+        )
+
+    def holder(stmt: ast.stmt) -> bool:
+        return (
+            isinstance(stmt, ast.If)
+            and not getattr(stmt, HELION_BLOCK_UNIFORM_ATTR, False)
+            and all(isinstance(child, ast.Pass) for child in stmt.orelse)
+            and any(own(child) for child in stmt.body)
+            and all(
+                held(child) if marked(child) else _registers_only(child)
+                for child in stmt.body
+            )
+        )
+
+    def visit(stmts: list[ast.stmt]) -> list[ast.stmt]:
+        result: list[ast.stmt] = []
+        fenced = False
+        for stmt in stmts:
+            if not marked(stmt):
+                # A barrier fences what follows until a statement that may
+                # touch memory (arithmetic on registers does not).
+                fenced = is_barrier(stmt) or (fenced and _registers_only(stmt))
+                result.append(stmt)
+                continue
+            deeper = any(marked(child) for child in below(stmt))
+            if own(stmt) or holder(stmt):
+                if not fenced:
+                    result.append(statement_from_string(f"{_BARRIER_CALL}()"))
+                # The fence holds past a marked simple statement, which starts
+                # no pair of its own, and past a guard of such statements and
+                # register arithmetic; not past a marked compound statement.
+                fenced = holder(stmt) or (
+                    own(stmt)
+                    and not isinstance(stmt, (ast.For, ast.While, ast.If, ast.With))
+                )
+                if holder(stmt) or not deeper:
+                    result.append(stmt)
+                    continue
+            # Marks below the statement: a device loop's body and a
+            # CTA-uniform branch's run on every thread.
+            fenced = False
+            if isinstance(stmt, ast.For) and not getattr(
+                stmt, HELION_LANE_LOOP_VAR_ATTR, None
+            ):
+                stmt.body = visit(stmt.body)
+            elif isinstance(stmt, ast.If) and getattr(
+                stmt, HELION_BLOCK_UNIFORM_ATTR, False
+            ):
+                stmt.body = visit(stmt.body)
+                stmt.orelse = visit(stmt.orelse)
+            else:
+                raise _unplaced_barrier({_HELION_LANE_REDUCE_MARKER})
+            result.append(stmt)
+        return result
+
+    return visit(body)
+
+
+def _registers_only(stmt: ast.stmt) -> bool:
+    """Whether ``stmt`` computes on registers alone: an assignment of names,
+    constants and arithmetic, with no call but the scalar casts and
+    ``cute.math`` functions (no load, store, subscript or other call)."""
+    if not isinstance(stmt, ast.Assign):
+        return False
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Subscript):
+            return False
+        if isinstance(node, ast.Call):
+            func = ast.unparse(node.func)
+            if not (
+                func.startswith("cute.math.")
+                or (func.startswith("cutlass.") and func.count(".") == 1)
+            ):
+                return False
+    return True
+
+
+def _defer_past_lane_reduces(
+    items: list[ast.AST | LanePlacement],
+    scopes: Sequence[LaneScope],
+    blocks: list[_Block],
+    rewritten: set[str],
+) -> bool:
+    """Defer the barriers a persistent lane nest needs past its reductions.
+
+    A persistent nest's lane loop holds its own ``_helion_lane_reduce``
+    placeholders, so ``split_lane_loop_reductions`` rewrites the loop a
+    barrier would sit in (``_split_one_lane_loop``): the accumulate passes
+    before the last reduction run the backward slice of the reductions'
+    inputs (with the loop's carries and early stores); every statement it
+    keeps runs again after the reductions, the lane-invariant ones once in
+    the nest (the tail) in their order, the lane-dependent ones in a consume
+    pass after the tail (a producer the accumulate pass holds is re-run
+    there, ``_rerun_copy``).  A tail statement that must follow a consumed
+    statement (``_depends``: a register it reads, a tensor one writes and
+    the other touches) is emitted after the consume pass instead, with every
+    later tail statement that must follow it
+    (``_lane_invariant_tail_after_consume``).  A BatchNorm in training reads
+    its running statistics and writes them back in place, threads sharing a
+    channel apart:
+
+        for synthetic_lane_1 in range(49):
+            ...
+            tmp17 = in1[indices_0].load()      # every thread reads
+            tmp3 = _helion_lane_reduce(v_10, 'sum', ...)
+            ...
+            in1[indices_0].store(v_26)         # and writes back
+
+    which the expansion emits as the reductions, then the tail:
+
+        tmp3 = warp_reduction_sum(tmp3_lane_acc, ...)
+        ...
+        tmp17 = in1[indices_0].load()
+        ...
+        if thread_idx % 32 < 1:                # one writer per group
+            in1[indices_0].store(v_26)
+
+    Each pair a barrier must separate (``_Block.requests``) is deferred when
+    its second statement is lane-invariant and follows the last placeholder
+    of the lane loop, so it runs after the reductions, in the tail or after
+    the consume pass, and its first statement precedes the last placeholder
+    or is lane-invariant.  The first then runs before the second after the
+    expansion, as before it: in an accumulate pass, before the reductions;
+    in the tail, before the second (the tail keeps its order, and a first
+    emitted after the consume pass takes the second with it); or in the consume
+    pass (a lane-dependent first, or a re-run copy of it), which the second
+    follows since the pair touches one tensor and one of them writes it.
+    Any other pair (a lane-dependent first after the last placeholder, a
+    lane-dependent second) keeps the refusal.  A statement is
+    lane-invariant as the split decides it: it reads none of
+    the loop's coordinates (its lane, the names its scope defines and every
+    name the nest computes from them, ``_lane_dependent_names``) and keeps
+    its effect run once (``runs_once_outside_lane``).  The second statement
+    is marked (``HELION_BARRIER_BEFORE_ATTR``), and
+    ``insert_deferred_barriers`` puts a CTA barrier before the statement of
+    the expanded nest holding it, in a list every thread runs: every
+    thread's first access then precedes every thread's second.  A pair whose
+    first is itself the second of a pair is not deferred (a leader's atomic
+    that the other threads then read): the two barriers would merge.  False,
+    and nothing marked, unless every barrier the nest needs defers so, in a
+    lane loop of the nest whose only placeholders are lane reductions; a
+    barrier between the iterations of a device loop (a wrap) is the
+    caller's to refuse."""
+    if rewritten != {_HELION_LANE_REDUCE_MARKER}:
+        return False
+    lane_vars = {
+        id(item.items): item.lane_var
+        for item in items
+        if isinstance(item, LanePlacement)
+    }
+    scope_names = {scope.lane_var: scope.names for scope in scopes}
+    marks: list[ast.AST] = []
+    for block in blocks:
+        separated = [*block.existing]
+        pending = [
+            (after, before)
+            for after, before in block.requests
+            if not any(after < barrier <= before for barrier in separated)
+        ]
+        if not pending:
+            continue
+        lane_var = None if block.items is None else lane_vars.get(id(block.items))
+        if lane_var is None or block.divergent:
+            return False
+        stmts = block.items
+        assert stmts is not None
+        markers = [
+            index
+            for index, item in enumerate(stmts)
+            if isinstance(item, ast.AST)
+            and _HELION_LANE_REDUCE_MARKER in _structural_markers([item])
+        ]
+        if not markers:
+            return False
+        last = markers[-1]
+        dependent = _lane_dependent_names(
+            stmts, {lane_var, *scope_names.get(lane_var, ())}
+        )
+
+        def invariant(
+            item: ast.AST | LanePlacement,
+            lane: str = lane_var,
+            dependent: set[str] = dependent,
+        ) -> bool:
+            return (
+                isinstance(item, ast.stmt)
+                and not set(ReadWrites.from_ast(item).reads) & dependent
+                and runs_once_outside_lane(item, lane)
+            )
+
+        seconds = {before for _after, before in pending}
+        for after, before in pending:
+            first, second = stmts[after], stmts[before]
+            if before <= last or not invariant(second):
+                return False
+            if not (after < last or invariant(first)):
+                return False
+            if after in seconds:
+                return False
+            assert isinstance(second, ast.AST)
+            marks.append(second)
+    for node in marks:
+        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+    return True
+
+
+def _lane_dependent_names(
+    items: Sequence[ast.AST | LanePlacement], roots: set[str]
+) -> set[str]:
+    """``roots`` and the names the statements among ``items`` compute from
+    them, transitively (in any order: a lane loop's later iteration reads
+    what an earlier one wrote).  A lane reduction's result is the whole
+    loop's, one value for every lane: its placeholder carries no lane."""
+    dependent = set(roots)
+    statements = [
+        item
+        for item in items
+        if isinstance(item, ast.AST) and _is_lane_reduce_marker_assign(item) is None
+    ]
+    changed = True
+    while changed:
+        changed = False
+        for statement in statements:
+            access = ReadWrites.from_ast(statement)
+            if set(access.reads) & dependent and not set(access.writes) <= dependent:
+                dependent |= set(access.writes)
+                changed = True
+    return dependent
+
+
+def _lane_reduces_confined(node: ast.AST) -> bool:
+    """Whether ``node``, a compound leaf of the nest (a device loop), holds
+    each of its ``_helion_lane_reduce`` placeholders as a marker owned by a
+    lane loop of its own: the pass expanding one
+    (``split_lane_loop_reductions``) rewrites that owner and nothing around
+    the leaf.  An unowned marker, or one whose owner is a lane loop of the
+    nest outside the leaf, does not count."""
+    if not isinstance(node, (ast.For, ast.While, ast.With)):
+        return False
+
+    def marker_calls(parent: ast.AST) -> int:
+        return sum(
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id == _HELION_LANE_REDUCE_MARKER
+            for sub in ast.walk(parent)
+        )
+
+    def confined(parent: ast.AST, lanes: tuple[str, ...]) -> bool:
+        lane_var = getattr(parent, HELION_LANE_LOOP_VAR_ATTR, None)
+        if (
+            isinstance(parent, ast.For)
+            and isinstance(parent.target, ast.Name)
+            and parent.target.id == lane_var
+        ):
+            lanes = (*lanes, parent.target.id)
+        if marker_calls(parent) == 0:
+            return True
+        marker = _is_lane_reduce_marker_assign(parent)
+        if marker is not None:
+            return (
+                marker_calls(parent) == 1
+                and marker.owner_lane is not None
+                and marker.owner_lane in lanes
+            )
+        if not isinstance(parent, (ast.stmt, ast.mod)) or isinstance(
+            parent, (ast.Assign, ast.Expr, ast.AugAssign, ast.AnnAssign, ast.Return)
+        ):
+            # A marker call that is no marker assignment.
+            return False
+        return all(confined(child, lanes) for child in ast.iter_child_nodes(parent))
+
+    return confined(node, ())
 
 
 _THREAD_REDUCTION_HELPERS = ("_cute_grouped_reduce", "warp_reduction")

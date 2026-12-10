@@ -36,10 +36,12 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ...runtime.kernel import OutputCodeOptions
     from ...runtime.settings import DotPrecision
     from ..aten_lowering import Lowering
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..device_function import Argument
+    from ..device_function import DeviceBodyContext
     from ..device_ir import GraphInfo
     from ..host_function import HostFunction
     from ..tile_dispatch import TileStrategyDispatch
@@ -180,6 +182,25 @@ def _embedded_helper_source(body: str) -> str:
         from ...runtime.pallas import compact_worklist
 
         blocks.append(_embed_source(inspect.getsource(compact_worklist)))
+    # The truth helpers that ``body`` READS, each alone: a kernel may be named
+    # like one of them, or ``or_`` (its device function is ``_helion_or_``),
+    # and every top-level name embedded here is a name the kernel of a
+    # dependency-free module cannot have (see the note in truth_ops.py).
+    read = {
+        node.id
+        for node in ast.walk(ast.parse(body))
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    truth = [
+        name for name in ("_helion_or", "_helion_and", "_helion_not") if name in read
+    ]
+    if truth:
+        from . import truth_ops
+
+        blocks.append("import jax.numpy as jnp")
+        blocks.extend(
+            inspect.getsource(getattr(truth_ops, name)).rstrip() for name in truth
+        )
     return "\n\n\n".join(blocks)
 
 
@@ -417,6 +438,12 @@ class PallasBackend(Backend):
             runtime_helper_names=(),
         )
 
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        # The JAX launch path is this backend's own, in both dependency modes
+        # (capture_jax_launch_metadata, build_jax_fn_code).
+        if not options.jax_fn:
+            super().check_export(bound, options)
+
     def capture_jax_launch_metadata(
         self, bound: BoundKernel[Any], config: Config | dict[str, object]
     ) -> JaxLaunchMeta:
@@ -461,6 +488,9 @@ class PallasBackend(Backend):
             # dependency-free path drops these imports and embeds the source instead
             # (see ``embedded_helper_source`` / ``build_dependency_free_code``).
             "_helion_divide_filter_topk": "from helion._compiler.pallas.topk_impl import divide_filter_topk as _helion_divide_filter_topk",
+            "_helion_and": "from helion._compiler.pallas.truth_ops import _helion_and",
+            "_helion_or": "from helion._compiler.pallas.truth_ops import _helion_or",
+            "_helion_not": "from helion._compiler.pallas.truth_ops import _helion_not",
             "flatten_worklist": "from helion.runtime.pallas.compact_worklist import flatten_worklist",
             "fill_owner_tiles": "from helion.runtime.pallas.compact_worklist import fill_owner_tiles",
         }
@@ -468,14 +498,42 @@ class PallasBackend(Backend):
     def embedded_helper_source(self, body: str) -> str:
         """Inline the in-kernel Pallas helpers referenced by ``body``.
 
-        ``divide_filter_topk`` (aten.topk lowering) and ``flatten_worklist``
-        (compact-worklist builder) are pure-``jax`` helpers the generated kernel
+        ``divide_filter_topk`` (aten.topk lowering), ``flatten_worklist``
+        (compact-worklist builder) and ``_helion_and`` / ``_helion_or`` /
+        ``_helion_not`` (a symbolic ``and`` / ``or`` / ``not``, ``truth_ops``)
+        are pure-``jax`` helpers the generated kernel
         calls. Regular output imports them from helion (see ``library_imports``);
         this embeds their source instead, so a dependency-free / jax standalone is
         self-contained. Called only by the standalone builders (never for regular
         ``to_code``), which drop the corresponding helion imports.
         """
         return _embedded_helper_source(body)
+
+    def finalize_kernel_def(
+        self,
+        fn_def: ast.FunctionDef,
+        prefix: list[ast.stmt],
+        ctx: DeviceBodyContext,
+    ) -> list[ast.stmt]:
+        # The code of a kernel's ``and`` / ``or`` / ``not`` calls
+        # ``_helion_and`` / ``_helion_or`` / ``_helion_not`` (truth_ops.py).
+        # A kernel that has such a name itself takes it in the generated
+        # module: its host function stands below the helper's import, so the
+        # call would reach the kernel.  Refused where the kernel uses that
+        # very operator; any other kernel may have the name.
+        operators = {"_helion_and": "and", "_helion_or": "or", "_helion_not": "not"}
+        kernel_name = fn_def.name.removeprefix("_helion_")
+        if kernel_name in operators and any(
+            isinstance(node, ast.Name) and node.id == kernel_name
+            for node in ast.walk(fn_def)
+        ):
+            raise exc.BackendUnsupported(
+                self.name,
+                f"`{operators[kernel_name]}` in a kernel named `{kernel_name}`: "
+                "the generated code calls a helper of that name (give the "
+                "kernel another name)",
+            )
+        return super().finalize_kernel_def(fn_def, prefix, ctx)
 
     # Config keys that Pallas actually uses.  Everything else
     # (pid_type, num_warps, num_stages, maxnreg, indexing, etc.)
@@ -2977,7 +3035,8 @@ def build_jax_fn_ast(
         launcher_imports, launcher_nodes = _launcher_jax_slice()
         new_imports = dedupe_preserve_order([*jax_header, *gen, *launcher_imports])
         referenced = _code_name_refs(ast.Module(body=device_nodes, type_ignores=[]))
-        embedded = _embedded_helper_source(" ".join(sorted(referenced)))
+        # One name per line: code that reads each of them.
+        embedded = _embedded_helper_source("\n".join(sorted(referenced)))
         helper_nodes = ast.parse(embedded).body if embedded else []
         preamble = [*launcher_nodes, *helper_nodes]
     else:

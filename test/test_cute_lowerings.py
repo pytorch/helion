@@ -123,6 +123,7 @@ from helion._compiler.cute.reduction_emitter import CutePersistentReductionEmitt
 from helion._compiler.cute.reduction_emitter import CutePersistentReductionStrategy
 from helion._compiler.cute.repeated_block_ids import _is_matmul_operand_load
 from helion._compiler.cute.state import CuteCodegenState
+from helion._compiler.cute.state import CuteEnvState
 from helion._compiler.cute.strategies import ROLE_LOCAL_MONOLITHIC_DEFAULT_WARP_SPEC
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -844,12 +845,18 @@ class _FakeDeviceFunction:
 
 
 class _FakeGenerateAST:
+    # These lowerings use the production raw-register lookup on their test
+    # compiler even when all input values keep their original types.
+    type_witness = GenerateAST.type_witness
+    record_type_witness = GenerateAST.record_type_witness
+
     def __init__(
         self,
         active_block_ids: set[int],
         current_grid_state: object | None = None,
     ) -> None:
         self.device_function = _FakeDeviceFunction()
+        self._type_witnesses: dict[str | ast.AST, ast.AST] = {}
         self.active_device_loops = {
             block_id: [
                 SimpleNamespace(
@@ -974,6 +981,7 @@ def _fake_env(
     )
     return SimpleNamespace(
         backend=backend,
+        backend_state=CuteEnvState(),
         block_sizes=block_sizes,
         canonical_block_id=lambda block_id: block_id,
         get_block_id=lambda size: block_ids_by_size.get(int(size)),
@@ -1644,9 +1652,9 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertLess(r2s_source_store_pos, first_barrier_pos, code)
         self.assertLess(first_barrier_pos, c_buffer_pos, code)
         self.assertLess(c_buffer_pos, r2s_pos, code)
-        self.assertLess(r2s_pos, shared_fence_pos, code)
-        self.assertLess(shared_fence_pos, second_barrier_pos, code)
-        self.assertLess(second_barrier_pos, tma_pos, code)
+        self.assertLess(r2s_pos, second_barrier_pos, code)
+        self.assertLess(second_barrier_pos, shared_fence_pos, code)
+        self.assertLess(shared_fence_pos, tma_pos, code)
         self.assertLess(tma_pos, commit_pos, code)
         self.assertLess(commit_pos, acc_advance_pos, code)
         self.assertLess(acc_advance_pos, tail_pos, code)
@@ -1850,6 +1858,7 @@ class TestCuteLowerings(unittest.TestCase):
                     requires_scalar_fallback=False,
                     operands=SimpleNamespace(
                         output_block_ids=(0, 1),
+                        grid_block_ids=(0, 1),
                         k_block_id=2,
                     ),
                 ),
@@ -4908,25 +4917,19 @@ class TestCuteLowerings(unittest.TestCase):
             bound.env.config_spec.normalize(dual_config)
 
     def test_tcgen05_clc_persistent_codegen(self) -> None:
-        """G2-H CLC scheduler-warp body codegen pin (cute_plan.md).
+        """Direct Tile-0 hardware multicast CLC scheduler-warp codegen pin.
 
         Under ``Tcgen05PersistenceModel.CLC_PERSISTENT +
-        ROLE_LOCAL_WITH_SCHEDULER``, the scheduler-warp role must
-        emit ``nvvm.clusterlaunchcontrol_try_cancel`` (via the
-        ``_cute_issue_clc_query_nomulticast`` wrapper from
-        ``helion._compiler.cute.clc_helpers``) exactly once on the
-        scheduler-warp path. ``StaticPersistentTileScheduler.create``
-        is *also* present in the CLC scheduler-warp body — we reuse
-        its ``_get_current_work_for_linear_idx`` decoder for both
-        the initial ``block_idx`` and each subsequent CLC ``bidz``
-        response so tile-coord arithmetic stays identical to the
-        static path. The CLC SMEM response buffer + mbarrier are
-        allocated alongside the existing ``sched_pipeline`` mbars.
-
-        cluster_m=2 keeps the leader-CTA-only gating (Quack pattern)
-        plus the cluster-broadcast publish via
-        ``_cute_store_shared_remote_x4`` so non-leader CTAs receive
-        the work-tile via cross-CTA SMEM stores.
+        ROLE_LOCAL_WITH_SCHEDULER`` on unpadded ``CtaGroup.TWO`` pairs, the
+        leader CTA's scheduler warp issues hardware multicast
+        ``cute.arch.issue_clc_query(..., multicast=True)`` once per iteration
+        on a 2-stage ``PipelineClcFetchAsync`` pipeline backed by 16-byte-
+        aligned ``Uint128`` response slots (no ``_cute_store_shared_remote_x4``
+        mailbox broadcast and no ``_cute_issue_clc_query_nomulticast``).
+        Consumer roles start Tile 0 directly via
+        ``StaticPersistentTileScheduler.create``, decode Tile 1+ from their
+        local multicast response slots, and release via ``elect_one()``
+        (12 consumer arrivals across the 2-CTA pair).
         """
 
         @helion.kernel(backend="cute")
@@ -4999,100 +5002,44 @@ class TestCuteLowerings(unittest.TestCase):
         )
         self.assertLess(
             code.index("tcgen05_clc_throttle_barrier.arrive_and_wait()"),
-            code.index("_cute_issue_clc_query_nomulticast(tcgen05_clc_mbar_smem_ptr"),
+            code.index("cute.arch.issue_clc_query("),
         )
         self.assertNotIn("tcgen05_clc_throttle_barrier", eager_code)
-        self.assertEqual(eager_code.count("_cute_issue_clc_query_nomulticast"), 2)
+        self.assertEqual(eager_code.count("cute.arch.issue_clc_query("), 1)
 
-        # CLC issuance helper: appears exactly twice in the generated
-        # module (one import line at the top + one call inside the
-        # scheduler-warp body). A second call site would suggest the
-        # scheduler warp issued CLC twice per iteration, which would
-        # double-cancel pending clusters and corrupt scheduling.
-        self.assertEqual(
-            code.count("_cute_issue_clc_query_nomulticast"),
-            2,
-            msg=(
-                "expected 1 import + 1 kernel-body call of "
-                "_cute_issue_clc_query_nomulticast; "
-                f"actual occurrences = {code.count('_cute_issue_clc_query_nomulticast')}"
-            ),
-        )
-        # ``StaticPersistentTileScheduler.create`` IS present in the
-        # CLC scheduler-warp body: we reuse the static scheduler's
-        # ``_get_current_work_for_linear_idx`` to decode both the
-        # initial ``block_idx`` and each subsequent CLC ``bidz``
-        # response back to per-CTA tile coordinates. The decode
-        # arithmetic stays identical to the static path so the
-        # consumer's ``virtual_pid = work_tile_smem[0] // cluster_m``
-        # collapse formula doesn't need to fork. The CLC-specific
-        # markers below (``_cute_issue_clc_query_nomulticast``,
-        # ``cute.arch.clc_response``, ``cute.arch.mbarrier_init``)
-        # pin the actual CLC emission so a regression to a pure
-        # static path would still fail the test loudly.
+        # Direct Tile-0 hardware multicast CLC on CtaGroup.TWO: issues
+        # `cute.arch.issue_clc_query(..., multicast=True)` once on CTA 0's
+        # scheduler warp over a `PipelineClcFetchAsync` pipeline (2 stages,
+        # Uint128 16-byte-aligned response slots, `elect_one()` consumer
+        # releases -> 12 arrivals across the 2-CTA pair) with no
+        # `_cute_store_shared_remote_x4` mailbox broadcast.
+        self.assertEqual(code.count("cute.arch.issue_clc_query("), 1)
+        self.assertIn("multicast=True)", code)
+        self.assertNotIn("_cute_issue_clc_query_nomulticast", code)
+        self.assertNotIn("_cute_store_shared_remote_x4", code)
         self.assertIn("StaticPersistentTileScheduler.create", code)
-        # CLC SMEM allocations (response buffer + mbarrier).
         self.assertIn("tcgen05_clc_response_smem_ptr", code)
-        self.assertIn("tcgen05_clc_mbar_smem_ptr", code)
-        # cute.arch.clc_response decoder reads the response buffer.
+        self.assertIn("cutlass.Uint128, cutlass.Int32(2), alignment=16", code)
         self.assertIn("cute.arch.clc_response", code)
-        # mbarrier_init for the CLC mbar (arrival count 1, only
-        # the CLC issuer arrives).
-        self.assertIn("cute.arch.mbarrier_init(tcgen05_clc_mbar_smem_ptr, 1)", code)
-        # cluster_m=2: leader-CTA-only gate on the scheduler body
-        # plus the cluster-broadcast publish via _cute_store_shared_remote_x4.
         self.assertIn("cute.arch.block_idx_in_cluster()) == cutlass.Int32(0)", code)
-        self.assertIn("_cute_store_shared_remote_x4", code)
-        # The broadcast branch already restricts peer_rank < cluster_m, so the
-        # CLC hot path should not spend predicate/math work recomputing
-        # peer_m with a modulo or materializing unused cta-in-cluster locals.
-        self.assertIn(
-            "tcgen05_clc_sched_peer_m = tcgen05_clc_sched_peer_rank",
-            code,
-        )
-        self.assertNotIn("tcgen05_clc_sched_peer_rank %", code)
-        self.assertNotIn("tcgen05_clc_cta_in_cluster_m", code)
-        self.assertNotIn("tcgen05_clc_cta_in_cluster_n", code)
         sched_tail = (
             "tcgen05_sched_pipeline.producer_tail("
             "tcgen05_sched_pipeline_producer_state)"
         )
         self.assertEqual(code.count(sched_tail), 1, code)
         self.assertLess(
-            code.rindex("_cute_store_shared_remote_x4"), code.index(sched_tail)
+            code.index("cute.arch.issue_clc_query("), code.index(sched_tail)
         )
-        self.assertIn(
-            "tcgen05_clc_sched_barrier_ptr = "
-            "tcgen05_sched_pipeline.producer_get_barrier("
-            "tcgen05_sched_pipeline_consumer_state)",
-            code,
-        )
-        self.assertNotIn(
-            "tcgen05_clc_sched_barrier_ptr = "
-            "tcgen05_sched_pipeline.producer_get_barrier("
-            "tcgen05_sched_pipeline_producer_state)",
-            code,
-        )
-        # CLC sched_pipeline uses cluster-routed empty mbar
-        # (consumer_mask=Int32(0)) for cluster_m>1, mirroring Quack's
-        # make_sched_pipeline pattern. Anchor on the
-        # ``PipelineAsync.create(...)`` call structure: we look for
-        # the open-paren after ``tcgen05_sched_pipeline = ...`` and
-        # match balanced parens to capture the full call. A naive
-        # ``find("\n\n")`` reliance silently degrades to
-        # ``code[idx:-1]`` if the formatter reflows the call; this
-        # explicit balanced-paren scan is robust to that.
         sched_create_match = re.search(
             r"tcgen05_sched_pipeline = "
-            r"cutlass\.pipeline\.PipelineAsync\.create\(",
+            r"cutlass\.pipeline\.PipelineClcFetchAsync\.create\(",
             code,
         )
         self.assertIsNotNone(
             sched_create_match,
-            msg="CLC kernel did not emit a sched_pipeline.create call",
+            msg="CLC kernel did not emit a PipelineClcFetchAsync.create call",
         )
-        # Walk forward from the open paren matching nested parens
-        # so the captured slice ends at the call's closing paren.
+        assert sched_create_match is not None
         open_idx = sched_create_match.end() - 1
         depth = 0
         close_idx = None
@@ -5108,11 +5055,22 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIsNotNone(
             close_idx, msg="unbalanced parens in sched_pipeline.create call"
         )
+        assert close_idx is not None
         sched_create_call = code[sched_create_match.start() : close_idx + 1]
-        self.assertIn("consumer_mask=cutlass.Int32(0)", sched_create_call)
+        self.assertIn("num_stages=2", sched_create_call)
+        self.assertIn("tx_count=16", sched_create_call)
+        self.assertIn("cta_layout_vmnk=tcgen05_cluster_layout_vmnk", sched_create_call)
+        self.assertIn("defer_sync=True", sched_create_call)
+        self.assertIn(
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(12))",
+            code,
+        )
 
     def test_tcgen05_clc_persistent_sched_stage_count_two_codegen(self) -> None:
-        """Diagnostic CLC sched stage=2 uses a staged work-tile mailbox."""
+        """Diagnostic CLC sched stage=2 uses PipelineClcFetchAsync under
+        default normal wait mode and the staged work-tile mailbox under
+        warp_leader wait mode."""
 
         @helion.kernel(backend="cute")
         def cute_matmul_clc_sched2(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -5130,7 +5088,7 @@ class TestCuteLowerings(unittest.TestCase):
             torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16),
         )
-        config = helion.Config(
+        base_kw = dict(
             block_sizes=[256, 256, 128],
             l2_groupings=[1],
             num_warps=4,
@@ -5154,8 +5112,17 @@ class TestCuteLowerings(unittest.TestCase):
         with patch_cute_mma_support():
             bound = cute_matmul_clc_sched2.bind(args)
             bound.env.config_spec.tcgen05.search_enabled = True
-            code = bound.to_code(config)
+            mcast_code = bound.to_code(helion.Config(**base_kw))
+            code = bound.to_code(
+                helion.Config(**base_kw, tcgen05_sched_consumer_wait_mode="warp_leader")
+            )
 
+        self.assertIn(
+            "tcgen05_sched_pipeline = cutlass.pipeline.PipelineClcFetchAsync.create("
+            "num_stages=2,",
+            mcast_code,
+        )
+        self.assertIn("cutlass.Uint128, cutlass.Int32(2), alignment=16", mcast_code)
         self.assertIn(
             "tcgen05_work_tile_smem_ptr = cute.arch.alloc_smem("
             "cutlass.Int32, cutlass.Int32(8), alignment=16)",
@@ -5190,15 +5157,15 @@ class TestCuteLowerings(unittest.TestCase):
             "tcgen05_sched_pipeline_producer_state.index].iterator",
             code,
         )
-        # Each consumer loads its stage of the mailbox whole before testing
-        # it (the release to the leader CTA does not wait for a lane's load).
+        # Under warp_leader wait mode, lane 0 reads its stage of the mailbox
+        # via volatile shared loads and broadcasts via shuffle_sync.
         self.assertIn(
-            "tcgen05_role_local_0_mailbox = tcgen05_work_tile_smem[None, "
-            "tcgen05_sched_pipeline_consumer_state.index].load()",
+            "tcgen05_work_tile_smem[None, "
+            "tcgen05_sched_pipeline_consumer_state.index].iterator",
             code,
         )
         self.assertIn(
-            "tcgen05_role_local_0_valid = tcgen05_role_local_0_mailbox[3] "
+            "tcgen05_role_local_0_valid = tcgen05_role_local_0_mailbox_valid "
             "!= cutlass.Int32(0)",
             code,
         )
@@ -5915,9 +5882,9 @@ class TestCuteLowerings(unittest.TestCase):
         tail_region_pos = role_src.find("if True:", r2s_source_store_pos)
         first_barrier_pos = role_src.find(first_barrier, tail_region_pos)
         r2s_copy_pos = role_src.find(r2s_copy, first_barrier_pos)
-        shared_fence_pos = role_src.find(shared_fence, r2s_copy_pos)
-        second_barrier_pos = role_src.find(first_barrier, shared_fence_pos)
-        tma_store_copy_pos = role_src.find(tma_store_copy, second_barrier_pos)
+        second_barrier_pos = role_src.find(first_barrier, r2s_copy_pos)
+        shared_fence_pos = role_src.find(shared_fence, second_barrier_pos)
+        tma_store_copy_pos = role_src.find(tma_store_copy, shared_fence_pos)
         c_commit_pos = role_src.find(c_commit, tma_store_copy_pos)
 
         for needle, pos in (
@@ -5952,9 +5919,9 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertLess(r2s_source_store_pos, tail_region_pos, role_src)
         self.assertLess(tail_region_pos, first_barrier_pos, role_src)
         self.assertLess(first_barrier_pos, r2s_copy_pos, role_src)
-        self.assertLess(r2s_copy_pos, shared_fence_pos, role_src)
-        self.assertLess(shared_fence_pos, second_barrier_pos, role_src)
-        self.assertLess(second_barrier_pos, tma_store_copy_pos, role_src)
+        self.assertLess(r2s_copy_pos, second_barrier_pos, role_src)
+        self.assertLess(second_barrier_pos, shared_fence_pos, role_src)
+        self.assertLess(shared_fence_pos, tma_store_copy_pos, role_src)
         self.assertLess(tma_store_copy_pos, c_commit_pos, role_src)
         self.assertEqual(role_src.count("if True:"), 4, role_src)
         self.assertNotIn("_tcgen05_split_subtile", role_src)
@@ -7983,25 +7950,14 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertGreater(first_step, first_load)
         self.assertGreater(first_vec, first_step)
 
-    def test_tcgen05_fused_chain_rejects_alpha_kwarg(self) -> None:
-        """G3.1.1 must reject ``aten.add.Tensor(carrier, scalar, alpha=k)``
-        and similar kwarg-bearing scalar binary ops, falling back to
-        the G3.1.0 ``BackendUnsupported`` raise.
-
-        Silently rendering ``carrier + scalar`` when the FX node is
-        ``add(carrier, scalar, alpha=2.0)`` would emit incorrect
-        arithmetic — ``alpha`` scales the second argument, so the
-        correct rendering is ``carrier + 2.0 * scalar``. The
-        conservative response is to bail; an explicit residual-add
-        with alpha is rare enough that requiring the user to express
-        it as ``carrier + alpha_times_scalar`` (a constant fold the
-        user is expected to do at lambda-build time) is acceptable.
+    def test_tcgen05_fused_chain_fuses_alpha_kwarg(self) -> None:
+        """``aten.add.Tensor(carrier, scalar, alpha=k)`` fuses via Inductor's
+        general :class:`PointwiseLowering` and applies the ``alpha`` scaling.
 
         Also assert the FX node the analyzer actually sees has
-        ``kwargs == {'alpha': 2.0}`` so this test exercises the
-        kwarg-reject branch (and not a constant-folded version
-        upstream decomp might produce, which would silently leave the
-        analyzer believing the test passed for the wrong reason).
+        ``kwargs == {'alpha': 2.0}`` so this test exercises the general
+        kwarg-bearing ``PointwiseLowering`` path rather than an upstream
+        constant-folded form.
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -8053,27 +8009,26 @@ class TestCuteLowerings(unittest.TestCase):
         x = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         y = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         with (
-            self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
             patch.object(cute_epilogue, "analyze_tcgen05_unary_epilogue_chain", spy),
             patch.object(memory_ops, "analyze_tcgen05_unary_epilogue_chain", spy),
         ):
-            cute_matmul_add_alpha.bind((x, y)).set_config(
+            bound = cute_matmul_add_alpha.bind((x, y))
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
                 )
             )
-            cute_matmul_add_alpha(x, y)
-        self.assertIn("tcgen05 MMA path", str(cm.exception))
-        # The analyzer must have seen at least one `aten.add.Tensor`
-        # node carrying the `alpha` kwarg — otherwise the test is
-        # passing because of some other unrelated rejection (e.g.,
-        # the residual was constant-folded), not because the
-        # kwarg-reject path fired.
+            out = cute_matmul_add_alpha(x, y)
+        # The analyzer must have seen `aten.add.Tensor` carrying `alpha=2.0`,
+        # and general PointwiseLowering fusion must apply the alpha scaling
+        # (`acc + 2.0`, not `acc + 1.0`).
         self.assertTrue(seen_fx_kwargs, "analyzer never saw aten.add.Tensor")
         self.assertIn("alpha", seen_fx_kwargs[0])
         self.assertEqual(seen_fx_kwargs[0]["alpha"], 2.0)
+        expected = torch.add(x.float() @ y.float(), 1.0, alpha=2.0).to(x.dtype)
+        torch.testing.assert_close(out, expected, atol=5e-2, rtol=2e-2)
 
     def test_tcgen05_fused_chain_preserves_intermediate_cast_dtype_mismatch(
         self,
@@ -8418,8 +8373,8 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertNotIn("fastmath", call)
 
     def test_tcgen05_fused_gelu_fast_math_uses_approximate_erf(self) -> None:
-        """``fast_math`` routes the fused GELU through the DSL's approximate erf,
-        as the pointwise lowering of ``erf`` does under the same setting."""
+        """``fast_math`` routes fused GELU through ``gelu_erf_exact_f32x2`` with
+        ``fastmath=True`` (packed single-MUFU ``tanh.approx.f32`` minimax)."""
         code = self._gelu_erf_epilogue_code(fast_math=True)
         (call,) = [
             line for line in code.splitlines() if "_cute_gelu_erf_exact_f32x2(" in line
@@ -8486,7 +8441,7 @@ class TestCuteLowerings(unittest.TestCase):
             return bound.to_code(cfg)
 
     def test_tcgen05_fused_gelu_fast_math_runtime_correctness(self) -> None:
-        """The approximate-erf GELU epilogue stays within half-precision tolerance."""
+        """The fast-math minimax GELU epilogue stays within half-precision tolerance."""
         from helion._compiler.cute.mma_support import get_cute_mma_support
 
         if not get_cute_mma_support().tcgen05_f16bf16:
@@ -8517,6 +8472,108 @@ class TestCuteLowerings(unittest.TestCase):
         out = bound(x, y)
         expected = torch.nn.functional.gelu((x @ y).float()).to(x.dtype)
         torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
+
+    def test_tcgen05_single_group_one_c_stage_fp32_out_gpu(self) -> None:
+        """Single-group tcgen05_c_stages=1 normal-TMA store runs accurately on SM10x."""
+        from helion._compiler.cute.mma_support import get_cute_mma_support
+
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        @helion.kernel(
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[256, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=4,
+                tcgen05_acc_stages=2,
+                tcgen05_c_stages=1,
+                tcgen05_epi_warp_groups=1,
+                tcgen05_persistence_model="static_persistent",
+            ),
+        )
+        def bf16_mm_fp32_c1(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            _, n = b.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                out[tile_m, tile_n] = acc
+            return out
+
+        torch.manual_seed(0)
+        a = torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE) * 0.1
+        b = torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE) * 0.1
+        out = bf16_mm_fp32_c1(a, b)
+        expected = a.float() @ b.float()
+        torch.testing.assert_close(out, expected, atol=5e-2, rtol=1e-2)
+
+    def test_gelu_erf_fast_math_minimax_accuracy_and_edges(self) -> None:
+        """Fast-math GELU (erf form) uses the clamped 3-term tanh.approx
+        minimax polynomial: <= 5e-5 max FP32 error on finite inputs and exact
+        edge/sign preservation at -0.0, +-inf, NaN, and large |x|."""
+        from helion._compiler.cute.mma_support import get_cute_mma_support
+
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        @helion.kernel(backend="cute", fast_math=True, autotune_effort="none")
+        def cute_gelu_fast_fp32(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = torch.nn.functional.gelu(x[tile_m, tile_n])
+            return out
+
+        grid = torch.linspace(-12.0, 12.0, 4096, dtype=torch.float32, device=DEVICE)
+        edges = torch.tensor(
+            [
+                float("-inf"),
+                -1e20,
+                -100.0,
+                -20.0,
+                -0.0,
+                0.0,
+                20.0,
+                100.0,
+                1e20,
+                float("inf"),
+                float("nan"),
+            ],
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        pad = torch.zeros(64 - len(edges), dtype=torch.float32, device=DEVICE)
+        inp = torch.cat([grid, edges, pad]).view(-1, 64)
+        bound = cute_gelu_fast_fp32.bind((inp,))
+        cfg = helion.Config(block_sizes=[16, 16])
+        bound.set_config(cfg)
+        out = bound(inp).view(-1)
+
+        ref_grid = torch.nn.functional.gelu(grid.double()).float()
+        max_err = (out[:4096] - ref_grid).abs().max().item()
+        self.assertLessEqual(max_err, 5e-5)
+
+        edge_out = out[4096 : 4096 + len(edges)].tolist()
+        # 0.5 * (-inf) * (1 + (-1)) = -inf * 0 = NaN, matching the formula used
+        # by exact GELU and tanh-approximate GELU.
+        self.assertTrue(math.isnan(edge_out[0]))
+        self.assertEqual(edge_out[1], 0.0)  # -1e20 -> 0 (no sign flip)
+        self.assertEqual(edge_out[2], 0.0)  # -100 -> 0 (no sign flip)
+        self.assertEqual(edge_out[3], 0.0)  # -20 -> 0
+        self.assertEqual(edge_out[4], 0.0)
+        self.assertEqual(math.copysign(1.0, edge_out[4]), -1.0)  # -0.0 preserved
+        self.assertEqual(edge_out[5], 0.0)
+        self.assertAlmostEqual(edge_out[6], 20.0, delta=1e-4)
+        self.assertAlmostEqual(edge_out[7], 100.0, delta=1e-3)
+        self.assertEqual(edge_out[8], float(edges[8].item()))
+        self.assertTrue(math.isinf(edge_out[9]) and edge_out[9] > 0)
+        self.assertTrue(math.isnan(edge_out[10]))
 
     def test_gelu_exact_cute_pointwise_tensor_ssa_numeric_runtime_correctness(
         self,
@@ -8596,17 +8653,9 @@ class TestCuteLowerings(unittest.TestCase):
         torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
 
     def test_tcgen05_fused_gelu_tanh_approx_codegen_marker(self) -> None:
-        """The spliced ``F.gelu(approximate="tanh")`` chain step renders
-        the polynomial inline with the canonical tanh-approx constants
-        without adding a redundant carrier alias.
-
-        Pins that the renderer reuses the already-bound chain carrier
-        rather than creating a no-op ``tcgen05_chain_step_in`` vector
-        alias before the GELU polynomial. Also pins that the constants
-        are baked in as Python literals (``0.7978845608028654 =
-        sqrt(2/pi)`` and the cubic coefficient ``0.044715``) so a future
-        refactor that re-derives them from a different source cannot
-        silently drift the rounded values.
+        """The spliced ``F.gelu(approximate="tanh")`` chain step routes through
+        the packed f32x2 helper ``_cute_gelu_tanh_exact_f32x2`` without adding
+        a redundant carrier alias.
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -8642,14 +8691,16 @@ class TestCuteLowerings(unittest.TestCase):
             bound.set_config(cfg)
             code = bound.to_code(cfg)
         # The chain analyzer must accept the decomp-mapped
-        # ``_gelu_tanh_approx`` op and the splice site must emit the
-        # polynomial without a redundant carrier alias. The
-        # constants must appear verbatim in the rendered source.
-        self.assertIn("cute.math.tanh", code)
+        # ``_gelu_tanh_approx`` op and route it through the packed f32x2
+        # helper without adding a redundant carrier alias.
+        self.assertIn(
+            "from helion._compiler.cute.epilogue_helpers import "
+            "gelu_tanh_exact_f32x2 as _cute_gelu_tanh_exact_f32x2",
+            code,
+        )
+        self.assertIn("_cute_gelu_tanh_exact_f32x2(", code)
         self.assertIn("tcgen05_acc_loaded", code)
         self.assertIn("tcgen05_chain_step", code)
-        self.assertIn("0.7978845608028654", code)
-        self.assertIn("0.044715", code)
         self.assertNotIn("tcgen05_chain_step_in", code)
 
     def test_tcgen05_fused_gelu_tanh_approx_eager_polynomial(
@@ -8701,7 +8752,7 @@ class TestCuteLowerings(unittest.TestCase):
             code = bound.to_triton_code(cfg)
             out = bound(x, y)
         self.assertIn("tcgen05_acc_loaded", code)
-        self.assertIn("cute.math.tanh", code)
+        self.assertIn("_cute_tanh_exact_f32x2(", code)
         acc = x.float() @ y.float()
         expected = (
             0.5
@@ -9624,7 +9675,8 @@ class TestCuteLowerings(unittest.TestCase):
             )
 
     def test_tcgen05_sched_stage_count_config_validation(self) -> None:
-        """Two-stage sched mailbox is restricted to clustered CLC scheduling."""
+        """A staged sched mailbox is restricted to role-local CLC scheduling
+        of one CTA or of a 256-row CTA pair."""
 
         config_spec = ConfigSpec(backend=CuteBackend())
         with self.assertRaisesRegex(
@@ -9925,7 +9977,7 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertIn(
                 "tcgen05_acc_pipeline = "
                 "_helion_tc_pro.make_umma_async_pipeline("
-                "num_stages=2, "
+                "num_stages=1, "
                 "producer_group=tcgen05_acc_pipeline_producer_group, "
                 "consumer_group=tcgen05_acc_pipeline_consumer_group, "
                 "barrier_storage=tcgen05_acc_pipeline_barriers, "
@@ -10657,12 +10709,14 @@ class TestCuteLowerings(unittest.TestCase):
                 bound.to_code(cfg)
 
     def test_tcgen05_clc_cluster_n2_codegen_broadcast_markers(self) -> None:
-        """CLC 4-CTA broadcast codegen pins.
+        """CLC 4-CTA hardware multicast codegen pins.
 
-        The scheduler-warp publish must fan out to all four peers
-        (``lane < 4``) and derive each peer's (M, N) offsets from the
-        x-fastest cluster rank. The cluster_n=1 emission stays on the
-        two-peer M-only form.
+        Under ``cluster_m=2, cluster_n=2``, direct multicast CLC builds a
+        ``PipelineClcFetchAsync`` over the ``(2, 2, 1)`` cluster layout,
+        broadcasts responses via ``issue_clc_query(..., multicast=True)``
+        (with no ``_cute_store_shared_remote_x4`` mailbox broadcast), and
+        sizes the consumer group for 24 ``elect_one()`` warp releases
+        (6 consumer warps x 4 CTAs).
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -10705,11 +10759,15 @@ class TestCuteLowerings(unittest.TestCase):
                 tcgen05_warp_spec_scheduler_warps=1,
             )
             code = bound.to_code(cfg)
-        self.assertIn("tcgen05_clc_sched_peer_n", code)
-        peer_rank_var = "tcgen05_clc_sched_peer_rank"
-        self.assertIn(f"{peer_rank_var} < cutlass.Int32(4)", code)
-        self.assertIn("% cutlass.Int32(2)", code)
-        self.assertIn("// cutlass.Int32(2)", code)
+        self.assertIn("cutlass.pipeline.PipelineClcFetchAsync.create(", code)
+        self.assertIn("multicast=True)", code)
+        self.assertIn("cute.make_layout((2, 2, 1))", code)
+        self.assertIn(
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(24))",
+            code,
+        )
+        self.assertNotIn("_cute_store_shared_remote_x4", code)
 
     def test_tcgen05_persistent_cluster_n2_two_cta_runtime_correctness(
         self,
@@ -14091,6 +14149,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("tl.reshape", emitted)
         self.assertIn("[4, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_supports_dim_none_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
@@ -14114,6 +14173,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("axis=0", emitted)
         self.assertIn("jnp.full([1, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_preserves_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
@@ -14372,6 +14432,7 @@ class TestCuteLowerings(unittest.TestCase):
             _synthetic_cute_lane_extent=4,
             _cute_reduction_vec_width=1,
             _cute_reduction_vec_chunks=1,
+            _cute_constexpr_lanes=False,
             _cute_resident_reduction=False,
             # ``__init__`` predicts the register tile; this lane stays rolled.
             _cute_register_tile_predicted=False,
@@ -14451,12 +14512,7 @@ class TestCuteLowerings(unittest.TestCase):
             codegen=codegen,
             device_function=SimpleNamespace(
                 tensor_arg=lambda tensor: SimpleNamespace(name="A"),
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                ),
+                cute_state=CuteDeviceFunctionState(),
             ),
         )
 
@@ -15791,14 +15847,7 @@ class TestCuteLowerings(unittest.TestCase):
                 ),
             ),
             sympy_expr=lambda expr: str(expr),
-            device_function=SimpleNamespace(
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                )
-            ),
+            device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         )
         env = SimpleNamespace(
             get_block_id=lambda size: 1 if int(size) == 8 else None,
@@ -15832,14 +15881,7 @@ class TestCuteLowerings(unittest.TestCase):
     def test_cute_combined_mask_skips_none_axes(self) -> None:
         state = SimpleNamespace(
             codegen=_FakeMaskCodegen(_FakeMaskedLoopStrategy([1]), {1}),
-            device_function=SimpleNamespace(
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                )
-            ),
+            device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         )
         env = SimpleNamespace(
             get_block_id=lambda size: 1 if int(size) == 8 else None,
@@ -15904,9 +15946,17 @@ class TestCuteLowerings(unittest.TestCase):
         expression = _mod(_floordiv(numerator, 2), 7)
         evaluate = expression.compile()
 
-        rendered = expression.render({"row": "row", "pair": "pair"})
+        names = {"row": "row", "pair": "pair"}
+        rendered = expression.render(names)
         self.assertIn("//", rendered)
-        self.assertIn("%", rendered)
+        # The dividend is negative for some rows and CuTe's integer ``%``
+        # truncates, so the remainder is rendered as Python's. A dividend
+        # that is proved non-negative keeps ``%``.
+        self.assertIn("_cute_python_mod(", rendered)
+        self.assertNotIn("%", rendered)
+        positive = _mod(_floordiv(_add(_mul(row, 3), _mul(pair, 5)), 2), 7)
+        self.assertIn("%", positive.render(names))
+        self.assertNotIn("_cute_python_mod(", positive.render(names))
         for row_value in range(4):
             for pair_value in range(5):
                 variables = {"row": row_value, "pair": pair_value}
@@ -15986,6 +16036,7 @@ class TestCuteLowerings(unittest.TestCase):
             "Any",
             SimpleNamespace(
                 requires_fragment_epilogue=True,
+                output_store_analysis=None,
                 operands=SimpleNamespace(
                     output_block_ids=(),
                     lhs=SimpleNamespace(
@@ -16932,10 +16983,13 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
 
     def test_register_plan_accepts_two_matmuls_with_different_aux(self) -> None:
         """End-to-end pin for the per-anchor descriptor design:
-        a kernel with two matmuls that share collective parameters
-        but reference different aux tensors must register both
-        plans without tripping the "mixed tcgen05 matmul collective
-        plans" guard in ``cute_state.register_tcgen05_matmul_plan``.
+        a flat kernel (no role-local persistent body) with two
+        matmuls in two K loops that share collective parameters but
+        reference different aux tensors must register both plans
+        without tripping the "mixed tcgen05 matmul collective plans"
+        guard in ``cute_state.register_tcgen05_matmul_plan``. (A
+        role-local persistent kernel runs the products of one K loop
+        only, and the same guard refuses a second loop's.)
 
         Hits the registration site directly with two real
         ``CuteTcgen05MatmulPlan`` instances rather than a
@@ -16956,17 +17010,21 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         # Real CuTe state registration site. The two plans below share every
         # collective parameter and differ only in their aux descriptors; the
         # guard must accept the second plan as compatible.
+        # The one-CTA geometry that the flat render of two products in two
+        # K loops registers (test_cute_role_local_renders.py); a cluster
+        # of two CTAs is refused for a pid type that is not persistent
+        # before any plan is registered.
         cute_state = CuteDeviceFunctionState()
         base_kwargs = {
-            "bm": 256,
-            "bn": 256,
-            "bk": 128,
+            "bm": 128,
+            "bn": 128,
+            "bk": 64,
             "k_tile_count": 16,
-            "cluster_m": 2,
-            "is_two_cta": True,
-            "uses_role_local_persistent_body": True,
+            "cluster_m": 1,
+            "is_two_cta": False,
+            "uses_role_local_persistent_body": False,
             "cta_thread_count": 256,
-            "physical_m_threads": 128,
+            "physical_m_threads": 32,
             "acc_stage_count": 2,
             "ab_stage_count": 2,
             "c_stage_count": 2,
@@ -16999,10 +17057,11 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         plan_b = _CuteTcgen05MatmulPlan(
             **base_kwargs, aux_tensor_descriptors=(descriptor_b,)
         )
-        cute_state.register_tcgen05_matmul_plan(plan_a)
+        cute_state.register_tcgen05_matmul_plan(plan_a, graph=torch.fx.Graph())
         # Must not raise: the second matmul's distinct aux tensor
-        # is per-anchor data, not a collective-plan difference.
-        cute_state.register_tcgen05_matmul_plan(plan_b)
+        # is per-anchor data, not a collective-plan difference, and a
+        # flat kernel's second K loop is its own graph.
+        cute_state.register_tcgen05_matmul_plan(plan_b, graph=torch.fx.Graph())
         # The registered plan is the first one (the guard is
         # idempotent on equal plans), confirming the field is
         # excluded from equality.
@@ -22636,36 +22695,6 @@ def _cute_tuple_reduce_transposed(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def _cute_dot_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = hl.dot(a[tm, tk], b[tk, tn], acc=acc)
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
-def _cute_addmm_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
 def _cute_slice_store_of_transposed_slice(x: torch.Tensor) -> torch.Tensor:
     """``out[tile_m, :] = x[:, tile_m]``: the slot's slice is addressed by the
     load's reduction block, so both dims of the value re-bind."""
@@ -23359,25 +23388,6 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
         )
         torch.testing.assert_close(rows, expected_rows, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(columns, expected_columns, rtol=1e-4, atol=1e-4)
-
-    def test_matmul_transposed_accumulator_rejected(self) -> None:
-        # Tracing admits ``acc=t.T`` with equal block sizes; Triton adds the
-        # blockwise t.T to the product, the SIMT fallback adds each thread's
-        # own element, so the accumulator is checked positionally and refused.
-        a = torch.randn(64, 32, device=DEVICE)
-        b = torch.randn(32, 64, device=DEVICE)
-        t = torch.randn(64, 64, device=DEVICE)
-        for kernel in (
-            _cute_dot_transposed_accumulator,
-            _cute_addmm_transposed_accumulator,
-        ):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    exc.BackendUnsupported, "at the position of another block's lane"
-                ),
-            ):
-                code_and_output(kernel, (a, b, t), block_sizes=[16, 16, 32])
 
     def test_consistent_join_stays_exact(self) -> None:
         torch.manual_seed(0)

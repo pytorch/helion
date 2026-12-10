@@ -29,6 +29,7 @@ from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
+from helion.autotuner.benchmark_provider import _INSTALLING_SHARED_WINNER
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeAggregation
@@ -435,6 +436,31 @@ class TestMultiShapeRuntime(unittest.TestCase):
         with self.assertRaisesRegex(exc.InvalidAPIUsage, "runtime numeric value"):
             kernel.autotune_multi([([1, 2],)])
 
+        kernel.bind.assert_not_called()
+
+    @patch("helion.runtime.kernel.dist.is_initialized", return_value=False)
+    def test_argument_that_holds_itself_is_refused(self, distributed: object) -> None:
+        """The check for runtime numeric values walks the arguments ahead of
+        their bind.  A list that holds itself, and no number that would end
+        the walk, is refused there, where the walk ended in
+        ``RecursionError``."""
+        kernel = object.__new__(Kernel)
+        kernel.settings = _runtime_settings()  # pyrefly: ignore [bad-assignment]
+        kernel._annotations = [object]
+        kernel.name = "stub"
+        kernel.normalize_args = Mock(side_effect=lambda *args: tuple(args))
+        kernel.bind = Mock()
+        items: list[object] = []
+        items.append(items)
+
+        with self.assertRaisesRegex(
+            TypeError,
+            "unsupported arguments of kernel 'stub': one of them holds itself "
+            "or holds a value that does, or is nested too deep to read",
+        ) as raised:
+            kernel.autotune_multi([(items,)])
+
+        self.assertIsInstance(raised.exception.__cause__, RecursionError)
         kernel.bind.assert_not_called()
 
     @patch("helion.runtime.kernel.target_device_capability", return_value=(9, 0))
@@ -885,6 +911,13 @@ def test_every_binding_installs_a_config_the_application_passed_as_written(
     )
     with _held_bindings_on_cpu(**passed) as (kernel, bounds, compiled, finalize):
         backend = type(bounds[0].env.backend)
+        # Whether each install runs as the search's shared winner, which
+        # silences the warnings of strict normalization: never for the
+        # application's own config.
+        shared: list[bool] = []
+        finalize.side_effect = lambda *args: shared.append(
+            _INSTALLING_SHARED_WINNER.get()
+        )
         with (
             hold_block_sizes(type(bounds[0].config_spec.search_surface)),
             # The fastest of ``configs=[...]``, without timing them.
@@ -902,8 +935,10 @@ def test_every_binding_installs_a_config_the_application_passed_as_written(
                 (bound, winner) for bound in bounds
             ]
             assert "autotune_config_overrides change" not in capsys.readouterr().err
+            assert shared == [False, False]
 
             compiled.clear()
+            shared.clear()
             with patch.object(
                 backend, "autotune", return_value=Config(block_sizes=[64])
             ):
@@ -913,6 +948,7 @@ def test_every_binding_installs_a_config_the_application_passed_as_written(
                 kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="written", force=False)
             assert compiled == [(bound, [32]) for bound in bounds] * 4
             assert [bound._config.block_sizes for bound in bounds] == [[32], [32]]
+            assert shared == [True] * 4
             # Each call says once that the overrides change what was
             # selected, for the anchor: every binding installs that config.
             err = capsys.readouterr().err
@@ -1830,19 +1866,51 @@ class TestMultiShapeSearchOrchestration(unittest.TestCase):
         return search
 
     def test_finite_search_rejects_all_nonfinite_configs(self) -> None:
-        configs = [Config(num_warps=2), Config(num_warps=4)]
+        # None of the given configs has a timing: a failure reads inf or NaN,
+        # and -inf is no timing either, although the comparison alone would
+        # take it for the fastest.
+        configs = [Config(num_warps=2), Config(num_warps=4), Config(num_warps=8)]
         results = [
             BenchmarkResult(config, lambda: None, perf, "error", None)
-            for config, perf in zip(configs, (math.inf, math.nan), strict=True)
+            for config, perf in zip(
+                configs, (math.inf, math.nan, -math.inf), strict=True
+            )
+        ]
+        for name, args in (
+            ("multi-shape", _make_carrier(((object(), ()),))),
+            ("one shape", (object(),)),
+        ):
+            with self.subTest(args=name):
+                search = SimpleNamespace(
+                    args=args,
+                    configs=configs,
+                    benchmark_batch=lambda configs, *, desc: results,
+                )
+                with self.assertRaises(exc.NoConfigFound):
+                    FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+
+    def test_finite_search_returns_the_fastest_finite_reading(self) -> None:
+        configs = [
+            Config(num_warps=1),
+            Config(num_warps=2),
+            Config(num_warps=4),
+            Config(num_warps=8),
+        ]
+        results = [
+            BenchmarkResult(config, lambda: None, perf, "ok", None)
+            for config, perf in zip(
+                configs, (-math.inf, 2.0, math.nan, 1.0), strict=True
+            )
         ]
         search = SimpleNamespace(
-            args=_make_carrier(((object(), ()),)),
+            args=(object(),),
             configs=configs,
             benchmark_batch=lambda configs, *, desc: results,
         )
 
-        with self.assertRaises(exc.NoConfigFound):
-            FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+        best = FiniteSearch._autotune(cast("object", search))  # type: ignore[arg-type]
+
+        self.assertEqual(best, configs[3])
 
     def test_base_search_propagates_no_config_and_cleans_up(self) -> None:
         search = self._make_base_search(_make_carrier(((object(), ()),)))

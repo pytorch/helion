@@ -11,13 +11,12 @@ from typing import Any
 import pytest
 import torch
 
-from test.test_cute_block_scaled_mma import _wrapper_plan
-
 import helion
 from helion._compiler.cute.block_scaled_config import block_scaled_workspace_shape
 from helion._compiler.cute.mxfp8_mma import _match_mxfp8
 from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import sole_block_scaled_plan as _wrapper_plan
 import helion.language as hl
 from helion.language import _tracing_ops
 from helion.language.matmul_ops import dot_scaled

@@ -122,6 +122,10 @@ from helion._compiler.cute.tcgen05_flattened_prefix import resolve_flat_nm_work
         + "_helion_native_grouped_rna._helion_cute_wrapper_plans = "
         + repr(flat_grouped_wrapper_plans(schedule))
         + "\n_helion_native_grouped_rna._helion_cute_disable_bake_tensor_shapes = True\n"
+        # The plans name the operands and the output with their types. The
+        # bias has no plan: the element type that the epilogue reads it in,
+        # by the launch's argument.
+        + '_helion_native_grouped_rna._helion_cute_compiled_dtypes = {3: "cutlass.Float32"}\n'
     )
 
 

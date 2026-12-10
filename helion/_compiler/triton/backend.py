@@ -214,6 +214,12 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def controls_fp_contraction(self) -> bool:
+        # Triton's ``enable_fp_fusion`` compile option (launcher_keyword_args());
+        # TileIR's front end feeds another compiler, which does not read it.
+        return self.uses_triton_compiler
+
+    @property
     def supports_eager_prepared_call(self) -> bool:
         return True
 
@@ -279,11 +285,15 @@ class TritonBackend(Backend):
     def supports_config_key(self, key: str) -> bool:
         if key == "host_tensor_descriptors":
             return self.name == "triton" and _compat.supports_host_tensor_descriptor()
-        if key in (
-            "cross_loop_pipeline",
+        if key == "cross_loop_pipeline":
+            # Barrier mode is portable Triton (inductor x_grid_barrier plus a
+            # cooperative launch, which ROCm exposes via
+            # hipDeviceAttributeCooperativeLaunch); the static/dynamic
+            # pipelines emit PTX waits and stay NVIDIA-only, see
+            # cross_loop_pipelines().
+            return self.uses_triton_compiler
+        if key == "cross_loop_inband_protocol":
             # distributed_ops lowers the in-band transport.
-            "cross_loop_inband_protocol",
-        ):
             return self.uses_triton_compiler and not _compat.is_hip()
         if key in ("load_cache_modifiers", "store_cache_modifiers"):
             return True
@@ -309,6 +319,16 @@ class TritonBackend(Backend):
         from ..autotuner_heuristics.triton import TRITON_HEURISTICS
 
         return TRITON_HEURISTICS
+
+    def cross_loop_pipelines(self) -> tuple[str, ...]:
+        if _compat.is_hip():
+            # static/dynamic arrival-counter waits lower to PTX spins
+            # (ld.acquire.gpu.global, bar.warp.sync, redux.sync.min); only the
+            # barrier lowering is target-portable today.  Inherited by Gluon
+            # and TileIR, which do not run on HIP today; the narrowing is
+            # correct for them too when they do.
+            return ("barrier",)
+        return super().cross_loop_pipelines()
 
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
         from ..._compat import get_mtia_tunable_fragments
@@ -909,6 +929,26 @@ class TritonBackend(Backend):
             ptx_option = f"--apply-controls {advanced_controls_file}"
             args.append(f"ptx_options={ptx_option!r}")
 
+        # Settings.fp_contraction=False: Triton compiles the kernel without
+        # contracting a multiply and an add into an FMA (no LLVM contract
+        # flags, ptxas --fmad=false), so for out = x * y + z the PTX keeps
+        #     mul.rn.f32  %r15, %r1, %r3;
+        #     add.rn.f32  %r7, %r15, %r5;
+        # where by default it has fma.rn.f32 %r7, %r1, %r3, %r5. tl.fma stays
+        # an FMA. The launch passes it to triton.compile with num_warps.
+        if not CompileEnvironment.current().settings.fp_contraction:
+            if supported is not None and "enable_fp_fusion" not in supported:
+                raise exc.BackendUnsupported(
+                    self.name,
+                    "fp_contraction=False: this Triton build has no "
+                    "enable_fp_fusion compile option",
+                )
+            # The setting's, over a config's own _triton_config_enable_fp_fusion
+            # (passed on above): the launch takes the keyword once, where a
+            # second would fail it with "keyword argument repeated".
+            args = [arg for arg in args if not arg.startswith("enable_fp_fusion=")]
+            args.append("enable_fp_fusion=False")
+
         return args
 
     def grid_barrier_stmt(self, sem_arg: str) -> str:
@@ -1182,6 +1222,118 @@ class GluonBackend(TritonBackend):
 
 
 class TritonHandlerOpOverrides(HandlerOpOverrides):
+    @staticmethod
+    def _bf16_helper_extremum(
+        handler: GenerateASTFromInductor, a: object, b: object, *, maximum: bool
+    ) -> str | None:
+        from torch._inductor import config as inductor_config
+        from torch._inductor.virtualized import V
+
+        from ..compile_environment import CompileEnvironment
+        from ..helper_function import HelperCodegen
+        from .reduce_ops import EXTREMUM_IS_MAXIMUM
+        from .reduce_ops import interpreter_hasattr
+
+        node = V.current_node
+        if (
+            not isinstance(handler.cg, HelperCodegen)
+            or CompileEnvironment.current().backend_name != "triton"
+            or inductor_config.use_fast_math
+            or node is None
+            or EXTREMUM_IS_MAXIMUM.get(node.target) is not maximum
+            or len(node.args) != 2
+            or not all(
+                isinstance(arg, torch.fx.Node)
+                and isinstance(arg.meta.get("val"), torch.Tensor)
+                and arg.meta["val"].dtype is torch.bfloat16
+                for arg in node.args
+            )
+        ):
+            return None
+        operation = (
+            handler.parent_handler.maximum
+            if maximum
+            else handler.parent_handler.minimum
+        )
+        check = interpreter_hasattr(handler.cg.device_function)
+        fresh = handler.cg.device_function.new_var
+        left, right = fresh("left_fp32"), fresh("right_fp32")
+        left_word, right_word = fresh("left_word"), fresh("right_word")
+        winner, winner_word = fresh("winner_fp32"), fresh("winner_word")
+        left_magnitude, right_magnitude = (
+            fresh("left_magnitude"),
+            fresh("right_magnitude"),
+        )
+        pick = fresh("pick_left")
+        result = fresh("extremum")
+
+        # Triton 3.7 and 3.9 interpreter handles carry array data. Widen
+        # their bf16 words into the high 16 bits of fp32, including subnormals.
+        widen = (
+            "({value}.to(tl.uint16, bitcast=True).to(tl.uint32) << 16)"
+            ".to(tl.float32, bitcast=True) if {value}.dtype == tl.bfloat16 else {value}"
+        )
+        operands = [handler._to_ast(value) for value in (a, b)]
+        left_wide, right_wide = [
+            expr_from_string(widen, value=operand) for operand in operands
+        ]
+        # On a host flushing denormals, compare distinct subnormals/zeros by
+        # their IEEE order. Negative words reverse, positive words flip sign.
+
+        def ordered(word: str) -> str:
+            return f"tl.where(({word} >> 31) != 0, {word} ^ 0xffffffff, {word} ^ 0x80000000)"
+
+        op = ">" if maximum else "<"
+        handler.cg.add_statement(
+            statement_from_string(
+                "if tl.constexpr({check}({a}, 'handle') and {check}({b}, 'handle')"
+                " and {check}({a}.handle, 'data')"
+                " and ({a}.dtype == tl.bfloat16 or {a}.dtype == tl.float32)"
+                " and ({b}.dtype == tl.bfloat16 or {b}.dtype == tl.float32)"
+                " and ({a}.dtype == tl.bfloat16 or {b}.dtype == tl.bfloat16)):\n"
+                f"    {left} = {{left_wide}}\n"
+                f"    {right} = {{right_wide}}\n"
+                f"    {winner} = {{numeric}}\n"
+                f"    {left_word} = {left}.to(tl.uint32, bitcast=True)\n"
+                f"    {right_word} = {right}.to(tl.uint32, bitcast=True)\n"
+                f"    {winner_word} = {winner}.to(tl.uint32, bitcast=True)\n"
+                # Preserve the installed operation's tie and NaN choice. If
+                # it canonicalizes a NaN, select an original NaN operand.
+                f"    {pick} = ({winner_word} == {left_word}) | "
+                f"(({left} != {left}) & ({winner_word} != {right_word}))\n"
+                f"    {left_magnitude} = {left_word} & 0x7fffffff\n"
+                f"    {right_magnitude} = {right_word} & 0x7fffffff\n"
+                f"    {pick} = tl.where((({left_magnitude} | {right_magnitude}) != 0)"
+                f" & (({left_magnitude} < 0x00800000) | ({right_magnitude} < 0x00800000))"
+                f" & ({left_magnitude} <= 0x7f800000) & ({right_magnitude} <= 0x7f800000),"
+                f" {ordered(left_word)} {op} {ordered(right_word)}, {pick})\n"
+                "    if {a}.dtype == tl.bfloat16 and {b}.dtype == tl.bfloat16:\n"
+                f"        {result} = tl.where({pick}, {{a}}, {{b}})\n"
+                "    else:\n"
+                f"        {result} = tl.where({pick}, {left_word}, {right_word}).to(tl.float32, bitcast=True)\n"
+                "else:\n"
+                f"    {result} = {{native}}",
+                a=operands[0],
+                b=operands[1],
+                check=ast.Name(id=check, ctx=ast.Load()),
+                left_wide=left_wide,
+                right_wide=right_wide,
+                numeric=handler._parse_op(operation(left, right)),
+                native=handler._parse_op(operation(a, b)),
+            )
+        )
+        return result
+
+    def maximum(
+        self, handler: GenerateASTFromInductor, a: object, b: object
+    ) -> str | None:
+        return self._bf16_helper_extremum(handler, a, b, maximum=True)
+
+    def minimum(
+        self, handler: GenerateASTFromInductor, a: object, b: object
+    ) -> str | None:
+        return self._bf16_helper_extremum(handler, a, b, maximum=False)
+
     def div_rn(
         self, handler: GenerateASTFromInductor, a: object, b: object
     ) -> str | None:

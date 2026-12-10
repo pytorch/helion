@@ -25,14 +25,16 @@ search there goes:
 2. on a miss, the kernel's arguments are saved to a temporary file, with the
    kernel call the search is timed behind, if any (``kernel_sequence``'s
    prelude: ``BenchmarkPrelude.save``), and the tuner process is sent that
-   file, the kernel's module (the file PyCodeCache loaded it from) and this
-   process's environment as it is now;
+   file, the kernel's module (the file PyCodeCache loaded it from), this
+   process's environment as it is now and whether a kernel of the sequence
+   runs right behind this one (``followed_in_sequence``);
 3. there, in that environment, the kernel is loaded from its module, bound
    to the arguments and searched as BoundKernel.autotune searches it here:
    by ``default_autotuner_fn``'s autotuner, behind the prelude
-   (``read_prelude``), whose cache layer writes the winner under the key
-   that a later process computes here, the prelude's fingerprint included
-   (a kernel whose config space differs there is searched here instead);
+   (``read_prelude``) and under the mark, which its final selection reads.
+   The autotuner's cache layer writes the winner under the key that a later
+   process computes here, the prelude's fingerprint included (a kernel whose
+   config space differs there is searched here instead);
 4. here, the winner comes back and the kernel compiles and runs with it in
    this process only: the tuner process never runs a kernel on this
    process's tensors, only on its copies.
@@ -77,6 +79,8 @@ from ...autotuner.base_search import BaseAutotuner
 from ...autotuner.benchmark_prelude import BenchmarkPrelude
 from ...autotuner.benchmark_prelude import PreludeUnsupported
 from ...autotuner.benchmark_prelude import active_prelude
+from ...autotuner.benchmark_prelude import followed_in_sequence
+from ...autotuner.benchmark_prelude import is_followed_in_sequence
 from ...autotuner.benchmark_prelude import read_prelude
 from ...autotuner.benchmark_prelude import timed_behind
 from ...autotuner.benchmark_worker import _set_pdeathsig
@@ -217,10 +221,12 @@ class _Search:
     PyCodeCache loaded under ``key`` from ``path``, on the arguments and
     behind the prelude in file ``job``, on CUDA device ``device``, the GPU at
     PCI location ``pci``, in the parent's environment ``environ``, with the
-    data fields ``settings`` of the parent's kernel's Settings. In the
-    parent the bound kernel's config space has the persistent caches'
-    fingerprint ``config_space``, and its autotuner the key ``cache_key`` in
-    the autotune cache (None for a search that keeps no entry)."""
+    data fields ``settings`` of the parent's kernel's Settings, and marked
+    ``followed`` where a kernel of its sequence runs right behind it
+    (``followed_in_sequence``). In the parent the bound kernel's config
+    space has the persistent caches' fingerprint ``config_space``, and its
+    autotuner the key ``cache_key`` in the autotune cache (None for a search
+    that keeps no entry)."""
 
     key: str
     path: str
@@ -233,6 +239,7 @@ class _Search:
     config_space: str
     cache_key: str | None
     skip_cache: bool
+    followed: bool
     kwargs: dict[str, object]
 
 
@@ -368,7 +375,10 @@ class _TunerProcess:
             index = device.index
             assert index is not None
             search = _Search(
-                key=fn.__module__,
+                # PyCodeCache's key, after which the tuner process names its
+                # copy of the module as it is named here: the code generated
+                # for a kernel that reads a module global imports that name.
+                key=sys.modules[fn.__module__].key,
                 path=fn.__code__.co_filename,
                 name=bound_kernel.kernel.name,
                 job=job,
@@ -388,6 +398,9 @@ class _TunerProcess:
                 config_space=_config_space(bound_kernel),
                 cache_key=_cache_key(autotuner),
                 skip_cache=skip_cache,
+                # The mark of KernelSequence's harness, a context variable of
+                # this process that the tuner process would not see.
+                followed=is_followed_in_sequence(),
                 kwargs=kwargs,
             )
             try:
@@ -587,7 +600,7 @@ def _search(search: _Search) -> _Found | _Declined:
     own_settings, kernel.settings = kernel.settings, settings
     token = _parent_cache_key.set(search.cache_key)
     try:
-        with timed_behind(prelude):
+        with timed_behind(prelude), followed_in_sequence(search.followed):
             bound_kernel = kernel.bind(args)
             # The config space can depend on the GPU that was current where
             # it was built (KNOWN_GAPS.md,

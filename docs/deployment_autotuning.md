@@ -166,15 +166,37 @@ before the B200 power limiter settles).  When the selection times in a
 warm L2 regime (`HELION_AUTOTUNE_L2_FLUSH=replay` or `0`), finalists tied
 within 1% are timed again per call flushed and the cold readings break the
 tie; `HELION_AUTOTUNE_TARGET_REGIME=call|replay|0|kernel` names the regime
-the kernel is scored in and selects by that column outright (see
-[Settings](api/settings.md)).  Where the kernel's surface names family
+the kernel is scored in and selects by that column outright, except that
+rotating-bank `0` selections (`HELION_AUTOTUNE_BENCHMARK_INPUT_BANKS > 1`
+with `HELION_AUTOTUNE_FINAL_L2_FLUSH=0` and `HELION_AUTOTUNE_TARGET_REGIME=0`)
+break sustained ties within 1% whose settled search readings diverge using
+alternating rested burst rounds (see [Settings](api/settings.md)).  Where the kernel's surface names family
 knobs (knobs whose value picks a distinct kernel body, such as the CuTe
 flash pipeline family), the best shortlisted config of up to two families
 the ranking would drop, each within 1.25x of the best reading, joins the
 shortlist and the survivors of the screen, so the steady windows, which
 run at the sustained power-capped clock, see every body in contention and
-not only the one the search's boost-clock windows preferred. On the CuTe
-backend the code a kernel runs without autotuning, when a compiler seed was
+not only the one the search's boost-clock windows preferred. The
+shortlist holds the search's best configs and the configs the search
+pinned, whatever it read for them. The pattern searches (the default
+search among them) pin the compiler's seeds, the user's seed configs and
+the autotuning reference config; a differential-evolution search pins
+them only when it starts from the best available configs
+(`from_best_available`).
+On the CuTe backend, whose heuristics plant 50 to 170 seeds for a
+tensor-core kernel, a compiler seed read beyond 1.25x of the search's
+best reading loses its pinned place, except the best four compiler
+seeds, the seed that stands for the kernel's default (next) and a seed
+that still holds a CUDA-event reading: where the search moved to the
+trace or to graph replays and did not read a seed again, that
+reading holds the launch's time on the host and is not compared with
+readings that leave it out, so the seed is read in the screen, or in the
+rounds where the shortlist is too short for a screen (where a budget sheds
+the screen, in the rounds only if their ranking takes it). The rounds of
+such a short shortlist take every shortlisted config that still holds a
+CUDA-event reading, a seed or not.
+On the CuTe backend the code a kernel runs without autotuning, when a
+compiler seed was
 promoted to its default config, runs the rounds as well whatever its screen
 reading, under the default's config or, where a search does not time
 repeats of generated code (see below), under whichever config with that
@@ -247,7 +269,12 @@ bank-cycle reading is a mean instead of the window's median: of the samples
 that did not stall (a replay that read more than a quarter above the window's
 median is left out, in a window of any length), without their lowest and
 highest tenth (fewer than ten samples are averaged whole). The final selection
-breaks ties between the medians of its rounds by the mean of the rounds. A
+breaks exact ties between the medians of its rounds by the mean of the rounds;
+in `HELION_AUTOTUNE_FINAL_L2_FLUSH=0` with `HELION_AUTOTUNE_TARGET_REGIME=0`
+(no second L2 regime), finalists tied within `tie_tolerance` (1%) at sustained
+clocks whose settled search readings diverge by more than `tie_tolerance` also
+run `tiebreak_rounds` alternating rested burst rounds (0.25 s idle, 0+5 ms
+windows) so power-capped ties do not pick a slower boost-clock config. A
 cycle that reads less than four timer steps per replay is read low, at most
 its median: there a sample one step above the median counts as stalled.
 
@@ -284,9 +311,10 @@ two windows sit more than 1% apart and each config's raw windows (a config's
 
 That timing policy has a version in the cache identity of every search with
 more than one bank, on every backend: results such searches cached under an
-earlier rule (the window's median, or the single long re-timing window) are
-searched again once, AOT tuning data collected with banks needs regenerating,
-and one-bank identities do not change.
+earlier rule (the window's median, the single long re-timing window, or
+before rested burst tie-breaking for `L2 off` sustained ties) are searched
+again once, AOT tuning data collected with banks needs regenerating, and
+one-bank identities do not change.
 
 With `HELION_AUTOTUNE_L2_FLUSH=replay`, each complete cycle starts after an L2
 clear. To measure a resident cycle instead, set `HELION_AUTOTUNE_L2_FLUSH=0`,
@@ -1083,6 +1111,8 @@ heuristic**.  At runtime, the heuristic picks a tuned config for the
 caller's shape in microseconds — no autotuner involved.  The pretuned
 kernels under [`pretuned_kernels/`](https://github.com/pytorch/helion/tree/main/pretuned_kernels)
 ship pretuned heuristic files that demonstrate this end-to-end.
+To publish a kernel together with its heuristic files on the Hugging Face
+Kernel Hub, see {doc}`hf_kernels`.
 
 ### When to use AOT
 

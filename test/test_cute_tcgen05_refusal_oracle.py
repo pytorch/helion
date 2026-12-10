@@ -290,7 +290,7 @@ class Refusal:
 
 
 HOIST_STRICT = "aux_fragment_hoist=True requires an exact-shape auxiliary operand"
-EXACT_AUX_STRICT = "requires an exact-shape rank-2 auxiliary operand"
+EXACT_AUX_STRICT = "requires an exact-shape auxiliary operand"
 
 CORPUS: list[Refusal] = [
     # ``validate_strategy_invariants``: tcgen05_cluster_n=2 without cluster_m=2
@@ -451,16 +451,22 @@ CORPUS: list[Refusal] = [
         base_config({ROUND: 4}, tcgen05_c_stages=2),
         "must divide tcgen05_c_stages=2",
     ),
-    # ``_normalize_split_k``: the config-level half of the split-K pipeline's
-    # envelope -- the flat pid type, a body whose only side effect is the
-    # tile store (``split_k_plain_body``), a K loop at least ``split`` tiles
-    # deep.  The pipeline keeps the plan facts (the one-CTA TMA pipeline, the
-    # tile family, one epilogue warp group).
+    # ``_normalize_split_k``: the config-level half of the split-K pipelines'
+    # envelopes -- the flat pid type's one-CTA grid, or a persistent pid
+    # type's static scheduler (``_persistent_split_k_refusal``), a body whose
+    # only side effect is the tile store (``split_k_plain_body``), a K loop
+    # at least ``split`` tiles deep.  The pipelines keep the plan facts (the
+    # TMA pipeline, the tile family, one epilogue warp group).
     Refusal(
-        "split_k_on_a_persistent_pid",
+        "split_k_beside_a_scheduler_warp",
         lambda: bind(plain_single),
-        base_config({TCGEN05_SPLIT_K_CONFIG_KEY: 2}),
-        f"tcgen05_split_k=2 {SPLIT_STRICT}",
+        base_config(
+            {TCGEN05_SPLIT_K_CONFIG_KEY: 2},
+            tcgen05_strategy="role_local_with_scheduler",
+            tcgen05_warp_spec_scheduler_warps=1,
+        ),
+        "tcgen05_split_k=2 on a persistent pid type needs the static persistent "
+        "scheduler",
     ),
     Refusal(
         "split_k_beyond_the_k_tiles",
@@ -659,7 +665,7 @@ LIVE: list[tuple[str, Callable[[], Any], dict[str, Any], type[Exception], str]] 
         ),
         clc_pair(),
         InvalidConfig,
-        "sched_stage_count=2 requires omitted shared-loop full role-local scheduler",
+        "sched_stage_count > 1 requires omitted shared-loop full role-local scheduler",
     ),
 ]
 

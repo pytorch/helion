@@ -7,14 +7,14 @@ This is required for negative scales, NaNs, graph replay and pointer replacement
 
 from __future__ import annotations
 
-import hashlib
 import importlib
-import linecache
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
 from .block_scaled_config import block_scaled_workspace_shape
+from .mxfp8_prepare import blocked_scale_position
+from .mxfp8_prepare import exec_entry
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -65,26 +65,48 @@ class _TileGeometry:
 _BYTE_REPLICATE = 0x0101010101010101
 
 
-def _scale_position(padded_groups: int) -> str:
-    return (
-        f"(row // 128 * {padded_groups // 4} + group // 4) * 512"
-        " + (row % 32) * 16 + ((row % 128) // 32) * 4 + group % 4"
-    )
-
-
 def preparation_source(plan: Mapping[str, object]) -> str:
     """Emit the two-operand byte permutation without any floating arithmetic."""
     m, n, k, bn, bk = (cast("int", plan[key]) for key in ("m", "n", "k", "bn", "bk"))
     mp, np, kp = block_scaled_workspace_shape(m, n, k, bn, bk)
     groups, padded_groups = k // 16, kp // 16
     tile = _TileGeometry(int(cast("int", plan.get("prepare_rows", TILE_ROWS))))
+    prefix_param = ", bounds: cute.Tensor" if "row_prefix_indices" in plan else ""
+    prefix_arg = ", bounds" if prefix_param else ""
+    has_output_scales = "row_multiplier_idx" in plan
+    scale_args = ", row: cute.Tensor, scalar: cute.Tensor" if has_output_scales else ""
+    scale_call = ", output_scales=(row, scalar)" if has_output_scales else ""
+    if "row_placement_slots" in plan:
+        scale_args += (
+            ", routes: cute.Tensor, owners: cute.Tensor, other_out: cute.Tensor"
+        )
+        scale_call += ", placement=(routes, owners, other_out)"
+    if "window_program" in plan:
+        scale_args += ", codes: cute.Tensor"
+        scale_call += ", window_codes=(codes,)"
+    if "k_prefix_block" in plan:
+        # The bound of each batch's K blocks (``block_scaled_k_prefix``).
+        scale_args += ", k_bounds: cute.Tensor"
+        scale_call += ", k_prefix=(k_bounds,)"
+    if "row_base_index" in plan:
+        # The device offset of the first row (``block_scaled_row_base``).
+        scale_args += ", row_base: cute.Tensor"
+        scale_call += ", row_base=(row_base,)"
+    if "companion" in plan:
+        # The launch state, then the arguments of the producer the launch
+        # runs on companion warps (``companion_block_scaled.py``).
+        scale_args += ", companion: tuple"
+        scale_call += ", companion=companion"
     if plan.get("fused") is not None:
-        # No preparation kernel: the consumer reads the sources directly.
+        # E4M3 rows and E8M0 atoms need no transform: the batched MXFP8
+        # consumer reads both sources as they are (``direct_entry``).
+        entry = "direct_entry" if plan.get("format") == "mxfp8" else "fused_entry"
+        calls = f"    _consumer.{entry}(a, b, sa, sb, output, alpha, stream{prefix_arg}{scale_call})\n"
         return (
             "@cute.jit\n"
             "def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, "
-            "workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream):\n"
-            "    _consumer.fused_entry(a, b, sa, sb, output, alpha, stream)\n"
+            f"workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream{prefix_param}{scale_args}):\n"
+            + calls
         )
     qa_bytes, qb_bytes = mp * padded_groups * 8, np * padded_groups * 8
     sa_bytes = mp * padded_groups
@@ -139,7 +161,6 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             lines.append(
                 f"    {source}_words = cute.make_tensor(cute.recast_ptr({source}.iterator, dtype=cutlass.Uint64), cute.make_layout(({cast('int', plan[side + '_span']) // 8},)))"
             )
-    scale_position = _scale_position(padded_groups)
     for (side, source, scale, rows, padded_rows, q_offset, sf_offset), (
         mode,
         first,
@@ -199,7 +220,7 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             lines.extend(
                 (
                     f"            words[{q_offset // 8} + row * {padded_groups} + group] = word",
-                    f"            sf_position = {sf_offset} + {scale_position}",
+                    f"            sf_position = {blocked_scale_position(sf_offset, 'row', 'group', padded_groups)}",
                     "            workspace[sf_position] = sf",
                 )
             )
@@ -300,23 +321,23 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             )
         lines.extend(
             (
-                f"                sf_words[({sf_offset} + {scale_position}) // 4] = packed",
+                f"                sf_words[({blocked_scale_position(sf_offset, 'row', 'group', padded_groups)}) // 4] = packed",
             )
         )
     lines.extend(
         (
             "",
             "@cute.jit",
-            "def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream):",
+            f"def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor, output: cute.Tensor, alpha: cutlass.Float32, stream: CUstream{prefix_param}{scale_args}):",
             f"    _prepare(a, b, sa, sb, workspace).launch(grid=({total_blocks}, 1, 1), block=({_PREPARE_THREADS}, 1, 1), stream=stream)",
-            "    _consumer(workspace, output, alpha, stream)",
+            f"    _consumer(workspace, output, alpha, stream{prefix_arg}{scale_call})",
         )
     )
     return "\n".join(lines) + "\n"
 
 
 def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
-    if plan.get("format") == "mxfp8":
+    if plan.get("format") == "mxfp8" and "block_scaled_batch_size" not in plan:
         from .mxfp8_prepare import make_mxfp8_entry
 
         return make_mxfp8_entry(plan)
@@ -326,12 +347,18 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
     from .block_scaled_runtime import Sm100BlockScaledGemm
 
     source = preparation_source(plan)
-    filename = f"<helion_block_scaled:{hashlib.sha256(source.encode()).hexdigest()}>"
-    namespace: dict[str, Any] = {
-        "cutlass": cutlass,
-        "cute": cute,
-        "CUstream": importlib.import_module("cuda.bindings.driver").CUstream,
-        "_consumer": Sm100BlockScaledGemm(
+    companion = None
+    if "companion" in plan:
+        from torch._inductor.codecache import PyCodeCache
+
+        joined = cast("Mapping[str, object]", plan["companion"])
+        companion = (
+            cast("int", joined["warps"]),
+            PyCodeCache.load(cast("str", joined["module"])),
+        )
+
+    def consumer() -> Sm100BlockScaledGemm:
+        return Sm100BlockScaledGemm(
             cast("int", plan["m"]),
             cast("int", plan["n"]),
             cast("int", plan["k"]),
@@ -349,20 +376,52 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
                 }[name]
                 for name in cast("tuple[str, ...]", plan["round_dtypes"])
             ),
+            operand_format="mxfp8" if plan.get("format") == "mxfp8" else "nvfp4",
             pdl=bool(plan.get("pdl", False)),
+            block_scaled_batch_size=cast(
+                "int | None", plan.get("block_scaled_batch_size")
+            ),
+            row_prefix_indices=cast(
+                "tuple[int, int | None] | None", plan.get("row_prefix_indices")
+            ),
+            row_prefix_comparison_int32=plan.get("row_prefix_comparison_int32") is True,
             fused=cast("dict[str, tuple[str, int]] | None", plan.get("fused")),
+            gated_columns=cast("int", plan.get("gated_columns", 0)),
+            gated_clamp=cast("tuple[float, float] | None", plan.get("gated_clamp")),
+            accumulator_stages=cast("int", plan.get("accumulator_stages", 1)),
+            scale_fold_threads=cast("int", plan.get("scale_fold_threads", 256)),
+            reuse_row_scale=plan.get("reuse_row_scale") is True,
+            row_scale_per_tile=plan.get("row_scale_per_tile") is True,
+            gated_lane_pairs=plan.get("gated_lane_pairs") is True,
+            retain_rhs=plan.get("retain_rhs") is True,
+            stream_rhs=plan.get("stream_rhs") is True,
+            idle_exit=plan.get("idle_exit") is True,
+            pooled=plan.get("pooled") is True,
+            rows_first=plan.get("rows_first") is True,
+            mixed_rows=plan.get("mixed_rows") is True,
+            epilogue_teams=cast("int", plan.get("epilogue_teams", 1)),
+            window_program=cast("tuple | None", plan.get("window_program")),
+            warp_route=plan.get("warp_route") is True,
             epilogue_n=int(cast("int", plan.get("epilogue_n", 64))),
-        ),
+            rhs_k_leading=plan.get("rhs_k_leading") is True,
+            k_prefix_block=cast("int", plan.get("k_prefix_block", 0)),
+            k_prefix_comparison_int32=plan.get("k_prefix_comparison_int32") is True,
+            balanced_workers=plan.get("balanced_workers") is True,
+            row_base=(
+                (
+                    cast("int", plan["row_base_index"]),
+                    cast("int", plan["row_base_shift"]),
+                )
+                if "row_base_index" in plan
+                else None
+            ),
+            companion=companion,
+        )
+
+    namespace: dict[str, Any] = {
+        "cutlass": cutlass,
+        "cute": cute,
+        "CUstream": importlib.import_module("cuda.bindings.driver").CUstream,
+        "_consumer": consumer(),
     }
-    linecache.cache[filename] = (
-        len(source),
-        None,
-        source.splitlines(keepends=True),
-        filename,
-    )
-    try:
-        exec(compile(source, filename, "exec"), namespace)
-    except BaseException:
-        linecache.cache.pop(filename, None)
-        raise
-    return namespace["_entry"]
+    return exec_entry(source, "helion_block_scaled", namespace)

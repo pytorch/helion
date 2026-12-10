@@ -50,12 +50,58 @@ class MaskElisionRefuted(exc.Base):
         return str(self)
 
 
+class InvariantStagingOverBudget(exc.Base):
+    """A pass that stages loads before their loops
+    (``mpp_matmul._hoist_invariant``) needs more threadgroup memory than
+    there is: generated again, its MPP ops read those loads as device views
+    (``plan_mpp_matmuls``' ``invariant_views``).  An ``exc.Base``, so
+    codegen's visitors pass it to ``generate_ast`` unwrapped."""
+
+    def report(self) -> str:
+        return str(self)
+
+
+class MppLinesUnavailable(exc.Base):
+    """An MPP plan's row values lie over rows whose layout keeps none of
+    them in one thread's registers (``mpp_lines.publish_lines``): generated
+    again, the plan keeps them in the Scalar layout.  An ``exc.Base``, so
+    codegen's visitors pass it to ``generate_ast`` unwrapped."""
+
+    def report(self) -> str:
+        return str(self)
+
+
+class RootsOverLaunch(exc.Base):
+    """The roots of a kernel, whose automatic thread counts were each fitted
+    alone (``MetalBackend.tile_loop_thread_count``), launch more threads
+    together than the budget, which their per-axis maximum takes, or under
+    MPP register runs planned for another thread count than the launch:
+    generated again, every root's tiles count together.  An ``exc.Base``,
+    so codegen's visitors pass it to ``generate_ast`` unwrapped."""
+
+    def report(self) -> str:
+        return str(self)
+
+
 class MetalRetry(RetryPolicy):
     """Metal's regeneration: a pass whose launch refutes its masks is
-    generated again under the uniform rule; ``MatmulFallback`` handles the
+    generated again under the uniform rule, one whose loads staged before
+    their loops need too much threadgroup memory with those loads read as
+    device views (``MetalBackend.finalize_kernel_def``), and one whose MPP
+    ops' layouts keep no row values in registers without lines
+    (``mpp_lines.publish_lines``), and one whose roots, fitted alone, launch
+    more threads together than the budget, or whose roots, planned apart,
+    are refused, with every root's tiles counted together
+    (``RootsOverLaunch``, ``joint_roots``); ``MatmulFallback`` handles the
     rest."""
 
-    signals = (MaskElisionRefuted, BackendUnsupported)
+    signals = (
+        MaskElisionRefuted,
+        InvariantStagingOverBudget,
+        MppLinesUnavailable,
+        RootsOverLaunch,
+        BackendUnsupported,
+    )
 
     def __init__(self) -> None:
         # Imported here: search_surface imports the compiler, which imports
@@ -70,21 +116,72 @@ class MetalRetry(RetryPolicy):
 
         backend = _metal_backend()
         backend.uniform_masks = False
+        backend.invariant_views = False
+        backend.mpp_lines_off = False
+        backend.joint_roots = False
+        backend.several_roots = False
+        backend.roots_apart_differ = False
         try:
             with self._matmul.scope():
                 yield
         finally:
             backend.uniform_masks = False
+            backend.invariant_views = False
+            backend.mpp_lines_off = False
+            backend.joint_roots = False
+            backend.several_roots = False
+            backend.roots_apart_differ = False
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
     ) -> Config | None:
-        if isinstance(signal, MaskElisionRefuted):
-            from .search_surface import _metal_backend
+        from .search_surface import _metal_backend
 
-            backend = _metal_backend()
+        backend = _metal_backend()
+        repaired = self._repair(signal, config, caller_graphs=caller_graphs)
+        if repaired is not None:
+            # The next pass finds anew whether planning its roots apart
+            # changes a count.
+            backend.roots_apart_differ = False
+        return repaired
+
+    def _repair(
+        self, signal: BaseException, config: Config, *, caller_graphs: bool
+    ) -> Config | None:
+        from .search_surface import _metal_backend
+
+        backend = _metal_backend()
+        if isinstance(signal, MaskElisionRefuted):
             if backend.uniform_masks:
                 return None
             backend.uniform_masks = True
             return config
-        return self._matmul.repair(signal, config, caller_graphs=caller_graphs)
+        if isinstance(signal, (RootsOverLaunch, BackendUnsupported)):
+            # A kernel of several roots that fails where planning its roots
+            # apart changed a count is planned again with every root's tiles
+            # counted together, as before; then a refusal goes on to the
+            # matmul fallback, whose next lowering is planned apart anew.
+            if (
+                backend.several_roots
+                and backend.roots_apart_differ
+                and not backend.joint_roots
+            ):
+                backend.joint_roots = True
+                return config
+            if isinstance(signal, RootsOverLaunch):
+                return None
+        if isinstance(signal, MppLinesUnavailable):
+            if caller_graphs or backend.mpp_lines_off:
+                return None
+            backend.mpp_lines_off = True
+            return config
+        if isinstance(signal, InvariantStagingOverBudget):
+            # A caller's graphs keep the first pass's planning.
+            if caller_graphs or backend.invariant_views:
+                return None
+            backend.invariant_views = True
+            return config
+        fallback = self._matmul.repair(signal, config, caller_graphs=caller_graphs)
+        if fallback is not None:
+            backend.joint_roots = False
+        return fallback

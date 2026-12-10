@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch._inductor import config
+from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
@@ -17,8 +18,12 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from ..runtime.kernel import _INT32_INDEX_LIMIT
+from ..runtime.kernel import _tensor_index_class
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     import sympy
     from torch._inductor.scheduler import BaseSchedulerNode
@@ -31,6 +36,10 @@ def python_wrapper() -> bool:
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.
+# emulate_precision_casts is not one of them: its rounding round trips are in
+# the IR the kernels are generated from, HelionKernel compiles its kernels
+# with Settings.fp_contraction=False, and link_toolkit_libdevice() links the
+# libdevice stock Inductor links under it.
 NUMERICS_MODES = (
     "strict_reduction",
     "batch_invariant",
@@ -38,7 +47,6 @@ NUMERICS_MODES = (
     "eager_numerics.division_rounding",
     "eager_numerics.disable_ftz",
     "eager_numerics.use_pytorch_libdevice",
-    "emulate_precision_casts",
 )
 
 
@@ -51,18 +59,78 @@ def numerics_modes() -> list[str]:
     ]
 
 
+def link_toolkit_libdevice() -> None:
+    """Link the CUDA toolkit's libdevice into the Triton kernels this process
+    compiles from now on, where Triton links its own copy otherwise: what
+    stock Inductor does while emulate_precision_casts is on
+    (compile_tasks._set_triton_libdevice_path, a process-wide Triton knob and
+    TRITON_LIBDEVICE_PATH, which processes started later inherit). A Helion
+    kernel compiles on its first call, outside the compile that generated it
+    (and the tuner process loads it again), so the kernel's module calls this
+    when it loads (HelionKernel.codegen_kernel()): libdevice.erf,
+    libdevice.tanh and the like then compute what stock's kernels compute
+    under the mode (bit for bit on every op measured on H100). No-op in a
+    PyTorch from before stock's libdevice switch, which has no such
+    function."""
+    from torch._inductor.runtime import compile_tasks
+
+    link = getattr(compile_tasks, "_set_triton_libdevice_path_impl", None)
+    if link is not None:
+        link()
+
+
 def names_rdim(rnumel: sympy.Expr) -> bool:
     """Whether HelionKernel.rdim_code() can name an rdim of `rnumel` elements,
-    so that its reduction can be persistent. Not for an rdim of fewer
-    than 16 that is not a power of two: Helion sizes a factory's dim of under
-    16 by its value, so hl.zeros([tile_x, 12]).size(1) is 12 rather than the
-    reduction dim of in0[tile_x, :], and hl.arange(12) beside the slice fails
-    with "Attempting to broadcast a dimension of length 12". Such an rdim keeps
-    a loop over tile_r, of one block."""
-    if not rnumel.is_Integer:
+    so that its reduction can be persistent: any static rdim. A factory's dim
+    names an rdim of 16 or more, or a power of two (factory_names_rdim());
+    a shorter one is named by an input's full rdim, in0[tile_x, :].size(1)
+    (HelionKernel.codegen_rdim()), and a persistent kernel that reads no input
+    along it keeps a loop over tile_r of one block
+    (HelionScheduling.create_kernel_choices())."""
+    return bool(rnumel.is_Integer)
+
+
+def indexes_with_int32(sizes: Sequence[sympy.Expr | int]) -> bool:
+    """Whether Helion's automatic index width is Int32 for a kernel whose
+    largest tensor has `sizes`: the test it applies to each tensor of a
+    kernel (runtime.kernel._tensor_index_class: Int64 for more than
+    2**31 - 1 elements, or for none with a dim beyond that).  False for
+    symbolic sizes, whose width Helion picks per call."""
+    if not all(isinstance(size, int) or size.is_Integer for size in sizes):
         return False
-    size = int(rnumel)
+    tensor = torch.empty([int(size) for size in sizes], device="meta")
+    return _tensor_index_class(tensor, _INT32_INDEX_LIMIT) == 0
+
+
+def factory_names_rdim(size: int) -> bool:
+    """Whether a factory beside a tile names an rdim of `size` elements,
+    hl.zeros([tile_x, size]).size(1): not for an rdim of fewer than 16 that is
+    not a power of two, which Helion sizes by its value, so
+    hl.zeros([tile_x, 12]).size(1) is 12 rather than the reduction dim of
+    in0[tile_x, :], and hl.arange(12) beside the slice fails with "The size of
+    tensor a (u1) must match the size of tensor b (12)"."""
     return size >= 16 or size == next_power_of_2(size)
+
+
+# The feature Inductor's mix-order check reads from PyTorch 2.17 on
+# (https://github.com/pytorch/pytorch/pull/207497); None in the releases
+# whose check asks for the Triton backend by name.
+MIX_ORDER_REDUCTION: BackendFeature | None = getattr(
+    BackendFeature, "MIX_ORDER_REDUCTION", None
+)
+# The features with which CSEProxy propagates the dtypes and shapes of op
+# results, and upcast_compute_type() computes fp16 and bf16 in fp32, for a
+# backend not called "triton" (https://github.com/pytorch/pytorch/pull/207499);
+# None before PyTorch 2.17, which does so for Inductor's own backends by name.
+DTYPE_SHAPE_PROPAGATION: BackendFeature | None = getattr(
+    BackendFeature, "DTYPE_SHAPE_PROPAGATION", None
+)
+UPCAST_TO_FP32: BackendFeature | None = getattr(BackendFeature, "UPCAST_TO_FP32", None)
+# The feature with which Inductor's post-grad pattern passes rewrite softmax to
+# online softmax for a backend not called "triton"
+# (https://github.com/pytorch/pytorch/pull/207498); None before PyTorch 2.17,
+# whose rewrite is Triton's alone (HelionPostGradPass applies a copy).
+ONLINE_SOFTMAX: BackendFeature | None = getattr(BackendFeature, "ONLINE_SOFTMAX", None)
 
 
 def mix_order_split(xnumel: int, device: torch.device) -> int | None:

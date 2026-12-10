@@ -84,10 +84,12 @@ class KernelCompiler:
                 if rewrite_ast:
                     hf.backend_rewrote_ast = self.customize_ast(hf)
                 self.propagate_types(hf)
-                # Before lowering, whose analyses ask for it.
                 self.find_kernel_local_scratch(hf)
                 self.env.check_config_values_unspecialized()
                 self.finalize_config()
+                from .host_tensor_aliases import resolve_stable_tensor_aliases
+
+                resolve_stable_tensor_aliases(hf)
                 self.lower(hf)
                 self.env.check_config_values_unspecialized()
             return hf

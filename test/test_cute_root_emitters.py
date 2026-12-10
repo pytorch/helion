@@ -31,6 +31,8 @@ ROOT_ORDER = (
     "register_subblocks",
     "radix_selection",
     "requested_computed_fragment",
+    "nvfp4_attention_sm120",
+    "bf16_kv_attention_sm120",
     "block_scaled",
     "topk",
     "register_region",
@@ -54,6 +56,8 @@ GENERATOR_ORDER = (
     "flat_grouped_native",
     "bounded_cache",
     "split_k_cluster",
+    "ragged_k_gemm",
+    "companion_pipeline",
     "split_k_workspace",
     "materialized_fission",
     "ordered_phases",
@@ -78,7 +82,7 @@ class TestRootEmitterRegistry(unittest.TestCase):
             for value in vars(emitters).values()
             if isinstance(value, PlannedRootEmitter)
         ]
-        self.assertEqual(len(planned), 13)
+        self.assertEqual(len(planned), 15)
         for emitter in planned:
             self.assertIsNone(getattr(state.root_plans, emitter.slot), emitter.name)
             self.assertTrue(callable(emitters._entry(emitter.module, emitter.entry)))

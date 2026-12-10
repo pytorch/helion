@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import functools
+import math
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -99,44 +100,58 @@ def _python_mod_operands(node: ast.AST) -> list[ast.expr] | None:
     return None
 
 
-def _literal_int(node: ast.expr, bounds: dict[str, tuple[int, int]]) -> int | None:
+def _literal_int(node: ast.expr, bounds: dict[str, tuple[int, int, int]]) -> int | None:
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node.value
     if isinstance(node, ast.Name):
         value = bounds.get(node.id)
         if value is not None and value[0] == value[1]:
             return value[0]
+    if (
+        isinstance(node, ast.Call)
+        and call_path_str(node.func) in _INTEGER_CASTS
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        value = _literal_int(node.args[0], bounds)
+        return value if value is not None and 0 <= value <= _INT32_MAX else None
     return None
 
 
-def _checked_interval(low: int, high: int) -> tuple[int, int] | None:
+def _checked_interval(
+    low: int, high: int, step: int = 1
+) -> tuple[int, int, int] | None:
     # Generated scalar indices are routinely wrapped in cutlass.Int32.  Keep
     # the whole proof domain in signed int32 even when an outer cast spells
     # Int64/Uint64: proving a larger intermediate would otherwise overlook an
     # inner Int32 wrap.  Large-index kernels simply retain their guards.
     if 0 <= low <= high <= _INT32_MAX:
-        return low, high
+        return low, high, 0 if low == high else max(1, step)
     return None
 
 
 def _integer_interval(
     node: ast.expr,
     *,
-    bounds: dict[str, tuple[int, int]],
+    bounds: dict[str, tuple[int, int, int]],
     thread_block_dims: tuple[int, int, int],
     block_grid_dims: tuple[int, int, int],
-) -> tuple[int, int] | None:
-    """Return a nonnegative interval, rejecting unsupported or wrapping math."""
+) -> tuple[int, int, int] | None:
+    """Return a nonnegative ``(low, high, step)`` interval where every value
+    satisfies ``low <= v <= high`` and ``(v - low) % step == 0`` (``step == 0``
+    for constants), rejecting unsupported or wrapping math."""
     if isinstance(node, ast.Constant) and type(node.value) is int:
-        return _checked_interval(node.value, node.value)
+        return _checked_interval(node.value, node.value, 0)
     if isinstance(node, ast.Name):
         return bounds.get(node.id)
     thread_axis = _axis_index(node, "thread_idx")
     if thread_axis is not None:
-        return 0, thread_block_dims[thread_axis] - 1
+        dim = thread_block_dims[thread_axis]
+        return 0, dim - 1, 0 if dim == 1 else 1
     block_axis = _axis_index(node, "block_idx")
     if block_axis is not None:
-        return 0, block_grid_dims[block_axis] - 1
+        dim = block_grid_dims[block_axis]
+        return 0, dim - 1, 0 if dim == 1 else 1
     if isinstance(node, ast.Call):
         operands = _python_mod_operands(node)
         if operands is not None:
@@ -152,7 +167,12 @@ def _integer_interval(
             )
             if dividend is None or divisor is None or not divisor[0] == divisor[1] > 0:
                 return None
-            return _checked_interval(0, min(dividend[1], divisor[0] - 1))
+            d = divisor[0]
+            if dividend[0] // d == dividend[1] // d:
+                return _checked_interval(dividend[0] % d, dividend[1] % d, dividend[2])
+            g = math.gcd(dividend[2], d)
+            rem = dividend[0] % g
+            return _checked_interval(rem, d - g + rem, g)
         if (
             call_path_str(node.func) not in _INTEGER_CASTS
             or len(node.args) != 1
@@ -167,7 +187,7 @@ def _integer_interval(
         )
         if value is None:
             return None
-        return _checked_interval(value[0], value[1])
+        return _checked_interval(value[0], value[1], value[2])
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
         return _integer_interval(
             node.operand,
@@ -193,8 +213,10 @@ def _integer_interval(
         return None
     if isinstance(node.op, ast.Add):
         low, high = left[0] + right[0], left[1] + right[1]
+        step = math.gcd(left[2], right[2])
     elif isinstance(node.op, ast.Sub):
         low, high = left[0] - right[1], left[1] - right[0]
+        step = math.gcd(left[2], right[2])
     elif isinstance(node.op, ast.Mult):
         products = (
             left[0] * right[0],
@@ -203,20 +225,37 @@ def _integer_interval(
             left[1] * right[1],
         )
         low, high = min(products), max(products)
+        if left[0] == left[1]:
+            step = left[0] * right[2]
+        elif right[0] == right[1]:
+            step = right[0] * left[2]
+        else:
+            step = math.gcd(
+                left[2] * right[0],
+                math.gcd(right[2] * left[0], left[2] * right[2]),
+            )
     elif isinstance(node.op, ast.FloorDiv) and right[0] == right[1] > 0:
-        low, high = left[0] // right[0], left[1] // right[0]
+        d = right[0]
+        low, high = left[0] // d, left[1] // d
+        step = left[2] // d if left[2] % d == 0 else 1
     elif isinstance(node.op, ast.Mod) and right[0] == right[1] > 0:
-        low, high = 0, min(left[1], right[0] - 1)
+        d = right[0]
+        if left[0] // d == left[1] // d:
+            low, high, step = left[0] % d, left[1] % d, left[2]
+        else:
+            g = math.gcd(left[2], d)
+            rem = left[0] % g
+            low, high, step = rem, d - g + rem, g
     else:
         return None
-    return _checked_interval(low, high)
+    return _checked_interval(low, high, step)
 
 
 def _range_interval(
     node: ast.expr,
     *,
-    bounds: dict[str, tuple[int, int]],
-) -> tuple[int, int] | None:
+    bounds: dict[str, tuple[int, int, int]],
+) -> tuple[int, int, int] | None:
     if not isinstance(node, ast.Call) or _call_path(node.func) not in {
         ("range",),
         ("cutlass", "range_constexpr"),
@@ -237,7 +276,7 @@ def _range_interval(
     if start < 0 or stop <= start or step <= 0:
         return None
     last = start + ((stop - start - 1) // step) * step
-    return _checked_interval(start, last)
+    return _checked_interval(start, last, step)
 
 
 def _supported_body(statements: list[ast.stmt]) -> bool:
@@ -331,7 +370,7 @@ def _integer_kind(node: ast.expr, kinds: dict[str, str]) -> str | None:
 def _loop_target_kind(
     loop: ast.For,
     kinds: dict[str, str],
-    interval: Callable[[ast.expr], tuple[int, int] | None],
+    interval: Callable[[ast.expr], tuple[int, int, int] | None],
 ) -> str | None:
     """The kind of a loop's counter: a staged loop counts in the integer its
     bounds promote to (Int32 for Int32 bounds and Python ints the interval
@@ -391,7 +430,7 @@ class _Simplifier:
     def expression(
         self,
         node: ast.expr,
-        bounds: dict[str, tuple[int, int]],
+        bounds: dict[str, tuple[int, int, int]],
         kinds: dict[str, str],
     ) -> ast.expr:
         parent = self
@@ -401,6 +440,10 @@ class _Simplifier:
             thread_block_dims=self.thread_block_dims,
             block_grid_dims=self.block_grid_dims,
         )
+
+        def range_only(expr: ast.expr) -> tuple[int, int] | None:
+            res = interval(expr)
+            return None if res is None else (res[0], res[1])
 
         class Transformer(ast.NodeTransformer):
             def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
@@ -415,7 +458,7 @@ class _Simplifier:
             def visit_Compare(self, node: ast.Compare) -> ast.AST:
                 visited = self.generic_visit(node)
                 assert isinstance(visited, ast.Compare)
-                if comparison_is_always_true(visited, interval):
+                if comparison_is_always_true(visited, range_only):
                     parent.changed += 1
                     return ast.copy_location(ast.Constant(value=True), visited)
                 return visited
@@ -493,7 +536,7 @@ class _Simplifier:
     def block(
         self,
         statements: list[ast.stmt],
-        bounds: dict[str, tuple[int, int]],
+        bounds: dict[str, tuple[int, int, int]],
         kinds: dict[str, str],
     ) -> list[ast.stmt]:
         result: list[ast.stmt] = []
@@ -662,8 +705,12 @@ def simplify_proven_bounds(
     marker_suffix = 0
     while f"{_MARKER_PREFIX}{marker_suffix}_abi_version" in occupied_names:
         marker_suffix += 1
-    initial_bounds = {name: (value, value) for name, value in constexpr_values.items()}
-    initial_bounds.update({name: (value, value) for name, value in exact_sizes.items()})
+    initial_bounds = {
+        name: (value, value, 0) for name, value in constexpr_values.items()
+    }
+    initial_bounds.update(
+        {name: (value, value, 0) for name, value in exact_sizes.items()}
+    )
     rewritten = simplifier.block(
         body, initial_bounds, dict.fromkeys(constexpr_values, _PYTHON)
     )

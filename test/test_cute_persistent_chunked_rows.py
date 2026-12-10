@@ -18,6 +18,7 @@ cyclic lanes its parallel scan walks.  The kernels render on CPU; the
 from __future__ import annotations
 
 import functools
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -32,6 +33,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import with_exact_division
+from helion._testing.cute_index_math import group_affine_config
+from helion._testing.cute_index_math import group_affine_reference
+from helion._testing.cute_index_math import group_affine_rows
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -148,6 +152,34 @@ def _shifted_args(
     return content, position
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _cat_norm(a: torch.Tensor, b: torch.Tensor, y: torch.Tensor) -> None:
+    # A BatchNorm over a cat of two channel parts (DenseNet's dense blocks),
+    # its row named by a tensor factory, which has no ``reduction_loops``
+    # slot: 4 channels of 32 images of 64 pixels, 2048 elements each, each
+    # part read behind its channel range.
+    for tile_c in hl.tile(4):
+        rdim = hl.zeros([tile_c, 2048]).size(1)
+        r = hl.arange(rdim)
+        c = tile_c.index.reshape([tile_c, 1])
+        in_a = c < 2
+        va = hl.load(a, [64 * c + 128 * (r // 64) + r % 64], extra_mask=in_a)
+        vb = hl.load(b, [64 * (c - 2) + 128 * (r // 64) + r % 64], extra_mask=c >= 2)
+        v = torch.where(in_a, va.to(torch.float32), vb.to(torch.float32))
+        mean = torch.sum(v, -1) / 2048.0
+        d = v - mean.reshape([tile_c, 1])
+        var = torch.sum(d * d, -1) / 2048.0
+        rstd = torch.rsqrt(var + 1e-5).reshape([tile_c, 1])
+        y[64 * c + 256 * (r // 64) + r % 64] = (d * rstd).to(y.dtype)
+
+
+def _cat_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
+    parts = [
+        torch.randn(32 * 2 * 64, dtype=torch.bfloat16, device=device) for _ in "ab"
+    ]
+    return (*parts, torch.empty(32 * 4 * 64, dtype=torch.bfloat16, device=device))
+
+
 def _config(
     bound: BoundKernel, vec_width: int, *, row_block: int = 1, threads: int = 32
 ) -> helion.Config:
@@ -179,13 +211,14 @@ def _code(
     vec_width: int,
     *,
     row_block: int = 1,
+    threads: int = 32,
     exact_division: bool = False,
 ) -> str:
     if exact_division:
         kernel = with_exact_division(kernel)
     with mock_cuda_unavailable(), forbid_native_compile():
         bound = cpu_bind(kernel, args)
-        config = _config(bound, vec_width, row_block=row_block)
+        config = _config(bound, vec_width, row_block=row_block, threads=threads)
         assert bound.config_spec.normalized_config(config).reduction_loops == [None]
         return bound.to_code(config)
 
@@ -221,11 +254,54 @@ def test_each_chunk_takes_one_packet(vec_width: int) -> None:
             assert code.count(lanes) == 1, code
 
 
+@pytest.mark.parametrize(("threads", "vec_width"), [(256, 4), (512, 2)])
+def test_chunks_keep_the_requested_warps(threads: int, vec_width: int) -> None:
+    # A factory-sized row of 2048 elements over 256 threads of 4-wide
+    # packets: two chunks a thread, 1024 elements apart, on all eight warps,
+    # folded across them by the two-stage shared reduce.  One warp would walk
+    # 64 lanes, past the lanes it holds as whole vectors, and fell to cyclic
+    # scalar lanes whatever the config asked for.
+    lanes = 2048 // threads
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_cat_norm, _cat_args())
+        assert not bound.config_spec.reduction_loops.valid_block_ids()
+        code = bound.to_code(_config(bound, vec_width, threads=threads))
+    assert f"block=({threads}, 1, 1)" in code, code
+    assert f"for synthetic_lane_1 in cutlass.range_constexpr({lanes}):" in code, code
+    assert (
+        f"synthetic_lane_1 // {vec_width} * {threads * vec_width}"
+        f" + synthetic_lane_1 % {vec_width}"
+    ) in code, code
+    assert f"group_span={threads}" in code, code
+    # One packet a chunk of each part, one store a chunk.
+    packet = f"ir.VectorType.get([{vec_width}], cutlass.Uint16.mlir_type)"
+    assert code.count(packet) == 2 * (lanes // vec_width), code
+    assert code.count("_cute_store_u16_vec(") == lanes // vec_width, code
+
+
+@pytest.mark.parametrize(("threads", "vec_width"), [(64, 4), (128, 2)])
+def test_chunks_one_warp_holds_keep_one_warp(threads: int, vec_width: int) -> None:
+    # 512 elements: one warp holds them as whole vectors (16 lanes a thread,
+    # chunks 32 * V apart), and its shuffles fold them with no shared round
+    # trip, so the row keeps one warp whatever the config asks for.
+    code = _code(_shifted_softmax, _shifted_args(4, 512), vec_width, threads=threads)
+    assert "block=(32, 1, 1)" in code, code
+    assert "for synthetic_lane_1 in cutlass.range_constexpr(16):" in code, code
+    assert (
+        f"synthetic_lane_1 // {vec_width} * {32 * vec_width}"
+        f" + synthetic_lane_1 % {vec_width}"
+    ) in code, code
+    assert "group_span=" not in code, code
+
+
 def test_one_packet_per_thread_keeps_its_layout() -> None:
     code = _code(_shifted_softmax, _shifted_args(4, 512), 16)
     assert "for synthetic_lane_1 in cutlass.range_constexpr(16):" in code, code
     assert "reduction_lane_base_1 + cutlass.Int32(synthetic_lane_1)" in code, code
-    assert "synthetic_lane_1 //" not in code, code
+    # No chunk of lanes (``synthetic_lane_1 // V * 32V``) in any address.
+    # The shifted rows' loads, which fill a register cache, read their lanes
+    # off two 8-element packets under a run-time alignment guard.
+    assert not re.search(r"synthetic_lane_1 // \d+ \*", code), code
     assert code.count("ir.VectorType.get([16], cutlass.Uint16.mlir_type)") == 1, code
 
 
@@ -417,8 +493,10 @@ def _row_flags(x: torch.Tensor) -> torch.Tensor:
 
 
 @functools.cache
-def _cuda_shifted() -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
-    args = _shifted_args(64, 512, DEVICE)
+def _cuda_shifted(
+    width: int = 512,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    args = _shifted_args(64, width, DEVICE)
     content, position = (arg.float() for arg in args)
     x = content + position
     expected = torch.softmax(x, dim=-1).to(torch.bfloat16)
@@ -427,12 +505,55 @@ def _cuda_shifted() -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
 
 @pytest.mark.cuda
 @skipIfNotCUDA()
-@pytest.mark.parametrize("vec_width", [1, 4, 8, 16])
-def test_cuda_chunked_rows_match_eager(vec_width: int) -> None:
-    args, expected = _cuda_shifted()
+@pytest.mark.parametrize(
+    ("vec_width", "threads", "width"),
+    [
+        (1, 32, 512),
+        (4, 32, 512),
+        (8, 32, 512),
+        (16, 32, 512),
+        (4, 256, 2048),
+        (2, 512, 2048),
+    ],
+)
+def test_cuda_chunked_rows_match_eager(
+    vec_width: int, threads: int, width: int
+) -> None:
+    args, expected = _cuda_shifted(width)
     bound = _shifted_softmax._bind_isolated(args)
-    out = bound.compile_config(_config(bound, vec_width))(*args)
+    out = bound.compile_config(_config(bound, vec_width, threads=threads))(*args)
     torch.testing.assert_close(out, expected, atol=2e-5, rtol=1e-2)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(("threads", "vec_width"), [(32, 4), (256, 4), (512, 2)])
+def test_cuda_cat_rows_keep_their_warps(threads: int, vec_width: int) -> None:
+    torch.manual_seed(0)
+    a, b, y = _cat_args(DEVICE)
+    x = torch.cat([a.view(32, 2, 64), b.view(32, 2, 64)], 1).float()
+    mean = x.mean((0, 2), keepdim=True)
+    var = x.var((0, 2), unbiased=False, keepdim=True)
+    expected = ((x - mean) * torch.rsqrt(var + 1e-5)).to(torch.bfloat16).flatten()
+    bound = _cat_norm._bind_isolated((a, b, y))
+    bound.compile_config(_config(bound, vec_width, threads=threads))(a, b, y)
+    torch.testing.assert_close(y, expected, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_chunked_group_rows_match_eager() -> None:
+    # Each chunk's four lanes read one channel's weight and bias through the
+    # chunk's first element (lane_invariant_division's chunked offsets).
+    torch.manual_seed(0)
+    x = torch.randn(4096, 64, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(128, dtype=torch.bfloat16, device=DEVICE)
+    bias = torch.randn(128, dtype=torch.bfloat16, device=DEVICE)
+    bound = group_affine_rows._bind_isolated((x, weight, bias))
+    out = bound.compile_config(group_affine_config(bound))(x, weight, bias)
+    torch.testing.assert_close(
+        out, group_affine_reference(x, weight, bias), atol=2e-2, rtol=1e-2
+    )
 
 
 @pytest.mark.cuda

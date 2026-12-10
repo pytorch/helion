@@ -1,0 +1,12 @@
+{
+"kernels":{"_fill_situ_bf16_factors":"3c4d0c40722894e6909c663e47f80e672474797d2fe65c11dd4d6c72c12dd75d"},
+"settings":[
+{"allow_warp_specialize":true,"autotune_config_overrides":{"cute_pdl":false},"autotune_force_persistent":false,"backend":"cute","cute_exact_division":true,"cute_flash_env_overrides":{},"cute_flat_edge_tma":true,"cute_flatten_nested_reductions":false,"cute_full_slice_matmul_tiling":false,"cute_graph_cse":true,"cute_materialize_transformed_operands":false,"cute_promote_half_atomic_outputs":false,"cute_region_fission":false,"cute_rng_stream":"auto","cute_segmented_matmul_tiling":false,"cute_stage_unaligned_operands":true,"cute_structural_policy":null,"debug_dtype_asserts":false,"disable_autotuner_heuristics":false,"distributed":false,"dot_precision":"tf32","fast_math":false,"index_dtype":null,"megakernel_timeline":null,"output_origin_lines":true,"persistent_reserved_sms":0,"ref_mode":"off","split_k_reduction":"accumulator","static_shapes":true,"torch_compile_fusion":false}
+],
+"configs":[
+{"block_sizes":[]}
+],
+"bindings":[
+{"args":[{"id":0,"t":"tensor"},{"id":1,"t":"tensor"},{"id":2,"t":"tensor"},{"t":"float","v":"0x1.0000000000000p+2"},{"t":"float","v":"0x1.9000000000000p+4"}],"binding":"0b166dc48df1836e8fa2da63","cell":"ep2/decode/balanced/mxfp8-staged/inference/situ_glu","config":0,"kernel":"_fill_situ_bf16_factors","regime":"cold","settings":0,"storages":[{"nbytes":131072,"residue":3072},{"nbytes":262144,"residue":3072},{"nbytes":262144,"residue":3072}],"tensors":[{"dtype":"bfloat16","offset":0,"shape":[65536],"storage":0,"strides":[1]},{"dtype":"float32","offset":0,"shape":[65536],"storage":1,"strides":[1]},{"dtype":"float32","offset":0,"shape":[65536],"storage":2,"strides":[1]}]}
+]
+}

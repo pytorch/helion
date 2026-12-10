@@ -69,6 +69,103 @@ def host_modes_trusted() -> bool:
     )
 
 
+def exact_tensor(value: object) -> bool:
+    """Whether ``value`` is a plain ``torch.Tensor`` or ``nn.Parameter``: its
+    class is one of the two itself. By identity: the ``==`` and the hash of a
+    class are its metaclass's to answer, so a membership test takes a
+    subclass that says it is ``torch.Tensor``."""
+    kind = type(value)
+    return kind is torch.Tensor or kind is torch.nn.Parameter
+
+
+def _holds_none_of_its_own(mode: object, name: str) -> bool:
+    """Whether ``mode`` holds no attribute ``name`` of its own, asked of
+    builtin objects alone: its ``__dict__`` is exactly a ``dict`` (one of a
+    subclass answers ``in`` by what the subclass defines) and every key of
+    it is exactly a ``str`` (a key of a subclass answers the ``==`` of the
+    lookup itself)."""
+    own = vars(mode)
+    return (
+        type(own) is dict and all(type(key) is str for key in own) and name not in own
+    )
+
+
+def _registered_dispatch(kind: type) -> object:
+    """The ``__torch_dispatch__`` that a class of HOST_DISPATCH_MODES was
+    registered with, None for any other class. The class is looked up by
+    identity: a dict asks a key's hash and ``==``, which the metaclass of a
+    class answers."""
+    return next(
+        (hook for known, hook in HOST_DISPATCH_MODES.items() if known is kind), None
+    )
+
+
+def call_modes_held() -> bool:
+    """Whether no torch mode around the caller of a bind can run Python of
+    the caller's inside a host torch call: what a bind that reasons from the
+    tensors its host code makes asks where it begins. It asks builtin
+    objects alone, so that the question itself runs none, and calls nothing
+    of host_modes_trusted, which asks a mode's class and ``__dict__`` by
+    their own answers.
+
+    The pre-dispatch stack is empty; every function mode is a stock
+    torch.device context whose class keeps its import-time
+    ``__torch_function__`` and which holds none of its own
+    (``_holds_none_of_its_own``); every dispatch mode is an instance of
+    exactly a class of HOST_DISPATCH_MODES, by identity, that keeps its
+    registered ``__torch_dispatch__`` and which holds none of its own; and
+    none is a ``FakeTensorMode``. The registered ``__torch_dispatch__`` of a
+    ``FakeTensorMode`` hands every call to a method of the instance
+    (``dispatch``), which a caller can replace on the instance, and which
+    calls further methods of the instance and reads its state (its
+    converter, its shape environment), so a fake mode of the caller's can
+    answer a host torch call with a tensor of any layout. The other classes
+    of HOST_DISPATCH_MODES are Helion's own, and their hooks call no method
+    of the instance.
+
+    This is asked of the call that a bind is made for, and no cache key
+    holds it: a bind that rests on the answer asks it again of every call
+    that it launches (``launch_modes_held``). A bind that is made
+    while Dynamo captures is not asked this: Dynamo of PyTorch 2.13 does
+    not trace a read of the dispatch stack, and the answer is False."""
+    if torch.compiler.is_dynamo_compiling():
+        return False
+    return (
+        not _len_torch_dispatch_stack_pre_dispatch()
+        and all(
+            type(mode := torch._C._get_function_stack_at(i)) is DeviceContext
+            and _holds_none_of_its_own(mode, "__torch_function__")
+            for i in range(torch._C._len_torch_function_stack())
+        )
+        and DeviceContext.__dict__.get("__torch_function__") is _DEVICE_CONTEXT_HOOK
+        and all(
+            type(mode) is not FakeTensorMode
+            and (hook := _registered_dispatch(kind := type(mode))) is not None
+            and inspect.getattr_static(kind, "__torch_dispatch__") is hook
+            and _holds_none_of_its_own(mode, "__torch_dispatch__")
+            for mode in _get_current_dispatch_mode_stack()
+        )
+    )
+
+
+def launch_modes_held() -> bool:
+    """``call_modes_held`` for a launch of a bind that was asked it where it
+    began, asked on every call: with no torch function mode, no dispatch
+    mode and no pre-dispatch mode active (three lengths of stacks that torch
+    keeps in C++), no mode's Python can run inside a host torch call, and
+    nothing more is read; with one active the question is
+    ``call_modes_held`` itself, which lets a stock ``torch.device`` context
+    and Helion's own dispatch modes pass."""
+    return (
+        not (
+            torch._C._len_torch_function_stack()
+            or torch._C._len_torch_dispatch_stack()
+            or _len_torch_dispatch_stack_pre_dispatch()
+        )
+        or call_modes_held()
+    )
+
+
 class _PadTensorFactoryMode(TorchDispatchMode):
     """Dispatch mode that pads tensor factory size arguments."""
 

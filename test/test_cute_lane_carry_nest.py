@@ -46,12 +46,15 @@ from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
     CuteLaneCarryRowHeuristic,
 )
 from helion._compiler.cute.interchanged_store_dce import _reordered_instances_never_meet
+from helion._compiler.cute.interchanged_store_dce import _serial_mixed_radix_never_meets
 from helion._compiler.cute.interchanged_store_dce import (
     serial_loop_outside_lanes_keeps_memory,
 )
+from helion._compiler.cute.interchanged_store_dce import update_proven_int32_names
 from helion._compiler.cute.lane_loops import split
 from helion._compiler.cute.lane_loops import tile_trips
 from helion._compiler.cute.lane_loops.markers import HELION_LANE_CARRY_ATTR
+from helion._compiler.cute.reduction_coordinates import captured_reduction_coordinates
 from helion._compiler.cute.reduction_lanes import sequence_tile_holds_warp_lanes
 from helion._compiler.cute.tile_bounds import SerialRangeFacts
 from helion._testing import DEVICE
@@ -294,12 +297,10 @@ def test_a_producer_both_passes_need_is_copied_for_the_consume_pass() -> None:
     assert not shared, shared
 
 
-def test_a_hand_back_that_reads_the_reduction_is_no_accumulate_statement() -> None:
-    """The split checks the hand-backs on its own: one whose value is
-    computed from the reduction cannot run in the accumulate pass, ahead of
-    the reduction, so every hand-back stays among the consumers, where a
-    statement that is no store is refused.  (``_lane_carry_nest`` declines
-    such a nest; here its nest is given one after the fact.)"""
+def test_a_hand_back_that_reads_the_reduction_runs_in_the_consume_pass() -> None:
+    """A hand-back whose value is computed from the reduction cannot run in the
+    accumulate pass ahead of finalization, so it stays in the consume pass as a
+    per-lane append to the thread-private carry list without an owner guard."""
     body = _interchange()
     (inner,) = _lane_loops(_serial_loop(body))
     (update,) = (
@@ -308,13 +309,29 @@ def test_a_hand_back_that_reads_the_reduction_is_no_accumulate_statement() -> No
         if ast.unparse(statement) == "dot = dot + product"
     )
     cast("ast.Assign", update).value = ast.parse("dot + reduced", mode="eval").body
-    with pytest.raises(exc.BackendUnsupported, match="standalone call has side"):
-        split.split_lane_loop_reductions(
-            body,
-            uniform_names={*_TENSORS, "base"},
-            proven_disjoint_tensor_pairs=_PAIRS,
-            rename_groups=_RENAMES,
-        )
+    lowered = split.split_lane_loop_reductions(
+        body,
+        uniform_names={*_TENSORS, "base"},
+        proven_disjoint_tensor_pairs=_PAIRS,
+        rename_groups=_RENAMES,
+    )
+    accumulate, consume = _lane_loops(_serial_loop(lowered))
+    assert not any(".append(dot)" in ast.unparse(s) for s in accumulate.body)
+    assert any(".append(dot)" in ast.unparse(s) for s in consume.body)
+    # Also execute the lowered single nest on CPU buffers and verify values.
+    buffers = _execute(lowered)
+    arrays = _arrays()
+    source = arrays["source"].reshape(_ROWS, _VEC)
+    product = source * arrays["weight"]
+    reduced = product.sum(-1, keepdims=True)
+    expected_out = arrays["scales"][:, None] * (product - reduced)
+    np.testing.assert_allclose(
+        buffers["output"].values.reshape(_ROWS, _VEC), expected_out
+    )
+    np.testing.assert_allclose(
+        buffers["dots"].values,
+        np.broadcast_to(reduced, (_ROWS, _VEC)).sum(0),
+    )
 
 
 @pytest.mark.parametrize(
@@ -513,11 +530,6 @@ def _mutated(old: str, new: str) -> str:
 @pytest.mark.parametrize(
     ("source", "reason"),
     [
-        pytest.param(
-            _mutated("dot = dot + product", "dot = dot + reduced"),
-            "a carried value reads a lane reduction",
-            id="reduction",
-        ),
         pytest.param(
             _mutated(
                 "dot = dot + product",
@@ -1063,13 +1075,6 @@ def test_a_tile_one_condition_short_keeps_its_lane_loop(
         ),
         pytest.param(
             _trip_mutated(
-                f"product, 'sum', 0.0, {_FOLD}", f"result, 'sum', 0.0, {_FOLD}"
-            ),
-            "a carried value reads a lane reduction",
-            id="reduction",
-        ),
-        pytest.param(
-            _trip_mutated(
                 "    col = base + lane\n",
                 "    f = 2.0\n    col = base + lane\n    s = f * col\n    f = 3.0\n",
             ).replace("(product - reduced)", "(product - reduced) + s"),
@@ -1582,12 +1587,22 @@ def test_configs_the_two_nests_lower_never_reach_the_single_nest() -> None:
     ("name", "reason"),
     [
         ("_in_place", "a load may read a tensor the nest writes"),
-        ("_reduction_fed_partials", "a carried value reads a lane reduction"),
     ],
 )
 def test_a_kernel_outside_the_proofs_keeps_its_refusal(name: str, reason: str) -> None:
     with pytest.raises(exc.BackendUnsupported, match=reason):
         _render(name, 32, 8)
+
+
+def test_reduction_fed_partials_lowers_to_single_nest_with_consume_carry() -> None:
+    """A carried partial that reads a finalized row reduction (e.g. centered
+    rows or RMSNorm backward) lowers to one nest at trip=1 and trip=2, keeping
+    its hand-back in the consume pass."""
+    for trip in (1, 2):
+        rows = _SERIAL_ROWS if trip == 1 else _TILED_ROWS
+        code = _render("_reduction_fed_partials", 32, 8, rows=rows, trip=trip)
+        assert len(_row_loops(code)) == 1, code
+        assert "_lane0" in code, code
 
 
 def test_a_row_the_vectors_do_not_tile_never_forms_the_nest() -> None:
@@ -1753,11 +1768,6 @@ def test_row_sums_that_are_only_stored_run_several_rows_per_trip() -> None:
         ),
         ("_stored_tile_sums", _TILED_ROWS, "is no plain assignment"),
         ("_in_place", _TILED_ROWS, "a load may read a tensor the nest writes"),
-        (
-            "_reduction_fed_partials",
-            _TILED_ROWS,
-            "a carried value reads a lane reduction",
-        ),
     ],
 )
 def test_a_tile_outside_the_proofs_keeps_its_refusal(
@@ -1834,11 +1844,14 @@ def test_the_seeds_plant_the_vector_rows(
 @pytest.mark.parametrize(
     ("name", "hidden", "seeded"),
     [
-        # No whole warps of vectors tile the row.
-        ("_mix_order", 100, 0),
-        # The lowering declines these kernels at every config.
+        # Non-warp-multiple rows fall back to warp-rounded trip=1 layouts (32x4, 64x2).
+        ("_mix_order", 100, 2),
+        # Odd rows no vector width divides get no seed.
+        ("_mix_order", 101, 0),
+        # The lowering declines in-place nests at every config.
         ("_in_place", 768, 0),
-        ("_reduction_fed_partials", 768, 0),
+        # Carried partials reading row reductions lower to the single nest.
+        ("_reduction_fed_partials", 768, 9),
         # The tile's sums are stored: one row per trip only.
         ("_stored_tile_sums", 768, 3),
         # The rows go to an argument, proven apart from the input.
@@ -2412,3 +2425,562 @@ def test_rows_per_trip_match_eager_on_views() -> None:
     torch.testing.assert_close(partial, x.sum(1), rtol=2e-4, atol=2e-3)
     # The rows between the output's are untouched.
     assert torch.all(buffer[:, 0::2] == -7.0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _non_pow2_reshape_mix_order(
+    x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, ws: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        rdim = hl.zeros([tile_y, 768]).size(1)
+        part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
+        for tile_x in hl.tile(x.size(1)):
+            row = x[tile_y, tile_x, :]
+            s = torch.sum(row * scale[:], -1)
+            centered = row - s.reshape([tile_y, tile_x, 1])
+            out[tile_y, tile_x, :] = centered
+            part0 = part0 + torch.sum(row, 1)
+        ws[0, tile_y, :] = part0
+
+
+def test_shape_metadata_reshape_and_dead_zeros_prefix_keep_single_nest() -> None:
+    """``reshape([tile_y, tile_x, 1])`` traces ``aten.sym_size.int(part0, 0)``,
+    and ``hl.zeros([tile_y, 768]).size(1)`` leaves a dead pure ``cutlass.Float32(0.0)``
+    expression in the lane prefix. Neither triggers computed-fragment fallback
+    or blocks ``_lane_carry_nest``."""
+    args = (
+        torch.empty(4, 8, 768, dtype=torch.float32),
+        torch.empty(768, dtype=torch.float32),
+        torch.empty(4, 8, 768, dtype=torch.float32),
+        torch.empty(1, 4, 768, dtype=torch.float32),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _non_pow2_reshape_mix_order.bind(args)
+        with bound.env, bound.host_function:
+            assert not captured_reduction_coordinates(
+                bound.env,
+                bound.host_function.device_ir.graphs,
+                physical_axes=frozenset(),
+            )
+            seeds = CuteLaneCarryRowHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        assert seeds is not None and len(seeds) == 9
+        code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+    assert len(_row_loops(code)) == 1, code
+    assert "fragment_smem" not in code, code
+    assert "_lane0" in code, code
+
+
+def test_dead_pure_prefix_expr_allowed_but_impure_prefix_expr_declined() -> None:
+    """A dead pure ``cutlass.Float32(0.0)`` in the lane prefix is ignored by
+    ``_lane_carry_nest``, while an unknown standalone call still fails."""
+    body = _interchange(
+        _mutated("    dot = 0.0\n", "    cutlass.Float32(0.0)\n    dot = 0.0\n")
+    )
+    assert len(_lane_loops(_serial_loop(body))) == 1
+
+    with pytest.raises(
+        exc.BackendUnsupported, match="the lane loop's prefix cannot be rerun"
+    ):
+        _interchange(
+            _mutated("    dot = 0.0\n", "    unknown_effect()\n    dot = 0.0\n")
+        )
+
+
+@pytest.mark.parametrize(
+    ("expr", "span", "expected"),
+    [
+        # Strided 2-D view ``S = 1376 >= R * D = 1370``: strictly injective.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1376"
+                " + _cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(1370)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            True,
+        ),
+        # Non-injective ``S = 1360 < D = 1370``: distinct rows collide.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1360"
+                " + _cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(1370)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            False,
+        ),
+        # Opposite signs on quotient and remainder: not monotone.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1376"
+                " - _cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(1370)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            False,
+        ),
+        # Raw C-truncating ``%`` is not paired with floored ``//`` for arbitrary integers.
+        (
+            (
+                "out0.iterator + cutlass.Int32((mb + indices_0 * 128) // 1370 * 1376"
+                " + (mb + indices_0 * 128) % 1370)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            127,
+            False,
+        ),
+        # Genuine 32-bit wrap collision: ``D = 4``, ``S = 2**30`` -> ``u = 2**31 - 4``
+        # and ``u + 16 = -2**31 + 12`` both map to ``3221225472 (mod 2**32)``.
+        (
+            (
+                "out0.iterator + cutlass.Int32(mb // 4 * 1073741824"
+                " + _cute_python_mod(cutlass.Int32(mb), cutlass.Int32(4)))"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            16,
+            False,
+        ),
+        # Narrowing cast mismatch: wide Int64 quotient dividend vs Int32-narrowed
+        # remainder dividend collide at mb=0 (2**31 - 1) and mb=1 (2**31).
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(cutlass.Int64(mb) + 2147483647) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(cutlass.Int64(mb) + 2147483647), cutlass.Int32(3))"
+                " - 2147483647)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Unproven free name ``n`` may hold an Int64 value, so stripping the
+        # remainder's ``cutlass.Int32`` wrapper is refused.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(n + mb) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(n + mb), cutlass.Int32(3))"
+                " - n)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Constant subexpression folding outside signed Int32 (65536*32768 + 1
+        # = 2**31 + 1 promotes to Int64 in CuTe DSL) must also refuse stripping.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(mb - (65536 * 32768 + 1)) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(mb - (65536 * 32768 + 1)), cutlass.Int32(3))"
+                " + 65536 * 32768)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Plain Python int names ``k = 3`` / ``a = 65536, b = 32768`` are NOT
+        # proven DSL Int32 scalars so constant folding through them cannot widen
+        # silently across the remainder's ``cutlass.Int32`` cast.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(mb - k * 715827883) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(mb - k * 715827883), cutlass.Int32(3))"
+                " + 65536 * 32768)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(mb - (a * b + 1)) // 3 * 3"
+                " + _cute_python_mod(cutlass.Int32(mb - (a * b + 1)), cutlass.Int32(3))"
+                " + a * b)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+        # Mixed-width dividend: an inner Int32 wrap inside a wider Int64
+        # dividend ``u = cutlass.Int64(cutlass.Int32(mb + 2147483647)) * 8``
+        # jumps by -8 * 2**32 and collides at mb=0 and mb=1.
+        (
+            (
+                "out0.iterator + cutlass.Int32("
+                "(cutlass.Int64(cutlass.Int32(mb + 2147483647)) * 8) // 5 * 536870912"
+                " + _cute_python_mod(cutlass.Int64(cutlass.Int32(mb + 2147483647)) * 8, cutlass.Int32(5))"
+                " - 1610612737)"
+                " * cutlass.Int32(out0.layout.stride[0])"
+            ),
+            1,
+            False,
+        ),
+    ],
+)
+def test_serial_mixed_radix_injectivity_proof(
+    expr: str, span: int, expected: bool
+) -> None:
+    tracked: set[str] = {"mb", "indices_0"}
+    for stmt in ast.parse("k = 3\na = 65536\nb = 32768\n").body:
+        update_proven_int32_names(stmt, tracked)
+    assert tracked == {"mb", "indices_0"}
+    address = ast.parse(expr, mode="eval").body
+    assert (
+        _serial_mixed_radix_never_meets(
+            address,
+            "mb",
+            span,
+            {("out0", 0): 1},
+            proven_int32_names=frozenset(tracked),
+        )
+        is expected
+    )
+
+
+def test_mixed_radix_transposed_store_and_loop_width_invalidation() -> None:
+    """3-D transposed mixed-radix stores with lane offset (e.g. ``56*(u%56) +
+    3136*(u//3136) + (u//56)%56`` scaled by row stride 80 + lane) prove
+    injective when ``lane_extent <= row_stride`` and decline when lanes could
+    overlap across rows or a pre-loop ``Int32`` name is rebound to ``Int64``
+    inside an enclosing loop."""
+    addr_3d = ast.parse(
+        (
+            "out0.iterator + cutlass.Int32("
+            "_cute_python_mod(cutlass.Int32(mb + indices_0 * 128), cutlass.Int32(56)) * 56"
+            " + (mb + indices_0 * 128) // 3136 * 3136"
+            " + _cute_python_mod(cutlass.Int32((mb + indices_0 * 128) // 56), cutlass.Int32(56))"
+            ") * cutlass.Int32(out0.layout.stride[0])"
+            " + cutlass.Int32(lane) * cutlass.Int32(out0.layout.stride[1])"
+        ),
+        mode="eval",
+    ).body
+    strides_80 = {("out0", 0): 80, ("out0", 1): 1}
+    assert _serial_mixed_radix_never_meets(
+        addr_3d,
+        "mb",
+        127,
+        strides_80,
+        lane_var="lane",
+        lane_coeff=1,
+        lane_extent=8,
+        proven_int32_names=frozenset({"mb", "indices_0"}),
+    )
+    # If lanes span >= row stride (81 > 80), adjacent rows can overlap.
+    assert not _serial_mixed_radix_never_meets(
+        addr_3d,
+        "mb",
+        127,
+        strides_80,
+        lane_var="lane",
+        lane_coeff=1,
+        lane_extent=81,
+        proven_int32_names=frozenset({"mb", "indices_0"}),
+    )
+
+    # An enclosing ``range_constexpr`` loop that rebinds a pre-loop Int32 name
+    # ``n`` to ``Int64`` on a later iteration must invalidate ``n`` before
+    # analyzing the nested lane loop.
+    marker = (
+        f"{_STORE}(1, {_VEC}, 'cutlass.Float32', output.iterator + index, result, None)"
+    )
+    inner_loop = _lane_loop(
+        _mutated(
+            marker,
+            "(output.iterator + cutlass.Int32("
+            "((n + row) // 3) * 3"
+            " + _cute_python_mod(cutlass.Int32(n + row), cutlass.Int32(3)) - n"
+            ")).store(reduced)",
+        )
+    )
+    outer = ast.parse(
+        "n = cutlass.Int32(2147483647)\n"
+        "for outer_i in cutlass.range_constexpr(2):\n"
+        "    pass\n"
+    ).body
+    outer_for = cast("ast.For", outer[1])
+    outer_for.body = [inner_loop, ast.parse("n = cutlass.Int64(2147483647)").body[0]]
+    with pytest.raises(exc.BackendUnsupported, match="no affine address"):
+        split.interchange_lane_outside_serial_reductions(
+            outer,
+            proven_disjoint_tensor_pairs=_PAIRS,
+            rename_groups=_RENAMES,
+            new_var=lambda name: f"_{name}",
+        )
+
+    # The same rebinding inside a loop body must also invalidate ``n`` before
+    # entering the loop's ``else`` clause.
+    outer_else = ast.parse(
+        "n = cutlass.Int32(2147483647)\n"
+        "for outer_i in cutlass.range_constexpr(1):\n"
+        "    n = cutlass.Int64(2147483647)\n"
+        "else:\n"
+        "    pass\n"
+    ).body
+    outer_else_for = cast("ast.For", outer_else[1])
+    outer_else_for.orelse = [
+        _lane_loop(
+            _mutated(
+                marker,
+                "(output.iterator + cutlass.Int32("
+                "((n + row) // 3) * 3"
+                " + _cute_python_mod(cutlass.Int32(n + row), cutlass.Int32(3)) - n"
+                ")).store(reduced)",
+            )
+        )
+    ]
+    with pytest.raises(exc.BackendUnsupported, match="no affine address"):
+        split.interchange_lane_outside_serial_reductions(
+            outer_else,
+            proven_disjoint_tensor_pairs=_PAIRS,
+            rename_groups=_RENAMES,
+            new_var=lambda name: f"_{name}",
+        )
+
+    # A ``range_constexpr`` loop whose own target rebinds a pre-loop Int32
+    # name ``n`` must also invalidate ``n`` before entering ``else``.
+    target_else = ast.parse(
+        "n = cutlass.Int32(2147483647)\n"
+        "for n in cutlass.range_constexpr(2147483648, 2147483649):\n"
+        "    pass\n"
+        "else:\n"
+        "    pass\n"
+    ).body
+    target_else_for = cast("ast.For", target_else[1])
+    target_else_for.orelse = [
+        _lane_loop(
+            _mutated(
+                marker,
+                "(output.iterator + cutlass.Int32("
+                "((n + row - 1) // 3) * 3"
+                " + _cute_python_mod(cutlass.Int32(n + row - 1), cutlass.Int32(3)) - (n - 1)"
+                ")).store(reduced)",
+            )
+        )
+    ]
+    with pytest.raises(exc.BackendUnsupported, match="no affine address"):
+        split.interchange_lane_outside_serial_reductions(
+            target_else,
+            proven_disjoint_tensor_pairs=_PAIRS,
+            rename_groups=_RENAMES,
+            new_var=lambda name: f"_{name}",
+        )
+
+
+def test_serial_loop_outside_lanes_keeps_memory_lane_invariant_divmod_store() -> None:
+    """End-to-end check of ``serial_loop_outside_lanes_keeps_memory`` on a
+    lane-invariant strided 2-D divmod store: ``S >= D`` passes when ``row`` is
+    proven Int32 (static range), refuses when ``S < D``, and refuses when
+    ``row``'s width is unproven and the remainder carries an extra Int32 cast."""
+    marker = (
+        f"{_STORE}(1, {_VEC}, 'cutlass.Float32', output.iterator + index, result, None)"
+    )
+    for stride, expected_reason in (
+        (5, None),
+        (2, "a store of the serial loop has no affine address"),
+    ):
+        divmod_store = (
+            "(output.iterator + cutlass.Int32("
+            f"(row // 3) * {stride} + _cute_python_mod(cutlass.Int32(row), cutlass.Int32(3))"
+            ")).store(reduced)"
+        )
+        loop = _lane_loop(_mutated(marker, divmod_store))
+        (serial,) = (
+            statement for statement in loop.body if isinstance(statement, ast.For)
+        )
+        assert (
+            serial_loop_outside_lanes_keeps_memory(loop, serial, _PAIRS, set(), {})
+            == expected_reason
+        ), f"stride={stride}"
+
+    # An unproven outer name ``n`` is outside ``proven_int32_names``, so an
+    # unmatched ``cutlass.Int32(row + n)`` on the remainder is declined until
+    # ``n`` is proven Int32.
+    unproven_loop = _lane_loop(
+        _mutated(
+            marker,
+            "(output.iterator + cutlass.Int32("
+            "((row + n) // 3) * 5"
+            " + _cute_python_mod(cutlass.Int32(row + n), cutlass.Int32(3))"
+            ")).store(reduced)",
+        )
+    )
+    (unproven_serial,) = (
+        statement for statement in unproven_loop.body if isinstance(statement, ast.For)
+    )
+    assert (
+        serial_loop_outside_lanes_keeps_memory(
+            unproven_loop, unproven_serial, _PAIRS, set(), {}
+        )
+        == "a store of the serial loop has no affine address"
+    )
+    assert (
+        serial_loop_outside_lanes_keeps_memory(
+            unproven_loop,
+            unproven_serial,
+            _PAIRS,
+            set(),
+            {},
+            proven_int32_names=frozenset({"n"}),
+        )
+        is None
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _divmod_2d_mix_order(
+    x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, ws: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        rdim = hl.zeros([tile_y, x.size(2)]).size(1)
+        part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
+        for tile_x in hl.tile(x.size(1)):
+            row = x[tile_y, tile_x, :]
+            s = torch.sum(row * scale[:], -1)
+            idx = tile_x.index + x.size(1) * tile_y.index.reshape([tile_y, 1])
+            out[1376 * (idx // 1370) + (idx % 1370)] = s
+            part0 = part0 + torch.sum(row, 1)
+        ws[0, tile_y, :] = part0
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_3d_mix_order(
+    x: torch.Tensor, scale: torch.Tensor, out: torch.Tensor, ws: torch.Tensor
+) -> None:
+    for tile_y in hl.tile(x.size(0)):
+        rdim = hl.zeros([tile_y, x.size(2)]).size(1)
+        part0 = hl.zeros([tile_y, rdim], dtype=torch.float32)
+        for tile_x in hl.tile(x.size(1)):
+            row = x[tile_y, tile_x, :]
+            s = torch.sum(row * scale[:], -1)
+            centered = row - s.reshape([tile_y, tile_x, 1])
+            idx = tile_x.index + x.size(1) * tile_y.index.reshape([tile_y, 1])
+            out[4 * (idx % 4) + 16 * (idx // 16) + ((idx // 4) % 4), :] = centered
+            part0 = part0 + torch.sum(row, 1)
+        ws[0, tile_y, :] = part0
+
+
+def test_rendered_divmod_and_3d_transposed_mix_order_use_single_nest() -> None:
+    """End-to-end CPU render confirming both 2-D strided divmod stores and
+    3-D transposed mixed-radix stores with non-warp-multiple ``r = 80`` pass
+    the memory proof and lower into a single ``_lane_carry_nest``."""
+    args_2d = (
+        torch.empty(16, 128, 768, dtype=torch.float32),
+        torch.empty(768, dtype=torch.float32),
+        torch.empty(2 * 1376, dtype=torch.float32),
+        torch.empty(1, 16, 768, dtype=torch.float32),
+    )
+    args_3d = (
+        torch.empty(16, 16, 80, dtype=torch.float32),
+        torch.empty(80, dtype=torch.float32),
+        torch.empty(256, 80, dtype=torch.float32),
+        torch.empty(1, 16, 80, dtype=torch.float32),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        for kern, args in (
+            (_divmod_2d_mix_order, args_2d),
+            (_transposed_3d_mix_order, args_3d),
+        ):
+            bound = kern.bind(args)
+            seeds = _seeds(bound)
+            assert seeds is not None and len(seeds) >= 3
+            code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+            assert len(_row_loops(code)) == 1, code
+            assert "_lane0" in code, code
+            assert "_cute_python_mod" in code, code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reduction_fed_carry_without_reduction_store(
+    x: torch.Tensor,
+) -> torch.Tensor:
+    out = x.new_empty(x.size(0), x.size(2))
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :]
+            part = part + torch.sum(row - row.sum(-1, keepdim=True), 1)
+        out[tile_s, :] = part
+    return out
+
+
+def test_warp_rounded_non_multiple_rows_seed_and_render() -> None:
+    """``r = 144`` is not a multiple of ``32 * V`` but falls back to
+    warp-rounded ``trip=1`` masked layouts (32x8, 64x4, 96x2) without setting
+    ``cute_unpadded_rows``, and renders cleanly to a single nest with masks.
+    Power-of-two rows <= 32 and nests without a reduction-fed store get no
+    seeds."""
+    bound = _bind("_mix_order", 144, _TILED_ROWS)
+    seeds = _seeds(bound)
+    assert seeds is not None
+    assert [_layout(bound, seed) for seed in seeds] == [
+        (32, 8, 1, 1),
+        (64, 4, 1, 1),
+        (96, 2, 1, 1),
+    ]
+    assert all("cute_unpadded_rows" not in seed.config for seed in seeds)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+    assert len(_row_loops(code)) == 1, code
+    assert "< 144" in code, code
+    assert "_lane0" in code, code
+
+    # Power-of-two rows <= 32 do not take warp-rounded masked layouts.
+    assert _seeds(_bind("_mix_order", 32, _TILED_ROWS)) is None
+    # A carried value reading a row reduction without any store reading one is
+    # still declined by ``_lane_carry_nest``, so the heuristic emits no seeds.
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        no_store_bound = _reduction_fed_carry_without_reduction_store.bind(
+            (torch.empty(_SPLITS, _TILED_ROWS, 768),)
+        )
+    assert search_surface.cute_lane_carry_row(no_store_bound.config_spec) is not None
+    assert _seeds(no_store_bound) is None
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_reduction_fed_partials_and_warp_rounded_row_match_eager() -> None:
+    """Reduction-fed carried partials (``_reduction_fed_partials``, trip=1 and
+    trip=2), warp-rounded non-warp-multiple rows (``hidden=144``), and 3-D
+    transposed mixed-radix stores (``_transposed_3d_mix_order``) match eager
+    PyTorch on GPU."""
+    torch.manual_seed(0)
+    x = torch.randn(_SPLITS, _TILED_ROWS, 768, device=DEVICE)
+    bound = _KERNELS["_reduction_fed_partials"].bind((x,))
+    expected_out = x - x.sum(-1, keepdim=True)
+    expected_partial = expected_out.sum(1)
+    for trip in (1, 2):
+        config = _vector_row(bound, 192, 4, trip, cute_lane_unroll=trip)
+        assert len(_row_loops(bound.to_code(config))) == 1
+        out, partial = bound.compile_config(config)(x)
+        torch.testing.assert_close(out, expected_out, rtol=2e-4, atol=2e-3)
+        torch.testing.assert_close(partial, expected_partial, rtol=2e-4, atol=2e-3)
+
+    args_144 = _args("_mix_order", 144, DEVICE, _TILED_ROWS)
+    bound_144 = _KERNELS["_mix_order"].bind(args_144)
+    config_144 = _vector_row(bound_144, 64, 4)
+    assert len(_row_loops(bound_144.to_code(config_144))) == 1
+    _check(
+        bound_144.compile_config(config_144)(*args_144),
+        _expected("_mix_order", args_144),
+    )
+
+    x_3d = torch.randn(16, 16, 80, device=DEVICE, dtype=torch.float32)
+    scale_3d = torch.randn(80, device=DEVICE, dtype=torch.float32)
+    out_3d = torch.empty(256, 80, device=DEVICE, dtype=torch.float32)
+    ws_3d = torch.empty(1, 16, 80, device=DEVICE, dtype=torch.float32)
+    bound_3d = _transposed_3d_mix_order.bind((x_3d, scale_3d, out_3d, ws_3d))
+    config_3d = _vector_row(bound_3d, 32, 4)
+    assert len(_row_loops(bound_3d.to_code(config_3d))) == 1
+    bound_3d.compile_config(config_3d)(x_3d, scale_3d, out_3d, ws_3d)
+    u = torch.arange(256, device=DEVICE).reshape(16, 16)
+    perm = 4 * (u % 4) + 16 * (u // 16) + ((u // 4) % 4)
+    expected_centered = x_3d - (x_3d * scale_3d).sum(-1, keepdim=True)
+    expected_out_3d = torch.empty_like(out_3d)
+    expected_out_3d[perm.reshape(-1)] = expected_centered.reshape(-1, 80)
+    torch.testing.assert_close(out_3d, expected_out_3d, rtol=2e-4, atol=2e-3)
+    torch.testing.assert_close(ws_3d[0], x_3d.sum(1), rtol=2e-4, atol=2e-3)

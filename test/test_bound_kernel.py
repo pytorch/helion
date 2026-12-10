@@ -10,13 +10,16 @@ import sys
 import tempfile
 from typing import Any
 import unittest
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.backend import Backend
 from helion._testing import DEVICE
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfRefEager
@@ -121,6 +124,74 @@ def _import_code(code: str, name: str, tmp: str) -> Any:
         sys.modules.pop(name, None)
         raise
     return mod
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def metal_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+# An export that a backend has for no config is refused before any code is
+# generated (``Backend.check_export``): code generation may specialize sizes on
+# the bound kernel, and a call that failed afterwards would leave them to the
+# configs generated next.  Both classes bind CPU tensors and generate nothing.
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("to_code is asked for generated code; not meaningful in ref-eager")
+class TestExportRefusedBeforeCodeGeneration(TestCase):
+    def test_backend_without_export_paths(self) -> None:
+        """The stand-in is the bound kernel's own backend with the base
+        class's export hooks: a backend with neither a dependency-free
+        launcher nor a JAX launch path.  Each export is refused with the
+        base class's error and ``generate_ast`` is not reached."""
+        kernel = helion.kernel(add.fn, config=helion.Config(block_sizes=[32, 32]))
+        x = torch.zeros([64, 64], dtype=torch.bfloat16)
+        with cpu_render_target():
+            bound = kernel.bind((x, x))
+            backend = type(bound.env.backend)
+            with (
+                patch.object(backend, "check_export", Backend.check_export),
+                patch.object(
+                    backend,
+                    "dependency_free_launcher_info",
+                    Backend.dependency_free_launcher_info,
+                ),
+                patch("helion.runtime.kernel.generate_ast") as generate_ast,
+            ):
+                for options, refusal in (
+                    (_FREE, r"does not support to_code\(allow_helion_deps=False\)"),
+                    (_JAX, r"does not support to_code\(jax_fn=True\)"),
+                    (
+                        helion.OutputCodeOptions(jax_fn=True),
+                        r"does not support to_code\(jax_fn=True\)",
+                    ),
+                ):
+                    with self.assertRaisesRegex(NotImplementedError, refusal):
+                        bound.to_code(options=options)
+                # (options that ask for no export refuse nothing)
+                bound.env.backend.check_export(bound, helion.OutputCodeOptions())
+            generate_ast.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["metal"])
+class TestExportRefusedBeforeCodeGenerationMetal(TestCase):
+    def test_metal_has_neither_export(self) -> None:
+        """Metal has no dependency-free launcher and no JAX launch path."""
+        x = torch.zeros([64, 64])
+        bound = metal_add.bind((x, x))
+        config = bound.config_spec.default_config()
+        with patch("helion.runtime.kernel.generate_ast") as generate_ast:
+            for options, refusal in (
+                (_FREE, r"'metal' backend does not support to_code\(allow_helion"),
+                (_JAX, r"'metal' backend does not support to_code\(jax_fn=True\)"),
+            ):
+                with self.assertRaisesRegex(NotImplementedError, refusal):
+                    bound.to_code(config, options=options)
+        generate_ast.assert_not_called()
 
 
 @onlyBackends(["triton", "cute"])
@@ -418,6 +489,135 @@ class TestToCodePallas(TestCase):
                     torch.testing.assert_close(out, x * 2.0)
             finally:
                 sys.modules.pop(name, None)
+
+    def test_pallas_kernel_named_like_a_truth_helper(self) -> None:
+        """A ``not`` calls ``_helion_not``, and the standalone embeds that
+        function beside the kernel ``name`` and its device function
+        ``_helion_name``, where it refuses a kernel whose name another
+        top-level symbol has.  It embeds the helpers the code reads and no
+        other name, so these kernels export as they did before the helpers
+        existed.  The exception classes a helper catches are bound when it is
+        defined, ahead of the host function, so a kernel named like one of
+        them exports too.  The one name that cannot work, a kernel named like
+        the helper its own code calls, is refused."""
+
+        config = helion.Config(block_sizes=[256])
+
+        # A name the helpers' module once had for a function of its own.
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def truth_not(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        # Its device function is ``_helion_or_``.
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def or_(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        # Names that an import of the helpers' module would bind.
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def TYPE_CHECKING(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def jax(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        # The name of a helper that its code does not read.
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def _helion_or(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        # Builtins: the class that a ``not`` of a traced bool raises, which the
+        # helper catches, and that class's base.
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def TypeError(x: torch.Tensor, n: int) -> torch.Tensor:  # noqa: A001
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def Exception(x: torch.Tensor, n: int) -> torch.Tensor:  # noqa: A001
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        # The names of helpers, and no ``and``, ``or`` or ``not``.
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def and_(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + n
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def _helion_and(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + n
+            return out
+
+        # The name of the helper that its own code calls.
+        @helion.kernel(backend="pallas", static_shapes=True, config=config)
+        def _helion_not(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + (not (n > 5))
+            return out
+
+        x = torch.randn([1024], device=DEVICE, dtype=torch.float32)
+        named = (truth_not, or_, TYPE_CHECKING, jax, _helion_or, TypeError, Exception)
+        for kernel in named:
+            code = _pallas_to_code(kernel, (x, 3), _FREE)
+            self.assertEqual(code.count("\ndef _helion_not("), 1)
+            self.assertEqual(code.count(f"\ndef {kernel.name}("), 1)
+            self.assertIn(f"\ndef _helion_{kernel.name}(", code)
+            with tempfile.TemporaryDirectory() as tmp:
+                name = f"pallas_{kernel.name}_standalone_test"
+                mod = _import_code(code, name, tmp)
+                try:
+                    for n in (3, 9):
+                        torch.testing.assert_close(
+                            getattr(mod, kernel.name)(x, n), x + (not n > 5)
+                        )
+                finally:
+                    sys.modules.pop(name, None)
+            # The jax-native standalone embeds the same function.
+            code = _pallas_to_code(kernel, (x, 3), _JAX)
+            self.assertEqual(code.count("\ndef _helion_not("), 1)
+            self.assertNotIn("from helion", code)
+        # A kernel that only has such a name gets no helper.
+        for kernel in (and_, _helion_and):
+            for options in (_FREE, _JAX):
+                code = _pallas_to_code(kernel, (x, 3), options)
+                self.assertEqual(code.count(f"\ndef {kernel.name}("), 1)
+                self.assertIn(f"\ndef _helion_{kernel.name}(", code)
+                self.assertNotIn("_helion_or", code)
+                self.assertNotIn("_helion_not", code)
+        # A kernel named like the helper that its own code calls would take
+        # the helper's name in the generated module, with or without helion:
+        # its host function stands below the import.  It is refused.
+        refusal = "`not` in a kernel named `_helion_not`"
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, refusal):
+            _helion_not(x, 3)
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, refusal):
+            _pallas_to_code(_helion_not, (x, 3), _FREE)
 
     def test_pallas_jax_fn_standalone_runs(self) -> None:
         import jax.numpy as jnp

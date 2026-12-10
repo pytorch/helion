@@ -20,6 +20,7 @@ from collections import Counter
 from typing import TYPE_CHECKING
 
 from .lane_fold import tl_load
+from .msl_expr import PHILOX_UNIFORM
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -117,8 +118,9 @@ def _fuse_block(
                         break
             if isinstance(target, ast.Name):
                 # MSL fixes a name's type where ``auto`` declares it; one
-                # assigned values of two types has no one type here.
-                typed = _type(stmt.value, env) or ""
+                # assigned values of two types has no one type here.  A lane
+                # array's declaration names its element type.
+                typed = _lane_array_type(stmt.value) or _type(stmt.value, env) or ""
                 env[target.id] = typed if env.get(target.id, typed) == typed else ""
                 if (
                     isinstance(value, ast.BinOp)
@@ -159,6 +161,11 @@ def _type(node: ast.expr, env: Mapping[str, str]) -> str | None:
         return env.get(node.value.id) or None
     if isinstance(node, ast.IfExp):
         body, orelse = _type(node.body, env), _type(node.orelse, env)
+        if _is_lane_get(node.body) and _is_int_literal(node.orelse):
+            # A loads-first lane's element or its load's fill
+            # (``mpp_matmul._loads_first``): the literal converts to the
+            # element's type.
+            return body
         return body if body == orelse else None
     if isinstance(node, ast.BinOp) and isinstance(
         node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
@@ -191,13 +198,50 @@ def _type(node: ast.expr, env: Mapping[str, str]) -> str | None:
         if isinstance(func, ast.Name):
             name = func.id
         first = node.args[0]
+        if name == LANE_GET and isinstance(first, ast.Name):
+            # An element of a lane array (``_metal_lane_array``), whose type
+            # the array's declaration recorded.
+            return env.get(first.id) or None
         if name in ("static_cast", "as_type") and isinstance(first, ast.Name):
             return first.id
+        if name == PHILOX_UNIFORM:  # the uniform draw returns a float
+            return FLOAT
         if isinstance(func, ast.Name) and name in _SCALAR_TYPES:  # float(0.0)
             return name
         if name in _SAME_TYPE_CALLS:
             return _type(first, env)
     return None
+
+
+#: A lane array's declaration and element read (``lane_fold``).
+LANE_ARRAY = "_metal_lane_array"
+LANE_GET = "_metal_lane_get"
+
+
+def _lane_array_type(value: ast.expr) -> str | None:
+    """The element type of a ``_metal_lane_array('half', n)`` declaration."""
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == LANE_ARRAY
+        and value.args
+        and isinstance(value.args[0], ast.Constant)
+        and isinstance(value.args[0].value, str)
+    ):
+        return value.args[0].value
+    return None
+
+
+def _is_lane_get(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == LANE_GET
+    )
+
+
+def _is_int_literal(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
 
 
 def _assigned_names(stmt: ast.stmt) -> set[str]:

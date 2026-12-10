@@ -16,6 +16,13 @@ from MLX's) includes the headers as before, and none of the copies
 (``c10_source``).  Over the Metal test suite's kernels and the study's
 matmuls, GEMVs, attention and norm kernels, those names cover all but a few.
 
+A kernel compiled under its ``fast_math`` setting takes ``FAST_HELPERS``'
+copies of ``max``, ``min`` and their SIMD-group reductions instead: MSL's
+own, which ignore a NaN where torch's propagate it, as the setting allows
+(it may change NaN behavior).  Its calls, pointwise ``maximum`` and
+``minimum`` and the reductions alike, read as before.  A kernel that
+includes torch's headers keeps theirs.
+
 ``test/test_metal_c10_helpers_mps.py`` checks each copy against torch's own
 on edge cases, so a change in torch's headers shows up there.
 """
@@ -239,6 +246,75 @@ inline T simd_min(T val) {
     ),
 }
 
+#: The copies a kernel compiled under ``fast_math`` takes in place of
+#: ``HELPERS``' (:func:`c10_source`): MSL's own max and min, and the SIMD-group
+#: max and min without the NaN vote, for the same types and with the same
+#: dependencies.
+FAST_HELPERS: dict[str, str] = {
+    "max": """\
+template <typename T>
+::metal::enable_if_t<::metal::is_floating_point_v<T>, T> max(T a, T b) {
+  return ::metal::max(b, a);
+}
+
+template <typename T, typename U>
+::metal::enable_if_t<::metal::is_integral_v<T>&& ::metal::is_integral_v<U>, T>
+max(T a, U b) {
+  return ::metal::max(a, static_cast<T>(b));
+}
+
+template <>
+inline bfloat max(bfloat a, bfloat b) {
+  return bfloat(::metal::max(float(b), float(a)));
+}""",
+    "min": """\
+template <typename T>
+::metal::enable_if_t<::metal::is_floating_point_v<T>, T> min(T a, T b) {
+  return ::metal::min(b, a);
+}
+
+template <typename T, typename U>
+::metal::enable_if_t<::metal::is_integral_v<T>&& ::metal::is_integral_v<U>, T>
+min(T a, U b) {
+  return ::metal::min(a, static_cast<T>(b));
+}
+
+template <>
+inline bfloat min(bfloat a, bfloat b) {
+  return bfloat(::metal::min(float(b), float(a)));
+}""",
+    "simd_max": """\
+template <
+    typename T,
+    ::metal::enable_if_t<::metal::is_floating_point_v<T>, bool> = true>
+inline T simd_max(T val) {
+  return T(::metal::simd_max(detail::simd_type_t<T>(val)));
+}
+
+template <
+    typename T,
+    ::metal::enable_if_t<::metal::is_integral_v<T> && sizeof(T) != 8, bool> =
+        true>
+inline T simd_max(T val) {
+  return ::metal::simd_max(val);
+}""",
+    "simd_min": """\
+template <
+    typename T,
+    ::metal::enable_if_t<::metal::is_floating_point_v<T>, bool> = true>
+inline T simd_min(T val) {
+  return T(::metal::simd_min(detail::simd_type_t<T>(val)));
+}
+
+template <
+    typename T,
+    ::metal::enable_if_t<::metal::is_integral_v<T> && sizeof(T) != 8, bool> =
+        true>
+inline T simd_min(T val) {
+  return ::metal::simd_min(val);
+}""",
+}
+
 #: The headers a kernel that names a helper this module lacks includes.
 C10_INCLUDES: tuple[str, ...] = (
     "#include <c10/metal/utils.h>",
@@ -282,9 +358,10 @@ def c10_names(code: str) -> set[str] | None:
     return names
 
 
-def helpers_source(names: set[str]) -> list[str]:
+def helpers_source(names: set[str], fast: bool = False) -> list[str]:
     """The lines of ``namespace c10::metal`` holding the helpers *names*
-    and every helper they use, in ``HELPERS`` order."""
+    and every helper they use, in ``HELPERS`` order: ``FAST_HELPERS``'
+    copies where *fast* (a ``fast_math`` kernel)."""
     needed: set[str] = set()
     pending = list(names)
     while pending:
@@ -296,7 +373,11 @@ def helpers_source(names: set[str]) -> list[str]:
         "namespace c10 {",
         "namespace metal {",
         "",
-        *(f"{source}\n" for name, (source, _) in HELPERS.items() if name in needed),
+        *(
+            f"{FAST_HELPERS.get(name, source) if fast else source}\n"
+            for name, (source, _) in HELPERS.items()
+            if name in needed
+        ),
         "} // namespace metal",
         "} // namespace c10",
         # As the headers have it, for unqualified calls (``UNQUALIFIED``).
@@ -304,11 +385,14 @@ def helpers_source(names: set[str]) -> list[str]:
     ]
 
 
-def c10_source(code: str, reduces: bool) -> tuple[list[str], list[str]]:
+def c10_source(
+    code: str, reduces: bool, fast: bool = False
+) -> tuple[list[str], list[str]]:
     """The lines that give *code* (a kernel's MSL but these lines, and but
     the reduction preamble where *reduces*) the ``c10::metal`` helpers it
     uses, in place of the c10 includes and of the reduction's: this module's
-    copies of them, or where it uses one they lack, torch's headers
+    copies of them (``FAST_HELPERS``' where *fast*, a ``fast_math``
+    kernel), or where it uses one they lack, torch's headers
     (``C10_INCLUDES``, and ``REDUCTION_INCLUDES`` for a reduction)."""
     names = c10_names(code)
     if (
@@ -319,4 +403,4 @@ def c10_source(code: str, reduces: bool) -> tuple[list[str], list[str]]:
         return list(C10_INCLUDES), list(REDUCTION_INCLUDES if reduces else ())
     if reduces:
         names |= REDUCTION_C10
-    return (helpers_source(names) if names else []), []
+    return (helpers_source(names, fast) if names else []), []

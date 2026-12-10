@@ -480,14 +480,18 @@ def test_a_masked_row_of_whole_warp_lanes_gets_four_warp_rows() -> None:
     assert "_lane_unroll_loads_" in code
 
 
-def test_without_the_unroll_the_same_layout_rolls_as_before() -> None:
+def test_without_the_unroll_the_same_layout_holds_vectors() -> None:
     bound = _component_bound()
     spec = bound.config_spec
     (seed,) = _warp_rows(bound)
     plain = helion.Config.from_dict(seed.config | {"cute_lane_unroll": 1})
     normalized = spec.normalized_config(plain)
-    assert normalized.config["reduction_loops"] == [256]
-    assert "for roffset_" in bound.to_code(normalized)
+    # Without the knob the masked row unrolls the lane vector's chunks on
+    # its warp (``unrolled_masked_row_lanes``) and stays persistent too.
+    assert normalized.config["reduction_loops"] == [None]
+    code = bound.to_code(normalized)
+    assert "for roffset_" not in code
+    assert "_lane_unroll_loads_" not in code
     # Eight rows per CTA stay persistent the same way.
     eight = spec.normalized_config(
         helion.Config.from_dict(

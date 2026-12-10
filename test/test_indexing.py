@@ -46,6 +46,7 @@ from helion._testing import xfailIfPallas
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_fragment_models import _simulate_fragment_warp_reduction
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 
@@ -102,8 +103,30 @@ def _computed_tile_coordinates(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return prefix, reused
 
 
+def _gathered_rows(table: torch.Tensor, rows: hl.Tile) -> torch.Tensor:
+    """``table[rows, :]`` read with an index written in a helper function: ``rows.index[:, None]`` traces through
+    dispatch, as a full ``aten.slice`` of the tile index and an ``unsqueeze``."""
+    r = rows.index[:, None]
+    c = hl.arange(table.size(1))[None, :]
+    return hl.load(table, [r, c])
+
+
 @onlyBackends(["triton", "cute"])
 class TestIndexing(RefEagerTestBase, TestCase):
+    def test_host_row_index_writes_the_selected_row_each_call(self) -> None:
+        @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[]))
+        def update(x: torch.Tensor, at: int) -> torch.Tensor:
+            row = x[at]
+            for tile in hl.tile(row.size(0), block_size=4):
+                row[tile] += 3
+            return x
+
+        for at in (0, 2, -1):
+            x = torch.arange(24, dtype=torch.int32, device=DEVICE).reshape(3, 8)
+            expected = x.clone()
+            expected[at] += 3
+            torch.testing.assert_close(update(x, at), expected)
+
     @skipIfRefEager(
         "Test is block size dependent which is not supported in ref eager mode"
     )
@@ -188,6 +211,40 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 expected[start:stop, 0, 3] = x1[start:stop] - x1[start:stop].mean()
             _, result = code_and_output(tile_meta_1d, (x1, begin, end), block_sizes=[8])
             torch.testing.assert_close(result, expected[:, 0])
+
+    @skipUnlessBackends(["triton"])
+    @skipIfRefEager("eager has no uint64 arange implementation")
+    @patch("triton.knobs.runtime.debug", True)
+    @patch.dict("os.environ", {"TRITON_DEBUG": "1"})
+    def test_affine_iota_keeps_wider_values_and_unsigned_strides(self) -> None:
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4]))
+        def make(out: torch.Tensor, start: hl.constexpr, step: hl.constexpr):
+            for tile in hl.tile(4):
+                out[tile] = torch.ops.prims.iota.default(
+                    4,
+                    start=start,
+                    step=step,
+                    dtype=out.dtype,
+                    device=out.device,
+                    requires_grad=False,
+                )
+            return out
+
+        for dtype, start, step in (
+            (torch.int64, 2**31 - 1, 1),
+            (torch.int64, 0, 2**30),
+            (torch.uint64, 0, 2**30),
+            (torch.uint64, 6, -2),
+            (torch.uint64, -2, 1),
+            (torch.uint32, 2**31 + 1, 1),
+            (torch.uint32, 6, -2),
+            (torch.uint32, -2, 1),
+        ):
+            out = torch.empty(4, device=DEVICE, dtype=dtype)
+            expected = [start + step * i for i in range(4)]
+            if dtype in (torch.uint32, torch.uint64):
+                expected = [v % (torch.iinfo(dtype).max + 1) for v in expected]
+            self.assertEqual(make(out, start, step).tolist(), expected)
 
     def test_arange(self):
         @helion.kernel
@@ -3909,6 +3966,20 @@ class TestIndexing(RefEagerTestBase, TestCase):
 
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
 
+    def test_tile_index_subscript_in_a_helper_function(self):
+        # The full slice of ``_gathered_rows`` lowers as a no-op view; Inductor's slice lowering returned a view the
+        # Triton device code could not hold (InductorLoweringError).
+        @helion.kernel(static_shapes=True)
+        def gather(table: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(table)
+            for rows in hl.tile(table.size(0)):
+                out[rows, :] = _gathered_rows(table, rows)
+            return out
+
+        table = torch.randn((64, 16), device=DEVICE, dtype=torch.float32)
+        _, result = code_and_output(gather, (table,), block_size=[16])
+        torch.testing.assert_close(result, table, rtol=0, atol=0)
+
     def test_tile_index_floor_div_block_larger_than_dim(self):
         """Test tile.index // divisor when block_size > actual dimension.
 
@@ -7452,8 +7523,6 @@ def _bounded_gather_mixed_scan(x: torch.Tensor, unsafe: hl.constexpr):
 @onlyBackends(["cute"])
 class TestCuteGatherWarpScanCPU(TestCase):
     def test_explicit_options_and_wide_generated_model(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         for dtype in (torch.int32, torch.int64):
             for reverse in (False, True):
                 with self.subTest(dtype=dtype, reverse=reverse):
@@ -7590,8 +7659,6 @@ class TestCuteGatherWarpScanCPU(TestCase):
                         )
 
     def test_mixed_phases_execute_and_keep_publication(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         x = (torch.arange(130).reshape(2, 65) % 11 - 5).int()
         with mock_cuda_unavailable(), _target(), forbid_native_compile():
             bound = cpu_bind(_bounded_gather_mixed_scan, (x, False))

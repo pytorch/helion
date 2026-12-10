@@ -10,6 +10,11 @@ import pytest
 import torch
 
 import helion
+
+# Imported before a test patches ``local_atomic``: a first import inside the
+# patch keeps the patched function in ``fragment_control_flow`` and in
+# ``private_scalar_loops``, which ``fragment_control_flow`` imports.
+from helion._compiler.cute import fragment_control_flow
 from helion._testing import DEVICE
 from helion._testing import LONG_INT_TYPE
 from helion._testing import RefEagerTestBase
@@ -1013,7 +1018,6 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         if _get_backend() == "triton":
             self.assertIn("tl.atomic_xor", code)
 
-    @skipIfRocm("ROCm backend currently lacks support for these atomics")
     def test_atomic_xchg(self):
         x0 = torch.zeros(8, device=DEVICE, dtype=torch.int32)
         y = torch.arange(8, device=DEVICE, dtype=torch.int32)
@@ -1022,7 +1026,6 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         if _get_backend() == "triton":
             self.assertIn("tl.atomic_xchg", code)
 
-    @skipIfRocm("ROCm backend currently lacks support for these atomics")
     def test_atomic_max(self):
         x = torch.tensor([1, 5, 3, 7], device=DEVICE, dtype=torch.int32)
         y = torch.tensor([4, 2, 9, 1], device=DEVICE, dtype=torch.int32)
@@ -1043,7 +1046,6 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         expected = torch.tensor([1, 5, 3, 7], device=DEVICE, dtype=torch.int32)
         torch.testing.assert_close(result, expected)
 
-    @skipIfRocm("ROCm backend currently lacks support for these atomics")
     def test_atomic_min(self):
         x = torch.tensor([1, 5, 3, 7], device=DEVICE, dtype=torch.int32)
         y = torch.tensor([4, 2, 9, 1], device=DEVICE, dtype=torch.int32)
@@ -6198,8 +6200,6 @@ class TestFragmentPrivateScalarLoopCPU(unittest.TestCase):
     def test_emitted_owner_and_scratch_initialization_fail_closed(self):
         import ast
         from unittest.mock import patch
-
-        from helion._compiler.cute import fragment_control_flow
 
         original = fragment_control_flow.privatize_scalar_loop
         for mutation in (

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+import sys
 import types
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 from typing import cast
 
 from ..autotuner.config_fragment import ConfigSpecFragment
@@ -49,52 +51,158 @@ def _has_fragment_call_children(value: object) -> bool:
     )
 
 
+# A walk for fragments enters this many holders as it always did. Past them
+# the walk notes which holders it enters, and once it has entered holders
+# again this many times it keeps a memo (``_WalkMemo``). An ordinary argument
+# has a few holders and reaches neither count, so that its walk neither
+# notes nor keeps anything; holders that are all shared repay the memo from
+# about eleven entered, so a walk that reaches both counts has lost little
+# by then.
+_PLAIN_WALK_HOLDERS = 64
+
+# In a walk's stack, the ancestors of an entry that is no value to walk but
+# a ``_WalkedHolder``. No set of ancestors is this object.
+_WALKED: frozenset[int] = frozenset((-1,))
+
+# The depth of no holder: a walk that has come back to none.
+_NO_RETURN = sys.maxsize
+
+
+class _WalkedHolder(NamedTuple):
+    """Below a holder's children in the stack of a walk with a memo: the
+    holder, its depth, and how many fragments the walk had found, and the
+    memo's ``floor``, when it reached the holder."""
+
+    holder: object
+    depth: int
+    found: int
+    floor: int
+
+
+class _WalkMemo:
+    """Which holders a walk for fragments need not walk again
+    (``_fragment_call_inputs`` here, ``_input_fragment_aliases`` in the
+    runtime).
+
+    Every path to a fragment is an occurrence of it, so a holder that holds
+    one is walked by each path that reaches it. The walk of a holder is cut
+    where it comes back to a holder it is in. Coming back to the holder
+    itself, or to one below it, is the same cut by every path. Coming back
+    to a holder above it is not: another path may reach the holder without
+    that one, and find more. So a holder whose walk found no fragment and
+    came back to no holder above it holds none by any path. Met again it is
+    not walked again, and the walk of holders that share their items is
+    linear in the holders, not in the paths to them.
+    """
+
+    def __init__(self) -> None:
+        # By id, and kept alive so that no other object takes the id.
+        self.without: dict[int, object] = {}
+        # The holders being walked that the walk entered with the memo.
+        self.depths: dict[int, int] = {}
+        # The least depth that the walk of the innermost of them came back to.
+        self.floor = _NO_RETURN
+
+    def enter(
+        self, holder: object, depth: int, found: int
+    ) -> tuple[object, frozenset[int]]:
+        """The stack entry to put below ``holder``'s children."""
+        self.depths[id(holder)] = depth
+        walked = _WalkedHolder(holder, depth, found, self.floor)
+        self.floor = _NO_RETURN
+        return walked, _WALKED
+
+    def came_back(self, identity: int) -> None:
+        """The walk met a holder it is in. One that it entered before it
+        kept the memo is above every holder it entered with it."""
+        self.floor = min(self.floor, self.depths.get(identity, -1))
+
+    def leave(self, entry: object, found: int) -> None:
+        """The children of the holder of this stack entry are walked."""
+        walked = cast("_WalkedHolder", entry)
+        del self.depths[id(walked.holder)]
+        floor, self.floor = self.floor, walked.floor
+        if floor >= walked.depth:
+            if found == walked.found:
+                self.without[id(walked.holder)] = walked.holder
+        elif floor < self.floor:
+            # The holder above came back as far, through this one.
+            self.floor = floor
+
+
 def _fragment_call_inputs(
     values: Sequence[object],
 ) -> tuple[tuple[_FragmentCallIdentity, ...], bool]:
     result = []
     has_constexpr = False
-    pending = [(value, frozenset()) for value in reversed(values)]
+    plain = shared = _PLAIN_WALK_HOLDERS
+    entered: set[int] = set()
+    memo: _WalkMemo | None = None
+    pending: list[tuple[object, frozenset[int]]] = [
+        (value, frozenset()) for value in reversed(values)
+    ]
     while pending:
         value, ancestors = pending.pop()
+        if memo is not None and ancestors is _WALKED:
+            memo.leave(value, len(result))
+            continue
         if isinstance(value, ConstExpr):
             has_constexpr = True
-            if id(value) not in ancestors:
-                pending.append((value.value, ancestors | {id(value)}))
         elif isinstance(value, ConfigSpecFragment):
             result.append(_FragmentCallIdentity(value))
-        elif _has_fragment_call_children(value):
-            identity = id(value)
-            if identity in ancestors:
-                continue
-            ancestors = ancestors | {identity}
-            if isinstance(value, types.MethodType):
-                children = (value.__self__, value.__func__)
-            elif isinstance(value, types.FunctionType):
-                cells = []
-                for cell in value.__closure__ or ():
-                    try:
-                        cells.append(cell.cell_contents)
-                    except ValueError:
-                        # A legal function can have an empty, unused cell.
-                        continue
-                children = (
-                    *(value.__defaults__ or ()),
-                    *(value.__kwdefaults__ or {}).values(),
-                    *cells,
-                )
-            elif dataclasses.is_dataclass(value):
-                # Match the fields admitted by TypeInfo.from_example.
-                children = tuple(
-                    getattr(value, field.name) for field in dataclasses.fields(value)
-                )
-            elif isinstance(value, dict):
-                children = tuple(value.values())
-            elif type(value) is frozenset:
-                children = tuple(value)
+            continue
+        elif not _has_fragment_call_children(value):
+            continue
+        identity = id(value)
+        if identity in ancestors:
+            if memo is not None:
+                memo.came_back(identity)
+            continue
+        if memo is not None and identity in memo.without:
+            continue
+        ancestors = ancestors | {identity}
+        if isinstance(value, ConstExpr):
+            children = (value.value,)
+        elif isinstance(value, types.MethodType):
+            children = (value.__self__, value.__func__)
+        elif isinstance(value, types.FunctionType):
+            cells = []
+            for cell in value.__closure__ or ():
+                try:
+                    cells.append(cell.cell_contents)
+                except ValueError:
+                    # A legal function can have an empty, unused cell.
+                    continue
+            children = (
+                *(value.__defaults__ or ()),
+                *(value.__kwdefaults__ or {}).values(),
+                *cells,
+            )
+        elif dataclasses.is_dataclass(value):
+            # Match the fields admitted by TypeInfo.from_example.
+            children = tuple(
+                getattr(value, field.name) for field in dataclasses.fields(value)
+            )
+        elif isinstance(value, dict):
+            children = tuple(value.values())
+        elif type(value) is frozenset:
+            children = tuple(value)
+        else:
+            children = cast("Sequence[object]", value)
+        if not children:
+            continue
+        if memo is None:
+            if plain:
+                plain -= 1
+            elif identity not in entered:
+                entered.add(identity)
+            elif shared:
+                shared -= 1
             else:
-                children = cast("Sequence[object]", value)
-            pending.extend((child, ancestors) for child in reversed(children))
+                memo = _WalkMemo()
+        if memo is not None:
+            pending.append(memo.enter(value, len(ancestors), len(result)))
+        pending.extend((child, ancestors) for child in reversed(children))
     return tuple(result), has_constexpr
 
 

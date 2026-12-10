@@ -14,6 +14,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_inductor_epilogues import INDUCTOR_EPILOGUES
@@ -182,3 +183,384 @@ def test_carrier_read_twice_on_a_batched_flat_tile_matches_torch() -> None:
     bound(a, b, out)
     acc = torch.bmm(a.float(), b.float())
     torch.testing.assert_close(out, (acc * acc).to(out.dtype), atol=1e-3, rtol=1.6e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _general_fx_activations(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    mode: hl.constexpr,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+        pre = acc + bias[tn].to(torch.float32)
+        if mode == "elu":
+            val = torch.nn.functional.elu(pre, alpha=1.5)
+        elif mode == "celu":
+            val = torch.nn.functional.celu(pre, alpha=0.5)
+        elif mode == "hardsigmoid":
+            val = torch.nn.functional.hardsigmoid(pre)
+        elif mode == "hardtanh":
+            val = torch.nn.functional.hardtanh(pre, -1.5, 2.5)
+        elif mode == "logsigmoid":
+            val = torch.nn.functional.logsigmoid(pre)
+        elif mode == "qat_int8":
+            q = torch.round(acc * 16.0).clamp(-128.0, 127.0).to(torch.int8)
+            val = q.to(torch.float32) * (1.0 / 16.0) + bias[tn].to(torch.float32)
+        else:
+            raise AssertionError(f"unexpected mode {mode}")
+        out[tm, tn] = val.to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _general_fx_fp32_dags(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    aux: torch.Tensor,
+    mode: hl.constexpr,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+        if mode == "pow_diamond":
+            val = torch.pow(torch.abs(acc) + 1e-3, 1.5) + acc * bias[tn].to(
+                torch.float32
+            )
+        elif mode == "trig_expm1_rsqrt":
+            s = torch.rsqrt(torch.abs(bias[tn].to(torch.float32)) + 1.0)
+            val = torch.sin(acc) + torch.expm1(acc * 0.1) * s
+        elif mode == "deep_diamond":
+            v = acc
+            for _step in hl.static_range(25):
+                v = v * 0.99 + 0.01
+            val = v + torch.sin(acc) * 0.1
+        elif mode == "rich_math":
+            a2 = aux[tm, tn]
+            bad = torch.isnan(a2) | torch.isinf(a2)
+            safe = torch.where(~bad, a2, 0.25)
+            val = (
+                torch.atan2(acc, safe)
+                + torch.copysign(torch.erfc(acc * 0.5), safe)
+                + torch.sign(acc)
+                + torch.floor(acc)
+                + torch.ceil(acc)
+                + torch.trunc(acc)
+                + torch.log1p(torch.abs(acc))
+            )
+        else:
+            raise AssertionError(f"unexpected mode {mode}")
+        out[tm, tn] = val
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _general_fx_fp8_quant_and_fanout(
+    x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = w.size()
+    out_bf16 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_elu = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+        pre = acc + scale[tn].to(torch.float32)
+        out_bf16[tm, tn] = pre.to(x.dtype)
+        out_elu[tm, tn] = torch.nn.functional.elu(pre, alpha=1.5).to(x.dtype)
+    return out_bf16, out_elu
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _general_fx_fp8_quant(
+    x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.float8_e4m3fn, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+        out[tm, tn] = (
+            (acc * (torch.abs(scale[tn].to(torch.float32)) + 0.5))
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _general_fx_scalar_where(
+    x: torch.Tensor, w: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+        keep = torch.where(mask[tm, tn], 1.25, 0.0)
+        out[tm, tn] = (acc * keep).to(x.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    "mode", ["elu", "celu", "hardsigmoid", "hardtanh", "logsigmoid", "qat_int8"]
+)
+def test_general_fx_epilogue_activations_match_torch(mode: str) -> None:
+    torch.manual_seed(17)
+    x = torch.randn(256, 64, device=DEVICE, dtype=torch.bfloat16) * 0.25
+    w = torch.randn(64, 256, device=DEVICE, dtype=torch.bfloat16) * 0.25
+    bias = torch.randn(256, device=DEVICE, dtype=torch.bfloat16) * 0.5
+    bound = _general_fx_activations._bind_isolated((x, w, bias, mode))
+    cfg = bound.config_spec.default_config()
+    assert "cute.gemm(" in bound.to_code(cfg)
+    actual = bound.compile_config(cfg)(x, w, bias, mode)
+    acc = x.float() @ w.float()
+    pre = acc + bias.float()
+    if mode == "elu":
+        expected = torch.nn.functional.elu(pre, alpha=1.5)
+    elif mode == "celu":
+        expected = torch.nn.functional.celu(pre, alpha=0.5)
+    elif mode == "hardsigmoid":
+        expected = torch.nn.functional.hardsigmoid(pre)
+    elif mode == "hardtanh":
+        expected = torch.nn.functional.hardtanh(pre, -1.5, 2.5)
+    elif mode == "logsigmoid":
+        expected = torch.nn.functional.logsigmoid(pre)
+    else:
+        q = torch.round(acc * 16.0).clamp(-128.0, 127.0).to(torch.int8)
+        expected = q.float() * (1.0 / 16.0) + bias.float()
+    atol = 6.5e-2 if mode == "qat_int8" else 2e-2
+    torch.testing.assert_close(actual, expected.to(x.dtype), atol=atol, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "mode", ["pow_diamond", "trig_expm1_rsqrt", "deep_diamond", "rich_math"]
+)
+def test_general_fx_epilogue_fp32_dags_match_torch(mode: str) -> None:
+    torch.manual_seed(19)
+    x = torch.randn(256, 64, device=DEVICE, dtype=torch.bfloat16) * 0.25
+    w = torch.randn(64, 256, device=DEVICE, dtype=torch.bfloat16) * 0.25
+    bias = torch.randn(256, device=DEVICE, dtype=torch.bfloat16) * 0.5
+    aux = torch.randn(256, 256, device=DEVICE, dtype=torch.float32)
+    aux[0, 0] = float("nan")
+    aux[0, 1] = float("inf")
+    aux[0, 2] = float("-inf")
+    aux[0, 3] = -0.0
+    bound = _general_fx_fp32_dags._bind_isolated((x, w, bias, aux, mode))
+    cfg = bound.config_spec.default_config()
+    assert "cute.gemm(" in bound.to_code(cfg)
+    actual = bound.compile_config(cfg)(x, w, bias, aux, mode)
+    acc = x.float() @ w.float()
+    if mode == "pow_diamond":
+        expected = torch.pow(torch.abs(acc) + 1e-3, 1.5) + acc * bias.float()
+    elif mode == "trig_expm1_rsqrt":
+        s = torch.rsqrt(torch.abs(bias.float()) + 1.0)
+        expected = torch.sin(acc) + torch.expm1(acc * 0.1) * s
+    elif mode == "deep_diamond":
+        v = acc
+        for _ in range(25):
+            v = v * 0.99 + 0.01
+        expected = v + torch.sin(acc) * 0.1
+    else:
+        bad = torch.isnan(aux) | torch.isinf(aux)
+        safe = torch.where(~bad, aux, 0.25)
+        expected = (
+            torch.atan2(acc, safe)
+            + torch.copysign(torch.erfc(acc * 0.5), safe)
+            + torch.sign(acc)
+            + torch.floor(acc)
+            + torch.ceil(acc)
+            + torch.trunc(acc)
+            + torch.log1p(torch.abs(acc))
+        )
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+def test_general_fx_epilogue_fp8_quant_fanout_and_scalar_where() -> None:
+    torch.manual_seed(23)
+    x = torch.randn(256, 64, device=DEVICE, dtype=torch.bfloat16) * 0.25
+    w = torch.randn(64, 256, device=DEVICE, dtype=torch.bfloat16) * 0.25
+    scale = torch.randn(256, device=DEVICE, dtype=torch.bfloat16) * 0.5
+    mask = torch.rand(256, 256, device=DEVICE) > 0.5
+    acc = x.float() @ w.float()
+
+    b_fp8 = _general_fx_fp8_quant._bind_isolated((x, w, scale))
+    c_fp8 = b_fp8.config_spec.default_config()
+    out_fp8 = b_fp8.compile_config(c_fp8)(x, w, scale)
+    ref_fp8 = (
+        (acc * (torch.abs(scale.float()) + 0.5))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
+    torch.testing.assert_close(out_fp8.float(), ref_fp8.float(), atol=0.125, rtol=0.125)
+
+    b_fo = _general_fx_fp8_quant_and_fanout._bind_isolated((x, w, scale))
+    c_fo = b_fo.config_spec.default_config()
+    o_pre, o_elu = b_fo.compile_config(c_fo)(x, w, scale)
+    pre = acc + scale.float()
+    torch.testing.assert_close(o_pre, pre.to(x.dtype), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        o_elu, torch.nn.functional.elu(pre, alpha=1.5).to(x.dtype), atol=2e-2, rtol=2e-2
+    )
+
+    b_sw = _general_fx_scalar_where._bind_isolated((x, w, mask))
+    c_sw = b_sw.config_spec.default_config()
+    o_sw = b_sw.compile_config(c_sw)(x, w, mask)
+    ref_sw = (acc * torch.where(mask, 1.25, 0.0)).to(x.dtype)
+    torch.testing.assert_close(o_sw, ref_sw, atol=2e-2, rtol=2e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _general_fx_typed_edge_cases(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    lo: torch.Tensor,
+    mode: hl.constexpr,
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+        if mode == "int8_square":
+            q = torch.round(acc * 16.0).clamp(-128.0, 127.0).to(torch.int8)
+            qf = q.to(torch.float32)
+            val = qf * qf
+        elif mode == "int8_wrap_add":
+            q = torch.round(acc * 32.0).clamp(-128.0, 127.0).to(torch.int8)
+            val = (q + 100).to(torch.float32)
+        elif mode == "int32_exp":
+            val = torch.exp(acc.to(torch.int32))
+        elif mode == "fp8_roundtrip":
+            val = acc.to(torch.float8_e4m3fn).to(torch.float32)
+        elif mode == "bool_nonzero_and_bitnot":
+            # 0.5 -> True (not truncated to 0 -> False), int 2 -> True, ~int32 exact.
+            b_f = (acc * 0.5).to(torch.bool).to(torch.float32)
+            b_not = torch.logical_not(acc * 0.5).to(torch.float32)
+            b_i = (acc.to(torch.int32) * 2).to(torch.bool).to(torch.float32)
+            bn = torch.bitwise_not(acc.to(torch.int32)).to(torch.float32)
+            val = b_f + b_not * 2.0 + b_i * 4.0 + bn
+        elif mode == "scalar_max":
+            val = torch.maximum(acc, lo[()])
+        else:
+            raise AssertionError(mode)
+        out[tm, tn] = val
+    return out
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "int8_square",
+        "int8_wrap_add",
+        "int32_exp",
+        "fp8_roundtrip",
+        "bool_nonzero_and_bitnot",
+        "scalar_max",
+    ],
+)
+def test_general_fx_epilogue_typed_edge_cases_match_torch(mode: str) -> None:
+    # Small dyadic bf16 entries keep tcgen05's FP32 accumulator bit-exact with
+    # ``x.float() @ w.float()``, so integer/bool boundaries (0.5 -> True,
+    # 0.0 -> False, int8 wraparound, bitwise_not) can be checked at atol=0.
+    torch.manual_seed(29)
+    x = torch.randint(-2, 3, (256, 64), device=DEVICE).to(torch.bfloat16) * 0.25
+    w = torch.randint(-2, 3, (64, 256), device=DEVICE).to(torch.bfloat16) * 0.25
+    lo = torch.tensor(0.25, device=DEVICE, dtype=torch.float32)
+    bound = _general_fx_typed_edge_cases._bind_isolated((x, w, lo, mode))
+    cfg = bound.config_spec.default_config()
+    assert "cute.gemm(" in bound.to_code(cfg)
+    actual = bound.compile_config(cfg)(x, w, lo, mode)
+    acc = x.float() @ w.float()
+    if mode == "int8_square":
+        qf = torch.round(acc * 16.0).clamp(-128.0, 127.0).to(torch.int8).float()
+        expected = qf * qf
+    elif mode == "int8_wrap_add":
+        q = torch.round(acc * 32.0).clamp(-128.0, 127.0).to(torch.int8)
+        expected = (q + 100).float()
+    elif mode == "int32_exp":
+        expected = torch.exp(acc.to(torch.int32))
+    elif mode == "fp8_roundtrip":
+        expected = acc.to(torch.float8_e4m3fn).float()
+    elif mode == "bool_nonzero_and_bitnot":
+        b_f = (acc * 0.5).to(torch.bool).float()
+        b_not = torch.logical_not(acc * 0.5).float()
+        b_i = (acc.to(torch.int32) * 2).to(torch.bool).float()
+        bn = torch.bitwise_not(acc.to(torch.int32)).float()
+        expected = b_f + b_not * 2.0 + b_i * 4.0 + bn
+    else:
+        expected = torch.maximum(acc, lo)
+    if mode == "int32_exp":
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+    else:
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_general_fx_epilogue_bool_ordered_compare_and_extrema_match_torch() -> None:
+    """Two-bool ordered comparisons and maximum/minimum match eager PyTorch
+    on tcgen05 (True > False, maximum(True, False) == True, minimum == False)."""
+    if not get_cute_mma_support().tcgen05_f16bf16:
+        pytest.skip("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _bool_ops_mm(
+        x: torch.Tensor, w: torch.Tensor, rhs_mask: torch.Tensor
+    ) -> torch.Tensor:
+        m, k = x.size()
+        _, n = w.size()
+        out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+            a = acc > 0.0
+            b = rhs_mask[tm, tn]
+            v = (
+                torch.gt(a, b).to(torch.float32) * 1.0
+                + torch.lt(a, b).to(torch.float32) * 2.0
+                + torch.ge(a, b).to(torch.float32) * 4.0
+                + torch.le(a, b).to(torch.float32) * 8.0
+                + torch.maximum(a, b).to(torch.float32) * 16.0
+                + torch.minimum(a, b).to(torch.float32) * 32.0
+            )
+            out[tm, tn] = v
+        return out
+
+    torch.manual_seed(0)
+    x = torch.randn((256, 64), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    w = torch.randn((64, 256), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    rhs_mask = torch.rand((256, 256), device=DEVICE) > 0.5
+    bound = _bool_ops_mm.bind((x, w, rhs_mask))
+    cfg = bound.config_spec.default_config()
+    code = bound.to_code(cfg)
+    assert "tcgen05_tma_store" in code
+    got = bound.compile_config(cfg)(x, w, rhs_mask)
+    a_ref = (x.float() @ w.float()) > 0.0
+    b_ref = rhs_mask
+    expected = (
+        torch.gt(a_ref, b_ref).float() * 1.0
+        + torch.lt(a_ref, b_ref).float() * 2.0
+        + torch.ge(a_ref, b_ref).float() * 4.0
+        + torch.le(a_ref, b_ref).float() * 8.0
+        + torch.maximum(a_ref, b_ref).float() * 16.0
+        + torch.minimum(a_ref, b_ref).float() * 32.0
+    )
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)

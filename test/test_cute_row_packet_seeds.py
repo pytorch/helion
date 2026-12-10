@@ -21,7 +21,13 @@ from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteFlooredWarpRowHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteLaneSplitCtaRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteLaneSplitRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteLooplessVectorRowHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteMaskedTailRowHeuristic,
@@ -44,6 +50,8 @@ from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
 )
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dropout_rows import dropout_residual_norm
+from helion._testing.cute_row_seed_kernels import batch_norm_training_flat_runs
 from helion._testing.cute_row_seed_kernels import grid_first_elements_then_row_norm
 from helion._testing.cute_row_seed_kernels import masked_softmax_backward_rows
 from helion._testing.cute_row_seed_kernels import row_and_half_norms
@@ -477,6 +485,241 @@ def doubled_elements(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def gathered_row_layernorm(
+    in0: torch.Tensor,
+    in1: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Swin's patch merging and LayerNorm as helion.inductor emits them
+    (better-benchmark var_mean_6de4787c0d2d_d431181f): each row of ``4 c``
+    gathers the ``c`` channels of a 2x2 patch's four pixels from two inputs
+    through ``hl.arange`` index expressions over the size of ``rdim``, which
+    keep the row out of a reduction loop."""
+    rows, cols, width = out.shape
+    c = width // 4
+    for tile_y, tile_x in hl.tile([rows, cols]):
+        rdim = hl.zeros([tile_x, width]).size(1)
+        lane = hl.arange(rdim)
+        index = (
+            c * (lane // (2 * c))
+            + 2 * c * tile_x.index.reshape([tile_x, 1])
+            + 2 * c * cols * ((lane // c) % 2)
+            + 4 * c * cols * tile_y.index.reshape([tile_y, 1, 1])
+            + lane % c
+        )
+        row = in0[index].to(torch.float32) + in1[index].to(torch.float32)
+        mean = torch.sum(row, -1) / width
+        centered = row - mean.reshape([tile_y, tile_x, 1])
+        var = torch.sum(centered * centered, -1) / width
+        normed = centered * torch.rsqrt(var + 1e-5).reshape([tile_y, tile_x, 1])
+        affine = normed * weight[:].to(torch.float32) + bias[:].to(torch.float32)
+        out[tile_y, tile_x, :] = affine.to(out.dtype)
+    return out
+
+
+def iota_indexed_rows(x: torch.Tensor) -> torch.Tensor:
+    """Each row over its sum, read through an ``hl.arange`` that indexes the
+    load itself, which keeps the row out of a reduction loop at any
+    width."""
+    rows, width = x.shape
+    out = torch.empty_like(x)
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        vals = x[tile, hl.arange(rdim)].to(torch.float32)
+        out[tile, :] = (vals / torch.sum(vals, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def pooled_row_batchnorm(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A BatchNorm over the 2 x 2 average pool of ``x`` (NCHW, 32 x 4 x 16 x
+    16; DenseNet's transitions): each of the 4 channels' 32 x 64 pooled
+    elements averages a window whose four elements its row gathers two
+    apart, at ``2 * (a % 8) + 32 * ((a // 8) % 8) + 256 * c + 1024 * (a //
+    64)`` plus 0, 1, 16 and 17."""
+    for tile in hl.tile(4):
+        rdim = hl.zeros([tile, 2048]).size(1)
+        a = hl.arange(rdim)
+        c = tile.index.reshape([tile, 1])
+        base = 2 * (a % 8) + 32 * ((a // 8) % 8) + 256 * c + 1024 * (a // 64)
+        window = (
+            x[base].to(torch.float32)
+            + x[base + 1].to(torch.float32)
+            + x[base + 16].to(torch.float32)
+            + x[base + 17].to(torch.float32)
+        ) / 4.0
+        mean = torch.sum(window, -1) / 2048.0
+        d = window - mean.reshape([tile, 1])
+        rstd = torch.rsqrt(torch.sum(d * d, -1) / 2048.0 + 1e-5)
+        out[64 * c + 256 * (a // 64) + a % 64] = (d * rstd.reshape([tile, 1])).to(
+            out.dtype
+        )
+    return out
+
+
+def gathered_row_argmax(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """The index of the largest element of each row of ``x``, read through
+    ``hl.arange`` as ``gathered_row_layernorm`` reads its rows."""
+    rows = out.size(0)
+    width = x.size(0) // rows
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        row = x[width * tile.index.reshape([tile, 1]) + hl.arange(rdim)]
+        out[tile] = torch.argmax(row, -1)
+    return out
+
+
+def rows_at_offsets(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Each row ``i`` of ``out`` is row ``i`` of the flat ``x`` over its sum,
+    gathered through ``hl.arange``."""
+    rows, width = out.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        start = width * tile.index.reshape([tile, 1])
+        row = x[start + hl.arange(rdim)].to(torch.float32)
+        out[tile, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def rows_at_offsets_read_twice(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``rows_at_offsets`` loading its rows of ``x`` a second time for the
+    numerator: two loads read every element."""
+    rows, width = out.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        start = width * tile.index.reshape([tile, 1])
+        row = x[start + hl.arange(rdim)].to(torch.float32)
+        again = x[start + hl.arange(rdim)].to(torch.float32)
+        out[tile, :] = (again / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def rows_at_offsets_mod_two(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``rows_at_offsets`` reading row ``i % 2`` of ``x``: every other row
+    of ``out`` reads the same two rows."""
+    rows, width = out.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        start = width * (tile.index.reshape([tile, 1]) % 2)
+        row = x[start + hl.arange(rdim)].to(torch.float32)
+        out[tile, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def rows_at_offsets_halved(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``rows_at_offsets`` reading row ``i // 2`` of ``x``: neighbouring
+    rows of ``out`` read the same row."""
+    rows, width = out.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        start = width * (tile.index.reshape([tile, 1]) // 2)
+        row = x[start + hl.arange(rdim)].to(torch.float32)
+        out[tile, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def input_named_rows(input: torch.Tensor, out: torch.Tensor) -> torch.Tensor:  # noqa: A002
+    """``rows_at_offsets`` with its gathered tensor named after a builtin,
+    which FX renames in its graph (``input_1``)."""
+    rows, width = out.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        start = width * tile.index.reshape([tile, 1])
+        row = input[start + hl.arange(rdim)].to(torch.float32)
+        out[tile, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def rows_at_shifted_digits(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Row ``i`` of ``out`` gathers ``512 * i + 2 * (a % 256) + (a + 1) //
+    256`` from the flat ``x``: the offset inside the ``//`` makes lane 511 of
+    row ``i`` and lane 0 of row ``i + 1`` read one element."""
+    rows, width = out.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        lane = hl.arange(rdim)
+        start = width * tile.index.reshape([tile, 1])
+        row = x[start + 2 * (lane % 256) + (lane + 1) // 256].to(torch.float32)
+        out[tile, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def rows_ignoring_batch(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``rows_at_offsets`` in a root loop whose first axis is fixed at one
+    block, which the gather leaves out: every batch reads the same rows."""
+    batch, rows, width = out.shape
+    for tile_b, tile in hl.tile([batch, rows], block_size=[1, None]):
+        rdim = hl.zeros([tile, width]).size(1)
+        start = width * tile.index.reshape([tile, 1])
+        row = x[start + hl.arange(rdim)].to(torch.float32)
+        normed = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+        out[tile_b, tile, :] = normed[None, :, :]
+    return out
+
+
+def gathered_rows_in_pairs(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``rows_at_offsets`` over a ``[rows, cols]`` grid whose inner axis is
+    fixed at two blocks."""
+    rows, cols, width = out.shape
+    for tile_y, tile_x in hl.tile([rows, cols], block_size=[None, 2]):
+        rdim = hl.zeros([tile_x, width]).size(1)
+        start = width * (
+            cols * tile_y.index.reshape([tile_y, 1, 1])
+            + tile_x.index.reshape([tile_x, 1])
+        )
+        row = x[start + hl.arange(rdim)].to(torch.float32)
+        out[tile_y, tile_x, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def embedding_row_norm(
+    table: torch.Tensor, ids: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """Each row of ``out`` is the table row ``ids`` names over its sum,
+    gathered from the flat ``table`` through ``hl.arange`` (which keeps the
+    row out of a reduction loop) at an offset the kernel loads."""
+    rows, width = out.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        start = ids[tile].reshape([tile, 1]) * width
+        row = table[start + hl.arange(rdim)].to(torch.float32)
+        out[tile, :] = (row / torch.sum(row, -1, keepdim=True)).to(out.dtype)
+    return out
+
+
+def dropout_residual_layernorm(
+    seed: torch.Tensor,
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """A dropout of ``x``, a residual add and a LayerNorm as helion.inductor
+    emits them (better-benchmark var_mean_05100ef55a7f_cfc55f11): the rows
+    load as slices, and the ``hl.arange`` offsets of the ``hl.rand`` keep
+    the row out of a reduction loop."""
+    rows, width = residual.shape
+    for tile in hl.tile(rows):
+        rdim = hl.zeros([tile, width]).size(1)
+        offsets = (hl.arange(rdim) + width * tile.index.reshape([tile, 1])).to(
+            torch.int32
+        )
+        keep = (
+            hl.rand([], seed=seed[()], offsets=offsets.to(torch.int64) & 0xFFFFFFFF)
+            > 0.1
+        )
+        dropped = keep.to(torch.float32) * x[tile, :].to(torch.float32)
+        row = residual[tile, :] + dropped * 1.1111111111111112
+        mean = torch.sum(row, -1) / width
+        centered = row - mean.reshape([tile, 1])
+        var = torch.sum(centered * centered, -1) / width
+        normed = centered * torch.rsqrt(var + 1e-12).reshape([tile, 1])
+        out[tile, :] = (normed * weight[:] + bias[:]).to(out.dtype)
+    return out
+
+
 @functools.cache
 def _bound(
     fn: Callable[..., object],
@@ -557,12 +800,14 @@ def _seeds(
         | CuteMaskedTailRowHeuristic
         | CuteSliceSweepPacketHeuristic
         | CuteLaneSplitRowHeuristic
+        | CuteLooplessVectorRowHeuristic
+        | CuteLaneSplitCtaRowHeuristic
     ],
     bound: BoundKernel,
 ) -> list[Config]:
     """The seeds of ``heuristic`` for ``bound``, each of them rendered: a
     seed the lowering refuses is a search slot spent on nothing, and the
-    families emit two seeds at most, so no test checks a seed's values
+    families emit three seeds at most, so no test checks a seed's values
     without compiling it."""
     seeds = heuristic.get_seed_configs(bound.env, bound.host_function.device_ir)
     for seed in seeds:
@@ -639,13 +884,21 @@ def test_non_power_of_two_row_below_the_occupancy_floor_gets_seeds() -> None:
             "strided"
         )
         assert config["cute_reduction_reloads"] == ["register_prefetch"]
-    assert spec.compiler_seed_configs == seeds
-    assert spec.autotuner_heuristics == [CuteSubwarpRowHeuristic.name]
+    # The unrolled masked row's seed follows: a warp per row holding one
+    # 16-byte packet per thread, four rows per CTA.
+    (unrolled,) = spec.compiler_seed_configs[len(seeds) :]
+    assert spec.compiler_seed_configs == [*seeds, unrolled]
+    assert unrolled.config["num_threads"] == [4, 32]
+    assert spec.autotuner_heuristics == [
+        CuteSubwarpRowHeuristic.name,
+        "cute_unrolled_masked_rows",
+    ]
     # The search takes the seeds as they are.
     pairs = spec.create_config_generation().seed_flat_config_pairs()
     assert [normalized.config["num_threads"] for _, normalized in pairs] == [
         [8, 8],
         [8, 4],
+        [4, 32],
     ]
     code = _render(bound, seeds[1])
     assert "block=(4, 8, 1)" in code
@@ -1055,6 +1308,159 @@ def test_lane_split_rows_take_rows_of_threads() -> None:
     assert rolled.config_spec.reduction_loops
     assert _seeds(CuteLaneSplitRowHeuristic, rolled) == []
     assert _seeds(CuteLaneSplitRowHeuristic, _layernorm(2048, 196)) == []
+
+
+def test_lone_lane_split_rows_past_a_warp_take_one_row_per_cta() -> None:
+    # The BatchNorm helion.inductor emits through a flat index of its row of
+    # 512 bf16 elements holds 64 threads of 8-element packets or 128 of
+    # 4-element ones: one row per CTA in registers, with the bounds the
+    # launch proves dropped, after every older family.
+    bound = _bound(
+        batch_norm_training_flat_runs,
+        (262144,),
+        *[(512,)] * 6,
+        (262144,),
+        fp32=(1, 2, 3, 4, 5, 6),
+    )
+    spec = bound.config_spec
+    assert spec.cute_proven_bounds_enabled
+    seeds = _seeds(CuteLaneSplitCtaRowHeuristic, bound)
+    assert spec.compiler_seed_configs[-2:] == seeds
+    assert CuteLaneSplitCtaRowHeuristic.name in spec.autotuner_heuristics
+    assert _values(seeds, "block_sizes") == [[1], [1]]
+    assert _values(seeds, "num_threads") == [[1, 64], [1, 128]]
+    assert _values(seeds, "cute_vector_widths") == [[8, 1], [4, 1]]
+    assert _values(seeds, "cute_reduction_reloads") == [
+        ["register_prefetch"],
+        ["register_prefetch"],
+    ]
+    assert _values(seeds, "cute_proven_bounds") == [True, True]
+
+
+@pytest.mark.parametrize("width", [512, 2000])
+def test_a_lone_row_read_as_slices_takes_neither_knob_nor_seeds(width: int) -> None:
+    # A dropout, residual add and LayerNorm whose loads read the row as
+    # slices (``x[row, :]``): no flat index for the launch to prove, so no
+    # knob and no one-row-per-CTA seed, at 512 elements (whole warps of
+    # 4-element packets) as at 2000.
+    bound = _bound(dropout_residual_norm, (19, width), (19, width), 123, fp32=(1,))
+    assert not bound.config_spec.cute_proven_bounds_enabled
+    assert _seeds(CuteLaneSplitCtaRowHeuristic, bound) == []
+    assert (
+        CuteLaneSplitCtaRowHeuristic.name not in bound.config_spec.autotuner_heuristics
+    )
+
+
+def _rows_as_slices(x: torch.Tensor) -> torch.Tensor:
+    """The rows of 512 elements of ``x`` read as slices, as helion.inductor
+    reads a row it names by ``hl.zeros`` (no reduction loop rolls it), and
+    summed with their lane numbers."""
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for row in hl.tile(x.size(0)):
+        rdim = hl.zeros([row, 512]).size(1)
+        values = x[row, :].to(torch.float32) + hl.arange(rdim).to(torch.float32)
+        out[row] = values.sum(-1)
+    return out
+
+
+def _rows_gathered(flat: torch.Tensor, rows: int) -> torch.Tensor:
+    """The rows of 512 elements of ``flat`` read through a flat index, as
+    helion.inductor reads a row it gathers, and summed."""
+    out = torch.empty([rows], dtype=torch.float32, device=flat.device)
+    for row in hl.tile(rows):
+        rdim = hl.zeros([row, 512]).size(1)
+        index = 512 * row.index.reshape([row, 1]) + hl.arange(rdim)  # pyrefly: ignore
+        out[row] = flat[index].to(torch.float32).sum(-1)
+    return out
+
+
+def test_only_a_gathered_lone_row_takes_the_knob_and_the_one_row_seeds() -> None:
+    # The same rows of 512 fp32 elements: read as slices, the kernel keeps
+    # its search space and its seeds; gathered through a flat index, it
+    # takes the knob and the one-row-per-CTA seeds at 16- and 8-byte
+    # packets (128 and 256 threads), each with the bounds the launch proves.
+    sliced = _bound(_rows_as_slices, (4096, 512), fp32=(0,))
+    assert not sliced.config_spec.cute_proven_bounds_enabled
+    assert _seeds(CuteLaneSplitCtaRowHeuristic, sliced) == []
+    gathered = _bound(_rows_gathered, (4096 * 512,), 4096, fp32=(0,))
+    assert gathered.config_spec.cute_proven_bounds_enabled
+    seeds = _seeds(CuteLaneSplitCtaRowHeuristic, gathered)
+    assert gathered.config_spec.compiler_seed_configs[-2:] == seeds
+    assert _values(seeds, "num_threads") == [[1, 128], [1, 256]]
+    assert _values(seeds, "cute_vector_widths") == [[4, 1], [2, 1]]
+    assert _values(seeds, "cute_proven_bounds") == [True, True]
+
+
+def test_rows_over_several_tile_axes_keep_proven_bounds_closed() -> None:
+    # A softmax backward's rows of 512 keys over three tile axes are no lone
+    # row: no seed, and the knob stays closed.
+    bound = _softmax_backward(16, 512)
+    assert _seeds(CuteLaneSplitCtaRowHeuristic, bound) == []
+    assert not bound.config_spec.cute_proven_bounds_enabled
+
+
+def _gathered_row_beside_a_vector(x: torch.Tensor, flat: torch.Tensor) -> torch.Tensor:
+    """A lone row of 512 elements gathered from ``flat`` through a flat
+    index, added to each row's element of ``x``."""
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        rdim = hl.zeros([row, 512]).size(1)
+        index = 512 * row.index.reshape([row, 1]) + hl.arange(rdim)  # pyrefly: ignore
+        out[row] = x[row] + flat[index].sum(-1)
+    return out
+
+
+def test_the_lone_row_knob_reads_no_tensor_size() -> None:
+    # A lone gathered row beside a vector of 511 or 512 rows: the knob and
+    # the search space follow the structure alone, the same at both sizes.
+    specs = [
+        _bound(
+            _gathered_row_beside_a_vector, (length,), (length * 512,), fp32=(0, 1)
+        ).config_spec
+        for length in (511, 512)
+    ]
+    assert [spec.cute_proven_bounds_enabled for spec in specs] == [True, True]
+    assert specs[0].structural_fingerprint() == specs[1].structural_fingerprint()
+
+
+def test_a_gathered_lone_row_takes_the_knob_at_every_width() -> None:
+    # Rows read through an ``hl.arange`` that indexes their load, which keeps
+    # them out of a reduction loop at any width.  At 1024 bf16 elements the
+    # load's last dim is 1024; at 768 and 2000 it is the symbol of the
+    # reduction block padded to a power of two.  The row is gathered at all
+    # three widths, so the knob opens and the search space is the same; the
+    # seeds plant where the row takes whole warps of packets: 128 and 256
+    # threads at 1024, 96 and 192 at 768, none at 2000 (250 or 500).
+    bounds = [_bound(iota_indexed_rows, (4096, width)) for width in (1024, 768, 2000)]
+    specs = [bound.config_spec for bound in bounds]
+    assert [spec.cute_proven_bounds_enabled for spec in specs] == [True] * 3
+    assert len({spec.structural_fingerprint() for spec in specs}) == 1
+    seeds = [_seeds(CuteLaneSplitCtaRowHeuristic, bound) for bound in bounds]
+    assert [_values(row_seeds, "num_threads") for row_seeds in seeds] == [
+        [[1, 128], [1, 256]],
+        [[1, 96], [1, 192]],
+        [],
+    ]
+    assert _values(seeds[1], "cute_vector_widths") == [[8, 1], [4, 1]]
+    # The padded row's one row per CTA lowers: 96 and 192 threads.
+    for seed, threads in zip(seeds[1], (96, 192), strict=True):
+        assert f"block=({threads}, 1, 1)" in _render(bounds[1], seed)
+
+
+def test_a_lone_row_bound_with_dynamic_shapes_keeps_proven_bounds_closed() -> None:
+    # The BatchNorm above bound with dynamic shapes: the bounds the launch
+    # proves are a fact of one exact binding, so neither the knob nor the
+    # one-row-per-CTA seeds.
+    bound = _bound(
+        batch_norm_training_flat_runs,
+        (262144,),
+        *[(512,)] * 6,
+        (262144,),
+        fp32=(1, 2, 3, 4, 5, 6),
+        static_shapes=False,
+    )
+    assert not bound.config_spec.cute_proven_bounds_enabled
+    assert _seeds(CuteLaneSplitCtaRowHeuristic, bound) == []
 
 
 def test_rows_a_packet_tiles_take_no_trips() -> None:
@@ -1592,3 +1998,310 @@ def test_kernels_without_a_packet_row_get_no_seed(
     for heuristic in ROW_HEURISTICS:
         assert _seeds(heuristic, bound) == []
         assert heuristic.name not in bound.config_spec.autotuner_heuristics
+
+
+@functools.cache
+def _gathered_rows(
+    width: int,
+    dtype: torch.dtype = torch.bfloat16,
+    capability: tuple[int, int] = (10, 0),
+    rows: int = 16,
+) -> BoundKernel:
+    """``gathered_row_layernorm`` over ``rows`` x 2 rows of ``width``
+    elements, bound on CPU for ``capability``."""
+    cols = 2
+    flat = rows * cols * width
+    args = tuple(
+        torch.empty(shape, dtype=dtype)
+        for shape in ((flat,), (flat,), (width,), (width,), (rows, cols, width))
+    )
+    kernel = helion.kernel(
+        gathered_row_layernorm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="full",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    )
+    with cpu_target():
+        return cpu_bind(kernel, args, capability=capability)
+
+
+def _row_layouts(bound: BoundKernel, seeds: list[Config]) -> list[tuple[int, int]]:
+    """Each seed's threads and vector width on the kernel's row."""
+    spec = bound.config_spec
+    (row,) = spec.reduction_block_ids
+    return [
+        (
+            spec.num_threads.config_get(seed.config["num_threads"], row),
+            spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], row),
+        )
+        for seed in seeds
+    ]
+
+
+def test_loopless_rows_take_one_vector_per_thread() -> None:
+    # Rows of 1024 bf16 elements gathered through ``hl.arange``: no reduction
+    # loop, so ``CuteReductionTileHeuristic`` declines the kernel and this
+    # family seeds its one-vector rows after every other seed: 128 threads
+    # of 16-byte packets and 64 of 32-byte ones, one row per CTA, register
+    # reloads, each rendered with its row's loads as packets.
+    bound = _gathered_rows(1024)
+    spec = bound.config_spec
+    assert not spec.reduction_loops
+    seeds = _seeds(CuteLooplessVectorRowHeuristic, bound)
+    assert spec.compiler_seed_configs[-len(seeds) :] == seeds
+    assert CuteLooplessVectorRowHeuristic.name in spec.autotuner_heuristics
+    assert CuteReductionTileHeuristic.name not in spec.autotuner_heuristics
+    layouts = _row_layouts(bound, seeds)
+    assert layouts == [(128, 8), (64, 16)]
+    for seed, (threads, _) in zip(seeds, layouts, strict=True):
+        assert seed.config["block_sizes"] == [1, 1]
+        assert "reduction_loops" not in seed.config
+        assert seed.config["cute_reduction_reloads"] == ["register_prefetch"]
+        code = _render(bound, seed)
+        assert f"block=({threads}, 1, 1)" in code
+        assert "_helion_affine_load" in code
+        assert _scalar_accesses(code) == 0
+    # fp32 rows take 4 and 8 elements a packet; rows of 4096 take 512 and 256
+    # threads, within the budget; sm_90 loads no 32-byte packet.
+    fp32 = _gathered_rows(1024, torch.float32)
+    assert _row_layouts(fp32, _seeds(CuteLooplessVectorRowHeuristic, fp32)) == [
+        (256, 4),
+        (128, 8),
+    ]
+    wide = _gathered_rows(4096)
+    assert _row_layouts(wide, _seeds(CuteLooplessVectorRowHeuristic, wide)) == [
+        (512, 8),
+        (256, 16),
+    ]
+    older = _gathered_rows(1024, capability=(9, 0))
+    assert _row_layouts(older, _seeds(CuteLooplessVectorRowHeuristic, older)) == [
+        (128, 8)
+    ]
+    # 8192 x 2 rows start the search at two rows per CTA on the outer axis
+    # (``ConfigSpec.raise_grid_block_minimums``); the seeds' one row per CTA
+    # lies below that floor, and the search's encoding keeps it (``_render``).
+    floored = _gathered_rows(1024, rows=8192)
+    floored_spec = floored.config_spec
+    assert floored_spec.block_sizes[0]._fragment(floored_spec).low == 2
+    assert _row_layouts(floored, _seeds(CuteLooplessVectorRowHeuristic, floored)) == [
+        (128, 8),
+        (64, 16),
+    ]
+
+
+def test_rows_gathered_lanes_apart_take_the_thread_budget() -> None:
+    # The pooled BatchNorm's row gathers its window's elements two apart: no
+    # packet forms, so its one seed is the row on the 1024-thread budget, two
+    # elements a thread (3.29 us at a BatchNorm of 88 such channels, where
+    # 256 threads of 8 read 4.64).  The rows that gather consecutive elements
+    # keep their packet rows (test_loopless_rows_take_one_vector_per_thread).
+    pooled = _bound(pooled_row_batchnorm, (32 * 4 * 16 * 16,), (32 * 4 * 64,))
+    assert not pooled.config_spec.reduction_loops
+    seeds = _seeds(CuteLooplessVectorRowHeuristic, pooled)
+    assert _row_layouts(pooled, seeds) == [(1024, 2)]
+    (seed,) = seeds
+    assert seed.config["cute_reduction_reloads"] == ["register_prefetch"]
+    assert "block=(1024, 1, 1)" in _render(pooled, seed)
+    assert _row_layouts(
+        _gathered_rows(2048),
+        _seeds(CuteLooplessVectorRowHeuristic, _gathered_rows(2048)),
+    ) == [(256, 8), (128, 16)]
+
+
+def test_loopless_rows_decline_without_the_layout() -> None:
+    # Rows of 128 bf16 elements hold 16 or 8 threads of packets, less than a
+    # warp (the lane split rows seed them); fp64 rows load no packets; the
+    # bool masks a softmax's backward loads along its rows of 512 keys are
+    # no 2- or 4-byte floats (the lane split rows seed it); an argmax row
+    # combines within a warp.
+    kernel = helion.kernel(
+        gathered_row_argmax,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="full",
+    )
+    argmax = cpu_bind(
+        kernel,
+        (
+            torch.empty(16 * 1024, dtype=torch.bfloat16),
+            torch.empty(16, dtype=torch.int64),
+        ),
+    )
+    assert argmax.config_spec.cute_indexed_reduction_block_ids
+    for bound in (
+        _gathered_rows(128),
+        _gathered_rows(1024, torch.float64),
+        _softmax_backward(16, 512),
+        argmax,
+    ):
+        assert not bound.config_spec.reduction_loops
+        assert _seeds(CuteLooplessVectorRowHeuristic, bound) == []
+        assert (
+            CuteLooplessVectorRowHeuristic.name
+            not in bound.config_spec.autotuner_heuristics
+        )
+    # A row whose ``hl.arange`` indexes its load stays out of a loop at any
+    # width: 1024 elements take the two seeds, 768 none.
+    power_of_two = _bound(iota_indexed_rows, (16, 1024))
+    assert not power_of_two.config_spec.reduction_loops
+    assert _row_layouts(
+        power_of_two, _seeds(CuteLooplessVectorRowHeuristic, power_of_two)
+    ) == [(128, 8), (64, 16)]
+    not_power_of_two = _bound(iota_indexed_rows, (16, 768))
+    assert not not_power_of_two.config_spec.reduction_loops
+    assert not_power_of_two.config_spec.cute_static_reduction_extents == {1: 768}
+    assert _seeds(CuteLooplessVectorRowHeuristic, not_power_of_two) == []
+    # A row that a reduction loop rolls gets the reduction tile heuristic's
+    # own one-vector rows.
+    rolled = _layernorm(2048, 1024)
+    assert _seeds(CuteLooplessVectorRowHeuristic, rolled) == []
+    one_vector = CuteReductionTileHeuristic.multiwarp_vector_row_seed_config(
+        rolled.env, rolled.host_function.device_ir
+    )
+    assert one_vector is not None
+    assert one_vector in rolled.config_spec.compiler_seed_configs
+
+
+@functools.cache
+def _dropout_rows(width: int, rows: int = 64) -> BoundKernel:
+    """``dropout_residual_layernorm`` over ``rows`` rows of ``width``
+    elements (an fp32 residual and weights, a bf16 input and output), bound
+    on CPU."""
+    args = (
+        torch.zeros((), dtype=torch.int64),
+        torch.empty(rows, width),
+        torch.empty(rows, width, dtype=torch.bfloat16),
+        torch.empty(width),
+        torch.empty(width),
+        torch.empty(rows, width, dtype=torch.bfloat16),
+    )
+    kernel = helion.kernel(
+        dropout_residual_layernorm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="full",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    )
+    with cpu_target():
+        return cpu_bind(kernel, args)
+
+
+def test_loopless_rows_read_as_slices_take_no_seed() -> None:
+    # A dropout, residual add and LayerNorm whose rows load as slices: the
+    # ``hl.rand`` offsets keep the row out of a reduction loop, as the
+    # gathers keep Swin's, but every load reads it through ``x[tile, :]``
+    # (``_row_loads_slices``), so the family stays out at every width that
+    # would take its one-vector rows if gathered.
+    for width in (256, 512, 1024, 2048):
+        bound = _dropout_rows(width)
+        spec = bound.config_spec
+        assert not spec.reduction_loops
+        assert spec.reduction_block_ids
+        assert _seeds(CuteLooplessVectorRowHeuristic, bound) == []
+        assert CuteLooplessVectorRowHeuristic.name not in spec.autotuner_heuristics
+
+
+def test_a_padded_row_is_read_along_its_extent() -> None:
+    # A row of 768 elements is padded to 1024 lanes: the ``hl.arange`` that
+    # indexes its load, and the load, carry the reduction block's symbol as
+    # their last dim, not 768.  The load is one along the row all the same,
+    # and a gather (``_row_loads_slices`` false), as at 1024 elements.
+    for width in (768, 1024):
+        bound = _bound(iota_indexed_rows, (16, width))
+        env, device_ir = bound.env, bound.host_function.device_ir
+        (block_id,) = bound.config_spec.reduction_block_ids
+        assert bound.config_spec.cute_static_reduction_extents == {block_id: width}
+        along = list(cute_row_packets._loads_along_row(env, device_ir, width))
+        assert len(along) == 1
+        assert not cute_row_packets._row_loads_slices(env, device_ir, block_id)
+
+
+def test_one_warp_gathered_rows_take_a_two_row_twin() -> None:
+    # Rows of 512 bf16 elements gathered as Swin's (better-benchmark
+    # var_mean_6de4787c0d2d_2eb9cc7a): the 32-byte one-vector row is one
+    # warp (32 threads of 16 elements), so it gets its twin after the
+    # one-vector rows: two rows of the inner row axis per CTA, each row on
+    # its 32 threads and one packet, and streaming loads on the two inputs
+    # the gathers read once.  The weight and bias keep their policies.
+    bound = _gathered_rows(512)
+    seeds = _seeds(CuteLooplessVectorRowHeuristic, bound)
+    assert bound.config_spec.compiler_seed_configs[-len(seeds) :] == seeds
+    assert _row_layouts(bound, seeds) == [(64, 8), (32, 16), (32, 16)]
+    twin = seeds[-1]
+    assert twin.config["block_sizes"] == [1, 2]
+    assert twin.config["num_threads"] == [0, 2, 32]
+    assert twin.config["load_eviction_policies"] == ["streaming", "streaming", "", ""]
+    assert "load_eviction_policies" not in seeds[1].config
+    code = _render(bound, twin)
+    assert "block=(32, 2, 1)" in code
+    assert "_helion_affine_load" in code
+    assert _scalar_accesses(code) == 0
+    # A row of two warps keeps one row per CTA: the 1024-wide rows' seeds
+    # stay the two one-vector rows (``test_loopless_rows_take_one_vector_per_thread``).
+    assert len(_seeds(CuteLooplessVectorRowHeuristic, _gathered_rows(1024))) == 2
+    # An offset the kernel loads (an embedding row) is no read-once gather:
+    # the twin keeps plain loads.
+    kernel = helion.kernel(
+        embedding_row_norm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="full",
+    )
+    embedding = cpu_bind(
+        kernel,
+        (
+            torch.empty(64 * 512, dtype=torch.bfloat16),
+            torch.empty(16, dtype=torch.int64),
+            torch.empty(16, 512, dtype=torch.bfloat16),
+        ),
+    )
+    gathered = _seeds(CuteLooplessVectorRowHeuristic, embedding)
+    assert _row_layouts(embedding, gathered) == [(64, 8), (32, 16), (32, 16)]
+    assert gathered[-1].config["block_sizes"] == [2]
+    assert "load_eviction_policies" not in gathered[-1].config
+
+
+def test_twin_streams_only_gathers_proven_to_read_once() -> None:
+    # ``streaming`` goes to a gather whose index gives every row and lane an
+    # element of its own (``_reads_rows_once``): row i reading row i of a
+    # flat input, also when FX renames the input (an argument named
+    # ``input``).  Rows that read the same rows of the input again (``i %
+    # 2``, ``i // 2``), a second load of the same rows, lanes that meet
+    # across rows through an offset inside a ``//``, and a root loop axis
+    # fixed at one block that the gather leaves out keep their twin with
+    # plain loads.
+    def bind(fn: Callable[..., object], flat: int, out: tuple[int, ...]) -> BoundKernel:
+        kernel = helion.kernel(
+            fn, backend="cute", static_shapes=True, autotune_effort="full"
+        )
+        return cpu_bind(
+            kernel,
+            (
+                torch.empty(flat, dtype=torch.bfloat16),
+                torch.empty(out, dtype=torch.bfloat16),
+            ),
+        )
+
+    for fn, flat, out, streamed in (
+        (rows_at_offsets, 16 * 512, (16, 512), True),
+        (input_named_rows, 16 * 512, (16, 512), True),
+        (rows_at_offsets_mod_two, 16 * 512, (16, 512), False),
+        (rows_at_offsets_halved, 16 * 512, (16, 512), False),
+        (rows_at_offsets_read_twice, 16 * 512, (16, 512), False),
+        (rows_at_shifted_digits, 17 * 512, (16, 512), False),
+        (rows_ignoring_batch, 16 * 512, (4, 16, 512), False),
+    ):
+        bound = bind(fn, flat, out)
+        seeds = _seeds(CuteLooplessVectorRowHeuristic, bound)
+        assert _row_layouts(bound, seeds) == [(64, 8), (32, 16), (32, 16)], fn
+        twin = seeds[-1]
+        assert twin.config["block_sizes"][-1] == 2, fn
+        if streamed:
+            assert twin.config["load_eviction_policies"][0] == "streaming"
+        else:
+            assert "load_eviction_policies" not in twin.config, fn
+    # A tile loop fixed at more than one block takes no seed of this family.
+    pairs = bind(gathered_rows_in_pairs, 16 * 4 * 512, (16, 4, 512))
+    assert not pairs.config_spec.reduction_loops
+    assert _seeds(CuteLooplessVectorRowHeuristic, pairs) == []

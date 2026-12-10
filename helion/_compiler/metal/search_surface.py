@@ -71,6 +71,119 @@ METAL_FRAGMENT_ROW_SPLIT_CHOICES = (1, 2, 4, 8)
 #: coalesced loads; off, the default, as before the key.
 METAL_FRAGMENT_STAGE = "metal_fragment_stage"
 
+#: Whether the SIMD groups that split a fragment grid's rows
+#: (``metal_fragment_row_split``) share a matmul's computed rhs, a
+#: dequantized weight, through one threadgroup tile: each builds some of a
+#: step's B fragments, as it would for itself, into the tile, and all read
+#: them back (``fragment_mma.can_share``), so each element is built once per
+#: threadgroup, and the group keeps the lhs view as the MMA's A, its rows (M)
+#: split, rather than the SIMD groups splitting the rhs's rows and each
+#: reloading the lhs.  One barrier per K tile, over two alternating tiles;
+#: off, the default, as before the key.
+METAL_FRAGMENT_SHARE = "metal_fragment_share"
+
+#: How an ``hl.barrier()`` between two roots orders them where each phase-1
+#: tile reads only its own tile's phase-0 results (``tile_completion.py``):
+#: ``"per_tile"``, the default, runs a tile's phase-1 task in the phase-0
+#: task that completes the tile; ``"ticketed"`` launches the phase-1 tasks
+#: as their own threadgroups, which wait for all of phase 0
+#: (``ticketed_phases.py``).  Neither is faster everywhere: the per-tile
+#: tail runs in the threadgroups that finish last, the ticketed one
+#: everywhere at once.
+METAL_BARRIER = "metal_barrier"
+METAL_BARRIER_CHOICES = ("per_tile", "ticketed")
+
+#: Whether a ``reduction_loops`` entry of None keeps a reduction over a row
+#: wider than its threads persistent, each thread walking its share of the
+#: row in lanes it holds in registers
+#: (``MetalPersistentReductionStrategy.serialize_lanes``), rather than
+#: rolling the row into chunks: a looped reduction reads its inputs again in
+#: every pass, the lane walk reads each element once.  Only for a row of at
+#: most :data:`LANE_WALK_MAX_LANES` lanes per thread
+#: (:func:`lane_walk_blocks`), which rolls as before past it; off, the
+#: default, as before the key: a None over such a row rolls.
+METAL_LANE_WALK = "metal_lane_walk"
+
+#: How an MPP op reads an operand that is the 4-bit view of packed bytes
+#: beside an int8 operand (signed codes, ``mpp_matmul.stages_nibbles``).  0,
+#: the default and the meaning of a config without the key, reads the view
+#: itself, each SIMD group of the op loading its codes from device memory (as
+#: before the key).  1 and 2 have every thread of the threadgroup copy its
+#: share of each K tile's bytes into one threadgroup tile that all the op's
+#: SIMD groups read, behind a barrier before and after each run, so a weight
+#: byte leaves device memory once per tile rather than once per SIMD group's
+#: rows: 1 expands the codes to int8 as it writes them, 2 writes the bytes as
+#: they are, which the op reads as MPP's 4-bit type.  3 expands them to int8
+#: in a K order of its own, each 32 codes' even positions before the odd ones,
+#: which three operations per four codes write, and runs the op as each SIMD
+#: group's own 16-row op stepping K by 32 over the tile, its activation built
+#: in registers in the same K order (``mpp_matmul.steps_nibbles``); a tile it
+#: doesn't fit (:func:`steps_fit`) takes 1 instead.
+METAL_MPP_STAGE_NIBBLES = "metal_mpp_stage_nibbles"
+METAL_MPP_STAGE_NIBBLES_CHOICES = (0, 1, 2, 3)
+#: ``metal_mpp_stage_nibbles=3``'s op: each SIMD group's 16 rows, by a K step
+#: of 32 codes; the tile's columns are the op's N, 32 or 64, the widths it
+#: was validated at.
+STEP_ROWS = 16
+STEP_K = 32
+STEP_COLUMNS = (32, 64)
+#: The codes ``metal_mpp_stage_nibbles=3`` stages at a time over two tiles
+#: (``metal_mpp_stage_buffers=2``): half a 256-code K tile, four steps, one
+#: body of the rolled step loop.
+STEP_HALF = 128
+
+#: The threadgroup tiles a K loop of ops that stage a 4-bit view
+#: (``metal_mpp_stage_nibbles``) alternates.  1, the default and the meaning
+#: of a config without the key, copies each K tile into one tile, between a
+#: barrier before and after each run; 2 copies each K tile into the tile the
+#: previous run didn't read, from registers each thread read its chunks into
+#: during the previous K tile, and reads the next K tile's (software
+#: pipelining, ``msl_ast_walker._pipeline_nibble_stages``), so the loads are
+#: in flight across the run and each run needs one barrier, before it.  Under
+#: ``metal_mpp_stage_nibbles=3`` the two tiles hold the halves of each K tile
+#: (:data:`STEP_HALF` codes), each written from registers read during the
+#: previous half, one barrier per half.
+METAL_MPP_STAGE_BUFFERS = "metal_mpp_stage_buffers"
+METAL_MPP_STAGE_BUFFERS_CHOICES = (1, 2)
+
+#: Dispatch the launch's threadgroup as one row of threads, ``(x * y * z, 1,
+#: 1)``, each thread taking its place in the ``(x, y, z)`` layout (the
+#: launcher's ``_thread_layout``) from its index in the row, which is its
+#: index in the layout's own launch: the same threads in the same SIMD
+#: groups, so every result is the same.  Only the GPU's placement of the
+#: threadgroups differs.  On the M5 Max, with the
+#: N tiles along the grid's x (``pid_type="xyz"``, ``loop_orders=[[1, 0]]``),
+#: the stepped W4A8 GEMM over MG1.5's qkv projection at 128 rows ran 1.08x
+#: as fast with the row as with its 8 x 16 layout, and 0.98-1.0x on the other
+#: shapes; a 16 x 8 or 32 x 4 layout over the same grid gained nothing.
+METAL_FLAT_THREADGROUP = "metal_flat_threadgroup"
+
+#: How a persistent reduction's ``:`` dim that its threads walk in lanes
+#: (``MetalPersistentReductionStrategy.serialize_lanes``) deals its positions:
+#: True gives each thread a block of consecutive positions, ``t * E`` to
+#: ``t * E + E - 1`` of its ``E`` lanes; False, the default and the meaning
+#: of a config without the key, positions ``t``, ``t + threads``, ... as
+#: before the key, so each lane's loads across the threads are consecutive.
+#: Blocked, a thread's own elements are consecutive, which Metal loads
+#: together where their addresses show it (a masked load keeps the positions
+#: its mask doesn't bound, ``msl_ast_walker.select_masked_loads``).  On an
+#: M4 Max, a one-token attention over a 128-wide head, each key's dot
+#: product across a SIMD group's lanes (4 per thread), ran 1.2x as fast
+#: blocked in a Llama 3.1 8B forward over 4096 cached tokens; strided loads
+#: along a masked key ran as fast as blocked ones without the kept positions.
+METAL_BLOCKED_SLICES = "metal_blocked_slices"
+
+#: The most lanes per thread ``metal_lane_walk`` keeps a row in, at the
+#: config's threadgroup budget: past it the row rolls, as a vocabulary-wide
+#: one (202048 elements, 198 lanes on 1024 threads) does.  Each lane holds
+#: its share of the row's values in registers.  Measured on Apple M4 Max and
+#: M5 Max: a norm, residual add and second norm over a 6656 row holds 51
+#: registers at 7 lanes on 1024 threads, 75 at 13 and 96 at 26, which spills
+#: and still runs a 6656 RMSNorm fastest at 512 rows on the M4; SwiGLU with
+#: an int8 quantize of its 19968 outputs, 20 lanes, runs 29% faster walked
+#: than rolled at one row.
+LANE_WALK_MAX_LANES = 32
+
 
 @dataclasses.dataclass(frozen=True)
 class MetalKernelFacts:
@@ -122,6 +235,24 @@ class MetalKernelFacts:
     #: ``metal_fragment_stage`` can load from a threadgroup tile
     #: (``fragment_mma.can_stage``).
     fragment_staging: bool = False
+    #: Whether a fragment matmul's computed rhs is one the SIMD groups
+    #: splitting the rows can share (``metal_fragment_share``,
+    #: ``fragment_mma.can_share``).
+    fragment_sharing: bool = False
+    #: Under ``metal_fragment_share``, the block the grid rows lie over then,
+    #: every matmul's M (``fragment_mma.row_block``), and its static extent
+    #: (None when known only at runtime), as ``fragment_row_block`` and
+    #: ``fragment_row_extent`` give them unshared; None when not every
+    #: matmul can share or their M blocks differ.
+    fragment_share_rows: tuple[int, int | None] | None = None
+    #: Every fragment matmul's N block and K block, None for one over a ``:``
+    #: K (``fragment_mma.whole_k``, whose extent ``fragment_share_rows``
+    #: checks), whose config tiles decide whether a shared run takes the
+    #: 16x16 atom (``_fit_share``).
+    fragment_share_tiles: tuple[tuple[int, int | None], ...] = ()
+    #: Whether the kernel's ``hl.barrier()`` separates two roots, one per
+    #: phase, which ``metal_barrier`` can order per tile.
+    tile_barrier: bool = False
     #: Whether the matmuls' fragment runs can take the M5's 16x16 atom
     #: (``fragment_mma.nax_refusal``): the GPU runs it and each group's
     #: operands are both half or both bfloat, so the tiles decide.
@@ -155,19 +286,38 @@ class MetalKernelFacts:
     #: (``fragment_mma.column_loops``), which ``nax_matmul_heuristic``'s seed
     #: runs before the loop it is nested in.
     fragment_column_loops: frozenset[int] = frozenset()
+    #: The MPP matmuls whose rhs is the 4-bit view of signed codes beside an
+    #: int8 lhs, which ``metal_mpp_stage_nibbles`` can stage
+    #: (``mpp_matmul.nibble_stageable``): ``(m, n, k)`` blocks of each
+    #: (``nibble_stage_heuristic``).
+    nibble_matmuls: tuple[tuple[int, int, int], ...] = ()
+    #: The reduction dims codegen can walk in lanes when they stay persistent
+    #: (``MetalBackend.create_reduction_strategy``): a static extent, which
+    #: fixes the lanes at codegen, and, beside other reduction dims (a padded
+    #: twin counts), none of them contracted: a conservative stand-in for the
+    #: lane fold's refusal of a contracted dim beside another
+    #: (``MetalPersistentReductionStrategy.fold_lanes``), since bind can't
+    #: tell the twins yet (``backend._lane_walk_rows``).
+    lane_walk_rows: frozenset[int] = frozenset()
+    #: The kernel's reduction dims, which a persistent strategy walks in
+    #: lanes when its threads are fewer than its positions:
+    #: ``metal_blocked_slices`` deals those lanes, and changes nothing where
+    #: none walks.
+    slice_reductions: frozenset[int] = frozenset()
 
 
-def op_dim(size: int, extent: int | None) -> int:
+def op_dim(size: int, extent: int | None, edge: int = 8) -> int:
     """An op's M or N over a block of ``size`` whose loop has the static
     ``extent`` (``mpp_matmul.op_dims``; None for one known only at runtime,
     or an op that keeps its block): 8 for a block of 1, else the block cut
-    to the extent rounded up to 8."""
+    to the extent rounded up to ``edge``, the rows and columns of the op's
+    fragments (16 on the M5's 16x16 fragment atom)."""
     if size == 1:
         return 8
     if extent is None:
         return size
     # A zero-trip loop still gets an op MPP accepts.
-    return min(size, -(-max(extent, 1) // 8) * 8)
+    return min(size, -(-max(extent, 1) // edge) * edge)
 
 
 def kernel_facts(config_spec: ConfigSpec) -> MetalKernelFacts:
@@ -197,6 +347,11 @@ def metal_fragment_stage(config: Mapping[str, object]) -> bool:
     return config.get(METAL_FRAGMENT_STAGE, False) is True
 
 
+def metal_fragment_share(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_fragment_share``, False when it has none."""
+    return config.get(METAL_FRAGMENT_SHARE, False) is True
+
+
 def metal_fragment_row_split(config: Mapping[str, object]) -> int:
     """The config's ``metal_fragment_row_split``, 1 when it has none."""
     value = config.get(METAL_FRAGMENT_ROW_SPLIT, 1)
@@ -204,9 +359,111 @@ def metal_fragment_row_split(config: Mapping[str, object]) -> int:
     return value
 
 
+def metal_barrier(config: Mapping[str, object]) -> object:
+    """The config's ``metal_barrier``, ``"per_tile"`` when it names none."""
+    return config.get(METAL_BARRIER, METAL_BARRIER_CHOICES[0])
+
+
 def metal_matmul(config: Mapping[str, object]) -> object:
     """The config's ``metal_matmul``, ``"mpp"`` when it has none."""
     return config.get(METAL_MATMUL, METAL_MATMUL_CHOICES[0])
+
+
+def metal_mpp_stage_nibbles(config: Mapping[str, object]) -> int:
+    """The config's ``metal_mpp_stage_nibbles``, 0 when it has none."""
+    value = config.get(METAL_MPP_STAGE_NIBBLES, METAL_MPP_STAGE_NIBBLES_CHOICES[0])
+    assert isinstance(value, int)
+    return value
+
+
+def steps_fit(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    """Whether ``metal_mpp_stage_nibbles=3`` fits *config*'s tile of every
+    matmul with a 4-bit operand (``MetalKernelFacts.nibble_matmuls``): rows
+    of :data:`STEP_ROWS` per SIMD group, columns of :data:`STEP_COLUMNS`,
+    and K blocks of whole :data:`STEP_HALF`-code halves, as far as the
+    config's block sizes say; a block of the kernel's own fixed size, which
+    the config doesn't hold, codegen checks (``mpp_matmul._acc_expr``)."""
+    sizes = config.get("block_sizes")
+    if not (isinstance(sizes, (list, tuple)) and all(type(v) is int for v in sizes)):
+        return True
+    # Threads of the config's own lay the tile out over other SIMD groups than
+    # num_warps: codegen checks the rows it gets (``mpp_matmul._acc_expr``),
+    # while N and K are checked here at any thread count.
+    threads = config.get("num_threads")
+    own_threads = isinstance(threads, (list, tuple)) and any(threads)
+    warps = tile_warps(config_spec, config)
+    blocks = config_spec.block_sizes
+    tunable = set(blocks.valid_block_ids())
+
+    def size(block_id: int) -> object:
+        index = blocks.block_id_to_index(block_id) if block_id in tunable else None
+        if index is None or index >= len(sizes):
+            return None
+        return sizes[index]
+
+    for m, n, k in kernel_facts(config_spec).nibble_matmuls:
+        rows, columns, codes = size(m), size(n), size(k)
+        if not own_threads and isinstance(rows, int) and rows != STEP_ROWS * warps:
+            return False
+        if isinstance(columns, int) and columns not in STEP_COLUMNS:
+            return False
+        if isinstance(codes, int) and codes % STEP_HALF:
+            return False
+    return True
+
+
+def metal_mpp_stage_buffers(config: Mapping[str, object]) -> int:
+    """The config's ``metal_mpp_stage_buffers``, 1 when it has none."""
+    value = config.get(METAL_MPP_STAGE_BUFFERS, METAL_MPP_STAGE_BUFFERS_CHOICES[0])
+    assert isinstance(value, int)
+    return value
+
+
+def metal_flat_threadgroup(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_flat_threadgroup``, False when it has none."""
+    return config.get(METAL_FLAT_THREADGROUP, False) is True
+
+
+def metal_blocked_slices(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_blocked_slices``, False when it has none."""
+    return config.get(METAL_BLOCKED_SLICES, False) is True
+
+
+def metal_lane_walk(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_lane_walk``, False when it has none."""
+    return config.get(METAL_LANE_WALK, False) is True
+
+
+def lane_walk_blocks(
+    config_spec: ConfigSpec, config: Mapping[str, object] | None = None
+) -> set[int]:
+    """The reduction dims ``metal_lane_walk`` can keep persistent: those a
+    ``reduction_loops`` slot may roll, which codegen can walk in lanes
+    (``MetalKernelFacts.lane_walk_rows``) and no override keeps persistent
+    already (``ReductionLoopSpec.override_persistent``), whose rows are
+    wider than the reduction threads that roll them, within
+    :data:`LANE_WALK_MAX_LANES` lanes per thread at *config*'s threadgroup
+    budget (``num_warps`` SIMD groups, at most a threadgroup), or at a whole
+    threadgroup without one.  The budget is the most threads the row can
+    take; where the tiles take some of them, codegen walks more lanes, up to
+    its own bound (``MetalPersistentReductionStrategy.fold_lanes``)."""
+    threads = MAX_THREADS_PER_THREADGROUP
+    if config is not None:
+        threads = min(threads, SIMD_WIDTH * tile_warps(config_spec, config))
+    rollable = config_spec.rollable_reduction_block_ids()
+    walkable = kernel_facts(config_spec).lane_walk_rows
+    blocks = set()
+    for spec in config_spec.reduction_loops:
+        threshold, _ = spec._limits(config_spec)
+        if (
+            spec.block_id in rollable
+            and spec.block_id in walkable
+            and not spec.override_persistent
+            and threshold is not None
+            and threshold < spec.size_hint <= LANE_WALK_MAX_LANES * threads
+        ):
+            blocks.add(spec.block_id)
+    return blocks
 
 
 def lowers_on_fragments(config_spec: ConfigSpec) -> bool:
@@ -536,12 +793,21 @@ def fit_threads(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     config["num_threads"] = counts
 
 
-def fits_row_split(facts: MetalKernelFacts, block: int, split: int) -> bool:
+def fits_row_split(
+    facts: MetalKernelFacts, block: int, split: int, share: bool = False
+) -> bool:
     """Whether ``split`` SIMD groups each take whole 8-row fragments of the
     grid rows an op over a row block of ``block`` holds
     (``fragment_mma.fragment_grid``): the block cut to the row block's
-    extent (:func:`op_dim`), not the block itself."""
-    rows = op_dim(block, facts.fragment_row_extent) // 8
+    extent (:func:`op_dim`), not the block itself; under
+    ``metal_fragment_share`` (``share``), whole 16-row blocks of M
+    (``fragment_share_rows``), which the 16x16 atom a shared run takes needs
+    (``fragment_mma.nax_refusal``)."""
+    if share:
+        assert facts.fragment_share_rows is not None
+        rows = op_dim(block, facts.fragment_share_rows[1], 16) // 16
+    else:
+        rows = op_dim(block, facts.fragment_row_extent) // 8
     return rows > 0 and rows % split == 0
 
 
@@ -566,6 +832,11 @@ def _fit_row_split(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     the block or the split don't land on configs codegen refuses."""
     facts = kernel_facts(config_spec)
     block_id = facts.fragment_row_block
+    share = metal_fragment_share(config) and facts.fragment_share_rows is not None
+    if share:
+        # The rows a shared rhs's groups split (``fragment_mma.can_share``).
+        assert facts.fragment_share_rows is not None
+        block_id = facts.fragment_share_rows[0]
     split = config.get(METAL_FRAGMENT_ROW_SPLIT)
     blocks = config.get("block_sizes")
     if (
@@ -580,13 +851,54 @@ def _fit_row_split(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     fits = [
         w
         for w in METAL_FRAGMENT_ROW_SPLIT_CHOICES
-        if w <= split and fits_row_split(facts, size, w)
+        if w <= split and fits_row_split(facts, size, w, share)
     ]
     best = max(fits, default=1)
-    if best == 1:
+    if share and best == 1:
+        # No split leaves each SIMD group whole 16-row blocks of M: unshared,
+        # the rows lie over the other block again.
+        config.pop(METAL_FRAGMENT_SHARE, None)
+        _fit_row_split(config_spec, config)
+    elif best == 1:
         config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
     else:
         config[METAL_FRAGMENT_ROW_SPLIT] = best
+
+
+def _fit_share(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Drop a searched config's ``metal_fragment_share`` where codegen would
+    refuse it, before :func:`_fit_row_split` fits the split to the rows it
+    leaves: without a row split, where not every matmul can share, or off
+    the 16x16 atom (``fragment_mma.nax_refusal``): the GPU's or the
+    operands', or a matmul's N tile not whole 16-column blocks or its K
+    tile one the atom refuses (``fragment_mma.k_tile_refusal``; a ``:`` K's,
+    ``fragment_share_rows`` checks)."""
+    # fragment_mma imports this module.
+    from .fragment_mma import ATOM_NAX
+    from .fragment_mma import k_tile_refusal
+
+    facts = kernel_facts(config_spec)
+    if not metal_fragment_share(config):
+        return
+    blocks = config.get("block_sizes")
+    valid = config_spec.block_sizes.valid_block_ids()
+
+    def size(block: int) -> int | None:
+        if block not in valid or not isinstance(blocks, list):
+            return None
+        return int(cast("int", config_spec.block_sizes.config_get(blocks, block, 1)))
+
+    tiles = [
+        (size(n), None if k is None else size(k)) for n, k in facts.fragment_share_tiles
+    ]
+    if (
+        metal_fragment_row_split(config) == 1
+        or not facts.fragment_nax
+        or facts.fragment_share_rows is None
+        or any(n is not None and n % 16 for n, _ in tiles)
+        or any(k is not None and k_tile_refusal(k, ATOM_NAX) for _, k in tiles)
+    ):
+        config.pop(METAL_FRAGMENT_SHARE, None)
 
 
 def _fit_stages(config_spec: ConfigSpec, config: dict[str, object]) -> None:
@@ -613,6 +925,13 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_HOIST,
             METAL_FRAGMENT_ROW_SPLIT,
             METAL_FRAGMENT_STAGE,
+            METAL_FRAGMENT_SHARE,
+            METAL_BARRIER,
+            METAL_LANE_WALK,
+            METAL_MPP_STAGE_NIBBLES,
+            METAL_MPP_STAGE_BUFFERS,
+            METAL_FLAT_THREADGROUP,
+            METAL_BLOCKED_SLICES,
         }
     )
 
@@ -623,11 +942,35 @@ class MetalSearchSurface(BackendSearchSurface):
         ``metal_fragment_hoist`` where a fragment operand is invariant in its
         loop; ``metal_fragment_row_split`` where SIMD groups can split the
         fragment grids' rows; ``metal_fragment_stage`` where a fragment
-        operand is a device view a threadgroup tile can hold."""
+        operand is a device view a threadgroup tile can hold;
+        ``metal_fragment_share`` where every matmul's computed rhs can be
+        shared on the 16x16 atom; ``metal_barrier`` where an
+        ``hl.barrier()`` separates two roots; ``metal_lane_walk`` where
+        a reduction's row is wider than its threads and narrow enough to
+        walk in lanes (:func:`lane_walk_blocks`); ``metal_blocked_slices``
+        where a reduction dim may be walked in lanes; and
+        ``metal_mpp_stage_nibbles`` and ``metal_flat_threadgroup`` where an
+        MPP matmul's operand is the 4-bit view of signed codes beside an int8
+        operand."""
+        fields: dict[str, ConfigSpecFragment] = {}
+        if kernel_facts(config_spec).tile_barrier:
+            fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
+        if lane_walk_blocks(config_spec):
+            fields[METAL_LANE_WALK] = EnumFragment((False, True))
+        if kernel_facts(config_spec).slice_reductions:
+            fields[METAL_BLOCKED_SLICES] = EnumFragment((False, True))
+        if kernel_facts(config_spec).nibble_matmuls:
+            fields[METAL_MPP_STAGE_NIBBLES] = EnumFragment(
+                METAL_MPP_STAGE_NIBBLES_CHOICES
+            )
+            fields[METAL_MPP_STAGE_BUFFERS] = EnumFragment(
+                METAL_MPP_STAGE_BUFFERS_CHOICES
+            )
+            fields[METAL_FLAT_THREADGROUP] = EnumFragment((False, True))
         choices = matmul_choices(config_spec)
         if len(choices) == 1:
-            return {}
-        fields: dict[str, ConfigSpecFragment] = {METAL_MATMUL: EnumFragment(choices)}
+            return fields
+        fields[METAL_MATMUL] = EnumFragment(choices)
         if not lowers_on_fragments(config_spec):
             return fields
         if len(tables := _table_choices(config_spec)) > 1:
@@ -640,15 +983,41 @@ class MetalSearchSurface(BackendSearchSurface):
             )
         if kernel_facts(config_spec).fragment_staging:
             fields[METAL_FRAGMENT_STAGE] = EnumFragment((False, True))
+        facts = kernel_facts(config_spec)
+        if (
+            facts.fragment_sharing
+            and facts.fragment_nax
+            and facts.fragment_share_rows
+            and facts.fragment_row_block is not None
+        ):
+            # On the 16x16 atom only (``fragment_mma._share_tile``), and where
+            # SIMD groups can split the rows.
+            fields[METAL_FRAGMENT_SHARE] = EnumFragment((False, True))
         return fields
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
-        """The default config leaves ``metal_matmul``,
-        ``metal_tabulate_max_entries`` and unstaged ``range_num_stages`` out,
-        as before they were searched: a config without them means MPP, no
-        tables and no prefetch."""
+        """The default config leaves ``metal_matmul``, ``metal_barrier``,
+        ``metal_tabulate_max_entries``, ``metal_lane_walk``,
+        ``metal_mpp_stage_nibbles``, ``metal_flat_threadgroup``,
+        ``metal_blocked_slices`` and unstaged ``range_num_stages`` out, as
+        before they were searched: a config without them means MPP, a
+        per-tile barrier where one applies, no tables, rolled wide rows,
+        4-bit views read in place, the layout's own threadgroup, strided
+        slice lanes and no prefetch."""
+        if not metal_lane_walk(config.config):
+            config.config.pop(METAL_LANE_WALK, None)
+        if not metal_blocked_slices(config.config):
+            config.config.pop(METAL_BLOCKED_SLICES, None)
+        if metal_mpp_stage_nibbles(config.config) == 0:
+            config.config.pop(METAL_MPP_STAGE_NIBBLES, None)
+        if metal_mpp_stage_buffers(config.config) == 1:
+            config.config.pop(METAL_MPP_STAGE_BUFFERS, None)
+        if not metal_flat_threadgroup(config.config):
+            config.config.pop(METAL_FLAT_THREADGROUP, None)
         if metal_matmul(config.config) == METAL_MATMUL_CHOICES[0]:
             config.config.pop(METAL_MATMUL, None)
+        if metal_barrier(config.config) == METAL_BARRIER_CHOICES[0]:
+            config.config.pop(METAL_BARRIER, None)
         if metal_tabulate_max_entries(config.config) == 0:
             config.config.pop(METAL_TABULATE, None)
         if not metal_fragment_hoist(config.config):
@@ -657,6 +1026,8 @@ class MetalSearchSurface(BackendSearchSurface):
             config.config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
         if not metal_fragment_stage(config.config):
             config.config.pop(METAL_FRAGMENT_STAGE, None)
+        if not metal_fragment_share(config.config):
+            config.config.pop(METAL_FRAGMENT_SHARE, None)
         stages = config.config.get("range_num_stages", [])
         assert isinstance(stages, list)
         if not any(stages):
@@ -757,9 +1128,14 @@ class MetalSearchSurface(BackendSearchSurface):
         fragment seeds.  Listed last, the featured seeds went unmeasured on
         attention at 8192 keys (1258 ms against the 2295 ms the cut kept), and
         MPP's default, which the search adds after every seed, on a grouped
-        GEMM of 8192-square groups."""
+        GEMM of 8192-square groups.
+
+        Last, a kernel with a row ``metal_lane_walk`` can keep persistent
+        gets the default config with those rows walked in lanes on a whole
+        threadgroup (:meth:`_lane_walk_seed`)."""
+        lane_walk = self._lane_walk_seed(config_spec)
         if not lowers_on_fragments(config_spec):
-            return []
+            return lane_walk
         featured = self._featured_fragment_seeds(config_spec)
         # MPP's default: the default config, which leaves ``metal_matmul`` out.
         default = config_spec.default_config()
@@ -781,15 +1157,61 @@ class MetalSearchSurface(BackendSearchSurface):
             seeds.append(
                 Config(metal_matmul="fragment", num_warps=1, metal_fragment_hoist=True)
             )
-        return seeds
+        return [*seeds, *lane_walk]
+
+    def _lane_walk_seed(self, config_spec: ConfigSpec) -> list[Config]:
+        """The default config with the rows ``metal_lane_walk`` can keep
+        persistent walked in lanes on a whole threadgroup, the fewest lanes
+        per thread, where the kernel has such a row; else none."""
+        blocks = lane_walk_blocks(config_spec)
+        if not blocks:
+            return []
+        seed = config_spec.default_config()
+        loops = seed.config.get("reduction_loops")
+        assert isinstance(loops, list)
+        seed.config["reduction_loops"] = [
+            None if spec.block_id in blocks else loop
+            for spec, loop in zip(config_spec.reduction_loops, loops, strict=False)
+        ]
+        seed.config["num_warps"] = MAX_THREADS_PER_THREADGROUP // SIMD_WIDTH
+        seed.config[METAL_LANE_WALK] = True
+        return [seed]
+
+    def keeps_wide_persistent_reduction(
+        self, config_spec: ConfigSpec, config: Mapping[str, object], block_id: int
+    ) -> bool:
+        # ``metal_lane_walk`` keeps the rows of lane_walk_blocks persistent;
+        # every other row wider than its threads rolls, as before the key.
+        return metal_lane_walk(config) and block_id in lane_walk_blocks(
+            config_spec, config
+        )
+
+    def normalize_after_sequences(
+        self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+    ) -> None:
+        super().normalize_after_sequences(config_spec, config, fix_invalid=fix_invalid)
+        if metal_mpp_stage_nibbles(config) == 3 and not steps_fit(config_spec, config):
+            # Stepping K over the tile takes each SIMD group's 16 rows; any
+            # other tile stages the codes as int8 for the whole threadgroup's
+            # op.
+            if not fix_invalid:
+                raise InvalidConfig(
+                    f"{METAL_MPP_STAGE_NIBBLES}=3 needs {STEP_ROWS} rows of each "
+                    f"4-bit matmul's tile per SIMD group, {STEP_COLUMNS} columns "
+                    f"and K blocks of whole {STEP_HALF}-code halves"
+                )
+            config[METAL_MPP_STAGE_NIBBLES] = 1
 
     def normalize_knobs(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
         for key, choices in (
             (METAL_MATMUL, METAL_MATMUL_CHOICES),
+            (METAL_BARRIER, METAL_BARRIER_CHOICES),
             (METAL_TABULATE, METAL_TABULATE_CHOICES),
             (METAL_FRAGMENT_ROW_SPLIT, METAL_FRAGMENT_ROW_SPLIT_CHOICES),
+            (METAL_MPP_STAGE_NIBBLES, METAL_MPP_STAGE_NIBBLES_CHOICES),
+            (METAL_MPP_STAGE_BUFFERS, METAL_MPP_STAGE_BUFFERS_CHOICES),
         ):
             if key not in config:
                 continue
@@ -802,12 +1224,26 @@ class MetalSearchSurface(BackendSearchSurface):
                     f"{key} must be one of {choices}, got {config[key]!r}"
                 )
             del config[key]
-        for key in (METAL_FRAGMENT_HOIST, METAL_FRAGMENT_STAGE):
+        for key in (
+            METAL_FRAGMENT_HOIST,
+            METAL_FRAGMENT_STAGE,
+            METAL_FRAGMENT_SHARE,
+            METAL_LANE_WALK,
+            METAL_FLAT_THREADGROUP,
+            METAL_BLOCKED_SLICES,
+        ):
             value = config.get(key)
             if value is not None and not isinstance(value, bool):
                 if not fix_invalid:
                     raise InvalidConfig(f"{key} must be a bool, got {value!r}")
                 del config[key]
+        # MPP's own ops stage 4-bit views, and only staged views alternate
+        # tiles: a config without them drops the keys, so it renders and
+        # caches as one that never named them.
+        if metal_matmul(config) != "mpp":
+            config.pop(METAL_MPP_STAGE_NIBBLES, None)
+        if not metal_mpp_stage_nibbles(config):
+            config.pop(METAL_MPP_STAGE_BUFFERS, None)
         if metal_matmul(config) != "fragment":
             # Tables are read, operands hoisted and rows split by fragment
             # runs only.
@@ -815,6 +1251,7 @@ class MetalSearchSurface(BackendSearchSurface):
             config.pop(METAL_FRAGMENT_HOIST, None)
             config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
             config.pop(METAL_FRAGMENT_STAGE, None)
+            config.pop(METAL_FRAGMENT_SHARE, None)
         if metal_matmul(config) == "fragment" and (
             "num_warps" not in config
             or (fix_invalid and not kernel_facts(config_spec).fragment_splits)
@@ -833,6 +1270,7 @@ class MetalSearchSurface(BackendSearchSurface):
             # config fails, saying why.
             config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
             config.pop(METAL_FRAGMENT_STAGE, None)
+            config.pop(METAL_FRAGMENT_SHARE, None)
 
     def normalize_before_sequences(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
@@ -874,7 +1312,16 @@ class MetalSearchSurface(BackendSearchSurface):
             # were before Metal took the key: the sequence pass gives it an
             # empty range_num_stages, which this drops.
             config.pop("range_num_stages", None)
+        if METAL_LANE_WALK in config and not _walks_lanes(config_spec, config):
+            # The key changes nothing where no row it keeps holds a None:
+            # one config, not two, per rolled form.
+            del config[METAL_LANE_WALK]
+        if METAL_BLOCKED_SLICES in config and not _deals_slices(config_spec, config):
+            # No reduction dim stays persistent to deal: the key changes
+            # nothing, so one config, not two.
+            del config[METAL_BLOCKED_SLICES]
         if fix_invalid:
+            _fit_share(config_spec, config)
             _fit_row_split(config_spec, config)
             _fit_stages(config_spec, config)
         if fix_invalid and kernel_facts(config_spec).thread_loops:
@@ -893,6 +1340,37 @@ class MetalSearchSurface(BackendSearchSurface):
             # the counts read are the ones codegen reads: flat, whole, and
             # past the clamp of bounded blocks and fit_threads.
             config["num_warps"] = 1
+
+
+def _deals_slices(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    """Whether a reduction dim of *config* may stay persistent, whose lanes
+    ``metal_blocked_slices`` deals: one ``reduction_loops`` doesn't roll."""
+    loops = config.get("reduction_loops")
+    rolled = {
+        spec.block_id
+        for spec, loop in zip(
+            config_spec.reduction_loops,
+            loops if isinstance(loops, list) else [],
+            strict=False,
+        )
+        if loop is not None
+    }
+    return any(b not in rolled for b in kernel_facts(config_spec).slice_reductions)
+
+
+def _walks_lanes(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    """Whether ``metal_lane_walk`` keeps a row of *config* persistent: it is
+    on, and a row of :func:`lane_walk_blocks` holds a None."""
+    if not metal_lane_walk(config):
+        return False
+    loops = config.get("reduction_loops")
+    if not isinstance(loops, list):
+        return False
+    blocks = lane_walk_blocks(config_spec, config)
+    return any(
+        loop is None and spec.block_id in blocks
+        for spec, loop in zip(config_spec.reduction_loops, loops, strict=False)
+    )
 
 
 METAL_SEARCH_SURFACE = MetalSearchSurface()

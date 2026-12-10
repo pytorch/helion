@@ -298,9 +298,9 @@ def _scalar_branches_mm(
         out[rows, cols] = (acc * keep).to(out.dtype)
 
 
-def test_select_needs_a_tensor_branch() -> None:
-    """``cute.where`` takes at least one tensor branch: a select between two
-    numbers is refused rather than failing in the DSL."""
+def test_select_with_scalar_branches_broadcasts_via_cute_full() -> None:
+    """``cute.where`` requires at least one tensor branch: a select between two
+    numbers broadcasts the first literal via ``cute.full`` and fuses cleanly."""
     bound = _scalar_branches_mm._bind_isolated(
         (
             torch.empty((4096, 768), dtype=torch.bfloat16),
@@ -309,8 +309,10 @@ def test_select_needs_a_tensor_branch() -> None:
             torch.empty((4096, 2048), dtype=torch.bfloat16),
         )
     )
-    with pytest.raises(exc.BackendUnsupported, match="non-whitelisted"):
-        bound.to_code(bound.config_spec.default_config())
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "cute.gemm(" in code
+    assert "cute.full(" in code
+    assert "cute.where(" in code
 
 
 def test_select_condition_forms_ahead_of_the_accumulator_wait() -> None:

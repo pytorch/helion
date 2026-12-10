@@ -33,15 +33,17 @@ def _default_backend() -> Literal["triton", "cute"]:
 
 # Lower matmuls natively (dot reductions) and emit them as Helion. A matmul that
 # HelionChoices declines when lowering (dynamic shapes, dims of size 1, the
-# strict and deterministic modes, cpp_wrapper) keeps its extern kernel. One whose
+# strict and deterministic modes, emulate_precision_casts, cpp_wrapper) keeps
+# its extern kernel. One whose
 # kernel Helion cannot emit, which only scheduling shows (a[i] @ b with an i of
 # unknown range, whose bounds check Helion kernels lack, or a CPU scalar in its
 # epilogue), fails the compile with Unsupported.
 native_matmul: bool = True
-# The generated kernels' @helion.kernel(backend=...): "triton" or "cute", the
-# backends this one supports (_default_backend(): "cute" unless HELION_BACKEND
-# names another backend).
-backend: Literal["triton", "cute"] = _default_backend()
+# The generated kernels' @helion.kernel(backend=...): "triton" or "cute" for
+# CUDA, "metal" for MPS, which takes it as an option (_default_backend():
+# "cute" unless HELION_BACKEND names another backend, Metal included, which
+# gives "triton").
+backend: Literal["triton", "cute", "metal"] = _default_backend()
 # "none", "quick" or "full"; HELION_AUTOTUNE_EFFORT sets the default, read as
 # @helion.kernel reads it: HELION_AUTOTUNE_EFFORT="" leaves "quick", where a
 # raw read would generate autotune_effort="" and fail at the kernel's first

@@ -1,0 +1,261 @@
+"""helion.inductor's generated code on the CPU lane: fake CUDA tensors and a
+GB300's device properties, so that a graph compiles to its output code with no
+GPU touched and no Helion kernel compiled or run."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from typing import Any
+import unittest
+from unittest import mock
+
+import torch
+from torch._dynamo.source import ConstantSource
+from torch._guards import detect_fake_mode
+from torch._inductor.runtime.hints import DeviceProperties
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import DimDynamic
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._sympy.symbol import SymT
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterator
+
+GB300 = DeviceProperties(
+    type="cuda",
+    index=0,
+    multi_processor_count=152,
+    cc=103,
+    major=10,
+    regs_per_multiprocessor=65536,
+    max_threads_per_multi_processor=2048,
+    warp_size=32,
+)
+_PROPERTIES = SimpleNamespace(
+    name="NVIDIA GB300",
+    major=10,
+    minor=3,
+    multi_processor_count=152,
+    total_memory=284 * 2**30,
+    regs_per_multiprocessor=65536,
+    max_threads_per_multi_processor=2048,
+    warp_size=32,
+    L2_cache_size=126 * 2**20,
+    shared_memory_per_block_optin=232448,
+    shared_memory_per_multiprocessor=233472,
+    gcnArchName="",
+    uuid="fake",
+)
+# The source of each Helion kernel in the output code.
+SOURCE_RE = re.compile(r'helion_\w+_source = """\\\n(.*?)"""', re.DOTALL)
+FAKE_MODE = FakeTensorMode(allow_non_fake_inputs=True)
+
+
+class _FactoriesOnCpu(TorchDispatchMode):
+    """Constant folding runs a graph's factory ops (aten.full on cuda) to
+    deduce their values: on the CPU here."""
+
+    def __torch_dispatch__(
+        self,
+        func: Callable[..., Any],
+        types: object,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:  # noqa: ANN401
+        kwargs = dict(kwargs or {})
+        device = kwargs.get("device")
+        if device is not None and torch.device(device).type == "cuda":
+            kwargs["device"] = torch.device("cpu")
+        args = tuple(
+            torch.device("cpu")
+            if isinstance(a, torch.device) and a.type == "cuda"
+            else a
+            for a in args
+        )
+        return func(*args, **kwargs)
+
+
+def require_cuda_build() -> None:
+    """Skip the calling test on a build of PyTorch without CUDA (the CPU
+    wheel's, XPU's, TPU's): such a build places no tensor on the cuda device,
+    fake or not, so the fake GB300 and its tensors need one, though no GPU."""
+    if not torch.backends.cuda.is_built():
+        raise unittest.SkipTest("fake CUDA tensors need a CUDA build of PyTorch")
+
+
+def inductor_names_z0() -> bool:
+    """Whether the installed Inductor names its z axis z0_, as HelionKernel's
+    axes do (TILE_NAMES); the torch nightlies before that rename call it z,
+    and a HelionKernel built over a z0_ tiling finds no range tree there."""
+    return hasattr(SymT, "Z0_BLOCK")
+
+
+@contextlib.contextmanager
+def fake_cuda() -> Iterator[None]:
+    """A CUDA device (GB300) for Inductor's compile, on the CPU."""
+    require_cuda_build()
+    import torch._dynamo.utils as dynamo_utils
+    import torch._functorch.aot_autograd as aot_autograd
+    import torch._inductor.compile_fx as compile_fx
+    import torch._inductor.constant_folding as constant_folding
+    import torch._inductor.fx_passes.fuse_attention as fuse_attention
+    from torch.utils._triton import has_triton
+
+    run = constant_folding.ConstantFolder.run
+
+    def folding_on_cpu(
+        self: constant_folding.ConstantFolder, *args: object, **kwargs: object
+    ) -> object:
+        with _FactoriesOnCpu():
+            return run(self, *args, **kwargs)
+
+    patches = [
+        mock.patch.object(
+            DeviceProperties, "create", classmethod(lambda cls, d: GB300)
+        ),
+        mock.patch.object(compile_fx, "_check_triton_bf16_support", lambda g: None),
+        mock.patch("torch.cuda.get_device_properties", lambda *a, **k: _PROPERTIES),
+        mock.patch("torch.cuda.get_device_capability", lambda *a, **k: (10, 3)),
+        mock.patch("torch.cuda.is_available", lambda: True),
+        mock.patch("torch.cuda.device_count", lambda: 1),
+        mock.patch("torch.cuda.current_device", lambda: 0),
+        mock.patch.object(
+            aot_autograd, "preserve_rng_state", contextlib.nullcontext, create=True
+        ),
+        mock.patch.object(dynamo_utils, "preserve_rng_state", contextlib.nullcontext),
+        mock.patch(
+            "torch.cuda.get_rng_state",
+            lambda *a, **k: torch.zeros(16, dtype=torch.uint8),
+        ),
+        mock.patch("torch.cuda.set_rng_state", lambda *a, **k: None),
+        mock.patch("torch.cuda._exchange_device", lambda index: 0),
+        mock.patch("torch.cuda._maybe_exchange_device", lambda index: 0),
+        mock.patch("torch.cuda.set_device", lambda *a, **k: None),
+        mock.patch.object(constant_folding.ConstantFolder, "run", folding_on_cpu),
+        mock.patch.object(fuse_attention, "_sfdp_init", lambda *a, **k: None),
+        # The Triton backend's hash, which Inductor puts in its autotune cache
+        # key and in its Triton kernels' metadata: the real one asks Triton's
+        # driver for the device, whose CUDA driver loads libcuda, which a host
+        # without a GPU need not have.
+        mock.patch("torch.utils._triton.triton_hash_with_backend", lambda: "GB300"),
+    ]
+    with contextlib.ExitStack() as stack:
+        for patch in patches:
+            stack.enter_context(patch)
+        # has_triton() caches its answer per process: asked before on this
+        # host, without a GPU, it says False, and the compile would find no
+        # Triton for the fake device; asked here, its True would outlive the
+        # fake device. Ask it afresh on the way in and out.
+        has_triton.cache_clear()
+        stack.callback(has_triton.cache_clear)
+        yield
+
+
+@contextlib.contextmanager
+def restored_triton_libdevice() -> Iterator[None]:
+    """Undo, after the block, the process-wide libdevice choice that a
+    compile under emulate_precision_casts makes: stock Inductor's Triton
+    kernels and helion.inductor's Triton kernel modules
+    (helion.inductor.support.link_toolkit_libdevice()) point Triton's
+    knobs.nvidia.libdevice_path and TRITON_LIBDEVICE_PATH at the CUDA
+    toolkit's libdevice for the rest of the process, so later tests of the
+    worker, and the processes they start, would otherwise compile with it.
+    Only that variable: the rest of the environment keeps what the block set
+    (a cached setup such as _set_triton_ptxas_path() sets TRITON_PTXAS_PATH
+    once per process)."""
+    try:
+        from triton import knobs
+    except ImportError:
+        knobs = None
+
+    overridden = knobs is not None and "libdevice_path" in knobs.nvidia.__dict__
+    saved = knobs.nvidia.__dict__.get("libdevice_path") if knobs is not None else None
+    saved_env = os.environ.get("TRITON_LIBDEVICE_PATH")
+    try:
+        yield
+    finally:
+        if knobs is not None:
+            knobs.nvidia.__dict__.pop("libdevice_path", None)
+            if overridden:
+                knobs.nvidia.__dict__["libdevice_path"] = saved
+        if saved_env is None:
+            os.environ.pop("TRITON_LIBDEVICE_PATH", None)
+        else:
+            os.environ["TRITON_LIBDEVICE_PATH"] = saved_env
+
+
+def cuda_tensor(
+    *shape: int | torch.SymInt,
+    dtype: torch.dtype = torch.float32,
+    mode: FakeTensorMode = FAKE_MODE,
+) -> torch.Tensor:
+    """A fake CUDA tensor of `shape`, contiguous, of `mode` (a symbolic
+    size's, symbolic_size())."""
+    require_cuda_build()
+    with mode:
+        return torch.empty(*shape, dtype=dtype, device="cuda")
+
+
+def symbolic_size(hint: int) -> tuple[FakeTensorMode, int | torch.SymInt]:
+    """A dynamic size, whose example is `hint`, and the fake mode of its shape
+    environment, for the tensors of a graph compiled with it."""
+    shape_env = ShapeEnv()
+    symbol = shape_env.create_symbol(hint, ConstantSource("s0"), DimDynamic.DYNAMIC)
+    mode = FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True)
+    return mode, shape_env.create_symintnode(symbol, hint=hint)
+
+
+def helion_sources(
+    fn: Callable[..., Any],
+    *args: torch.Tensor,
+    backend: str = "cute",
+    autotune_effort: str = "none",
+    **options: object,
+) -> list[str]:
+    """The Helion kernels helion.inductor writes for `fn` over the fake CUDA
+    tensors `args` (cuda_tensor()), at `autotune_effort` (none by default),
+    with Inductor's `options`."""
+    return SOURCE_RE.findall(
+        helion_output_code(
+            fn, *args, backend=backend, autotune_effort=autotune_effort, **options
+        )
+    )
+
+
+def helion_output_code(
+    fn: Callable[..., Any],
+    *args: torch.Tensor,
+    backend: str = "cute",
+    autotune_effort: str = "none",
+    **options: object,
+) -> str:
+    """The output code (the kernels and the wrapper that calls them)
+    helion.inductor writes for `fn`, as helion_sources() compiles it, its
+    kernels at `autotune_effort` (rendered only: the kernels never run)."""
+    from torch._inductor import config as inductor_config
+    from torch._inductor.compile_fx import compile_fx
+    from torch._inductor.graph import GraphLowering
+    from torch._inductor.utils import fresh_cache
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    import helion.inductor
+
+    codes: list[str] = []
+    with (
+        fake_cuda(),
+        fresh_cache(),
+        mock.patch.object(GraphLowering, "save_output_code", codes.append),
+        inductor_config.patch({"cuda_backend": "helion", **options}),
+        helion.inductor.config.patch(backend=backend, autotune_effort=autotune_effort),
+        torch.no_grad(),
+    ):
+        with detect_fake_mode(args) or FAKE_MODE:
+            gm = make_fx(fn)(*args)
+        compile_fx(gm, list(args))
+    return "\n".join(codes)

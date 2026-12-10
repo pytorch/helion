@@ -6,7 +6,9 @@ kernel call arguments under construction, the plan, the device SM count,
 the argument schema and the launch device -- and hands it to the
 :class:`HostWrapperEmitter` registered for the plan's kind.  The context
 carries the typed plan reads the emitters share; ``descriptors`` is the
-wrapped grouped-descriptor proof a typed grouped RNA plan declares.
+wrapped grouped-descriptor proof a typed grouped RNA plan declares, and
+``kernel_plans`` are all the wrapper plans of the kernel the wrapper is
+compiled for (none where a plan is emitted alone).
 """
 
 from __future__ import annotations
@@ -99,6 +101,7 @@ class HostWrapperContext:
     schema_key: Sequence[tuple[object, ...]] | None
     device: torch.device | None
     descriptors: WrappedGroupedDescriptorPlan | None
+    kernel_plans: Sequence[dict[str, object]] = ()
 
     def plan_int(self, key: str, default: int | None = None) -> int:
         value = self.plan.get(key, default) if default is not None else self.plan[key]
@@ -137,6 +140,64 @@ class HostWrapperContext:
             f"    {name} = cute.make_tensor("
             f"arg{arg_idx}.iterator, "
             f"layout=cute.make_layout(({shape}), stride=({stride})))"
+        )
+
+    def plan_optional_row_modes(self, key: str) -> tuple[tuple[int, int], ...] | None:
+        """``(extent, step)`` of every mode of an operand's row axis, fastest
+        first: row ``n`` of the operand is the stored row ``sum(digit_i(n) *
+        step_i)`` for the mixed-radix digits of ``n`` over the extents.  A
+        permuted view of the stored rows; every value is a positive int."""
+        value = self.plan.get(key)
+        if value is None:
+            return None
+        assert isinstance(value, (list, tuple)) and value
+        modes = tuple((int(extent), int(step)) for extent, step in value)
+        assert all(extent > 0 and step > 0 for extent, step in modes)
+        return modes
+
+    def plan_optional_flat_matrix(self, key: str) -> tuple[int, int, int] | None:
+        """``(features, rows, pitch)`` of a matrix stored as rows of a flat
+        buffer; every value is a positive int."""
+        value = self.plan.get(key)
+        if value is None:
+            return None
+        assert isinstance(value, (list, tuple)) and len(value) == 3
+        assert all(type(item) is int and item > 0 for item in value)
+        features, rows, pitch = (int(item) for item in value)
+        assert pitch >= features
+        return features, rows, pitch
+
+    def append_flat_matrix_view(
+        self, name: str, arg_idx: int, matrix: tuple[int, int, int]
+    ) -> None:
+        """The feature-major ``(features, rows)`` view of a rank-1 argument
+        that holds rows of ``pitch`` elements."""
+        features, rows, pitch = matrix
+        self.body.append(
+            f"    {name} = cute.make_tensor("
+            f"arg{arg_idx}.iterator, "
+            f"layout=cute.make_layout(({features}, {rows}), stride=(1, {pitch})))"
+        )
+
+    def append_flat_matrix_coordinates(
+        self, name: str, matrix: tuple[int, int, int]
+    ) -> None:
+        """The coordinate tensor of a flat matrix view of one row, with its
+        row mode.
+
+        A mode that is statically one element disappears from the coordinate
+        tensor CuTe makes beside a descriptor, although the descriptor and
+        its tile keep both modes (``block_scaled_runtime`` restores its own
+        the same way), and a kernel that offsets the row coordinate per tile
+        would then offset nothing.  Only the coordinate domain is rebuilt:
+        the descriptor is still the one of the view."""
+        features, rows, _pitch = matrix
+        if rows != 1:
+            return
+        self.body.append(
+            f"    {name} = cute.make_tensor((0, 0), "
+            f"cute.make_layout(({features}, 2), stride=("
+            "cute.ScaledBasis(1, mode=[0]), cute.ScaledBasis(1, mode=[1]))))"
         )
 
     @staticmethod

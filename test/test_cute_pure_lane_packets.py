@@ -67,8 +67,10 @@ def _rewrite(
         strides={("src", 0): 1, ("out", 0): 1},
         alignments={"src": alignment, "out": alignment},
         dtypes={"src": "cutlass.Float32", "out": "cutlass.Float32"},
+        tensor_ranks={"src": 1, "out": 1},
         disjoint={frozenset(("src", "out"))} if disjoint else set(),
         constexpr={},
+        parameter_names=frozenset(arg.arg for arg in function.args.args),
     )
     # The fixture's scalar annotations supply the same integer scope facts
     # that production traversal learns for its generated induction variables.

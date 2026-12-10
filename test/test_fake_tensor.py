@@ -72,6 +72,42 @@ def test_bmm_cast_keeps_distinct_tile_axes(queries: int, keys: int) -> None:
     assert (pv.static_m, pv.static_n, pv.static_k) == (queries, 64, keys)
 
 
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("Binding traces the kernel only outside ref eager mode")
+def test_dot_acc_carry_beside_a_running_max() -> None:
+    @helion.kernel(static_shapes=True)
+    def softmax_pv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        b, m, d = q.size()
+        n = k.size(1)
+        d = hl.specialize(d)
+        out = torch.empty([b, m, d], dtype=torch.float32, device=q.device)
+        for tile_b, tile_m in hl.tile([b, m]):
+            m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+            acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+            for tile_n in hl.tile(n):
+                key = k[tile_b, tile_n, :]
+                scores = torch.bmm(
+                    q[tile_b, tile_m, :], key.transpose(-2, -1), torch.float32
+                )
+                m_ij = torch.maximum(m_i, torch.amax(scores, -1))
+                acc = acc * torch.exp(m_i - m_ij)[:, :, None]
+                p = torch.exp(scores - m_ij[:, :, None])
+                acc = hl.dot(p.to(v.dtype), v[tile_b, tile_n, :], acc=acc)
+                m_i = m_ij
+            out[tile_b, tile_m, :] = acc
+        return out
+
+    # Binding CPU tensors traces the kernel without launching it. hl.dot's
+    # result has acc's shape, so the carry keeps its own dims beside the
+    # running max; from the operands' dims it raised ShapeMismatch.
+    softmax_pv.bind(
+        tuple(
+            torch.empty(shape, dtype=torch.float16)
+            for shape in ((2, 128, 64), (2, 256, 64), (2, 256, 64))
+        )
+    )
+
+
 @helion.kernel(config=helion.Config(block_sizes=[64]), static_shapes=True)
 def _tile_groups(x: torch.Tensor, group: int) -> torch.Tensor:
     group = hl.specialize(group)

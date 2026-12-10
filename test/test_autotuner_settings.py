@@ -10,7 +10,6 @@ import math
 import operator
 import os
 from pathlib import Path
-import re
 import tempfile
 import time
 from types import SimpleNamespace
@@ -106,6 +105,17 @@ class TestSplitKReductionSetting(TestCase):
             self.assertEqual(Settings().split_k_reduction, "none")
         with self.assertRaisesRegex(ValueError, "split_k_reduction must be one of"):
             Settings(split_k_reduction="fp32")
+
+
+class TestAutotunePrecompileSetting(TestCase):
+    @pytest.mark.cpu_only
+    def test_defaults_to_fork(self) -> None:
+        # The default mode, which starts CuTe's render workers and Triton's
+        # precompile pool; the render pool's tests bind with it explicitly.
+        with without_env_var("HELION_AUTOTUNE_PRECOMPILE"):
+            self.assertEqual(Settings().autotune_precompile, "fork")
+        with patch.dict(os.environ, {"HELION_AUTOTUNE_PRECOMPILE": "0"}):
+            self.assertIsNone(Settings().autotune_precompile)
 
 
 class _NarrowingSearch(BaseSearch):
@@ -2546,17 +2556,25 @@ _REAL_PERF_COUNTER = time.perf_counter
 
 
 class _StubClock:
-    """``time.perf_counter`` stand-in: real time plus the seconds the stubs charge.
+    """``time.perf_counter`` stand-in: the seconds the stubs charge.
 
     The compile and benchmark stubs below return at once, so each adds the
-    cost it stands in for to ``offset``; the budget checks read the sum.
+    cost it stands in for to ``offset``; the budget checks read that sum
+    from the real time the clock was made at, plus a microsecond for every
+    reading (the clock never stands still between two of them).  The real
+    time a search takes is not in it: beside other processes a search of
+    stubs takes seconds, and the tests count configs against budgets of
+    charged seconds.
     """
 
     def __init__(self) -> None:
         self.offset = 0.0
+        self._made_at = _REAL_PERF_COUNTER()
+        self._readings = 0
 
     def now(self) -> float:
-        return _REAL_PERF_COUNTER() + self.offset
+        self._readings += 1
+        return self._made_at + self.offset + 1e-6 * self._readings
 
 
 @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
@@ -2667,7 +2685,7 @@ class TestBudgetedInitialPopulation(TestCase):
             patch.object(
                 search,
                 "_prefer_backend_preference_within_tolerance",
-                lambda after, live: after,
+                lambda after, live, **kwargs: after,
             ),
             patch.object(search, "log", log),
         ):
@@ -2728,12 +2746,8 @@ class TestBudgetedInitialPopulation(TestCase):
                 ]
                 self.assertEqual(len(cut), 1)
                 self.assertIn("4 of 12", cut[0])
-                # The estimate divides wall-clock time by configs attempted,
-                # so real time leaks into the stub clock's figure under load.
-                per_config = re.search(r"([\d.]+)s per config", cut[0])
-                assert per_config is not None, cut[0]
-                self.assertAlmostEqual(
-                    float(per_config.group(1)), self.PER_CONFIG_SECONDS, delta=0.5
+                self.assertIn(
+                    f"configs: {self.PER_CONFIG_SECONDS:.1f}s per config", cut[0]
                 )
                 summary = [
                     m for m in run.messages if m.startswith("Initial population:")
@@ -2877,9 +2891,7 @@ class TestBudgetedInitialPopulation(TestCase):
         )
 
     def test_differential_evolution_random_population_is_cut(self) -> None:
-        # Half of 112 s pays for four 12 s configs (48 s) and not five (60 s);
-        # the 8 s between them absorbs the real wall time the stub clock also
-        # counts (a 100 s budget left under 2 s, which a loaded CI run exceeded).
+        # Half of 112 s pays for four 12 s configs (48 s) and not five (60 s).
         bound, args = self._make_bound(autotune_budget_seconds=112)
         search = DifferentialEvolutionSearch(
             bound,

@@ -15,6 +15,9 @@ import torch
 from torch._dynamo.convert_frame import compile_lock
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.common import get_scheduling_for_device
+from torch._inductor.codegen.common import init_backend_registration
 from torch._inductor.codegen.simd import SIMDKernelFeatures
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.codegen.triton import TritonKernel
@@ -52,7 +55,10 @@ from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .aten_lowering import Lowering
 from .aten_lowering import LoweringContext
+from .aten_lowering import alias_lowering
 from .aten_lowering import aten_lowering_dispatch
+from .aten_lowering import is_full_slice
+from .aten_lowering import sort_lowering
 from .compile_environment import CompileEnvironment
 from .compile_environment import ConfigValueExpression
 from .compile_environment import FixedBlockSizeSource
@@ -84,9 +90,10 @@ def _patched_inductor_config() -> contextlib.AbstractContextManager[None]:
     settings = CompileEnvironment.current().settings
     patch: dict[str, object] = {
         # Lower as for Inductor's Triton backend, whatever cuda_backend the
-        # caller set: with cuda_backend "helion" (helion.inductor), Inductor's
-        # upcast_compute_type() keeps bf16, and x * 0.1 multiplies by
-        # tl.full([], 0.1, tl.bfloat16) rather than tl.float32.
+        # caller set: with cuda_backend "helion" (helion.inductor) before
+        # PyTorch 2.17, Inductor's upcast_compute_type() keeps bf16, and
+        # x * 0.1 multiplies by tl.full([], 0.1, tl.bfloat16) rather than
+        # tl.float32.
         "cuda_backend": "triton",
         # Allow implicit upcasts to FP32 for elementwise math correctness
         "triton.codegen_upcast_to_fp32": True,
@@ -100,9 +107,36 @@ def _patched_inductor_config() -> contextlib.AbstractContextManager[None]:
     return inductor_config.patch(patch)
 
 
+class HelionGraphLowering(GraphLowering):
+    """The ``GraphLowering`` Helion lowers its device graphs under."""
+
+    def has_feature(
+        self,
+        device: ir.IRNode | torch.device | None,
+        feature: BackendFeature,
+    ) -> bool:
+        """A device that Inductor has no scheduling for has no backend
+        feature.  Inductor asks which features a device's scheduling has and
+        asserts that the device has a scheduling.  Helion also lowers ops of
+        tensors on a device Inductor generates no code for: a kernel bound
+        on ``meta`` tensors, which have a shape and no storage.  Since
+        https://github.com/pytorch/pytorch/pull/207500 the lowering of every
+        reduction asks for a feature of its input's device
+        (``LOGICAL_INDEX_ARGREDUCE``), where it asked by backend name
+        before, so a ``sum`` on ``meta`` failed with "no scheduling
+        registered for device meta".  No feature is the answer the name
+        checks gave such a device."""
+        device_type = ir.get_device_type(device)
+        if device_type is not None:
+            init_backend_registration()
+            if get_scheduling_for_device(device_type) is None:
+                return False
+        return super().has_feature(device, feature)
+
+
 def prepare_graph_lowerings(graph: torch.fx.Graph) -> None:
     with compile_lock:
-        graph_lowering = GraphLowering(
+        graph_lowering = HelionGraphLowering(
             _LazyGraphModule({}, graph),
             shape_env=CompileEnvironment.current().shape_env,
         )
@@ -130,7 +164,7 @@ def prepare_added_node_lowering(graph: torch.fx.Graph, node: Node) -> None:
     """``prepare_graph_lowerings`` for one node added to ``graph`` after the
     graph's lowerings were prepared (its inputs already carry ``meta["val"]``)."""
     with compile_lock:
-        graph_lowering = GraphLowering(
+        graph_lowering = HelionGraphLowering(
             _LazyGraphModule({}, graph),
             shape_env=CompileEnvironment.current().shape_env,
         )
@@ -254,6 +288,26 @@ def _rounded_result_dtype(node: Node) -> torch.dtype | None:
     return None
 
 
+# The ops that always lower as a selection along a dim. A stable sort does
+# when a backend takes it to ``sort_lowering``; elsewhere it is Inductor's,
+# which returns a 0-dim value itself, at index 0.
+_SELECTIONS = frozenset({torch.ops.aten.topk.default, torch.ops.aten.sort.default})
+
+
+def _refuse_a_0dim_selection(node: Node) -> None:
+    """A selection (``torch.topk``, ``torch.sort``) runs along a dim, which a
+    0-dim source lacks: refuse it before loop pinning, reduction rolling or
+    a backend's codegen fails on it, as a scalar ``torch.gather`` source is
+    refused."""
+    source = node.args[0]
+    assert isinstance(source, Node)
+    if source.meta["val"].ndim == 0:
+        op = "topk" if node.target is torch.ops.aten.topk.default else "sort"
+        raise exc.BackendUnsupported(
+            CompileEnvironment.current().backend_name, f"torch.{op} of a 0-dim value"
+        )
+
+
 def prepare_node_lowering(
     graph_lowering: GraphLowering,
     node: Node,
@@ -263,16 +317,30 @@ def prepare_node_lowering(
         node.meta["lowering"] = APIFuncLowering(api)
         return
 
+    if node.target in _SELECTIONS:
+        _refuse_a_0dim_selection(node)
     inplace_dtype: torch.dtype | None = None
     if (twin := _functional_twins().get(node.target)) is not None:  # pyrefly: ignore [bad-argument-type]
         # ``x.mul_(y)`` lowers as ``aten.mul``; the in-place result keeps the
-        # dtype of ``x`` where the functional op would promote.
+        # dtype of ``x`` where the functional op would promote.  The update
+        # reaches only the receiver's later uses, not other views of its
+        # storage: a backend that aliases a view to its source reads that
+        # the kernel updated a tensor here.
         node.target = twin
+        node.meta["lowered_from_inplace"] = True
         inplace_dtype = node.meta["val"].dtype
 
     backend_lowering = CompileEnvironment.current().backend.pre_inductor_lowering(node)
+    if backend_lowering is sort_lowering:
+        # A backend that takes a stable sort as a selection (``sort.stable``).
+        _refuse_a_0dim_selection(node)
     if backend_lowering is not None:
         node.meta["lowering"] = backend_lowering
+        return
+
+    if is_full_slice(node):
+        # A no-op view (``aten_lowering.is_full_slice``) passes its input through.
+        node.meta["lowering"] = alias_lowering
         return
 
     if node.target in aten_lowering_dispatch:
@@ -605,6 +673,9 @@ class InductorLowering(Lowering):
         def visit(n: torch.fx.Node) -> None:
             ast_val = cast("ast.AST", ctx.env[n])
             if isinstance(fake_val := n.meta["val"], torch.Tensor):
+                ast_val = backend.numeric_pointwise_operand(
+                    ast_val, fake_val.dtype, node.target, device_function
+                )
                 # Don't expand scalars (0-D tensors) - let Triton handle broadcasting naturally
                 # Expanding scalars with [None, None] creates incorrect broadcast shapes
                 # The expands_broadcast_dims() check lets FlyDSL skip the
@@ -713,7 +784,7 @@ def dummy_gm() -> torch.fx.GraphModule:
     return torch.fx.symbolic_trace(lambda: None)
 
 
-class FakeGraphLowering(GraphLowering):
+class FakeGraphLowering(HelionGraphLowering):
     def __init__(self) -> None:
         env = CompileEnvironment.current()
         super().__init__(dummy_gm(), shape_env=env.shape_env)
@@ -1286,7 +1357,9 @@ class ReductionLowering(InductorLowering):
             )
         result_ast = strategy.codegen_reduction(
             state,
-            output_name,
+            env.backend.numeric_reduction_operand(
+                output_name, reduction.src_dtype, ctx.cg.device_function
+            ),
             reduction.reduction_type,
             dims[0],
             repr_input,
@@ -1600,7 +1673,7 @@ class GenerateASTFromInductor(DefaultHandler):
         return backend.parse_op_expression(_unpack_opsvalue(x))
 
     def _lift(self, expr: ast.AST) -> str:
-        return self.cg.lift(expr).id
+        return self.cg.lift_pointwise(expr).id
 
     def _expected_tensor_dtype(self) -> torch.dtype | None:
         """Best-effort retrieval of the current FX node's tensor dtype."""
@@ -1797,17 +1870,29 @@ class GenerateASTFromInductor(DefaultHandler):
             # Fall back to reciprocal(sqrt(x)) so lowering remains backend-agnostic.
             return self.reciprocal(self.sqrt(x))
 
-    def _integer_shift(self, name: str, x: object, y: object) -> str:
-        override = self.handler_overrides.integer_shift(self, name, x, y)
+    def _integer_binary(self, name: str, x: object, y: object) -> str:
+        override = self.handler_overrides.integer_binary(self, name, x, y)
         if override is not None:
             return override
         return self._default(name, (x, y), {})
 
+    def floordiv(self, x0: object, x1: object) -> str:
+        return self._integer_binary("floordiv", x0, x1)
+
+    def truncdiv(self, x0: object, x1: object) -> str:
+        return self._integer_binary("truncdiv", x0, x1)
+
+    def mod(self, x0: object, x1: object) -> str:
+        return self._integer_binary("mod", x0, x1)
+
+    def remainder(self, x0: object, x1: object) -> str:
+        return self._integer_binary("remainder", x0, x1)
+
     def bitwise_left_shift(self, x0: object, x1: object) -> str:
-        return self._integer_shift("bitwise_left_shift", x0, x1)
+        return self._integer_binary("bitwise_left_shift", x0, x1)
 
     def bitwise_right_shift(self, x0: object, x1: object) -> str:
-        return self._integer_shift("bitwise_right_shift", x0, x1)
+        return self._integer_binary("bitwise_right_shift", x0, x1)
 
     def neg(self, x: object) -> str:  # type: ignore[override]
         override = self.handler_overrides.neg(self, x)

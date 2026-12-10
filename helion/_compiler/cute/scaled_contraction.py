@@ -34,6 +34,7 @@ import torch
 
 from ...language import _tracing_ops
 from ...language import creation_ops
+from ...language import memory_ops
 from ...language.matmul_ops import MATMUL_DIM_BLOCK_IDS_META
 from ...language.matmul_ops import MATMUL_FACT_ID_META
 from ...language.matmul_ops import dot
@@ -42,6 +43,8 @@ from ...language.quantized_ops import float4_e2m1fn_x2_to_float32
 from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import control_flow_parent_entries
+from .block_scaled_gated_columns import match_gated_columns
+from .block_scaled_mma import batch_offered
 from .block_scaled_provenance import BLOCK_SCALED_PROVENANCE
 from .block_scaled_provenance import capture_block_scaled_provenance
 from .fold_noop_stores import _is_read_only
@@ -475,9 +478,17 @@ def _rewrite_loop(device_ir: DeviceIR, info: ForLoopGraphInfo) -> bool:
         )
         fact_id = enforce_dot_requirements(lhs.meta["val"], rhs.meta["val"])
         fact = env.config_spec.matmul_facts[fact_id]
-        problem_k = env.block_sizes[k_id].numel
+        # A loop bound that is a device value leaves its block without a size.
+        k_block = env.block_sizes[k_id]
+        problem_k = (
+            k_block.numel if isinstance(k_block.size, (int, torch.SymInt)) else None
+        )
         env.config_spec.matmul_facts[fact_id] = fact._replace(
-            static_k=int(problem_k) * factor if problem_k.is_Integer else None,
+            static_k=(
+                int(problem_k) * factor
+                if problem_k is not None and problem_k.is_Integer
+                else None
+            ),
         )
         contraction.meta[MATMUL_FACT_ID_META] = fact_id
         contraction.meta[MATMUL_DIM_BLOCK_IDS_META] = (fact.m_block_id, fact.n_block_id)
@@ -520,8 +531,33 @@ def expose_scaled_contractions(device_ir: DeviceIR) -> int:
     """Rewrite proved loop carries before ordinary lowering preparation."""
     if CompileEnvironment.current().backend_name != "cute":
         return 0
-    return sum(
+    count = sum(
         _rewrite_loop(device_ir, info)
         for info in device_ir.graphs
         if isinstance(info, ForLoopGraphInfo)
     )
+    env = CompileEnvironment.current()
+    if count and env.config_spec.cute_scaled_mma_available:
+        env.config_spec.tcgen05.batched_scaled_offered = batch_offered(device_ir, env)
+    if (
+        count
+        and env.config_spec.cute_scaled_mma_available
+        and len(device_ir.root_ids) == 1
+        and env.settings.cute_exact_division
+        and not env.settings.fast_math
+    ):
+        stores = [
+            node
+            for node in device_ir.graphs[device_ir.root_ids[0]].graph.nodes
+            if node.target is memory_ops.store
+        ]
+        # Enable a search axis on the actual rounded paired-column store, for
+        # every group the matcher proves: a lane's registers hold whole pairs
+        # of a row whatever the group. The final MMA matcher must still prove
+        # the column indices, scales, layout and bounds. A gate stored as its
+        # FP32 product has no BF16 pairs to pack.
+        if len(stores) == 1 and (gated := match_gated_columns(stores[0])) is not None:
+            env.config_spec.tcgen05.gated_lane_pairs_available = (
+                gated.dtype == torch.bfloat16
+            )
+    return count

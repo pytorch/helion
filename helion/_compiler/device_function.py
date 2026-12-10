@@ -96,6 +96,12 @@ FLAT_GRID_ELEMENT_LIMIT = (
 )
 
 
+class _ModuleHelperName(str):
+    """Identifier on compiler-owned AST fields until raw inline code has been emitted."""
+
+    __slots__ = ()
+
+
 class RingFallback(exc.Base):
     """The gluon ring cannot lower this kernel: regenerate it without the ring."""
 
@@ -479,6 +485,10 @@ class DeviceFunction:
         )
         self.pid: ProgramIDs | None = None
         self.namespace: _Namespace = _Namespace()
+        self._inline_module_names: frozenset[str] | None = None
+        self._has_raw_inline = False
+        self._raw_inline_names: set[str] = set()
+        self._module_helper_markers: dict[str, _ModuleHelperName] = {}
         self.namespace._used_names.update(reserved_names())
         self.namespace._used_names.update(
             CompileEnvironment.current().backend.reserved_device_names()
@@ -667,6 +677,12 @@ class DeviceFunction:
         # by several loops (e.g. a reduction loop then an elementwise loop),
         # each with its own block size, so every block_id is kept.
         self.pallas_pad_info: dict[int, dict[int, dict[int, int]]] = {}
+        # Pallas: ref names of the tensors that a store or an atomic writes
+        # with a new axis (``None``) in its subscript, and of those that two
+        # nested loops each stage through a DMA scratch
+        # (``pallas/codegen.note_new_axis_write``).
+        self.pallas_new_axis_writes: set[str] = set()
+        self.pallas_staged_twice: set[str] = set()
         # Pallas ordered carry: jagged row block_id -> CarryBoundaryTile.  Filled by
         # the inner-loop codegen when the tile is a legal map axis; read by
         # the store codegen to stitch the boundary across neighbouring groups.
@@ -1392,7 +1408,7 @@ class DeviceFunction:
         self, fake_value: torch.Tensor, prefer_name: str | None = None
     ) -> TensorArg:
         if fake_value not in self._tensor_args:
-            origin = HostFunction.current().tensor_to_origin[fake_value]
+            origin = HostFunction.current().tensor_argument_origin(fake_value)
             arg = TensorArg(
                 self.new_var(prefer_name or origin.suggest_var_name()),
                 fake_value,
@@ -1401,6 +1417,104 @@ class DeviceFunction:
             self.arguments.append(arg)
             self._tensor_args[fake_value] = arg
         return self._tensor_args[fake_value]
+
+    def module_helper_name(self, name: str, alternate: str) -> str:
+        """An imported helper must survive both the generated host and device
+        definitions. Every device function of this host shares one module."""
+        host = self.codegen.host_function
+        code = host.definition.fn.__code__
+        taken = {
+            host.name,
+            f"_helion_{host.name}",
+            self.name,
+            *code.co_varnames,
+            *code.co_names,
+            *code.co_cellvars,
+            *code.co_freevars,
+            *(item.alias for item in host.global_imports.values()),
+        }
+        if name not in taken:
+            return name
+        while alternate in taken:
+            alternate += "_"
+        return alternate
+
+    def reserve_module_helper_name(
+        self,
+        preferred: str,
+        alternate: str,
+        key: object,
+        *,
+        source_names: frozenset[str] = frozenset(),
+    ) -> str:
+        """Reserve a generated module helper against host and inline device names."""
+        # A temporary callback DeviceFunction emits into the kernel's module.
+        owner = self.codegen.device_function
+        reservation = (key, preferred)
+        if name := owner.namespace._obj_to_name.get(reservation):
+            return owner._module_helper_markers.get(name, name)
+        # FX can replace characters in a traced user's function name. Ask a
+        # fresh namespace for the emitted spelling before checking collisions;
+        # trying it on the real namespace would claim a later inline entry.
+        candidate = _Namespace().create_name(
+            owner.module_helper_name(preferred, alternate), None
+        )
+        while (
+            candidate in source_names
+            or candidate in owner.namespace._used_names
+            or candidate in vars(builtins)
+            or owner.module_helper_name(candidate, f"{candidate}_") != candidate
+        ):
+            candidate += "_"
+        name = owner.namespace.create_name(candidate, reservation)
+        if owner._has_raw_inline:
+            marker = _ModuleHelperName(name)
+            owner._module_helper_markers[name] = marker
+            return marker
+        return name
+
+    def mark_generated_module_statement(self, statement: ast.stmt) -> ast.stmt:
+        """Keep generated callee and definition names through AST cloning."""
+        markers = self.codegen.device_function._module_helper_markers
+        if markers:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.FunctionDef) and node.name in markers:
+                    node.name = markers[node.name]
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    if node.func.id in markers:
+                        node.func.id = markers[node.func.id]
+        return statement
+
+    def finish_module_helper_names(self, module: ast.Module) -> None:
+        """Resolve only marked AST fields against the *actual* formatted raw snippets."""
+        if not self._module_helper_markers:
+            return
+        used = (
+            self.namespace._used_names
+            | self._raw_inline_names
+            | (self._inline_module_names or frozenset())
+        )
+        final: dict[str, str] = {}
+        for name in self._module_helper_markers:
+            selected = name
+            if name in self._raw_inline_names:
+                selected += "_"
+                while (
+                    selected in used
+                    or self.module_helper_name(selected, selected + "_") != selected
+                ):
+                    selected += "_"
+                used.add(selected)
+            final[name] = selected
+        for node in ast.walk(module):
+            # A user's raw identifier, even with identical spelling, is a
+            # plain str. The Python compiler requires plain str fields too.
+            if isinstance(node, ast.FunctionDef) and isinstance(
+                node.name, _ModuleHelperName
+            ):
+                node.name = final[node.name]
+            elif isinstance(node, ast.Name) and isinstance(node.id, _ModuleHelperName):
+                node.id = final[node.id]
 
     def tensor_descriptor_arg(
         self,
@@ -1424,7 +1538,7 @@ class DeviceFunction:
         )
         key = (fake_value, block_size_expr, swizzle, use_host)
         if key not in self._tensor_descriptor_args:
-            origin = host_function.tensor_to_origin[fake_value]
+            origin = host_function.tensor_argument_origin(fake_value)
             desc_name = self.new_var(
                 origin.suggest_var_name()
                 + ("_desc" if ring_swizzle is None else "_ring_desc")
@@ -1474,11 +1588,17 @@ class DeviceFunction:
                 host_block_size = ", ".join(
                     host_function.literal_expr(size, self.config) for size in block_size
                 )
-                descriptor = (
-                    "_helion_tensor_descriptor("
-                    if ring_swizzle is None
-                    else "_helion_ring.ring_descriptor("
-                )
+                if ring_swizzle is None:
+                    name = "_helion_tensor_descriptor"
+                    alias = self.module_helper_name(name, "_triton_tensor_descriptor")
+                    if alias != name:
+                        imported = env.backend.library_imports[name].rsplit(" as ", 1)[
+                            0
+                        ]
+                        self.codegen.ensure_module_statements(f"{imported} as {alias}")
+                    descriptor = f"{alias}("
+                else:
+                    descriptor = "_helion_ring.ring_descriptor("
                 ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
                 arg = TensorDescriptorArg(
                     desc_name,
@@ -2116,10 +2236,16 @@ class DeviceFunction:
                     del cache[k]
 
     def register_helper_function(
-        self, helper_graph_info: HelperFunctionGraphInfo
+        self, helper_graph_info: HelperFunctionGraphInfo, source_names: frozenset[str]
     ) -> None:
         """Register a helper function to be generated at global scope."""
-        name = self.namespace.create_name(helper_graph_info.name, None)
+        preferred = helper_graph_info.name
+        name = self.reserve_module_helper_name(
+            preferred,
+            f"_helion_{preferred}",
+            ("traced", preferred),
+            source_names=source_names,
+        )
         self.helper_manager.register_helper_function(helper_graph_info, name)
 
     def register_triton_outlined_helper(

@@ -1122,7 +1122,7 @@ class _Match:
     state_store_helper: str
 
 
-def _match(body: list[ast.stmt]) -> _Match | None:
+def _match(body: list[ast.stmt], merged: frozenset[str]) -> _Match | None:
     rows = [
         node
         for statement in body
@@ -1141,6 +1141,23 @@ def _match(body: list[ast.stmt]) -> _Match | None:
     if owner_info is None:
         return None
     owner, row_index = owner_info
+    # The checks of this pass count loads and bindings by name, some of them
+    # over the whole body.  Ahead of ``ast_rename`` a carried variable has
+    # several names (``merged``: every name of a rename group), and a count
+    # of one of them is no count of the variable.  Each name the pass counts
+    # appears in the row loop or in a statement lexically ahead of it, so a
+    # merged variable that a count concerns has a name there, and a
+    # recurrence that names one there is not packed.  None is known to get
+    # this far: kernels that join a value across their branch are refused
+    # by ``register_tile_reductions._collect_nest``.
+    ahead = _lexical_statements_before(body, row)
+    assert ahead is not None
+    if merged and any(
+        isinstance(node, ast.Name) and node.id in merged
+        for statement in (*ahead, row)
+        for node in ast.walk(statement)
+    ):
+        return None
 
     pairs: list[tuple[int, ast.For, int, int, int]] = []
     for index, statement in enumerate(row.body):
@@ -2672,8 +2689,9 @@ def _transform(
     body: list[ast.stmt],
     uniform_names: frozenset[str],
     thread_block_dims: tuple[int, int, int] | None,
+    merged: frozenset[str],
 ) -> bool:
-    match = _match(body)
+    match = _match(body, merged)
     if match is None:
         return False
     occupied_names = {
@@ -2718,11 +2736,15 @@ def pack_bf16_recurrences(
     target_device_capability: tuple[int, int] | None,
     uniform_names: frozenset[str] = frozenset(),
     thread_block_dims: tuple[int, int, int] | None = None,
+    rename_groups: dict[str, str] | None = None,
 ) -> list[ast.stmt]:
     """Pack one proven async BF16 rank-1 recurrence, or return ``body``.
 
     Native ``bf16x2`` arithmetic requires SM80.  Exactly one complete graph
     must match; partial matches are discarded transactionally.
+
+    ``rename_groups`` maps each name that ``ast_rename`` merges with others
+    to its group's name; a recurrence that names one is left alone.
     """
     if (
         not enabled
@@ -2733,7 +2755,9 @@ def pack_bf16_recurrences(
         return body
     candidate = _clone_ast(body)
     assert isinstance(candidate, list)
-    if not _transform(candidate, uniform_names, thread_block_dims):
+    if not _transform(
+        candidate, uniform_names, thread_block_dims, frozenset(rename_groups or ())
+    ):
         return body
     module = ast.Module(body=candidate, type_ignores=[])
     ast.fix_missing_locations(module)

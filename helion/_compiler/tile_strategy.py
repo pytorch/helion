@@ -1004,6 +1004,7 @@ class DeviceGridState(DeviceLoopOrGridState):
 
     def wrap_body(self, body: list[ast.AST]) -> list[ast.AST]:
 
+        body = CompileEnvironment.current().backend.unroll_grid_lane_loops(self, body)
         needed, kept_setup, spliced_wrappers = self._live_lane_setup(body)
         if self.deferred_vector_ops:
             has_barrier = any(
@@ -1098,6 +1099,16 @@ class DeviceGridState(DeviceLoopOrGridState):
             self.tile_masks,
         )
         rename_groups = _current_rename_groups()
+        backend = CompileEnvironment.current().backend
+        if (
+            scopes
+            and (repeat_read_proof := backend.lane_repeat_read_proof(rename_groups))
+            is not None
+        ):
+            scopes = [
+                dataclasses.replace(scope, repeat_read_proof=repeat_read_proof)
+                for scope in scopes
+            ]
         placement = None
         if (
             live_loops
@@ -1136,7 +1147,6 @@ class DeviceGridState(DeviceLoopOrGridState):
         # statements is moved or dropped afterwards.  Both passes are the
         # backend's (``Backend.demote_grid_tile_vec_stores`` /
         # ``add_lane_nest_barriers``).
-        backend = CompileEnvironment.current().backend
         if placement is None:
             # The full nest keeps every statement inside every loop: a site's
             # later accesses are the body statements after it.
@@ -2585,7 +2595,25 @@ class BlockSizeTileStrategy(TileStrategy):
             return WorklistProgramIDs(upper_expr=str(env.compact_worklist_upper))
         pid_type = self.fn.config.pid_type
         if pid_type == "xyz":
-            assert 1 < len(self.block_ids) <= 3
+            # The config spec offers xyz only for one root of 2 or 3 dims, or
+            # for roots the backend launches separately; a config written or
+            # saved for another kernel can still ask for it.
+            if not 1 < len(self.block_ids) <= 3:
+                dims = len(self.block_ids)
+                raise exc.InvalidConfig(
+                    "pid_type='xyz' can only be used with a root loop of 2 or 3 "
+                    f"dims, got a root loop of {dims} dim{'' if dims == 1 else 's'}"
+                )
+            # Roots that share program IDs launch one flat grid and each
+            # finds its tiles from the shared pid, which XYZProgramIDs never
+            # reads.
+            if isinstance(self.fn.pid, ForEachProgramID) and not (
+                env.backend.roots_fissioned(env)
+            ):
+                raise exc.InvalidConfig(
+                    "pid_type='xyz' can only be used with one root loop, got "
+                    "several root loops that share program IDs"
+                )
             return XYZProgramIDs()
         backend_pid = env.backend.create_program_ids(self.fn, pid_type, self.block_ids)
         if backend_pid is not None:
@@ -3305,6 +3333,21 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
     # pyrefly: ignore [bad-override]
     block_size: list[SymIntLike]
 
+    @staticmethod
+    def _leading_virtual_pid(
+        state: CodegenState, block_ids: list[int]
+    ) -> PIDInfo | None:
+        """A backend's pid axis ahead of the root's own
+        (``Backend.leading_virtual_pid_axis``): no offset or index of its
+        own, the backend reads its pid variable."""
+        axis = CompileEnvironment.current().backend.leading_virtual_pid_axis(
+            state.device_function, block_ids
+        )
+        if axis is None:
+            return None
+        var, extent = axis
+        return PIDInfo(var, "1", sympy.Integer(extent), block_ids[0])
+
     def __init__(
         self,
         fn: DeviceFunction,
@@ -3439,6 +3482,8 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         root_axes: list[PIDInfo] = []
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
+        if (virtual_pid := self._leading_virtual_pid(state, block_ids)) is not None:
+            pids.append(virtual_pid)
         for i, (block_idx, block_size, begin, end, step) in enumerate(
             reversed(
                 self._reorder(
@@ -4360,6 +4405,8 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         root_axes: list[PIDInfo] = []
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
+        if (virtual_pid := self._leading_virtual_pid(state, block_ids)) is not None:
+            pids.append(virtual_pid)
         for i, (block_idx, block_size, begin, end, step) in enumerate(
             reversed(
                 self._reorder(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import builtins
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import csv
 from functools import partial
 import importlib.util
@@ -41,10 +42,15 @@ import helion
 from helion import exc
 from helion._compiler.autotuner_heuristics.common import matches_hardware
 from helion._compiler.backend_registry import get_backend
+from helion._compiler.cute.autotune.config_keys import GRID_INIT_KEY
+from helion._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
 from helion._hardware import HardwareInfo
 from helion._hardware import get_hardware_info
+from helion._testing import PRETUNED_KERNELS_DIR
 from helion._testing import cpu_render_target
+from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfRefEager
 from helion._testing.aot_export_scenarios import HELD_A
 from helion._testing.aot_export_scenarios import HELD_B
@@ -99,8 +105,77 @@ pytestmark = pytest.mark.cpu_only
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
 
 _STANDALONE_KEY_LIMIT = 3
+
+
+@onlyBackends(["cute"])
+def test_aot_config_that_the_binding_refuses_falls_back() -> None:
+    """A heuristic file of an older capability, which the lookup reaches on
+    a GPU without one of its own, can hold knobs that GPU refuses: an SM120
+    GPU reads projection_rotary's SM100 file, whose config sets tcgen05
+    knobs.  The evaluate mode takes the backend's fallback config instead of
+    one that would raise when the kernel compiles; an SM100 binding keeps the
+    file's config."""
+    entry = import_path(
+        PRETUNED_KERNELS_DIR / "projection_rotary" / "projection_rotary.py"
+    )
+    heuristic = import_path(
+        PRETUNED_KERNELS_DIR
+        / "projection_rotary"
+        / "_helion_aot_projection_rotary_cuda_sm100.py"
+    )
+    m, k, heads, head_dim = entry.SHAPES[0]
+    args = (
+        torch.empty(m, k, dtype=torch.bfloat16),
+        torch.empty(heads, k, head_dim, dtype=torch.bfloat16),
+        torch.empty(m, head_dim, dtype=torch.bfloat16),
+        torch.empty(heads, head_dim, dtype=torch.bfloat16),
+    )
+    tuned = heuristic.autotune_projection_rotary(*args)
+    # The modelled B200 with its tcgen05 MMAs (a CPU process detects none), and
+    # an RTX 5090, which has none.
+    targets = {
+        "sm100": ({}, patch_cute_mma_support),
+        "sm120": (
+            {
+                "capability": (12, 0),
+                "num_sm": 170,
+                "smem_budget_bytes": SM12X_MAX_SMEM_PER_BLOCK,
+                "is_hip": False,
+            },
+            contextlib.nullcontext,
+        ),
+    }
+    for compute, (target, mma_support) in targets.items():
+        hardware = HardwareInfo(
+            device_kind="cuda",
+            hardware_name="CPU proof",
+            runtime_version="13.0",
+            compute_capability=compute,
+        )
+        with (
+            cpu_render_target(**target),
+            mma_support(),
+            patch(
+                "helion.autotuner.aot_cache.get_hardware_info", return_value=hardware
+            ),
+            patch.dict(os.environ, {"HELION_AOT_MODE": "evaluate"}),
+        ):
+            bound = entry.projection_rotary._bind_isolated(args)
+            # The file's config, and the same with the in-kernel grid
+            # initialization spelled off, as configs of a search spell it.
+            for stored in (Config(**tuned), Config(**tuned, **{GRID_INIT_KEY: False})):
+                cache = AOTAutotuneCache(BaseSearch(bound, args))
+                with patch.object(cache, "_get_heuristic_config", return_value=stored):
+                    selected = cache.get()
+                if compute == "sm100":
+                    assert selected is stored
+                else:
+                    with pytest.raises(exc.InvalidConfig, match="tcgen05"):
+                        bound.config_spec.normalized_config(stored)
+                    assert selected == bound.config_spec.default_config()
 
 
 def test_future_cuda_arch_does_not_load_sm103_aot_fallback(tmp_path: Path) -> None:
@@ -950,7 +1025,11 @@ def _stub_export_cache(
         settings=SimpleNamespace(static_shapes=static, index_dtype=None),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
-            index_dtype=torch.int32, wide_empty_grid=False, specialized_vars=set()
+            index_dtype=torch.int32,
+            wide_empty_grid=False,
+            specialized_vars=set(),
+            without_storage_facts=contextlib.nullcontext,
+            without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
         ),
         kernel=helion.kernel(namespace["demo"], static_shapes=static),
         _normalized_config_copy=lambda config: config,
@@ -1071,16 +1150,27 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
     bound_kernel = SimpleNamespace(
         kernel=kernel_api,
         # Static shapes, whatever HELION_STATIC_SHAPES says: the cache then
-        # reads no compile environment, and this stub has none.
+        # reads no guard fact of the compile environment, and this stub's
+        # holds the one switch that the cache sets for every binding.
         settings=Settings(static_shapes=True),
+        env=SimpleNamespace(
+            per_call_facts_released=False,
+            backend=SimpleNamespace(reads_aot_export_facts=False),
+        ),
         # The spec of a binding whose kernel has the AOT cache by default.
         config_spec=SimpleNamespace(
-            cute_flash_search_enabled=False, unversioned_aot_code=True
+            cute_flash_search_enabled=False,
+            unversioned_aot_code=True,
+            # A backend that leaves no config to the caller.
+            backend=SimpleNamespace(
+                config_is_left_to_the_caller=lambda spec, config: False
+            ),
         ),
         is_cacheable=lambda: True,
     )
     autotuner = SimpleNamespace(
         kernel=bound_kernel,
+        config_spec=bound_kernel.config_spec,
         settings=bound_kernel.settings,
         args=(tensor,),
         _benchmark_provider_cls=LocalBenchmarkProvider,
@@ -1096,6 +1186,7 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
 
     cache = AOTAutotuneCache(autotuner)
     assert cache.args == (tensor, (1, 2))
+    assert bound_kernel.env.per_call_facts_released
     compiled: list[bool] = []
     selected_args: list[tuple[object, ...]] = []
     config = Config(block_sizes=[16])
@@ -1137,6 +1228,7 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
         settings=SimpleNamespace(static_shapes=False),
         env=SimpleNamespace(
             guard_facts_enforced=True,
+            per_call_facts_released=False,
             backend=SimpleNamespace(reads_aot_export_facts=reads),
         ),
         _forget_compiled_configs=Mock(),
@@ -1146,6 +1238,7 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
     cache._hold_to_exported_code(bound)
     assert bound.config_spec.unversioned_aot_owner
     assert not bound.env.guard_facts_enforced
+    assert bound.env.per_call_facts_released
     assert bound._forget_compiled_configs.call_count == int(reads)
     # The Triton backend generates the same code either way.
     assert not get_backend("triton").reads_aot_export_facts
@@ -1176,6 +1269,7 @@ def test_standalone_class_local_helper_name_is_not_a_dependency(tmp_path: Path) 
 
 @onlyBackends(["triton"])
 def test_standalone_resolves_device_helpers_in_their_own_scope(tmp_path: Path) -> None:
+    pytest.importorskip("triton")
     source = (
         "def length(helion_triton_helpers):\n"
         "    return helion_triton_helpers.size(0)\n"
@@ -1227,6 +1321,7 @@ def _standalone_cache() -> AOTAutotuneCache:
     cache = object.__new__(AOTAutotuneCache)
     # These legacy fixtures use a mocked code generator with no backend restrictions.
     cache._validate_bundle = Mock()
+    cache._left_to_the_tuner = lambda config: config
     return cache
 
 
@@ -1897,7 +1992,11 @@ def test_dynamic_standalone_still_accepts_pointer_config(tmp_path: Path) -> None
         settings=SimpleNamespace(static_shapes=False, index_dtype=None),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
-            index_dtype=torch.int32, wide_empty_grid=False, specialized_vars=set()
+            index_dtype=torch.int32,
+            wide_empty_grid=False,
+            specialized_vars=set(),
+            without_storage_facts=contextlib.nullcontext,
+            without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
         ),
         kernel=SimpleNamespace(
             name="demo",
@@ -2043,7 +2142,11 @@ def _bind_static_export_inputs(cache: AOTAutotuneCache, *args: object) -> None:
     # Only the generated child is stubbed; use the kernel's real binding signature.
     cache.args = args
     if not hasattr(cache.kernel, "env"):
-        cache.kernel.env = SimpleNamespace(specialized_vars=set())
+        cache.kernel.env = SimpleNamespace(
+            specialized_vars=set(),
+            without_storage_facts=contextlib.nullcontext,
+            without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
+        )
         cache.kernel.host_function = None
     kernel = cache.kernel.kernel
     cache.kernel._base_spec_key = kernel._base_specialization_key(
@@ -4097,6 +4200,42 @@ def test_fresh_aot_binding_preserves_explicit_selection_mode(
         ):
             assert cache.autotune() == selected
         assert compile_entry.call_count == int(mode == "compile")
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_a_standalone_module_is_generated_without_per_call_facts(
+    tmp_path: Path, static: bool
+) -> None:
+    # The standalone module selects a config, or under static shapes a
+    # variant, by the arguments' metadata and holds no cache key: its code is
+    # generated inside the binding's ``without_per_call_facts()``, as the
+    # code of a dependency-free export is.
+    inside: list[int] = []
+    depth = [0]
+
+    @contextlib.contextmanager
+    def without_per_call_facts(*, static_aot: bool = False) -> Iterator[None]:
+        assert static_aot is static
+        depth[0] += 1
+        try:
+            yield
+        finally:
+            depth[0] -= 1
+
+    def to_triton_code(config: Config) -> str:
+        inside.append(depth[0])
+        return _stub_code("x")
+
+    cache = _stub_export_cache(tmp_path, static=static)
+    cache.kernel.env.without_per_call_facts = without_per_call_facts
+    cache.kernel.to_triton_code = to_triton_code
+    AOTAutotuneCache.clear_caches()
+    try:
+        cache._maybe_run_compile()
+        assert inside == [1]
+        assert depth[0] == 0
+    finally:
+        AOTAutotuneCache.clear_caches()
 
 
 if __name__ == "__main__":

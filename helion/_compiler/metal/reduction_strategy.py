@@ -38,6 +38,7 @@ from ..compile_environment import CompileEnvironment
 from ..reduction_strategy import BlockReductionStrategy
 from ..reduction_strategy import LoopedReductionStrategy
 from ..reduction_strategy import PersistentReductionStrategy
+from ..reduction_strategy import ReductionStrategy
 from ..reduction_strategy import reduction_acc_dtype
 from ..tile_strategy import LoopDimInfo
 from ..tile_strategy import PersistentReductionState
@@ -55,7 +56,9 @@ from .msl_reduction import SUPPORTED_REDUCTIONS
 from .online_softmax import request_online_softmax
 from .padded_twin import cone_violation
 from .padded_twin import padded_twins
+from .reduction import carry_only_operand
 from .reduction import exited_block_thread_axis
+from .reduction import uses_recorded_axis
 
 if TYPE_CHECKING:
     import ast
@@ -88,14 +91,47 @@ def check_collective_reached(state: CodegenState, block_id: int) -> None:
     )
 
 
-class MetalPersistentReductionStrategy(PersistentReductionStrategy):
+class OperandCollective(ReductionStrategy):
+    """Hand the collective the reduced value's fake tensor, so that a value
+    the same on every thread along the axes below the reduced one
+    (``reduction.uniform_below``: the second stage of a reduction over two
+    thread axes) folds one copy per run of lanes (``group_uniform_*``)
+    instead of one partial per lane.  Argreductions keep the shared call."""
+
+    def call_reduction_function(
+        self,
+        input_name: str,
+        reduction_type: str,
+        dim: int,
+        fake_input: torch.Tensor,
+        fake_output: torch.Tensor,
+    ) -> str:
+        backend = CompileEnvironment.current().backend
+        if backend.is_indexed_reduction(reduction_type):
+            return super().call_reduction_function(
+                input_name, reduction_type, dim, fake_input, fake_output
+            )
+        assert isinstance(backend, MetalBackend)
+        return backend.reduction_expr(
+            input_name,
+            reduction_type,
+            self.fn.tile_strategy.physical_dim([*fake_input.size()], dim),
+            block_size_var=self.block_size_var(self.block_index),
+            dtype=reduction_acc_dtype(reduction_type, fake_input, fake_output),
+            operand=fake_input,
+        )
+
+
+class MetalPersistentReductionStrategy(OperandCollective, PersistentReductionStrategy):
     """A persistent reduction strategy that can serialize across lanes."""
 
     _lane_var: str | None = None
     _lane_extent = 1
     _lane_span = 0
     _serialized_extent = 0
+    _blocked = False
     _folds = False
+    folds_beside_slices = False
     _position_lanes: dict[int, str] | None = None
     _position_extent = 1
     _position_hosts: dict[int, tuple[int, int]] | None = None
@@ -105,13 +141,16 @@ class MetalPersistentReductionStrategy(PersistentReductionStrategy):
         """Whether each thread walks several positions in a lane loop."""
         return self._lane_var is not None
 
-    def serialize_lanes(self, extent: int) -> None:
+    def serialize_lanes(self, extent: int, blocked: bool = False) -> None:
         """Cover *extent* positions with the threads available, in a lane loop.
 
         Thread ``t`` covers positions ``t, t + span, t + 2 * span, ...``, so
-        neighbouring threads still touch neighbouring elements.  With a single
-        thread the strategy claims no thread axis at all and that thread walks
-        the whole dimension, leaving the axis to a dimension that needs it.
+        neighbouring threads still touch neighbouring elements.  *blocked*
+        (``metal_blocked_slices``) deals each thread a block of its ``E``
+        lanes instead, positions ``t * E`` to ``t * E + E - 1``, so a thread's
+        own elements are consecutive.  With a single thread the strategy
+        claims no thread axis at all and that thread walks the whole
+        dimension, leaving the axis to a dimension that needs it.
         """
         span = self._thread_count
         self._lane_var = self.fn.new_var(f"slice_lane_{self.block_index}", dce=False)
@@ -121,14 +160,34 @@ class MetalPersistentReductionStrategy(PersistentReductionStrategy):
         if extent % span != 0 and self._mask_var is None:
             # A non-dividing extent masks the tail, per lane.
             self._mask_var = self.fn.new_var(f"mask_{self.block_index}", dce=True)
+        self._blocked = blocked and span > 1
         if span == 1:
             self._thread_count = 0
+
+    @property
+    def blocks_lanes(self) -> bool:
+        """Whether each thread holds a block of consecutive positions
+        (``serialize_lanes``'s *blocked*) rather than every span-th one."""
+        return self._blocked
+
+    @property
+    def lane_extent(self) -> int:
+        """The lanes each thread walks (``serialize_lanes``), 1 without a
+        lane loop."""
+        return self._lane_extent
+
+    def lane_loop(self) -> tuple[str, int] | None:
+        """The lane loop each thread walks its positions in and its trip
+        count (``serialize_lanes``), None without one."""
+        return None if self._lane_var is None else (self._lane_var, self._lane_extent)
 
     def thread_lanes(self) -> tuple[int | None, int, str | None]:
         """``(axis, threads, lane)``: position ``e`` of the dimension is on
         thread ``e % threads`` of ``axis`` and on lane ``e // threads`` of the
-        lane loop ``lane`` (None without one).  One thread walking every
-        position has ``threads`` 0 and no axis (``serialize_lanes``)."""
+        lane loop ``lane`` (None without one), or, where the lanes are blocked
+        (:attr:`blocks_lanes`), on thread ``e // E`` and lane ``e % E`` of the
+        ``E`` lanes (:attr:`lane_extent`).  One thread walking every position
+        has ``threads`` 0 and no axis (``serialize_lanes``)."""
         threads = self._reduction_thread_count()
         axis = self._get_thread_axis() if threads else None
         return axis, threads, self._lane_var
@@ -139,16 +198,17 @@ class MetalPersistentReductionStrategy(PersistentReductionStrategy):
         assert self._lane_var is not None
         block_id = self.block_index
         twins = padded_twins(block_id)
+        env = CompileEnvironment.current()
+        backend = env.backend
+        assert isinstance(backend, MetalBackend)
         others = [
             info.block_id
-            for info in CompileEnvironment.current().block_sizes
+            for info in env.block_sizes
             if info.reduction
             and info.block_id != block_id
             and info.block_id not in twins
         ]
-        if others:
-            # Folds are shown correct only as the kernel's single reduction
-            # dim.  Its padded twins are the same dim and fold with it.
+        if others and not backend.admits_fold_beside_slices(block_id, twins):
             raise exc.BackendUnsupported(
                 "metal",
                 f"reduction over persistent dim {block_id} in a lane loop beside "
@@ -164,6 +224,7 @@ class MetalPersistentReductionStrategy(PersistentReductionStrategy):
                 f"(max {MAX_LANE_COPIES}){budget_note()}",
             )
         self._folds = True
+        self.folds_beside_slices = bool(others)
 
     def codegen_reduction(
         self,
@@ -283,7 +344,11 @@ class MetalPersistentReductionStrategy(PersistentReductionStrategy):
             index_expr = lane_var
         else:
             base = self._index_init_expr(block_size_var, env.index_type(), block_idx)
-            index_expr = f"({base}) + {lane_var} * {self._thread_count}"
+            index_expr = (
+                f"({base}) * {self._lane_extent} + {lane_var}"
+                if self._blocked
+                else f"({base}) + {lane_var} * {self._thread_count}"
+            )
             axis = self._get_thread_axis()
             current_grid.thread_axis_sizes[axis] = max(
                 current_grid.thread_axis_sizes.get(axis, 1), self._thread_count
@@ -391,7 +456,7 @@ def _is_count(node: torch.fx.Node) -> bool:
     return _is_count(operand)
 
 
-class MetalBlockReductionStrategy(BlockReductionStrategy):
+class MetalBlockReductionStrategy(OperandCollective, BlockReductionStrategy):
     """A tile-block reduction that also combines after the block's loop exits.
 
     The shared strategy passes each thread's value through whenever the block
@@ -411,6 +476,7 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
         fake_output: torch.Tensor,
     ) -> ast.AST:
         check_collective_reached(state, self.block_index)
+        self._check_exited_operand(state, reduction_type)
         split: LaneSplit | GridLaneSplit | None = lane_split_for(
             state, self.fn, self.block_index, reduction_type
         )
@@ -442,6 +508,53 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
             self.maybe_reshape(result, dim, fake_input, fake_output)
         )
 
+    def _check_exited_operand(self, state: CodegenState, reduction_type: str) -> None:
+        """Refuse what a reduction over a block after its loop cannot combine.
+
+        - An argmax or argmin: its positions count from the loop's index,
+          which ends with the loop.
+        - On the axis the block's loops recorded, an operand computed from
+          anything but those loops' carry, the enclosing tiles' values and
+          values a reduction combined away to the enclosing tiles
+          (``reduction.carry_only_operand``): a sibling block may share the
+          axis, which leaves each thread only the two blocks' diagonal.  A
+          node that is not a reduction (a scalar dot reducing its product
+          over K) is refused there too, as its product is not its first
+          argument.  The parent refused every such combine; this keeps the
+          carry's own.
+        """
+        from ..inductor_lowering import ReductionLowering
+
+        block_id = self.block_index
+        if self._codegen.active_device_loops.get(block_id):
+            return
+        if CompileEnvironment.current().backend.is_indexed_reduction(reduction_type):
+            raise exc.BackendUnsupported(
+                "metal",
+                f"{reduction_type} over tile dim {block_id} after its loop: its "
+                "positions count from the loop's index, which ends with the "
+                "loop; reduce inside the loop",
+            )
+        extent = self.fn.tile_strategy.thread_extent_for_block_id(block_id)
+        if extent is None or extent <= 1 or not uses_recorded_axis(self.fn, block_id):
+            return
+        node = state.fx_node
+        assert node is not None
+        reduction = isinstance(node.meta.get("lowering"), ReductionLowering)
+        if not reduction or not carry_only_operand(
+            self.fn,
+            block_id,
+            node.all_input_nodes,
+            Graphs(state.codegen.codegen_graphs),
+        ):
+            raise exc.BackendUnsupported(
+                "metal",
+                f"reduction over tile dim {block_id} after its loop: its operand "
+                "reads blocks besides its loop's carry and the tiles around the "
+                "loop, which may share the thread axis its loop recorded; reduce "
+                "the carry on its own, or reduce inside the loop",
+            )
+
     def _sums_count_in_int32(
         self, state: CodegenState, reduction_type: str, fake_output: torch.Tensor
     ) -> bool:
@@ -471,8 +584,9 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
           extent), so each thread's carried value is its own element.  With
           lanes, a thread's value already folded its lanes with the carry's op;
           with surplus threads, some threads hold no element;
-        - a grid execution plan fixes the block's axis, so the axis the body
-          used is the one :func:`exited_block_thread_axis` returns.
+        - the axis the body gave the block is known
+          (:func:`exited_block_thread_axis`): a grid execution plan fixes it,
+          or the loops over the block, once exited, recorded one axis for it.
 
         Every other exited block spread over more than one thread raises.  A
         block on at most one thread keeps the passthrough.
@@ -497,14 +611,13 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
             raise exc.BackendUnsupported(
                 "metal",
                 f"reduction over tile dim {block_id} after its loop: no layout "
-                "plan fixes the thread axis its loop used (threaded sibling "
-                "loops, a reduction dimension or a matmul prevent one); reduce "
-                "inside the loop, or run the other sibling loops on one thread",
+                "plan fixes the thread axis its loop used, and its loops did not "
+                "record one axis for it; reduce inside the loop",
             )
         return False
 
 
-class MetalLoopedReductionStrategy(LoopedReductionStrategy):
+class MetalLoopedReductionStrategy(OperandCollective, LoopedReductionStrategy):
     """The shared rolled reduction, refused under an if in its loop's body
     and where threads would diverge at the collective that combines its
     chunks' partials across threads.

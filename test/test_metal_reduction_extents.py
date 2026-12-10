@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import logging
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -16,10 +17,14 @@ from helion._compiler.metal.backend import _lane_floor
 from helion._compiler.metal.lane_fold import unroll_lane_folds
 from helion._compiler.metal.mpp_matmul import _jam_lane_loop
 from helion._compiler.metal.mpp_matmul import names_read
+from helion._compiler.metal.multi_root import guard_surplus_stores
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.metal import folded_rms_rotary
+from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
+from helion._testing.metal import row_sums_and_positives
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -32,6 +37,82 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 def _no_cuda_work() -> Iterator[None]:
     with forbid_cuda_work():
         yield
+
+
+@pytest.mark.parametrize("width", [128, 256])
+def test_persistent_fold_beside_half_row_slices(width: int) -> None:
+    heads = 2048 // width
+    x = torch.empty(33, heads, width, dtype=torch.bfloat16)
+    angle = torch.empty(33, width, dtype=x.dtype)
+    config = helion.Config(block_sizes=[32, heads], num_warps=4)
+    code, msl = render_code_and_msl(folded_rms_rotary, (x, angle), config)
+    # Only the contracted axis requests a jam. The epilogue's own slice
+    # stays a loop; its stores have one writer across the reduction threads.
+    assert code.count("_metal_lane_fold('sum'") == 1
+    assert "__lane1" in msl
+    assert re.search(
+        rf"for \(int slice_lane_\d+ = 0; slice_lane_\d+ < {width // 2};", msl
+    )
+    assert msl.count("tid[0] == 0") == 2
+    # The elected writer's out is the kernel's own allocation, proven apart
+    # from x and angle: no launch check, so no Torch refuses the call.
+    assert "_METAL_LANE_ALIAS_CHECKS_" not in code
+
+
+@pytest.mark.parametrize("width", [128, 256])
+def test_persistent_fold_refuses_overlapping_full_and_half_stores(width: int) -> None:
+    @helion.kernel(backend="metal", static_shapes=True)
+    def overlap(x: torch.Tensor) -> torch.Tensor:
+        half = hl.specialize(x.size(-1)) // 2
+        y, h, _ = x.shape
+        out = torch.empty_like(x)
+        for ty, th in hl.tile([y, h]):
+            row = x[ty, th, :].float()
+            r = row.sum(-1, keepdim=True)
+            out[ty, th, :] = (row + r).to(x.dtype)
+            out[ty, th, :half] = (x[ty, th, :half].float() + r + 1).to(x.dtype)
+        return out
+
+    heads = 2048 // width
+    bound = cpu_bind(overlap, (torch.empty(33, heads, width, dtype=torch.bfloat16),))
+    # The shared lane placement already rejects this exact full/half shape.
+    with pytest.raises(exc.BackendUnsupported, match="lane-invariant store to out"):
+        bound.to_code(helion.Config(block_sizes=[32, heads], num_warps=4))
+
+
+def test_persistent_fold_checks_overlapping_stores_after_lane_placement() -> None:
+    # At the ownership layer, ignore whether the grid's lane placement would
+    # independently refuse this schedule. The first store varies over tid;
+    # every reduction replica used to write the second store's addresses.
+    body = ast.parse("""
+for row in range(4):
+    r = helion_red.group_sum(site, scratch, tid[0], tid, 0, 64, 64, 1, 1)
+    tl.store(out + row * 64 + tid[0], r, None)
+    for slice_lane in range(32):
+        tl.store(out + row * 64 + slice_lane, r + 1, None)
+""").body
+    frame = (64, 1, 1)
+    with pytest.raises(exc.BackendUnsupported, match="overlapping stores to out"):
+        guard_surplus_stores(
+            [body], [frame], [frame], body, {}, prove_store_owners=True
+        )
+
+
+@pytest.mark.parametrize("rhs", ["r + tid[0]", "r + tl.load(out, None, other=0)"])
+def test_persistent_fold_refuses_store_without_an_owner(rhs: str) -> None:
+    # Replicas may neither store different values nor rely on each other
+    # writing a tensor before reading it. The collective itself is uniform.
+    body = ast.parse(
+        f"r = helion_red.group_sum(site, scratch, tid[0], tid, 0, 16, 16, 1, 1)\n"
+        f"tl.store(out, {rhs}, None)"
+    ).body
+    frame = (16, 1, 1)
+    with pytest.raises(
+        exc.BackendUnsupported, match="replicated store has no provable owner"
+    ):
+        guard_surplus_stores(
+            [body], [frame], [frame], body, {}, prove_store_owners=True
+        )
 
 
 @pytest.mark.parametrize("block_size", [16, 32])
@@ -79,6 +160,75 @@ def test_specialized_persistent_reduction_still_renders() -> None:
     )
     assert "_block_dims=(128, 1, 1)" in code
     assert "in range(2)" in code
+
+
+def test_override_of_none_keeps_a_wide_row_in_folded_lanes() -> None:
+    # autotune_config_overrides={"reduction_loops": [None]} keeps a row of
+    # 1536, past the 1024 threads of a threadgroup, persistent: its threads
+    # walk the row in a lane loop the sum folds
+    # (``MetalBackend.walks_wide_persistent_reductions``).  Without the
+    # override the thread budget rolls it into chunks.
+    def row_sum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            out[rows] = x[rows, :].sum(-1)
+        return out
+
+    codes = []
+    for overrides in ({}, {"reduction_loops": [None]}):
+        kernel = helion.kernel(
+            row_sum,
+            backend="metal",
+            static_shapes=True,
+            autotune_config_overrides=overrides,
+        )
+        bound = cpu_bind(kernel, (torch.randn(16, 1536),))
+        codes.append(bound.to_code(bound.config_spec.default_config()))
+    rolled, laned = codes
+    assert "roffset" in rolled
+    assert "slice_lane" not in rolled
+    assert "roffset" not in laned
+    match = re.search(r"for (slice_lane_\d+) in range\((\d+)\)", laned)
+    assert match is not None
+    span = re.search(rf"{match.group(1)} \* (\d+)", laned)
+    assert span is not None
+    assert int(match.group(2)) * int(span.group(1)) >= 1536
+    assert "_metal_lane_fold('sum'" in laned
+
+
+def test_override_of_none_rolls_a_row_of_runtime_extent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Metal fixes a persistent row's threads and lanes at codegen, so it
+    # refuses a row of runtime extent (static_shapes=False), which compiled
+    # rolled.  The default config, which keeps the override's None, renders
+    # rolled as without the override, with one warning.
+    def row_sum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            out[rows] = x[rows, :].sum(-1)
+        return out
+
+    codes = []
+    for overrides in ({}, {"reduction_loops": [None]}):
+        kernel = helion.kernel(
+            row_sum,
+            backend="metal",
+            static_shapes=False,
+            autotune_config_overrides=overrides,
+        )
+        bound = cpu_bind(kernel, (torch.randn(16, 1536),))
+        default = bound.config_spec.default_config()
+        with caplog.at_level(logging.WARNING, logger="helion.autotuner.config_spec"):
+            codes.append(bound.to_code(default))
+    assert default.reduction_loops == [None]
+    assert codes[0] == codes[1]
+    (message,) = [
+        record.getMessage()
+        for record in caplog.records
+        if "autotune_config_overrides" in record.getMessage()
+    ]
+    assert "a ':' dimension of runtime extent" in message
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -320,19 +470,6 @@ def test_rolled_reduction_under_an_if_rejected() -> None:
         with pytest.raises(exc.BackendUnsupported, match=match):
             bound.to_code(config)
     scalar.to_code(helion.Config(block_sizes=[16], reduction_loops=[None]))
-
-
-@helion.kernel(backend="metal", static_shapes=True)
-def row_sums_and_positives(x: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
-    """Each row's sum over a ':' dim, and the row's positive elements stored
-    under an if on each element of that dim."""
-    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
-    for tile_m in hl.tile(x.size(0)):
-        row = x[tile_m, :]
-        out[tile_m] = row.float().sum(-1)
-        if row > 0:
-            kept[tile_m, :] = row
-    return out
 
 
 def test_lane_fold_beside_a_lane_dependent_if_rejected() -> None:

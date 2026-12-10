@@ -1,4 +1,4 @@
-"""Nightly B200 comparison of DeepSeek-V3 CuTe MLA, shipped Triton and FlashInfer."""
+"""Compare the device's DeepSeek-V3 CuTe MLA preset with fixed Triton and FlashInfer."""
 
 from __future__ import annotations
 

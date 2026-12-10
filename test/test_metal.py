@@ -21,35 +21,68 @@ import torch.nn.functional as F
 
 import helion
 from helion import exc
+from helion._compiler import runtime_tensor_guards
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
+from helion._compiler.metal import buffer_overlap
 from helion._compiler.metal import free_arange
 from helion._compiler.metal import lane_reduction
 from helion._compiler.metal import row_reduction_heuristic
 from helion._compiler.metal.backend import MetalBackend
+from helion._compiler.metal.grid_row_heuristic import MetalGridRowReductionHeuristic
 from helion._compiler.metal.lane_fold import LaneJam
 from helion._compiler.metal.lane_fold import balanced_combine
 from helion._compiler.metal.lane_fold import jam_lanes_into_loops
 from helion._compiler.metal.lane_fold import unroll_lane_folds
 from helion._compiler.metal.metal_overrides import MetalOverrides
 from helion._compiler.metal.mpp_matmul import names_read
+from helion._compiler.metal.mpp_support import mpp_available
 from helion._compiler.metal.msl_ast_walker import _ast_expr_to_msl
 from helion._compiler.metal.msl_expr import parse_msl_expression
 from helion._compiler.metal.msl_reduction import GROUP_PATHS
 from helion._compiler.metal.row_reduction_heuristic import MetalRowReductionHeuristic
+from helion._compiler.metal.strided_reduction_heuristic import (
+    MetalStridedReductionHeuristic,
+)
 from helion._compiler.reduction_strategy import LoopedReductionStrategy
+from helion._compiler.rng_utils import philox_rand_ref
 from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing.inline_asm_kernels import store_between_reductions
 from helion._testing.metal import addmm_k_loop
+from helion._testing.metal import attention_dot_acc
+from helion._testing.metal import explicit_stats
+from helion._testing.metal import folded_rms_rotary
+from helion._testing.metal import grid_softmax
+from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import mpp_only
+from helion._testing.metal import mul_add_without_contraction
+from helion._testing.metal import previous_rows
+from helion._testing.metal import render_msl
+from helion._testing.metal import row_sums_of_float2
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
+from helion._testing.metal import slice_row_sums
+from helion._testing.metal import two_column_sums
+from helion._testing.metal_multi_root import lane_rows_3
 from helion._testing.metal_multi_root import scale_beside_update_then_read
+from helion._testing.metal_multi_root import sums_after_two_roots
+from helion._testing.metal_multi_root import tile2d_then_rows
+from helion._testing.metal_multi_root import two_matmuls
 from helion._testing.metal_multi_root import update_beside_rowsum
 from helion._testing.metal_multi_root import update_then_read_in_tiles
 from helion._testing.metal_multi_root import update_then_scale
 from helion._testing.metal_multi_root import write_then_read_back
+from helion._testing.metal_random import LANE_RUNS
+from helion._testing.metal_random import ROW_LANES
+from helion._testing.metal_random import explicit_uniform
+from helion._testing.metal_random import int_seed_uniform
+from helion._testing.metal_random import literal_width_uniform
+from helion._testing.metal_random import matmul_uniform
+from helion._testing.metal_random import repeated_block_uniform
+from helion._testing.metal_random import row_uniform
+from helion._testing.metal_random import tiled_uniform
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -69,6 +102,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 if sys.platform == "darwin":
+    from helion._compiler.metal import metal_jit
     from helion._compiler.metal.metal_jit import _constexpr_decl
     from helion._compiler.metal.metal_jit import _MetalKernel
 
@@ -101,10 +135,11 @@ def _get_msl(kernel: helion.Kernel, args: tuple[object, ...]) -> str:
 
 def _element_loops(msl: str) -> list[str]:
     """The text of each MPP element loop: its unrolled loop over the element
-    slots, ``for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {``, through its
-    closing brace."""
+    slots, ``for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {`` (or, for a
+    loop that stores runs of slots, ``_ej += 4``), through its closing
+    brace."""
     loops = []
-    header = r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{"
+    header = r"for \(ushort (_e[ij]) = 0; \1 < _mpp_slots; \1(?:\+\+| \+= 4)\) \{"
     for match in re.finditer(header, msl):
         depth, end = 1, match.end()
         while depth:
@@ -356,6 +391,11 @@ def log1p_expm1_kernel(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         a[tile] = torch.log1p(x[tile])
         b[tile] = torch.expm1(x[tile])
     return a, b
+
+
+fast_log1p_expm1_kernel = helion.kernel(
+    log1p_expm1_kernel.fn, backend="metal", fast_math=True, configs=_DEFAULT_CONFIG
+)
 
 
 @helion.kernel(backend="metal", configs=_DEFAULT_CONFIG)
@@ -819,6 +859,13 @@ class TestMetalMathOps(unittest.TestCase):
                     )
                 # torch's MPS log1p runs the same c10 function.
                 torch.testing.assert_close(log1p, torch.log1p(x), atol=0, rtol=0)
+        # Under fast_math too: expm1's formula cancels its fast exp's error
+        # with the precise log.
+        x = x64.float().to(DEVICE)
+        _, expm1 = fast_log1p_expm1_kernel(x)
+        torch.testing.assert_close(
+            expm1.cpu().double(), torch.expm1(x.cpu().double()), rtol=1.3e-6, atol=0
+        )
         # The special values: infinities, NaN, signed zero, the pole, the
         # domain's edge, the largest finite results and overflow.
         edges = [float("inf"), float("-inf"), float("nan"), -0.0, 0.0]
@@ -1462,6 +1509,23 @@ class TestMetalMatmul(unittest.TestCase):
             self.assertRaisesRegex(exc.BackendUnsupported, "paravirtual MPS"),
         ):
             _raise_if_mpp_unsupported_device()
+
+    def test_dot_into_a_carry_beside_a_reduction(self) -> None:
+        """``attention_dot_acc`` (an hl.dot into a loop-carried ``acc`` beside
+        the running max of a float32 product of bf16 operands) compiles, as it
+        didn't while hl.dot's result took its operands' dims, and matches
+        torch: P rounds to bfloat16 at each tile's running max."""
+        q, k, v = (
+            torch.randn(2, n, 64, device=DEVICE, dtype=torch.bfloat16)
+            for n in (32, 128, 128)
+        )
+        config = helion.Config(block_sizes=[1, 16, 32], metal_matmul="scalar")
+        out, _, _ = run_with_msl(attention_dot_acc, (q, k, v), config)
+        s = q.float() @ k.float().transpose(1, 2)
+        ref = torch.exp(s - s.amax(-1, keepdim=True)) @ v.float()
+        torch.testing.assert_close(
+            out, ref, rtol=1e-2, atol=1e-2 * ref.abs().max().item()
+        )
 
     def test_matmul_basic(self) -> None:
         """Square matmul: 64x64 @ 64x64."""
@@ -3981,28 +4045,6 @@ def sum_after_loop(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
-def sums_after_two_roots(
-    x: torch.Tensor, y: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """sum_after_loop over x and over y, in two roots sharing one block."""
-    m, n = x.shape
-    a = torch.empty([m], dtype=torch.float32, device=x.device)
-    b = torch.empty([m], dtype=torch.float32, device=x.device)
-    block_n = hl.register_block_size(16, 64)
-    for tile_m in hl.tile(m):
-        acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
-        for tile_n in hl.tile(n, block_size=block_n):
-            acc += x[tile_m, tile_n]
-        a[tile_m] = acc.sum(-1)
-    for tile_m in hl.tile(m):
-        acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
-        for tile_n in hl.tile(n, block_size=block_n):
-            acc += y[tile_m, tile_n]
-        b[tile_m] = acc.sum(-1)
-    return a, b
-
-
-@helion.kernel(backend="metal", static_shapes=True)
 def colsum_then_rowsum(
     x: torch.Tensor, y: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -4022,28 +4064,6 @@ def colsum_then_rowsum(
             acc += y[tile_m, tile_n]
         b[tile_m] = acc.sum(-1)
     return a, b
-
-
-@helion.kernel(backend="metal", static_shapes=True)
-def tile2d_then_rows(
-    x: torch.Tensor, y: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """A 2-D tile over two host blocks, then a root that loops over only one
-    of them: that loop is the second root's alone."""
-    b, m, n = x.shape
-    out0 = torch.empty_like(x)
-    out1 = torch.empty([b], dtype=torch.float32, device=y.device)
-    block_m = hl.register_block_size(4, 32)
-    block_n = hl.register_block_size(4, 32)
-    for tile_b in hl.tile(b):
-        for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
-            out0[tile_b, tile_m, tile_n] = x[tile_b, tile_m, tile_n] + 1
-    for tile_b in hl.tile(b):
-        acc = hl.zeros([tile_b, block_m], dtype=torch.float32)
-        for tile_m in hl.tile(m, block_size=block_m):
-            acc += y[tile_b, tile_m, 0]
-        out1[tile_b] = acc.sum(-1)
-    return out0, out1
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -4171,6 +4191,124 @@ def reduced_in_sibling_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         for tile_k in hl.tile(k, block_size=block_k):
             out[tile_m, tile_k] = y[tile_m, tile_k] + acc.sum(-1)[:, None]
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def max_then_scaled(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A row maximum carried over a threaded loop and reduced after it, then
+    read by a threaded sibling loop: the layout of a per-row int8 quant."""
+    m, n = x.shape
+    k = y.shape[1]
+    out = torch.empty([m, k], dtype=torch.float32, device=x.device)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
+        for tile_n in hl.tile(n, block_size=block_n):
+            acc = torch.maximum(acc, torch.abs(x[tile_m, tile_n]))
+        top = acc.amax(-1)
+        for tile_k in hl.tile(k, block_size=block_k):
+            out[tile_m, tile_k] = y[tile_m, tile_k] / top[:, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def maxima_read_in_a_third_loop(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> torch.Tensor:
+    """Two sibling loops' row maxima, the second reduced inside a third
+    threaded loop."""
+    m, n = x.shape
+    k = y.shape[1]
+    j = z.shape[1]
+    out = torch.empty([m, j], dtype=torch.float32, device=x.device)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    block_j = hl.register_block_size(j)
+    for tile_m in hl.tile(m):
+        a = hl.zeros([tile_m, block_n], dtype=torch.float32)
+        for tile_n in hl.tile(n, block_size=block_n):
+            a = torch.maximum(a, x[tile_m, tile_n])
+        top = a.amax(-1)
+        b = hl.zeros([tile_m, block_k], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            b = torch.maximum(b, y[tile_m, tile_k])
+        for tile_j in hl.tile(j, block_size=block_j):
+            out[tile_m, tile_j] = z[tile_m, tile_j] + top[:, None] - b.amax(-1)[:, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def sums_read_in_a_reentered_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Two sibling loops' carried sums, the second reduced inside a later
+    loop over the first one's block."""
+    m, n = x.shape
+    k = y.shape[1]
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    for tile_m in hl.tile(m):
+        a = hl.zeros([tile_m, block_n], dtype=torch.float32)
+        for tile_n in hl.tile(n, block_size=block_n):
+            a += x[tile_m, tile_n]
+        b = hl.zeros([tile_m, block_k], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            b += y[tile_m, tile_k]
+        for tile_n in hl.tile(n, block_size=block_n):
+            out[tile_m, tile_n] = a + b.sum(-1)[:, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_max_then_scaled_groups(x: torch.Tensor) -> torch.Tensor:
+    """A row's maximum over one loop of its groups, read by a sibling loop
+    over the same groups; each group's ``:`` dim is a reduction dimension."""
+    m, g, _ = x.shape
+    out = torch.empty_like(x)
+    block_a = hl.register_block_size(g)
+    block_b = hl.register_block_size(g)
+    for tile_m in hl.tile(m, block_size=1):
+        acc = hl.zeros([tile_m, block_a, x.size(2)], dtype=torch.float32)
+        for tile_a in hl.tile(g, block_size=block_a):
+            acc = torch.maximum(acc, torch.abs(x[tile_m, tile_a, :]))
+        top = torch.amax(torch.amax(acc, -1), -1)
+        for tile_b in hl.tile(g, block_size=block_b):
+            out[tile_m, tile_b, :] = x[tile_m, tile_b, :] / top[:, None, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def two_pass_row_norm(
+    x: torch.Tensor, first: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row's sum of squares over one loop of its groups, reduced after it
+    (``"sum"``, or ``"mean"`` through ``torch.mean``, whose lowering adds its
+    sum as an extra node), scales the values a sibling loop carries, whose
+    sum of squares and maximum are reduced after that loop: a fused RMS norm
+    and per-row quant."""
+    m, g, lanes = x.shape
+    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    top = torch.empty([m], dtype=torch.float32, device=x.device)
+    block_a = hl.register_block_size(g)
+    block_b = hl.register_block_size(g)
+    for tile_m in hl.tile(m, block_size=1):
+        s = hl.zeros([tile_m, block_a, lanes], dtype=torch.float32)
+        for tile_a in hl.tile(g, block_size=block_a):
+            v = x[tile_m, tile_a, :]
+            s = s + v * v
+        if first == "mean":
+            inv = torch.rsqrt(torch.mean(torch.sum(s, 1), -1) / g + 1e-6)
+        else:
+            inv = torch.rsqrt(torch.sum(torch.sum(s, -1), -1) / (g * lanes) + 1e-6)
+        t = hl.zeros([tile_m, block_b, lanes], dtype=torch.float32)
+        acc = hl.zeros([tile_m, block_b, lanes], dtype=torch.float32)
+        for tile_b in hl.tile(g, block_size=block_b):
+            h = x[tile_m, tile_b, :] * inv[:, None, None]
+            t = t + h * h
+            acc = torch.maximum(acc, torch.abs(h))
+        total[tile_m] = torch.sum(torch.sum(t, -1), -1)
+        top[tile_m] = torch.amax(torch.amax(acc, -1), -1)
+    return total, top
 
 
 @helion.kernel(backend="metal")
@@ -5293,20 +5431,117 @@ class TestMetalReductionAfterTileLoop(unittest.TestCase):
         ):
             self._run(max_carry_after_loop, config, x)
 
-    def test_threaded_sibling_loops_are_rejected(self) -> None:
-        """The body puts both siblings on one axis; no plan says which."""
+    def test_threaded_sibling_loops(self) -> None:
+        """The body puts both siblings on its nesting level's axis, where the
+        dispatcher's layout puts the second on the next one: each block
+        combines on the axis its loop recorded."""
         x = torch.randn(8, 64, device=DEVICE)
         y = torch.randn(8, 40, device=DEVICE)
         config = helion.Config(block_sizes=[32, 32, 4], num_threads=[32, 32, 0])
-        with self.assertRaisesRegex(exc.BackendUnsupported, "no layout plan"):
-            self._run(threaded_siblings, config, x, y)
+        torch.testing.assert_close(
+            self._run(threaded_siblings, config, x, y),
+            x.sum(-1) + y.sum(-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
 
-    def test_a_reduction_dim_alongside_is_rejected(self) -> None:
+    def test_reduced_inside_a_later_threaded_loop(self) -> None:
+        """An exited block reduced inside a later threaded loop, over a new
+        block or the first sibling's again, combines on its own loop's axis,
+        not the one the active loops would give it."""
+        x = torch.randn(8, 64, device=DEVICE)
+        y = torch.randn(8, 40, device=DEVICE)
+        z = torch.randn(8, 24, device=DEVICE)
+        config = helion.Config(block_sizes=[8, 8, 8, 4], num_threads=[8, 8, 8, 4])
+        torch.testing.assert_close(
+            self._run(maxima_read_in_a_third_loop, config, x, y, z),
+            z
+            + x.amax(-1, keepdim=True).clamp_min(0)
+            - y.amax(-1, keepdim=True).clamp_min(0),
+            rtol=0,
+            atol=1e-6,
+        )
+        x = torch.randn(2, 8, device=DEVICE)
+        y = torch.randn(2, 12, device=DEVICE)
+        config = helion.Config(block_sizes=[2, 4, 2], num_threads=[2, 4, 2])
+        torch.testing.assert_close(
+            self._run(sums_read_in_a_reentered_loop, config, x, y),
+            _column_partials(x, 2).repeat(1, 4) + y.sum(-1, keepdim=True),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    def test_reduced_before_a_threaded_sibling_loop(self) -> None:
+        """The first sibling's block is reduced after its loop, on the axis
+        the body and the launch both give it; the threads past its block, which
+        the sibling's wider block adds to that axis, combine as the identity
+        and read the row's result too."""
+        x = torch.randn(8, 64, device=DEVICE)
+        y = torch.randn(8, 40, device=DEVICE)
+        expected = y / x.abs().amax(-1, keepdim=True)
+        for block_sizes in ([2, 32, 32], [4, 16, 8], [32, 4, 2], [8, 8, 4]):
+            with self.subTest(block_sizes=block_sizes):
+                config = helion.Config(block_sizes=block_sizes, num_threads=block_sizes)
+                torch.testing.assert_close(
+                    self._run(max_then_scaled, config, x, y),
+                    expected,
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
+    def test_reduction_dim_beside_sibling_loops(self) -> None:
+        """The ``:`` dim takes all 32 of its threads beside two sibling loops
+        of 8 (a 256-thread launch), and the row's maximum, reduced after the
+        first loop, scales every group of the second."""
+        x = torch.randn(4, 16, 32, device=DEVICE)
+        config = helion.Config(block_sizes=[8, 8], num_threads=[8, 8], num_warps=8)
+        torch.testing.assert_close(
+            self._run(row_max_then_scaled_groups, config, x),
+            x / x.abs().amax((1, 2), keepdim=True),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+    def test_second_pass_reads_the_first_reduced_scalar(self) -> None:
+        """The second loop's carries read the row scalar the first loop's
+        after-loop combine left in every thread of the axis, and combine
+        after their own loop on the same axis.  MPS has no float64, so the
+        reference runs on the CPU."""
+        x = torch.randn(4, 16, 32, device=DEVICE)
+        x64 = x.cpu().double()
+        h = x64 * torch.rsqrt(x64.square().mean((1, 2)) + 1e-6)[:, None, None]
+        for form in ("sum", "mean"):
+            for block_sizes in ([8, 8], [4, 8], [8, 2]):
+                with self.subTest(form=form, block_sizes=block_sizes):
+                    config = helion.Config(
+                        block_sizes=block_sizes, num_threads=block_sizes, num_warps=8
+                    )
+                    args = (x, form)
+                    total, top = two_pass_row_norm.bind(args).compile_config(config)(
+                        *args
+                    )
+                    torch.testing.assert_close(
+                        total.cpu().double(),
+                        h.square().sum((1, 2)),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    torch.testing.assert_close(
+                        top.cpu().double(), h.abs().amax((1, 2)), rtol=1e-6, atol=1e-6
+                    )
+
+    def test_a_reduction_dim_alongside(self) -> None:
+        """A reduction dim's axis below the loop's: the body and the launch
+        put the loop's block on the next one."""
         x = torch.randn(64, 128, device=DEVICE)
         z = torch.randn(64, 8, device=DEVICE)
         config = helion.Config(block_sizes=[8, 4])
-        with self.assertRaisesRegex(exc.BackendUnsupported, "no layout plan"):
-            self._run(beside_a_reduction_dim, config, x, z)
+        torch.testing.assert_close(
+            self._run(beside_a_reduction_dim, config, x, z),
+            x.sum(-1) + z.sum(-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -5944,6 +6179,41 @@ class TestMetalSqueeze(unittest.TestCase):
         for kernel in (squeezed_all_row_max, squeezed_dims_row_max):
             with self.subTest(kernel=kernel.fn.__name__):
                 torch.testing.assert_close(kernel(x), x.amax(-1))
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def reshape_reduction_broadcast(x: torch.Tensor) -> torch.Tensor:
+    m, _, n = x.shape
+    out = torch.empty_like(x)
+    for tm, tn in hl.tile([m, n]):
+        v = x[tm, :, tn]
+        reduced = v.sum(1)
+        out[tm, :, tn] = v - reduced.reshape([tm, 1, tn])
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def view_reposition_singletons(x: torch.Tensor) -> torch.Tensor:
+    m, _, n = x.shape
+    out = torch.empty([1, m, n, 1], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[:, tm, tn, :] = x[tm, :, tn].view([1, tm, tn, 1]) + 1
+    return out
+
+
+@_requires_darwin
+class TestMetalSingletonView(unittest.TestCase):
+    def test_broadcast_reduction_after_reshape(self) -> None:
+        x = torch.randn(29, 7, 21, device=DEVICE).transpose(0, 2)
+        torch.testing.assert_close(
+            reshape_reduction_broadcast(x), x - x.sum(1, keepdim=True)
+        )
+
+    def test_reposition_literal_extents(self) -> None:
+        x = torch.arange(13 * 21, device=DEVICE, dtype=torch.int32).view(13, 1, 21)
+        torch.testing.assert_close(
+            view_reposition_singletons(x), x.view(1, 13, 21, 1) + 1
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -6641,6 +6911,22 @@ def lane_chunk_softmax(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def lane_chunk_softmax_and_exponentials(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n = x.size()
+    out = torch.empty_like(x)
+    exps = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            e = torch.exp(v - v.amax(-1)[:, None])
+            exps[tile_m, tile_n] = e
+            out[tile_m, tile_n] = e / e.sum(-1)[:, None]
+    return out, exps
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def lane_chunk_welford(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     m, n = x.size()
     mean_out = torch.empty([m], dtype=torch.float32, device=x.device)
@@ -6977,6 +7263,25 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
                 torch.testing.assert_close(out, expected)
                 self.assertEqual(lane_loops, 3)
 
+    def test_store_between_dependent_reductions(self) -> None:
+        """A store of the exponentials, which need only the max, runs in the
+        sum's pass: on lanes alone, and on threads x lanes, where that pass
+        reads the max combined over the threads."""
+        x = torch.randn(32, 200, device=DEVICE)
+        chunks = _chunks(x, 16)
+        expected = torch.cat([c.softmax(-1) for c in chunks], -1)
+        expected_exps = torch.cat(
+            [torch.exp(c - c.amax(-1, keepdim=True)) for c in chunks], -1
+        )
+        for config in (_LANE_CONFIG, _THREADS_AND_LANES):
+            with self.subTest(config=config):
+                (out, exps), lane_loops = self._run(
+                    lane_chunk_softmax_and_exponentials, config, x
+                )
+                torch.testing.assert_close(out, expected)
+                torch.testing.assert_close(exps, expected_exps)
+                self.assertEqual(lane_loops, 3)
+
     def test_welford_chunks(self) -> None:
         """A masked integer count beside a sum, then a centred sum of squares
         that needs the chunk mean, merged into carries once per tile."""
@@ -6989,9 +7294,10 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
         )
         self.assertEqual(lane_loops, 2)
 
-    def test_group_collective_in_two_passes(self) -> None:
-        """The reduction input needs a mean over the threaded column dim, so
-        the fold pass and the store's pass both run that group collective."""
+    def test_group_collective_beside_its_store(self) -> None:
+        """The reduction input needs a mean over the threaded column dim: the
+        pass that folds the sums runs that group collective, and the store,
+        whose value needs no fold, runs beside them in that one pass."""
         x = torch.randn(250, 128, device=DEVICE)
         config = helion.Config(block_sizes=[16, 16], num_threads=[0, 1])
         (out, sums), lane_loops = self._run(lane_center_and_column_sums, config, x)
@@ -7003,7 +7309,7 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
             rtol=1e-4,
             atol=1e-4,
         )
-        self.assertEqual(lane_loops, 2)
+        self.assertEqual(lane_loops, 1)
 
     def test_carries_update_once_per_tile(self) -> None:
         """A sum carry, a max carry with a -inf init and a lane-invariant tile
@@ -7219,30 +7525,68 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
             lane_store_twice, _LANE_CONFIG, "out stored twice in its lane loop", x
         )
 
-    def test_store_beside_an_argument_rejected(self) -> None:
-        """``kernel(x, x)`` stores each tile of x before summing it; the split
-        would load x in the fold pass, ahead of the final pass's store."""
+    @unittest.skipUnless(
+        hasattr(torch._C, "_mps_host_alias_storage"),
+        reason="needs MPS allocator ownership proof",
+    )
+    def test_store_beside_a_disjoint_argument_matches_torch(self) -> None:
         x = torch.randn(32, 40, device=DEVICE)
-        self._assert_rejected(
-            lane_store_beside_argument,
-            _LANE_CONFIG,
-            "out is stored in its lane loop and may share memory with x",
-            x,
-            x,
-        )
+        out = torch.empty_like(x)
+        sums, lane_loops = self._run(lane_store_beside_argument, _LANE_CONFIG, x, out)
+        # The store's value needs no fold: it runs in the fold's pass.
+        self.assertEqual(lane_loops, 1)
+        torch.testing.assert_close(out, x * 2.0)
+        torch.testing.assert_close(sums, x.sum(-1))
 
-    def test_stores_into_two_arguments_rejected(self) -> None:
-        """``kernel(x, a, a)``: the split stores a, which needs no sum, in the
-        first pass and b in the final pass, so b's value would win."""
+    @unittest.skipUnless(
+        hasattr(torch._C, "_mps_host_alias_storage"),
+        reason="needs MPS allocator ownership proof",
+    )
+    def test_store_beside_an_aliasing_argument_rejected(self) -> None:
+        """The split would load x in the fold pass, before its per-lane stores."""
+        x = torch.randn(32, 40, device=DEVICE)
+        bound = lane_store_beside_argument.bind((x, torch.empty_like(x)))
+        run = bound.compile_config(_LANE_CONFIG)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "overlaps x in memory"):
+            run(x, x)
+
+    @unittest.skipUnless(
+        hasattr(torch._C, "_mps_host_alias_storage"),
+        reason="needs MPS allocator ownership proof",
+    )
+    def test_stores_into_aliasing_arguments_rejected(self) -> None:
+        """The split reorders the two stores, so b would incorrectly win."""
         x = torch.randn(16, 16, device=DEVICE)
-        self._assert_rejected(
-            lane_stores_into_two_arguments,
-            _LANE_CONFIG,
-            "a is stored in its lane loop and may share memory with b",
-            x,
-            torch.empty(16, device=DEVICE),
-            torch.empty(16, device=DEVICE),
-        )
+        out = torch.empty(16, device=DEVICE)
+        bound = lane_stores_into_two_arguments.bind((x, out, torch.empty_like(out)))
+        run = bound.compile_config(_LANE_CONFIG)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "overlaps b in memory"):
+            run(x, out, out)
+
+    def test_store_loop_repeated_per_lane_runs_without_ownership_check(self) -> None:
+        """With tile_m on lanes, placement repeats the tile_n loop, which
+        stores to out, once per lane.  That ran unchecked before; without the
+        MPS allocator's ownership check (Torch 2.9 to 2.11) it still runs on
+        separate tensors, and only a call whose tensors overlap is refused."""
+        x = torch.randn(32, 40, device=DEVICE)
+        out = torch.empty_like(x)
+        config = helion.Config(block_sizes=[4, 16], num_threads=[1, 16])
+        with patch.object(torch._C, "_mps_host_alias_storage", None, create=True):
+            sums, lane_loops = self._run(lane_store_beside_argument, config, x, out)
+            torch.testing.assert_close(out, x * 2.0)
+            torch.testing.assert_close(sums, x.sum(-1))
+            # A lane split is admitted only on a proof this Torch cannot give.
+            self._assert_rejected(
+                lane_store_beside_argument,
+                _LANE_CONFIG,
+                "out is stored in its lane loop and may share memory with x",
+                x,
+                out,
+            )
+        self.assertEqual(lane_loops, 1)
+        run = lane_store_beside_argument.bind((x, out)).compile_config(config)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "out overlaps x in memory"):
+            run(x, x)
 
     def test_enclosing_device_lane_loop_rejected(self) -> None:
         """k in lanes re-runs the n loop, carry updates included, per k lane."""
@@ -7365,6 +7709,126 @@ class TestMetalLaneLoopReductions(unittest.TestCase):
         ]
         with self.assertRaisesRegex(exc.BackendUnsupported, "split drops"):
             lane_reduction.check_schedule(body, unstored)
+
+
+_needs_ownership_proof = unittest.skipUnless(
+    hasattr(torch._C, "_mps_host_alias_storage"),
+    "needs MPS allocator ownership proof",
+)
+_disjoint_matrix = runtime_tensor_guards._tensor_storage_disjoint_matrix_signature
+_disjoint_guard = runtime_tensor_guards._tensor_storage_disjoint_prepared_guard
+
+
+@_requires_darwin
+class TestMetalStorageIdentity(unittest.TestCase):
+    """An MPS storage's data pointer is its ``id<MTLBuffer>``, not an
+    address.  The storage-disjointness key tells buffers apart by identity:
+    a byte-range test over handles gave each call a matrix of its own, and
+    every new one bound, compiled (and under autotuning, tuned) the kernel
+    again.  The launch-time overlap check compares bytes only between views
+    of one buffer."""
+
+    @_needs_ownership_proof
+    def test_distinct_buffers_are_disjoint_whatever_their_size(self) -> None:
+        # 1 MiB buffers: their handles lie far closer than that, so a byte
+        # range from a handle would swallow the others' handles.
+        bufs = [torch.empty(1 << 18, device=DEVICE) for _ in range(4)]
+        self.assertEqual(_disjoint_matrix(bufs), (True,) * 6)
+        x = bufs[0]
+        halves = (x[: 1 << 17], x[1 << 17 :], torch.empty(0, device=DEVICE))
+        self.assertEqual(_disjoint_matrix(halves), (False, True, True))
+        guard = _disjoint_guard([lambda a, i=i: a[i] for i in range(4)], (True,) * 6)
+        for _ in range(4):
+            fresh = [torch.empty(1 << 18, device=DEVICE) for _ in range(4)]
+            self.assertEqual(_disjoint_matrix(fresh), (True,) * 6)
+            self.assertTrue(guard(fresh))
+        self.assertFalse(guard((x, x, *bufs[2:])))
+
+    def test_buffer_without_ownership_proof_meets_every_other(self) -> None:
+        # A buffer the allocator does not own (DLPack) may alias another under
+        # a different handle: no pair with it is disjoint, and empty stays so.
+        bufs = [torch.empty(1 << 10, device=DEVICE) for _ in range(3)]
+        args = (*bufs, torch.empty(0, device=DEVICE))
+        foreign = bufs[1].untyped_storage().data_ptr()
+        with patch.object(
+            runtime_tensor_guards,
+            "mps_allocator_owns",
+            lambda storage: storage.data_ptr() != foreign,
+        ):
+            expected = _disjoint_matrix(args)
+            self.assertEqual(expected, (False, True, True, False, True, True))
+            guard = _disjoint_guard([lambda a, i=i: a[i] for i in range(4)], expected)
+            self.assertTrue(guard(args))
+
+    @_needs_ownership_proof
+    def test_fresh_outputs_reuse_the_bound_kernel(self) -> None:
+        # Rolling the reductions reloads ``x`` after the store into
+        # ``target``, which the storage-disjointness key licenses.
+        kernel = helion.kernel(
+            store_between_reductions.fn,
+            backend="metal",
+            static_shapes=True,
+            config=helion.Config(reduction_loops=[256], num_warps=4),
+        )
+        x = torch.randn(64, 4096, device=DEVICE)
+        for _ in range(8):
+            target = torch.empty(64, device=DEVICE)
+            out = kernel(x, target, False)
+        (bound,) = kernel._bound_kernels.values()
+        self.assertIn(
+            "tensor_storage_disjoint_matrix_v1",
+            bound.env.runtime_input_specializations,
+        )
+        # The proven disjointness keeps the reductions rolled, as configured.
+        config = bound._normalized_config_copy(kernel.configs[0])
+        self.assertEqual(config.config["reduction_loops"], [256])
+        torch.testing.assert_close(target, x.sum(-1), rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(
+            out, x.sum(-1) * 2 + x.amax(-1), rtol=1e-5, atol=1e-4
+        )
+
+    @_needs_ownership_proof
+    def test_launch_overlap_by_buffer_matches_the_span_walk(self) -> None:
+        out = torch.empty(1000, 16, 128, device=DEVICE, dtype=torch.bfloat16)
+        a = torch.empty(4096, device=DEVICE)
+        b = torch.empty(4096, device=DEVICE)
+        cases = (
+            # Distinct buffers, a scalar and an empty tensor between them.
+            (a, b, 2.0, torch.empty(0, device=DEVICE), torch.empty(16, device=DEVICE)),
+            # One buffer under two views, as Inductor passes an output and its
+            # flattened alias: they overlap; a third buffer does not.
+            (out, a, out.view(-1), b),
+            # Disjoint halves of one buffer, and overlapping ones.
+            (a[:2048], a[2048:], b[:3000], b[1000:]),
+            # Two buffers' groups interleaved: pairs still in argument order.
+            (a, b, a[:16], b[:16], a[:8]),
+            # Every argument on one buffer.
+            (a, a[1:], a[::2], a[4095:]),
+        )
+        for args in cases:
+            self.assertIsNotNone(buffer_overlap._owned_buffer_groups(args))
+            self.assertEqual(
+                buffer_overlap.lane_arg_relations(args),
+                buffer_overlap._span_relations(args),
+            )
+        args = (out, a, out.view(-1))
+        self.assertEqual(buffer_overlap._owned_buffer_groups(args), [[0, 2]])
+        self.assertEqual(buffer_overlap.lane_arg_relations(args), ((0, 2, True),))
+
+    def test_launch_overlap_without_ownership_proof_takes_the_span_walk(self) -> None:
+        a = torch.empty(64, device=DEVICE)
+        b = torch.empty(64, device=DEVICE)
+        foreign = b.untyped_storage().data_ptr()
+        with patch.object(
+            buffer_overlap,
+            "mps_allocator_owns",
+            lambda storage: storage.data_ptr() != foreign,
+        ):
+            self.assertIsNone(buffer_overlap._owned_buffer_groups((a, b)))
+            # An unproven buffer may meet any other.
+            self.assertEqual(
+                buffer_overlap.lane_arg_relations((a, b)), ((0, 1, False),)
+            )
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -7989,6 +8453,98 @@ class TestMetalDeferredGroupSum(unittest.TestCase):
             expected = expected * 0.5 + tile
         torch.testing.assert_close(out.cpu().double(), expected, atol=1e-3, rtol=1e-3)
 
+    def test_argument_named_like_the_pair_type(self) -> None:
+        """An argument named ``float2`` reaches the kernel renamed, so the
+        compensated sum's pair and scratch keep their type."""
+        x = torch.randn(6, 64 * 32 + 1, device=DEVICE)
+        config = helion.Config(block_sizes=[1, 32], num_threads=[1, 32], num_warps=1)
+        out, _, msl = run_with_msl(row_sums_of_float2, (x,), config)
+        self.assertIn("threadgroup float2 ", msl)
+        torch.testing.assert_close(
+            out.cpu(), x.cpu().double().sum(-1).float(), rtol=1e-6, atol=1e-6
+        )
+
+
+@_requires_darwin
+@unittest.skipUnless(
+    hasattr(torch._C, "_mps_host_alias_storage"),
+    reason="needs MPS allocator ownership proof",
+)
+class TestMetalStrictRowScan(unittest.TestCase):
+    """A visible row max and its exp-sum scan the row with counted loops
+    (``strict_row_scan``): the max replays the original order on a zero or
+    NaN, the exp-sum keeps a Kahan carry, and a ragged row peels its tail."""
+
+    def _stats(
+        self, x: torch.Tensor, early: bool, config: helion.Config, key: str
+    ) -> tuple[torch.Tensor, torch.Tensor, str]:
+        peak = torch.empty(len(x), device=DEVICE)
+        total = torch.empty(len(x), device=DEVICE)
+        _, _, msl = run_with_msl(explicit_stats, (x, peak, total, early), config, key)
+        return peak.cpu(), total.cpu(), msl
+
+    def test_counted_scans_match_torch_and_the_original_max(self) -> None:
+        # A complete row with a packed pitch, a ragged row on a padded pitch,
+        # and a ragged row whose max is stored before the exp-sum's scan.
+        for dtype, width, columns, pitch, early in (
+            (torch.bfloat16, 128, 256, 256, False),
+            (torch.float32, 128, 259, 264, False),
+            (torch.bfloat16, 256, 515, 520, True),
+        ):
+            with self.subTest(dtype=dtype, columns=columns, early=early):
+                backing = torch.full((6, pitch), float("nan"), dtype=dtype)
+                rows = backing[:, :columns]
+                rows[0, :width], rows[0, width:] = -0.0, 0.0
+                rows[1, :width], rows[1, width:] = 0.0, -0.0
+                rows[2] = -1.0
+                rows[2, -1] = float("nan")
+                rows[3] = torch.linspace(-4, -2, columns)
+                rows[4] = -float("inf")
+                rows[5] = -1.0
+                rows[5, -1] = 3.0
+                x = backing.to(DEVICE)[:, :columns]
+                config = helion.Config(
+                    block_sizes=[1, width, width],
+                    num_threads=[1, width, width],
+                    num_warps=width // 32,
+                )
+                key = f"strict_scan_{columns}"
+                peak, total, msl = self._stats(x, early, config, key)
+                # The original schedule keeps the visible max in its loop.
+                with patch.object(
+                    metal_jit, "_can_replay_visible_max", return_value=False
+                ):
+                    want_peak, _, original_msl = self._stats(
+                        x, early, config, f"{key}_original"
+                    )
+                trips = columns // width
+                self.assertIn(f"(({trips} * tid[0]) + offset_1)", msl)
+                self.assertIn(f"(({trips} * tid[0]) + offset_2)", msl)
+                self.assertIn("_carry_corrected", msl)
+                self.assertIn("metal::isnan(m_acc)", msl)
+                self.assertNotIn("_carry_corrected", original_msl)
+                if columns % width:
+                    self.assertIn(f"offset_1 = {trips * width}; offset_1 <", msl)
+                # The max's bits, signed zeros and NaNs included, are the
+                # original schedule's; its values are torch's.
+                torch.testing.assert_close(
+                    peak, want_peak, rtol=0, atol=0, equal_nan=True
+                )
+                self.assertTrue(torch.equal(peak.signbit(), want_peak.signbit()))
+                self.assertTrue(torch.all(peak[:2] == 0))
+                self.assertTrue(torch.isnan(peak[2]))
+                expected = rows[3:].float().amax(-1)
+                torch.testing.assert_close(peak[3:], expected, rtol=0, atol=0)
+                # Each term exp(x - max) from the kernel's FP32 difference,
+                # summed in FP64: padding must not reach either scan.
+                shifted = rows.float() - peak[:, None]
+                reference = torch.exp(shifted.double()).sum(-1).float()
+                torch.testing.assert_close(
+                    total, reference, rtol=2e-6, atol=0, equal_nan=True
+                )
+                self.assertEqual(total[0].item(), columns)
+                self.assertTrue(torch.isnan(total[4]))
+
 
 @_requires_darwin
 class TestMetalTileMaskElision(unittest.TestCase):
@@ -8211,16 +8767,6 @@ def nested_argmax(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal")
-def nested_any(x: torch.Tensor) -> torch.Tensor:
-    m_block = hl.register_block_size(x.size(0))
-    out = x.new_empty([x.size(0)], dtype=torch.bool)
-    for tile_c in hl.tile(x.size(0), block_size=m_block):
-        for tile_m in hl.tile(tile_c.begin, tile_c.end):
-            out[tile_m] = torch.any(x[tile_m, :] > 2.5, dim=-1)
-    return out
-
-
-@helion.kernel(backend="metal")
 def tile16_rowsum(x: torch.Tensor) -> torch.Tensor:
     """An explicit 16-row tile, charged 16 threads of the budget, beside a
     row sum."""
@@ -8422,6 +8968,27 @@ class TestMetalLaneFold(unittest.TestCase):
     then combines the folds across threads.
     """
 
+    def test_persistent_fold_beside_half_row_slices(self) -> None:
+        for width in (128, 256):
+            with self.subTest(width=width):
+                heads = 2048 // width
+                x = torch.randn(33, heads, width, dtype=torch.bfloat16)
+                angle = torch.randn(33, width, dtype=torch.bfloat16)
+                config = helion.Config(block_sizes=[32, heads], num_warps=4)
+                actual, _, _ = run_with_msl(
+                    folded_rms_rotary, (x.to(DEVICE), angle.to(DEVICE)), config
+                )
+
+                assert isinstance(actual, torch.Tensor)
+                row = x.float()
+                row = row * torch.rsqrt(row.square().mean(-1, keepdim=True) + 1e-6)
+                lo, hi = row.chunk(2, -1)
+                a, b = angle.float().unsqueeze(1).chunk(2, -1)
+                expected = torch.cat((lo * a - hi * b, lo * b + hi * a), -1)
+                torch.testing.assert_close(
+                    actual.cpu(), expected.to(x.dtype), atol=2e-3, rtol=1.6e-2
+                )
+
     def _run(
         self,
         kernel: helion.Kernel,
@@ -8531,13 +9098,25 @@ class TestMetalLaneFold(unittest.TestCase):
                 torch.testing.assert_close(
                     cols.sum(0), y.sum(0).float(), rtol=tol, atol=tol
                 )
+                # A compensated combine carries each partial's residual. The
+                # launch compiles the plain one only if the host's shader
+                # compiler fails the pair's pipeline; the render has the pair.
                 tile_combines = [
                     partials
                     for op, _, partials, axis, span in _group_reductions(msl)
-                    if (op, axis, span) == ("sum", 1, 16)
+                    if op in ("sum", "sum_compensated") and (axis, span) == (1, 16)
                 ]
                 self.assertEqual(len(tile_combines), lanes)
                 self.assertEqual(len(set(tile_combines)), 1)
+                rendered = render_msl(colsum_threaded, (x.cpu(),), config)
+                self.assertEqual(
+                    [
+                        op
+                        for op, _, _, axis, span in _group_reductions(rendered)
+                        if (axis, span) == (1, 16)
+                    ],
+                    ["sum_compensated"] * lanes,
+                )
 
     def test_lane_independent_carry_runs_once(self) -> None:
         config = helion.Config(block_sizes=[32, 32], num_warps=32)
@@ -8683,20 +9262,24 @@ class TestMetalLaneFold(unittest.TestCase):
     def test_chained_dots_past_the_jam(self) -> None:
         """At four warps, the threads left for d make the lane loop around
         the second op run 80 copies of its Scalar work, more than a jam
-        holds; the scalar contraction compiled these."""
+        holds; the scalar contraction compiled it.  ``dot_uniform_k``'s lane
+        loop holds no row sum before its K loop, so it moves into that loop,
+        around both ops."""
         config = helion.Config(block_sizes=[16, 16], num_threads=[4, 16], num_warps=4)
         q = torch.randn(32, 40, device=DEVICE)
         kt = torch.randn(40, 64, device=DEVICE)
         v = torch.randn(64, 40, device=DEVICE)
-        for kernel in (dot_chained_minus_rowsum, dot_uniform_k):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    exc.BackendUnsupported,
-                    "a lane loop around an MPP op would run 80 copies",
-                ),
-            ):
-                run_with_msl(kernel, (q, kt, v), config)
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported,
+            "a lane loop around an MPP op would run 80 copies",
+        ):
+            run_with_msl(dot_chained_minus_rowsum, (q, kt, v), config)
+        out, _, msl = run_with_msl(dot_uniform_k, (q, kt, v), config)
+        self.assertEqual(msl.count("matmul2d<"), 2)
+        self.assertNotIn("__lane1", msl)
+        # Every p is 0.5 * d = 20.
+        ref = (20.0 * v.cpu().double().sum(0)).expand(32, 40)
+        torch.testing.assert_close(out.cpu().double(), ref, atol=1e-4, rtol=1e-5)
 
     def test_dot_k_beside_another_reduction_dim_rejects(self) -> None:
         c = torch.randn(64, 128, device=DEVICE, dtype=torch.float16)
@@ -8741,19 +9324,14 @@ class TestMetalLaneFold(unittest.TestCase):
                 helion.Config(block_sizes=[16, 16], num_threads=[4, 16])
             )
 
-    def test_unfoldable_reduction_types_reject(self) -> None:
-        """Rejected at codegen, including on one thread, where no
-        cross-thread combine would check the type."""
+    def test_unfoldable_argmax_rejects(self) -> None:
+        """There is no lane fold carrying the value and its index."""
         with self.assertRaisesRegex(
             exc.BackendUnsupported,
             "argmax over a persistent dim walked in a lane loop",
         ):
             nested_argmax.bind((torch.randn(64, 2048, device=DEVICE),)).to_code(
                 helion.Config(block_sizes=[32, 32], num_warps=4)
-            )
-        with self.assertRaisesRegex(exc.BackendUnsupported, "reduction 'any'"):
-            nested_any.bind((torch.randn(64, 12, device=DEVICE),)).to_code(
-                helion.Config(block_sizes=[32, 32], num_threads=[32, 32])
             )
 
 
@@ -11056,6 +11634,20 @@ class TestMetalMaskedLoads(unittest.TestCase):
         self.assertIn("_helion_masked(x[(mask_0 ? indices_0 : 0)], mask_0, 0)", msl)
         torch.testing.assert_close(out, x + y, atol=0, rtol=0)
 
+    def test_keeps_the_unmasked_positions(self) -> None:
+        """A masked-off row loads row 0 at its own column: the mask bounds
+        the rows, not the columns its threads hold."""
+        x = torch.randn(100, 128, device=DEVICE)
+        out, _, msl = run_with_msl(
+            slice_row_sums, (x,), helion.Config(block_sizes=[16])
+        )
+        self.assertIn(
+            "_helion_masked(x[((mask_0 ? (indices_0 * 128) : 0) + "
+            "(0 + indices_1__lane0))], mask_0, 0)",
+            msl,
+        )
+        torch.testing.assert_close(out, x.sum(-1))
+
     def test_written_tensor_loads_conditionally(self) -> None:
         """A tensor the kernel also stores to keeps its loads under their
         mask: a masked-off lane reading element 0 would race the thread
@@ -11122,22 +11714,6 @@ def index_minus_three(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@helion.kernel(
-    backend="metal", static_shapes=True, config=helion.Config(block_sizes=[128])
-)
-def previous_row(x: torch.Tensor) -> torch.Tensor:
-    """Row t is x's row t - 1, 0 for t = 0: a load whose row goes negative,
-    masked off by a condition on ``tile.index``."""
-    t_len, n = x.shape
-    out = torch.empty_like(x)
-    for tile_n, tile_t in hl.tile([n, t_len], block_size=[None, 1]):
-        t = tile_t.begin
-        out[t, tile_n] = hl.load(
-            x, [t - 1, tile_n], extra_mask=tile_n.index * 0 + t - 1 >= 0
-        )
-    return out
-
-
 @_requires_darwin
 class TestMetalTileIndexIsSigned(unittest.TestCase):
     """``tile.index`` has the signed index dtype although Metal's loop
@@ -11157,7 +11733,9 @@ class TestMetalTileIndexIsSigned(unittest.TestCase):
                 x = torch.randn(t_len, 128, device=DEVICE)
                 expected = torch.zeros_like(x)
                 expected[1:] = x[:-1]
-                out = previous_row(x)
+                out, _, _ = run_with_msl(
+                    previous_rows, (x,), helion.Config(block_sizes=[128])
+                )
                 torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
@@ -13077,12 +13655,15 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         self, kernel: helion.Kernel, args: tuple[torch.Tensor, ...]
     ) -> tuple[helion.runtime.kernel.BoundKernel, list[helion.Config]]:
         """Bind ``kernel`` and return the heuristic's seeds, checking that the
-        registry planted exactly those at bind."""
+        registry planted exactly those at bind, ahead of the search surface's
+        own (``MetalSearchSurface.seed_configs``: a lane-walk seed for a row
+        wider than its threads)."""
         bound = kernel.bind(args)
         seeds = _heuristic_seeds(bound)
         self.assertLessEqual(len(seeds), 2)
         spec = bound.config_spec
-        self.assertEqual(spec.compiler_seed_configs, seeds)
+        surface = [s for s in spec.autotune_seed_configs() if s not in seeds]
+        self.assertEqual(spec.compiler_seed_configs, [*seeds, *surface])
         self.assertEqual(
             spec.autotuner_heuristics,
             [MetalRowReductionHeuristic.name] if seeds else [],
@@ -13492,22 +14073,21 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         # The row is short enough that the seed's 128 threads fit beside the
         # 8 the reduction dimension reserves.
         self.assertEqual(self._seeds(row_pass_inner_dim_sum, (9, 100, 8)), [])
-        # With the reservation seen as one thread, the seed fails codegen.
-        bound = row_pass_inner_dim_sum.bind((torch.empty(9, 100, 8, device=DEVICE),))
+        # With the reservation seen as one thread, the seed is planted.  At a
+        # full threadgroup its 128 row threads stay threads beside the
+        # reduction dimension's 8, on the axis the body and the launch both
+        # give the row's block, so the row sums combine there.
+        x = torch.randn(9, 100, 8, device=DEVICE)
+        bound = row_pass_inner_dim_sum.bind((x,))
         with patch.object(MetalBackend, "_reserved_reduction_threads", return_value=1):
             seeds = _heuristic_seeds(bound)
         self.assertTrue(seeds)
         for seed in seeds:
-            # At a full threadgroup the seed's 128 row threads stay threads
-            # beside the reduction dimension's 8, a layout codegen rejects.
             full = helion.Config(**{**seed.config, "num_warps": 32})
-            with (
-                self.subTest(config=seed),
-                self.assertRaisesRegex(
-                    exc.BackendUnsupported, "no layout plan fixes the thread axis"
-                ),
-            ):
-                bound.to_code(full)
+            with self.subTest(config=seed):
+                torch.testing.assert_close(
+                    bound.compile_config(full)(x), x.sum((1, 2)), rtol=1e-4, atol=1e-4
+                )
 
     def test_reduction_after_its_loop_beside_a_distinct_pass_block_gets_no_seed(
         self,
@@ -13574,6 +14154,19 @@ fast_exp2_kernel = helion.kernel(
 )
 
 
+@helion.kernel(backend="metal", configs=_DEFAULT_CONFIG)
+def log_max(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.maximum(torch.log2(x[tile]), torch.log(y[tile]))
+    return out
+
+
+fast_log_max = helion.kernel(
+    log_max.fn, backend="metal", fast_math=True, configs=_DEFAULT_CONFIG
+)
+
+
 @helion.kernel(backend="metal", fast_math=True, configs=_DEFAULT_CONFIG)
 def fast_int_true_div(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
@@ -13600,6 +14193,42 @@ def _exp_div_args(dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     y = torch.rand(300, generator=gen) + 0.5
     y[3] = float("inf")
     return x.to(dtype), y.to(dtype)
+
+
+@onlyBackends(["metal"])
+@_requires_darwin
+@unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+class TestMetalGridRowReductionHeuristic(unittest.TestCase):
+    """The seeds of multi-axis row grids run on MPS (their source checks:
+    ``test/test_metal_grid_rows.py``)."""
+
+    def test_seeded_layouts_match_torch(self) -> None:
+        # The second operand is contiguous along ys: 12 kept elements run in
+        # a 16-wide private block, 4 lanes masked.
+        zs, xs, rs = 2, 64, 1024
+        for ys in (8, 12):
+            with self.subTest(ys=ys):
+                torch.manual_seed(0)
+                x = torch.randn(zs, ys, xs, rs, device=DEVICE, dtype=torch.bfloat16)
+                y = torch.randn(
+                    zs, xs, rs, ys, device=DEVICE, dtype=torch.bfloat16
+                ).permute(0, 3, 1, 2)
+                expected = torch.softmax(x.float() + y.float(), -1).to(torch.bfloat16)
+                seeds = heuristic_seeds(
+                    MetalGridRowReductionHeuristic,
+                    grid_softmax.bind((x, y, torch.empty_like(x))),
+                )
+                self.assertEqual(len(seeds), 2)
+                for seed in seeds:
+                    out = torch.empty_like(x)
+                    kernel = helion.kernel(
+                        grid_softmax.fn,
+                        backend="metal",
+                        static_shapes=True,
+                        config=seed,
+                    )
+                    kernel(x, y, out)
+                    torch.testing.assert_close(out, expected, atol=2e-3, rtol=1.6e-2)
 
 
 @_requires_darwin
@@ -13679,6 +14308,28 @@ class TestMetalFastMath(unittest.TestCase):
                     torch.exp2(x.double()).float().double(),
                     rtol=tol,
                     atol=0,
+                )
+
+    def test_log2_takes_fast_form(self) -> None:
+        """``log2`` lowers to Metal's fast form under ``fast_math``
+        (otherwise to the precise ``log`` times 1 / log(2)); ``log`` stays
+        precise, as ``expm1`` needs; ``maximum`` stays right on finite
+        values."""
+        gen = torch.Generator().manual_seed(0)
+        x = torch.rand(300, generator=gen) * 100 + 1e-3
+        y = torch.rand(300, generator=gen) * 100 + 1e-3
+        args = (x.to(DEVICE), y.to(DEVICE))
+        expected = torch.maximum(torch.log2(x.double()), torch.log(y.double()))
+        for kernel, fast_log2, precise_logs, tol in (
+            (log_max, 0, 2, 1e-6),
+            (fast_log_max, 1, 1, 1e-5),
+        ):
+            with self.subTest(fast_math=bool(fast_log2)):
+                code = kernel.bind(args).to_code()
+                self.assertEqual(code.count("metal.fast.log2("), fast_log2)
+                self.assertEqual(code.count("metal.precise.log("), precise_logs)
+                torch.testing.assert_close(
+                    kernel(*args).cpu().double(), expected, rtol=tol, atol=tol
                 )
 
     def test_without_fast_math_keeps_precise_forms(self) -> None:
@@ -15118,7 +15769,7 @@ class TestMetalFactoredDims(unittest.TestCase):
         self._assert_rejected(
             flattening_view,
             (torch.randn(8, 4),),
-            "Metal lowers a view only where it merges a stacked dim",
+            "non-singleton thread layout",
         )
         merge = "Metal only merges the stacked dim into a block dim right before it"
         self._assert_rejected(stack_merged_past_block, (x, y), merge)
@@ -16045,15 +16696,14 @@ class TestMetalPersistentPid(unittest.TestCase):
         )
         self.assertNotIn("virtual_pid", bound.to_code(config))
 
-    def test_barrier_stays_rejected(self) -> None:
-        """``hl.barrier`` forces persistent_blocked, and Metal has no grid-wide
-        barrier to lower it to."""
+    def test_barrier_runs_flat(self) -> None:
+        """``hl.barrier`` keeps only the flat pid_type on Metal, whose launch
+        runs the phases in order (``metal/ticketed_phases.py``)."""
         x = torch.randn(100, device=DEVICE)
-        with self.assertRaisesRegex(
-            exc.BackendImplementationMissing, "codegen for API function barrier"
-        ):
-            bound = tile_after_barrier.bind((x,))
-            bound.to_code(bound.config_spec.default_config())
+        bound = tile_after_barrier.bind((x,))
+        self.assertEqual(bound.config_spec.allowed_pid_types, ("flat",))
+        config = bound.config_spec.default_config()
+        torch.testing.assert_close(bound.compile_config(config)(x), (x + 1) * 2)
 
     def test_extent_from_a_tensor_stays_rejected(self) -> None:
         """A root tile over a tensor's value takes a persistent pid_type, whose
@@ -16468,6 +17118,32 @@ class TestMetalMultiRoot(unittest.TestCase):
                 torch.testing.assert_close(c, torch.ones_like(c), rtol=0, atol=0)
                 torch.testing.assert_close(out, y + 1.0, rtol=0, atol=0)
 
+    def test_roots_with_their_own_thread_counts(self) -> None:
+        """Roots that each fit their automatic thread counts alone: three
+        products whose K tiles run on 64 threads beside each other, and two
+        fragment matmuls whose automatic K counts take a SIMD group each."""
+        x = torch.randn(2, 512, device=DEVICE)
+        ws = [torch.randn(256, 512, device=DEVICE) for _ in range(3)]
+        outs, code, _ = run_with_msl(
+            lane_rows_3,
+            (x, *ws),
+            helion.Config(block_sizes=[64, 64, 64, 1, 2, 1, 2, 1, 2], num_warps=4),
+        )
+        self.assertIn("_block_dims=(64, 2, 1)", code)
+        for out, w in zip(outs, ws, strict=True):
+            torch.testing.assert_close(out, x @ w.T, rtol=1e-4, atol=1e-4)
+        x = torch.randn(8, 512, device=DEVICE)
+        config = helion.Config(
+            block_sizes=[16, 32, 128] * 2,
+            num_threads=[1, 1, 0] * 2,
+            num_warps=8,
+            metal_matmul="fragment",
+        )
+        outs, _, msl = run_with_msl(two_matmuls, (x, ws[0], ws[1]), config)
+        self.assertIn("simdgroup_multiply_accumulate", msl)
+        for out, w in zip(outs, ws[:2], strict=True):
+            torch.testing.assert_close(out, x @ w.T, rtol=1e-4, atol=1e-4)
+
     def test_tested_alias_refused_at_the_call(self) -> None:
         """A guarded update's barriers sit under its test, which every thread
         must take alike: a flag that shares memory with the updated tensor
@@ -16547,6 +17223,211 @@ class TestMetalMultiRoot(unittest.TestCase):
         torch.testing.assert_close(s, s_src * 2.0, rtol=0, atol=0)
         torch.testing.assert_close(out, x * (s_src * 2.0)[:, None], rtol=0, atol=0)
         torch.testing.assert_close(out_y, y * 0.5, rtol=0, atol=0)
+
+
+@unittest.skipUnless(
+    sys.platform == "darwin" and torch.backends.mps.is_available(), "requires MPS"
+)
+class TestMetalFpContraction(unittest.TestCase):
+    def test_contraction_off_rounds_the_product(self) -> None:
+        # (1 + 2**-12)**2 rounds to 1 + 2**-11 in float32: an FMA would keep
+        # its 2**-24 and give 2**-24 instead of 0.
+        a = torch.full((32,), 1 + 2**-12, device=DEVICE)
+        c = torch.full((32,), -(1 + 2**-11), device=DEVICE)
+        config = helion.Config(block_sizes=[32])
+        args = (a, a, c)
+        out = mul_add_without_contraction.bind(args).compile_config(config)(*args)
+        torch.testing.assert_close(out, torch.zeros_like(a), rtol=0, atol=0)
+
+
+_PHILOX_SEED = -0x123456789ABC
+
+
+def _philox_counters(*shape: int) -> torch.Tensor:
+    # Distinct counters with high words: a lane that drew another's would differ.
+    g = torch.Generator().manual_seed(len(shape))
+    return torch.randint(-(2**62), 2**62, shape, dtype=torch.int64, generator=g)
+
+
+@_requires_darwin
+@unittest.skipUnless(torch.backends.mps.is_available(), "requires MPS")
+class TestMetalPhiloxUniform(unittest.TestCase):
+    """Native parity for Metal uniform Philox lowering: every draw matches the
+    reference bit for bit."""
+
+    def _seed(self) -> torch.Tensor:
+        return torch.tensor(_PHILOX_SEED, device=DEVICE)
+
+    def test_explicit_uniform_bits(self) -> None:
+        # Same low words with different high words; include signed extremes.
+        edges = [
+            0,
+            1,
+            2**31,
+            2**32 - 1,
+            2**32,
+            2**32 + 1,
+            -1,
+            -(2**32),
+            -(2**63),
+            2**63 - 1,
+        ]
+        cpu_offsets = torch.tensor(edges * 7, dtype=torch.int64)
+        # Use a noncontiguous input and a launch tail.
+        pairs = torch.stack((cpu_offsets, torch.zeros_like(cpu_offsets)), dim=1)
+        offsets = pairs.to(DEVICE)[:, 0]
+        seed = torch.empty((), dtype=torch.int64, device=DEVICE)
+        out = torch.empty(offsets.shape, device=DEVICE)
+        bf = torch.empty_like(out, dtype=torch.bfloat16)
+        run = explicit_uniform.bind((offsets, seed, out, bf)).compile_config(
+            helion.Config(block_sizes=[32])
+        )
+        for value in (-(2**63), -0x123456789ABC, 7, 0x123456789ABC, 2**63 - 1):
+            seed.fill_(value)
+            run(offsets, seed, out, bf)
+            expected = philox_rand_ref(value, cpu_offsets)
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                bf.cpu(), expected.to(torch.bfloat16), rtol=0, atol=0
+            )
+
+    def test_tiled_uniform_bits(self) -> None:
+        out = torch.empty((17, 37), device=DEVICE)
+        expected = philox_rand_ref(-0x123456789ABC, torch.arange(out.numel())).reshape(
+            out.shape
+        )
+        bound = tiled_uniform.bind((out,))
+        for block_sizes in ([8, 16], [4, 32]):
+            bound.compile_config(helion.Config(block_sizes=block_sizes))(out)
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    def test_int_seed_bits(self) -> None:
+        x = torch.ones(37, device=DEVICE)
+        run = int_seed_uniform.bind((x, 7)).compile_config(LANE_RUNS)
+        for seed in (7, _PHILOX_SEED, 2**40 + 5):
+            expected = philox_rand_ref(seed, torch.arange(37))
+            torch.testing.assert_close(run(x, seed).cpu(), expected, rtol=0, atol=0)
+
+    def test_repeated_block_bits(self) -> None:
+        offsets = _philox_counters(3, 8, 8)
+        args = (offsets.to(DEVICE), self._seed(), torch.empty(3, 8, 8, device=DEVICE))
+        config = helion.Config(block_sizes=[1])
+        repeated_block_uniform.bind(args).compile_config(config)(*args)
+        expected = philox_rand_ref(_PHILOX_SEED, offsets)
+        torch.testing.assert_close(args[2].cpu(), expected, rtol=0, atol=0)
+
+    def test_row_draw_bits(self) -> None:
+        offsets = _philox_counters(64)
+        args = (torch.ones(64, 256, device=DEVICE), offsets.to(DEVICE), self._seed())
+        out = row_uniform.bind(args).compile_config(ROW_LANES)(*args)
+        expected = philox_rand_ref(_PHILOX_SEED, offsets)[:, None].expand(64, 256)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    def test_literal_width_bits(self) -> None:
+        offsets = _philox_counters(16, 128)
+        args = (offsets.to(DEVICE), self._seed())
+        config = helion.Config(block_sizes=[4])
+        out = literal_width_uniform.bind(args).compile_config(config)(*args)
+        expected = philox_rand_ref(_PHILOX_SEED, offsets + 1)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    def test_matmul_epilogue_bits(self) -> None:
+        if not mpp_available(torch.device(DEVICE)):
+            self.skipTest("requires MPP")
+        g = torch.Generator().manual_seed(0)
+        # Small integers keep the product exact, so the sum is too.
+        x = torch.randint(-4, 5, (32, 64), generator=g).float()
+        y = torch.randint(-4, 5, (64, 32), generator=g).float()
+        offsets = _philox_counters(32, 32)
+        args = (x.to(DEVICE), y.to(DEVICE), offsets.to(DEVICE), self._seed())
+        config = mpp_only(matmul_uniform, args, None)
+        out = matmul_uniform.bind(args).compile_config(config)(*args)
+        expected = x @ y + philox_rand_ref(_PHILOX_SEED, offsets)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def _broadcast_pointwise(x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    src = x.view(-1)
+    dst = out.view(-1)
+    for tile in hl.tile(src.numel()):
+        dst[tile] = (src[tile].float() * 0.5 + bias[()].float()).to(x.dtype)
+    return out
+
+
+@_requires_darwin
+class TestMetalPointwiseHeuristic(unittest.TestCase):
+    def test_promoted_pointwise_wider_group_handles_tail(self) -> None:
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(5, 26_217, dtype=dtype, device=DEVICE)
+                bias = torch.randn((), dtype=dtype, device=DEVICE)
+                bound = _broadcast_pointwise.bind((x, bias))
+                self.assertIn(
+                    "metal_pointwise", bound.env.config_spec.autotuner_heuristics
+                )
+                expected = (x.cpu().float() * 0.5 + bias.cpu().float()).to(dtype)
+                torch.testing.assert_close(
+                    _broadcast_pointwise(x, bias).cpu(), expected, rtol=0, atol=0
+                )
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def batched_column_sum(x: torch.Tensor) -> torch.Tensor:
+    b, n, m = x.shape
+    out = torch.empty(b, m, dtype=torch.float32, device=x.device)
+    for batch, cols in hl.tile([b, m]):
+        acc = hl.zeros([batch, cols], dtype=torch.float32)
+        for rows in hl.tile(n):
+            acc = acc + x[batch, rows, cols].sum(1)
+        out[batch, cols] = acc
+    return out
+
+
+@_requires_darwin
+@unittest.skipUnless(torch.backends.mps.is_available(), "requires MPS")
+class TestMetalStridedReductionResults(unittest.TestCase):
+    """MPS results of column sums that each thread keeps alone."""
+
+    def test_private_column_sums_are_compensated(self) -> None:
+        # Every other row is +1e4 or -1e4, the rows between small values of
+        # full precision: adding 1e4 rounds the running sum to 1e4's ulp
+        # (2**-10), so one thread's plain sequential FP32 sum (about 128)
+        # drifts by many ulps of the result.
+        torch.manual_seed(0)
+        x = torch.rand(64, 512, 144)
+        x[:, 0::4] = 1e4
+        x[:, 2::4] = -1e4
+        seed_args = (torch.empty(64, 512, 144),)
+        (seed,) = heuristic_seeds(
+            MetalStridedReductionHeuristic, batched_column_sum.bind(seed_args)
+        )
+        kernel = helion.kernel(
+            batched_column_sum.fn, backend="metal", static_shapes=True, config=seed
+        )
+        got = kernel(x.to(DEVICE)).cpu().double()
+        ref = x.double().sum(1)
+        ulp = torch.finfo(torch.float32).eps * ref.abs().max()
+        self.assertLessEqual((got - ref).abs().max().item(), 2 * ulp.item())
+
+    def test_both_sums_of_one_lane_pass_are_compensated(self) -> None:
+        # Each column is [2**24, 1, -2**24, 0, ...]: a plain FP32 sum rounds
+        # the 1 away (0.0); both sums of the shared lane loop must keep it.
+        x = torch.zeros(64, 2048)
+        x[0], x[1], x[2] = 2.0**24, 1.0, -(2.0**24)
+        y = x.roll(5, 0)
+        args = (x, y, torch.empty(2048), torch.empty(2048))
+        (seed,) = heuristic_seeds(
+            MetalStridedReductionHeuristic, two_column_sums.bind(args)
+        )
+        kernel = helion.kernel(
+            two_column_sums.fn, backend="metal", static_shapes=True, config=seed
+        )
+        mps = [t.to(DEVICE) for t in args]
+        kernel(*mps)
+        self.assertTrue(torch.equal(mps[2].cpu(), torch.ones(2048)))
+        self.assertTrue(torch.equal(mps[3].cpu(), torch.ones(2048)))
 
 
 if __name__ == "__main__":

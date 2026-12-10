@@ -217,3 +217,51 @@ def test_sequence_vector_cache_policies_remain_eligible(
     source = bound.to_code(config)
     assert "sequence_acc" in source
     assert "if sequence_initialized" in source
+
+
+@pytest.mark.parametrize("policy", ["streaming", "first", "last", "l2_last"])
+def test_sequence_scalar_cache_policies_remain_eligible(
+    policy: Literal["streaming", "first", "last", "l2_last"],
+) -> None:
+    kernel = helion.kernel(
+        welford.fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    bound = cpu_bind(kernel, _arguments("welford", 2048, torch.float32))
+    config = helion.Config(
+        block_sizes=[4, 2048, 2048],
+        num_threads=[4, 32, 32],
+        cute_vector_widths=[1, 1, 1],
+        cute_lane_layouts=["blocked", "strided", "strided"],
+        cute_reduction_sequence="resident",
+        cute_cluster_n=1,
+    )
+    config = helion.Config.from_dict(
+        config.config | {"load_eviction_policies": [policy, "", "", ""]}
+    )
+    source = bound.to_code(config)
+    assert "sequence_acc" in source
+    assert "sequence_values" in source
+    assert "if sequence_initialized" in source
+    if policy in ("streaming", "first", "last"):
+        assert "_cute_scalar_policy_load" in source
+
+
+def test_sequence_scalar_cache_policy_float64_reload() -> None:
+    kernel = helion.kernel(
+        welford.fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    bound = cpu_bind(kernel, _arguments("welford", 2048, torch.float64))
+    config = helion.Config.from_dict(
+        {
+            "block_sizes": [4, 2048, 2048],
+            "num_threads": [4, 32, 32],
+            "cute_vector_widths": [1, 1, 1],
+            "cute_lane_layouts": ["blocked", "strided", "strided"],
+            "cute_reduction_sequence": "reload",
+            "cute_cluster_n": 1,
+            "load_eviction_policies": ["first", "", "", ""],
+        }
+    )
+    source = bound.to_code(config)
+    assert "sequence_acc" in source
+    assert "_cute_scalar_policy_load" in source

@@ -35,6 +35,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .. import runtime
+from .._compiler.backend_registry import get_backend_class
+from .._compiler.backend_registry import list_backends
 from .._compiler.compile_environment import (
     tensor_descriptor_runtime_alignment_signature,
 )
@@ -43,6 +46,7 @@ from .._compiler.output_code_utils import class_fallback_reads
 from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.output_code_utils import dependency_free_runtime_source
 from .._compiler.output_code_utils import host_functions_read
+from .._compiler.output_code_utils import imports_helion
 from .._compiler.triton.backend import TritonBackend
 from ..runtime.kernel import _dynamic_tensor_width_key
 from ..runtime.kernel import _tensor_index_class
@@ -609,22 +613,9 @@ def _referenced_globals(table: symtable.SymbolTable) -> set[str]:
     return names
 
 
-def _imports_helion(tree: ast.AST) -> bool:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name.split(".")[0] == "helion" for alias in node.names):
-                return True
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and (node.module or "").split(".")[0] == "helion"
-        ):
-            return True
-    return False
-
-
 def _key_requires_helion(source: str) -> bool:
     tree = ast.parse(source)
-    if _imports_helion(tree):
+    if imports_helion(tree):
         return True
     modules: set[str] = set()
     loaders = {"__import__"}
@@ -759,6 +750,7 @@ def generate_standalone_file(
     structural_policy: StructuralPolicy | None = None,
     user_key: Callable[..., object] | None = None,
     _key_source: tuple[str, str] | None = None,
+    _variants_only: bool = False,
     dynamic_groups: list[tuple[tuple[object, ...], list[int]]] | None = None,
     index_limit: int | None = None,
     expected_width: int | None = None,
@@ -800,6 +792,9 @@ def generate_standalone_file(
             ``("exact" | "dynamic", (plan, call_key, guard_key))``. Every key's
             plan must be listed. Do not combine explicit plans with nonempty
             ``runtime_guards``.
+
+        _variants_only: Emit only the ordered private children so the artifact
+            loader can dispatch after validating its full input contract.
 
     Returns:
         Path to the generated file.
@@ -853,12 +848,30 @@ def generate_standalone_file(
     runtime_source: str | None = None
     runtime_references: set[str] = set()
     has_helion_deps = False
-    imports_helion = False
+    needs_helion_import = False
 
+    backend_imports = [
+        native
+        for backend in list_backends()
+        if (native := get_backend_class(backend).aot_runtime_imports())
+    ]
     for i, code in enumerate(triton_codes):
         imports, body = _split_imports_and_body(code)
+        # A runtime-backed variant can retain its own device helpers. The
+        # exact launcher import identifies the backend for this variant.
+        native_variants = [
+            (launcher, helpers)
+            for launcher, helpers in backend_imports
+            if launcher in imports
+        ]
+        runtime_launchers = {launcher for launcher, _ in native_variants}
+        static_helpers = (
+            {helper for _, helpers in native_variants for helper in helpers}
+            if dispatch_keys is not None
+            else set()
+        )
         for imp in imports:
-            if "helion" in imp:
+            if "helion" in imp and imports_helion(ast.parse(imp)):
                 if imp == "import helion.language as hl":
                     # The generated module postpones annotations. Retain the
                     # usual refusal if hl is also read by executable code.
@@ -868,10 +881,13 @@ def generate_standalone_file(
                         "hl" in names for names in class_fallback_reads(source).values()
                     ):
                         continue
-                if "default_cute_launcher" in imp:
-                    # CuTe does not yet expose a dependency-free launcher. Keep
-                    # its required runtime import instead of silently emitting
-                    # a module whose wrapper references an undefined name.
+                # A compiler-selected alternate helper alias gains underscores
+                # when a source parameter already owns its preferred name.
+                if (
+                    imp in runtime_launchers
+                    or imp in static_helpers
+                    or (" as " in imp and imp.rstrip("_") in static_helpers)
+                ):
                     all_imports.add(imp)
                     has_helion_deps = True
                     continue
@@ -881,16 +897,29 @@ def generate_standalone_file(
                     )
                 if "default_launcher" in imp:
                     needs_runtime = True
-                imports_helion = imports_helion or imp == "import helion"
+                needs_helion_import = needs_helion_import or imp == "import helion"
                 continue
             all_imports.add(imp)
         references = _runtime_references(body)
+        if runtime_launchers:
+            # This variant's helpers execute against the installed runtime.
+            if missing := [
+                name for name in sorted(references) if not hasattr(runtime, name)
+            ]:
+                raise ValueError(
+                    "unsupported Helion runtime helper in standalone AOT input: "
+                    + ", ".join(missing)
+                )
+            needs_helion_import = needs_helion_import or bool(references)
+        else:
+            needs_runtime = needs_runtime or bool(references)
+        # If a hand-linked variant embeds Triton's runtime, every reference
+        # in that file must also exist in the namespace its shim installs.
         runtime_references.update(references)
-        needs_runtime = needs_runtime or bool(references)
         bodies.append(_rename_config_symbols(body, kernel_name, i))
     if n > 1:
         bodies = _separate_config_names(bodies, kernel_name)
-    if has_helion_deps and imports_helion:
+    if has_helion_deps and needs_helion_import:
         # A file that imports its launcher from Helion has the package: the
         # host code of its kernel may call it (``helion.cdiv``).
         all_imports.add("import helion")
@@ -958,7 +987,7 @@ def generate_standalone_file(
     selector_name = "_helion_aot_select"
     while kernel_name.startswith(selector_name):
         selector_name += "_"
-    if n > 1 and dispatch_keys is None:
+    if n > 1 and dispatch_keys is None and not _variants_only:
         # The selector is a separate Python module. Its imports and builtins
         # must not resolve against the publicly named kernel or its children.
         # Its text is compiled as the AOT cache compiles the heuristic it
@@ -1036,7 +1065,7 @@ def generate_standalone_file(
                 "",
             ]
         )
-    else:
+    elif not _variants_only:
         select_expr = "0" if n == 1 else f"{selector_name}(*args)"
         guard_name = "_helion_aot_width_guard"
         while kernel_name.startswith(guard_name):

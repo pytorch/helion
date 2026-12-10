@@ -22,6 +22,7 @@ from torch._inductor.codegen.wrapper import CommentLine
 from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import active_prelude
+from helion.autotuner.benchmark_prelude import is_followed_in_sequence
 from helion.inductor import kernel_sequence
 from helion.inductor import tuner
 from helion.inductor.codegen.scheduling import HelionScheduling
@@ -59,7 +60,8 @@ def timers_take_a_prelude(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class _Kernel:
     """A stand-in for a Helion kernel: its calls note the prelude they are
-    timed behind, and its compiled function is ``fn``."""
+    timed behind and whether a later kernel follows them, and its compiled
+    function is ``fn``."""
 
     def __init__(
         self,
@@ -71,13 +73,16 @@ class _Kernel:
         self.autotuner_fn = autotuner_fn
         self.ref_mode = ref_mode
         self.preludes: list[object] = []
+        self.followed: list[bool] = []
         self.name = getattr(fn, "__name__", "kernel")
+        self.settings = SimpleNamespace(autotune_prelude_regime="flush")
 
     def normalize_args(self, *args: object) -> tuple[object, ...]:
         return args
 
     def __call__(self, *args: object) -> object:
         self.preludes.append(active_prelude())
+        self.followed.append(is_followed_in_sequence())
         return self.fn(*args)  # pyrefly: ignore [not-callable]
 
     def bind(self, args: tuple[object, ...]) -> SimpleNamespace:
@@ -113,6 +118,12 @@ def test_a_first_call_is_timed_behind_the_call_before() -> None:
     module["second"](buffer, out)  # pyrefly: ignore [not-callable]
     assert torch.equal(out, torch.full([4], 6.0))
     assert first.kernel.preludes == [None]  # pyrefly: ignore [missing-attribute]
+    # The first kernel's search knows a kernel runs right behind it (its
+    # final selection prefers a release of its dependents); the last's does
+    # not, and neither does a search outside the sequence.
+    assert first.kernel.followed == [True]  # pyrefly: ignore [missing-attribute]
+    assert second.kernel.followed == [False]  # pyrefly: ignore [missing-attribute]
+    assert not is_followed_in_sequence()
     (prelude,) = second.kernel.preludes  # pyrefly: ignore [missing-attribute]
     (step,) = prelude.steps
     # The buffer the first call filled is the one the second reads.
@@ -122,6 +133,37 @@ def test_a_first_call_is_timed_behind_the_call_before() -> None:
     assert module["second"] is second.kernel  # pyrefly: ignore [missing-attribute]
     graph = module["_helion_graph_kernels"]
     assert isinstance(graph, GraphKernels) and graph.last is None
+
+
+def test_a_kernel_behind_another_searches_in_the_cycle_regime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Behind the call before, the search times its candidates in cycles of
+    # that call and the candidate; a kernel tuned alone keeps its setting,
+    # and so does one whose setting the environment names.
+    monkeypatch.delenv("HELION_AUTOTUNE_PRELUDE_REGIME", raising=False)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    module = _module()
+    first, second = module["first"], module["second"]
+    assert first.kernel.settings.autotune_prelude_regime == "flush"  # pyrefly: ignore [missing-attribute]
+    assert second.kernel.settings.autotune_prelude_regime == "cycle"  # pyrefly: ignore [missing-attribute]
+    # (an empty variable is unset, as for Settings)
+    monkeypatch.setenv("HELION_AUTOTUNE_PRELUDE_REGIME", " ")
+    assert _module()["second"].kernel.settings.autotune_prelude_regime == "cycle"  # pyrefly: ignore [missing-attribute]
+    # The user's choice of regime, whatever it names, leaves the kernel's
+    # setting alone (the stand-in's is "flush"), and so does an opt-out of
+    # timing CUDA graphs, which the cycle timer captures.
+    for name, value in (
+        ("HELION_AUTOTUNE_PRELUDE_REGIME", "cycle"),
+        ("HELION_BENCHMARK_CUDAGRAPH", "0"),
+    ):
+        monkeypatch.delenv("HELION_AUTOTUNE_PRELUDE_REGIME", raising=False)
+        monkeypatch.setenv(name, value)
+        second = _module()["second"]
+        assert second.kernel.settings.autotune_prelude_regime == "flush"  # pyrefly: ignore [missing-attribute]
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+    assert _module()["second"].kernel.settings.autotune_prelude_regime == "cycle"  # pyrefly: ignore [missing-attribute]
 
 
 def test_later_calls_skip_the_sequence() -> None:

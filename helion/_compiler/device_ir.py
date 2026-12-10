@@ -51,6 +51,7 @@ from ..autotuner.config_spec import ReductionLoopSpec
 from ..language import _tracing_ops
 from ..language._decorators import _TENSOR_METHOD_REPLACEMENTS
 from ..language._decorators import args_to_proxies
+from ..language._decorators import bind_compiler_api_call
 from ..language._decorators import get_device_func_replacement
 from ..language._decorators import is_api_func
 from ..language._tracing_ops import _new_var
@@ -59,6 +60,7 @@ from ..language.tile_proxy import _CheckForIndexCalls
 from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
 from .ast_extension import NodeVisitor
+from .ast_extension import checked_call_keyword
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
@@ -67,6 +69,7 @@ from .aten_lowering import resolve_reduction_sizes
 from .aten_lowering import restate_reduction_extents
 from .backend import DeviceIRStage
 from .compile_environment import CompileEnvironment
+from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _symint_expr
 from .compile_environment import warning
 from .container_identity import compare_container_identity
@@ -98,6 +101,7 @@ from .roll_reduction import EffectfulReductionReplay
 from .roll_reduction import ReductionRoller
 from .source_location import current_location
 from .tuple_constants import TupleConstants
+from .type_info import BlockSizeType
 from .type_info import CallableType
 from .type_info import ClassType
 from .type_info import CollectionType
@@ -175,6 +179,11 @@ def _host_tensor_stride(
     env = CompileEnvironment.current()
 
     def symbolic(value: int | torch.SymInt, axis: int) -> int | torch.SymInt:
+        known = env.known_stride(tensor, axis)
+        if known is not None:
+            # A stride that every call has stays the literal that type
+            # propagation gave it (``stride_type``).
+            return known
         stride_origin = TensorStrideOrigin(origin, axis)
         result = (
             env.input_symint(
@@ -245,6 +254,11 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
     return decomp_table
 
 
+def _slot_itself(slot: object) -> object:
+    """What the proxy slot hook of ``_make_fx`` does for a caller without a transform."""
+    return slot
+
+
 def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     """
     We monkey patch get_proxy_slot to support Tensor/SymInt/SymFloat/SymBool in the
@@ -256,7 +270,7 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
         obj: object,
         tracer: proxy_tensor.PythonKeyTracer,
         default: object = proxy_tensor.no_default,
-        transform: Callable[[object], object] = lambda x: x,
+        transform: Callable[[object], object] = _slot_itself,
     ) -> object:
         if isinstance(obj, torch.Tensor) and not isinstance(obj, Tile):
             tracker = tracer.tensor_tracker
@@ -304,7 +318,17 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
                     raise KeyError(
                         f"Tensor {obj} not found in tensor_to_origin and is not a scalar constant"
                     )
-            return transform(tracker[obj])
+            slot = tracker[obj]
+            if isinstance(slot, torch.fx.Proxy) and transform is not _slot_itself:
+                # A tensor originated above (a host tensor, a scalar constant)
+                # has the proxy itself for its slot, where the slots torch
+                # makes hold one in their ``proxy`` field. A caller's
+                # transform is written for those: the tracer takes ``.proxy``
+                # from the slot of every tensor a traced body returns, and on
+                # the proxy itself that traces an attribute access. Give the
+                # transform a slot of torch's form.
+                slot = proxy_tensor._ProxyTensor(slot, None)
+            return transform(slot)
         if isinstance(obj, proxy_tensor.py_sym_types):
             tracker = tracer.symnode_tracker
             if obj not in tracker:
@@ -1200,6 +1224,12 @@ class RolledReductionInfo(NamedTuple):
     can_be_rolled_by_caller: bool
 
 
+# Tensor methods that read the layout of the object they are called on, and
+# whose answer for a copy that the tracer makes of a strided view is another
+# than the view's.
+_LAYOUT_READS = frozenset({"stride", "is_contiguous"})
+
+
 # Why a dim older versions rolled, and no loop computes, keeps its saved slot.
 _RETIRED_LOOP_REASON = "no loop over this reduction computes it correctly"
 # Why a dim whose reductions read a range it pads keeps its slot unrolled.
@@ -1628,6 +1658,11 @@ class DeviceIR:
                 if allow_loop or reason is not None
             }
             self._record_legacy_reduction_loops(rolled, retired, num_original_graphs)
+            # The override's entries name the slots by these positions, which
+            # the legacy layout above can reorder.
+            env.config_spec.mark_override_persistent_reductions(
+                env.settings.autotune_config_overrides or {}
+            )
 
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function, self
@@ -1995,6 +2030,9 @@ class DeviceIR:
             grid_axis_block_ids=grid_axis_block_ids,
             live_tile_steps=analysis.kernel_live_tile_steps(),
             coalescing_sensitive_block_ids=tuple(sorted(coalescing_sensitive)),
+            reduction_operands=analysis.kernel_reduction_operands(),
+            has_unsized_value_or_access=analysis.kernel_has_unsized_value_or_access(),
+            load_vectors=analysis.kernel_load_vectors(),
         )
 
     def _per_reduction_memory_fields(
@@ -2685,9 +2723,22 @@ class WalkDeviceAST(NodeVisitor):
             subgraph_walker = WalkDeviceAST(self.device_ir)
             subgraph_walker.scope.update(self._static_scope())
             subgraph_walker.scope_origins.update(self.scope_origins)
-            subgraph_walker.scope.update(
-                inputs.replace_graph_args(args, copy_tensors=copy_tensor_args)
-            )
+            scope = inputs.replace_graph_args(args, copy_tensors=copy_tensor_args)
+            if copy_tensor_args:
+                # A body or an arm reads its inputs through copies.  A name
+                # that the kernel's source binds at most once is not bound
+                # again in the body: its copy holds the object that the name
+                # holds outside, on every trip and in either arm.
+                host_function = HostFunction.current()
+                named_copies = host_function.compiler_state.named_copies
+                for name, value in scope.items():
+                    if (
+                        isinstance(value, torch.Tensor)
+                        and value is not inputs.values[name]
+                        and host_function.binding_counts[name] <= 1
+                    ):
+                        named_copies[value.untyped_storage()] = value
+            subgraph_walker.scope.update(scope)
             result, outputs_holder = build_fn(subgraph_walker)
             return result
 
@@ -2907,6 +2958,79 @@ class WalkDeviceAST(NodeVisitor):
         func_type = func_node._type_info
         assert isinstance(func_type, CallableType)
         assert func_type.value in (hl.jagged_tile, hl.tile, hl.grid, builtins.range)
+        if func_type.value is hl.jagged_tile or any(
+            keyword.arg is None for keyword in call_node.keywords
+        ):
+            args, _ = self._visit_call_args(call_node)
+            kwargs, _ = self._visit_call_keywords(call_node)
+            callee = hl.grid if func_type.value is builtins.range else func_type.value
+            assert is_api_func(callee)
+            bound = bind_compiler_api_call(callee, args, kwargs)
+            if callee is hl.jagged_tile:
+                return None, bound.arguments["parent"], None
+            from ..language.loops import _check_matching
+
+            begin_or_end = bound.arguments["begin_or_end"]
+            last = bound.arguments.get("end_or_none")
+            if last is not None:
+                _check_matching(begin_or_end, last)
+            extent = begin_or_end if last is None else last
+            if callee is hl.tile:
+                assert isinstance(call_node, ExtendedAST)
+                assert isinstance(call_node._type_info, IterType)
+                axes = call_node._type_info.inner
+                axes = axes.unpack() if isinstance(axes, SequenceType) else [axes]
+                block_size = bound.arguments.get("block_size")
+                if block_size is not None:
+                    _check_matching(extent, block_size)
+                sizes = (
+                    [None] * len(axes)
+                    if block_size is None
+                    else (
+                        list(block_size)
+                        if isinstance(block_size, (list, tuple))
+                        else [block_size]
+                    )
+                )
+                sizes = Tile._tiles_to_sizes(sizes)
+                env = CompileEnvironment.current()
+                if len(sizes) != len(axes):
+                    raise exc.TypeInferenceError(
+                        "hl.tile() block_size rank changed during static unrolling"
+                    )
+                for axis, size in zip(axes, sizes, strict=True):
+                    assert isinstance(axis, TileIndexType)
+                    source = env.block_sizes[axis.block_id].block_size_source
+                    if (
+                        size is None
+                        and not isinstance(source, FixedBlockSizeSource)
+                        or isinstance(size, torch.SymInt)
+                        and env.get_block_id(size) == axis.block_id
+                        or isinstance(size, (int, torch.SymInt))
+                        and isinstance(source, FixedBlockSizeSource)
+                        and env.known_equal(source.value, size)
+                    ):
+                        continue
+                    raise exc.TypeInferenceError(
+                        "hl.tile() block_size changed during static unrolling"
+                    )
+            step = (
+                Tile._tiles_to_sizes(bound.arguments.get("step"))
+                if supports_step
+                else None
+            )
+            if step is not None:
+                _check_matching(extent, step)
+                for part in step if isinstance(step, (list, tuple)) else (step,):
+                    if isinstance(part, int) and part == 0:
+                        raise exc.InvalidAPIUsage("range() arg 3 must not be zero")
+                    if part is not None and not isinstance(part, (int, torch.SymInt)):
+                        raise exc.InvalidAPIUsage(
+                            "a nested hl.grid step must be an integer"
+                        )
+            if isinstance(step, tuple):
+                step = list(step)
+            return (None, args[0], step) if len(args) == 1 else (args[0], args[1], step)
         args = call_node.args
         assert len(args) >= 1
         if len(args) == 1:
@@ -3046,9 +3170,10 @@ class WalkDeviceAST(NodeVisitor):
                     assert isinstance(end, torch.Tensor)
                     jagged_parent = end
 
-                    # The first lifted loop input must be the jagged parent tensor.
-                    # _setup_mask uses that parent tensor to recover each lane's true end.
-                    assert inputs.flat_values[0] is jagged_parent
+                    inputs.set_jagged_parent(
+                        jagged_parent,
+                        (self.scope.get(name) for name in self._rebound(rw)),
+                    )
 
                     # Flatten so the global max becomes a single-axis reduction —
                     # Inductor only supports one reduction dim per buffer.
@@ -3431,7 +3556,20 @@ class WalkDeviceAST(NodeVisitor):
                 and info.origin.is_host()
             ):
                 return info.tree_map(lambda item: item.proxy())
-        return self.visit(node)
+        return self._named_tensor(self.visit(node))
+
+    def _named_tensor(self, value: object) -> object:
+        """The tensor that ``value`` names, else ``value``.
+
+        ``w = y`` binds ``w`` to an SSA copy of ``y`` (``_new_var``): another
+        object, with a dense layout of its own.  What Python decides from the
+        object while the kernel is traced (``w is y``, ``w.stride(0)``) is
+        asked of the tensor that the copy names, where the source binds
+        ``w`` once and ``y`` at most once (``CompilerState.named_tensor``).
+        """
+        if isinstance(value, torch.Tensor) and not isinstance(value, Tile):
+            return HostFunction.current().compiler_state.named_tensor(value)
+        return value
 
     def _host_collection_length(self, node: ast.AST) -> int | torch.SymInt | None:
         if not isinstance(node, ast.Name) or node.id in self.scope:
@@ -3600,19 +3738,24 @@ class WalkDeviceAST(NodeVisitor):
         return result
 
     def visit_Dict(self, node: ast.Dict) -> dict[object, object]:
-        keys = [self.visit(key) if key is not None else None for key in node.keys]
-        values = [self.visit(value) for value in node.values]
-        self.expression_origins[node] = _MappingOrigin(
-            dict(
-                zip(
-                    keys,
-                    (self._value_origin(value) for value in node.values),
-                    strict=True,
-                )
-            ),
-            constructed=True,
-        )
-        return dict(zip(keys, values, strict=False))
+        result: dict[object, object] = {}
+        origins: dict[object, _StaticOrigin] = {}
+        for key_expr, value_expr in zip(node.keys, node.values, strict=True):
+            if key_expr is None:
+                mapping = self.visit(value_expr)
+                if not isinstance(mapping, dict):
+                    raise exc.TypeInferenceError(
+                        "dictionary expansion requires a mapping"
+                    )
+                for key, value in mapping.items():
+                    result[key] = value
+                    origins[key] = self._index_origin(value_expr, key)
+            else:
+                key = self.visit(key_expr)
+                result[key] = self.visit(value_expr)
+                origins[key] = self._value_origin(value_expr)
+        self.expression_origins[node] = _MappingOrigin(origins, constructed=True)
+        return result
 
     def visit_Slice(self, node: ast.Slice) -> slice | torch.Tensor | torch.SymInt:
         if node.lower is None:
@@ -3640,7 +3783,16 @@ class WalkDeviceAST(NodeVisitor):
 
         if not (_is_static_slice_bound(lower) and _is_static_slice_bound(upper)):
             # pyrefly: ignore [bad-argument-type]
-            return hl.arange(lower, upper)
+            positions = hl.arange(lower, upper)
+            # The range holds a slice's positions, not an index tensor's
+            # elements: the slice's bounds go with it, for a backend that
+            # counts an index tensor's element below zero from the end.
+            mode = proxy_tensor.get_proxy_mode()
+            assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
+            slot = proxy_tensor.get_proxy_slot(positions, mode.tracer, default=None)
+            if isinstance(slot, proxy_tensor._ProxyTensor):
+                slot.proxy.node.meta["slice_range"] = (lower, upper)
+            return positions
 
         return slice(lower, upper, step)
 
@@ -3658,6 +3810,17 @@ class WalkDeviceAST(NodeVisitor):
                 and not isinstance(value, Tile)
             ):
                 value = _new_var(value)
+                host_function = HostFunction.current()
+                bindings = host_function.binding_counts
+                if (
+                    isinstance(value, torch.Tensor)
+                    and bindings[target.id] == 1
+                    and bindings[node.value.id] <= 1
+                ):
+                    # The one binding of ``target``, to a name with no
+                    # second binding: the name holds what the value holds.
+                    state = host_function.compiler_state
+                    state.named_copies[value.untyped_storage()] = value
             self._assign(target, value, self._value_origin(node.value))
             return None
         if isinstance(target, ast.Tuple):
@@ -3799,33 +3962,11 @@ class WalkDeviceAST(NodeVisitor):
         # pyrefly: ignore [bad-argument-type]
         return hl.subscript(self.visit(value), self._subscript_slice_proxy(node.slice))
 
-    def visit_Call(self, node: ast.Call) -> object:
-        assert isinstance(node, ExtendedAST)
-        # pyrefly: ignore [missing-attribute]
-        func_type_info = node.func._type_info
-        if (
-            isinstance(func_type_info, CallableType)
-            and any(func_type_info.value is builtin for builtin in (len, bool))
-            and len(node.args) == 1
-            and not node.keywords
-            and (length := self._host_collection_length(node.args[0])) is not None
-        ):
-            return length if func_type_info.value is len else length != 0
-        builtin_fragment_constructor = isinstance(func_type_info, CallableType) and any(
-            func_type_info.value is cls for cls in _BUILTIN_TUNABLE_FRAGMENTS
-        )
-        if (
-            isinstance(node._type_info, ConfigFragmentType)
-            and builtin_fragment_constructor
-        ):
-            # Type propagation already constructed and validated this metadata,
-            # including recovery of recorded global literals. Custom constructors
-            # and helpers must still evaluate each iteration's actual values.
-            return node._type_info.as_literal()
+    def _visit_call_args(
+        self, node: ast.Call
+    ) -> tuple[list[object], list[_StaticOrigin]]:
         args = []
         arg_origins = []
-        kwargs = {}
-        kwarg_origins = {}
         for arg in node.args:
             if isinstance(arg, ast.Starred):
                 start = len(args)
@@ -3838,17 +3979,121 @@ class WalkDeviceAST(NodeVisitor):
             else:
                 args.append(self.visit(arg))
                 arg_origins.append(self._value_origin(arg))
-        for kwarg in node.keywords:
-            if kwarg.arg is None:
-                mapping = self.visit(kwarg.value)
-                assert isinstance(mapping, dict)
-                kwargs.update(mapping)
-                kwarg_origins.update(
-                    (key, self._index_origin(kwarg.value, key)) for key in mapping
+        return args, arg_origins
+
+    def _visit_call_keywords(
+        self, node: ast.Call
+    ) -> tuple[dict[str, object], dict[str, _StaticOrigin]]:
+        kwargs = {}
+        origins = {}
+        for expanded, group in itertools.groupby(
+            node.keywords, lambda kw: kw.arg is None
+        ):
+            if not expanded:
+                # Python evaluates a contiguous group of named arguments before
+                # merging it with previous ** expansions.
+                named = [
+                    (kw.arg, self.visit(kw.value), self._value_origin(kw.value))
+                    for kw in group
+                ]
+                for name, value, origin in named:
+                    key = checked_call_keyword(name, kwargs)
+                    kwargs[key] = value
+                    origins[key] = origin
+                continue
+            for kw in group:
+                mapping = self.visit(kw.value)
+                if not isinstance(mapping, dict):
+                    raise exc.TypeInferenceError("keyword expansion requires a mapping")
+                for name, value in mapping.items():
+                    key = checked_call_keyword(name, kwargs)
+                    kwargs[key] = value
+                    origins[key] = self._index_origin(kw.value, key)
+        return kwargs, origins
+
+    def visit_Call(self, node: ast.Call) -> object:
+        assert isinstance(node, ExtendedAST)
+        # pyrefly: ignore [missing-attribute]
+        func_type_info = node.func._type_info
+        if (
+            isinstance(func_type_info, CallableType)
+            and any(func_type_info.value is builtin for builtin in (len, bool))
+            and len(node.args) == 1
+            and not node.keywords
+            and (length := self._host_collection_length(node.args[0])) is not None
+        ):
+            return length if func_type_info.value is len else length != 0
+        if (
+            isinstance(func_type_info, CallableType)
+            and func_type_info.value is hl.register_block_size
+            and isinstance(node._type_info, BlockSizeType)
+        ):
+            from ..language.tunable_ops import _block_registration_key
+            from ..language.tunable_ops import _registered_block_bounds
+            from ..language.tunable_ops import _same_block_registration
+
+            # Reuse the type pass's block identity only for the same domain.
+            args, _ = self._visit_call_args(node)
+            kwargs, _ = self._visit_call_keywords(node)
+            assert is_api_func(func_type_info.value)
+            bound = bind_compiler_api_call(func_type_info.value, args, kwargs)
+            minimum, maximum = (
+                bound.arguments["min_or_max"],
+                bound.arguments.get("max_or_none"),
+            )
+            if maximum is None:
+                minimum, maximum = 1, minimum
+            bounds = _registered_block_bounds(minimum, maximum)
+            key = _block_registration_key(minimum, maximum, bounds)
+            if not _same_block_registration(key, node._type_info.registration_key):
+                raise exc.TypeInferenceError(
+                    "hl.register_block_size() bounds changed during static unrolling"
                 )
-            else:
-                kwargs[kwarg.arg] = self.visit(kwarg.value)
-                kwarg_origins[kwarg.arg] = self._value_origin(kwarg.value)
+            return node._type_info.value
+        builtin_fragment_constructor = isinstance(func_type_info, CallableType) and any(
+            func_type_info.value is cls for cls in _BUILTIN_TUNABLE_FRAGMENTS
+        )
+        if (
+            isinstance(node._type_info, ConfigFragmentType)
+            and builtin_fragment_constructor
+        ):
+            # Type propagation already constructed and validated this metadata,
+            # including recovery of recorded global literals. Custom constructors
+            # and helpers must still evaluate each iteration's actual values.
+            if any(kw.arg is None for kw in node.keywords) or any(
+                isinstance(arg, ast.Starred) for arg in node.args
+            ):
+                args, _ = self._visit_call_args(node)
+                kwargs, _ = self._visit_call_keywords(node)
+
+                from ..language.tunable_ops import _concrete_fragment_metadata
+                from ..language.tunable_ops import _same_replayed_fragment
+
+                env = CompileEnvironment.current()
+
+                def normalize(value: object) -> object:
+                    return _concrete_fragment_metadata(value, env)
+
+                args, kwargs = pytree.tree_map(
+                    normalize,
+                    (args, kwargs),
+                    is_leaf=lambda value: type(value) not in (list, tuple, dict),
+                )
+                constructor = func_type_info.value
+                try:
+                    actual = constructor(*args, **kwargs)
+                except (TypeError, ValueError) as error:
+                    raise exc.TypeInferenceError(
+                        f"{constructor.__name__}(): {error}"
+                    ) from None
+                assert isinstance(actual, ConfigSpecFragment)
+                if not _same_replayed_fragment(actual, node._type_info.value, env):
+                    raise exc.TypeInferenceError(
+                        "fragment constructor arguments changed during static unrolling"
+                    )
+            return node._type_info.as_literal()
+        args, arg_origins = self._visit_call_args(node)
+        kwargs, kwarg_origins = self._visit_call_keywords(node)
 
         if isinstance(func_type_info, NestedFunctionType):
             return self._call_nested_function(
@@ -3882,22 +4127,61 @@ class WalkDeviceAST(NodeVisitor):
                 and not isinstance(func_type_info, TensorAttributeType)
                 and not is_api_func(func)
             )
-        if (
-            isinstance(func_type_info, TensorAttributeType)
-            and func_type_info.attr() == "stride"
-            and not CompileEnvironment.current().settings.static_shapes
+        if args and (
+            func is id
+            or any(func is getattr(torch.Tensor, name) for name in _LAYOUT_READS)
+            or (
+                func is getattr
+                and len(args) > 1
+                and isinstance(args[1], str)
+                and args[1] in _LAYOUT_READS
+            )
         ):
-            tensor = cast("torch.Tensor", cast("BuiltinMethodType", func).__self__)
-            origin = HostFunction.current().tensor_to_origin.get(tensor)
-            source = CompileEnvironment.current().tensor_stride_input_source(tensor)
-            if origin is not None and origin.is_host():
-                # Re-evaluate the actual receiver and dimension. The raw fake
-                # stride can be a size expression or lack a host symbol origin.
-                func = functools.partial(_host_tensor_stride, tensor, origin, source)
+            # ``id(w)``, ``torch.Tensor.stride(w, 0)`` and
+            # ``getattr(w, "stride")`` read what ``w is y`` and ``w.stride``
+            # read: the tensor that ``w`` names.
+            args[0] = self._named_tensor(args[0])
+        if not CompileEnvironment.current().settings.static_shapes:
+            # ``x.stride(0)`` and the class's method, ``torch.Tensor.stride(x,
+            # 0)``, whose receiver is its first argument.
+            tensor = None
+            stride_args = args
+            if (
+                isinstance(func_type_info, TensorAttributeType)
+                and func_type_info.attr() == "stride"
+            ):
+                tensor = cast("torch.Tensor", cast("BuiltinMethodType", func).__self__)
+            elif (
+                func is torch.Tensor.stride
+                and args
+                and isinstance(args[0], torch.Tensor)
+            ):
+                tensor, stride_args = args[0], args[1:]
+            if tensor is not None:
+                origin = HostFunction.current().tensor_to_origin.get(tensor)
+                source = CompileEnvironment.current().tensor_stride_input_source(tensor)
+                if origin is not None and origin.is_host():
+                    # Re-evaluate the actual receiver and dimension. The raw
+                    # fake stride can be a size expression or lack a host
+                    # symbol origin.
+                    func = functools.partial(
+                        _host_tensor_stride, tensor, origin, source
+                    )
+                    args = stride_args
+                    # A tensor's method in either spelling: it reads no
+                    # fragment that the call's arguments could hold.
+                    opaque_call = False
 
+        if "origin" in kwargs and is_api_func(func):
+            bind_compiler_api_call(func, args, kwargs)
         with device_assertion_context(func, args, kwargs):
-            # pyrefly: ignore [bad-argument-type]
-            result = _CheckForIndexCalls.retry_call(func, args, kwargs)
+            try:
+                # pyrefly: ignore [bad-argument-type]
+                result = _CheckForIndexCalls.retry_call(func, args, kwargs)
+            except TypeError:
+                if is_api_func(func):
+                    bind_compiler_api_call(func, args, kwargs)
+                raise
         if (
             func is tuple
             and len(args) == 1
@@ -3962,6 +4246,8 @@ class WalkDeviceAST(NodeVisitor):
             )
         ):
             return functools.partial(replacement, value)
+        if node.attr in _LAYOUT_READS:
+            value = self._named_tensor(value)
         return getattr(value, node.attr)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -4014,9 +4300,11 @@ class LiftGraphArgs:
     flat_values: list[object]
     spec: pytree.TreeSpec
     graph_indices: list[int]
+    leading_tensor: torch.Tensor | None
 
     def __init__(self, values: dict[str, object]) -> None:
         self.values = values
+        self.leading_tensor = None
         self.flat_values, self.spec = pytree.tree_flatten(values)
         # Host float expressions crossing a device branch need scalar SSA
         # inputs/outputs, even though they do not have tensor metadata.
@@ -4029,9 +4317,36 @@ class LiftGraphArgs:
     def unflatten(self) -> dict[str, object]:
         return pytree.tree_unflatten(self.flat_values, self.spec)
 
+    def set_jagged_parent(
+        self, parent: torch.Tensor, rebound: Iterable[object]
+    ) -> None:
+        # The per-lane mask reads slot zero on every iteration. If a phi
+        # can rebind the named tensor or one of its SSA copies, capture the
+        # original value in a separate outer variable for the mask.
+        state = HostFunction.current().compiler_state
+        parent_storages = state.ssa_storages(parent)
+        if any(
+            isinstance(value, torch.Tensor)
+            and not isinstance(value, Tile)
+            and not parent_storages.isdisjoint(state.ssa_storages(value))
+            for item in rebound
+            for value in pytree.tree_leaves(item)
+        ):
+            self.leading_tensor = _new_var(parent)
+            return
+        for position, index in enumerate(self.graph_indices):
+            if self.flat_values[index] is parent:
+                self.graph_indices.insert(0, self.graph_indices.pop(position))
+                return
+        self.leading_tensor = parent
+
     def replace_graph_args(
         self, args: Sequence[object], *, copy_tensors: bool = True
     ) -> dict[str, object]:
+        # The implicit header argument has a graph placeholder but no name
+        # in the Python body. Named inputs still unflatten in their own order.
+        if self.leading_tensor is not None:
+            args = args[1:]
         flat_values = [*self.flat_values]
         assert len(self.graph_indices) == len(args)
         for i, v in zip(self.graph_indices, args, strict=False):
@@ -4039,7 +4354,10 @@ class LiftGraphArgs:
         return pytree.tree_unflatten(flat_values, self.spec)
 
     def get_graph_args(self) -> list[object]:
-        return [self.flat_values[i] for i in self.graph_indices]
+        args = [self.flat_values[i] for i in self.graph_indices]
+        if self.leading_tensor is not None:
+            args.insert(0, self.leading_tensor)
+        return args
 
     def get_node_args(
         self, tracer: proxy_tensor.PythonKeyTracer
@@ -4559,14 +4877,23 @@ def fast_math_sensitive_ops(device_ir: DeviceIR, backend: Backend) -> list[str]:
     return sorted(names)
 
 
-def warn_fast_math_unused(device_ir: DeviceIR) -> None:
-    """Warn once per kernel when ``fast_math`` is off and the kernel has
-    operations the setting would speed up (``exc.FastMathUnused``)."""
+def fast_math_unused_ops(device_ir: DeviceIR) -> list[str]:
+    """The operations ``exc.FastMathUnused`` names for ``device_ir``: none when
+    ``fast_math`` is on or the backend does not warn."""
     env = CompileEnvironment.current()
     if env.settings.fast_math or not env.backend.warns_fast_math_unused:
-        return
-    ops = fast_math_sensitive_ops(device_ir, env.backend)
-    if ops:
+        return []
+    return fast_math_sensitive_ops(device_ir, env.backend)
+
+
+def warn_fast_math_unused(ops: list[str]) -> None:
+    """Warn once per kernel when ``fast_math`` is off and the kernel has
+    operations the setting would speed up (``exc.FastMathUnused``): ``ops``,
+    read from the traced graphs (``fast_math_unused_ops``), unless the backend
+    has since found that the setting changes none of the kernel's code
+    (``Backend.fast_math_reaches_code``)."""
+    backend = CompileEnvironment.current().backend
+    if ops and backend.fast_math_reaches_code():
         warning(exc.FastMathUnused(", ".join(ops)))
 
 
@@ -4609,8 +4936,10 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_RANDOM_OPS, func, device_ir)
         for graph in device_ir.graphs:
             rewrite_implicit_random_ops(graph.graph)
-        warn_fast_math_unused(device_ir)
+        fast_math_ops = fast_math_unused_ops(device_ir)
         backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
+        # After the backend's rewrites: a native plan they prove may ignore the setting.
+        warn_fast_math_unused(fast_math_ops)
         for graph in device_ir.graphs:
             prepare_graph_lowerings(graph.graph)
         backend.rewrite_device_ir(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func, device_ir)
@@ -4628,6 +4957,15 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 defer_pallas_load_masks(graph.graph)
             remove_unnecessary_masking(graph.graph)
         mask_loop_carries(device_ir.graphs)
+
+        if (
+            func.stable_alias_sources
+            and (spec := CompileEnvironment.current().config_spec).range_num_stages
+            and "range_num_stages" in spec.supported_config_keys()
+        ):
+            from .loop_dependency_checker import pin_range_num_stages_for_host_aliases
+
+            pin_range_num_stages_for_host_aliases(device_ir)
 
         warp_specialize_specs = (
             CompileEnvironment.current().config_spec.range_warp_specialize
@@ -4937,7 +5275,10 @@ def resolve_scalar_index_aliases(graph: torch.fx.Graph) -> None:
         if not isinstance(tensor, torch.Tensor) or tensor.ndim != 0:
             continue
         for user in tuple(alias.users):
-            if user.target in (hl.load, hl.store) or user.target in ATOMIC_OPS:
+            if (
+                user.target in (hl.load, hl.store, hl.prefetch)
+                or user.target in ATOMIC_OPS
+            ):
                 indices = user.args[1]
                 if isinstance(indices, (list, tuple)) and alias in indices:
                     user.update_arg(1, [source if i is alias else i for i in indices])

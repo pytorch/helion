@@ -39,6 +39,7 @@ from .tcgen05.search_plan import tcgen05_transposes_misaligned_batched_output
 from .tcgen05.search_plan import tcgen05_transposes_n_edge_b_rows
 from .tcgen05.search_plan import tcgen05_transposes_skinny_batched_product
 from .tcgen05.search_plan import tcgen05_transposes_skinny_product
+from .tcgen05.search_plan import tcgen05_transposes_wave_quantized_batched_product
 from .tcgen05.search_plan import tcgen05_transposes_wide_tf32_product
 
 if TYPE_CHECKING:
@@ -124,24 +125,39 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         if native and a is not None and b is not None and facts.batch is not None:
             a0, a1, a2 = a
             b0, b1, b2 = b
-            plan["transpose"] = tcgen05_transposes_skinny_batched_product(
-                facts.batch,
-                m,
-                n,
-                k,
-                facts.dtype,
-                a_strides=(a0, a1, a2),
-                b_strides=(b0, b1, b2),
-                num_sms=facts.sm_count,
-            ) or tcgen05_transposes_misaligned_batched_output(
-                facts.batch,
-                m,
-                n,
-                k,
-                facts.dtype,
-                a_strides=(a1, a2),
-                b_strides=(b1, b2),
-                num_sms=facts.sm_count,
+            plan["transpose"] = (
+                tcgen05_transposes_skinny_batched_product(
+                    facts.batch,
+                    m,
+                    n,
+                    k,
+                    facts.dtype,
+                    a_strides=(a0, a1, a2),
+                    b_strides=(b0, b1, b2),
+                    num_sms=facts.sm_count,
+                )
+                or tcgen05_transposes_misaligned_batched_output(
+                    facts.batch,
+                    m,
+                    n,
+                    k,
+                    facts.dtype,
+                    a_strides=(a1, a2),
+                    b_strides=(b1, b2),
+                    num_sms=facts.sm_count,
+                )
+                or tcgen05_transposes_wave_quantized_batched_product(
+                    facts.batch,
+                    m,
+                    n,
+                    k,
+                    facts.dtype,
+                    a_strides=(a0, a1, a2),
+                    b_strides=(b0, b1, b2),
+                    num_sms=facts.sm_count,
+                    a_offset=facts.a_offset or 0,
+                    b_offset=facts.b_offset or 0,
+                )
             )
         return MatmulPlan(**plan)
     if a is not None and b is not None:

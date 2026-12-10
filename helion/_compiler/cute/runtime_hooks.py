@@ -37,6 +37,7 @@ from torch._dynamo.source import TensorPropertySource
 
 from ..._utils import next_power_of_2
 from ...autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+from ...language.atomic_ops import ATOMIC_OPS
 from ...runtime.cute.structural_policy import CuteStructuralPolicy
 from ...runtime.kernel import PreparedMetadataSpecializationExtractor
 from ...runtime.kernel import evaluate_sympy_expr
@@ -47,12 +48,18 @@ from ..compile_environment import shape_env_var_hints
 from ..inductor_lowering_extra import patch_inductor_lowerings
 from . import grouped_static_tail
 from .aux_tensor import host_function_has_tcgen05_aux_kernel_pattern
+from .aux_tensor import host_function_has_tcgen05_col_reduction_sink
 from .aux_tensor import host_function_has_tcgen05_exact_shape_aux_kernel_pattern
+from .aux_tensor import host_function_has_tcgen05_non_broadcast_aux_load
 from .aux_tensor import host_function_matmul_has_non_tcgen05_operand
 from .aux_tensor import host_function_tcgen05_aux_loads_on_every_store
 from .aux_tensor import host_function_tcgen05_rowvec_aux_facts
+from .block_scaled_config import batched_projection_shape
+from .block_scaled_config import possible_row_placement
+from .block_scaled_dot import batched_dot_shape
 from .split_k_exchange import host_function_has_plain_store_body
 from .state import cute_env_state
+from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -112,7 +119,45 @@ def record_host_structural_facts(
     the aux facts), so they are recorded before ``compiler_seed_configs``
     runs; they depend only on the traced host function, not on the runtime
     arguments.
+
+    A batched block-scaled root with two routed destinations also records
+    whether its stores are proved row placements (``cute_scaled_owned_rows``)
+    and the extents the binding proves for them: config normalization
+    repairs a sampled native schedule to one the placement supports (two CTAs
+    only where the extents hold whole pairs of the tile it asks for), and
+    the seeds add the wide cooperative tile. The extents are the binding's
+    under the key of its exact input metadata, as the planner reads them:
+    the literal ones of a static-shape program, and the keyed sizes of a
+    binding with dynamic shapes.
     """
+    if possible_row_placement(config_spec):
+        # The planner and the seeds import the code generator: resolve them
+        # here.
+        from .autotune.heuristics.cute_block_scaled import CuteBlockScaledMmaHeuristic
+        from .block_scaled_mma import proved_owned_rows
+
+        env = CompileEnvironment.current()
+        config_spec.cute_scaled_owned_rows = proved_owned_rows(host_function, env)
+        # ``compiler_seed_configs`` runs right after this hook and registers,
+        # for every binding, the facts its block-scaled seeds key: the exact
+        # input metadata among them. The extents are read under the facts as
+        # they will be, or a binding with dynamic shapes would have none here
+        # and its config would be normalized without them.
+        registered = env.compiler_fact_specialization_facts
+        env.compiler_fact_specialization_facts = (
+            registered
+            | CuteBlockScaledMmaHeuristic.register_facts(env, host_function.device_ir)
+        )
+        if config_spec.cute_scaled_owned_rows:
+            # The packed NVFP4 projection, or the batched MXFP8 contraction.
+            device_ir = host_function.device_ir
+            shape = batched_projection_shape(
+                env, device_ir, allow_static=True
+            ) or batched_dot_shape(env, device_ir, allow_static=True)
+            config_spec.cute_scaled_owned_row_extents = (
+                None if shape is None else shape[1:]
+            )
+        env.compiler_fact_specialization_facts = registered
     config_spec.tcgen05.aux_kernel_detected = (
         host_function_has_tcgen05_aux_kernel_pattern(host_function)
     )
@@ -120,21 +165,39 @@ def record_host_structural_facts(
     # last-arriver check; the knob needs a body whose only side effect is
     # that store.
     config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function
+        host_function,
+        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).
     config_spec.tcgen05.split_k_flat_edge_tma = (
         CompileEnvironment.current().settings.cute_flat_edge_tma
     )
+    config_spec.tcgen05.flat_edge_tma = (
+        CompileEnvironment.current().settings.cute_flat_edge_tma
+    )
     config_spec.tcgen05.split_k_reduction = (
         CompileEnvironment.current().settings.split_k_reduction
     )
     # Codegen refuses an atomic beside the warp roles
-    # (``reject_atomics_beside_warp_roles``); the seeds read this.
-    config_spec.tcgen05.kernel_has_atomics = host_function.device_ir.has_atomic_ops()
+    # (``reject_atomics_beside_warp_roles``); the seeds read this. Relaxed
+    # ``hl.atomic_add`` row-scatter sinks run inside the epilogue warp role,
+    # so they do not count as stray atomics beside the roles.
+    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(
+        host_function.device_ir.graphs
+    )
+    config_spec.tcgen05.kernel_has_atomics = any(
+        node.op == "call_function"
+        and node.target in ATOMIC_OPS
+        and node not in owned_scatter_atomics
+        for graph in host_function.device_ir.graphs
+        for node in graph.graph.nodes
+    )
     config_spec.tcgen05.exact_shape_aux_kernel_detected = (
         host_function_has_tcgen05_exact_shape_aux_kernel_pattern(host_function)
+    )
+    config_spec.tcgen05.non_broadcast_aux_kernel_detected = (
+        host_function_has_tcgen05_non_broadcast_aux_load(host_function)
     )
     # ``pre_acc_wait`` renders only where every store chain has per-subtile
     # auxiliary loads (or the shared fanout epilogue merges the chains); the
@@ -149,6 +212,9 @@ def record_host_structural_facts(
     )
     config_spec.tcgen05.rowvec_aux_facts = host_function_tcgen05_rowvec_aux_facts(
         host_function
+    )
+    config_spec.tcgen05.has_col_reduction_sink = (
+        host_function_has_tcgen05_col_reduction_sink(host_function)
     )
 
 

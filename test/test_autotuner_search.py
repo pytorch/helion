@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import logging
 import math
@@ -47,8 +48,13 @@ from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmarking import KERNEL_TRACE_TICK_US
+from helion.autotuner.benchmarking import SEARCH_REPLAY_BATCH_US
 from helion.autotuner.benchmarking import KernelTraceUnreadable
 from helion.autotuner.benchmarking import do_bench
+from helion.autotuner.benchmarking import do_bench_generic
+from helion.autotuner.benchmarking import interleaved_bench
+from helion.autotuner.benchmarking import interleaved_bench_generic
+from helion.autotuner.benchmarking import replay_batch_tick
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
@@ -69,6 +75,7 @@ from helion.runtime.config_cache import ConfigCache
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from collections.abc import Sequence
 
     from helion.autotuner.base_search import _AutotunableKernel
@@ -591,6 +598,7 @@ class TestAutotunerSearch(AutotunerTestCase):
                 user_seed_flat_config_pairs=lambda seeds: [],
                 seed_flat_config_pairs=list,
                 default_flat=lambda: [2],
+                default_flat_config_pair=lambda log=None: ([2], configs[2]),
                 unflatten=lambda flat: configs[flat[0]],
                 canonicalize_flat=lambda flat: (flat, configs[flat[0]]),
                 random_flat=Mock(side_effect=draws),
@@ -1304,7 +1312,11 @@ class TestCandidateTimer(TestCase):
         search = PopulationBasedSearch(cast("_AutotunableKernel", kernel), ())
         provider = LocalBenchmarkProvider.__new__(LocalBenchmarkProvider)
         provider._benchmark_worker = Mock()
+        provider._subprocess_benchmark_enabled = lambda: True
         provider.config_spec = kernel.config_spec
+        # (as a provider that a search builds: ``steady_window_benchmark_available``
+        # reads them)
+        provider.settings = kernel.settings
         provider._effective_source_results = {}
         search.benchmark_provider = provider
 
@@ -1333,6 +1345,36 @@ class TestCandidateTimer(TestCase):
         search.best_perf_so_far = best_ms
         search.rebenchmark = read_again
         return [PopulationMember(lambda: None, [best_ms], (0,), helion.Config())]
+
+    @staticmethod
+    def _in_process(search: PopulationBasedSearch) -> None:
+        """Take the benchmark worker from ``search``: its provider times
+        every candidate in this process (``autotune_benchmark_subprocess``
+        off, or ``torch.distributed`` initialized)."""
+        provider = search.benchmark_provider
+        provider._benchmark_worker = None
+        provider._subprocess_benchmark_enabled = lambda: False
+        provider.mutated_arg_indices = []
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _graphs(
+        available: bool = True, captures: bool = True
+    ) -> Generator[Mock, None, None]:
+        """A device with CUDA graphs (or, without ``available``, none),
+        whose capture of a config's launch works (or, without ``captures``,
+        fails); yields the stand-in that is asked for the capture."""
+        with (
+            patch(
+                "helion.autotuner.base_search._cudagraph_unavailable_reason",
+                return_value=None if available else "CUDA is not available",
+            ),
+            patch(
+                "helion.autotuner.base_search.graph_replay_reads",
+                return_value=captures,
+            ) as capture,
+        ):
+            yield capture
 
     @pytest.mark.cpu_only
     def test_short_kernel_search_settles_on_the_trace_timer(self) -> None:
@@ -1366,16 +1408,21 @@ class TestCandidateTimer(TestCase):
         """No bound (every backend but CuTe), a best reading at or above
         it, a ratio objective, a search regime that does not flush per call,
         candidates that were not timed in the benchmark worker, a worker
-        that cannot trace, a provider without a worker,
-        ``HELION_BENCHMARK_CUDAGRAPH=1`` (``do_bench`` then times a
-        candidate's graph replay, which it never traces) and a used-up
-        autotune budget each leave the event timer and the fixed step
-        rule.  Whether the worker can trace is asked last: the first answer
+        that cannot trace, a provider whose worker is not started (one that
+        times in this process makes its own choice,
+        ``_settle_on_graph_replays``), ``HELION_BENCHMARK_CUDAGRAPH=1``
+        (``do_bench`` then times a candidate's graph replay, which it never
+        traces) and a used-up autotune budget each leave the event timer
+        and the fixed step rule.  Whether the worker can trace is asked last: the first answer
         runs a profiling session in the worker, which a search that keeps
         the events for another reason must not leave behind there.  A
         worker whose probe ran one and said no gets a new process, so the
         candidates that follow are read as the initial population was; a no
-        that needs no session keeps the worker's process."""
+        that needs no session keeps the worker's process.  Each case runs
+        with CUDA graphs available and without (``_graphs``): the search
+        whose provider started no worker asks the provider only where the
+        device has them, and what the host of the test answers may not
+        decide what the test reads."""
 
         def no_bound(search: PopulationBasedSearch) -> None:
             search.short_kernel_below_us = None
@@ -1384,6 +1431,7 @@ class TestCandidateTimer(TestCase):
             search.best_perf_so_far = 0.064
 
         def no_worker(search: PopulationBasedSearch) -> None:
+            # (the provider still times in a worker: the next job starts it)
             search.benchmark_provider._benchmark_worker = None
 
         def no_trace(search: PopulationBasedSearch) -> None:
@@ -1431,9 +1479,15 @@ class TestCandidateTimer(TestCase):
             (graph_replay, None, "ms"),
             (over_budget, None, "ms"),
         ]
-        for change, l2_flush, unit in cases:
+        # (the second axis: the device's answer about CUDA graphs, pinned so
+        # that no case reads the host's)
+        for change, l2_flush, unit, graphs in [
+            (*case, graphs) for case in cases for graphs in (True, False)
+        ]:
             with (
-                self.subTest(change=change, l2_flush=l2_flush, unit=unit),
+                self.subTest(
+                    change=change, l2_flush=l2_flush, unit=unit, graphs=graphs
+                ),
                 patch.dict(os.environ),
             ):
                 os.environ.pop("HELION_BENCHMARK_CUDAGRAPH", None)
@@ -1454,13 +1508,21 @@ class TestCandidateTimer(TestCase):
                     if unit == "ratio"
                     else contextlib.nullcontext()
                 )
-                with patch.dict(os.environ, {}, clear=False), objective:
+                with (
+                    patch.dict(os.environ, {}, clear=False),
+                    objective,
+                    self._graphs(available=graphs) as capture,
+                ):
                     os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
                     if l2_flush is not None:
                         os.environ["HELION_AUTOTUNE_L2_FLUSH"] = l2_flush
                     search._settle_candidate_timer(population)
                 self.assertFalse(search.traces_candidates)
                 self.assertFalse(provider.trace_search_candidates)
+                # ... nor does it move to graph replays, of which it
+                # captured none
+                self.assertFalse(search.replays_candidates)
+                capture.assert_not_called()
                 # the worker's trace was asked only where nothing else
                 # keeps the events
                 self.assertEqual(
@@ -1599,6 +1661,359 @@ class TestCandidateTimer(TestCase):
                 self.assertTrue(provider.trace_search_candidates)
 
     @pytest.mark.cpu_only
+    def test_in_process_short_kernel_search_settles_on_graph_replays(self) -> None:
+        """A search whose candidates are timed in this process has no
+        benchmark worker to trace in, and its CUDA-event samples hold the
+        launch's time on the host. Once its initial population's best config
+        reads below the backend's bound it reads batched CUDA graph replays
+        instead: the in-process timers take the replay arguments from then
+        on, the population holds its replay readings alone, the paths count
+        ties, and no profiling session was asked for."""
+        search = self._search()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        self._in_process(search)
+        self.assertEqual(provider.replay_timer_kwargs(do_bench), {})
+        self.assertEqual(search._replay_timer_kwargs(do_bench), {})
+        population = self._measured(search, 0.0399)
+        with self._graphs() as capture, patch.dict(os.environ):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search._settle_candidate_timer(population)
+        # asked of the best config's launch on the search's arguments
+        self.assertEqual(capture.call_count, 1)
+        self.assertIs(capture.call_args.args[0].func, population[0].fn)
+        self.assertTrue(search.replays_candidates)
+        self.assertTrue(provider.replay_search_candidates)
+        self.assertTrue(search.reads_kernel_durations)
+        self.assertFalse(search.traces_candidates)
+        self.assertFalse(provider.trace_search_candidates)
+        self.assertFalse(provider.worker_profiled)
+        said = search.log.call_args.args[0]
+        self.assertIn("batched CUDA graph replays", said)
+        self.assertIn(f"39.9 us (under {SEARCH_REPLAY_BATCH_US:g} us)", said)
+        self.assertIn("best there: 35.3 us", said)
+        # the population's one kernel holds its replay reading alone
+        self.assertEqual(len(population[0].perfs), 1)
+        self.assertAlmostEqual(search.best_perf_so_far, 0.0399 - 0.0046)
+        replays = {
+            "default_cudagraph": True,
+            "replay_batch_us": SEARCH_REPLAY_BATCH_US,
+        }
+        self.assertEqual(provider.replay_timer_kwargs(interleaved_bench), replays)
+        self.assertEqual(search._replay_timer_kwargs(interleaved_bench), replays)
+        # A window whose reading the search compares with others it holds
+        # reads a batched replay or nothing; a candidate's first reading
+        # falls back to the events or to single replays.
+        only = {**replays, "replay_batch_only": True}
+        self.assertEqual(provider.replay_timer_kwargs(do_bench), only)
+        self.assertEqual(search._replay_timer_kwargs(do_bench), only)
+        self.assertEqual(
+            provider.replay_timer_kwargs(do_bench, candidate=True), replays
+        )
+        # (a backend's own timers do not know the arguments)
+        for timer in (do_bench_generic, interleaved_bench_generic):
+            self.assertEqual(provider.replay_timer_kwargs(timer), {})
+        # a step is a tie within the steps of a replay sample, not the trace's
+        self.assertEqual(search.candidate_timer_tick(0.0353), replay_batch_tick(0.0353))
+        self.assertGreater(
+            search.candidate_timer_tick(0.0353), KERNEL_TRACE_TICK_US / 35.3
+        )
+        self.assertAlmostEqual(
+            trace_tie_tolerance(search, 0.0353), 1.5 * replay_batch_tick(0.0353)
+        )
+        # the choice is made once
+        search.best_perf_so_far = 0.2
+        with self._graphs(available=False):
+            search._settle_candidate_timer(population)
+        self.assertTrue(search.replays_candidates)
+
+    @pytest.mark.cpu_only
+    def test_a_replay_re_timing_keeps_what_it_cannot_read(self) -> None:
+        """The re-timings of a search that settled on graph replays run in
+        this process, through ``rebenchmark`` and the timers with the
+        search's replay arguments, which ask both timers for a batched
+        replay or no reading. A member the replays did not read (the
+        timers return ``inf``: a launch that cannot be captured, a batch
+        that cannot, samples the flushes left nothing of) keeps the reading
+        it has, where it used to take ``inf`` as its reading. Under a budget
+        an interleaved pass, which cannot stop between two kernels, has what
+        is left of the budget as its time."""
+        replays = {
+            "default_cudagraph": True,
+            "replay_batch_us": SEARCH_REPLAY_BATCH_US,
+        }
+        seen: list[dict[str, object]] = []
+
+        def interleaved(fns: list[Callable[[], object]], **kwargs: object) -> list:
+            seen.append(kwargs)
+            return [0.0301, math.inf, 0.0312]
+
+        steady = iter([0.0302, math.inf, 0.0313])
+
+        def steady_bench(fn: Callable[[], object], **kwargs: object) -> float:
+            seen.append(kwargs)
+            return next(steady)
+
+        def members() -> list[PopulationMember]:
+            return [
+                PopulationMember(lambda: None, [perf], (index,), helion.Config())
+                for index, perf in enumerate((0.0305, 0.0306, 0.0314))
+            ]
+
+        with (
+            patch("helion.autotuner.base_search.interleaved_bench", new=interleaved),
+            patch(
+                "helion.autotuner.benchmark_provider.interleaved_bench",
+                new=interleaved,
+            ),
+            patch("helion.autotuner.base_search.do_bench", new=steady_bench),
+            patch("helion.autotuner.benchmark_provider.do_bench", new=steady_bench),
+        ):
+            search = self._search()
+            provider = search.benchmark_provider
+            assert isinstance(provider, LocalBenchmarkProvider)
+            self._in_process(search)
+            search.log.trace_enabled = False
+            search.replays_candidates = True
+            provider.replay_search_candidates = True
+            # an interleaved pass, without a budget
+            timed = members()
+            search.rebenchmark(timed, use_isolated=False)
+            self.assertEqual(
+                [member.perfs for member in timed],
+                [[0.0305, 0.0301], [0.0306], [0.0314, 0.0312]],
+            )
+            self.assertEqual(search.best_perf_so_far, 0.0301)
+            (kwargs,) = seen
+            self.assertEqual({key: kwargs[key] for key in replays}, replays)
+            self.assertNotIn("replay_batch_only", kwargs)
+            self.assertEqual(kwargs["max_total_ms"], 200.0 * 3)
+            # under a budget of which a quarter second is left
+            seen.clear()
+            search._autotune_budget_left_seconds = lambda: 0.25
+            search.rebenchmark(members(), use_isolated=False)
+            self.assertEqual(seen[0]["max_total_ms"], 250.0)
+            search._autotune_budget_left_seconds = lambda: 5.0
+            search.rebenchmark(members(), use_isolated=False)
+            self.assertEqual(seen[1]["max_total_ms"], 200.0 * 3)
+            # one steady window per member
+            seen.clear()
+            timed = members()
+            search.rebenchmark(timed, use_isolated=False, use_interleaved=False)
+            self.assertEqual(
+                [member.perfs for member in timed],
+                [[0.0305, 0.0302], [0.0306], [0.0314, 0.0313]],
+            )
+            self.assertEqual(len(seen), 3)
+            for kwargs in seen:
+                self.assertEqual({key: kwargs[key] for key in replays}, replays)
+                # (a window reads its member from a batch or not at all:
+                # the event and single-replay readings of ``do_bench`` are
+                # on another scale)
+                self.assertIs(kwargs["replay_batch_only"], True)
+            # A search on the events passes nothing, has no cap of its own,
+            # and records what its timer returns, as before.
+            seen.clear()
+            search.replays_candidates = False
+            provider.replay_search_candidates = False
+            timed = members()
+            search.rebenchmark(timed, use_isolated=False)
+            self.assertEqual(timed[1].perfs, [0.0306, math.inf])
+            self.assertFalse(replays.keys() & seen[0].keys())
+            self.assertEqual(seen[0]["max_total_ms"], 200.0 * 3)
+
+    @pytest.mark.cpu_only
+    def test_in_process_bound_is_a_replay_batch(self) -> None:
+        """The launch's host time in an event sample of this process is tens
+        of microseconds, which a kernel above the backend's bound (64 us,
+        chosen for the worker's event clock) does not hide: an in-process
+        search moves to the replays below one batch of kernel time, and
+        keeps the events at or above it. A search timed in the worker keeps
+        the backend's bound."""
+        batch_ms = SEARCH_REPLAY_BATCH_US / 1000.0
+        for best_ms, in_process, replays in (
+            (0.090, True, True),
+            (batch_ms - 0.001, True, True),
+            (batch_ms, True, False),
+            (1.5, True, False),
+            (0.090, False, False),
+        ):
+            with (
+                self.subTest(best_ms=best_ms, in_process=in_process),
+                patch.dict(os.environ),
+            ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                if in_process:
+                    self._in_process(search)
+                population = self._measured(search, best_ms)
+                with self._graphs():
+                    search._settle_candidate_timer(population)
+                self.assertEqual(search.replays_candidates, replays)
+                self.assertFalse(search.traces_candidates)
+                if replays:
+                    self.assertIn(
+                        f"(under {SEARCH_REPLAY_BATCH_US:g} us)",
+                        search.log.call_args.args[0],
+                    )
+                else:
+                    self.assertEqual(population[0].perfs, [best_ms])
+
+    @pytest.mark.cpu_only
+    def test_in_process_search_keeps_the_event_timer(self) -> None:
+        """Graph replays are no reading the search can compare with its
+        others, and it keeps the events, on a device without CUDA graphs,
+        for a kernel with a process group (its ranks launch in lockstep),
+        under the user's re-timing function, on a backend with a timer of
+        its own, with rotating input banks, behind a prelude (which the
+        worker runs), under the L2 flush sweep (whose graph replays are
+        single ones), when the provider times in a worker that is not
+        started, when the best config's launch cannot be captured, and when
+        the replays read none of the population."""
+
+        def no_graphs(search: PopulationBasedSearch) -> None:
+            pass
+
+        def uncapturable(search: PopulationBasedSearch) -> None:
+            pass
+
+        def process_group(search: PopulationBasedSearch) -> None:
+            search.kernel.env.process_group_name = "ranks"
+
+        def users_function(search: PopulationBasedSearch) -> None:
+            search.settings.autotune_benchmark_fn = lambda fns, repeat: []
+
+        def own_steady_bench(search: PopulationBasedSearch) -> None:
+            search.config_spec.backend.get_do_bench = lambda: do_bench_generic
+
+        def own_interleaved_bench(search: PopulationBasedSearch) -> None:
+            search.config_spec.backend.get_interleaved_bench = lambda: (
+                interleaved_bench_generic
+            )
+
+        def input_banks(search: PopulationBasedSearch) -> None:
+            search._input_bank_count = 2
+
+        def prelude(search: PopulationBasedSearch) -> None:
+            search._benchmark_prelude = BenchmarkPrelude((PreludeStep(len, ((),)),), ())
+
+        def sweep(search: PopulationBasedSearch) -> None:
+            search.settings.autotune_l2_flush_sweep = True
+
+        def worker_not_started(search: PopulationBasedSearch) -> None:
+            provider = search.benchmark_provider
+            provider.settings = search.settings
+            provider._subprocess_benchmark_enabled = lambda: True
+
+        def unread(search: PopulationBasedSearch) -> None:
+            search.rebenchmark = lambda members, **kwargs: None
+
+        for change in (
+            no_graphs,
+            uncapturable,
+            process_group,
+            users_function,
+            own_steady_bench,
+            own_interleaved_bench,
+            input_banks,
+            prelude,
+            sweep,
+            worker_not_started,
+            unread,
+        ):
+            with self.subTest(change=change.__name__), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                provider = search.benchmark_provider
+                assert isinstance(provider, LocalBenchmarkProvider)
+                self._in_process(search)
+                population = self._measured(search, 0.0399)
+                change(search)
+                with self._graphs(
+                    available=change is not no_graphs,
+                    captures=change is not uncapturable,
+                ) as capture:
+                    search._settle_candidate_timer(population)
+                self.assertFalse(search.replays_candidates)
+                self.assertFalse(provider.replay_search_candidates)
+                self.assertFalse(search.reads_kernel_durations)
+                self.assertEqual(provider.replay_timer_kwargs(do_bench), {})
+                self.assertEqual(search._replay_timer_kwargs(do_bench), {})
+                # the event readings stay, and the best one with them
+                self.assertEqual(population[0].perfs, [0.0399])
+                self.assertEqual(search.best_perf_so_far, 0.0399)
+                self.assertTrue(search._candidate_timer_settled)
+                # a capture is tried only where nothing else keeps the events
+                self.assertEqual(capture.call_count, change in (uncapturable, unread))
+                if change is unread:
+                    self.assertIn(
+                        "read none of the initial configs",
+                        search.log.call_args.args[0],
+                    )
+                else:
+                    search.log.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_final_selection_reads_per_call_flushed_windows_from_the_replays(
+        self,
+    ) -> None:
+        """The in-process final selection of a search that settled on graph
+        replays times its per-call flushed windows through them, with the
+        search's batches or not at all (a finalist without a reading misses
+        the round); a window of another regime is timed as that regime
+        says, and a search on the events passes nothing."""
+        seen: list[dict[str, object]] = []
+
+        def steady_bench(fn: Callable[[], object], **kwargs: object) -> float:
+            seen.append(kwargs)
+            return 0.035
+
+        replays = {
+            "default_cudagraph": True,
+            "replay_batch_us": SEARCH_REPLAY_BATCH_US,
+            "replay_batch_only": True,
+        }
+        for settled in (True, False):
+            with (
+                self.subTest(settled=settled),
+                patch.dict(os.environ),
+                patch("helion.autotuner.base_search.do_bench", new=steady_bench),
+                patch("helion.autotuner.benchmark_provider.do_bench", new=steady_bench),
+            ):
+                for name in (
+                    "HELION_AUTOTUNE_L2_FLUSH",
+                    "HELION_AUTOTUNE_FINAL_L2_FLUSH",
+                ):
+                    os.environ.pop(name, None)
+                search = self._search()
+                provider = search.benchmark_provider
+                assert isinstance(provider, LocalBenchmarkProvider)
+                self._in_process(search)
+                provider.settings = search.settings
+                provider.private_argument_copies_affordable = lambda count: False
+                search.replays_candidates = settled
+                provider.replay_search_candidates = settled
+                member = PopulationMember(lambda: None, [0.035], (0,), helion.Config())
+                policy = SimpleNamespace(
+                    warmup_ms=3, rep_ms=4, thermal_warmup_ms=0, top_k=2
+                )
+                seen.clear()
+                with search._final_selection_measurer([member], policy) as measurer:
+                    self.assertEqual(measurer.regime_label, "call")
+                    measurer.warm(0, 5)
+                    measurer.measure(0, 3, 4)
+                    measurer.measure(0, 3, 4, l2_flush_mode="replay")
+                expected = replays if settled else {}
+                for window in seen[:2]:
+                    self.assertEqual(window["l2_flush_mode"], "call")
+                    self.assertEqual(
+                        {key: window[key] for key in replays if key in window},
+                        expected,
+                    )
+                self.assertEqual(seen[2]["l2_flush_mode"], "replay")
+                self.assertFalse(replays.keys() & seen[2].keys())
+
+    @pytest.mark.cpu_only
     def test_the_initial_population_settles_the_timer(self) -> None:
         """``benchmark_initial_population`` settles the timer on its
         population's readings, also when only the random fallback ran."""
@@ -1649,11 +2064,11 @@ class TestCandidateTimer(TestCase):
     def test_settling_on_the_trace_reads_the_initial_population_again(self) -> None:
         """The initial population is read with CUDA events, 4.6 us above the
         trace here. A search that settles on the trace reads every member
-        with a reading once more on it, also the ones a verification would
-        not re-time (beyond the threshold of the best; all of them at quick
-        effort, whose threshold is 0.9), and marks where each member's
-        trace readings start. A search that keeps the events reads nothing
-        again."""
+        with a reading within the trace's reach once more on it, also the
+        ones a verification would not re-time (beyond the threshold of the
+        best; all of them at quick effort, whose threshold is 0.9), and
+        marks where each member's trace readings start. A search that keeps
+        the events reads nothing again."""
         latency = 0.0046
 
         def rebenchmark(members: list[PopulationMember], **kwargs: object) -> None:
@@ -1670,7 +2085,7 @@ class TestCandidateTimer(TestCase):
                 members = [
                     PopulationMember(lambda: None, [perf], (index,), helion.Config())
                     for index, perf in enumerate(
-                        [best, best * 1.2, best * 4.0, math.inf]
+                        [best, best * 1.2, best * 2.0, math.inf]
                     )
                 ]
                 search.best_perf_so_far = best
@@ -1692,9 +2107,412 @@ class TestCandidateTimer(TestCase):
                     [len(member.perfs) for member in members], [1, 1, 1, 1]
                 )
                 self.assertAlmostEqual(members[0].perf, best_us / 1000.0)
-                self.assertAlmostEqual(members[2].perf, best * 4.0 - latency)
+                self.assertAlmostEqual(members[2].perf, best * 2.0 - latency)
                 self.assertEqual(rereading_spread(members * 8), 0.0)
                 self.assertAlmostEqual(search.best_perf_so_far, best_us / 1000.0)
+
+    @pytest.mark.cpu_only
+    def test_settling_reads_no_member_beyond_the_other_timers_reach(self) -> None:
+        """An event reading is the other timer's plus what the event pair
+        adds to a launch, which the bound of the reach takes as at most the
+        best event reading. Beyond one replay batch of kernel time (within
+        which every member is read, see the next test) a member the events
+        read beyond that plus the re-timing threshold times the best
+        reading is taken not to come within the threshold of the best on
+        the other timer, and reading it costs what its kernel takes: a
+        config that takes 180 ms beside a best of 800 us is not read again,
+        on the trace or by the graph replays of a search that times in its
+        own process. It keeps its event reading, its place in the
+        population and among the visited configs, and pairs that reading
+        with none it takes later; no verification reads it. The factor is
+        the search's threshold, and 1 where that is lower (quick effort:
+        0.9)."""
+        latency = 0.0046
+        best = 0.8 + latency
+        for replays, threshold, reach in (
+            (False, 1.5, 2.5 * best),
+            (True, 1.5, 2.5 * best),
+            (False, 0.9, 2.0 * best),
+            (False, 3.0, 4.0 * best),
+        ):
+            with (
+                self.subTest(replays=replays, threshold=threshold),
+                self._graphs(),
+                patch.dict(os.environ),
+            ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                timed: list[list[PopulationMember]] = []
+
+                def rebenchmark(
+                    members: list[PopulationMember],
+                    timed: list[list[PopulationMember]] = timed,
+                    **kwargs: object,
+                ) -> None:
+                    timed.append(list(members))
+                    for member in members:
+                        member.perfs.append(member.perf - latency)
+
+                search = self._search(bound=2000.0)
+                if replays:
+                    self._in_process(search)
+                search.settings.autotune_rebenchmark_threshold = threshold
+                readings = [best, reach * 0.99, reach * 1.01, 180.0]
+                self.assertGreater(reach * 0.99, SEARCH_REPLAY_BATCH_US / 1000.0)
+                members = [
+                    PopulationMember(
+                        lambda: None, [perf], (index,), helion.Config(num_warps=index)
+                    )
+                    for index, perf in enumerate(readings)
+                ]
+                visited = {member.config for member in members}
+                search.best_perf_so_far = best
+                with patch.object(search, "rebenchmark", side_effect=rebenchmark):
+                    search._settle_candidate_timer(members, visited)
+                self.assertEqual(search.replays_candidates, replays)
+                self.assertEqual(search.traces_candidates, not replays)
+                within, beyond = members[:2], members[2:]
+                self.assertEqual(timed, [within])
+                self.assertAlmostEqual(within[0].perf, 0.8)
+                self.assertAlmostEqual(within[1].perf, reach * 0.99 - latency)
+                # beyond the reach: the event reading, which no reading the
+                # member takes later is paired with
+                self.assertEqual([m.perfs for m in beyond], [[reach * 1.01], [180.0]])
+                self.assertEqual([m.timer_readings_from for m in members], [0, 0, 1, 1])
+                beyond[0].perfs.extend([0.03, 0.031])
+                self.assertEqual(rereading_spread(beyond[:1] * 8), 0.0)
+                del beyond[0].perfs[1:]
+                # they stay configs the search has timed, behind every member
+                # that was read
+                self.assertEqual(len(members), 4)
+                self.assertEqual(visited, {member.config for member in members})
+                self.assertAlmostEqual(search.best_perf_so_far, 0.8)
+                self.assertFalse(any(search.should_rebenchmark(m) for m in beyond))
+                self.assertGreater(
+                    min(m.perf for m in beyond), max(m.perf for m in within)
+                )
+                said = [call.args[0] for call in search.log.call_args_list if call.args]
+                kept = [line for line in said if "keep those readings" in line]
+                self.assertEqual(len(kept), 1)
+                self.assertIn(
+                    "2 of the 4 initial configs read "
+                    f"{readings[2] * 1000.0:.1f} us or more",
+                    kept[0],
+                )
+                self.assertIn("the best (800.0 us)", kept[0])
+
+    @pytest.mark.cpu_only
+    def test_settling_reads_every_member_within_a_replay_batch(self) -> None:
+        """The bound of the reach takes what the events add to a launch as
+        at most the best event reading. A launch that the host prepares in
+        a wrapper of the config's own adds more: here the events read the
+        best member at 24.1 us (a 3.3 us kernel behind 20.8 us of host
+        work) and the config with the shortest kernel at 62.3 us (2.4 us
+        behind 59.9 us), beyond the bound of 2.5 x 24.1 us. Within one
+        replay batch of kernel time the bound decides nothing: that config
+        is read again, on the trace or by graph replays, and is the
+        search's best, and so is a member the events read at 900 us. A
+        member they read beyond a batch, and beyond the bound, keeps its
+        event reading."""
+        batch_ms = SEARCH_REPLAY_BATCH_US / 1000.0
+        # (what the events read, what the other timer reads)
+        readings = [
+            (0.0241, 0.0033),
+            (0.0623, 0.0024),
+            (0.9, 0.85),
+            (batch_ms, batch_ms - 0.05),
+            (batch_ms * 1.01, None),
+            (180.0, None),
+        ]
+        for replays in (False, True):
+            with self.subTest(replays=replays), self._graphs(), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search()
+                if replays:
+                    self._in_process(search)
+                members = [
+                    PopulationMember(
+                        lambda: None, [events], (index,), helion.Config(num_warps=index)
+                    )
+                    for index, (events, _other) in enumerate(readings)
+                ]
+                other = {
+                    id(member): reading
+                    for member, (_events, reading) in zip(
+                        members, readings, strict=True
+                    )
+                }
+                timed: list[list[PopulationMember]] = []
+
+                def rebenchmark(
+                    members: list[PopulationMember],
+                    timed: list[list[PopulationMember]] = timed,
+                    other: dict[int, float | None] = other,
+                    **kwargs: object,
+                ) -> None:
+                    timed.append(list(members))
+                    for member in members:
+                        reading = other[id(member)]
+                        assert reading is not None
+                        member.perfs.append(reading)
+
+                search.best_perf_so_far = 0.0241
+                with patch.object(search, "rebenchmark", side_effect=rebenchmark):
+                    search._settle_candidate_timer(members)
+                self.assertEqual(search.replays_candidates, replays)
+                self.assertEqual(search.traces_candidates, not replays)
+                within, beyond = members[:4], members[4:]
+                self.assertEqual(timed, [within])
+                self.assertEqual(
+                    [m.perfs for m in within],
+                    [[0.0033], [0.0024], [0.85], [batch_ms - 0.05]],
+                )
+                self.assertEqual(search.best_perf_so_far, 0.0024)
+                self.assertEqual(
+                    [m.perfs for m in beyond], [[batch_ms * 1.01], [180.0]]
+                )
+                said = [call.args[0] for call in search.log.call_args_list if call.args]
+                kept = [line for line in said if "keep those readings" in line]
+                self.assertEqual(len(kept), 1)
+                self.assertIn(
+                    f"2 of the 6 initial configs read {batch_ms * 1010.0:.1f} us "
+                    f"or more with CUDA events, beyond a replay batch of kernel "
+                    f"time ({SEARCH_REPLAY_BATCH_US:g} us)",
+                    kept[0],
+                )
+                self.assertIn("the best (2.4 us)", kept[0])
+
+    @pytest.mark.cpu_only
+    def test_the_move_records_the_members_that_keep_event_readings(self) -> None:
+        """A member beyond the other timer's reach keeps its CUDA-event
+        readings, and the search knows that it reads by them alone
+        (``_reads_by_events_alone``) until it takes a reading on the
+        search's timer, which a failed re-timing is not: the final
+        selection's cut of the compiler seeds compares no event reading
+        with readings of that timer (``_shortlisted_pinned``). A search
+        that stays on the events records none."""
+        for timer in ("trace", "replays", "events"):
+            with self.subTest(timer=timer), self._graphs(), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search(bound=None if timer == "events" else 64.0)
+                if timer == "replays":
+                    self._in_process(search)
+                best, far = (
+                    PopulationMember(
+                        lambda: None, [events], (index,), helion.Config(num_warps=index)
+                    )
+                    for index, events in enumerate((0.0241, 180.0))
+                )
+
+                def rebenchmark(
+                    members: list[PopulationMember], **kwargs: object
+                ) -> None:
+                    for member in members:
+                        member.perfs.append(0.0033)
+
+                search.best_perf_so_far = 0.0241
+                # (the final selection's pins hold a snapshot of the member,
+                # taken when its first reading came in)
+                search._pinned_finalist_members[far.config] = dataclasses.replace(
+                    far, perfs=list(far.perfs)
+                )
+                with patch.object(search, "rebenchmark", side_effect=rebenchmark):
+                    search._settle_candidate_timer([best, far])
+                self.assertEqual(search.reads_kernel_durations, timer != "events")
+                self.assertEqual(far.perfs, [180.0])
+                self.assertFalse(search._reads_by_events_alone(best))
+                self.assertEqual(search._reads_by_events_alone(far), timer != "events")
+                snapshot = search._pinned_finalist_members[far.config]
+                self.assertIsNot(snapshot, far)
+                self.assertEqual(
+                    search._reads_by_events_alone(snapshot), timer != "events"
+                )
+                far.perfs.append(math.inf)
+                self.assertEqual(search._reads_by_events_alone(far), timer != "events")
+                far.perfs.append(170.0)
+                self.assertFalse(search._reads_by_events_alone(far))
+
+    @pytest.mark.cpu_only
+    def test_the_reach_counts_every_launch_of_a_call(self) -> None:
+        """The event timers time a call that launches several kernels
+        eagerly, with the host's gaps between its launches, which the trace
+        and the graph replays leave out: its event reading holds what the
+        events add once for every launch. Beside a best of 1000 us by
+        events, a two-launch config that runs 400 us and reads 2800 us is
+        within reach (2 x 1000 + 1.5 x 1000 us) and is read again, where a
+        one-launch config with that reading is not (1000 + 1.5 x 1000 us).
+        The kept readings are beyond the re-timing threshold of the best
+        and give no order among themselves: a one-launch config kept at
+        2550 us stands below a two-launch config that was read at 2600 us.
+        (The readings are beyond one replay batch of kernel time, within
+        which every member is read whatever it launches.)"""
+
+        def host_function(launches: int) -> Callable[[], None]:
+            def launch() -> None:
+                pass
+
+            launch._helion_cute_launches = launches  # type: ignore[attr-defined]
+            return launch
+
+        with patch.dict(os.environ):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search = self._search(bound=2000.0)
+            best, two_launches, one_launch, slow_two_launches, near_one_launch = (
+                PopulationMember(
+                    fn, [reading], (index,), helion.Config(num_warps=index)
+                )
+                for index, (fn, reading) in enumerate(
+                    (
+                        (host_function(1), 1.0),
+                        (host_function(2), 2.8),
+                        (host_function(1), 2.8),
+                        (host_function(2), 3.45),
+                        (host_function(1), 2.55),
+                    )
+                )
+            )
+            traced = {
+                id(best): 0.54,
+                id(two_launches): 0.4,
+                id(slow_two_launches): 2.6,
+            }
+            timed: list[list[PopulationMember]] = []
+
+            def rebenchmark(members: list[PopulationMember], **kwargs: object) -> None:
+                timed.append(list(members))
+                for member in members:
+                    member.perfs.append(traced[id(member)])
+
+            members = [
+                best,
+                two_launches,
+                one_launch,
+                slow_two_launches,
+                near_one_launch,
+            ]
+            search.best_perf_so_far = 1.0
+            with patch.object(search, "rebenchmark", side_effect=rebenchmark):
+                search._settle_candidate_timer(members)
+            self.assertTrue(search.traces_candidates)
+            self.assertEqual(timed, [[best, two_launches, slow_two_launches]])
+            self.assertEqual(two_launches.perfs, [0.4])
+            self.assertEqual(one_launch.perfs, [2.8])
+            self.assertEqual(search.best_perf_so_far, 0.4)
+            # kept below a member that was read, both beyond the threshold
+            self.assertEqual(near_one_launch.perfs, [2.55])
+            self.assertEqual(slow_two_launches.perfs, [2.6])
+            threshold = search.settings.get_rebenchmark_threshold()
+            self.assertGreater(near_one_launch.perf, threshold * 0.4)
+            self.assertEqual(search._settled_reach(1.0, 1.0), 2.5)
+            self.assertEqual(search._settled_reach(1.0, 1.0, 2), 3.5)
+            # within a replay batch of kernel time the bound decides nothing
+            batch_ms = SEARCH_REPLAY_BATCH_US / 1000.0
+            self.assertEqual(search._settled_reach(0.010, 0.010), batch_ms)
+            self.assertEqual(search._settled_reach(0.010, 0.010, 2), batch_ms)
+
+    @pytest.mark.cpu_only
+    def test_the_reach_follows_the_best_reading_the_other_timer_gives(self) -> None:
+        """The reach is taken from the best reading. Where the member that
+        the events read best gives no reading on the trace (twice), the
+        members behind it are still within reach of each other: the next
+        round reads the ones within reach of what the events read best
+        among them, and the population moves with those. A member beyond
+        that keeps its event reading; the one the trace could not read
+        leaves. (Readings beyond one replay batch of kernel time: within it
+        every member is read in the first round.)"""
+        with patch.dict(os.environ):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search = self._search(bound=2000.0)
+            unreadable, second, third, far = (
+                PopulationMember(
+                    lambda: None,
+                    [reading],
+                    (index,),
+                    helion.Config(num_warps=index),
+                    status="ok",
+                )
+                for index, reading in enumerate((0.76, 2.0, 3.4, 50.0), start=1)
+            )
+            jobs = self._worker_readings(
+                search,
+                {
+                    id(unreadable.fn): None,
+                    id(second.fn): 1.54,
+                    id(third.fn): 2.94,
+                    id(far.fn): 49.54,
+                },
+            )
+            search.best_perf_so_far = 0.76
+            members = [unreadable, second, third, far]
+            search._settle_candidate_timer(members)
+
+            self.assertTrue(search.traces_candidates)
+            # The first round reads the member within 2.5x 760 us, twice.
+            # The second takes the reach from 2000 us (760 + 1.5 x 2000 =
+            # 3760 us), which holds the next two; with the best at 1540 us
+            # the reach is 3070 us, and the member at 50 ms stays out.
+            self.assertEqual(
+                [[id(fn) for fn in call.args[0]] for call in jobs.call_args_list],
+                [
+                    [id(unreadable.fn)],
+                    [id(unreadable.fn)],
+                    [id(second.fn), id(third.fn)],
+                ],
+            )
+            self.assertEqual(members, [second, third, far])
+            self.assertEqual(second.perfs, [1.54])
+            self.assertEqual(third.perfs, [2.94])
+            self.assertEqual(far.perfs, [50.0])
+            self.assertEqual(search.best_perf_so_far, 1.54)
+
+    @pytest.mark.cpu_only
+    def test_a_later_round_is_not_started_past_the_budget(self) -> None:
+        """A round that the first one's readings call for is timing work
+        the budget covers. Here the trace reads the best member above its
+        event reading, which brings a second member within reach; with the
+        budget used up that member is not read, and the move is undone, as
+        for any member within reach that the trace has not read: the
+        search stays on the events with the readings it had. (Readings
+        beyond one replay batch of kernel time, within which the first
+        round reads every member.)"""
+        for exceeded in (False, True):
+            with self.subTest(exceeded=exceeded), patch.dict(os.environ):
+                os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+                search = self._search(bound=2000.0)
+                first, second = (
+                    PopulationMember(
+                        lambda: None,
+                        [reading],
+                        (index,),
+                        helion.Config(num_warps=index),
+                        status="ok",
+                    )
+                    for index, reading in enumerate((0.76, 2.0), start=1)
+                )
+                jobs = self._worker_readings(
+                    search, {id(first.fn): 0.90, id(second.fn): 1.54}
+                )
+                search.best_perf_so_far = 0.76
+                members = [first, second]
+                # (asked once before the move, then before a later round)
+                answers = iter([False])
+                with patch.object(
+                    search,
+                    "_autotune_budget_exceeded",
+                    side_effect=functools.partial(next, answers, exceeded),
+                ):
+                    search._settle_candidate_timer(members)
+                self.assertEqual(search.traces_candidates, not exceeded)
+                if exceeded:
+                    self.assertEqual(jobs.call_count, 1)
+                    self.assertEqual(first.perfs, [0.76])
+                    self.assertEqual(second.perfs, [2.0])
+                    self.assertEqual(search.best_perf_so_far, 0.76)
+                else:
+                    # 760 + 1.5 x 900 = 2110 us holds the member at 2000 us
+                    self.assertEqual(jobs.call_count, 2)
+                    self.assertEqual(first.perfs, [0.90])
+                    self.assertEqual(second.perfs, [1.54])
+                    self.assertEqual(search.best_perf_so_far, 0.90)
 
     @pytest.mark.cpu_only
     def test_settling_on_the_trace_moves_every_event_reading_or_drops_it(

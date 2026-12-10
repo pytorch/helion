@@ -26,6 +26,13 @@ from helion._compiler.cute.duplicate_reduction_carries import (
 from helion._compiler.cute.hoist_warp_reduce import validate_cluster_reduce_placement
 from helion._compiler.tile_strategy import NDTileStrategy
 from helion._testing import cpu_render_target
+from helion._testing.cute_cluster_pair_kernels import softmax_shifted_by_max_of_negated
+from helion._testing.cute_cluster_pair_kernels import (
+    softmax_with_scalar_from_write_sweep,
+)
+from helion._testing.cute_cluster_pair_kernels import (
+    softmax_with_scale_rebound_between_sweeps,
+)
 from helion.language._decorators import is_api_func
 from helion.language.tile_ops import tile_begin
 
@@ -597,9 +604,12 @@ _NATURAL_ONLINE_PAIR = _EXACT_ONLINE_PAIR.replace(
 )
 
 
-def _fuse_exact(source: str) -> str:
+def _fuse_exact(source: str, rename_groups: dict[str, str] | None = None) -> str:
     body = fuse_cluster_online_pair(
-        ast.parse(source).body, {"N": 4096, "BLOCK": 4096}, fast_math=False
+        ast.parse(source).body,
+        {"N": 4096, "BLOCK": 4096},
+        rename_groups=rename_groups,
+        fast_math=False,
     )
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
 
@@ -705,6 +715,195 @@ def test_exact_pair_declines_frame_dependent_uses(old: str, new: str) -> None:
     code = _fuse_exact(_EXACT_ONLINE_PAIR.replace(old, new, 1))
     assert "_cute_grouped_reduce_cluster_online_pair(" not in code
     assert code.count("_cute_grouped_reduce_cluster(") == 2
+
+
+# The same row over ``x * c`` with a row scalar ``c`` bound ahead of the sweeps.
+_SCALED_ONLINE_PAIR = _EXACT_ONLINE_PAIR.replace(
+    "cutlass.Float32(x[lane * 8 + vec])", "cutlass.Float32(x[lane * 8 + vec] * c)"
+).replace(
+    "mi = cutlass.Float32(float('-inf'))\n",
+    "c = cutlass.Float32(2.0)\nmi = cutlass.Float32(float('-inf'))\n",
+    1,
+)
+# Places for a statement, as the text it follows (with the indentation there).
+_AHEAD_OF_SWEEP_A = ("c = cutlass.Float32(2.0)\n", "")
+_IN_SWEEP_A_BEHIND_THE_FOLD = (
+    "            acc_max = cute.arch.fmax(acc_max, cutlass.Float32(x[lane * 8 + vec] * c), nan=True)\n",
+    "        ",
+)
+_BETWEEN_SWEEPS_A_AND_B = ("di = cutlass.Float32(0.0)\n", "")
+_IN_SWEEP_B_AHEAD_OF_ITS_REDUCE = ("    acc = cutlass.Float32(0)\n", "    ")
+_IN_SWEEP_B_BEHIND_ITS_REDUCE = ("    di = di + sum_1\n", "    ")
+# ``c_1`` and ``c`` are one variable once ``ast_rename`` ran, as the names of
+# a value that a loop carries or a branch joins are.
+_ONE_VARIABLE = {"c_1": "c"}
+
+
+@pytest.mark.parametrize(
+    "place,statement,rename_groups,paired",
+    [
+        # Sweep B's ``x * c`` is the element sweep A max-reduced only while
+        # nothing binds ``c`` from A's reads to B's: in sweep A, between the
+        # sweeps, in sweep B ahead of its reduce.
+        (_BETWEEN_SWEEPS_A_AND_B, "c_1 = c * -1.0", _ONE_VARIABLE, False),
+        (_BETWEEN_SWEEPS_A_AND_B, "if flag:\n    c_1 = c * -1.0", _ONE_VARIABLE, False),
+        (
+            _BETWEEN_SWEEPS_A_AND_B,
+            "for step in range(3):\n    c_1 = c * -1.0",
+            _ONE_VARIABLE,
+            False,
+        ),
+        (
+            _BETWEEN_SWEEPS_A_AND_B,
+            "while flag:\n    c_1 = c * -1.0",
+            _ONE_VARIABLE,
+            False,
+        ),
+        (_IN_SWEEP_A_BEHIND_THE_FOLD, "c_1 = c * -1.0", _ONE_VARIABLE, False),
+        (_IN_SWEEP_B_AHEAD_OF_ITS_REDUCE, "c_1 = c * -1.0", _ONE_VARIABLE, False),
+        # The name itself bound again, with no rename group.
+        (_BETWEEN_SWEEPS_A_AND_B, "c = c * -1.0", None, False),
+        # Both sweeps run once, so a binding behind sweep B's reduce follows
+        # every read of sweep B; one ahead of sweep A precedes them all.
+        (_IN_SWEEP_B_BEHIND_ITS_REDUCE, "c_1 = c * -1.0", _ONE_VARIABLE, True),
+        (_AHEAD_OF_SWEEP_A, "c_1 = c * -1.0", _ONE_VARIABLE, True),
+        # Another variable.
+        (_BETWEEN_SWEEPS_A_AND_B, "c_1 = c * -1.0", {"c_1": "d"}, True),
+    ],
+)
+def test_exact_pair_needs_the_element_names_unbound_between_the_reads(
+    place: tuple[str, str],
+    statement: str,
+    rename_groups: dict[str, str] | None,
+    paired: bool,
+) -> None:
+    after, indent = place
+    assert _SCALED_ONLINE_PAIR.count(after) == 1
+    lines = "".join(f"{indent}{line}\n" for line in statement.splitlines())
+    code = _fuse_exact(_SCALED_ONLINE_PAIR.replace(after, after + lines), rename_groups)
+    assert ("_cute_grouped_reduce_cluster_online_pair(" in code) == paired
+    assert code.count("_cute_grouped_reduce_cluster(") == (0 if paired else 2)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        # Sweep B's element bound again ahead of its read, under another name
+        # of the variable.
+        (
+            "            v_5 = v_4 - mi_copy_1\n",
+            (
+                "            v_4_1 = cutlass.Float32(y[lane * 8 + vec])\n"
+                "            v_5 = v_4 - mi_copy_1\n"
+            ),
+        ),
+        # Sweep A's index base bound again inside the loop that reads it,
+        # which runs again without running the definition.
+        (
+            (
+                "    for lane in range(8):\n"
+                "        for vec in cutlass.range_constexpr(8):\n"
+                "            acc_max = cute.arch.fmax(acc_max, cutlass.Float32(x[lane * 8 + vec]), nan=True)\n"
+            ),
+            (
+                "    for lane in range(8):\n"
+                "        base = lane * 8\n"
+                "        for vec in cutlass.range_constexpr(8):\n"
+                "            acc_max = cute.arch.fmax(acc_max, cutlass.Float32(x[base + vec]), nan=True)\n"
+                "            base_1 = base + 1\n"
+            ),
+        ),
+        # A value the element is computed from, bound again behind it.
+        (
+            "            v_4 = cutlass.Float32(x[lane * 8 + vec])\n",
+            (
+                "            w = x[lane * 8 + vec]\n"
+                "            v_4 = cutlass.Float32(w)\n"
+                "            w_1 = y[lane * 8 + vec]\n"
+            ),
+        ),
+    ],
+)
+def test_exact_pair_substitutes_only_definitions_that_still_hold(
+    old: str, new: str
+) -> None:
+    assert _EXACT_ONLINE_PAIR.count(old) == 1
+    source = _EXACT_ONLINE_PAIR.replace(old, new)
+    groups = {"v_4_1": "v_4", "w_1": "w", "base_1": "base"}
+    assert "_cute_grouped_reduce_cluster_online_pair(" not in _fuse_exact(
+        source, groups
+    )
+    # With the second names being other variables the definitions hold.
+    assert "_cute_grouped_reduce_cluster_online_pair(" in _fuse_exact(source)
+
+
+def test_exact_pair_declines_a_sum_started_ahead_of_the_sweeps() -> None:
+    """A start the packed fold would rescale, where the statements between
+    the sweeps and the sum sweep do not show it."""
+    source = _EXACT_ONLINE_PAIR.replace("    acc = cutlass.Float32(0)\n", "").replace(
+        "mi = cutlass.Float32(float('-inf'))\n",
+        "acc = cutlass.Float32(5.0)\nmi = cutlass.Float32(float('-inf'))\n",
+        1,
+    )
+    assert source.count("acc = cutlass.Float32(") == 1
+    code = _fuse_exact(source)
+    assert "_cute_grouped_reduce_cluster_online_pair(" not in code
+    assert code.count("_cute_grouped_reduce_cluster(") == 2
+
+
+def _render_cluster(kernel: helion.Kernel, *args: object) -> str:
+    return kernel._bind_isolated(args).to_code(
+        helion.Config(
+            block_sizes=[1, 32768],
+            num_threads=[0, 256],
+            cute_vector_widths=[1, 8],
+            cute_lane_layouts=["blocked", "strided"],
+            cute_cluster_n=2,
+        )
+    )
+
+
+def test_scale_rebound_between_the_sweeps_keeps_two_exchanges() -> None:
+    """A branch between the max sweep and the sum sweep negates the row
+    scalar of ``x * c``: the sum's terms are not the values the max reduced,
+    so a CTA's own maximum does not bound them."""
+    code = _render_cluster(
+        softmax_with_scale_rebound_between_sweeps,
+        torch.empty(4, 32768, dtype=torch.bfloat16),
+        1,
+    )
+    assert "_cute_grouped_reduce_cluster_online_pair(" not in code
+    assert code.count("_cute_grouped_reduce_cluster(") == 2
+
+
+def test_cached_pair_needs_the_frame_to_bound_the_sum() -> None:
+    """Under fast_math ``sum(exp(x - max(-x)))`` keeps two exchanges: a CTA's
+    own maximum of ``-x`` does not bound ``x``.  (The plain softmax of the
+    same shape keeps the cached pair: the next test.)"""
+    x = torch.empty(4, 32768, dtype=torch.bfloat16)
+    code = _render_cluster(softmax_shifted_by_max_of_negated, x)
+    assert "_cute_grouped_reduce_cluster_online_pair(" not in code
+    assert code.count("_cute_grouped_reduce_cluster(") == 2
+
+
+def test_cached_pair_keeps_a_row_scalar_the_write_sweep_binds() -> None:
+    """The write sweep's loop binds ``twice`` under a name of its own; the
+    store behind the loop reads the variable.  The cached pair's cleanup of
+    the write sweep keeps that binding."""
+    code = _render_cluster(
+        softmax_with_scalar_from_write_sweep,
+        torch.empty(4, 32768, dtype=torch.bfloat16),
+    )
+    assert code.count("_cute_grouped_reduce_cluster_online_pair(") == 1
+    assert "_pair_exp_cache_0" in code
+    kernel = code[code.index("@cute.kernel") :]
+    bindings = [
+        line.strip()
+        for line in kernel.splitlines()
+        if line.strip().startswith("twice = ")
+    ]
+    assert len(bindings) == 2 and bindings[0] == "twice = cutlass.Float32(0.0)"
+    assert bindings[1].startswith("twice = di * ")
 
 
 @cache

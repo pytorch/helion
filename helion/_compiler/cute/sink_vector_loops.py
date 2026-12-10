@@ -96,6 +96,7 @@ from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import ast_rename
 from ..compile_environment import CompileEnvironment
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import expand_lane
 from ._ast_pass_utils import exposed_reads
 from ._ast_pass_utils import loop_extent
@@ -106,6 +107,8 @@ from ._ast_pass_utils import statement_lists
 from .cache_policy_loads import hint_wide_packets
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
+from .emitters.lane_packets import _cute_is_byte_packed
+from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import _cute_unroll_vec_load_expr
 from .emitters.lane_packets import masked_packet_load_expr
 from .lane_invariant_division import uniform_load_predicates
@@ -1137,6 +1140,8 @@ class _Sinker:
                 return _CONFLICT
             if _is_dtype_ctor(func):
                 return func
+            if func in COMPARISON_CALLS:
+                return "cutlass.Boolean"
             if func.startswith(_DTYPE_PRESERVING_CALLS) and node.args:
                 return self._expr_dtype(node.args[0], definitions, cache, visiting)
             if func in ("max", "min"):
@@ -1780,6 +1785,13 @@ class _Sinker:
             # The address or guard differs per lane, or needs a value this
             # segment defines inside its V-loop (before or after the load).
             raise _Unsupported
+        byte_packet = _cute_is_byte_packed(load_fact.dtype)
+        if byte_packet and mask is not None:
+            # A bool packet loads as one packed integer, which has no
+            # predicated form here: a masked bool load keeps its per-lane
+            # load, and the segment's other loads still sink (refusing the
+            # segment kept the bf16 input of an r tail scalar as well).
+            return call
         pointer_text = ast.unparse(vector_pointer)
         guard = ast.unparse(mask) if mask is not None else ""
         key = f"{pointer_text}|{guard}"
@@ -1813,6 +1825,21 @@ class _Sinker:
             pre.append(load_stmt)
             vector_cache[key] = vector_var
             self.vector_loads_emitted += 1
+        if byte_packet:
+            # A bool lane: its byte of the packed integer (of the 32-bit word
+            # of a 16-byte packet, cute_is_byte_word_packet), which the scalar
+            # load's comparison against zero then reads, as in
+            #     _vsink_vec = cute.arch.load(ptr, cutlass.Uint64)
+            #     tmp0 = cutlass.Uint8((_vsink_vec >> (8 * (vec_lane))) & 0xFF) != cutlass.Uint8(0)
+            # where every lane loaded its byte on its own.
+            return cast(
+                "ast.expr",
+                expr_from_string(
+                    _cute_unroll_vec_extract(
+                        vector_var, self.vec_var, load_fact.dtype, load_fact.vec_width
+                    )
+                ),
+            )
         carrier = _CUTE_VECTOR_UNROLL_CARRIER[load_fact.dtype]
         element = _CUTE_VECTOR_UNROLL_DTYPES[load_fact.dtype]
         return cast(
@@ -2661,6 +2688,11 @@ def vloop_sink_off_config(config: Config) -> Config:
     unroll of the grid lane loops (``unroll_lane_loads.py``), which
     ``LaneUnrollNotApplied`` switches off in turn where no lane loop takes
     it, so a knob-on config that sinks nothing generates the code of the
-    knob-off config with the same unroll.
+    knob-off config with the same unroll.  ``cute_accumulate_stores`` goes
+    with it: the knob asks for the sink (``sinks_vector_packets``), and on
+    the scalar lanes a failed sink leaves, its stores between one lane's
+    loads and the next one's would keep one load in flight per lane.
     """
-    return Config.from_dict({**config.config, "cute_vloop_sink": False})
+    return Config.from_dict(
+        {**config.config, "cute_vloop_sink": False, "cute_accumulate_stores": False}
+    )

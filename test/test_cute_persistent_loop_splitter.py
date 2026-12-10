@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+from types import MethodType
 from types import SimpleNamespace
 from typing import Any
 import unittest
@@ -16,13 +17,24 @@ import helion
 from helion import exc
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute.device_state import CuteDeviceFunctionState
+from helion._compiler.cute.loop_nesting import k_loop_branches
+from helion._compiler.cute.loop_nesting import k_loop_in_a_loop
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY,
 )
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_SCHED_CONSUMER_WAIT_MODE_WARP_LEADER,
 )
+from helion._compiler.device_function import DeviceFunction
+from helion._compiler.device_ir import ElseGraphInfo
+from helion._compiler.device_ir import ForLoopGraphInfo
+from helion._compiler.device_ir import GraphInfo
+from helion._compiler.device_ir import IfGraphInfo
+from helion._compiler.device_ir import RootGraphInfo
+from helion._compiler.device_ir import WhileConditionGraphInfo
+from helion._compiler.device_ir import WhileLoopGraphInfo
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion.language import _tracing_ops
 
 pytestmark = pytest.mark.cpu_only
 
@@ -561,8 +573,10 @@ mailbox[cutlass.Int32(3), producer_state.index] = first
             store_warp_id=7,
             c_input_warp_id=7,
             is_two_cta=two_cta,
-            # (no K split over the cluster: ``tcgen05_cluster_split_k``)
+            # (no K split over the cluster: ``tcgen05_cluster_split_k``,
+            # nor into persistent units: ``tcgen05_split_k``)
             cluster_split_k=1,
+            persistent_split_k=1,
             sched_stage_count=2 if staged else 1,
             grouped=None,
             row_union=None,
@@ -1489,6 +1503,141 @@ mailbox[cutlass.Int32(3), producer_state.index] = first
         body = [outer_if]
         with self.assertRaises(AssertionError):
             splitter._collect_tcgen05_role_blocks(df, body)
+
+    def _graphs_of_a_k_loop(
+        self, caller: str
+    ) -> tuple[list[GraphInfo], torch.fx.Graph]:
+        """The graphs of a tile loop whose K loop is a statement of
+        ``caller``: of the tile loop's own body (``root``), of a ``for`` of
+        it, of the body or the condition of a ``while`` of it, of a side of
+        a branch of it that the device decides (``branch``, ``else branch``)
+        or that the config folds (``folded branch``), or of a folded branch
+        inside a ``for``; ``rolled copy beside the for`` appends, behind the
+        tile loop's body, a graph that calls the K loop too and that no node
+        runs, as reduction rolling appends its copies. Returns the graphs
+        and the K loop's body."""
+        k_loop = torch.fx.Graph()
+        root = torch.fx.Graph()
+        graphs: list[GraphInfo] = [
+            ForLoopGraphInfo(graph_id=0, graph=k_loop, node_args=[], block_ids=[2])
+        ]
+        holder = root
+        if caller.endswith("for"):
+            holder = torch.fx.Graph()
+            graphs.append(
+                ForLoopGraphInfo(graph_id=1, graph=holder, node_args=[], block_ids=[3])
+            )
+            root.call_function(_tracing_ops._for_loop, (1, [0], [2], []))
+        elif caller.startswith("while"):
+            condition = torch.fx.Graph()
+            body = torch.fx.Graph()
+            graphs.extend(
+                (
+                    WhileConditionGraphInfo(graph_id=1, graph=condition, node_args=[]),
+                    WhileLoopGraphInfo(
+                        graph_id=2, graph=body, node_args=[], cond_graph_id=1
+                    ),
+                )
+            )
+            root.call_function(_tracing_ops._while_loop, (1, 2, []))
+            holder = condition if caller == "while condition" else body
+        if "branch" in caller:
+            # A test the config folds is a constant; one the device decides
+            # is a value of the graph.
+            test: object = True
+            if not caller.startswith("folded"):
+                test = holder.placeholder("flag")
+                test.meta["val"] = torch.tensor(True)
+            side = torch.fx.Graph()
+            other = torch.fx.Graph()
+            first = len(graphs)
+            graphs.extend(
+                (
+                    IfGraphInfo(graph_id=first, graph=side, node_args=[]),
+                    ElseGraphInfo(graph_id=first + 1, graph=other, node_args=[]),
+                )
+            )
+            holder.call_function(_tracing_ops._if, (test, first, first + 1, [], []))
+            holder = other if caller.startswith("else") else side
+        holder.call_function(_tracing_ops._for_loop, (0, [0], [64], []))
+        graphs.append(RootGraphInfo(graph_id=len(graphs), graph=root))
+        if caller.startswith("rolled copy"):
+            copy = torch.fx.Graph()
+            copy.call_function(_tracing_ops._for_loop, (0, [0], [64], []))
+            graphs.append(
+                ForLoopGraphInfo(
+                    graph_id=len(graphs), graph=copy, node_args=[], block_ids=[3]
+                )
+            )
+        return graphs, k_loop
+
+    def test_role_blocks_refuse_a_tag_left_over_where_the_k_loop_is_nested(
+        self,
+    ) -> None:
+        """A registered tag that the partitioner does not consume is the
+        kernel's own doing where a loop of the tile loop runs the K loop
+        that registered the plan (a ``for``, or a ``while`` by its body or
+        its condition), or a side of a branch of it that the device decides,
+        and that is refused by name. Each part of the condition is needed:
+        with every tag consumed the body partitions, and a tag left over
+        without a registered plan, with the K loop a statement of the tile
+        loop's own body, or under a branch that the config folds (emitted
+        where the ``_if`` stands), stays the assertion of a bad
+        registration. A folded branch inside a loop is in the loop."""
+        refused = "has the K loop inside another loop or a branch"
+        # A case for each kind of body that the predicate calls a loop (a
+        # `for`, a `while` body, a `while` condition) and for each side of a
+        # branch the device decides; a folded branch alone and inside a
+        # loop; a `for` beside a later graph that calls the K loop too (the
+        # first caller owns the K loop, not a copy that nothing runs); and
+        # one for each other part of the condition (the K loop a statement
+        # of the tile loop, no registered plan, every tag consumed).
+        for caller, consumed, registered, error in (
+            ("for", False, True, exc.BackendUnsupported),
+            ("while", False, True, exc.BackendUnsupported),
+            ("while condition", False, True, exc.BackendUnsupported),
+            ("branch", False, True, exc.BackendUnsupported),
+            ("else branch", False, True, exc.BackendUnsupported),
+            ("folded branch in a for", False, True, exc.BackendUnsupported),
+            ("rolled copy beside the for", False, True, exc.BackendUnsupported),
+            ("folded branch", False, True, AssertionError),
+            ("root", False, True, AssertionError),
+            ("for", False, False, AssertionError),
+            ("for", True, True, None),
+        ):
+            with self.subTest(caller=caller, consumed=consumed, plan=registered):
+                splitter, df = self._make_helper()
+                graphs, k_loop = self._graphs_of_a_k_loop(caller)
+                # The decline's question and the refusal's, of these graphs.
+                in_a_loop = caller.startswith("while") or caller.endswith("for")
+                self.assertIs(k_loop_in_a_loop(graphs, k_loop), in_a_loop)
+                self.assertEqual(
+                    len(k_loop_branches(graphs, k_loop)), int("branch" in caller)
+                )
+                df.graph_infos = lambda graphs=graphs: graphs
+                for method in (
+                    "evaluate_constexpr_condition",
+                    "constexpr_taken_graph_id",
+                ):
+                    setattr(df, method, MethodType(getattr(DeviceFunction, method), df))
+                df.cute_state.tcgen05.matmul_plan_graph = k_loop if registered else None
+                inner = self._stmt("tma_pipeline.producer_acquire(state)")
+                outer_if = self._stmt("if some_predicate:\n    pass")
+                outer_if.body = [inner]
+                df.cute_state.register_tcgen05_tma_load_role_stmts([inner])
+                body = [inner] if consumed else [outer_if]
+                if error is None:
+                    blocks = splitter._collect_tcgen05_role_blocks(df, body)
+                    self.assertEqual(
+                        [block.role_predicate for block in blocks],
+                        ["__test_tma_load_warp__"],
+                    )
+                elif error is AssertionError:
+                    with self.assertRaises(AssertionError):
+                        splitter._collect_tcgen05_role_blocks(df, body)
+                else:
+                    with self.assertRaisesRegex(exc.BackendUnsupported, refused):
+                        splitter._collect_tcgen05_role_blocks(df, body)
 
     def test_virtual_pid_dependencies_are_traced_transitively(self) -> None:
         """The splitter walks each statement's name uses / defines and

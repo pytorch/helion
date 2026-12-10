@@ -3240,7 +3240,11 @@ class LFBOTreeSearch(LFBOPatternSearch):
                         current_flat, raw, frozen_indices=frozen_indices
                     )
                     candidate_flats.append(candidate)
-                    if _config_value_key(candidate) == _config_value_key(raw):
+                    # (``conditional_neighbor`` hands the request itself back
+                    # where it changes nothing: no keys are needed to see that)
+                    if candidate is raw or _config_value_key(
+                        candidate
+                    ) == _config_value_key(raw):
                         candidate_encoded[i, enc_start:enc_end] = spec.encode(val)
                     else:
                         candidate_encoded[i] = config_gen.encode_config(candidate)

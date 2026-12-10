@@ -1182,6 +1182,8 @@ def test_a_reviewer_that_dies_at_its_start_is_started_once_more(tmp_path, monkey
     assert codex() == "LGTM"
     assert len(calls) == 2 and calls[0][:-1] == calls[1][:-1]
     (notice,) = notices
+    # The notice's seconds are measured: a busy machine reports "1s".
+    notice = re.sub(r"failed \d+s after", "failed 0s after", notice)
     assert notice == autoreview.START_RETRY_NOTICE.format(
         name="codex", failure="exit status 101", seconds=0, log=log_path
     )
@@ -1213,6 +1215,7 @@ def test_a_reviewer_that_dies_at_its_start_is_started_once_more(tmp_path, monkey
         assert claude() == "LGTM"
         assert len(calls) == 2 and calls[0] == calls[1]
         (notice,) = notices
+        notice = re.sub(r"failed \d+s after", "failed 0s after", notice)
         assert notice.startswith("[claude] failed 0s after its start (")
         assert ("exit status 1" if first else "error result") in notice
     outcomes += [(1, ""), (1, "")]
@@ -3263,17 +3266,110 @@ path.with_suffix('.tmp').replace(path)
             release.touch()
 
 
+# test_cancellation_gives_descendants_term_grace takes passes of the reap loop,
+# not seconds. This limit on its wait for the supervisor keeps a supervisor
+# that does not end (a reap loop that never ends, a supervisor that never
+# exits) from hanging the test.
+_TERM_GRACE_WAIT_SECONDS = 120
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux child-adoption cleanup")
 @pytest.mark.parametrize("detached", [False, True])
 @pytest.mark.parametrize("handles_term", [False, True])
-def test_cancellation_gives_descendants_term_grace(tmp_path, detached, handles_term):
+def test_cancellation_gives_descendants_term_grace(
+    tmp_path, monkeypatch, replace_supervisor, detached, handles_term
+):
     # The CLI ignores TERM. A detached worker only becomes our direct child
     # after the CLI is killed, so it must still get time to release its claim.
+    #
+    # The processes, the signals and the adoption are real; the supervisor's
+    # clock is this test's. Its grace periods are seconds, and its reap loop
+    # walks /proc in every pass, so on a busy host the walks alone used up the
+    # cleanup budget and the cancellation ended "cleanup exceeded its
+    # deadline" (KNOWN_GAPS.md, supervisor-cleanup-walks-all-of-proc). Here no
+    # time passes by itself: a pass of the reap loop takes half a grace
+    # period, and none while a KILL the supervisor sent is not yet reaped or
+    # while the worker that handles TERM, having been sent it, is still
+    # alive. That worker's cleanup lasts two passes of the loop, so a
+    # supervisor that kills with the TERM, or counts a detached worker's
+    # grace from the start of the cleanup, kills it before its receipt.
+    #
+    # What this leaves to others: the cleanup's time in seconds. On a real
+    # clock the no-abort cases of
+    # test_completion_or_abort_terminates_reviewer_descendants hold a command
+    # and the cleanup after it inside the command's own limit (`timeout=5`);
+    # test_cleanup_drains_late_adopted_generations holds the grace arithmetic
+    # on a simulated one.
     release = tmp_path / "release"
     ready = tmp_path / "ready.json"
     receipt = tmp_path / "released.json"
     log_path = tmp_path / "grace.log"
+    passes = tmp_path / "passes.txt"
+    sent = tmp_path / "signals.jsonl"
+    ended = tmp_path / "ended.jsonl"
+    replace_supervisor(f"""
+import json, os, signal, time
+from pathlib import Path
+from types import SimpleNamespace
+supervisor = namespace['process_supervisor']
+grace = supervisor._CHILD_TERM_GRACE_SECONDS
+ready, passes, sent = Path({str(ready)!r}), Path({str(passes)!r}), Path({str(sent)!r})
+ended = Path({str(ended)!r})
+# The group's TERM reaches a worker in the CLI's session before the reap loop.
+state = SimpleNamespace(now=0.0, passes=0, killed=set(), reaped=set(), termed={not detached!r})
+
+def worker_cleans_up():
+    worker = json.loads(ready.read_text())[1]
+    if not ({handles_term!r} and state.termed) or worker in state.reaped:
+        return False
+    try:
+        status = Path(f'/proc/{{worker}}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return status.rpartition(') ')[2].split()[0] not in {{'Z', 'X'}}
+
+def kill(pid, signum):
+    os.kill(pid, signum)
+    with sent.open('a') as log:
+        log.write(json.dumps([state.now, signal.Signals(signum).name, pid]) + '\\n')
+    if signum == signal.SIGKILL:
+        state.killed.add(pid)
+    elif signum == signal.SIGTERM and pid == json.loads(ready.read_text())[1]:
+        state.termed = True
+
+def waitpid(pid, options):
+    found = os.waitpid(pid, options)
+    state.killed.discard(found[0])
+    state.reaped.add(found[0])
+    if found[0]:
+        with ended.open('a') as log:
+            log.write(json.dumps([found[0], os.waitstatus_to_exitcode(found[1])]) + '\\n')
+    return found
+
+def sleep(seconds):
+    # The end of one pass of the reap loop.
+    state.passes += 1
+    passes.with_suffix('.tmp').write_text(str(state.passes))
+    passes.with_suffix('.tmp').replace(passes)
+    if not state.killed and not worker_cleans_up():
+        state.now += grace / 2
+    time.sleep(seconds)
+
+supervisor.os = SimpleNamespace(
+    **{{**{{name: getattr(os, name) for name in dir(os)}}, 'kill': kill, 'waitpid': waitpid}}
+)
+supervisor.time = SimpleNamespace(monotonic=lambda: state.now, sleep=sleep)
+""")
+    # The cleanup takes passes of that loop here, not seconds, so the wait of
+    # this process for the supervisor is not the 6 s of real time (their
+    # expiry is test_unresponsive_supervisor_has_bounded_cleanup_and_retains_output's
+    # case) but a limit that makes a supervisor that never ends a failure.
+    monkeypatch.setattr(
+        autoreview,
+        "finish_proc",
+        partial(supervision.finish_proc, timeout=_TERM_GRACE_WAIT_SECONDS),
+    )
     worker = f"""
 import json, os, signal, sys, time
 from pathlib import Path
@@ -3282,23 +3378,39 @@ def terminate(signum, frame):
     global term_count
     term_count += 1
 signal.signal(signal.SIGTERM, terminate if {handles_term!r} else signal.SIG_IGN)
+def passes():
+    try:
+        return int(Path({str(passes)!r}).read_text())
+    except FileNotFoundError:
+        return 0
 ready = Path({str(ready)!r})
 ready.with_suffix('.tmp').write_text(json.dumps([os.getppid(), os.getpid()]))
-ready.with_suffix('.tmp').replace(ready)
+# Printed before the file appears: the cancellation follows the file.
 print('worker ready before cancellation', flush=True)
+ready.with_suffix('.tmp').replace(ready)
 deadline = time.monotonic() + 30
 while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     if term_count:
-        time.sleep(0.2)  # A cleanup handler needs time, not just signal delivery.
+        # A cleanup handler needs time, not just signal delivery: two more
+        # passes of the supervisor's reap loop, or no receipt.
+        done = passes() + 2
+        while passes() < done:
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(0.01)
         Path({str(receipt)!r}).write_text(json.dumps({{'term_count': term_count}}))
         print('worker cleanup completed', flush=True)
         sys.exit(0)
     time.sleep(0.01)
 """
+    # The command keeps its Popen object. One that is dropped polls the child
+    # in its destructor, and a destructor that runs late reaps a worker that
+    # has exited: the supervisor's waitpid, which is asked below how the
+    # worker ended, would then never see it.
     script = (
         "import signal, subprocess, sys\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        f"subprocess.Popen([sys.executable, '-c', {worker!r}], "
+        f"worker = subprocess.Popen([sys.executable, '-c', {worker!r}], "
         f"start_new_session={detached!r})\n" + _fixture_lifeline(release)
     )
     cancelled = threading.Event()
@@ -3312,15 +3424,16 @@ while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
             cancelled=cancelled,
         )
         try:
-            pids = json.loads(_wait_for_file(ready).read_text())
-            started = time.monotonic()
+            while not ready.is_file():
+                assert not future.done(), "the command ended before its worker"
+                time.sleep(0.01)
+            cli, child = json.loads(ready.read_text())
             cancelled.set()
             with pytest.raises(
                 autoreview.ReviewCancelled, match=r"^\[term grace\] cancelled$"
             ):
-                future.result(timeout=10)
-            assert time.monotonic() - started < 9
-            assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
+                future.result(timeout=_TERM_GRACE_WAIT_SECONDS + 30)
+            assert all(not Path(f"/proc/{pid}").exists() for pid in (cli, child))
             raw = log_path.read_text()
             stdout = raw.split("\n=== stdout ===\n", 1)[1].split(
                 "\n=== returncode ===", 1
@@ -3332,6 +3445,41 @@ while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
             else:
                 assert not receipt.exists()
                 assert "worker cleanup completed" not in stdout
+            # The supervisor's clock at its signals, in place of this
+            # process's: the CLI is killed after its whole grace; the worker
+            # is sent TERM only where the group's did not reach it, once it
+            # is adopted; and its KILL, if it ignores TERM, comes a whole
+            # grace after its TERM (its own, or the group's at the start of
+            # the cleanup), inside the cleanup's budget. How the worker ended
+            # is the status the supervisor's waitpid read: one that handles
+            # TERM exits by itself after its cleanup (a KILL that reaches its
+            # zombie afterwards is no kill), one that ignores it dies of the
+            # KILL.
+            grace = supervision._CHILD_TERM_GRACE_SECONDS
+            budget = supervision._CHILD_CLEANUP_TIMEOUT_SECONDS
+            signals = [json.loads(line) for line in sent.read_text().splitlines()]
+            ends = dict(json.loads(line) for line in ended.read_text().splitlines())
+
+            def clock_at(name, pid):
+                return [
+                    at for at, signame, to in signals if (signame, to) == (name, pid)
+                ]
+
+            assert clock_at("SIGKILL", cli)[0] == grace
+            terms = clock_at("SIGTERM", child)
+            if detached:
+                assert len(terms) == 1 and terms[0] >= grace
+            else:
+                assert not terms
+            kills = clock_at("SIGKILL", child)
+            if handles_term:
+                assert ends[child] == 0
+            else:
+                assert ends[child] == -signal.SIGKILL
+                if detached:
+                    assert kills[0] == min(budget, terms[0] + grace)
+                else:
+                    assert grace <= kills[0] <= budget
         finally:
             cancelled.set()
             release.touch()

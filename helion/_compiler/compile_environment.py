@@ -49,6 +49,7 @@ from .._compat import shape_env_size_hint
 from .._compat import target_device_capability
 from .._compat import tensor_descriptor_supports_dtype
 from .._utils import triton_is_available
+from ..language._decorators import is_api_func_itself
 from ..language.constexpr import ConstExpr
 from .backend import BackendState
 from .backend_registry import get_backend
@@ -194,6 +195,9 @@ class RuntimeInputSpecialization:
     already covered by eager dispatch guards), never on tensor contents; or,
     for ``int`` argument sources, only on the argument's value (``int_value``).
     It lets code generation consume the result recorded in the bound kernel key.
+    ``export_metadata_properties`` names metadata that an importable classifier
+    can reread in structural dispatch. Its bind-time result goes into the
+    export snapshot independently of eager cache compatibility.
     ``prepared_guard_factory`` optionally builds, from the source projections
     and an expected classifier result, a cheaper predicate over the raw call
     arguments that holds exactly when the classifier would produce that result
@@ -224,6 +228,10 @@ class RuntimeInputSpecialization:
     # Classifier results may retain explicit input owners. This cache-lifetime
     # requirement also applies to later traces inheriting the published guard.
     retains_input_identity: bool = dataclasses.field(default=False, compare=False)
+
+    # Properties a standalone dispatcher can recompute, independently of
+    # whether eagerly compiled code can reuse a snapshot of the result.
+    export_metadata_properties: frozenset[typing.Literal["device"]] = frozenset()
 
     def same_binding_semantics(self, other: RuntimeInputSpecialization) -> bool:
         return (
@@ -773,6 +781,11 @@ class CompileEnvironment:
                 "debug_dtype_asserts=True (it emits Triton tl.cast / "
                 "tl.static_assert checks)",
             )
+        if not settings.fp_contraction and not self._backend.controls_fp_contraction:
+            raise exc.BackendUnsupported(
+                self._backend.name,
+                "fp_contraction=False (no FMA contraction of float multiply-adds)",
+            )
         if self._backend.state is BackendState.EXPERIMENTAL:
             from torch._dynamo.utils import warn_once
 
@@ -822,6 +835,37 @@ class CompileEnvironment:
         # A storage replacement makes both old and new storage ambiguous even
         # before a join is registered, including for ordinary tensor pairs.
         self._invalidated_storage_provenance: set[torch.UntypedStorage] = set()
+        # Every tensor that the host code holds: an input, and each tensor
+        # that it makes (``TensorType`` of a host origin). A call of the host
+        # code reaches tensors beyond its arguments: one that an earlier call
+        # kept, or one held by a callable that it is given (a bound method,
+        # ``functools.partial``).
+        self._host_tensors: dict[torch.Tensor, None] = {}
+        # Whether the trace holds a selection: a tensor that is one of
+        # several tensors at a launch (``register_tensor_storage_join``).
+        self._host_selected_tensor = False
+        # Whether the host code pointed a tensor at another storage
+        # (``Tensor.set_``, ``torch.utils.swap_tensors``), or can have where
+        # the trace does not see it. The tensors of the trace then do not say
+        # which storage a tensor has at a launch: a statement that the trace
+        # ran may not run, a view keeps the storage that its tensor had when
+        # it was taken, and a selection is one of the tensors merged into it.
+        # ``track_runtime_layout_mutations`` sets it in two cases. A call
+        # left a tensor of the host code another storage than it had: the
+        # storages are compared at the call's two ends, also where the call
+        # raises. And the host code makes, once the trace holds a selection,
+        # a call that the trace runs as one opaque call: such a call can
+        # change a storage, take a view and put the storage back, which the
+        # comparison does not see, and without a selection the view has in
+        # the trace the storage that it has at a launch. What a call does at
+        # a launch and did not do in the trace sets nothing: a function that
+        # changes a storage by a state of its own, or by the value of a
+        # number that it is given. A schedule that depends on it asks the
+        # launch: the CuTe backend's grouped schedules do, by the alias guard
+        # of an output that is not proved fresh (``grouped_sink_alias_plan``,
+        # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
+        self.host_changed_tensor_storage = False
+        self.host_augmented_tensors: set[torch.Tensor] = set()
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -863,6 +907,15 @@ class CompileEnvironment:
                 default=True,
             )
         )
+        # The storages of the inputs that a graph copies for each call of the
+        # code being generated (``graph_buffer_inputs``); None for the
+        # binding's own launches.
+        self._graph_cloned_inputs: contextvars.ContextVar[
+            frozenset[torch.UntypedStorage] | None
+        ] = contextvars.ContextVar(
+            f"helion_graph_cloned_inputs_{id(self)}",
+            default=None,
+        )
         # Whether every call that this binding's code serves passed the
         # binding's guard facts on input sizes (``keyed_size_equalities`` and
         # the other relations that ``BoundKernel._guarded_input_facts`` keys).
@@ -878,6 +931,19 @@ class CompileEnvironment:
         # keeps what was generated from those (KNOWN_GAPS.md,
         # aot-export-serves-other-input-classes).
         self.guard_facts_enforced: bool = True
+        # Whether an AOT cache has taken this binding
+        # (``AOTAutotuneCache._hold_to_exported_code``): the cache exports
+        # its code into a module that is launched without the binding's
+        # dispatch, and times the code that it exports, so from then on the
+        # binding generates all its code as such a module's
+        # (``per_call_facts_enforced`` is False for good, in every thread
+        # and context that compiles for the binding).
+        self.per_call_facts_released: bool = False
+        self._call_fact_context: contextvars.ContextVar[
+            typing.Literal["bound", "static_aot", "unbound"]
+        ] = contextvars.ContextVar(
+            f"helion_call_fact_context_{id(self)}", default="bound"
+        )
         self._input_alignment_limit: contextvars.ContextVar[int | None] = (
             contextvars.ContextVar(
                 f"helion_input_alignment_limit_{id(self)}",
@@ -888,6 +954,12 @@ class CompileEnvironment:
             contextvars.ContextVar(
                 f"helion_symbolic_stride_sources_{id(self)}",
                 default=frozenset(),
+            )
+        )
+        self._storage_facts_enforced: contextvars.ContextVar[bool] = (
+            contextvars.ContextVar(
+                f"helion_storage_facts_enforced_{id(self)}",
+                default=True,
             )
         )
         # Set when an input is an outer trace's FakeTensor (``_to_fake_tensor``):
@@ -903,6 +975,16 @@ class CompileEnvironment:
         # that symbol so a fixed block size derived from a user tunable can still
         # be resolved for each candidate configuration.
         self.config_value_expressions: dict[sympy.Expr, ConfigValueExpression] = {}
+        # The host helper call (``cdiv``, ``next_power_of_2``) behind each
+        # unbacked symbol such a helper returned over other symbols, such as
+        # block sizes, that are no config values: the operation and its
+        # arguments, an integer or a SymInt's expression each
+        # (``record_host_helper_call``).  A backend that must know what an
+        # allocation's extent counts reads it here; the symbol's own origin is
+        # only the tensor size it became.
+        self.host_helper_calls: dict[
+            sympy.Expr, tuple[str, tuple[int | sympy.Expr, ...]]
+        ] = {}
         self.block_sizes: list[BlockSizeInfo] = []
         # The reduction dims a subscript's static extent allocated
         # (``new_index_result``) and, for each one a reduction was lowered
@@ -957,6 +1039,9 @@ class CompileEnvironment:
             device=device,
             num_sm=_num_sm,
             log_restrictions_verbose=settings.autotune_log_search_space_verbose,
+        )
+        self.config_spec.timed_in_sequence_cycles = (
+            settings.autotune_prelude_regime == "cycle"
         )
         # Correctness facts registered by compiler heuristics can depend on
         # dynamic runtime inputs even when seed generation is disabled or later
@@ -1139,7 +1224,7 @@ class CompileEnvironment:
         symm-mem-only constraint, so a barrier-only kernel keeps its full
         ``max_num_sm_multiplier`` range.
         """
-        if not dist.is_initialized():
+        if not dist.is_initialized() or not self.backend.kernels_sync_across_ranks:
             return
 
         # Two independent signals: a barrier forces persistent pid_types, while a
@@ -1262,6 +1347,66 @@ class CompileEnvironment:
             self._symbolic_stride_sources.reset(strides_token)
             self._dispatch_guards_enforced.reset(token)
 
+    @property
+    def per_call_facts_enforced(self) -> bool:
+        """Whether every call the code being generated serves comes through
+        this binding's dispatch, which holds each call to the binding's
+        cache key.
+
+        True for the bound kernel's own launches.  False while code is
+        generated that is launched without this binding's dispatch
+        (``without_per_call_facts``): a dependency-free export and an
+        ahead-of-time standalone module select by the arguments' metadata
+        and hold no cache key, and Inductor launches what it renders of the
+        binding from its graph (``inductor_call_facts``), so nothing that
+        rests on the key, or on what the binding asks of a call that it
+        launches, holds of their calls.
+
+        One of three switches, each for other facts of a call.
+        ``dispatch_guards_enforced`` holds the sizes and strides that the
+        key fixes, and is off while Inductor renders the kernel into a
+        dynamic-shape graph.  ``guard_facts_enforced`` holds the guard
+        facts on input sizes, and an ahead-of-time cache turns it off for
+        good in a binding without static shapes.  This one is off around
+        the generation of such a module, and for good in a binding that an
+        ahead-of-time cache has taken (``per_call_facts_released``): the
+        cache times the code that it exports, so the binding compiles no
+        config for a measurement that its export would refuse.  Any other
+        binding's own launches keep what rests on the key.
+        """
+        return (
+            not self.per_call_facts_released
+            and self._call_fact_context.get() == "bound"
+        )
+
+    @property
+    def can_guard_static_aot_call(self) -> bool:
+        """An AOT cache's own measured call or the exact static export of it.
+        Both enter the generated host function. Inductor and dependency-free
+        code generation may bypass it and cannot use its call guard.
+        """
+        return (
+            self.per_call_facts_released
+            and self.settings.static_shapes
+            and self._call_fact_context.get() != "unbound"
+        )
+
+    @contextlib.contextmanager
+    def without_per_call_facts(
+        self, *, static_aot: bool = False
+    ) -> typing.Iterator[None]:
+        """Generate code for a module that is launched without this
+        binding's dispatch (``per_call_facts_enforced``)."""
+        token = self._call_fact_context.set(
+            "static_aot"
+            if static_aot and self._call_fact_context.get() != "unbound"
+            else "unbound"
+        )
+        try:
+            yield
+        finally:
+            self._call_fact_context.reset(token)
+
     @contextlib.contextmanager
     def binding_call_facts(self) -> typing.Iterator[None]:
         """Generate code for this binding's own launches: its dispatch guards
@@ -1272,10 +1417,12 @@ class CompileEnvironment:
             self._dispatch_guards_enforced.set(True),
             self._symbolic_stride_sources.set(frozenset()),
             self._input_alignment_limit.set(None),
+            self._graph_cloned_inputs.set(None),
         )
         try:
             yield
         finally:
+            self._graph_cloned_inputs.reset(tokens[3])
             self._input_alignment_limit.reset(tokens[2])
             self._symbolic_stride_sources.reset(tokens[1])
             self._dispatch_guards_enforced.reset(tokens[0])
@@ -1286,6 +1433,46 @@ class CompileEnvironment:
         generated serves (``without_dispatch_guards``); none for the bound
         kernel's own launches."""
         return self._symbolic_stride_sources.get()
+
+    @property
+    def storage_facts_enforced(self) -> bool:
+        """Whether every call the code being generated serves was asked
+        which of its tensor arguments share memory: the storage facts that a
+        binding keys (``register_tensor_alias_specializations``) and that a
+        proof of two arguments' disjoint storage rests on
+        (``tensors_have_proven_disjoint_storage``).
+
+        True for the bound kernel's own launches, whose dispatch holds each
+        call to the key, and wherever a module carries the facts as a check
+        of its own on every call: a dependency-free CuTe export validates
+        them in its launcher (``_standalone_validate_aliases``), and the
+        ahead-of-time cache's module under a structural policy exports
+        their guard (``export_runtime_guards``).  False while the
+        ahead-of-time cache generates its standalone module without a
+        structural policy (``without_storage_facts``): its static variants
+        select by the call's key (``_standalone_call_key``), in which two
+        views of one memory are two tensors, its configs by its heuristic,
+        and neither exports a runtime input specialization.
+
+        Inductor's render of a kernel into a ``torch.compile`` graph does
+        not enter it, though no dispatch of the binding holds the graph's
+        calls.  Of the two rules that read the flag, one is asked only of a
+        kernel that stores through a stack tensor by ``hl.store`` under an
+        ``extra_mask``, which a capture refuses, and the other, a grouped
+        worklist's alias plan, judges a graph's code by the graph's own fact
+        (``inputs_are_graph_buffers``).
+        """
+        return self._storage_facts_enforced.get()
+
+    @contextlib.contextmanager
+    def without_storage_facts(self) -> typing.Iterator[None]:
+        """Generate code for a module that asks no call which of its tensor
+        arguments share memory (``storage_facts_enforced``)."""
+        token = self._storage_facts_enforced.set(False)
+        try:
+            yield
+        finally:
+            self._storage_facts_enforced.reset(token)
 
     @property
     def input_alignment_limit(self) -> int | None:
@@ -1317,6 +1504,54 @@ class CompileEnvironment:
             yield
         finally:
             self._input_alignment_limit.reset(token)
+
+    @property
+    def inputs_are_graph_buffers(self) -> bool:
+        """Whether the code being generated runs on the buffers of a graph
+        that calls it (``graph_buffer_inputs``), not on the tensors of the
+        calls that dispatch routes to this binding.
+
+        Inductor binds the kernel to example tensors, each in an allocation
+        of its own, and runs the code on its graph's buffers, which may
+        share memory whatever the examples' storages say
+        (``graph_gives_own_memory``).
+        """
+        return self._graph_cloned_inputs.get() is not None
+
+    def graph_gives_own_memory(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` has memory of its own at every call of the
+        code being generated for a graph (``inputs_are_graph_buffers``):
+        each storage that it may have (``tensor_storage_provenance``) is a
+        fresh allocation of the kernel's or that of an input that the graph
+        copies for the call.  Any other tensor is a buffer of the graph's,
+        or may be one; so is a tensor whose storage facts a host call
+        voided."""
+        cloned = self._graph_cloned_inputs.get()
+        assert cloned is not None, "not generating code for a graph"
+        provenance = self.tensor_storage_provenance(tensor)
+        return provenance is not None and all(
+            fresh or origin in cloned for origin, fresh in provenance
+        )
+
+    @contextlib.contextmanager
+    def graph_buffer_inputs(
+        self, cloned: typing.Iterable[torch.Tensor]
+    ) -> typing.Iterator[None]:
+        """Generate code that a graph runs on its own buffers, where the
+        graph hands the kernel a copy, made for the call, of each of its
+        inputs in ``cloned``.
+
+        What the code reads of this adds a check to a launch and refuses no
+        config, so the caches of tuned configs do not key by it
+        (``BoundKernel.extra_cache_key``).
+        """
+        token = self._graph_cloned_inputs.set(
+            frozenset(tensor.untyped_storage() for tensor in cloned)
+        )
+        try:
+            yield
+        finally:
+            self._graph_cloned_inputs.reset(token)
 
     @property
     def active_debug_shape_renames(self) -> dict[sympy.Basic, sympy.Basic]:
@@ -1502,20 +1737,25 @@ class CompileEnvironment:
         )
 
     def _tensor_input_storage_owners(
-        self, fake_tensor: torch.Tensor
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
     ) -> tuple[tuple[torch.Tensor, Source], ...]:
         """Trace an exact view to inputs sharing its storage, not disjoint inputs.
 
         This is provenance only. Different fake storages do not establish any
         runtime alias fact. Static/exact layouts retain the traced view/copy
-        decision when a bound kernel is reused.
+        decision when a bound kernel is reused.  ``symbolic_sizes`` admits a
+        symbolically exact view with symbolic sizes (a base-offset proof,
+        which no size enters).
         """
         if (
             not (
                 self.settings.static_shapes
                 or self.tensor_layout_is_symbolically_exact(fake_tensor)
             )
-            or not all(isinstance(value, int) for value in fake_tensor.size())
+            or not (
+                symbolic_sizes
+                or all(isinstance(value, int) for value in fake_tensor.size())
+            )
             or not all(isinstance(value, int) for value in fake_tensor.stride())
         ):
             return ()
@@ -1549,7 +1789,7 @@ class CompileEnvironment:
         return source
 
     def tensor_alignment_owner(
-        self, fake_tensor: torch.Tensor
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
     ) -> tuple[Source, int] | None:
         """The input whose runtime base ``fake_tensor`` starts a fixed number of bytes past.
 
@@ -1560,7 +1800,10 @@ class CompileEnvironment:
         difference is a constant (with dynamic shapes, both offsets may carry
         the input's symbolic storage offset).  The input at the storage's
         start owns the views when there is one.  Layout legality remains a
-        separate proof.
+        separate proof.  ``symbolic_sizes`` also admits a view with symbolic
+        sizes and static strides (a dynamic kernel's ``x.view(m, ...)``):
+        no size enters the base, which only the register-MMA DAG's
+        callers (``cute_tensor_base_is_aligned``) read this way so far.
         """
         source = self.tensor_input_source(fake_tensor)
         if source is not None and _is_supported_tensor_input_source(source):
@@ -1570,7 +1813,10 @@ class CompileEnvironment:
                 self.settings.static_shapes
                 or self.tensor_layout_is_symbolically_exact(fake_tensor)
             )
-            or not all(isinstance(value, int) for value in fake_tensor.size())
+            or not (
+                symbolic_sizes
+                or all(isinstance(value, int) for value in fake_tensor.size())
+            )
             or not all(isinstance(value, int) for value in fake_tensor.stride())
         ):
             return None
@@ -1590,7 +1836,9 @@ class CompileEnvironment:
 
         owners = [
             (candidate, delta, at_storage_start(tensor))
-            for tensor, candidate in self._tensor_input_storage_owners(fake_tensor)
+            for tensor, candidate in self._tensor_input_storage_owners(
+                fake_tensor, symbolic_sizes=symbolic_sizes
+            )
             if (
                 # pyrefly: ignore [unsupported-operation]
                 delta := sympy.expand(byte_offset(fake_tensor) - byte_offset(tensor))
@@ -1836,10 +2084,33 @@ class CompileEnvironment:
         self._zero_filled_allocation_storages.difference_update(invalid)
         self._symbolically_exact_layout_storages.difference_update(invalid)
 
+    def host_holds_tensor(self, tensor: torch.Tensor) -> bool:
+        if tensor in self._host_tensors:
+            return True
+        origins = self._joined_tensor_storage_origins.get(tensor.untyped_storage())
+        return bool(origins) and any(
+            held.untyped_storage() in origins for held in self._host_tensors
+        )
+
+    def register_host_tensor(self, tensor: torch.Tensor) -> None:
+        """Record a tensor that the host code holds:
+        ``track_runtime_layout_mutations`` watches the storage of each
+        across every call of the host code."""
+        self._host_tensors.setdefault(tensor)
+
     def register_tensor_storage_join(
-        self, result: torch.Tensor, branches: typing.Sequence[torch.Tensor]
+        self,
+        result: torch.Tensor,
+        branches: typing.Sequence[torch.Tensor],
+        *,
+        same_origin: bool = False,
     ) -> None:
-        """Flatten host-join alternatives without granting allocation provenance."""
+        """Flatten host-join alternatives without granting allocation provenance.
+
+        ``same_origin`` says that the branches are the values of one
+        expression: a body that the trace visits twice merges each value with
+        the one of its first visit.
+        """
         result_storage = result.untyped_storage()
         origins: dict[torch.UntypedStorage, None] = {}
         owners: dict[int, tuple[torch.Tensor, torch.UntypedStorage]] = {}
@@ -1862,6 +2133,13 @@ class CompileEnvironment:
         self._joined_tensor_storage_origins[result_storage] = tuple(origins)
         self._joined_tensor_storage_owners[result_storage] = tuple(owners.values())
         self._joined_tensor_metadata_owners[result] = tuple(metadata_owners.values())
+        if not same_origin or self.typing_root_id is None:
+            # Two tensors merged at a join of the control flow, wherever it
+            # stands, and the tensors that one statement of a host loop makes
+            # over its iterations. Not a value that a device loop merges with
+            # itself on the second visit of its body (a tile's index): the
+            # launch has no tensor of the host code for it.
+            self._host_selected_tensor = True
 
     def _invalidate_mutated_tensor_storage_joins(self) -> None:
         """A mutation permanently invalidates the original alias alternatives."""
@@ -1874,7 +2152,59 @@ class CompileEnvironment:
                     # old storage, and a traced sibling may not run at runtime.
                     changed.update((storage, original_storage, current))
         if changed:
+            # However the owner came by its storage: a call that raised and
+            # was run again made the change in its first attempt.
+            self.host_changed_tensor_storage = True
             self._invalidate_tensor_storage_provenance(changed)
+
+    def tensor_layout_alternatives(
+        self, tensor: torch.Tensor
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Original tensor views that a host selection can return.
+
+        Storage provenance alone cannot recover a view's stride or address
+        offset. An arbitrary view *of* a join has no such direct alternatives.
+        """
+        if tensor.untyped_storage() not in self._joined_tensor_storage_origins:
+            return (tensor,)
+        owners = self._joined_tensor_metadata_owners.get(tensor)
+        if not owners:
+            return None
+        leaves = []
+        for owner in owners:
+            if owner.untyped_storage() not in self._joined_tensor_storage_origins:
+                leaves.append(owner)
+            elif owner not in self._joined_tensor_metadata_owners:
+                return None
+        return tuple(leaves) or None
+
+    def tensor_storage_alternatives(
+        self, tensor: torch.Tensor
+    ) -> tuple[torch.UntypedStorage, ...]:
+        """Storages that ``tensor`` can have at a launch of a kernel whose
+        host code points no tensor at another storage
+        (``host_changed_tensor_storage``): its own and, where a host
+        selection merged tensors into it, the storage of each of them,
+        through nested selections.
+
+        A view of a selection shares them, and they stay recorded behind a
+        call of the host code at which ``tensor_storage_provenance`` discards
+        what it knew.
+        """
+        found: dict[torch.UntypedStorage, None] = {}
+        pending = [tensor.untyped_storage()]
+        while pending:
+            storage = pending.pop()
+            if storage in found:
+                continue
+            found[storage] = None
+            pending.extend(
+                original
+                for _owner, original in self._joined_tensor_storage_owners.get(
+                    storage, ()
+                )
+            )
+        return tuple(found)
 
     def tensor_storage_is_compiler_allocated(self, fake_tensor: torch.Tensor) -> bool:
         """Whether ``fake_tensor`` views storage a wrapper factory freshly allocated.
@@ -2110,12 +2440,28 @@ class CompileEnvironment:
                 for owner, original in owners:
                     known.update((original, owner.untyped_storage()))
             self._invalidate_tensor_storage_provenance(known)
+            if self._host_selected_tensor:
+                # The call can point an owner of a selection at another
+                # storage, take a view of the selection and put the storage
+                # back: nothing differs at the call's two ends, and the view
+                # has, at a launch that selects that owner, a storage that the
+                # trace does not know of it.
+                self.host_changed_tensor_storage = True
         tensors = [
             value
             for value in pytree.tree_leaves(inputs)
             if isinstance(value, torch.Tensor)
         ]
         storage_before = [(value, value.untyped_storage()) for value in tensors]
+        # A call can point a tensor that it is not given at another storage
+        # (a callable that it is given holds one, or an earlier call kept
+        # one): the storage of every tensor of the host code is watched
+        # across it, for the answer below alone, until that answer is given.
+        held_before = (
+            []
+            if self.host_changed_tensor_storage
+            else [(value, value.untyped_storage()) for value in self._host_tensors]
+        )
         before = [
             (
                 value,
@@ -2125,18 +2471,28 @@ class CompileEnvironment:
             )
             for value in tensors
         ]
-        yield
-        changed = set()
-        for value, storage in storage_before:
-            current_storage = value.untyped_storage()
-            if current_storage is not storage:
-                changed.update((storage, current_storage))
-        if changed:
-            self._invalidate_tensor_storage_provenance(changed)
-        # Native value writes do not change storage. Opaque calls were already
-        # invalidated, so neither version counters nor inference-mode counters
-        # are needed for the remaining storage watches.
-        self._invalidate_mutated_tensor_storage_joins()
+        try:
+            yield
+        finally:
+            # Also where the call raises: a call that asks for a number of the
+            # trace (``ShapeSpecializingCall``) is run again, and the storages
+            # that its first attempt changed are those the second starts from.
+            changed = set()
+            for value, storage in storage_before:
+                current_storage = value.untyped_storage()
+                if current_storage is not storage:
+                    changed.update((storage, current_storage))
+            if changed or any(
+                value.untyped_storage() is not storage for value, storage in held_before
+            ):
+                self.host_changed_tensor_storage = True
+            if changed:
+                self._invalidate_tensor_storage_provenance(changed)
+            # Native value writes do not change storage. Opaque calls were
+            # already invalidated, so neither version counters nor
+            # inference-mode counters are needed for the remaining storage
+            # watches.
+            self._invalidate_mutated_tensor_storage_joins()
         for value, storage, original_shape, metadata in before:
             current = (*value.size(), *value.stride(), value.storage_offset())
             if (
@@ -2472,6 +2828,23 @@ class CompileEnvironment:
                 previous, retains_input_identity=True
             )
 
+        if (
+            specialization.export_metadata_properties
+            and key not in self.bound_metadata_specialization_results
+            and self.runtime_arg_values_by_name
+            and all(
+                _is_supported_tensor_input_source(source)
+                for source in specialization.sources
+            )
+        ):
+            values = tuple(
+                _replay_tensor_input_source(source, self.runtime_arg_values_by_name)
+                for source in specialization.sources
+            )
+            if all(isinstance(value, torch.Tensor) for value in values):
+                observed = specialization.classifier(values)
+                self.bound_metadata_specialization_results[key] = observed
+
     def snapshot_runtime_input_specialization_results(
         self,
         root_values: typing.Mapping[str, object],
@@ -2621,11 +2994,19 @@ class CompileEnvironment:
                 block_sym_to_id[bs.symbol()] = bs.block_id
 
         seen_exprs: set[str] = set()
+        seen_persistent: set[tuple[int, str]] = set()
         for shape in self.kernel_tensor_sizes:
             if not shape:
                 continue
             numel_expr = sympy.Mul(*shape) if len(shape) > 1 else shape[0]
             if uses_triton_codegen:
+                self._record_persistent_reduction_numel_constraint(
+                    numel_expr,
+                    block_sym_to_id,
+                    block_sym_to_info,
+                    max_numel,
+                    seen_persistent,
+                )
                 substitutions: dict[sympy.Basic, sympy.Basic] = {}
                 for symbol in numel_expr.free_symbols:
                     if (
@@ -2689,6 +3070,88 @@ class CompileEnvironment:
                     expr_str=expr_str,
                 )
             )
+
+    def _record_persistent_reduction_numel_constraint(
+        self,
+        numel_expr: sympy.Expr,
+        block_sym_to_id: dict[sympy.Symbol, int],
+        block_sym_to_info: dict[sympy.Symbol, BlockSizeInfo],
+        max_numel: int,
+        seen: set[tuple[int, str]],
+    ) -> None:
+        """Record, under each reduction dim it spans, the numel constraint the
+        tile ``numel_expr`` meets when those reductions are persistent and
+        span their whole padded extents
+        (``ConfigSpec.persistent_reduction_numel_constraints``), also where
+        no block size of the config is left in it (fixed tiles)."""
+        from ..autotuner.config_spec import TensorNumelConstraint
+
+        substitutions: dict[sympy.Basic, sympy.Basic] = {}
+        reductions: list[int] = []
+        for symbol in numel_expr.free_symbols:
+            if symbol in block_sym_to_id:
+                continue
+            # pyrefly: ignore[bad-argument-type]
+            info = block_sym_to_info.get(symbol)
+            if info is None:
+                # A runtime size: no tile of a fixed numel.
+                return
+            if isinstance(info.block_size_source, ReductionLoopBlockSizeSource):
+                extent = self._static_rdim_extent(info.size)
+                reductions.append(info.block_id)
+            else:
+                extent = self._search_invariant_extent_for_numel_constraint(info)
+            if extent is None:
+                return
+            substitutions[symbol] = sympy.Integer(extent)
+        if not reductions:
+            return
+        persistent = numel_expr.xreplace(substitutions)
+        cs_block_sizes = self.config_spec.block_sizes
+        try:
+            involved = sorted(
+                persistent.free_symbols,
+                key=lambda s: cs_block_sizes.block_id_to_index(
+                    block_sym_to_id[s]  # pyrefly: ignore[bad-index]
+                ),
+            )
+            indices = tuple(
+                cs_block_sizes.block_id_to_index(
+                    block_sym_to_id[s]  # pyrefly: ignore[bad-index]
+                )
+                for s in involved
+            )
+        except KeyError:
+            # A block removed during dedup.
+            return
+        expr_str = f"{persistent} <= {max_numel}"
+        # pyrefly: ignore[unsupported-operation]
+        constraint_expr = persistent <= max_numel
+        for block_id in reductions:
+            if (block_id, expr_str) in seen:
+                continue
+            seen.add((block_id, expr_str))
+            self.config_spec.persistent_reduction_numel_constraints.setdefault(
+                block_id, []
+            ).append(
+                TensorNumelConstraint(
+                    # pyrefly: ignore[bad-argument-type]
+                    check_fn=_make_numel_check(involved, constraint_expr),
+                    block_indices=indices,
+                    expr_str=expr_str,
+                )
+            )
+
+    def _static_rdim_extent(self, size: object) -> int | None:
+        """The backend-rounded extent of a reduction dim of static ``size``
+        (``Backend.static_rdim_size``), which its persistent tiles span, or
+        None for a size known only at run time."""
+        if not isinstance(size, (int, torch.SymInt)):
+            return None
+        expr = self.specialize_expr(self.shape_env.replace(_to_sympy(size)))
+        if expr.free_symbols or not expr.is_Integer:
+            return None
+        return self.backend.static_rdim_size(int(expr))
 
     def _search_invariant_extent_for_numel_constraint(
         self, block_size: BlockSizeInfo
@@ -3473,6 +3936,14 @@ class CompileEnvironment:
 
             if isinstance(obj, JITFunction):
                 return user_defined_triton_kernel_transitive_closure_source_code(obj)
+        if is_api_func_itself(obj):
+            # An API function is the object the compiler knows: the device
+            # graph's nodes name it, and its side effect is registered for
+            # it.  A lifted copy is another function, and it has no closure
+            # of the user's to lift.  A user's wrapper that carries an API
+            # function's attributes (``functools.wraps``) has one: it is a
+            # helper, lifted below.
+            return obj
         # Handle functions and Kernel objects
         from ..runtime.kernel import Kernel
 
@@ -3739,6 +4210,27 @@ class CompileEnvironment:
         if not isinstance(hinted, sympy.Integer):
             return None
         return max(int(hinted), 2)
+
+    def record_host_helper_call(
+        self, result: torch.SymInt, operation: str, args: Sequence[object]
+    ) -> None:
+        """Record ``result``, the unbacked symbol the host helper
+        ``operation`` returned for ``args``, in ``host_helper_calls``; an
+        argument other than an integer or a SymInt records nothing."""
+        operands: list[int | sympy.Expr] = []
+        for arg in args:
+            if (
+                isinstance(arg, torch.SymInt)
+                and (expr := _symint_expr(arg)) is not None
+            ):
+                operands.append(expr)
+            elif type(arg) is int:
+                operands.append(arg)
+            else:
+                return
+        expr = _symint_expr(result)
+        assert expr is not None
+        self.host_helper_calls[expr] = (operation, tuple(operands))
 
     def config_value_symint(self, expression: ConfigValueExpression) -> torch.SymInt:
         """The unbacked symbol of the value ``expression`` computes from the
@@ -4790,15 +5282,16 @@ class LoopSpecBlockSizeSource(BlockSizeSource):
         size = block_size_info.size
         specs = env.config_spec.block_sizes
         block_id = block_size_info.block_id
-        # A size-1 dimension tiles by 1 unless the backend's tiles may exceed
-        # it and its block may overshoot (a matmul output dimension).
+        # A size-1 dimension tiles by 1 unless its block may overshoot (a
+        # matmul output dimension) and the backend's tiles may exceed it or
+        # the lowering that overshoots pads it (``pads_unit_extent``).
         if (
             isinstance(size, (int, torch.SymInt))
             and env.known_equal(size, 1)
             and (
-                not env.backend.tiles_exceed_extents
-                or block_id not in specs.valid_block_ids()
-                or specs.block_id_lookup(block_id).max_size <= 1
+                block_id not in specs.valid_block_ids()
+                or (spec := specs.block_id_lookup(block_id)).max_size <= 1
+                or not (env.backend.tiles_exceed_extents or spec.pads_unit_extent)
             )
         ):
             return 1

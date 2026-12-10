@@ -188,12 +188,16 @@ def cuda_binding(
 
             function = jagged_dense_bmm.fn
             arguments = tuple(inputs)
+        # The tests of this binding read plans and code as the default 32-bit
+        # index type spells them: the kernel names that type, whatever
+        # HELION_INDEX_DTYPE says.
         kernel = helion.kernel(
             function,
             backend="cute",
             static_shapes=static,
             autotune_effort="none",
             dot_precision=dot_precision,
+            index_dtype=torch.int32,
         )
         bound = kernel.bind(arguments)
         assert all(tensor.requires_grad for tensor in inputs[1:4])

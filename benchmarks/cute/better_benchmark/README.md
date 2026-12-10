@@ -39,11 +39,32 @@ at both.
   directory of Helion autotune cache entries (or autotune it), pin the
   configs into the kernels' decorators, and check that the file reproduces
   the compiled call bit for bit.
+- `rng_check.py`: the gate's judgment of outputs that depend on random draws.
+  A walk of the eager run finds the graph's random ops and the outputs they
+  reach. Tier A: an implementation that draws stock Inductor's stream must
+  match the default compile's outputs from the same generator states (seeds
+  1 and 2); where its draws are the compile's and only floats miss the
+  compile's values, those floats are judged against the float64 reference
+  with those draws, as deterministic outputs are. Tier B, where tier A
+  fails and the default compile's draws move with the generator (draws
+  from a seed input take tier A alone): the
+  implementation's draws are read back from its outputs (a keep mask, a
+  dropout output, raw draws), checked for their distribution and
+  independence (a keep mask's kept share, and the agreement of masks and
+  median-split raw draws with their neighbours, the other call and every
+  other random op's, within five standard deviations; neither raw draws
+  with another random op's draws nor any lag of the first 4M flattened
+  draws correlated past a Bonferroni bound; Kolmogorov-Smirnov and
+  chi-square tests at 1e-6), and substituted
+  into the float64 reference, which then judges the other drawn outputs
+  like deterministic ones. A graph whose draws neither tier can judge
+  (draws that reach the outputs only through a sort, or that a 16-bit
+  generator made) stays unmeasurable.
 - `check_port.py`: check a port on both Helion backends (optionally with random
   configs) against eager PyTorch and the anchored numerics gate, a loosened
   variant of better-benchmark's (it also accepts a one-ulp difference per
-  bf16 or fp16 element, and compares the outputs that depend on random
-  numbers with Inductor's). Like better-benchmark's, its reference is eager
+  bf16 or fp16 element, and judges the outputs that depend on random
+  numbers with `rng_check.py`). Like better-benchmark's, its reference is eager
   PyTorch on float64 copies of the inputs with the graph's own casts kept,
   so for a graph that converts to fp32 after its loads it is fp32 math
   (`common.AnchoredGate`). Integer and boolean outputs must equal eager's,
@@ -577,8 +598,9 @@ all, and two things move a sample of a small kernel by more than the 1% a
 comparison near parity is about:
 
 - Inductor's pick. A bench has a cache directory of its own, so coordinate
-  descent tunes `inductor_cd` and `inductor_max` (the options of
-  `mode="max-autotune"`, which include it) again in every process, and it
+  descent tunes `inductor_cd`, `inductor_cdmk` and `inductor_max` (the
+  options of `mode="max-autotune"`, which include it) again in every
+  process, and it
   does not end on the same config every time. Over eight processes of
   var_mean_c3ea8f7ce5c6 `inductor_cd` ended on `XBLOCK=1` with one warp,
   `XBLOCK=1` with two and `XBLOCK=2` with one, and read 10.5 to 11.1 us; the
@@ -586,9 +608,12 @@ comparison near parity is about:
   process (`RSPLIT_SIZE` 8, 16, 32 or 64), which moved those points'
   baselines by 8 to 21%. A bench record names the config that each Triton
   kernel of every Inductor compile (`inductor`, `inductor_cd`,
-  `inductor_max`) ended on (`inductor_configs`: block sizes, warps, stages,
-  a mix-order kernel's split size, registers), read from the kernels the
-  compiled code launches, and `report.py` lists them.
+  `inductor_cdmk`, `inductor_max`) ended on (`inductor_configs`: block
+  sizes, warps, stages, a mix-order kernel's split size, registers), read
+  from the kernels the compiled code launches, and `report.py` lists them.
+  `inductor_cdmk`'s multi-kernels pick their persistent or looped
+  reduction in each process too, at the warm-up call ahead of the capture;
+  its records list each pick (`multi_kernel_picks`).
 - Placement. A small kernel's reading depends on where its buffers lie in
   device memory. One CuTe config of that point read 11.05 to 12.07 us on six
   input sets of the same values in one process, timed in rotation, and
@@ -880,7 +905,7 @@ S=benchmarks/cute/better_benchmark
 scripts/gpu_board.py run --gpus $G --purpose "better-benchmark BASELINE" -- \
     python $S/campaign.py --selection $S/selection.json --run-dir RUN-BASELINE \
     --backends cute --configs-from RUN/configs --phases bench --bench-repeats 3 \
-    --bench-impls inductor,inductor_cd,inductor_max,oracle,helion_cute,memcopy \
+    --bench-impls inductor,inductor_cd,inductor_cdmk,inductor_max,oracle,helion_cute,memcopy \
     --gpus $G
 ```
 
@@ -912,7 +937,7 @@ record's `code_matches_autotune`). The environment needs:
 
 Where Helion+CuTe cannot run in an environment, bench the same listing
 without the port and without `--configs-from`
-(`--phases bench --bench-impls inductor,inductor_cd,inductor_max,oracle,memcopy`).
+(`--phases bench --bench-impls inductor,inductor_cd,inductor_cdmk,inductor_max,oracle,memcopy`).
 
 A baseline's kernel that fails to compile, or fails the gate, is an error
 or a `FAIL` of that Inductor compile in the record, like any other. Two
@@ -938,7 +963,7 @@ that no Inductor compile runs right behind Helion code (`bench.py`'s
 carryover check):
 
 ```
---impls inductor,inductor_cd,inductor_max,oracle,helion_triton,helion_cute,inductor_helion_pretuned,memcopy
+--impls inductor,inductor_cd,inductor_cdmk,inductor_max,oracle,helion_triton,helion_cute,inductor_helion_pretuned,memcopy
 ```
 
 - `inductor_helion_pretuned`: the output code in

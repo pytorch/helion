@@ -36,12 +36,17 @@ from ...program_id import _clone_stmt
 from ...program_id import _prune_dead_side_effect_free_generated_assignments
 from ...program_id import _stmt_name_uses
 from ..cutedsl_compat import emit_pipeline_advance
+from ..device_state import CuteTcgen05MatmulPlan
 from ..emitters.role_item_loop import RoleItemLoop
 from ..emitters.role_item_loop import StaticSchedulerHandle
 from ..emitters.role_item_loop import persistent_tile_scheduler_params_stmt
 from ..fallback_cluster import fallback_cluster_select
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
+from ..loop_nesting import k_loop_branches
+from ..loop_nesting import k_loop_in_a_loop
+from ..split_k_exchange import render_split_k_prologue_persistent
 from ..state import cute_env_state
 from ..strategies import TCGEN05_BATCH_RASTER_DEFAULT
 from ..strategies import TCGEN05_BATCH_RASTER_SLOWEST
@@ -61,12 +66,14 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES
 from ..tcgen05_constants import Tcgen05GroupedRuntimeTileField
 from ..tcgen05_constants import tcgen05_cluster_split_k
+from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from ..tcgen05_prologue import inline_floordiv_nonneg_expr
 from ..tcgen05_prologue import inline_mod_nonneg_expr
 from .aux_producer import plan_aux_producer_body
 from .knobs import CLUSTER_M_KEY
 from .knobs import CLUSTER_N_KEY
 from .knobs import clamp_cluster_extent
+from .knobs import clamp_cluster_m_extent
 from .knobs import parsed_int_knob
 from .scheduler_family import SchedulerFamily
 from .scheduler_family import select_scheduler_family
@@ -75,10 +82,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
+    import torch
+
     from ...inductor_lowering import CodegenState
     from ...program_id import PidDivisionExprs
     from ..cute_mma import _Tcgen05SchedPipelinePlan
-    from ..device_state import CuteTcgen05MatmulPlan
+    from ..device_state import Tcgen05EpiAuxLookahead
     from ..device_state import Tcgen05EpiRowPrefetch
 
 
@@ -524,6 +533,23 @@ class _RoleTileCounter:
         return [statement_from_string(f"{self.var} = {self.var} + cutlass.Int32(1)")]
 
 
+def _k_loop_is_nested(fn: DeviceFunction, k_loop: torch.fx.Graph) -> bool:
+    """Whether this config's code has the K loop with body ``k_loop`` inside
+    a loop of the tile loop (``k_loop_in_a_loop``, which also declines a host
+    worklist) or under a branch of it that the device decides, instead of in
+    the tile loop's own body. A branch whose test is a constant for this
+    config has its live side emitted where the ``_if`` stands
+    (``DeviceFunction.constexpr_taken_graph_id``) and decides nothing. A
+    dense product written without a K loop is planned with the K loop that
+    the full-slice rewrite writes where it stands, a statement of the tile
+    loop."""
+    graphs = fn.graph_infos()
+    return k_loop_in_a_loop(graphs, k_loop) or any(
+        fn.constexpr_taken_graph_id(call) is None
+        for call in k_loop_branches(graphs, k_loop)
+    )
+
+
 _TCGEN05_GROUPED_SELECTED_MAILBOX_CTA_M = 0
 
 
@@ -601,7 +627,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         if (plan := self._tcgen05_plan()) is not None:
             return plan.cluster_m
         config = DeviceFunction.current().config
-        return clamp_cluster_extent(parsed_int_knob(config, CLUSTER_M_KEY, 1))
+        return clamp_cluster_m_extent(parsed_int_knob(config, CLUSTER_M_KEY, 1))
 
     def _tcgen05_cluster_n(self) -> int:
         # The tcgen05 plan owns ``cluster_n`` once the matmul plan has been
@@ -609,9 +635,17 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # the plan). Outside the matmul codegen path the helper falls back
         # to the config knob; non-tcgen05 paths see cluster_n=1 from the
         # config default and never reach this method's result anyway.
+        # A one-CTA K-split cluster (``tcgen05_cluster_split_k_one_cta``)
+        # launches ``(1, S, 1)`` clusters whose N lanes are the K splits:
+        # the launch, the capacity and the scheduler see its S, as they see
+        # the 4-CTA K-split cluster's 2.
         if (plan := self._tcgen05_plan()) is not None:
-            return plan.cluster_n
+            return (
+                plan.cluster_split_k if plan.cluster_split_k_one_cta else plan.cluster_n
+            )
         config = DeviceFunction.current().config
+        if tcgen05_cluster_split_k_one_cta(config):
+            return tcgen05_cluster_split_k(config)
         return clamp_cluster_extent(parsed_int_knob(config, CLUSTER_N_KEY, 1))
 
     def _tcgen05_cluster_split_k(self) -> int:
@@ -631,6 +665,47 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         except NoCurrentFunction:
             return 1
         return tcgen05_cluster_split_k(config)
+
+    def _tcgen05_persistent_split_k(self) -> int:
+        """K splits per output tile of a persistent ``tcgen05_split_k``
+        (``CuteTcgen05MatmulPlan.persistent_split_k``), each a work unit of
+        the scheduler's dim 2; 1 before the plan is registered (the decisions
+        made ahead of it read dims 0 and 1 only)."""
+        plan = self._tcgen05_plan()
+        return plan.persistent_split_k if plan is not None else 1
+
+    def _tcgen05_persistent_split_k_stmts(self, split_coord: str) -> list[ast.stmt]:
+        """The unit's split index and K range, read from its work tile's dim
+        2 (``split_coord``: the static scheduler's ``work_tile.tile_idx[2]``,
+        or slot 2 of the mailbox a scheduler warp fills;
+        ``split_k_exchange.render_split_k_prologue_persistent``)::
+
+            tcgen05_split_k_idx = cutlass.Int32(work_tile.tile_idx[2])
+            tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(85) + ...
+            ...
+            tcgen05_split_k_end = cutlass.min(tcgen05_split_k_tile_end * ...)
+        """
+        plan = self._tcgen05_plan()
+        if plan is None or plan.persistent_split_k <= 1:
+            return []
+        assert plan.persistent_split_k_geometry is not None
+        k_tiles, bk, k_size = plan.persistent_split_k_geometry
+        idx, tile_begin, tile_end, k_begin, k_end = plan.persistent_split_k_names
+        return [
+            statement_from_string(line)
+            for line in render_split_k_prologue_persistent(
+                splits=plan.persistent_split_k,
+                k_tiles=k_tiles,
+                bk=bk,
+                k_size=k_size,
+                split_coord=split_coord,
+                idx=idx,
+                tile_begin=tile_begin,
+                tile_end=tile_end,
+                k_begin=k_begin,
+                k_end=k_end,
+            )
+        ]
 
     def _tcgen05_fallback_cluster(self) -> bool:
         """``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its
@@ -689,9 +764,17 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         """
         problem = self._tcgen05_num_tiles_expr(is_device=True, cluster_n=cluster_n)
         l2_swizzle = self._tcgen05_l2_swizzle_size()
+        # A 4x1 cluster (two CtaGroup.TWO pairs along M multicasting B) walks
+        # N fastest (vertical raster) so consecutive clusters keep the same
+        # M-cluster's wide A rows hot in L2 (GB300 5120x1000x2880: 21.15 vs
+        # 21.92 us sustained vs raster_along_m=True). Keep cluster_m <= 2
+        # byte-identical.
+        raster_suffix = (
+            ", raster_along_m=False" if cluster_m > 2 and cluster_n == 1 else ""
+        )
         if l2_swizzle <= 1:
-            return f"{problem}, ({cluster_m}, {cluster_n}, 1)"
-        return f"{problem}, ({cluster_m}, {cluster_n}, 1), swizzle_size={l2_swizzle}"
+            return f"{problem}, ({cluster_m}, {cluster_n}, 1){raster_suffix}"
+        return f"{problem}, ({cluster_m}, {cluster_n}, 1), swizzle_size={l2_swizzle}{raster_suffix}"
 
     def _tcgen05_is_two_cta(self) -> bool:
         if (plan := self._tcgen05_plan()) is not None:
@@ -859,6 +942,18 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         """
         identity = tuple(range(len(self.pid_info)))
         if not self._tcgen05_batched_grid():
+            plan = self._tcgen05_plan()
+            if (
+                isinstance(plan, CuteTcgen05MatmulPlan)
+                and len(self.pid_info) == 2
+                and plan.cluster_m > 2
+                and plan.swap_ab
+            ):
+                # Swapped 4x1 cluster: logical axis 1 is the MMA's physical M
+                # (two consecutive pairs per cluster sharing physical N = axis 0
+                # by B multicast). Put axis 1 on scheduler dim 0 so both pairs
+                # receive the same axis-0 tile and consecutive axis-1 tiles.
+                return (1, 0)
             return identity
         if self._tcgen05_batch_raster() == TCGEN05_BATCH_RASTER_SLOWEST:
             return (1, 2, 0)
@@ -871,14 +966,14 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
     ) -> list[str]:
         dims = self._tcgen05_output_tile_dims_expr(is_device=is_device)
         axes = self._tcgen05_scheduler_axes(cluster_n=cluster_n)
-        if len(axes) == 3:
-            dims = [dims[axis] for axis in axes]
+        if axes != tuple(range(len(self.pid_info))):
+            dims[: len(axes)] = [dims[axis] for axis in axes]
         if self._tcgen05_is_two_cta():
-            # CtaGroup.TWO uses two CTAs to produce one logical tile along
-            # the scheduler's dim 0. Model that dim as CTA slots, then
-            # collapse back to the logical coordinate when binding
-            # virtual_pid for PID decomposition.
-            dims[0] = f"({dims[0]}) * {self._tcgen05_cluster_m()}"
+            # CtaGroup.TWO uses two CTAs (V=2) to produce one logical tile along
+            # the scheduler's dim 0 (at cluster_m=4, each 4-CTA cluster covers
+            # two consecutive logical tiles along dim 0). Model that dim as CTA
+            # slots, then collapse back by 2 when binding virtual_pid.
+            dims[0] = f"({dims[0]}) * 2"
         if (split := self._tcgen05_cluster_split_k()) > 1:
             # A K-split cluster's two pairs take one output tile: the
             # scheduler walks ``split`` virtual N tiles per output tile, so
@@ -889,6 +984,16 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             #         // _BLOCK_SIZE_0 * 2, ((512 + _BLOCK_SIZE_1 - 1)
             #         // _BLOCK_SIZE_1) * 2, 1), (2, 2, 1))
             dims[1] = f"({dims[1]}) * {split}"
+        if (split := self._tcgen05_persistent_split_k()) > 1:
+            # A persistent split: dim 2 (an unbatched kernel's L extent of
+            # one) carries each output tile's K splits as units of their own
+            # (1024x768 on 128x128 tiles, three splits):
+            #
+            #     PersistentTileSchedulerParams(((1024 + _BLOCK_SIZE_0 - 1)
+            #         // _BLOCK_SIZE_0, (768 + _BLOCK_SIZE_1 - 1)
+            #         // _BLOCK_SIZE_1, (1) * 3), (1, 1, 1))
+            assert len(dims) == 3
+            dims[2] = f"({dims[2]}) * {split}"
         # cluster_n>1 leaves the scheduler N dim equal to the logical N
         # tile count; the cluster_shape ``(cluster_m, cluster_n, 1)``
         # passed to ``PersistentTileSchedulerParams`` allocates one
@@ -1110,8 +1215,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
     def _tcgen05_max_persistent_work_clusters_expr(self) -> str:
         """Return the launch-grid persistent work-cluster capacity.
 
-        Capacity is in cluster slots; divide by ``cluster_m`` (V-pair
-        size) so each cluster slot consumes one SM regardless of
+        Capacity is in cluster slots; for two-CTA V-pairs (``cluster_m == 2``)
+        divide by ``cluster_m`` so each pair slot consumes two SMs regardless of
         ``cluster_n``. Independent of ``cluster_n`` so cluster_n=2
         does not collapse the launch to one wave.  Batched cluster_n=2
         grids (whose 4-CTA clusters outnumber the SMs: 16 x 512x768x1024
@@ -1163,6 +1268,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             # keeps its CTAs persistent over several tiles instead of
             # launching a second hardware wave of one-tile CTAs (see
             # ``TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY``).
+            return self._tcgen05_whole_cluster_capacity_expr()
+        if cluster_m > 2:
+            # 4x1 clusters (two V-pairs stacked along M) co-schedule fewer
+            # whole clusters than ``_NUM_SM // 4`` (e.g. 33 vs 37 on B200,
+            # 36 vs 38 on GB300), so cap at ``_MAX_ACTIVE_CLUSTERS`` to avoid
+            # spilling surplus clusters into a second hardware wave.
             return self._tcgen05_whole_cluster_capacity_expr()
         return f"max(1, ({self.grid_size_expr}) // {cluster_m})"
 
@@ -1232,10 +1343,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
 
     def _tcgen05_logical_m_coord_expr(self, coord: str) -> str:
         if self._tcgen05_is_two_cta():
-            cluster_m = self._tcgen05_cluster_m()
-            return inline_floordiv_nonneg_expr(
-                coord, f"cutlass.Int32({cluster_m})", cluster_m
-            )
+            return inline_floordiv_nonneg_expr(coord, "cutlass.Int32(2)", 2)
         return coord
 
     def _tcgen05_linear_virtual_pid_expr(
@@ -1426,8 +1534,9 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             second_coord = f"(({pid}) % ({num_pid_in_group})) // ({group_size})"
             return first_coord, second_coord
 
-        # M and N are the trailing two PID axes (mirrors
-        # ``_specialized_mma_root_mn_block_ids``). The consumers' decode works
+        # M and N are the trailing two PID axes, the program's output axes
+        # (a swapped GEMM's PID order is the MMA's (N, M); the decode below
+        # works in PID order either way). The consumers' decode works
         # on PID order: ``L2GroupingProgramIDs.codegen`` groups the two
         # fastest axes, pid_0 and pid_1, and decomposes a slower one in order
         # (as the plain decomposition does). On a batched grid, PID order
@@ -1836,7 +1945,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # body before the partitioner ran, or a tag buried in a
         # container the recursion does not enter (anything other than
         # a top-level ``for`` / ``while``). Either case would silently
-        # drop the role gate, so we assert below.
+        # drop the role gate: below, a kernel whose K loop is nested is
+        # refused by name and any other miss asserts.
         visited_role_ids: set[int] = set()
 
         def role_predicate_for(stmt: ast.stmt) -> str | None:
@@ -1923,6 +2033,26 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
 
         registered_role_ids = frozenset(role_predicates_by_id)
         missed_ids = registered_role_ids - visited_role_ids
+        k_loop = cute_state.tcgen05.matmul_plan_graph
+        if (
+            missed_ids
+            and k_loop is not None
+            and _k_loop_is_nested(device_function, k_loop)
+        ):
+            # The roles' statements are gated at the top of the per-tile
+            # body, the K loop's own one level in. A product that a loop of
+            # the tile loop runs, or a branch of it that the device decides,
+            # has them elsewhere: outside the per-tile body with its loop,
+            # or under the branch. That is what the kernel says, not a
+            # registration to assert on. A branch this config folds leaves
+            # the K loop where the `_if` stands: a miss there asserts.
+            raise exc.BackendUnsupported(
+                "cute",
+                "a persistent tcgen05 kernel runs a product whose K loop is a "
+                "statement of its tile loop; this kernel has the K loop inside "
+                "another loop or a branch of it (pid_type='flat' has no "
+                "persistent schedule)",
+            )
         assert not missed_ids, (
             f"{len(missed_ids)} tcgen05 role-tagged statement(s) were "
             "registered but not visited by the role partitioner. Top-level "
@@ -2135,7 +2265,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         )
         use_validated_two_cta_role_local_body = (
             has_all_role_local_bodies
-            and layout.cluster_m == 2
+            and layout.cluster_m in (2, 4)
             and self._tcgen05_has_validated_role_local_two_cta_runtime()
             and not is_multi_root
         )
@@ -2184,7 +2314,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
         if self._tcgen05_uses_staged_work_tile_mailbox() and not omit_shared_loop:
             raise exc.InvalidConfig(
-                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY}=2 requires omitted "
+                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY} > 1 requires omitted "
                 "shared-loop full role-local scheduler codegen"
             )
         if use_role_local_body:
@@ -2215,13 +2345,22 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # scheduler and residual loop.
         if not omit_shared_loop:
             setup.extend(self._build_tcgen05_persistent_prelude(layout))
-        elif self._tcgen05_has_scheduler_warp():
+        elif (
+            self._tcgen05_has_scheduler_warp()
+            and not device_function.cute_state.tcgen05.clc_direct_multicast
+        ):
             # ``ROLE_LOCAL_WITH_SCHEDULER`` skips the shared loop but
             # *does* need the per-CTA work-tile SMEM mailbox: the
             # scheduler warp publishes per-tile coords there and
             # consumer warps read them after ``consumer_wait``.
+            # Direct multicast CLC delivers responses directly to each
+            # CTA's CLC response slots, so no work-tile mailbox is needed.
             setup.extend(
                 self._build_tcgen05_work_tile_smem_alloc(layout, staged_ok=True)
+            )
+        elif device_function.cute_state.tcgen05.clc_direct_multicast:
+            assert self._scheduler_family() is SchedulerFamily.CLC, (
+                "clc_direct_multicast requires SchedulerFamily.CLC"
             )
         setup.extend(hoisted_setup)
         if use_role_local_body:
@@ -2599,11 +2738,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
             plan = self._tcgen05_plan()
             assert plan is not None and (
-                (plan.is_clc_persistent and plan.cluster_m > 1)
+                plan.is_clc_persistent
                 or self._scheduler_family() is SchedulerFamily.GROUPED_MAILBOX
             ), (
-                "staged work-tile mailbox is only validated for clustered CLC "
-                "and the grouped N,M worklist scheduler"
+                "staged work-tile mailbox is only validated for the CLC "
+                "scheduler and the grouped N,M worklist scheduler"
             )
             stage_count = self._tcgen05_sched_stage_count()
             alloc_extent = f"cutlass.Int32({field_count * stage_count})"
@@ -2931,6 +3070,19 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         assert not row_prefetches or family is SchedulerFamily.STATIC, (
             "the staged-row lookahead needs the static role-local scheduler"
         )
+        aux_lookahead = (
+            device_function.cute_state.tcgen05.epi_aux_lookahead
+            if role_block.role_predicate == self._tcgen05_epi_role_predicate()
+            else None
+        )
+        assert aux_lookahead is None or family in (
+            SchedulerFamily.STATIC,
+            SchedulerFamily.SCHEDULER_WARP,
+            SchedulerFamily.CLC,
+        ), (
+            "the epilogue-issued aux ring's lookahead needs a static, "
+            "scheduler-warp, or CLC role-local scheduler"
+        )
         if family.uses_worklist:
             return self._build_grouped_worklist_nm_role_local_while(
                 device_function,
@@ -2944,7 +3096,14 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 emit_pdl_wait=emit_pdl_wait,
                 initialize_tile_counter=initialize_tile_counter,
             )
-        if family in (SchedulerFamily.SCHEDULER_WARP, SchedulerFamily.CLC):
+        clc_direct_multicast = (
+            family is SchedulerFamily.CLC
+            and device_function.cute_state.tcgen05.clc_direct_multicast
+        )
+        if not clc_direct_multicast and family in (
+            SchedulerFamily.SCHEDULER_WARP,
+            SchedulerFamily.CLC,
+        ):
             return self._build_role_local_while_with_scheduler(
                 device_function,
                 layout,
@@ -2956,6 +3115,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 initialize_tile_counter=initialize_tile_counter,
                 store_aux_per_tile_stmts=store_aux_per_tile_stmts,
                 store_aux_predicate=store_aux_predicate,
+                aux_lookahead=aux_lookahead,
             )
         if family is SchedulerFamily.GROUPED_STATIC:
             return self._build_generic_grouped_static_role_local_while(
@@ -2975,7 +3135,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 role_prelude_stmts=role_prelude_stmts,
                 initialize_tile_counter=initialize_tile_counter,
             )
-        assert family is SchedulerFamily.STATIC
+        assert family is SchedulerFamily.STATIC or clc_direct_multicast
         assert store_aux_per_tile_stmts is None, (
             "store-warp aux merge requires ROLE_LOCAL_WITH_SCHEDULER"
         )
@@ -3004,6 +3164,9 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             # tile's address math (``cute_mma``), not in its prelude.
             and not device_function.cute_state.tcgen05.tma_role_wait_per_tile
         )
+        # Direct-multicast CLC always launches with ``use_pdl=True`` and hands
+        # Tile 0 to the epilogue without a scheduler handshake, so its epilogue
+        # role always emits a prelude wait even when ``cute_pdl=False``.
         # ``cute_pdl`` (``cute_mma``'s ``tcgen05_pdl_launch``): the TMA-load
         # warp waits before its first load and the epilogue warps before
         # their first auxiliary load; every other global access follows one
@@ -3025,6 +3188,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 self._tcgen05_is_two_cta()
                 and (
                     tma_load_role
+                    or (
+                        clc_direct_multicast
+                        and role_block.role_predicate
+                        == self._tcgen05_epi_role_predicate()
+                    )
                     or materialized_pdl
                     and device_function.config.get("tcgen05_epilogue_fanout")
                     == "shared"
@@ -3100,6 +3268,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             statement_from_string(
                 f"{self.virtual_pid_var} = {linear_pid_expr_for(sched.work_tile_var)}"
             ),
+            # A persistent split: the unit's split index and K range, which
+            # the role's K loop and the epilogue's exchange read.
+            *self._tcgen05_persistent_split_k_stmts(
+                f"{sched.work_tile_var}.tile_idx[2]"
+            ),
             *(dependency_stmts or ()),
             *role_block.stmts,
             *tile_counter.increment_stmts(),
@@ -3121,6 +3294,26 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             # Consumed: the copies exist once, and a loop built any other way
             # leaves them behind for the check after the role loops.
             device_function.cute_state.tcgen05.epi_row_prefetches = []
+        if aux_lookahead is not None:
+            plan = self._tcgen05_plan()
+            assert plan is not None and not plan.one_shot_role_scheduler
+            aux_prelude, aux_per_tile = self._tcgen05_aux_lookahead_stmts(
+                device_function,
+                aux_lookahead,
+                sched_params_var=sched_params_var,
+                scheduler_var_prefix=scheduler_var_prefix,
+                dependency_stmts=dependency_stmts or [],
+                linear_pid_expr_for=linear_pid_expr_for,
+            )
+            prelude.extend(aux_prelude)
+            lookahead_per_tile = [*aux_per_tile, *lookahead_per_tile]
+            # Behind the tile's body (logical tiles only): the next tile's
+            # first ring stages are in flight when it is a logical tile.
+            per_tile_body.append(
+                statement_from_string(f"{aux_lookahead.issued} = {aux_lookahead.valid}")
+            )
+            # Consumed, as the staged rows are.
+            device_function.cute_state.tcgen05.epi_aux_lookahead = None
         last_tile_next_work = (
             device_function.cute_state.tcgen05.epi_last_tile_next_work
             if role_block.role_predicate == self._tcgen05_epi_role_predicate()
@@ -3159,6 +3352,132 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             ]
             # Consumed: one epilogue role binds it.
             device_function.cute_state.tcgen05.epi_last_tile_next_work = ""
+        if clc_direct_multicast:
+            sched_plan = self._tcgen05_sched_pipeline_plan()
+            assert sched_plan is not None and sched_plan.clc_multicast
+            clc_pipeline = sched_plan.pipeline
+            clc_consumer_state = sched_plan.consumer_state
+            clc_response_ptr = sched_plan.clc_response_smem_ptr
+            valid_var = device_function.new_var(f"{scheduler_var_prefix}_clc_valid")
+            tile_coord_vars = [
+                device_function.new_var(f"{scheduler_var_prefix}_tile_{axis_idx}")
+                for axis_idx in range(len(self.pid_info))
+            ]
+            uses_tile_coords = any(
+                self.virtual_pid_var in _stmt_name_uses(stmt)[0]
+                for stmt in (*(dependency_stmts or ()), *role_block.stmts)
+            )
+            if uses_tile_coords:
+                for axis_idx, coord_var in enumerate(tile_coord_vars):
+                    prelude.append(
+                        statement_from_string(
+                            f"{coord_var} = {sched.work_tile_var}.tile_idx[{axes.index(axis_idx)}]"
+                        )
+                    )
+            prelude.append(
+                statement_from_string(
+                    f"{valid_var} = cutlass.Int32(1) "
+                    f"if {sched.work_tile_var}.is_valid_tile else cutlass.Int32(0)"
+                )
+            )
+            clc_linear_pid = self._tcgen05_linear_virtual_pid_from_coords_expr(
+                tile_coord_vars,
+                pair_axis=axes[0],
+                count_dtype=self.grouped_count_dtype(self.l2_group_size),
+            )
+            clc_body: list[ast.stmt] = [
+                *(
+                    [
+                        statement_from_string(
+                            f"{self.virtual_pid_var} = {clc_linear_pid}"
+                        )
+                    ]
+                    if uses_tile_coords
+                    else []
+                ),
+                *(dependency_stmts or ()),
+                *role_block.stmts,
+                *tile_counter.increment_stmts(),
+            ]
+            bidx_var = device_function.new_var(f"{scheduler_var_prefix}_clc_bidx")
+            bidy_var = device_function.new_var(f"{scheduler_var_prefix}_clc_bidy")
+            bidz_var = device_function.new_var(f"{scheduler_var_prefix}_clc_bidz")
+            clc_item_tail: list[ast.stmt] = [
+                statement_from_string(
+                    f"{clc_pipeline}.consumer_wait({clc_consumer_state})"
+                ),
+                statement_from_string(
+                    f"({bidx_var}, {bidy_var}, {bidz_var}, {valid_var}) = "
+                    f"cute.arch.clc_response({clc_response_ptr} + {clc_consumer_state}.index)"
+                ),
+                statement_from_string("cute.arch.fence_view_async_shared()"),
+                statement_from_string("cute.arch.sync_warp()"),
+                statement_from_string(
+                    "with cute.arch.elect_one():\n"
+                    f"    {clc_pipeline}.consumer_release({clc_consumer_state})"
+                ),
+                statement_from_string(emit_pipeline_advance(clc_consumer_state)),
+            ]
+            if uses_tile_coords:
+                next_wt_var = device_function.new_var(
+                    f"{scheduler_var_prefix}_clc_next_work"
+                )
+                decode_body: list[ast.stmt] = [
+                    statement_from_string(
+                        f"{sched.sched_var}._current_work_linear_idx = {bidz_var}"
+                    ),
+                ]
+                fb_var = device_function.cute_state.tcgen05.fallback_cluster_var
+                if fb_var is not None:
+                    decode_body.append(
+                        create(
+                            ast.If,
+                            test=expr_from_string(fb_var),
+                            body=[
+                                statement_from_string(
+                                    f"{sched.sched_var}.cta_id_in_cluster = ("
+                                    "cute.arch.make_warp_uniform("
+                                    f"cute.arch.block_idx_in_cluster()) % cutlass.Int32({layout.cluster_m}), "
+                                    f"{bidy_var} % cutlass.Int32({layout.cluster_n}), "
+                                    "cutlass.Int32(0))"
+                                )
+                            ],
+                            orelse=[],
+                        )
+                    )
+                decode_body.append(
+                    statement_from_string(
+                        f"{next_wt_var} = {sched.sched_var}.get_current_work()"
+                    )
+                )
+                for axis_idx, coord_var in enumerate(tile_coord_vars):
+                    decode_body.append(
+                        statement_from_string(
+                            f"{coord_var} = {next_wt_var}.tile_idx[{axes.index(axis_idx)}]"
+                        )
+                    )
+                clc_item_tail.append(
+                    create(
+                        ast.If,
+                        test=expr_from_string(f"{valid_var} != cutlass.Int32(0)"),
+                        body=decode_body,
+                        orelse=[],
+                    )
+                )
+            clc_role_tail: list[ast.stmt] = (
+                [statement_from_string("cute.arch.griddepcontrol_launch_dependents()")]
+                if role_block.role_predicate == self._tcgen05_tma_load_role_predicate()
+                and device_function.cute_state.tcgen05.pdl_clc_after_tma_release
+                else []
+            )
+            return RoleItemLoop(
+                role_block.role_predicate,
+                prelude,
+                f"{valid_var} != cutlass.Int32(0)",
+                body=clc_body,
+                item_tail=clc_item_tail,
+                tail=clc_role_tail,
+            ).build()
         if (plan := self._tcgen05_plan()) is not None and plan.one_shot_role_scheduler:
             assert not last_tile_next_work
             return RoleItemLoop(
@@ -3307,6 +3626,113 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         per_tile = [
             statement_from_string(f"{work} = {sched}.get_current_work()"),
             *step("row_lookahead"),
+        ]
+        return prelude, per_tile
+
+    def _tcgen05_aux_lookahead_bind_stmts(
+        self,
+        device_function: DeviceFunction,
+        lookahead: Tcgen05EpiAuxLookahead,
+        *,
+        dependency_stmts: list[ast.stmt],
+        next_linear_pid_expr: str,
+    ) -> list[ast.stmt]:
+        """Compute renamed next-tile coordinates from ``next_linear_pid_expr``
+        and bind the lookahead TMA partitions."""
+        selected = self._role_local_dependency_stmts(
+            dependency_stmts,
+            [statement_from_string(coordinate) for coordinate in lookahead.coordinates],
+        )
+        mapping = {
+            self.virtual_pid_var: device_function.new_var(
+                f"{self.virtual_pid_var}_aux_lookahead"
+            )
+        }
+        for stmt in selected:
+            mapping.update(
+                {
+                    name: device_function.new_var(f"{name}_aux_lookahead")
+                    for name in _stmt_name_uses(stmt)[1]
+                }
+            )
+
+        def translate(expr: str) -> str:
+            parsed = ast.parse(expr, mode="eval")
+            renamed = ast.unparse(ast_rename(parsed, mapping))
+            assert renamed != ast.unparse(ast.parse(expr, mode="eval")), (
+                f"aux lookahead coordinate {expr!r} was not renamed from "
+                "dependency_stmts"
+            )
+            return renamed
+
+        return [
+            statement_from_string(
+                f"{mapping[self.virtual_pid_var]} = {next_linear_pid_expr}"
+            ),
+            *(ast_rename(_clone_stmt(stmt), mapping) for stmt in selected),
+            *ast.parse(lookahead.bind(translate)).body,
+        ]
+
+    def _tcgen05_aux_lookahead_stmts(
+        self,
+        device_function: DeviceFunction,
+        lookahead: Tcgen05EpiAuxLookahead,
+        *,
+        sched_params_var: str,
+        scheduler_var_prefix: str,
+        dependency_stmts: list[ast.stmt],
+        linear_pid_expr_for: Callable[[str], str],
+    ) -> tuple[list[ast.stmt], list[ast.stmt]]:
+        """Name the next tile's partitions of the epilogue-issued aux ring.
+
+        A second scheduler walks one step ahead of the role's own (as the
+        staged-row lookahead does); the next tile's coordinates come from a
+        renamed copy of the part of the PID decomposition the partitions
+        read. Generated for the epilogue role of bf16 16384x768x768 + bias +
+        residual on 256x256 pairs (``la`` abbreviates
+        ``<scheduler_var_prefix>_aux_lookahead``)::
+
+            la_sched = cutlass.utils.StaticPersistentTileScheduler.create(...)
+            la_sched.advance_to_next_work()
+            tcgen05_aux_next_issued = cutlass.Boolean(False)
+            while <role work tile>.is_valid_tile:
+                la_work = la_sched.get_current_work()
+                tcgen05_aux_next_valid = la_work.is_valid_tile
+                virtual_pid_aux_lookahead = <la_work's linear pid>
+                ...  # pid_0 / tile_offset_0 / ... of that tile, renamed
+                ...  # its TMA partitions (``Tcgen05EpiAuxLookahead.bind``)
+                la_sched.advance_to_next_work()
+                ...  # this tile; its last refills issue the next tile's
+                ...  # first stages when tcgen05_aux_next_valid
+                tcgen05_aux_next_issued = tcgen05_aux_next_valid
+
+        The next work tile counts only when the role will run it: a padding
+        slot of the scheduler is no logical tile, so the tile after it
+        prefetches its own stages. The partitions are computed for an
+        invalid next tile too (pointer arithmetic, no access); nothing is
+        issued from them then.
+        """
+        sched = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_sched")
+        work = device_function.new_var(f"{scheduler_var_prefix}_aux_lookahead_work")
+        padding = self._tcgen05_work_tile_padding_predicate(work)
+        logical = f"{work}.is_valid_tile" + (f" and ({padding})" if padding else "")
+        prelude = [
+            statement_from_string(
+                f"{sched} = {StaticSchedulerHandle.static_create_expr(sched_params_var)}"
+            ),
+            statement_from_string(f"{sched}.advance_to_next_work()"),
+            statement_from_string(f"{lookahead.issued} = cutlass.Boolean(False)"),
+        ]
+        per_tile = [
+            statement_from_string(f"{work} = {sched}.get_current_work()"),
+            statement_from_string(f"{lookahead.valid} = {logical}"),
+            *self._tcgen05_aux_lookahead_bind_stmts(
+                device_function,
+                lookahead,
+                dependency_stmts=dependency_stmts,
+                next_linear_pid_expr=linear_pid_expr_for(work),
+            ),
+            statement_from_string(f"{sched}.advance_to_next_work()"),
         ]
         return prelude, per_tile
 
@@ -4117,6 +4543,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         initialize_tile_counter: bool = True,
         store_aux_per_tile_stmts: list[ast.stmt] | None = None,
         store_aux_predicate: str | None = None,
+        aux_lookahead: Tcgen05EpiAuxLookahead | None = None,
     ) -> ast.stmt:
         """``ROLE_LOCAL_WITH_SCHEDULER`` consumer-side role-local while.
 
@@ -4181,10 +4608,13 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # reconstruct the linear pid the same way the MONOLITHIC path
         # does, just sourcing from SMEM coords instead of the
         # work_tile object.
+        # A persistent split also reads the unit's split, the work tile's
+        # dim 2, which the scheduler warp publishes in mailbox slot 2.
+        split = self._tcgen05_persistent_split_k() > 1
         snapshot = _SchedMailboxSnapshot.create(
             device_function,
             scheduler_var_prefix,
-            tuple(range(len(self.pid_info))),
+            tuple(range(max(len(self.pid_info), 3 if split else 0))),
             remote_release=self._tcgen05_sched_releases_to_leader(),
         )
         handshake = self._sched_consumer_handshake(layout, valid_var, snapshot)
@@ -4194,6 +4624,15 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             else self._tcgen05_work_tile_slot(layout, i)
             for i in range(len(self.pid_info))
         ]
+        split_stmts = (
+            self._tcgen05_persistent_split_k_stmts(
+                snapshot.fields[2]
+                if snapshot is not None
+                else self._tcgen05_work_tile_slot(layout, 2)
+            )
+            if split
+            else []
+        )
         coord_terms, pair_axis = self._tcgen05_mailbox_coord_terms(mailbox_slots)
         linear_pid_expr = self._tcgen05_linear_virtual_pid_from_coords_expr(
             coord_terms,
@@ -4211,27 +4650,70 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # role processes the current tile.
         item_head = [
             statement_from_string(f"{self.virtual_pid_var} = {linear_pid_expr}"),
+            # (read ahead of the release, after which the scheduler warp may
+            # refill the mailbox)
+            *split_stmts,
             *handshake.release(),
         ]
         body: list[ast.stmt] = [*(dependency_stmts or ())]
-        # Cycle-94 merge: inject the store warp's aux GMEM->SMEM residual
-        # producer body AFTER the tile coords are materialized and BEFORE the
-        # store body (whose epi-warp consumers read the freshly staged aux),
-        # gated on the store-warp predicate so only the single producer warp
-        # issues the loads. The epi loop already owns the per-warp sched
-        # handshake, so the injected body carries no sched wait/release.
-        if store_aux_per_tile_stmts is not None:
-            assert store_aux_predicate is not None
-            body.append(
-                create(
-                    ast.If,
-                    test=expr_from_string(store_aux_predicate),
-                    body=[_clone_stmt(stmt) for stmt in store_aux_per_tile_stmts],
-                    orelse=[],
+        if aux_lookahead is not None:
+            assert store_aux_per_tile_stmts is None
+            # Cross-tile aux-ring lookahead over the scheduler mailbox: after
+            # decoding the current tile's coordinates and releasing its
+            # scheduler stage in ``item_head``, wait for the next published
+            # tile (or sentinel) so this tile's trailing aux refills can
+            # prefetch the next tile's initial subtiles while the current
+            # epilogue and next MMA run. Liveness (static scheduler warp and
+            # CLC, for any acc_stages >= 1 and sched_stage_count >= 1):
+            # publishing tile t+1 depends only on the TMA-load warp's CLC
+            # throttle credit (issued at the start of tile t, before its
+            # K-loop; CLC only) and on every consumer releasing the mailbox
+            # stage reused for t+1. The epilogue already released tile t in
+            # ``item_head``, and neither condition waits on this epilogue's
+            # tile-t work after the wait, so there is no cycle.
+            prelude.append(
+                statement_from_string(
+                    f"{aux_lookahead.issued} = cutlass.Boolean(False)"
                 )
             )
-        body.extend(role_block.stmts)
-        body.extend(tile_counter.increment_stmts())
+            body.extend(handshake.wait())
+            body.append(statement_from_string(f"{aux_lookahead.valid} = {valid_var}"))
+            body.extend(
+                self._tcgen05_aux_lookahead_bind_stmts(
+                    device_function,
+                    aux_lookahead,
+                    dependency_stmts=dependency_stmts or [],
+                    next_linear_pid_expr=linear_pid_expr,
+                )
+            )
+            body.extend(role_block.stmts)
+            body.append(
+                statement_from_string(f"{aux_lookahead.issued} = {aux_lookahead.valid}")
+            )
+            body.extend(tile_counter.increment_stmts())
+            device_function.cute_state.tcgen05.epi_aux_lookahead = None
+            item_tail: list[ast.stmt] = []
+        else:
+            # Cycle-94 merge: inject the store warp's aux GMEM->SMEM residual
+            # producer body AFTER the tile coords are materialized and BEFORE
+            # the store body (whose epi-warp consumers read the freshly staged
+            # aux), gated on the store-warp predicate so only the single
+            # producer warp issues the loads. The epi loop already owns the
+            # per-warp sched handshake, so the injected body carries no sched
+            # wait/release.
+            if store_aux_per_tile_stmts is not None:
+                assert store_aux_predicate is not None
+                body.append(
+                    create(
+                        ast.If,
+                        test=expr_from_string(store_aux_predicate),
+                        body=[_clone_stmt(stmt) for stmt in store_aux_per_tile_stmts],
+                        orelse=[],
+                    )
+                )
+            body.extend(role_block.stmts)
+            body.extend(tile_counter.increment_stmts())
+            item_tail = handshake.wait()
         # Every lane releases the sentinel, matching the per-tile handshake.
         # Cycle-94 merge: no post-loop aux producer tail is injected. The store
         # warp's aux producer_state advance lives inside the per-tile store-warp
@@ -4246,7 +4728,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             valid_var,
             item_head=item_head,
             body=body,
-            item_tail=handshake.wait(),
+            item_tail=item_tail,
             tail=handshake.release(),
         ).build()
 
@@ -4599,6 +5081,34 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 ),
             ]
 
+        def mn_mixed_rows_stmts() -> list[ast.stmt]:
+            """Take the panel's row index as a position in the mixed order.
+
+            ``grouped_mixed_row_tile`` on the device: the panel above left
+            the index of a row cluster of the matched group, every one of
+            them once, and this maps them onto themselves.
+            """
+            if device_function.config.get(GROUPED_MIXED_ROWS_KEY) is not True:
+                return []
+            backend = CompileEnvironment.current().backend
+            m_clusters = device_function.new_var("tcgen05_grouped_mixed_m_clusters")
+            return [
+                statement_from_string(
+                    f"{m_clusters} = "
+                    + backend.cdiv_expr(
+                        f"{group_info_var}.problem_shape_m",
+                        f"cutlass.Int32({plan.bm})",
+                        is_device=True,
+                    )
+                ),
+                statement_from_string(
+                    f"{cta_tile_idx_m_var} = "
+                    f"({cta_tile_idx_m_var} >> cutlass.Int32(1)) + "
+                    f"({cta_tile_idx_m_var} & cutlass.Int32(1)) * "
+                    f"(({m_clusters} + cutlass.Int32(1)) >> cutlass.Int32(1))"
+                ),
+            ]
+
         def publish_current_tile_leader_stmts() -> list[ast.stmt]:
             return publish.leader_stmts(
                 [
@@ -4650,7 +5160,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                         else []
                     ),
                     *(
-                        mn_panel_choice_stmts()
+                        [*mn_panel_choice_stmts(), *mn_mixed_rows_stmts()]
                         if plan.accumulator_view == "mn"
                         and (
                             self._tcgen05_l2_swizzle_size() > 1
@@ -4974,23 +5484,25 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         each response slot decodes to ``(bidx, bidy, bidz, valid)``
         via ``cute.arch.clc_response``.
 
-        Topology (mirrors Quack's ``_fetch_next_work_idx`` CLC branch
-        in ``quack/quack/tile_scheduler.py``):
+        Topology:
 
-        - cluster_m == 1: each CTA is its own cluster, so each CTA's
-          scheduler warp issues an independent ``nomulticast``
-          ``try_cancel`` against its own local SMEM and publishes
-          locally.
-        - cluster_m > 1: only the cluster leader CTA's scheduler
-          warp issues the CLC query (matches Quack's
-          ``is_scheduler_warp = block_idx_in_cluster() == 0``).
-          Non-leader CTAs receive the response indirectly because
-          the leader broadcasts the resulting work tile to every
-          peer CTA's SMEM mailbox via ``_cute_store_shared_remote_x4``.
-          Each peer CTA's consumer lanes wait on their local full
-          barrier and release to the leader's empty barrier. Setup
-          therefore counts consumer threads across the whole cluster,
-          unlike the static scheduler's per-CTA empty-barrier count.
+        - ``clc_direct_multicast`` (unpadded, ungrouped, unbatched
+          ``CtaGroup.TWO`` kernels): consumer roles start Tile 0 directly from
+          ``StaticPersistentTileScheduler.initial_work_tile_info()``; CTA 0's
+          scheduler warp issues hardware multicast
+          ``cute.arch.issue_clc_query(..., multicast=True)`` on a
+          ``PipelineClcFetchAsync`` pipeline so hardware delivers each
+          16-byte response directly into every CTA's local ``Uint128`` slot
+          without a work-tile mailbox or ``_cute_store_shared_remote_x4``, and
+          consumer warps release via ``elect_one()`` (arrival count =
+          ``consumer_warps * cluster_size``).
+        - Mailbox fallback (``cluster_m == 1``, grouped/row-union/padded
+          schedules, C-input/store warps, or ``warp_leader`` wait mode):
+          mirrors Quack's ``_fetch_next_work_idx`` CLC branch — for
+          ``cluster_m == 1`` each CTA queries and publishes locally; for
+          ``cluster_m > 1`` only the leader CTA queries ``nomulticast`` and
+          broadcasts to peer mailboxes via ``_cute_store_shared_remote_x4``
+          while all consumer lanes release to the leader's empty barrier.
 
         cluster_m collapse: the publish writes the per-CTA M
         coordinate into each peer's mailbox by adding
@@ -5009,6 +5521,81 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         )
         sched_plan = self._tcgen05_sched_pipeline_plan()
         assert sched_plan is not None
+        if device_function.cute_state.tcgen05.clc_direct_multicast:
+            assert self._scheduler_family() is SchedulerFamily.CLC
+            assert not self.tcgen05_swizzle_pads_dim1(
+                self._tcgen05_l2_swizzle_size(),
+                cluster_n=self._tcgen05_cluster_n(),
+            ), (
+                "clc_direct_multicast requires an unpadded CLC grid so every "
+                "launched cluster has a valid Tile 0"
+            )
+            assert sched_plan.clc_multicast and sched_plan.clc_response_smem_ptr
+            clc_pipeline = sched_plan.pipeline
+            clc_producer_state = sched_plan.producer_state
+            clc_consumer_state = sched_plan.consumer_state
+            clc_response_ptr = sched_plan.clc_response_smem_ptr
+            clc_throttle_barrier = (
+                device_function.cute_state.tcgen05.clc_throttle_barrier
+            )
+            bidx_var = device_function.new_var("tcgen05_clc_bidx")
+            bidy_var = device_function.new_var("tcgen05_clc_bidy")
+            bidz_var = device_function.new_var("tcgen05_clc_bidz")
+            valid_var = device_function.new_var("tcgen05_clc_valid")
+            scheduler_predicate = (
+                f"({self._tcgen05_scheduler_role_predicate()}) "
+                "and cute.arch.make_warp_uniform("
+                "cute.arch.block_idx_in_cluster()) == cutlass.Int32(0)"
+            )
+            # Invariant: on an unpadded dense CLC grid (`grid_z ==
+            # num_work_clusters`), every launched cluster has a valid Tile 0,
+            # so consumers always enter their loop and consume at least one
+            # CLC query (Tile 1 or the exit sentinel).
+            mcast_prelude: list[ast.stmt] = [
+                statement_from_string("cute.arch.griddepcontrol_wait()"),
+                statement_from_string(f"{valid_var} = cutlass.Int32(1)"),
+            ]
+            mcast_body: list[ast.stmt] = [
+                *(
+                    [statement_from_string(f"{clc_throttle_barrier}.arrive_and_wait()")]
+                    if clc_throttle_barrier
+                    else []
+                ),
+                statement_from_string(
+                    f"{clc_pipeline}.producer_acquire({clc_producer_state})"
+                ),
+                statement_from_string("cute.arch.sync_warp()"),
+                statement_from_string(
+                    "with cute.arch.elect_one():\n"
+                    f"    cute.arch.issue_clc_query("
+                    f"{clc_pipeline}.producer_get_barrier({clc_producer_state}), "
+                    f"{clc_response_ptr} + {clc_producer_state}.index, "
+                    "multicast=True)"
+                ),
+                statement_from_string(
+                    f"{clc_pipeline}.consumer_wait({clc_consumer_state})"
+                ),
+                statement_from_string(
+                    f"({bidx_var}, {bidy_var}, {bidz_var}, {valid_var}) = "
+                    f"cute.arch.clc_response({clc_response_ptr} + {clc_consumer_state}.index)"
+                ),
+                statement_from_string("cute.arch.fence_view_async_shared()"),
+                statement_from_string(emit_pipeline_advance(clc_consumer_state)),
+                statement_from_string(emit_pipeline_advance(clc_producer_state)),
+            ]
+            mcast_tail: list[ast.stmt] = [
+                statement_from_string(
+                    f"{clc_pipeline}.producer_tail({clc_producer_state})"
+                ),
+                statement_from_string("cute.arch.sync_warp()"),
+            ]
+            return RoleItemLoop(
+                scheduler_predicate,
+                mcast_prelude,
+                f"{valid_var} != cutlass.Int32(0)",
+                body=mcast_body,
+                tail=mcast_tail,
+            ).build()
         sched_pipeline = sched_plan.pipeline
         sched_producer_state = sched_plan.producer_state
         sched_consumer_state = sched_plan.consumer_state
@@ -6500,6 +7087,10 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # for the copies, so one left behind would read stale rows.
         assert not cute_state.tcgen05.epi_row_prefetches, (
             "a staged-row lookahead was not rendered by the epilogue role loop"
+        )
+        assert cute_state.tcgen05.epi_aux_lookahead is None, (
+            "the epilogue-issued aux ring's lookahead was not rendered by the "
+            "epilogue role loop"
         )
         assert not cute_state.tcgen05.epi_last_tile_next_work, (
             "the last-tile staging's lookahead was not rendered by the epilogue role loop"

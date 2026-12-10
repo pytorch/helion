@@ -13,13 +13,95 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
-from torch._inductor.codegen.simd import constant_repr
 
 from ...language import _decorators
 from ...language.reduce_ops import _reduce
 
 if TYPE_CHECKING:
+    from ..device_function import DeviceFunction
+    from ..device_ir import HelperFunctionGraphInfo
     from ..inductor_lowering import CodegenState
+
+
+EXTREMUM_IS_MAXIMUM: dict[object, bool] = {
+    torch.ops.aten.minimum.default: False,
+    torch.ops.prims.minimum.default: False,
+    torch.ops.aten.maximum.default: True,
+    torch.ops.prims.maximum.default: True,
+}
+
+
+def interpreter_hasattr(function: DeviceFunction) -> str:
+    """The Python attribute check, even when the generated host shadows it."""
+    from .inline_triton_ops import inline_module_names
+
+    names = inline_module_names(function)
+    name = function.module_helper_name("hasattr", "_helion_hasattr")
+    if name != "hasattr" or "hasattr" in names:
+        if name == "hasattr":
+            name = function.module_helper_name("_helion_hasattr", "_helion_hasattr_")
+        name = function.reserve_module_helper_name(
+            name, f"{name}_", interpreter_hasattr, source_names=names
+        )
+        builtin = function.module_helper_name(
+            "_python_hasattr", "_helion_python_hasattr"
+        )
+        function.codegen.ensure_module_statements(
+            f"@triton.constexpr_function\ndef {name}(value, field):\n"
+            f"    from builtins import hasattr as {builtin}\n"
+            f"    return {builtin}(value, field)",
+            generated_helpers=True,
+        )
+    return name
+
+
+def match_bfloat16_combine_slots(
+    helper: HelperFunctionGraphInfo, parameters: list[ast.AST], returned: ast.AST
+) -> None:
+    """A Triton bf16 extremum combine must return in each physical slot's dtype."""
+    from torch._inductor import config as inductor_config
+
+    from ..ast_extension import expr_from_string
+
+    if inductor_config.use_fast_math:
+        return
+
+    def bfloat16_tensor(node: object) -> bool:
+        value = node.meta.get("val") if isinstance(node, torch.fx.Node) else None
+        return isinstance(value, torch.Tensor) and value.dtype is torch.bfloat16
+
+    if not any(
+        node.target in EXTREMUM_IS_MAXIMUM
+        and len(node.args) == 2
+        and all(bfloat16_tensor(arg) for arg in node.args)
+        for node in helper.graph.nodes
+    ):
+        return
+    assert isinstance(returned, ast.Return) and returned.value is not None
+    inputs = helper.find_input_nodes()
+    logical = helper.graph.output_node().args[0]
+    slots = logical if isinstance(logical, (tuple, list)) else (logical,)
+    values = (
+        returned.value.elts
+        if isinstance(returned.value, ast.Tuple)
+        else [returned.value]
+    )
+    if len(inputs) != 2 * len(values) or len(slots) != len(values):
+        return
+    for i, value in enumerate(values):
+        if bfloat16_tensor(inputs[i]) and bfloat16_tensor(slots[i]):
+            # A logical bf16 quotient may physically be fp32. The declared
+            # operands of an intermediate min/max do not determine this type.
+            values[i] = cast(
+                "ast.expr",
+                expr_from_string(
+                    "tl.cast({value}, {parameter}.dtype)",
+                    value=value,
+                    parameter=parameters[i],
+                ),
+            )
+    if not isinstance(returned.value, ast.Tuple):
+        returned.value = values[0]
 
 
 @_decorators.codegen(_reduce, "triton")
@@ -95,17 +177,17 @@ def _mask_input(
     ``_mask_to`` masks its lanes already.  hl.reduce is never rolled, so its
     reduction is persistent."""
     from ...language._tracing_ops import _mask_to
-    from ..ast_extension import expr_from_string
     from ..compile_environment import CompileEnvironment
     from ..indexing_strategy import _padded_iota_dims
+    from .tracing_ops import _typed_mask_select
 
     if not isinstance(node, torch.fx.Node) or node.target is not _mask_to:
         return value
     source, other = node.args
     fake = node.meta["val"]
     assert isinstance(other, (int, float, bool))
-    found = _padded_iota_dims(source, through_loads=True)
-    if found is None or not isinstance(fake, torch.Tensor):
+    found = _padded_iota_dims(source, through_loads=True) or ()
+    if not isinstance(fake, torch.Tensor):
         return value
     env = CompileEnvironment.current()
     sizes = [*fake.size()]
@@ -116,18 +198,30 @@ def _mask_input(
     for reduced in range(fake.ndim) if dim is None else [cast("int", dim) % fake.ndim]:
         length = found[reduced - offset] if reduced >= offset else None
         block_id = env.resolve_block_id(sizes[reduced])
-        if length is None or (
-            block_id is not None and env.block_sizes[block_id].size == length
-        ):
-            continue
         (physical,) = [
             index for index, dims in enumerate(physical_dims) if reduced in dims
         ]
-        masked = env.backend.mask_padded_range_lanes(
-            "{value}", length, physical, len(physical_dims), constant_repr(other)
+        if length is None:
+            extent = sizes[reduced]
+            if (
+                block_id is not None
+                or not isinstance(extent, int)
+                or extent <= 0
+                or extent.bit_count() == 1
+                or physical_dims[physical] != [reduced]
+            ):
+                continue
+            # A materialized literal dimension has no tile mask. Its physical
+            # width is the next power of two; the caller's identity belongs in
+            # those inactive lanes at the dtype of the actual operand.
+            length = extent
+        elif block_id is not None and env.block_sizes[block_id].size == length:
+            continue
+        selection = env.backend.mask_padded_range_lanes(
+            "{value}", length, physical, len(physical_dims), "{other}"
         )
-        if masked is not None:
-            value = expr_from_string(masked, value=value)
+        if selection is not None:
+            value = _typed_mask_select(state, selection, value, other, fake.dtype)
     return value
 
 
@@ -137,7 +231,11 @@ def _register_helper_function(state: CodegenState, combine_graph_id: int) -> str
 
     helper_graph_info = state.get_graph(combine_graph_id)
     assert isinstance(helper_graph_info, HelperFunctionGraphInfo)
-    state.codegen.device_function.register_helper_function(helper_graph_info)
+    from .inline_triton_ops import inline_module_names
+
+    state.codegen.device_function.register_helper_function(
+        helper_graph_info, inline_module_names(state.device_function)
+    )
     # Get the final name from the helper manager (which uses the namespace)
     return state.codegen.device_function.helper_manager.get_final_name(
         helper_graph_info
@@ -153,22 +251,22 @@ def _create_reduce_expression(
     if dim is None:
         # Reduce all dimensions
         if keep_dims:
-            template = (
-                f"tl.reduce({{input_tensor}}, None, {helper_func_name}, keep_dims=True)"
-            )
+            template = "tl.reduce({input_tensor}, None, {combine}, keep_dims=True)"
         else:
-            template = f"tl.reduce({{input_tensor}}, None, {helper_func_name})"
+            template = "tl.reduce({input_tensor}, None, {combine})"
         return expr_from_string(
             template,
+            combine=ast.Name(id=helper_func_name, ctx=ast.Load()),
             input_tensor=input_tensor,
         )
     # Reduce specific dimension
     if keep_dims:
-        template = f"tl.reduce({{input_tensor}}, {{dim_value}}, {helper_func_name}, keep_dims=True)"
+        template = "tl.reduce({input_tensor}, {dim_value}, {combine}, keep_dims=True)"
     else:
-        template = f"tl.reduce({{input_tensor}}, {{dim_value}}, {helper_func_name})"
+        template = "tl.reduce({input_tensor}, {dim_value}, {combine})"
     return expr_from_string(
         template,
+        combine=ast.Name(id=helper_func_name, ctx=ast.Load()),
         input_tensor=input_tensor,
         # pyrefly: ignore [bad-argument-type]
         dim_value=ast.Constant(value=dim),

@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 import inspect
+import json
 import math
 import os
 import runpy
@@ -70,22 +71,25 @@ def _current_compute_capability() -> str | None:
         return None
 
 
-def _skip_unless_sm100(test: unittest.TestCase) -> None:
-    """Skip a device test of an entry for an example's kernel (norm backward,
-    gather_gemv) elsewhere than on the GPU its table is for: an entry takes
-    the file of its GPU's own compute capability, so another one of the
-    family (SM103) has no table. The GPU is the current one, which holds the
-    tensors that the tests make."""
-    if (
-        not is_cuda()
-        or get_hardware_info(
-            torch.device("cuda", torch.cuda.current_device())
-        ).compute_capability
-        != "sm100"
-    ):
-        test.skipTest(
-            "The entries for examples' kernels are pretuned for NVIDIA SM100 alone."
-        )
+def _require_table_gpu(test: unittest.TestCase, *supported: str) -> str:
+    """Select device tests independently of the table lookup under test."""
+    if not is_cuda():
+        test.skipTest("The entries for examples' kernels need a CUDA GPU.")
+    compute = get_hardware_info(
+        torch.device("cuda", torch.cuda.current_device())
+    ).compute_capability
+    if compute not in supported:
+        test.skipTest(f"This table is tested on {' or '.join(supported)}.")
+    return compute
+
+
+def _skip_unless_tcgen05(test: unittest.TestCase) -> None:
+    """Skip a test that compiles tcgen05 code for the GPU of its tensors
+    elsewhere than on an SM100-family GPU (B200, GB300): an SM120 GPU
+    (RTX 50xx) has no tcgen05, and the config spec it binds for refuses the
+    tcgen05 knobs."""
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        test.skipTest("needs tcgen05 (an SM100-family GPU)")
 
 
 def _pretuned_kernel_directory(name: str) -> Path:
@@ -244,13 +248,13 @@ def test_qwen3_decode_layer_has_explicit_runtime_metadata_contract() -> None:
 
 
 @pytest.mark.cpu_only
-def test_runner_registers_b200_flash_mla_cute() -> None:
+def test_runner_registers_flash_mla_cute() -> None:
     from pretuned_kernels.megakernels.flash_mla import flash_mla as mla
 
     runner = _import_pretuned_runner()
     name = "flash_mla_cute"
     assert {"flash_mla", name} <= set(runner.KERNELS)
-    assert runner._supported_hardware(name) == {"b200"}
+    assert runner._supported_hardware(name) == {"b200", "gb300"}
     assert "skipped" in runner.run_kernel(name, "h100")
     metrics = {
         "helion_wins": 1,
@@ -261,14 +265,14 @@ def test_runner_registers_b200_flash_mla_cute() -> None:
             name: {"wins": 1, "total": 1, "geomean": speedup, "best_speedup": speedup}
             for name, speedup in (
                 ("helion_triton", 1.25),
-                ("flashinfer_trtllm_gen", 1.5),
+                ("flashinfer_mla_auto", 1.5),
             )
         },
     }
     with patch.object(mla, "main", return_value=metrics) as compare:
         assert runner.run_kernel(name, "b200") == {
             "kernel": name,
-            "pretuned_hardware": ["b200"],
+            "pretuned_hardware": ["b200", "gb300"],
             "cudagraph": True,
             **metrics,
         }
@@ -278,6 +282,116 @@ def test_runner_registers_b200_flash_mla_cute() -> None:
             "pretuned_kernels.megakernels.flash_mla.flash_mla_cute", run_name="__main__"
         )
         compare.assert_called_once_with(verbose=True, include_cute=True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.slow
+@onlyBackends(["cute"])
+def test_flash_mla_fresh_b200_import_defers_conflicting_gb300_policy() -> None:
+    # Exercise both registry import paths in a genuinely fresh interpreter.
+    script = """
+from unittest.mock import patch
+import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from helion.runtime.structural_policy import StructuralPolicyError
+from pretuned_kernels import run
+
+triton_entry = run._import_kernel_module("flash_mla")
+b200 = run._import_kernel_module("flash_mla_cute").mla
+assert triton_entry.flash_mla.settings.backend == "triton"
+assert b200.flash_mla_cute.settings.backend == "cute"
+assert "flash_mla_cute_gb300" in dir(b200)
+with FakeTensorMode(), patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)), patch.object(b200, "_cute_grid_available", return_value=True):
+    device = torch.device("cuda", 0)
+    q = torch.empty((1, 1, 16, 576), dtype=torch.bfloat16, device=device)
+    kv = torch.empty((16, 1, 64, 576), dtype=q.dtype, device=device)
+    table = torch.empty((1, 1024), dtype=torch.int32, device=device)
+    lens = torch.empty((1,), dtype=table.dtype, device=device)
+    args = (q, kv, table, lens, b200.MLA_SCALE)
+    assert b200._cute_key(*args) == 1
+    with pytest.raises(ValueError, match="requires SM103"):
+        b200._cute_key_gb300(*args)
+assert b200._gb300_preset.cache_info().currsize == 0
+with pytest.raises(StructuralPolicyError, match="conflicts with cute_region_fission"):
+    from pretuned_kernels.megakernels.flash_mla.flash_mla import flash_mla_cute_gb300
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=PRETUNED_KERNELS_DIR.parent,
+        env={
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": "",
+            "HELION_BACKEND": "triton",
+            "HELION_CUTE_REGION_FISSION": "0",
+        },
+        check=True,
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_flash_mla_gb300_sweep_compiles_its_recorded_controls() -> None:
+    module = _import_pretuned_kernel_module("flash_mla")
+    seen = []
+
+    def bind(kernel: helion.Kernel, args: tuple) -> SimpleNamespace:
+        backend = kernel.settings.backend
+        declared = (
+            module._GB300_CUTE_CONFIG
+            if backend == "cute"
+            else module._GB300_TRITON_CONFIG
+        )
+
+        def compile_config(config: object):
+            assert config == declared
+            seen.append((int(args[0]), backend))
+            return lambda value: value
+
+        return SimpleNamespace(compile_config=compile_config)
+
+    def sweep(contexts: tuple, make_calls, **kwargs) -> dict:
+        assert contexts == (1024, 4096)
+        assert kwargs["pre_captured_cudagraph"]
+        for context in contexts:
+            selected, baselines, _ = make_calls(context)
+            assert [label for label, _ in baselines] == [
+                "helion_triton_gb300",
+                "flashinfer_mla_auto",
+            ]
+            selected()
+            for _, base in baselines:
+                base()
+        return {}
+
+    fake_bench = SimpleNamespace(
+        run_sweep=sweep,
+        capture_cuda_graph=lambda call: (SimpleNamespace(replay=call), call()),
+    )
+    cute_settings = module.flash_mla_cute_gb300.settings
+    with (
+        patch.dict(sys.modules, {"pretuned_kernels._bench": fake_bench}),
+        patch.dict(os.environ, {"HELION_FORCE_AUTOTUNE": "1"}),
+        patch.object(cute_settings, "force_autotune", True),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
+        patch.object(module, "_cute_grid_available", return_value=True),
+        patch.object(module, "has_flashinfer", return_value=True),
+        patch.object(
+            module, "_make_inputs", side_effect=lambda n, seed: torch.tensor(float(n))
+        ),
+        patch.object(module, "_kernel_args", side_effect=lambda t: (t,)),
+        patch.object(module, "_make_flashinfer_call", side_effect=lambda t: lambda: t),
+        patch.object(module, "reference", side_effect=lambda t: t),
+        patch.object(helion.Kernel, "bind", bind),
+        patch.object(
+            helion.Kernel, "__call__", side_effect=AssertionError("implicit dispatch")
+        ),
+    ):
+        assert module.main(verbose=False, include_cute=True) == {}
+    assert seen == [
+        (n, backend) for n in (1024, 4096) for backend in ("triton", "cute")
+    ]
 
 
 def _norm_bwd_arguments(
@@ -394,10 +508,13 @@ def _gather_gemv_arguments(
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
-def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> None:
+@pytest.mark.parametrize("compute", ["sm100", "sm103"])
+def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input(
+    compute: str,
+) -> None:
     name = "gather_gemv_cute"
     module = _import_pretuned_kernel_module(name)
-    heuristic = _import_pretuned_heuristic(name)
+    heuristic = _import_pretuned_heuristic(name, compute)
     runner = _import_pretuned_runner()
     kernel = module.gather_gemv_cute
     # One definition: the example's function, for the CuTe backend, under the
@@ -407,7 +524,7 @@ def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> No
     assert kernel.cute_structural_policy == module._example_kernel.SEARCH_POLICY
     assert kernel.settings.static_shapes is True
     assert name in runner.KERNELS
-    assert runner._supported_hardware(name) == {"b200"}
+    assert runner._supported_hardware(name) == {"b200", "gb300"}
     # A config for each of the benchmark's inputs, which main() sweeps.
     keys = heuristic._KEYS_gather_gemv_cute
     configs = heuristic._CONFIGS_gather_gemv_cute
@@ -456,8 +573,780 @@ def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> No
     assert shifted.shape == x.shape and shifted.is_contiguous()
     assert x.data_ptr() % 16 == 0 and shifted.data_ptr() % 16 == 2
     assert select(w, idx, shifted) is None
-    # The baseline on the Triton backend has a config for each input too.
+    # The baseline on the Triton backend has a config for each input too,
+    # on each of the two GPUs.
     assert list(module._TRITON_CONFIGS) == keys
+    assert list(module._TRITON_CONFIGS_GB300) == keys
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_gather_gemv_cute_triton_configs_follow_the_gpu() -> None:
+    """The Triton baseline takes the GB300 table on an sm103 GPU and the
+    B200 table elsewhere: with the wrong table it would still compute the
+    right result, timed at another GPU's configs."""
+    module = _import_pretuned_kernel_module("gather_gemv_cute")
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        assert module._triton_configs() is module._TRITON_CONFIGS_GB300
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+        assert module._triton_configs() is module._TRITON_CONFIGS
+
+
+_INT4_INT8_ENTRIES = {"int4_int8_gemm_cute": False, "int4_int8_gate_up_cute": True}
+
+
+def _int4_int8_cpu_arguments(
+    shape: tuple[int, int, int, int], gated: bool
+) -> tuple[torch.Tensor, ...]:
+    """CPU operands of an int4 x int8 entry at ``(M, N or F, K, gs)``."""
+    m, n, k, group_size = shape
+    rows = 2 * n if gated else n
+    groups = k // group_size
+    return (
+        torch.empty(m, k, dtype=torch.int8),
+        torch.empty(m, dtype=torch.float16),
+        torch.empty(m, groups, dtype=torch.int32),
+        torch.empty(rows, k // 2, dtype=torch.uint8),
+        torch.empty(rows, groups, dtype=torch.float16),
+        torch.empty(rows, groups, dtype=torch.float16),
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", sorted(_INT4_INT8_ENTRIES))
+def test_int4_int8_tables_hold_normalized_sm120_configs(name: str) -> None:
+    """The int4 x int8 entries are registered for sm120, their tables have a
+    config for each shape of the benchmark sweep, and the modelled RTX 5090
+    normalizes each config unchanged: the gs = 256 ones select the
+    register-MMA program.  Each smaller group size has one entry, the binding's
+    default config at the listed shape: the register-MMA program at gs = 128,
+    whose sub-group loop is one trip, and the default lowering at gs = 32 and
+    64.  An unseen shape takes the nearest entry of its group size."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    gated = _INT4_INT8_ENTRIES[name]
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name, "sm120")
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"sm120"}
+    keys = getattr(heuristic, f"_KEYS_{name}")
+    configs = getattr(heuristic, f"_CONFIGS_{name}")
+    select = getattr(heuristic, f"autotune_{name}")
+    tuned = [key for key in keys if key[3] == 256]
+    assert sorted(tuned) == sorted(module.SHAPES) and len(configs) == len(keys)
+    assert sorted(key[3] for key in keys if key[3] != 256) == [32, 64, 128]
+    kernel = getattr(module, name)
+    with sm120_render_target():
+        for key, config in zip(keys, configs, strict=True):
+            args = _int4_int8_cpu_arguments(key, gated)
+            assert select(*args) is config
+            bound = kernel._bind_isolated(args)
+            with bound.env:
+                normalized = bound.config_spec.normalized_config(
+                    helion.Config(**config)
+                )
+                default = bound.config_spec.default_config()
+            assert dict(normalized.config) == config, key
+            if key[3] != 256 or key[0] == 1024:
+                # The untuned entries: each group size below 256, and M = 1024.
+                assert normalized == default, key
+            assert (config.get("cute_mma_dag") == "warp") == (key[3] >= 128), key
+    m, n, k, _group_size = tuned[0]
+    for group_size in (256, 32):
+        nearest = _int4_int8_cpu_arguments((m + 128, n, k + 256, group_size), gated)
+        index = keys.index(
+            min(
+                (key for key in keys if key[3] == group_size),
+                key=lambda key: (
+                    abs(math.log(key[0] / (m + 128)))
+                    + abs(math.log(key[1] / n))
+                    + abs(math.log(key[2] / (k + 256)))
+                ),
+            )
+        )
+        assert select(*nearest) is configs[index]
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", sorted(_INT4_INT8_ENTRIES))
+def test_int4_int8_m_range_tables_hold_normalized_sm120_configs(name: str) -> None:
+    """The int4 x int8 entries' dynamic-M tables (sm120 configs) have
+    ascending ranges of M, in one of ``m_range_sweep.EDGE_SETS``, for each
+    weight of the benchmark sweep, the last one
+    open, and the modelled sm120 target normalizes each config, on a binding
+    whose M is a runtime size, with the config's knobs kept (the register-MMA
+    program).  An unseen or empty weight takes the ranges of the nearest
+    listed one, and a group size without entries Helion's default config."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    gated = _INT4_INT8_ENTRIES[name]
+    module = _import_pretuned_kernel_module(name)
+    linear = _import_pretuned_kernel_module("int4_int8_gemm_cute")
+    sweep = _import_pretuned_kernel_module(
+        "int4_int8_m_range_sweep",
+        _pretuned_kernel_directory("int4_int8_gemm_cute") / "m_range_sweep.py",
+    )
+    table = linear.m_range_table(name, "sm120")
+    assert sorted(table) == sorted({(n, k, gs) for _, n, k, gs in module.SHAPES})
+    fn = getattr(module, name).fn
+    with sm120_render_target():
+        for (n, k, group_size), ranges in table.items():
+            assert tuple(last for last, _ in ranges) in sweep.EDGE_SETS
+            first = 5
+            for last, config in ranges:
+                m = first if last is None else last
+                assert linear.select_m_range(table, m, n, k, group_size) is config
+                args = _int4_int8_cpu_arguments((m, n, k, group_size), gated)
+                kernel = linear.dynamic_kernel(fn, json.dumps(config, sort_keys=True))
+                bound = kernel._bind_isolated(args)
+                with bound.env:
+                    normalized = bound.config_spec.normalized_config(
+                        helion.Config(**config)
+                    ).config
+                assert {key: normalized[key] for key in config} == config, (n, k, m)
+                first = m + 1
+    n, k, group_size = min(table)
+    assert linear.select_m_range(
+        table, 300, n + 64, k + 256, group_size
+    ) is linear.select_m_range(table, 300, n, k, group_size)
+    assert linear.select_m_range(table, 5, 0, k, group_size) is not None
+    assert linear.select_m_range(table, 300, n, k, 32) is None
+    # An empty activation gives an empty output before any binding or device
+    # query (a binding made at M = 0 would not take the register-MMA program).
+    empty = _int4_int8_cpu_arguments((0, n, k, group_size), gated)
+    out = getattr(module, f"{name}_dynamic")(*empty)
+    assert out.shape == (0, n) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_int4_int8_m_range_sweep_picks_and_renders_the_tables(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``m_range_sweep.py`` ranks a range's configs by their worst regret over
+    the deciding GPUs and the range's M, then their geometric mean regret,
+    never a config without a time at an attempted M; keeps an incumbent unless
+    a config's worst regret is more than 2% smaller, its geometric mean no
+    larger, and it is at most 5% slower at every M (then the best-ranked such
+    config replaces it); takes the finer range layout where that lowers the
+    worst or the geometric-mean regret at M >= 128 by more than 5%; merges a
+    GPU's sweeps; refuses incomplete or mixed-timer sweeps; and reproduces the
+    checked-in tables from the checked-in sweeps, picked on the RTX 5090 with
+    the RTX 5080's sweep as a reference that does not decide."""
+    sweep = _import_pretuned_kernel_module(
+        "int4_int8_m_range_sweep",
+        _pretuned_kernel_directory("int4_int8_gemm_cute") / "m_range_sweep.py",
+    )
+    a, b, c = list(sweep.CANDIDATES)[:3]
+
+    def gpu(times: dict, ms: tuple[int, ...] = (5, 16)):
+        return sweep.Measurement(set(ms), times)
+
+    # The worst regret first: a is the best at M = 5 but 1.5x off at 16.
+    one = gpu({a: {5: 1.0, 16: 1.5}, b: {5: 2.0, 16: 1.0}, c: {5: 1.1, 16: 1.1}})
+    assert sweep.pick_config([one], (5, 16)) == c
+    assert sweep.scores([one], c, (5, 16)) == pytest.approx((1.1, 1.1))
+    # Over two GPUs: a is the best on one, b on the other, c close to both.
+    gpu0 = gpu({a: {5: 1.0, 16: 1.0}, b: {5: 2.0, 16: 2.0}, c: {5: 1.1, 16: 1.1}})
+    gpu1 = gpu({a: {5: 2.0, 16: 2.0}, b: {5: 1.0, 16: 1.0}, c: {5: 1.1, 16: 1.1}})
+    assert sweep.pick_config([gpu0, gpu1], (5, 16)) == c
+    # A tie on the worst regret goes to the geometric mean.
+    tie = gpu({a: {5: 1.2, 16: 1.0}, b: {5: 1.2, 16: 1.2}, c: {5: 1.0, 16: 1.5}})
+    assert sweep.pick_config([tie], (5, 16)) == a
+    # An incumbent stays where a config improves on its worst regret by 2% or
+    # less, or is slower than it at an M by more than 5%; otherwise the pick
+    # replaces it.
+    close = gpu({a: {5: 1.0, 16: 1.0}, b: {5: 1.015, 16: 1.015}})
+    assert sweep.pick_config([close], (5, 16), incumbent=b) == b
+    slower = gpu({a: {5: 1.0, 16: 1.2}, b: {5: 1.3, 16: 1.0}})
+    assert sweep.pick_config([slower], (5, 16)) == a
+    assert sweep.pick_config([slower], (5, 16), incumbent=b) == b
+    better = gpu({a: {5: 1.0, 16: 1.0}, b: {5: 1.1, 16: 1.02}})
+    assert sweep.pick_config([better], (5, 16), incumbent=b) == a
+    assert (
+        sweep.pick_config([gpu({a: {5: 1.0, 16: 1.0}, b: {5: 1.0}})], (5, 16), b) == a
+    )
+    # ... or where the config's geometric mean regret is larger: a's worst is
+    # 1.04 against b's 1.077, but its geometric mean 1.027 against 1.025.
+    ms3 = (5, 16, 32)
+    flatter = gpu({a: dict.fromkeys(ms3, 1.04), b: {5: 1.0, 16: 1.0, 32: 1.12}}, ms3)
+    assert sweep.pick_config([flatter], ms3) == a
+    assert sweep.pick_config([flatter], ms3, incumbent=b) == b
+    # The best-ranked config that clears all three replaces the incumbent: a
+    # ranks first but is 6% slower than c at M = 16, so b replaces c.
+    ranked = gpu({a: {5: 1.0, 16: 1.06}, b: {5: 1.07, 16: 1.03}, c: {5: 1.3, 16: 1.0}})
+    assert sweep.pick_config([ranked], (5, 16)) == a
+    assert sweep.pick_config([ranked], (5, 16), incumbent=c) == b
+    # A config without a time at an M (it failed there) is not picked; where
+    # none has a time at every attempted M, none is.
+    with pytest.raises(ValueError, match="no candidate has a time"):
+        sweep.pick_config([gpu({a: {5: 1.0}, b: {16: 1.0}})], (5, 16))
+    with pytest.raises(ValueError, match="no candidate has a time"):
+        sweep.pick_config([gpu({a: {5: 1.0}}, (5, 16))], (5, 16, 32))
+    # A sweep that attempted none of the range's M does not vote.
+    assert sweep.pick_config([gpu1, gpu({a: {300: 1.0}}, (300,))], (5, 16)) == b
+    with pytest.raises(ValueError, match="no sweep measured"):
+        sweep.pick_config([gpu0], (300,))
+
+    # The finer layout where it lowers the worst regret at M >= 128 by more
+    # than 5%: b is the best only at M = 257 and 300 (a range of its own in
+    # seven ranges), by 1.5x, or by 1.03x.
+    for gain, ranges in ((1.5, 7), (1.03, 4)):
+        times = {
+            a: {m: gain if m in (257, 300) else 1.0 for m in sweep.MS},
+            b: {m: 1.0 if m in (257, 300) else 1.5 for m in sweep.MS},
+        }
+        chosen = sweep.choose_ranges([gpu(times, sweep.MS)])
+        assert [last for last, _ in chosen] == list(
+            next(edges for edges in sweep.EDGE_SETS if len(edges) == ranges)
+        )
+        assert sweep.config_at(chosen, 300) == (b if ranges == 7 else a)
+    # ... or its geometric-mean regret there: c alone runs M = 301 at 1.0, so
+    # a's 1.6 there is the worst in either layout, but seven ranges give 257
+    # and 300 (1.55 on a) to b.
+    times = {
+        a: {m: {257: 1.55, 300: 1.55, 301: 1.6}.get(m, 1.0) for m in sweep.MS},
+        b: {m: 1.0 if m in (257, 300) else 2.0 for m in sweep.MS},
+        c: {m: 1.0 if m == 301 else 3.0 for m in sweep.MS},
+    }
+    chosen = sweep.choose_ranges([gpu(times, sweep.MS)])
+    assert len(chosen) == 7 and sweep.config_at(chosen, 300) == b
+    assert sweep.config_at(chosen, 301) == a
+    # The 5% limit holds against the config the incumbent table dispatches at
+    # each M: with b at 65-128 and a elsewhere in seven ranges, neither a (2x at
+    # M = 96) nor b (2x at 192) can take over 65-256 alone, so the four-range
+    # layout is skipped and the incumbent's stays.
+    times = {
+        a: {m: 2.0 if m == 96 else 1.0 for m in sweep.MS},
+        b: {m: 2.0 if m == 192 else 1.0 for m in sweep.MS},
+    }
+    held = [(last, b if last == 128 else a) for last in sweep.EDGE_SETS[1]]
+    assert (
+        sweep.pick_config(
+            [gpu(times, sweep.MS)],
+            (65, 96, 128, 129, 192, 256),
+            {m: (b if m <= 128 else a) for m in (65, 96, 128, 129, 192, 256)},
+        )
+        is None
+    )
+    assert sweep.choose_ranges([gpu(times, sweep.MS)], held) == held
+    # ... and where no candidate is timed at all M of a coarse range (b only at
+    # 65-128, as a plan for the seven ranges would time it), that layout is
+    # skipped too.
+    times = {
+        a: {m: 1.0 for m in sweep.MS if m not in (65, 96, 128)},
+        b: dict.fromkeys((65, 96, 128), 1.0),
+    }
+    assert sweep.choose_ranges([gpu(times, sweep.MS)], held) == held
+    # Where the incumbent has no time at an M, the 5% limit holds at the M
+    # where it has one: a is 2x b at M = 5.
+    gap = gpu({a: {5: 1.0, 16: 1.0}, b: {5: 0.5}})
+    assert sweep.pick_config([gap], (5, 16), incumbent=b) is None
+
+    def sweep_file(name: str, device: str, ms, records: dict, **extra) -> str:
+        data = {"device": device, "gs": 256, "ms": list(ms), "variants": records}
+        (tmp_path / name).write_text(json.dumps({**data, **extra}))
+        return str(tmp_path / name)
+
+    def record(entry: str, n: int, k: int, times: dict) -> dict:
+        gated = entry == "int4_int8_gate_up_cute"
+        return {"n": n, "k": k, "gated": gated, "dynamic": times}
+
+    # Two sweeps of one GPU: the second attempts M = 5 again, where a fails.
+    o = ("int4_int8_gemm_cute", 6656, 4096)
+    first = sweep_file(
+        "first.json",
+        "GPU",
+        [5, 16],
+        {"o": record(*o, {a: {5: 1.0, 16: 1.0}, b: {5: 2.0}})},
+    )
+    second = sweep_file("second.json", "GPU", [5], {"o": record(*o, {b: {5: 2.0}})})
+    devices, timer, weights = sweep.load_sweeps([first, second])
+    merged = weights[(*o, 256)]["GPU"]
+    assert devices == ["GPU"] and timer == "do_bench" and merged.ms == {5, 16}
+    assert merged.times == {a: {16: 1.0}, b: {5: 2.0}}
+    graphs = sweep_file("graphs.json", "GPU", [5], {}, timer="cudagraph")
+    with pytest.raises(ValueError, match="mix timers"):
+        sweep.load_sweeps([first, graphs])
+    # A planned sweep attempted only the M its plan listed for a weight.
+    planned = sweep_file(
+        "planned.json",
+        "GPU",
+        sweep.MS,
+        {"o": {**record(*o, {b: {16: 3.0}}), "ms": [16]}},
+        planned=True,
+    )
+    merged = sweep.load_sweeps([first, planned])[2][(*o, 256)]["GPU"]
+    assert merged.planned == {16}
+    assert merged.times == {a: {5: 1.0}, b: {5: 2.0, 16: 3.0}}
+    # A later unplanned sweep of that M is no longer the plan's.
+    again = sweep_file("again.json", "GPU", [16], {"o": record(*o, {a: {16: 1.0}})})
+    assert (
+        sweep.load_sweeps([first, planned, again])[2][(*o, 256)]["GPU"].planned == set()
+    )
+    # pick --write refuses (before writing anything) sweeps that leave a
+    # benchmark weight out, or an M of MS unattempted on one of the GPUs.
+    timed = {a: dict.fromkeys(sweep.MS, 1.0)}
+    alone = sweep_file("alone.json", "GPU", sweep.MS, {"o": record(*o, timed)})
+    with pytest.raises(SystemExit, match="not writing the tables"):
+        sweep.pick([alone], write=True)
+    weight_list = [
+        (entry, n, k)
+        for entry in _INT4_INT8_ENTRIES
+        for n, k, _ in sweep.benchmark_weights(entry)
+    ]
+    full = sweep_file(
+        "full.json", "GPU0", sweep.MS, {f"{w}": record(*w, timed) for w in weight_list}
+    )
+    short_m = sweep.MS[:-1]
+    short = sweep_file(
+        "short.json",
+        "GPU1",
+        short_m,
+        {f"{w}": record(*w, {a: dict.fromkeys(short_m, 1.0)}) for w in weight_list},
+    )
+    with pytest.raises(SystemExit, match="not writing the tables"):
+        sweep.pick([full, short], write=True)
+    # So does a reference GPU that left an M out; without --write, pick
+    # returns None and writes nothing.
+    tables = {name: sweep._table_path(name).read_text() for name in _INT4_INT8_ENTRIES}
+    with pytest.raises(SystemExit, match="not writing the tables"):
+        sweep.pick([full], write=True, reference=[short])
+    assert sweep.pick([full, short], write=False) is None
+    # A deciding GPU that attempted only M = 5 and 16 does not vote on the other
+    # ranges; a weight swept only there still reports its first range.
+    low = sweep_file(
+        "low.json",
+        "GPU1",
+        [5, 16],
+        {f"{w}": record(*w, {a: {5: 1.0, 16: 1.0}}) for w in weight_list},
+    )
+    assert sweep.pick([full, low], write=False) is None
+    capsys.readouterr()
+    assert sweep.pick([low], write=False) is None
+    report = capsys.readouterr().out
+    assert f"int4_int8_gemm_cute (6656, 4096, 256) M <= 64: {a}" in report
+    assert "int4_int8_gemm_cute (6656, 4096, 256) M <= 256: not picked" in report
+    assert {name: sweep._table_path(name).read_text() for name in tables} == tables
+
+    # The checked-in tables, from the checked-in sweeps: picked on the RTX
+    # 5090, with the RTX 5080 for reference.  The reference changes only the
+    # comments, and the RTX 5090's sweep split in two (as it was measured)
+    # gives the same tables.
+    rtx5090, rtx5080 = (
+        str(sweep.SWEEPS / f"{name}.json") for name in ("rtx5090", "rtx5080")
+    )
+    assert sweep.pick([rtx5090], write=False, reference=[rtx5080]) == tables
+    alone_picks = sweep.pick([rtx5090], write=False)
+    assert alone_picks is not None
+    for name, source in alone_picks.items():
+        assert source != tables[name]
+        alone_path = tmp_path / f"_m_ranges_{name}_alone.py"
+        alone_path.write_text(source)
+        alone_module = _import_pretuned_kernel_module(f"alone_{name}", alone_path)
+        module = _import_pretuned_kernel_module(
+            f"m_ranges_{name}", sweep._table_path(name)
+        )
+        assert alone_module.M_RANGES == module.M_RANGES
+    data = json.loads((sweep.SWEEPS / "rtx5090.json").read_text())
+    names = list(data["variants"])
+    parts = []
+    for index, chosen in enumerate((names[:3], names[3:])):
+        parts.append(tmp_path / f"rtx5090_{index}.json")
+        variants = {name: data["variants"][name] for name in chosen}
+        parts[-1].write_text(json.dumps({**data, "variants": variants}))
+    split_picks = sweep.pick([str(p) for p in parts], write=False, reference=[rtx5080])
+    assert split_picks == tables
+    # The checked-in sweeps end in a newline (as sweep writes them).
+    for name in ("rtx5090", "rtx5080"):
+        assert (sweep.SWEEPS / f"{name}.json").read_text().endswith("}\n")
+    # The planned note is per entry: a planned re-measure of one linear weight
+    # at M = 128 over the RTX 5080's full sweep marks only the linear's table,
+    # "at some M".
+    full5080 = json.loads((sweep.SWEEPS / "rtx5080.json").read_text())
+    qkv = next(name for name, rec in full5080["variants"].items() if rec["n"] == 8704)
+    rec = full5080["variants"][qkv]
+    remeasure = tmp_path / "rtx5080_plan.json"
+    remeasure.write_text(
+        json.dumps(
+            {
+                **full5080,
+                "planned": True,
+                "variants": {
+                    qkv: {
+                        **rec,
+                        "ms": [128],
+                        "dynamic": {
+                            c: {"128": per["128"]}
+                            for c, per in rec["dynamic"].items()
+                            if "128" in per
+                        },
+                    }
+                },
+            }
+        )
+    )
+    notes = sweep.pick([rtx5080, str(remeasure)], write=False)
+    assert notes is not None
+    gemm_doc, gate_doc = (
+        " ".join(notes[name].split())
+        for name in ("int4_int8_gemm_cute", "int4_int8_gate_up_cute")
+    )
+    assert "RTX 5080: at some M, only the candidates a plan listed" in gemm_doc
+    assert "plan" not in gate_doc
+    assert "RTX 5090: only the candidates a plan listed" in " ".join(
+        tables["int4_int8_gemm_cute"].split()
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_bf16_kv_prefill_attention_t_range_sweep_keeps_and_renders_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``t_range_sweep.py`` ranks a range's candidates on one GPU by their worst
+    regret, then their geometric mean regret, never a config without a time at
+    one of the range's points or whose output failed on another GPU, and keeps
+    the checked-in config unless its worst regret is more than ``MARGIN`` times
+    a candidate's whose geometric mean regret is no larger and which is at most
+    ``POINT_LIMIT`` slower at every point (the best-ranked such candidate
+    replaces it); a later sweep of a GPU replaces its earlier results only for
+    the candidates and points it measured; ``pick --write`` refuses (writing
+    nothing) sweeps that leave a candidate unmeasured at a point of a range on
+    a GPU, or that lack the GPU that picks; the reference GPU's regrets render
+    however its sweep files interleave with the picking GPU's; and the
+    checked-in table is what ``pick`` renders from the checked-in sweeps, byte
+    for byte."""
+    directory = _pretuned_kernel_directory("bf16_kv_prefill_attention_cute")
+    sweep = _import_pretuned_kernel_module(
+        "bf16_kv_t_range_sweep", directory / "t_range_sweep.py"
+    )
+    a, b, c, d = list(sweep.CANDIDATES)[:4]
+    points = [(256, 0), (256, 4096)]
+
+    def gpu(times: dict, at: list = points) -> object:
+        return sweep.Measurement(
+            {name: set(at) for name in times},
+            {
+                name: dict(zip(at, values, strict=True))
+                for name, values in times.items()
+            },
+        )
+
+    # Ranked by the worst regret (a 1.25, b and c 1.2), then by the geometric
+    # mean (c's 1.095 below b's 1.140, though b comes first in CANDIDATES).
+    ranking = gpu({a: (1.0, 1.5), b: (1.2, 1.3), c: (1.2, 1.2)})
+    assert sweep.scores(ranking.times, a, points) == pytest.approx((1.25, 1.25**0.5))
+    assert sweep.pick_config(ranking, points) == c
+    # The checked-in config d stays within the margin ...
+    close = gpu({a: (1.0, 1.0), d: (1.015, 1.015)})
+    assert sweep.pick_config(close, points, d) == d
+    far = gpu({a: (1.0, 1.0), d: (1.03, 1.03)})
+    assert sweep.pick_config(far, points, d) == a
+    # (a candidate whose output failed on another GPU is not picked, and does
+    # not stay)
+    assert sweep.pick_config(far, points, d, excluded={a}) == d
+    assert sweep.pick_config(far, points, a, excluded={a}) == d
+    # ... where the better config's geometric mean regret is larger (a's worst
+    # regret is 2.8% smaller than d's, its geometric mean 0.4% larger) ...
+    points3 = [*points, (320, 0)]
+    skewed = gpu({a: (1.0, 1.04, 1.04), d: (1.07, 1.0, 1.0)}, points3)
+    assert sweep.pick_config(skewed, points3) == a
+    assert sweep.pick_config(skewed, points3, d) == d
+    # ... and where it is more than POINT_LIMIT slower at one point; the
+    # best-ranked candidate that clears all three replaces it.
+    uneven = gpu({a: (0.9, 1.06), d: (1.0, 1.0)})
+    assert sweep.pick_config(uneven, points, d) == d
+    uneven = gpu({a: (0.9, 1.06), b: (0.97, 1.0), d: (1.0, 1.0)})
+    assert sweep.pick_config(uneven, points) == a
+    assert sweep.pick_config(uneven, points, d) == b
+    # A config without a time at one point (its output failed there) is not
+    # picked, and does not stay; where none has a time at every point, none is.
+    del ranking.times[c][points[1]]
+    assert sweep.scores(ranking.times, c, points) == (math.inf, math.inf)
+    assert sweep.failed(ranking, points) == {c}
+    assert sweep.pick_config(ranking, points) == a
+    assert sweep.pick_config(ranking, points, c) == a
+    split = sweep.Measurement(
+        {a: set(points), b: set(points)}, {a: {points[0]: 1.0}, b: {points[1]: 1.0}}
+    )
+    with pytest.raises(ValueError, match="no candidate has a time"):
+        sweep.pick_config(split, points)
+    with pytest.raises(ValueError, match="no sweep measured"):
+        sweep.pick_config(far, [(4096, 0)])
+
+    every_knobs = list(sweep.CANDIDATES.values())
+
+    def sweep_file(
+        name: str, device: str, times: dict, knobs: list = every_knobs[:2]
+    ) -> str:
+        data = {"device": device, "candidates": knobs, "times": times}
+        (tmp_path / name).write_text(json.dumps(data))
+        return str(tmp_path / name)
+
+    # Two sweeps of one GPU: the second measures (256, 0) again, where a fails.
+    first = sweep_file(
+        "first.json",
+        "GPU",
+        {"global|256|0|0": 1.0, "global|256|8192|0": 1.0, "global|256|0|1": 2.0},
+    )
+    second = sweep_file(
+        "second.json", "GPU", {"global|256|0|0": None, "global|256|0|1": 2.0}
+    )
+    devices, kinds = sweep.load_sweeps([first, second])
+    merged = kinds["global"]["GPU"]
+    assert devices == ["GPU"] and merged.points == {(256, 0), (256, 8192)}
+    assert merged.times == {a: {(256, 8192): 1.0}, b: {(256, 0): 2.0}}
+    # A third sweep re-measures only b at (256, 8192): a keeps its time there.
+    third = sweep_file("third.json", "GPU", {"global|256|8192|1": 3.0})
+    _, kinds = sweep.load_sweeps([first, second, third])
+    assert kinds["global"]["GPU"].times == {
+        a: {(256, 8192): 1.0},
+        b: {(256, 0): 2.0, (256, 8192): 3.0},
+    }
+
+    def every(kind: str, ts: tuple[int, ...], count: int) -> dict:
+        return {
+            f"{kind}|{t}|{h}|{index}": 1.0 + index
+            for t, h in sweep.range_points(kind, ts)
+            for index in range(count)
+        }
+
+    all_ts = tuple(t for _, ts in sweep.RANGES for t in ts)
+    n = len(every_knobs)
+    full = sweep_file(
+        "full.json",
+        "GPU0",
+        {**every("sliding", all_ts, n), **every("global", all_ts, n)},
+        every_knobs,
+    )
+    # One GPU missing the last range of the global layer; one that measured a
+    # single candidate everywhere.
+    short = sweep_file(
+        "short.json",
+        "GPU1",
+        {**every("sliding", all_ts, n), **every("global", sweep.RANGES[0][1], n)},
+        every_knobs,
+    )
+    subset = sweep_file(
+        "subset.json",
+        "GPU1",
+        {**every("sliding", all_ts, 1), **every("global", all_ts, 1)},
+        every_knobs,
+    )
+    table = sweep.TABLE.read_text()
+    # (write into a scratch copy of the table, should the refusal fail)
+    monkeypatch.setattr(sweep, "TABLE", tmp_path / "t_ranges.py")
+    sweep.TABLE.write_text(table)
+    for files in ([full, short], [full, subset]):
+        with pytest.raises(SystemExit, match="not writing the table"):
+            sweep.pick(files, write=True, gpu="GPU0")
+        assert sweep.pick(files, write=False, gpu="GPU0") is None
+    # without a sweep of the GPU that picks
+    with pytest.raises(SystemExit, match="not writing the table"):
+        sweep.pick([full], write=True, gpu="GPU1")
+    assert sweep.TABLE.read_text() == table
+    assert sweep.pick([full], write=False, gpu="GPU0") is not None
+    # The fastest candidate on the picking GPU failed its check at one point on
+    # the reference GPU: the next one is picked.
+    reference = json.loads((tmp_path / "full.json").read_text())
+    reference["device"] = "GPU1"
+    reference["times"]["global|1024|0|0"] = None
+    (tmp_path / "reference.json").write_text(json.dumps(reference))
+    source = sweep.pick(
+        [full, str(tmp_path / "reference.json")], write=False, gpu="GPU0"
+    )
+    first, second = list(sweep.CANDIDATES)[:2]
+    assert f"- global T > 1023: {second}," in source
+    assert f"- global T <= 1023: {first}," in source
+
+    checked_in = [
+        directory / "t_range_sweeps" / f"{name}.json" for name in ("rtx5080", "rtx5090")
+    ]
+    sweeps = [str(path) for path in checked_in]
+    assert sweep.pick(sweeps, write=False) == table
+    # The RTX 5080's sweep split by layer kind around the RTX 5090's.
+    rtx5080 = json.loads(checked_in[0].read_text())
+    parts = []
+    for kind in ("sliding", "global"):
+        times = {k: v for k, v in rtx5080["times"].items() if k.startswith(kind)}
+        parts.append(tmp_path / f"rtx5080_{kind}.json")
+        parts[-1].write_text(json.dumps({**rtx5080, "times": times}))
+    assert sweep.pick([str(parts[0]), sweeps[1], str(parts[1])], write=False) == table
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_bf16_kv_prefill_attention_t_range_table_holds_normalized_sm120_configs() -> (
+    None
+):
+    """The BF16-KV attention entry's runtime-length table (picked on an RTX 5090) has two ascending ranges of T for
+    each layer kind, the last one open, and the modelled sm120 target normalizes each config, on a binding whose T
+    is a runtime size, with the attention plan's five knobs kept.  An unseen pool takes the ranges of the nearest
+    listed one of its layer kind, and an empty query gives an empty output before any binding or device query."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    module = _import_pretuned_kernel_module("bf16_kv_prefill_attention_cute")
+    table = module.t_range_table("sm120")
+    assert sorted(table) == [(False, 131072, 2), (True, 6143, 2)]
+
+    def arguments(lq: int, window: int, rows: int, columns: int) -> tuple[object, ...]:
+        return (
+            torch.empty(32, lq, 128, dtype=torch.bfloat16),
+            torch.empty(rows, columns, 2, 128, dtype=torch.bfloat16),
+            torch.empty(rows, columns, 2, 128, dtype=torch.bfloat16),
+            torch.zeros(2, 4, dtype=torch.int32),
+            window,
+            1.0 / math.sqrt(128),
+        )
+
+    with sm120_render_target():
+        for (sliding, rows, hkv), ranges in table.items():
+            assert [last for last, _ in ranges] == [1023, None]
+            for last, config in ranges:
+                t = 1024 if last is None else last
+                assert (
+                    module.pick_range(
+                        module.nearest_t_ranges(table, sliding, rows, hkv), t
+                    )
+                    is config
+                )
+                kernel = module.dynamic_kernel(json.dumps(config, sort_keys=True))
+                args = arguments(t, 2048 if sliding else 0, rows, 2 if sliding else 1)
+                bound = kernel._bind_isolated(args)
+                assert bound.config_spec.cute_bf16_kv_attention_available
+                with bound.env:
+                    normalized = bound.config_spec.normalized_config(
+                        helion.Config(**config)
+                    ).config
+                # the plan's knobs kept (the block sizes only size the lowering it displaces)
+                knobs = {
+                    k: v
+                    for k, v in config.items()
+                    if k.startswith("cute_bf16_kv_attn_")
+                }
+                assert {key: normalized[key] for key in knobs} == knobs, (sliding, t)
+                assert len(knobs) == 5
+    assert module.nearest_t_ranges(table, True, 3071, 2) is table[(True, 6143, 2)]
+    assert module.nearest_t_ranges(table, False, 16384, 2) is table[(False, 131072, 2)]
+    empty = arguments(0, 2048, 6143, 2)
+    out = module.bf16_kv_prefill_attention_cute_dynamic(*empty)
+    assert out.shape == (32, 0, 128) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_bf16_kv_prefill_attention_table_holds_normalized_sm120_configs() -> None:
+    """The BF16-KV attention entry is registered for sm120, its table has a
+    config for each layer kind of the benchmark sweep, the modelled RTX 5090
+    normalizes each config unchanged (the attention plan's knobs stay), and an
+    unseen shape takes the tuned config of its layer kind."""
+    pytest.importorskip("cutlass")
+    from helion._testing.cute_sm120 import sm120_render_target
+
+    name = "bf16_kv_prefill_attention_cute"
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name, "sm120")
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"sm120"}
+    keys = getattr(heuristic, f"_KEYS_{name}")
+    configs = getattr(heuristic, f"_CONFIGS_{name}")
+    select = getattr(heuristic, f"autotune_{name}")
+
+    def arguments(lq: int, window: int, rows: int) -> tuple[object, ...]:
+        return (
+            torch.empty(32, lq, 128, dtype=torch.bfloat16),
+            torch.empty(rows, 2, 2, 128, dtype=torch.bfloat16),
+            torch.empty(rows, 2, 2, 128, dtype=torch.bfloat16),
+            torch.zeros(2, 4, dtype=torch.int32),
+            window,
+            1.0 / math.sqrt(128),
+        )
+
+    swept = {(window > 0, lq, rows, 2) for _, lq, _, window, rows in module.SHAPES}
+    assert set(keys) == swept and len(configs) == len(keys)
+    kernel = getattr(module, name)
+    with sm120_render_target():
+        for (sliding, lq, rows, _), config in zip(keys, configs, strict=True):
+            args = arguments(lq, 2048 if sliding else 0, rows)
+            assert select(*args) == config
+            bound = kernel._bind_isolated(args)
+            with bound.env:
+                normalized = bound.config_spec.normalized_config(
+                    helion.Config(**config)
+                )
+            assert dict(normalized.config) == config, (sliding, lq, rows)
+    assert (
+        select(*arguments(2048, 1024, 3071))
+        == configs[keys.index((True, 4096, 6143, 2))]
+    )
+    assert (
+        select(*arguments(1024, 0, 8192))
+        == configs[keys.index((False, 4096, 16384, 2))]
+    )
+
+
+@pytest.mark.cpu_only
+def test_int4_int8_inputs_keep_offsets_finite() -> None:
+    """The int4 x int8 entries' weight quantizer keeps a nearly constant group's
+    fp16 offset finite (a span of 1e-4 at 1.0 would make the plain span / 15
+    scale an fp16 subnormal and the offset overflow) and reconstructs it within
+    a step; weights past its fp16 domain raise."""
+    module = _import_pretuned_kernel_module("int4_int8_gemm_cute")
+    w = torch.ones(1, 256)
+    w[0, 0] = 1.0001
+    codes, scale, offset = module.quantize_weight(w, 256)
+    assert torch.isfinite(scale).all() and torch.isfinite(offset).all()
+    restored = (
+        codes.float().view(1, 1, 256) + offset.float()[..., None]
+    ) * scale.float()[..., None]
+    torch.testing.assert_close(
+        restored.view(1, 256), w, atol=float(scale.float().max()), rtol=0
+    )
+    # A constant group inside the domain: scale 512, offset 2048, zero codes.
+    constant = torch.full((1, 256), 2.0**20)
+    codes, scale, offset = module.quantize_weight(constant, 256)
+    assert (codes == 0).all() and float(scale) == 512.0 and float(offset) == 2048.0
+    # max |w| / 2048 = 131072 is past fp16's 65504 (the scale would be inf).
+    large = torch.full((1, 256), 2.0**28)
+    large[0, 0] += 32
+    with pytest.raises(ValueError, match="fp16 domain"):
+        module.quantize_weight(large, 256)
+    # A span past 15 * 65504 (the scale would be inf as well).
+    wide = torch.linspace(-6e5, 6e5, 256).view(1, 256)
+    with pytest.raises(ValueError, match="fp16 domain"):
+        module.quantize_weight(wide, 256)
+
+    def at_bounds(bound: float) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.full((1, 256), 2048 * bound),  # max |w|
+            torch.linspace(0, 15 * bound, 256).view(1, 256),  # span
+        )
+
+    # At either bound the scale and offset are finite; one past it raises,
+    # although fp16 would round that scale down to 65504 rather than to inf.
+    for edge in at_bounds(65504.0):
+        _, scale, offset = module.quantize_weight(edge, 256)
+        assert torch.isfinite(scale).all() and torch.isfinite(offset).all()
+    for past in at_bounds(65505.0):
+        with pytest.raises(ValueError, match="fp16 domain"):
+            module.quantize_weight(past, 256)
+    with pytest.raises(ValueError, match="fp16 domain"):
+        module.quantize_weight(torch.full((1, 256), float("nan")), 256)
+    # The activation quantizer's fp16 scale: finite at max |x| = 127 * 65504,
+    # a ValueError one past it and for NaN.
+    _, a_scale = module.quantize_activation(torch.full((1, 256), 127 * 65504.0))
+    assert torch.isfinite(a_scale).all()
+    for bad in (127 * 65505.0, float("nan")):
+        with pytest.raises(ValueError, match="fp16 domain"):
+            module.quantize_activation(torch.full((1, 256), bad))
 
 
 @pytest.mark.cpu_only
@@ -654,6 +1543,7 @@ def test_backward_call_clears_the_leaves_gradients_in_the_call() -> None:
     assert len(forwards) == 1
 
 
+@pytest.mark.cpu_only
 def test_runner_supported_hardware_parses_cuda_and_rocm_heuristics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -663,6 +1553,7 @@ def test_runner_supported_hardware_parses_cuda_and_rocm_heuristics(
     for suffix in (
         "cuda_sm90",
         "cuda_sm100",
+        "cuda_sm103",
         "cuda_sm121",
         "rocm_gfx950",
         "rocm_gfx942",
@@ -673,14 +1564,15 @@ def test_runner_supported_hardware_parses_cuda_and_rocm_heuristics(
     # those features, so it does not count as pretuned for the arch.
     (tmp_path / "_helion_aot_softmax_rocm_gfx90a:sramecc+:xnack-.py").touch()
     # A sibling kernel sharing the name as a prefix keeps its own heuristics.
-    (tmp_path / "_helion_aot_softmax_bf16_cuda_sm103.py").touch()
+    (tmp_path / "_helion_aot_softmax_bf16_cuda_sm89.py").touch()
     (tmp_path / "_helion_aot_softmax_bf16_rocm_gfx90a.py").touch()
     # Structural-policy files are not plain heuristics.
-    for policy in ("cuda_sm103", "rocm_gfx1100", "rocm_gfx1100:xnack-"):
+    for policy in ("cuda_sm89", "rocm_gfx1100", "rocm_gfx1100:xnack-"):
         (tmp_path / f"_helion_aot_softmax_{policy}__policy_abc.py").touch()
     assert runner._supported_hardware("softmax") == {
         "h100",
         "b200",
+        "gb300",
         "sm121",
         "mi350x",
         "gfx942",
@@ -871,7 +1763,20 @@ def test_flash_mla_key_keeps_context_and_pool_runtime() -> None:
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 @pytest.mark.parametrize("cpp", [False, True])
-def test_flash_mla_key_infers_metadata_without_a_fake_pointer(cpp: bool) -> None:
+@pytest.mark.parametrize(
+    ("capability", "key_name", "kernel_name", "compute"),
+    [
+        ((10, 0), "_cute_key", "flash_mla_cute", "sm100"),
+        ((10, 3), "_cute_key_gb300", "flash_mla_cute_gb300", "sm103"),
+    ],
+)
+def test_flash_mla_key_infers_metadata_without_a_fake_pointer(
+    cpp: bool,
+    capability: tuple[int, int],
+    key_name: str,
+    kernel_name: str,
+    compute: str,
+) -> None:
     # Exercise the preset key itself; the separate compiler-wide C++ fake
     # issue is documented in KNOWN_GAPS.md (cpp-fake-mode-tile-provenance).
     module = _import_pretuned_kernel_module("flash_mla")
@@ -882,7 +1787,7 @@ def test_flash_mla_key_infers_metadata_without_a_fake_pointer(cpp: bool) -> None
         dynamo_config.patch(use_cpp_fake_tensor=cpp) if supports_cpp else nullcontext(),
         functorch_config.patch(fake_tensor_allow_unsafe_data_ptr_access=False),
         FakeTensorMode(),
-        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+        patch.object(torch.cuda, "get_device_capability", return_value=capability),
         patch.object(
             cooperative_grid_ptx, "grid_sync_asm", return_value="ret;"
         ) as leaf,
@@ -892,38 +1797,51 @@ def test_flash_mla_key_infers_metadata_without_a_fake_pointer(cpp: bool) -> None
         kv = torch.empty((16, 1, 64, 576), dtype=q.dtype, device=cuda)
         table = torch.empty((1, 1024), dtype=torch.int32, device=cuda)
         seq = torch.empty((1,), dtype=table.dtype, device=cuda)
+        key = getattr(module, key_name)
+        preset_kernel = getattr(module, kernel_name)
         fake_args = (q, kv, table, seq, module.MLA_SCALE)
-        assert module._cute_key(*fake_args) == 1
-        preset = _import_pretuned_heuristic("flash_mla_cute")
+        assert key(*fake_args) == 1
+        preset = _import_pretuned_heuristic("flash_mla_cute", compute)
         assert preset.key_flash_mla_cute(*fake_args) == 1
         config = preset.autotune_flash_mla_cute(*fake_args)
-        assert config == dict(module.flash_mla_cute.configs[0])
+        assert config == dict(preset_kernel.configs[0])
+        if compute == "sm103":
+            assert preset_kernel.cute_structural_policy == preset.CONFIG.policy
+            assert preset.CONFIG.config.config == config
+            assert config["block_sizes"] == [16, 1, 256, 2, 32]
+            assert config["cute_gathered_page_direct_store"] is True
+            assert config["cute_parallel_split_merge"] is True
+            config["block_sizes"][0] = -1
+            assert (
+                preset.autotune_flash_mla_cute(*fake_args)
+                == preset.CONFIG.config.config
+            )
         # Fake tensors exercise the actual automatic index transition without
         # allocating a multi-gigabyte KV pool on device.
         limit = torch.iinfo(torch.int32).max // (64 * 576)
         for pages in (limit, limit + 1):
             pool = kv.new_empty((pages, 1, 64, 576))
             if pages == limit:
-                assert module._cute_key(q, pool, table, seq, module.MLA_SCALE) == 1
+                assert key(q, pool, table, seq, module.MLA_SCALE) == 1
             else:
                 with pytest.raises(ValueError, match="int32 indexing"):
-                    module._cute_key(q, pool, table, seq, module.MLA_SCALE)
+                    key(q, pool, table, seq, module.MLA_SCALE)
         with (
-            patch.object(module.flash_mla_cute.settings, "index_dtype", torch.int64),
+            patch.object(preset_kernel.settings, "index_dtype", torch.int64),
             pytest.raises(ValueError, match="int32 indexing"),
         ):
-            module._cute_key(*fake_args)
+            key(*fake_args)
         with pytest.raises(ValueError, match="single-query"):
-            module._cute_key(q[..., :512], kv, table, seq, module.MLA_SCALE)
+            key(q[..., :512], kv, table, seq, module.MLA_SCALE)
         inputs = (q, kv, table, seq)
         for i, arg in enumerate(inputs):
             args = [*inputs]
             args[i] = torch._neg_view(arg)
             with pytest.raises(ValueError, match="resolved negative views"):
-                module._cute_key(*args, module.MLA_SCALE)
+                key(*args, module.MLA_SCALE)
         leaf.return_value = None
         with pytest.raises(RuntimeError, match="cooperative-groups"):
-            module._cute_key(q, kv, table, seq, module.MLA_SCALE)
+            key(q, kv, table, seq, module.MLA_SCALE)
 
 
 @pytest.mark.cpu_only
@@ -1837,15 +2755,22 @@ class TestPretunedKernelsCorrectness(TestCase):
 
     @onlyBackends(["cute"])
     def test_flash_mla_cute_pretuned(self) -> None:
-        if not is_cuda() or torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("requires an SM100 device")
+        capability = torch.cuda.get_device_capability() if is_cuda() else None
+        if capability not in ((10, 0), (10, 3)):
+            self.skipTest("requires an SM100/SM103 device")
         module = _import_pretuned_kernel_module("flash_mla")
-        kernel = module.flash_mla_cute
+        kernel = (
+            module.flash_mla_cute_gb300
+            if capability == (10, 3)
+            else module.flash_mla_cute
+        )
         self.assertIs(kernel.fn, module.flash_mla.fn)
-        if not module._cute_grid_available():
-            requirement = cooperative_grid_ptx.grid_sync_requirement((10, 0))
+        if not module._cute_grid_available(capability):
+            requirement = cooperative_grid_ptx.grid_sync_requirement(capability)
             if os.environ.get("GITHUB_ACTIONS") == "true":
-                self.fail(f"SM100 CuTe CI must run the MLA preset: {requirement}")
+                self.fail(
+                    f"SM{capability[0]}{capability[1]} CuTe CI must run the MLA preset: {requirement}"
+                )
             self.skipTest(requirement)
         # 513 pages require repeated softmax updates within a split. Within
         # each page, the nine 64-column QK panels wrap the eight-stage ring.
@@ -1854,6 +2779,7 @@ class TestPretunedKernelsCorrectness(TestCase):
         # The same graph and pointers must observe new page IDs and the new
         # live length. The CuTe preset must never cache them in the config key.
         kernel(*args)
+        original_bound = kernel.bind(args)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = kernel(*args)
@@ -1861,6 +2787,15 @@ class TestPretunedKernelsCorrectness(TestCase):
         torch.testing.assert_close(
             output.float(), module.reference(data).float(), atol=0.02, rtol=0.05
         )
+        if capability == (10, 3):
+            self.assertEqual(original_bound._config, module._GB300_CUTE_CONFIG.config)
+            for context in (*module._GB300_CUTE_CONTEXTS, 1024):
+                data["seq_lens"].fill_(context)
+                graph.replay()
+                torch.testing.assert_close(
+                    output.float(), module.reference(data).float(), atol=0.02, rtol=0.05
+                )
+                self.assertIs(kernel.bind(args), original_bound)
         table = data["block_tables"]
         table.copy_(table.roll(1, 1))
         table[0, 0] = -1
@@ -1890,19 +2825,23 @@ class TestPretunedKernelsCorrectness(TestCase):
     @pytest.mark.slow
     @onlyBackends(["cute"])
     def test_flash_mla_cute_compiled_alignment(self) -> None:
-        if (
-            not is_cuda()
-            or torch.cuda.get_device_capability() != (10, 0)
-            or not supports_torch_compile_template_lowering()
+        capability = torch.cuda.get_device_capability() if is_cuda() else None
+        if capability not in ((10, 0), (10, 3)) or (
+            not supports_torch_compile_template_lowering()
         ):
-            self.skipTest("requires SM100 and torch.compile template lowering")
+            self.skipTest("requires SM100/SM103 and torch.compile template lowering")
         module = _import_pretuned_kernel_module("flash_mla")
-        if not module._cute_grid_available():
+        if not module._cute_grid_available(capability):
             self.skipTest("requires matching NVRTC and cooperative-groups headers")
         data = module._make_inputs(65, seed=41)
         args = module._kernel_args(data)
         expected = module.reference(data).float()
-        eager = torch.compile(module.flash_mla_cute, backend="eager", fullgraph=True)
+        preset = (
+            module.flash_mla_cute_gb300
+            if capability == (10, 3)
+            else module.flash_mla_cute
+        )
+        eager = torch.compile(preset, backend="eager", fullgraph=True)
         # Exercise the copying policy even if this installation normally asks
         # Inductor to assert alignment instead. Older versions always copy.
         options = (
@@ -1910,7 +2849,7 @@ class TestPretunedKernelsCorrectness(TestCase):
             if hasattr(inductor_config, "alignment_asserts_inputs")
             else {}
         )
-        compiled = torch.compile(module.flash_mla_cute, fullgraph=True, options=options)
+        compiled = torch.compile(preset, fullgraph=True, options=options)
         for run in (eager, compiled):
             torch.testing.assert_close(
                 run(*args).float(), expected, atol=0.02, rtol=0.05
@@ -1935,7 +2874,12 @@ class TestPretunedKernelsCorrectness(TestCase):
             mixed = list(actual_args)
             mixed[counterpart] = FakeTensorMode().from_tensor(args[counterpart])
             with self.assertRaisesRegex(ValueError, "16-byte aligned"):
-                module._cute_key(*mixed)
+                key = (
+                    module._cute_key_gb300
+                    if capability == (10, 3)
+                    else module._cute_key
+                )
+                key(*mixed)
             # Eager dispatch checks the caller's pointer. The default
             # Inductor graph realigns its input before the generated launch.
             with self.assertRaisesRegex(ValueError, "16-byte aligned"):
@@ -2077,8 +3021,7 @@ class TestPretunedCuteCodegen(TestCase):
             self.assertEqual(torch.count_nonzero(actual[481:]).item(), 0)
 
     def _run_tcgen05_fragment_epilogue_correctness(self, name: str) -> None:
-        if not is_cuda() or torch.cuda.get_device_capability() < (10, 0):
-            self.skipTest(f"{name} requires tcgen05 support (SM100+).")
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module(name)
         module.correctness_check()
 
@@ -2094,6 +3037,60 @@ class TestPretunedCuteCodegen(TestCase):
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check()
 
+    @pytest.mark.slow
+    def test_int4_int8_cute(self) -> None:
+        """The int4 x int8 entries take their configs on sm120 and match the
+        exact result within the BF16 bound, at gs 256 (the register-MMA
+        program, tuned), gs 128 (the register-MMA program as Helion's default
+        config) and gs 32 (Helion's default lowering)."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("the int4 x int8 entries are pretuned for NVIDIA SM120.")
+        for name in sorted(_INT4_INT8_ENTRIES):
+            with self.subTest(name=name):
+                _import_pretuned_kernel_module(name).correctness_check()
+
+    @pytest.mark.slow
+    def test_int4_int8_cute_dynamic_m(self) -> None:
+        """The int4 x int8 entries' dynamic-M kernels match the exact result
+        within the BF16 bound at gs 256 (each M at its range's config, M on
+        both sides of each range edge, and odd), gs 128 and gs 32 (Helion's
+        default config), and M = 5 and 37 reuse one compiled kernel: for each
+        entry at a small weight (the ranges of its nearest table weight), and
+        for the linear at 8704 x 6656, whose table has seven ranges."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("the int4 x int8 entries are pretuned for NVIDIA SM120.")
+        for name in sorted(_INT4_INT8_ENTRIES):
+            with self.subTest(name=name):
+                _import_pretuned_kernel_module(name).dynamic_correctness_check()
+        with self.subTest(name="int4_int8_gemm_cute 8704 x 6656"):
+            _import_pretuned_kernel_module(
+                "int4_int8_gemm_cute"
+            ).dynamic_correctness_check(n=8704, k=6656)
+
+    def test_bf16_kv_prefill_attention_cute(self) -> None:
+        """The BF16-KV attention entry takes its configs on sm120 and matches
+        the fp32 reference within 5e-3 at each shape of its sweep."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest(
+                "bf16_kv_prefill_attention_cute is pretuned for NVIDIA SM120."
+            )
+        _import_pretuned_kernel_module(
+            "bf16_kv_prefill_attention_cute"
+        ).correctness_check()
+
+    @pytest.mark.slow
+    def test_bf16_kv_prefill_attention_cute_dynamic(self) -> None:
+        """The BF16-KV attention entry's runtime-length kernel matches the fp32 reference within 5e-3 for both layer
+        kinds at T = 1, 5, 37, both sides of each range edge and 4096, and T = 256 and 512 reuse one binding and
+        one compiled launch."""
+        if not is_cuda() or torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest(
+                "bf16_kv_prefill_attention_cute is pretuned for NVIDIA SM120."
+            )
+        _import_pretuned_kernel_module(
+            "bf16_kv_prefill_attention_cute"
+        ).dynamic_correctness_check()
+
     def test_mxfp8_gemm_cute_untuned_small_k(self) -> None:
         """An untuned shape takes the nearest tuned config, which loads its
         scales through a TMA that cannot map the one scale word per row of
@@ -2107,7 +3104,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_norm_bwd_cute(self) -> None:
         """The norm backward entries run their examples' kernels with the
         configs of their tables: an input of the table does not search."""
-        _skip_unless_sm100(self)
+        _require_table_gpu(self, "sm100")
         for name in ("layer_norm_bwd_cute", "rms_norm_bwd_cute"):
             with self.subTest(name=name):
                 module = _import_pretuned_kernel_module(name)
@@ -2130,11 +3127,11 @@ class TestPretunedCuteCodegen(TestCase):
         """Every config of the norm backward tables compiles and computes the
         gradients of its input (``main()`` times the configs without checking
         them): the inputs after the smallest, which test_norm_bwd_cute runs."""
-        _skip_unless_sm100(self)
+        compute = _require_table_gpu(self, "sm100")
         for name in ("layer_norm_bwd_cute", "rms_norm_bwd_cute"):
             module = _import_pretuned_kernel_module(name)
             kernel = getattr(module, name)
-            heuristic = _import_pretuned_heuristic(name)
+            heuristic = _import_pretuned_heuristic(name, compute)
             table = dict(
                 zip(
                     getattr(heuristic, f"_KEYS_{name}"),
@@ -2167,7 +3164,7 @@ class TestPretunedCuteCodegen(TestCase):
         transposed ``x``, which the heuristic's key leaves out, and data that
         starts off a 16-byte boundary, which the key takes and the backend
         declines the table's config for (when this test was written)."""
-        _skip_unless_sm100(self)
+        _require_table_gpu(self, "sm100")
         name = "rms_norm_bwd_cute"
         module = _import_pretuned_kernel_module(name)
         # An entry of the test's own, so that its bindings are not the
@@ -2216,10 +3213,10 @@ class TestPretunedCuteCodegen(TestCase):
     def test_gather_gemv_cute(self) -> None:
         """The gather_gemv entry runs its example's kernel with the config of
         its table: an input of the table does not search."""
-        _skip_unless_sm100(self)
+        compute = _require_table_gpu(self, "sm100", "sm103")
         name = "gather_gemv_cute"
         module = _import_pretuned_kernel_module(name)
-        heuristic = _import_pretuned_heuristic(name)
+        heuristic = _import_pretuned_heuristic(name, compute)
         kernel = module.gather_gemv_cute
         kernel.reset()
         searched = AssertionError("an input of the table searched")
@@ -2241,10 +3238,10 @@ class TestPretunedCuteCodegen(TestCase):
         zeros): the inputs after the smallest, which test_gather_gemv_cute
         runs.  The largest takes 2 GiB of weights and as much again for the
         reference of one gathered matrix."""
-        _skip_unless_sm100(self)
+        compute = _require_table_gpu(self, "sm100", "sm103")
         name = "gather_gemv_cute"
         module = _import_pretuned_kernel_module(name)
-        heuristic = _import_pretuned_heuristic(name)
+        heuristic = _import_pretuned_heuristic(name, compute)
         kernel = module.gather_gemv_cute
         table = dict(
             zip(
@@ -2277,7 +3274,7 @@ class TestPretunedCuteCodegen(TestCase):
         """The baseline of the gather_gemv entry on the Triton backend, which
         only ``main()`` runs, compiles with each of its checked-in configs and
         computes the result of its input."""
-        _skip_unless_sm100(self)
+        _require_table_gpu(self, "sm100", "sm103")
         module = _import_pretuned_kernel_module("gather_gemv_cute")
         for size in module.SHAPES:
             with self.subTest(size=size):
@@ -2286,7 +3283,7 @@ class TestPretunedCuteCodegen(TestCase):
                 module._assert_close(baseline(*args), expected)
                 (bound,) = baseline._bound_kernels.values()
                 self.assertEqual(
-                    bound._config, helion.Config(**module._TRITON_CONFIGS[size])
+                    bound._config, helion.Config(**module._triton_configs()[size])
                 )
 
     def test_b200_kernels_are_registered(self) -> None:
@@ -2386,6 +3383,7 @@ class TestPretunedCuteCodegen(TestCase):
         self.assertEqual(set(configs), module._SWAP_AB_SHAPES)
 
     def test_scale_mm_explicit_epilogue_tile(self) -> None:
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         args = module._make_inputs(64, 128, 64)
         config = helion.Config(
@@ -2476,6 +3474,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_scale_mm_one_shot_uses_target_sm_count(self) -> None:
         """One-shot codegen follows the compile target's actual SM count."""
 
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         m, k, n = 64, 5120, 5120
         x = torch.empty((m, k), device=DEVICE, dtype=torch.float8_e4m3fn)
@@ -2530,6 +3529,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_scale_mm_n_edge_one_shot_is_automatic(self) -> None:
         """A one-wave FP8 N-edge grid automatically uses one-shot scheduling."""
 
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         x, y, scale_a, scale_b = module._make_inputs(2, 4096, 256)
         args = (x, y, scale_a[:, 0], scale_b)
@@ -2569,6 +3569,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_scale_mm_swap_ab_aux_load_placement(self) -> None:
         """The placement config hoists full-tile SIMT scale loads."""
 
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         x, y, scale_a, scale_b = module._make_inputs(16, 4096, 256)
         swap_args = (x, y, scale_a[:, 0], scale_b)

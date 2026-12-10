@@ -39,17 +39,22 @@ from .tcgen05_constants import tcgen05_cluster_split_k
 
 if TYPE_CHECKING:
     import ast
+    from typing import Any
     from typing import Hashable
+    import weakref
 
     import sympy
     import torch
     from torch.fx.node import Node
 
     from ...runtime.config import Config
+    from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
     from .attention_plan import AttentionScorePlan
-    from .block_scaled_mma import BlockScaledMmaPlan
+    from .bf16_kv_attention_sm120 import Bf16KvAttentionMatch
+    from .bf16_kv_attention_sm120 import Bf16KvAttentionPlan
+    from .block_scaled_mma import NativeBlockScaledPlan
     from .chunk_prepare import CuteChunkPreparePlan
     from .chunk_recurrence import CuteChunkRecurrencePlan
     from .collective_matmul import CollectiveMmaSite
@@ -73,20 +78,25 @@ if TYPE_CHECKING:
     from .device_state import CuteVloopStoreFact
     from .device_state import CuteVloopWrapperFact
     from .device_state import Tcgen05AbStartupPrefill
+    from .device_state import Tcgen05EpiAuxLookahead
     from .device_state import Tcgen05EpiRowPrefetch
     from .direct_affine_candidate import DirectAffineCandidate
     from .direct_affine_plan import DirectAffinePlan
     from .early_indexed_input import Prelude
+    from .epilogue_fanout import FanoutSharedRing
     from .epilogue_fanout import FanoutStore
     from .fixed_token_rank1_recurrence import CuteFixedTokenRank1Plan
     from .flex_bwd_match import FlexBwdMatch
     from .flex_match import FlexMatch
+    from .fragment_epilogue import Tcgen05EpilogueDecline
     from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
     from .gdn_recurrence import CuteGdnRecurrencePlan
     from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
+    from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
+    from .nvfp4_attention_sm120 import Nvfp4AttentionPlan
     from .parallel_row_sum import RowSumAnchor
     from .register_region import RegisterRegionPlan
     from .resident_reductions import ResidentReductionLayout
@@ -97,12 +107,19 @@ if TYPE_CHECKING:
     from .simt_gemm import SimtGemmSite
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .tcgen05.dual_b import DualBMatch
+    from .tcgen05.row_reduction import Tcgen05RowReductionRide
+    from .tcgen05.row_reduction import Tcgen05RowReductionSink
+    from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .warp_row_unroll import WarpRowUnroll
 
 
 # ---------------------------------------------------------------------------
 # Per CompileEnvironment / per GenerateAST
 # ---------------------------------------------------------------------------
+
+
+CUTE_MASK_COLUMN_VALUES = "cute_mask_column_values"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -115,6 +132,16 @@ class CuteSearchFacts:
 @dataclasses.dataclass
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
+
+    # An unsigned pointer-table word is consumed numerically in this bind.
+    uses_unsigned_member_values: bool = False
+    # A member or virtual integer stack can change previously live indices.
+    protect_numeric_coordinates: bool = False
+
+    # The proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``), set by the expose pass.
+    nvfp4_attention_match: Nvfp4AttentionMatch | None = None
+    # The proved SM120 BF16-KV pool attention (``bf16_kv_attention_sm120``), set by the expose pass.
+    bf16_kv_attention_match: Bf16KvAttentionMatch | None = None
 
     resolved_wrapper_plans: list[dict[str, object]] = dataclasses.field(
         default_factory=list
@@ -133,6 +160,44 @@ class CuteEnvState:
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
+        default_factory=dict
+    )
+    # The first construct of the host code, as the trace left it, that is
+    # not on the list of what the key holds, None where there is none
+    # (``host_values.unheld_host_value``), asked once before the first pass
+    # rewrites that code (``ir_passes.judge_host_values_pass``).
+    unlisted_host_code: str | None = "unjudged"
+    # What the index reach proof may not rest on in this bind, None where
+    # there is nothing: the construct above, or what the caller of the
+    # bind's call brings (``host_values.key_the_caller``), asked by
+    # ``ir_passes.key_host_values_pass`` once the graphs are lowered. Until then
+    # no bind is proven.
+    unheld_host_value: str | None = "unjudged"
+    # Clear a provisional hold at the end of search-surface construction
+    # when no grouped weight view uses the proof and it has no other consumer.
+    pending_row_view_hold: bool = False
+    # Exact values proven against their argument's input-specialization
+    # extractor, for the same launch/search check as held tensor metadata.
+    keyed_plain_ints: tuple[tuple[int, str, int], ...] = ()
+    # Extra scalar facts can supply an ordinary owned-output worklist
+    # search without making the bind's generic and view routes held.
+    scalar_worklist_eligible: bool = False
+    scalar_worklist_constants: tuple[tuple[int, object, bool], ...] = ()
+    # The bound kernel that this environment is made for, kept weakly, and
+    # whether the torch modes of its caller run no Python of their own
+    # inside a torch call and none is a fake tensor mode
+    # (``tensor_utils.call_modes_held``), read where the bind begins
+    # (``host_values.remember_the_bind``, from ``CuteBackend.on_bind``): the
+    # index reach proof asks both of the bind (``host_values.key_the_caller``).
+    # None and False for an environment that no bind of a call made.
+    bound_kernel: weakref.ReferenceType[BoundKernel[Any]] | None = None
+    caller_modes_held: bool = False
+    # The physical tiles whose lanes can run the program of a grouped
+    # worklist (``worklist_program_tiles``), or the bind's reason that none
+    # does, by the text of the program's nodes: found once a binding
+    # (``cute_mma._rank3_rhs_program_store_info``) and read by its renders,
+    # whose graphs are copies of the binding's.
+    worklist_program_tiles: dict[object, object] = dataclasses.field(
         default_factory=dict
     )
     # Loops ``expose_scaled_contractions`` rewrote; read after
@@ -172,7 +237,19 @@ class CuteCodegenState:
     gather_device_range_guards: dict[
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
+    # Original offset and bounds of a source read replayed by a pointer-table copy.
+    table_load_coordinates: dict[torch.fx.Node, tuple[str, str | None]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    # Captured columns of each source or pointwise operand of a table-copy mask.
+    table_mask_values: dict[tuple[torch.fx.Node, int, int], str] = dataclasses.field(
+        default_factory=dict
+    )
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
+    # emptied when the host wrapper does not bake the tensor layouts
+    # (``CuteBackend.finalize_host_statements``).
+    tma_l2_prefetches: list[ast.If] = dataclasses.field(default_factory=list)
     uses_matmul: bool = False
     # Count declarations, not False-to-True transitions: an unrelated
     # matmul path must not inherit a register chain's shape-bake exemption.
@@ -301,7 +378,9 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
     (``DeviceFunction.codegen_function_call``).  A split on the CtaGroup.TWO
     4-CTA cluster (``tcgen05_cluster_split_k``) keeps one program id per
     output tile: its splits are the cluster's CTA pairs, which the persistent
-    scheduler places.
+    scheduler places.  So does a split on a persistent pid type: its splits
+    are units of the persistent scheduler (``CuteTcgen05MatmulPlan.
+    persistent_split_k``).
     """
     state = new_unseeded_device_state()
     split_k = config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
@@ -309,6 +388,7 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
         isinstance(split_k, int)
         and split_k > 1
         and tcgen05_cluster_split_k(config) == 1
+        and config.get("pid_type", "flat") == "flat"
     ):
         state.tcgen05.program_id_divisor = split_k
         state.lanes.launch_grid_multiplier = split_k
@@ -333,16 +413,28 @@ class CuteTcgen05State:
     # A same-graph fanout shares one accumulator pipeline transaction.
     # The first store waits; the final store releases/advances only after
     # every output has read TMEM. Each TMA store gets separate descriptors.
+    # A members loop's stores share one C ring (the first member store's
+    # ``(sD layout, sD)``), keyed like ``emitted_store_nodes``.
+    member_c_rings: dict[int, tuple[str, str]] = dataclasses.field(default_factory=dict)
     emitted_store_nodes: dict[int, set[Node | None]] = dataclasses.field(
         default_factory=dict
     )
-    pending_paired_stores: dict[Node, FanoutStore] = dataclasses.field(
+    pending_paired_stores: dict[Node, list[FanoutStore]] = dataclasses.field(
+        default_factory=dict
+    )
+    fanout_shared_rings: dict[Node, FanoutSharedRing] = dataclasses.field(
         default_factory=dict
     )
     # FX matmul / hl.dot / addmm nodes lowered through tcgen05. The store
     # path uses this to recognize fused epilogue chains that must use the
     # tcgen05 store splice instead of falling through to SIMT store codegen.
     matmul_fx_nodes: set[Node] = dataclasses.field(default_factory=set)
+    # A members loop's first chain -> its pipeline's result variable, which
+    # the later chains' store values alias (``cute_mma._mma_member_chains``).
+    member_owner_results: dict[Node, str] = dataclasses.field(default_factory=dict)
+    # A member-major members loop's member index: the pid variable of the
+    # persistent scheduler's leading axis (``CuteBackend.leading_virtual_pid_axis``).
+    member_index_var: str | None = None
     # Pointwise ops on a tcgen05 epilogue chain whose block-id re-binding
     # check waits for the store's epilogue classifier
     # (``cute_reshape.check_pointwise_rebound_block_ids``).
@@ -364,6 +456,9 @@ class CuteTcgen05State:
     epi_row_prefetches: list[Tcgen05EpiRowPrefetch] = dataclasses.field(
         default_factory=list
     )
+    # The next tile's partition of the epilogue-issued aux ring, which the
+    # epilogue role's scheduler lookahead binds (``Tcgen05EpiAuxLookahead``).
+    epi_aux_lookahead: Tcgen05EpiAuxLookahead | None = None
     # The work tile one step ahead of the epilogue role's, which the role's
     # scheduler lookahead (``scheduler_pids``) binds when the store stages the
     # CTA's last tile in the drained A ring (``cute_mma``'s
@@ -376,7 +471,42 @@ class CuteTcgen05State:
     rejected_fragment_epilogue_plans: set[tuple[Node, int, int, int]] = (
         dataclasses.field(default_factory=set)
     )
+    # The first reason a plan above was refused: what the config's error says.
+    fragment_epilogue_decline: Tcgen05EpilogueDecline | None = None
+    # The row-reduction sinks (``tcgen05.row_reduction``) of each registered
+    # matmul, in graph order, the sink of each store and owned node, and the
+    # sink stores whose accumulator walk was emitted.
+    row_reduction_sinks: dict[Node, tuple[Tcgen05RowReductionSink, ...]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    row_reduction_sink_of: dict[Node, Tcgen05RowReductionSink] = dataclasses.field(
+        default_factory=dict
+    )
+    emitted_row_reduction_stores: set[Node] = dataclasses.field(default_factory=set)
+    # Each sink's ride on a tile store (by the sink's store), and the sinks
+    # riding each tile store, in graph order.
+    row_reduction_rides: dict[Node, Tcgen05RowReductionRide] = dataclasses.field(
+        default_factory=dict
+    )
+    row_reduction_riders: dict[Node, list[Tcgen05RowReductionSink]] = dataclasses.field(
+        default_factory=dict
+    )
+    # The row-scatter sinks (``tcgen05.row_scatter``) of each registered matmul,
+    # in graph order, the sink of each store and owned node, and the sink stores
+    # whose accumulator walk was emitted.
+    row_scatter_sinks: dict[Node, tuple[Tcgen05RowScatterSink, ...]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    row_scatter_sink_of: dict[Node, Tcgen05RowScatterSink] = dataclasses.field(
+        default_factory=dict
+    )
+    emitted_row_scatter_stores: set[Node] = dataclasses.field(default_factory=set)
+    # Shared SMEM exchange buffer reused across all axis=0 column-reduction
+    # sinks and subtiles of a kernel (TCGEN05_COL_REDUCTION_EXCHANGE_BYTES).
+    col_reduction_exchange_var: str | None = None
     matmul_plan: CuteTcgen05MatmulPlan | None = None
+    # The FX graph of the K loop whose product registered ``matmul_plan``.
+    matmul_plan_graph: torch.fx.Graph | None = None
     # Variable-name containers allocated in cute_mma and consumed by
     # program_id / memory_ops role builders.
     sched_pipeline_plan: _Tcgen05SchedPipelinePlan | None = None
@@ -387,6 +517,17 @@ class CuteTcgen05State:
     # (``program_id``) syncs on it before every CLC query only then, so a
     # producer path without the credit never leaves the scheduler waiting.
     clc_throttle_barrier: str | None = None
+    # Direct Tile-0 hardware multicast CLC fast path (``PipelineClcFetchAsync``
+    # + ``issue_clc_query(..., multicast=True)``): consumer roles start Tile 0
+    # directly from ``block_idx()`` and decode Tile 1+ from their local
+    # multicast CLC response slots with ``elect_one()`` warp-leader release.
+    clc_direct_multicast: bool = False
+    # Under ``clc_direct_multicast`` with ``cute_pdl=True`` and default
+    # ``cute_pdl_release="auto"``, the TMA-load role releases dependents once
+    # right after its ``while`` loop exits (once CLC cancellation has drained
+    # the launch queue), instead of at entry where the dependent grid races
+    # ``try_cancel``.
+    pdl_clc_after_tma_release: bool = False
     # The materialized-operand dependency wait was emitted inside the
     # initial AB prefetch (independent operand first); the role-local
     # prelude must not wait again ahead of those loads.
@@ -433,6 +574,14 @@ class CuteTcgen05State:
     # preferred body's (the A/B TMA atoms built without the multicast across
     # the cluster's N lanes): preferred name -> fallback name.
     fallback_cluster_twin_args: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Device tensor name -> Cutlass dtype string for direct-store kernels that
+    # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
+    # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
+    compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): secondary -> primary
+    # addmm FX node map and matched dual-B epilogue plans keyed by primary dot.
+    dual_b_primary: dict[Node, Node] = dataclasses.field(default_factory=dict)
+    dual_b_matches: dict[Node, DualBMatch] = dataclasses.field(default_factory=dict)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``
@@ -551,10 +700,29 @@ class CuteLaneState:
     # a template over its ``{pointer}`` (``guarded_lanes`` renders it for a
     # packet whose whole predicate the guard of its store implies).
     zero_filled_packets: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The hoisted packets of a looped reduction whose lanes take no select
+    # although their guard turns threads off: no consumer observes those
+    # lanes (``memory_ops._cute_reduction_packet_fill_is_dead``), which hold
+    # the bytes of the in-bounds anchor.  The exact division reads them as
+    # it reads a masked select (``hoist_loop_invariant_recip``).
+    unselected_packets: set[str] = dataclasses.field(default_factory=set)
     # Persistent-reduction lane loops walking several V-wide chunks per
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.
     chunked_reduction_lanes: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The lane loops of masked persistent rows that unroll their lanes
+    # (``CutePersistentReductionEmitter._plan_unrolled_masked_row``), by lane
+    # variable: the lane's index variable.  The branch-local persistent
+    # vectorizer loads their packets predicated, zeros past the row.
+    unrolled_masked_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The lane loops of persistent rows of packets that pad nothing
+    # (``cute_vector_widths`` above 1, no row mask) and load along the row
+    # under an ``extra_mask`` (the parts of a cat), by lane variable: the
+    # lane's index variable.  Their flat accesses take packets as an unrolled
+    # masked row's do, and the branch-local persistent vectorizer loads their
+    # guarded packets predicated, zeros where the guard fails: a part of a cat
+    # a channel does not read issues no load.
+    vector_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
     # ``cute_vloop_sink`` shaped the code ahead of the sink (it kept the
     # vectorized grid axis on thread x, or respelled a flattened tile's index
     # for it); when no V-loop is sunk after all, codegen restarts with the
@@ -729,9 +897,16 @@ class CuteLaneState:
     # launch with an argument-sized axis.  ``_implicit_pdl_release``
     # estimates the resident CTAs per SM from it.
     launch_block: tuple[int, int, int] | None = None
+    # The ptxas options that launcher call was emitted with, and whether
+    # ``pipeline_inner_loads`` then issued a looped sweep's other row packets
+    # ahead: ``cute_pipeline_row_packets``' register cap joins the options
+    # only then (``launch_attributes.cap_pipelined_row_packets``).
+    launch_ptxas_options: tuple[str, ...] = ()
+    pipelined_row_packets: bool = False
     owned_root_block_dims: tuple[int, int, int] | None = None
     # A folded fragment producer shares the ordinary persistent launch.
     gathered_phase_threads: int | None = None
+    gathered_phase_smem_bytes: int = 0
     # The fused body may run one CTA per (grid index, lane): the launch
     # grid is the PID strategy's grid times this factor (``tcgen05_split_k``
     # sets it to the split as well).
@@ -797,7 +972,11 @@ class CuteRootPlans:
     # Whole-root BT16 five-factor prepare schedule.  This is installed only
     # after the complete semantic graph and packed workspace ABI match.
     chunk_prepare_plan: CuteChunkPreparePlan | None = None
-    block_scaled_plan: BlockScaledMmaPlan | None = None
+    block_scaled_plan: NativeBlockScaledPlan | None = None
+    # Whole-root SM120 NVFP4-KV prefill attention (``nvfp4_attention_sm120``).
+    nvfp4_attention_plan: Nvfp4AttentionPlan | None = None
+    # Whole-root SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``).
+    bf16_kv_attention_plan: Bf16KvAttentionPlan | None = None
     # Whole-root BT16 KDA recurrence/output schedule. Like the
     # prepare plan, this exists only after the complete semantic graph and
     # packed workspace ABI have matched.

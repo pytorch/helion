@@ -1345,8 +1345,9 @@ def _region_write_roots(
                 }
             ):
                 # Programmatic-dependent-launch control: no tensor effect of
-                # its own. The wait heads the kernel body (``cute_pdl``), and
-                # every staged load this lowering places follows it.
+                # its own. The wait heads the kernel body (``cute_pdl``),
+                # behind the release only when ``launch`` puts that first,
+                # and every staged load this lowering places follows it.
                 return True
             if (
                 allow_relaxed_atomics

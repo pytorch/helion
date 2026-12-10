@@ -32,6 +32,7 @@ from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
 from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
 from .cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from .cute_mma_dag import MMA_DAG_CLUSTER_MAX
+from .cute_mma_dag import MMA_DAG_DEFAULT_WARPS
 from .cute_mma_dag import MMA_DAG_DERIVED_EXCHANGE
 from .cute_mma_dag import MMA_DAG_DERIVED_KEY
 from .cute_mma_dag import MMA_DAG_DERIVED_PASS
@@ -70,6 +71,9 @@ from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_SERIAL
 from .cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from .cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from .cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
+from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_BARRIER
+from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
+from .cute_mma_dag import MMA_DAG_SLOT_RELEASE_MBARRIER
 from .cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
 from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
 from .cute_mma_dag import MMA_DAG_SPLIT_KEY
@@ -78,6 +82,8 @@ from .cute_mma_dag import MMA_DAG_STORE_DIRECT
 from .cute_mma_dag import MMA_DAG_STORE_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
 from .cute_mma_dag import MMA_DAG_TCGEN05
+from .cute_mma_dag import MMA_DAG_TILE_LADDER
+from .cute_mma_dag import MMA_DAG_UNROLL_KEY
 from .cute_mma_dag import MMA_DAG_V_LAG_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_SKIP_KEY
@@ -163,6 +169,8 @@ CLIPPED_PAGE_LEAD_SEED = 8
 Tile = tuple["Mapping[int, int]", int, int]
 # A ranked ladder entry (``mma_dag_seed_configs``): block sizes by id, warps, stages.
 LadderTile = tuple[dict[int, int], int, int]
+# The warps of an int8 program's released-ring seed (``int8_register_seed``).
+MMA_DAG_INT8_RELEASE_WARPS = 8
 
 
 @dataclasses.dataclass(frozen=True)
@@ -186,6 +194,8 @@ class MmaDagSeed:
     hinted: bool = False
     occupancy: bool = False
     loads: str = MMA_DAG_LOADS_TMA
+    slot_release: str = MMA_DAG_SLOT_RELEASE_BARRIER
+    unroll: int = 1
 
     @property
     def tile(self) -> Tile:
@@ -257,6 +267,7 @@ class MmaDagSeedPlanner:
         """The seeds in rank order: the tile seeds of both modes, then the
         twins each step inserts behind the seed it varies."""
         ranked, tensor_memory = self.tile_seeds()
+        self.int8_register_seed(ranked)
         if tensor_memory:
             top = tensor_memory[0]
             self.pass_warps_seed(ranked, top)
@@ -365,6 +376,117 @@ class MmaDagSeedPlanner:
         ][:SEED_TILES]
         ladder = ladder + extra
         return ladder, [seed for seed in ladder if ctas(seed) == most]
+
+    def int8_register_seed(self, ranked: list[MmaDagSeed]) -> None:
+        """A program with int8 dots leads with eight warps at two stages
+        whose TMA ring hands slots back through mbarriers
+        (``MMA_DAG_SLOT_RELEASE_MBARRIER``), on the largest root tile whose
+        fragments fit eight warps at two stages, where some ring can be
+        released (``mma_dag_release_ring``; behind barriers eight warps at
+        two stages are slower), then with four warps at one stage on the
+        largest root tile whose fragments fit four warps (the squarer, then
+        the wider last root axis first among equal areas).
+        Its byte operands convert in registers on top of fragments at the
+        register budget: behind a CTA barrier every iteration the larger
+        tile's one CTA per SM waits out each block's copies, and at two
+        stages four warps spill.  The released ring lets each warp wait for
+        its own data only, and the program's square warp grids
+        (``mma_dag_square_layout``) keep the fragments in registers; its
+        ring-walking loops unroll by two (``MMA_DAG_UNROLL_KEY``) where the
+        int8 dots write one accumulator.  RTX
+        5080, W4A8 linears at M = 4096 (gs 256): o 128x128 w8 s2 658 us
+        (released) against 704 behind barriers and 676 at 64x128 w4 s1 (224
+        registers; 754 at s2); qkv 1401 against 1541 and 1493; lm_head
+        (M = 1024) 7907 against 8828 at 64x128 w4 s1, and unrolled by two
+        651, 1331 and 7796.  Four warps at one
+        stage: gate/up 64x64 w4 s1 1664 us (M = 1024; 220 registers) against
+        3789 at s2 (254 + 224 B of stack); among equal areas 64x128 676 us
+        against 128x64 769 (o).  A tail axis (``tail_root_axes``) also
+        offers the ladder tiles that leave a partial last tile, up to the
+        smallest one covering the extent; a tile whose padding exceeds
+        ``1 / 32`` of the axis weighs its area by the covered fraction (the
+        lm_head projection's 202048 columns under 128-wide tiles waste
+        0.03%: 8887 against 10339 us on the dividing 128x64, M = 1024).  The
+        seeds move to the front; the ladder follows for the search."""
+        facts = self.facts
+        if not facts.int8_dots:
+            return
+        candidates: list[dict[int, int]] = []
+        for sizes, _warps, _stages in mma_dag_seed_configs(facts):
+            options = [dict(sizes)]
+            for axis in facts.axes:
+                if (
+                    axis.kind != AXIS_ROOT
+                    or not axis.tail
+                    or axis.block_id not in sizes
+                ):
+                    continue
+                cover = next(
+                    (t for t in MMA_DAG_TILE_LADDER if t >= axis.extent),
+                    MMA_DAG_TILE_LADDER[-1],
+                )
+                tiles = [t for t in MMA_DAG_TILE_LADDER if axis.tail <= t <= cover]
+                options = [
+                    {**option, axis.block_id: tile}
+                    for option in options
+                    for tile in dict.fromkeys([option[axis.block_id], *tiles])
+                ]
+            candidates.extend(option for option in options if option not in candidates)
+
+        def largest(warps: int, stages: int) -> Mapping[int, int] | None:
+            best: (
+                tuple[tuple[float, int, tuple[int, ...]], Mapping[int, int]] | None
+            ) = None
+            for sizes in candidates:
+                if mma_dag_config_reason(facts, sizes, warps, stages) is not None:
+                    continue
+                resolved = self.resolved(sizes)
+                roots = []
+                area = 1
+                covered = 1.0
+                for i, axis in enumerate(facts.axes):
+                    if axis.kind != AXIS_ROOT:
+                        continue
+                    tile = resolved[i]
+                    roots.append(tile)
+                    area *= tile
+                    fraction = axis.extent / (-(-axis.extent // tile) * tile)
+                    covered *= fraction if fraction < 1 - 1 / 32 else 1.0
+                weighted = area * covered
+                key = (weighted, -sum(roots), tuple(reversed(roots)))
+                if best is None or key > best[0]:
+                    best = (key, sizes)
+            return None if best is None else best[1]
+
+        seeds: list[MmaDagSeed] = []
+        # The released seed unrolls its ring-walking loops by two where the
+        # int8 dots write one accumulator; two of them (a fused gate/up pair)
+        # spill when unrolled (39936 x 6656: 6688 -> 8843 us at 128x64).
+        unroll = 2 if len({d.slot for d in facts.dots if d.elem_bytes == 1}) == 1 else 1
+        if facts.release_ring:
+            sizes = largest(MMA_DAG_INT8_RELEASE_WARPS, 2)
+            if sizes is not None:
+                seeds.append(
+                    MmaDagSeed(
+                        MMA_DAG_WARP,
+                        sizes,
+                        MMA_DAG_INT8_RELEASE_WARPS,
+                        2,
+                        slot_release=MMA_DAG_SLOT_RELEASE_MBARRIER,
+                        unroll=unroll,
+                    )
+                )
+        sizes = largest(MMA_DAG_DEFAULT_WARPS, 1)
+        if sizes is not None:
+            seeds.append(MmaDagSeed(MMA_DAG_WARP, sizes, MMA_DAG_DEFAULT_WARPS, 1))
+        ranked[:] = [
+            *seeds,
+            *(
+                entry
+                for entry in ranked
+                if not any(entry.same_seed(seed) for seed in seeds)
+            ),
+        ]
 
     def lane_twins(self, ranked: list[MmaDagSeed]) -> None:
         """A grid short of one wave at the first warp seed's tile (fewer CTAs
@@ -836,6 +958,10 @@ class MmaDagSeedPlanner:
                 MMA_DAG_LOADS_KEY: seed.loads,
                 MMA_DAG_DERIVED_KEY: seed.derived,
             }
+            if seed.slot_release != MMA_DAG_SLOT_RELEASE_BARRIER:
+                config[MMA_DAG_SLOT_RELEASE_KEY] = seed.slot_release
+            if seed.unroll != 1:
+                config[MMA_DAG_UNROLL_KEY] = seed.unroll
             if seed.exchange != MMA_DAG_EXCHANGE_AUTO:
                 config[MMA_DAG_EXCHANGE_KEY] = seed.exchange
             if seed.persistent:

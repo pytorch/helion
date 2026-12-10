@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -281,12 +283,70 @@ class TestKernelArtifact(RefEagerTestDisabled, TestCase):
                     frozen(*args, **kwargs)
             loader.assert_not_called()
 
+    def test_multicase_export_shares_the_launcher(self):
+        cases = [
+            ArtifactCase((self.x, self.y, float(scale)), self.config)
+            for scale in reversed(range(28))
+        ]
+        path = self._export(cases=cases)
+        source = self._source(path)
+        fields = path.read_text().splitlines()[0].split(" ", 4)
+        manifest = json.loads(fields[4])
+        self.assertEqual(len(manifest["cases"]), 28)
+        self.assertIsInstance(manifest["cases"][0]["config"], dict)
+        self.assertEqual(source.count("def default_launcher("), 1)
+        self.assertNotIn("_standalone_call_key", source)
+
+    def test_loader_does_not_repeat_source_closure(self):
+        with patch("helion.experimental.artifact.version", return_value="1.0"):
+            path = self._export()
+        with (
+            patch("helion.experimental.artifact.version", return_value="2.0"),
+            patch(
+                "helion.experimental.artifact.close_artifact_source",
+                side_effect=AssertionError("export-only analysis ran on load"),
+            ),
+        ):
+            load_artifact(path)
+
+    def test_export_and_replacement_use_process_umask(self):
+        original_umask = os.umask(0o022)
+        try:
+            path = self._export()
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            os.umask(0o077)
+            self._export()
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        finally:
+            os.umask(original_umask)
+
+    def test_default_device_context_allowed_when_device_matches(self):
+        with torch.device("cpu"):
+            path = self._export()
+            frozen = load_artifact(path)
+            with self.assertRaisesRegex(ValueError, "accelerator tensors"):
+                frozen(self.x, self.y)
+        with torch.device("meta"), self.assertRaisesRegex(ValueError, "defaults"):
+            frozen(self.x, self.y)
+        torch.set_default_device("cpu")
+        try:
+            with self.assertRaisesRegex(ValueError, "accelerator tensors"):
+                load_artifact(path)(self.x, self.y)
+        finally:
+            torch.set_default_device(None)
+        with (
+            torch.overrides.TorchFunctionMode(),
+            self.assertRaisesRegex(ValueError, "custom Torch modes"),
+        ):
+            frozen(self.x, self.y)
+
     def test_unknown_input_contract_rejected_before_loading_source(self):
         frozen = load_artifact(self._export())
         calls = {
             "shape": ((torch.ones(17), self.y), {}),
             "dtype": ((self.x.double(), self.y), {}),
             "stride": ((torch.ones(32)[::2], self.y), {}),
+            "storage_size": ((torch.ones(17)[:16], self.y), {}),
             "offset": ((torch.ones(17)[1:], self.y), {}),
             "object_alias": ((self.x, self.x), {}),
             "storage_alias": ((self.x, self.x.view_as(self.x)), {}),

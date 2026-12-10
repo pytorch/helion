@@ -9,8 +9,10 @@ from typing import cast
 
 import torch
 
+from .epilogue_fanout import prove_paired_fanout
 from .pipeline_smem import has_other_store
 from .state import cute_env_state
+from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 from .tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from .tcgen05_constants import tcgen05_role_local_schedule
 
@@ -221,6 +223,24 @@ class NativeGemm:
     # kernel argument the kernel never reads -- written by the plain
     # (non-fragment) epilogue.
     owns_output_ring: bool
+    # The row-reduction sinks' hand-off on the bm=128 CTA pair
+    # (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per sink).
+    exchange_bytes: int = 0
+    # Each row-reduction sink's partial columns
+    # (``tcgen05.row_reduction.row_reduction_sink_partials``).
+    row_reduction_partials: tuple[int | None, ...] = ()
+    node: torch.fx.Node | None = None
+    # Whether the destination also passes TMA-store legality transposed
+    # (for the optional ``tcgen05_swap_ab`` aligned-N pair orientation).
+    transposed_output_ring: bool = False
+    # Additional output store chains of a proved shared-C-ring fanout
+    # (``epilogue_fanout.prove_paired_fanout``); empty for single-output GEMMs.
+    extra_chains: tuple[Tcgen05UnaryEpilogueChain, ...] = ()
+    # Number of TMA outputs sharing the single C ring (1 for single-output GEMMs).
+    output_count: int = 1
+    # Widest stored element size across all outputs sharing the C ring (0 =>
+    # ``output.dtype.itemsize``).
+    max_output_itemsize: int = 0
 
 
 def _tensor_base(tensor: torch.Tensor) -> torch.Tensor:
@@ -247,22 +267,12 @@ def analyze_native_gemm(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> NativeGemm | None:
     """Use the same native operand and epilogue proofs as generated code."""
-    from ..compile_environment import CompileEnvironment
-    from .aux_tensor import _output_tensor_from_store_node
-    from .aux_tensor import _tcgen05_aux_detector_mma_nodes
-    from .aux_tensor import analyze_tcgen05_matmul_store_chains
-    from .cute_mma import _host_function_tma_proof_scope
-    from .cute_mma import _tcgen05_tma_destination_is_legal
-    from .cute_mma import analyze_cute_mma_node
-    from .promote_output_axis import _fresh_tensors
-
     state = env.config_spec._cute_tcgen05_config
-    host = device_ir.host_function
     shape = state.matmul_compile_time_static_extents
     axes = state.matmul_block_ids
     if (
         not state.search_enabled
-        or host is None
+        or device_ir.host_function is None
         or env.config_spec.target_device_capability not in ((10, 0), (10, 3))
         or shape is None
         or any(type(value) is not int or value <= 0 for value in shape)
@@ -273,7 +283,65 @@ def analyze_native_gemm(
         or env.config_spec.reduction_block_ids - {axes[2]}
     ):
         return None
-    nodes = _tcgen05_aux_detector_mma_nodes(device_ir.graphs)
+    return _analyze_native_gemm_in(
+        env,
+        device_ir,
+        device_ir.graphs,
+        cast("tuple[int, int, int]", shape),
+        axes,
+        owns_output_ring=cute_env_state(env).fission_plan is None,
+    )
+
+
+def analyze_region_native_gemm(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    graphs: Sequence[GraphInfo],
+    shape: tuple[int, int, int],
+    axes: tuple[int, int, int],
+) -> NativeGemm | None:
+    """``analyze_native_gemm`` for one GEMM launch of a materialized chain of
+    independent roots (``materialized_matmul_block_ids``): the proofs over
+    the launch's own ``graphs``, its ``shape`` and ``axes``.  Its output is
+    the launch's own (an independent root's output is stored by that root
+    alone and read by no other, ``_tensor_is_loaded``), so the C ring is
+    its own as in a standalone GEMM."""
+    if (
+        device_ir.host_function is None
+        or env.config_spec.target_device_capability not in ((10, 0), (10, 3))
+        or any(type(value) is not int or value <= 0 for value in shape)
+    ):
+        return None
+    return _analyze_native_gemm_in(
+        env, device_ir, graphs, shape, axes, owns_output_ring=True
+    )
+
+
+def _analyze_native_gemm_in(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    graphs: Sequence[GraphInfo],
+    shape: tuple[int, int, int],
+    axes: tuple[int, int, int],
+    *,
+    owns_output_ring: bool,
+) -> NativeGemm | None:
+    """The native GEMM of ``graphs`` (its one MMA node), ``owns_output_ring``
+    false where the launch shares a materialized chain's outputs."""
+    from ..compile_environment import CompileEnvironment
+    from .aux_tensor import _output_tensor_from_store_node
+    from .aux_tensor import _tcgen05_aux_detector_mma_nodes
+    from .aux_tensor import analyze_tcgen05_matmul_store_chains
+    from .cute_mma import _host_function_tma_proof_scope
+    from .cute_mma import _tcgen05_tma_destination_is_legal
+    from .cute_mma import analyze_cute_mma_node
+    from .promote_output_axis import _fresh_tensors
+    from .tcgen05.row_reduction import row_reduction_sink_partials
+    from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+
+    host = device_ir.host_function
+    assert host is not None
+    nodes = _tcgen05_aux_detector_mma_nodes(graphs)
     if len(nodes) != 1:
         return None
     (node,) = nodes
@@ -291,42 +359,117 @@ def analyze_native_gemm(
             not in {tuple(ids) for ids in device_ir.grid_block_ids}
         ):
             return None
-        stores = analyze_tcgen05_matmul_store_chains(device_ir.graphs, node)
-        if stores is None or len(stores) != 1:
+        stores = analyze_tcgen05_matmul_store_chains(graphs, node)
+        if not stores:
             return None
+        extra_chains: tuple[Tcgen05UnaryEpilogueChain, ...] = ()
+        output_count = 1
+        max_output_itemsize = 0
+        ring_sharing: frozenset[torch.fx.Node] = frozenset()
+        fresh = _fresh_tensors(host, integer_metadata_calls=True)
+        if len(stores) > 1:
+            store_nodes = tuple(s for s, _ in stores)
+            fanout_plan = prove_paired_fanout(env, host, graphs, store_nodes, {node})
+            if fanout_plan is None or candidate.output_column_major:
+                return None
+            # Secondary outputs that introduce their own 1-D row-vector loads
+            # are rejected by partial-N SMEM row staging in ``store_epilogue``;
+            # keep those outside dense aligned-N admission.
+            for idx in range(1, len(stores)):
+                live_suffix = {
+                    leaf.load_node
+                    for step in fanout_plan.chains[idx].steps[
+                        fanout_plan.prefix_steps :
+                    ]
+                    for leaf in step.operands
+                }
+                if any(
+                    leaf.broadcast_axis == 1 and leaf.load_node in live_suffix
+                    for leaf in stores[idx][1].auxiliary_tensor_loads
+                ):
+                    return None
+            # Verify every output of the shared fanout is a valid fresh or
+            # read-never argument tensor matching the primary output shape.
+            extra_outputs: list[torch.Tensor] = []
+            for extra_store in store_nodes[1:]:
+                extra_out = _output_tensor_from_store_node(extra_store)
+                if extra_out is None:
+                    return None
+                extra_outputs.append(extra_out)
+            extra_chains = tuple(c for _, c in stores[1:])
+            output_count = len(stores)
+            max_output_itemsize = max(out.element_size() for out in extra_outputs)
+            ring_sharing = frozenset(store_nodes[1:])
+        else:
+            extra_outputs = []
         store, chain = stores[0]
         output = _output_tensor_from_store_node(store)
-        # Another output would add a store ring that no allocation proof prices.
-        if output is None or has_other_store(device_ir.graphs, store):
+        # Another output outside the proved shared C ring would add a store
+        # ring that no allocation proof prices.
+        if output is None or has_other_store(
+            graphs, store, node, ring_sharing=ring_sharing
+        ):
+            return None
+        all_outputs = (output, *extra_outputs)
+        if any(tuple(out.shape) != tuple(output.shape) for out in extra_outputs):
             return None
         owns_output_ring = (
-            cute_env_state(env).fission_plan is None
+            owns_output_ring
             and not device_ir.has_atomic_ops()
             and not candidate.requires_fragment_epilogue
-            and (
-                output in _fresh_tensors(host)
+            and all(
+                out in fresh
                 or (
-                    env.tensor_input_source(output) is not None
-                    and not _tensor_is_loaded(device_ir.graphs, output)
+                    env.tensor_input_source(out) is not None
+                    and not _tensor_is_loaded(device_ir.graphs, out)
                 )
+                for out in all_outputs
             )
         )
+        transposed_output_ring = False
         if owns_output_ring:
             # An argument destination's alignment is the bound kernel's
             # specialization, recorded after seed registration: prove it as
             # the direct-entry seed gate does, over the active runtime
             # arguments.
             with _host_function_tma_proof_scope(env, host):
-                owns_output_ring = _tcgen05_tma_destination_is_legal(
-                    env, store, output_column_major=candidate.output_column_major
+                owns_output_ring = all(
+                    _tcgen05_tma_destination_is_legal(
+                        env, s, output_column_major=candidate.output_column_major
+                    )
+                    for s, _ in stores
                 )
+                if (
+                    owns_output_ring
+                    and output_count == 1
+                    and not candidate.operands.swapped
+                ):
+                    transposed_output_ring = _tcgen05_tma_destination_is_legal(
+                        env,
+                        store,
+                        output_column_major=not candidate.output_column_major,
+                        transposed=True,
+                    )
+        # The sinks as codegen finds them: inside the host function, whose
+        # storage proofs decide them, and the environment, whose recorded
+        # helper calls give their partial columns.
+        sinks = tcgen05_row_reduction_sinks(graphs, node)
+        partials = row_reduction_sink_partials(sinks)
     return NativeGemm(
         axes,
-        cast("tuple[int, int, int]", shape),
+        shape,
         candidate,
         chain,
         output,
         owns_output_ring,
+        exchange_bytes=TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
+        * sum(1 for sink in sinks if sink.axis == 1),
+        row_reduction_partials=partials,
+        node=node,
+        transposed_output_ring=transposed_output_ring,
+        extra_chains=extra_chains,
+        output_count=output_count,
+        max_output_itemsize=max(max_output_itemsize, output.dtype.itemsize),
     )
 
 
@@ -334,30 +477,61 @@ def prove_full_tile_schedule_facts(
     gemm: NativeGemm | None,
     *,
     output_dtypes: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16),
+    leading_batch: bool = False,
+    exact_shape_aux: bool = False,
+    allow_shared_fanout: bool = False,
 ) -> Tcgen05FullTileScheduleFacts | None:
     """Admit one aligned rank-two MMA with a supported single epilogue
-    storing one of ``output_dtypes``."""
-    if gemm is None:
+    storing one of ``output_dtypes``. ``leading_batch`` admits instead one
+    leading batch axis in front of each operand and of the output (the
+    split-K workspace producer's partition axis: its ``[P, M, chunk]`` and
+    ``[P, chunk, N]`` views into ``[P, M, N]`` partials), each matrix of the
+    batch the rank-two MMA the facts describe. ``exact_shape_aux`` also
+    admits auxiliary loads of the output's own shape (``broadcast_axis``
+    None: a residual), which the dense facts read
+    (``dense_gemm.prove_dense_gemm_facts``); the full-tile schedule families
+    take broadcast operands only. ``allow_shared_fanout`` also admits a proved
+    multi-output epilogue sharing one C ring."""
+    if gemm is None or (gemm.output_count > 1 and not allow_shared_fanout):
         return None
     operands = gemm.candidate.operands
+    rank = 3 if leading_batch else 2
+    all_chains = (gemm.chain, *gemm.extra_chains)
     if (
-        operands.has_leading_passthrough
+        operands.has_leading_passthrough is not leading_batch
         or (operands.m_block_id, operands.n_block_id, operands.k_block_id) != gemm.axes
-        or operands.lhs.source_fake.ndim != 2
-        or operands.rhs.source_fake.ndim != 2
+        or operands.lhs.source_fake.ndim != rank
+        or operands.rhs.source_fake.ndim != rank
         or operands.lhs.source_fake.dtype
         not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
         or operands.rhs.source_fake.dtype != operands.lhs.source_fake.dtype
         or operands.lhs.matrix_major not in ("row", "col")
         or operands.rhs.matrix_major not in ("row", "col")
-        or operands.lhs.source_to_logical_order is not None
-        or operands.rhs.source_to_logical_order is not None
+        # A 16-bit operand may be read transposed in the kernel (nn.Linear's
+        # ``w[tile_n, tile_k].T``: source order (1, 0), the only permutation
+        # ``_analyze_mma_operand`` admits, and only of a rank-2 operand). Its
+        # logical majors (``matrix_major``) are the facts', as for the
+        # host-transposed view ``w.T``. An FP8 one stays out: its pipeline
+        # SMEM facts (``analyze_pipeline_smem_facts``) refuse a source order,
+        # so it would take the schedules without the one-CTA pipeline's
+        # accounting its twin has.
+        or (
+            (
+                operands.lhs.source_to_logical_order is not None
+                or operands.rhs.source_to_logical_order is not None
+            )
+            and operands.lhs.source_fake.dtype not in (torch.float16, torch.bfloat16)
+        )
         or operands.rhs.rhs_is_grouped
         or any(
-            leaf.broadcast_axis not in (0, 1, 2)
-            for leaf in gemm.chain.auxiliary_tensor_loads
+            leaf.broadcast_axis
+            not in ((None, 0, 1, 2) if exact_shape_aux else (0, 1, 2))
+            for c in all_chains
+            for leaf in c.auxiliary_tensor_loads
         )
-        or gemm.output.ndim != 2
+        # (the batch's epilogue reads nothing beside its accumulator)
+        or (leading_batch and any(bool(c.auxiliary_tensor_loads) for c in all_chains))
+        or gemm.output.ndim != rank
         or gemm.output.dtype not in output_dtypes
     ):
         return None

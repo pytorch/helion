@@ -5,9 +5,9 @@ import random
 import pytest
 import torch
 
-from .test_cute_flash_resident_choice import _spec as _dense_spec
-from .test_cute_flash_stateful_choice import _spec as _causal_spec
 from helion._compiler.cute import cute_flash as flash
+from helion._testing.cute_flash import causal_stateful_spec as _causal_spec
+from helion._testing.cute_flash import dense_resident_spec as _dense_spec
 from helion._testing.cute_flash import memoized_flash_fragments
 from helion._testing.cute_flash import shared_flash_generation
 from helion.autotuner.config_fragment import EnumFragment

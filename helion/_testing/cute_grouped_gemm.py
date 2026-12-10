@@ -65,14 +65,21 @@ def _grouped_offsets_k64(
     return out
 
 
-def fresh_grouped_offsets_k64() -> Kernel[torch.Tensor]:
-    # A fresh bind is needed when comparing seed-generation policies.
-    return helion.kernel(
-        _grouped_offsets_k64.fn,
-        backend="cute",
-        static_shapes=True,
-        autotune_effort="none",
+def fresh_grouped_offsets_k64(
+    index_dtype: torch.dtype | None = None,
+) -> Kernel[torch.Tensor]:
+    # A fresh bind is needed when comparing seed-generation policies. A test
+    # of what a bind under 32-bit row indices is offered or compiles names
+    # the type (``index_dtype=torch.int32``): the tests hand the kernel int32
+    # offsets, a layout narrower than 64-bit row indices is no worklist, and
+    # ``HELION_INDEX_DTYPE`` would otherwise decide which kernel such a test
+    # binds. Without it the kernel leaves the type to the environment.
+    settings = helion.Settings(
+        backend="cute", static_shapes=True, autotune_effort="none"
     )
+    if index_dtype is not None:
+        settings.index_dtype = index_dtype
+    return helion.kernel(_grouped_offsets_k64.fn, settings=settings)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

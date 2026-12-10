@@ -79,6 +79,41 @@ def test_cached_dependencies_invalidate_aliases_on_reassignment() -> None:
     assert ast.literal_eval(snapshots[-1]["source"]) == 0
 
 
+def test_a_storage_fragment_write_keeps_the_addresses_beside_it() -> None:
+    # A register fragment named as storage is never frozen: a write to its
+    # slots, through its name or an alias, ends what reads it by name, and
+    # not the addresses, which read the ``cute`` and ``cutlass`` modules its
+    # allocation reads.  Without the name the write is a mutation through an
+    # alias of what the allocation reads, which ends them too.
+    body = ast.parse(
+        "pid = cutlass.Int32(cute.arch.block_idx()[0])\n"
+        "cache = cute.make_rmem_tensor(4, cutlass.BFloat16)\n"
+        "address = pid * 16 + lane\n"
+        "first = cache[0]\n"
+        "cache[1] = value\n"
+        "alias = cache\n"
+        "second = alias[0]\n"
+        "alias[2] = value\n"
+        "pass\n"
+    ).body
+    snapshots = _definition_snapshots(body, admit=lambda name, _value: name != "cache")
+    assert snapshots is not None
+    assert all("cache" not in definitions for definitions in snapshots)
+    assert {"pid", "address", "first"} <= snapshots[4].keys()
+    assert {"pid", "address"} <= snapshots[5].keys()
+    assert "first" not in snapshots[5]
+    assert ast.unparse(snapshots[7]["second"]) == "cache[0]"
+    assert {"pid", "address"} <= snapshots[8].keys()
+    assert "second" not in snapshots[8] and "alias" not in snapshots[8]
+    selected = _memory_definition_snapshots(
+        body, admit=lambda name, _value: name != "cache"
+    )
+    assert selected is not None and "cache" not in selected[2]
+    conservative = _definition_snapshots(body)
+    assert conservative is not None
+    assert "address" in conservative[4] and "address" not in conservative[5]
+
+
 def test_memory_snapshot_closure_keeps_nested_masks_and_alias_mutations() -> None:
     body = ast.parse(
         "alias = source\n"

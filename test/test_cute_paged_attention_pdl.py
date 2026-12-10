@@ -51,6 +51,35 @@ def _bound(per_key: bool, requests: int = 2) -> BoundKernel[object]:
         )
 
 
+def test_paged_attention_takes_entry_for_the_launch_release():
+    # ``cute_pdl_release="launch"`` (a generic kernel's release ahead of its
+    # wait) renders the entry release here: every paged attention plan keeps
+    # its trigger after its wait (``passes.pdl._pdl_release_placement``).
+    bound = _bound(False)
+    assert bound.host_function is not None
+    sources = {}
+    for placement in ("entry", "launch"):
+        with bound.env, bound.host_function:
+            config = bound.config_spec.normalized_config(
+                helion.Config(
+                    block_sizes=[64],
+                    cute_mma_dag="tcgen05",
+                    cute_mma_dag_warps=4,
+                    cute_mma_dag_stages=2,
+                    cute_mma_dag_pass_warps="attention",
+                    cute_min_blocks_per_mp=1,
+                    cute_pdl=True,
+                    cute_pdl_release=placement,
+                )
+            )
+        with cpu_render_target(fake_device_sm_count=148):
+            sources[placement] = bound.to_code(config)
+    kernel = kernel_definition(sources["launch"])
+    assert ast.unparse(kernel.body[0]) == WAIT_CALL
+    assert ast.unparse(kernel.body[1]) == "cute.arch.griddepcontrol_launch_dependents()"
+    assert sources["launch"] == sources["entry"]
+
+
 @pytest.mark.parametrize(
     "per_key,paired", [(False, False), (True, False), (True, True)]
 )

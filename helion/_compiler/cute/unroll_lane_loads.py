@@ -110,6 +110,7 @@ from ..ast_read_writes import ReadWrites
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import loop_extent
+from .affine_vector_io import AFFINE_PACKET_NAME
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPER_NAMES
 from .fuse_two_pass_loads import _range_bounds
@@ -158,7 +159,15 @@ _MAX_UNROLLED_LANES = 64
 # per thread (12% of the SM's warps active, 8-10% slower than Triton under a
 # cold L2), while 8 ways (16 packets) was the fastest layout measured.
 # Larger knob values saturate here instead of spilling; scalar loads (a
-# gathered row index) do not count.
+# gathered row index) do not count.  Nor do the packets the affine vectorizer
+# loads in place of a V-loop's element loads (``AFFINE_PACKET_NAME``): they
+# hold the registers of the element loads they replace, which never counted,
+# so vectorizing an operand leaves the unroll where its element loads had it.
+# A channels-last BatchNorm normalize (four per-channel operands read at
+# ``flat % C``: 8 such packets per lane beside the input's one) unrolled 8
+# ways ran as fast as its element loads at 8 ways (6.4 us), while counting
+# them cut the unroll to 4 ways (7.2 us) or, at 4 lanes per thread, declined
+# it (25.4 -> 34.8 us).
 _MAX_LIVE_PACKETS = 16
 # Statements the trace-time copies of a lane body emit (the copies times the
 # ``_trace_size`` of one); the loads-first split and the forced full unroll
@@ -401,9 +410,17 @@ class _LevelPlan:
     def packet_count(self) -> int:
         """Hoisted vector loads (``cute.arch.load(..., VectorType)`` and the
         cache-hinted packet helpers) of one trip of this level: a nested
-        level's once per trip of it, as the load phase appends every one."""
+        level's once per trip of it, as the load phase appends every one.
+        The affine vectorizer's packets of element loads do not count
+        (``_MAX_LIVE_PACKETS``)."""
         return sum(
-            (1 if item.list_index is not None and _is_packet_load(item.stmt) else 0)
+            (
+                1
+                if item.list_index is not None
+                and _is_packet_load(item.stmt)
+                and not item.name.startswith(AFFINE_PACKET_NAME)
+                else 0
+            )
             if isinstance(item, _Hoisted)
             else item.extent * item.packet_count()
             for item in self.items

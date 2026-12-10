@@ -8,7 +8,7 @@ clips the tile at N. The source checks render on the GB300 target; the CUDA
 checks write NaN-filled outputs and compare against ``torch.mm`` over N tails
 of 8 to 248 columns, both majors of each operand (an N-major B's rows need a
 16-byte stride, so its N tails are multiples of 8), whole K and a K tail, on
-256-wide tiles and on 224- and 160-wide ones.
+256-wide tiles and on 240-, 224- and 160-wide ones.
 """
 
 from __future__ import annotations
@@ -179,8 +179,8 @@ def test_an_n_edge_over_several_tiles_per_pair_matches_torch_mm() -> None:
 
 # (N, tcgen05_tile_n, A K-major, B K-major): the aligned widths over a partial
 # last tile of each (160: 75.5 tiles; 224: 53.6), on an N-major B and a
-# K-major one; 1024 rows give the grid more tiles than pairs (a one-wave grid
-# keeps the 256-row pairs: ``repair._m_pair_block_m_is_valid``).
+# K-major one; 1024 rows give the grid more tiles than pairs (a low-fill
+# one-wave grid keeps the 256-row pairs: ``facts._dense_aligned_n_m_paired``).
 _ALIGNED = (
     (12080, 160, False, False),
     (12000, 224, False, False),
@@ -249,7 +249,8 @@ def test_an_explicit_aligned_width_is_valid_on_a_one_wave_grid() -> None:
 # (``_M_PAIR``): the CLC-scheduled 512x256x128 seed over a partial last N
 # tile, the 2x2 cluster at an aligned width over an even count of whole N
 # tiles (K-major B), and a width's deepest ring as its seed takes it (160
-# columns: five AB stages beside two C stages, the plan's price).
+# columns: five AB stages beside two C stages, the plan's price), and the
+# one-wave N-edge 240-wide M-paired tile at four AB stages with l2=[4].
 _SCHEDULES = {
     "clc_n_edge": (
         (1024, 3000, 1024, False, False),
@@ -285,6 +286,18 @@ _SCHEDULES = {
             "tcgen05_strategy": "role_local_monolithic",
         },
     ),
+    "one_wave_w240_ab4": (
+        (4096, 2112, 1024, True, True),
+        {
+            **_M_PAIR,
+            "tcgen05_ab_stages": 4,
+            "tcgen05_tile_n": 240,
+            "tcgen05_cta_group": "two",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_strategy": "role_local_monolithic",
+            "l2_groupings": [4],
+        },
+    ),
 }
 
 
@@ -293,6 +306,7 @@ def test_the_searched_schedules_render() -> None:
         "clc_n_edge": "_clc_",
         "aligned_2x2": "CtaGroup.TWO, (256, 224)",
         "w160_ab5": "make_tma_umma_pipeline(num_stages=5",
+        "one_wave_w240_ab4": "CtaGroup.TWO, (256, 240)",
     }
     with gb300_target(), forbid_cuda_work():
         for name, ((m, n, k, lhs_k_major, rhs_k_major), config) in _SCHEDULES.items():
@@ -301,6 +315,38 @@ def test_the_searched_schedules_render() -> None:
             ).to_code(helion.Config(**config))
             assert "tcgen05_msub_tiled_mma" in code, name
             assert markers[name] in code, name
+
+
+def test_one_wave_m_pair_aligned_n_n_edge_seeds_only_aligned_n() -> None:
+    # 4096x2112x7168 on GB300 (76 SM pairs): 512x240 runs 8x9 = 72 pairs
+    # (94.7% of one wave, 2.2% N padding) at ab_stages=4; seeded with l2=[1]
+    # and l2=[4], while plain 512x256 (8.3% padding, odd 9 N tiles) is NOT
+    # admitted or seeded. Whole-N one-wave shapes (4096x2048, 2048x4096) do
+    # not take the N-edge one-wave rule either.
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        bound = _bind(4096, 2112, 7168, lhs_k_major=True, rhs_k_major=True)
+        m512 = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config["block_sizes"][0] == 512
+        ]
+        assert len(m512) == 2
+        assert all(s.config.get("tcgen05_tile_n") == 240 for s in m512)
+        assert all(s.config.get("tcgen05_cluster_n", 1) == 1 for s in m512)
+        assert {
+            (
+                s.config.get("tcgen05_ab_stages"),
+                tuple(s.config.get("l2_groupings") or ()),
+            )
+            for s in m512
+        } == {(4, (1,)), (4, (4,))}
+        for m_w, n_w, k_w in ((4096, 2048, 4096), (2048, 4096, 2048)):
+            whole = _bind(m_w, n_w, k_w, lhs_k_major=True, rhs_k_major=True)
+            assert not any(
+                s.config["block_sizes"][0] == 512
+                and s.config.get("tcgen05_tile_n", 0) != 0
+                for s in whole.config_spec.compiler_seed_configs
+            )
 
 
 @pytest.mark.cuda

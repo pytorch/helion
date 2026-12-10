@@ -10,11 +10,13 @@ import torch
 
 import helion
 from helion._compiler.ast_extension import convert
+from helion._compiler.cute.autotune.heuristics.cute import CuteTileVecHeuristic
 from helion._compiler.cute.passes import pipeline
 from helion._compiler.cute.simplify_proven_bounds import simplify_proven_bounds
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_index_math import flat_channel_code
 from helion._testing.cute_index_math import row_scale
+import helion.language as hl
 
 if TYPE_CHECKING:
     from helion._compiler.device_function import DeviceFunction
@@ -503,3 +505,188 @@ def test_a_host_wrapper_launch_proves_no_flat_grid() -> None:
         code = flat_channel_code(14, proven_bounds=True)
     assert "< 24 else" in code, code
     assert "cutlass.Uint32(" not in code, code
+
+
+def test_aligned_modulo_and_int32_range_prove_flat_nchw_bounds() -> None:
+    """When ``lane_base`` has alignment step 8 (e.g. from ``* 8``),
+    ``_cute_python_mod(lane_base, 64)`` has upper bound ``56`` rather than
+    ``63``, so ``(lane_base % 64) + vec_lane`` (with ``vec_lane in 0..7``)
+    stays within ``0..63`` and proves flat NCHW bounds exact; ``range`` with
+    ``cutlass.Int32`` bounds also establishes its loop-variable interval."""
+    result = _transform(
+        "pid = cutlass.Int32(cute.arch.block_idx()[0])\n"
+        "for t in range(cutlass.Int32(0), cutlass.Int32(8192), cutlass.Int32(8192)):\n"
+        "    for lane in range(2):\n"
+        "        base = t + (cutlass.Int32(lane) * 512 + cutlass.Int32(cute.arch.thread_idx()[0])) * 8\n"
+        "        for v in cutlass.range_constexpr(8):\n"
+        "            idx = pid * 64 + (base // 64) * 2048 + (_cute_python_mod(base, 64) + v)\n"
+        "            x = y if cutlass.Int32(idx) < 262144 else z\n",
+        thread_block_dims=(512, 1, 1),
+        block_grid_dims=(32, 1, 1),
+    )
+    assert "< 262144" not in result, result
+    assert "x = y" in result, result
+    assert "cutlass.Uint32(" in result, result
+
+
+def test_wrapping_int32_cast_in_range_bound_is_not_proven() -> None:
+    """An integer cast whose operand exceeds INT32_MAX wraps at runtime
+    (``cutlass.Int32(cutlass.Int64(2**32 + 8))`` becomes 8), so ``_literal_int``
+    refuses to unwrap it and the guard stays."""
+    result = _transform(
+        "for t in range(cutlass.Int32(0), cutlass.Int32(16), "
+        "cutlass.Int32(cutlass.Int64(4294967304))):\n"
+        "    value = y if t < 1 else z\n",
+        thread_block_dims=(32, 1, 1),
+        block_grid_dims=(1, 1, 1),
+    )
+    assert "t < 1" in result, result
+    assert "else z" in result, result
+
+
+def test_insufficient_step_alignment_keeps_nchw_bound() -> None:
+    """With step 4 (not 8), ``_cute_python_mod(base, 64)`` can reach 60, so
+    ``60 + 7 = 67`` pushes the upper bound to 262147 >= 262144 and the guard
+    must stay."""
+    result = _transform(
+        "pid = cutlass.Int32(cute.arch.block_idx()[0])\n"
+        "for lane in range(2):\n"
+        "    base = (cutlass.Int32(lane) * 1024 + cutlass.Int32(cute.arch.thread_idx()[0])) * 4\n"
+        "    for v in cutlass.range_constexpr(8):\n"
+        "        idx = pid * 64 + (base // 64) * 2048 + (_cute_python_mod(base, 64) + v)\n"
+        "        x = y if cutlass.Int32(idx) < 262144 else z\n",
+        thread_block_dims=(1024, 1, 1),
+        block_grid_dims=(32, 1, 1),
+    )
+    assert "< 262144" in result, result
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _nested_indirect_sum(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_x in hl.tile(out.size(0)):
+        acc = hl.zeros([tile_x], dtype=torch.float32)
+        for tile_r in hl.tile(7168):
+            idx = (
+                784 * (tile_x.index.reshape([tile_x, 1]) % 58)
+                + 45472
+                * (
+                    (tile_r.index + 7168 * (tile_x.index.reshape([tile_x, 1]) // 58))
+                    // 784
+                )
+                + (tile_r.index % 784)
+            )
+            acc = acc + torch.sum(x[idx], -1)
+        out[tile_x] = acc
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _pointwise_indirect(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_y, tile_x in hl.tile(out.size()):
+        idx = 4096 * tile_y.index.reshape([tile_y, 1]) + (tile_x.index % 64)
+        out[tile_y, tile_x] = x[idx]
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _heavy_nested_indirect(
+    x: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor, out2: torch.Tensor
+) -> None:
+    for tile_x in hl.tile(out0.size(0)):
+        a0 = hl.zeros([tile_x], dtype=torch.float32)
+        a1 = hl.zeros([tile_x], dtype=torch.float32)
+        a2 = hl.zeros([tile_x], dtype=torch.float32)
+        for tile_r in hl.tile(7168):
+            idx = 784 * tile_x.index.reshape([tile_x, 1]) + (tile_r.index % 784)
+            v = x[idx]
+            a0 = a0 + torch.sum(v, -1)
+            a1 = a1 + torch.sum(v * v, -1)
+            a2 = a2 + torch.sum(v * v * v, -1)
+        out0[tile_x] = a0
+        out1[tile_x] = a1
+        out2[tile_x] = a2
+
+
+def test_tile_vec_enables_proven_bounds_only_on_nested_indirect_reductions() -> None:
+    """CuteTileVecHeuristic enables and seeds cute_proven_bounds=True on
+    2-block nested tile reductions with indirect flat loads, while leaving
+    pointwise 2D grids without an inner loop untouched."""
+    red_bound = cpu_bind(
+        _nested_indirect_sum,
+        (
+            torch.empty(5820416, dtype=torch.float32),
+            torch.empty(812, dtype=torch.float32),
+        ),
+    )
+    assert CuteTileVecHeuristic.register_facts(
+        red_bound.env, red_bound.host_function.device_ir
+    ) == frozenset({"input_tensor_metadata"})
+    assert red_bound.config_spec.supports_config_key("cute_proven_bounds")
+    red_seeds = CuteTileVecHeuristic.get_seed_configs(
+        red_bound.env, red_bound.host_function.device_ir
+    )
+    assert red_seeds
+    assert all(s.config.get("cute_proven_bounds") is True for s in red_seeds)
+
+    pw_bound = cpu_bind(
+        _pointwise_indirect,
+        (
+            torch.empty(1048576, dtype=torch.float32),
+            torch.empty(256, 4356, dtype=torch.float32),
+        ),
+    )
+    assert (
+        CuteTileVecHeuristic.register_facts(
+            pw_bound.env, pw_bound.host_function.device_ir
+        )
+        == frozenset()
+    )
+    pw_seeds = CuteTileVecHeuristic.get_seed_configs(
+        pw_bound.env, pw_bound.host_function.device_ir
+    )
+    assert pw_seeds
+    assert not any(s.config.get("cute_proven_bounds") is True for s in pw_seeds)
+
+    heavy_bound = cpu_bind(
+        _heavy_nested_indirect,
+        (
+            torch.empty(5820416, dtype=torch.float32),
+            torch.empty(116, dtype=torch.float32),
+            torch.empty(116, dtype=torch.float32),
+            torch.empty(116, dtype=torch.float32),
+        ),
+    )
+    assert (
+        CuteTileVecHeuristic.register_facts(
+            heavy_bound.env, heavy_bound.host_function.device_ir
+        )
+        == frozenset()
+    )
+    heavy_seeds = CuteTileVecHeuristic.get_seed_configs(
+        heavy_bound.env, heavy_bound.host_function.device_ir
+    )
+    assert heavy_seeds
+    assert not any(s.config.get("cute_proven_bounds") is True for s in heavy_seeds)
+
+    dyn_kernel = helion.kernel(
+        _nested_indirect_sum.fn, backend="cute", static_shapes=False
+    )
+    dyn_bound = cpu_bind(
+        dyn_kernel,
+        (
+            torch.empty(5820416, dtype=torch.float32),
+            torch.empty(812, dtype=torch.float32),
+        ),
+    )
+    # Another heuristic already registers input_tensor_metadata and
+    # cute_proven_bounds on this dynamic binding, so verify CuteTileVecHeuristic
+    # itself adds no specialization facts and does not seed cute_proven_bounds.
+    assert (
+        CuteTileVecHeuristic.register_facts(
+            dyn_bound.env, dyn_bound.host_function.device_ir
+        )
+        == frozenset()
+    )
+    dyn_seeds = CuteTileVecHeuristic.get_seed_configs(
+        dyn_bound.env, dyn_bound.host_function.device_ir
+    )
+    assert dyn_seeds
+    assert not any(s.config.get("cute_proven_bounds") is True for s in dyn_seeds)

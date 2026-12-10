@@ -127,6 +127,33 @@ def update_launch_block(
     return changed
 
 
+def update_launch_keyword(
+    host_statements: list[ast.AST], kernel_name: str, keyword: str, value: str
+) -> int:
+    """Set the string keyword ``keyword`` of ``kernel_name``'s marked launcher
+    calls to ``value``, adding it where the call has none."""
+    changed = 0
+    for statement in host_statements:
+        for node in ast.walk(statement):
+            if vars(node).get("_is_kernel_call") is not True:
+                continue
+            assert isinstance(node, (ast.Expr, ast.Assign))
+            call = node.value
+            assert isinstance(call, ast.Call)
+            target = call.args[0]
+            assert isinstance(target, ast.Name)
+            if target.id != kernel_name:
+                continue
+            constant = ast.copy_location(ast.Constant(value), call)
+            existing = next((kw for kw in call.keywords if kw.arg == keyword), None)
+            if existing is not None:
+                existing.value = constant
+            else:
+                call.keywords.append(ast.keyword(arg=keyword, value=constant))
+            changed += 1
+    return changed
+
+
 def literal_launch_block(
     host_statements: Sequence[ast.AST], name: str
 ) -> tuple[int, int, int] | None:

@@ -51,7 +51,15 @@ class ConfigSpecFragment:
         return Category.UNSET
 
     def default(self) -> object:
-        """Return the default value for this fragment."""
+        """Return the default value for this fragment.
+
+        The same value on every call: a config that leaves the fragment's
+        knob out is normalized by more than one step of a search (its
+        compile, its timing, the installation of the winner), and each
+        normalization fills the knob in with a call of this method. A
+        fragment whose default varies would have those steps work on
+        different configs.
+        """
         raise NotImplementedError
 
     def random(self) -> object:
@@ -572,12 +580,20 @@ class ListOf(ConfigSpecFragment):
             raise ValueError(f"Expected list of length {self.length}, got {current!r}")
 
         neighbors: list[object] = []
+        # The search keys each position's neighbors take, for the uniform
+        # lists below, and whether every neighbor is a plain list.
+        proposed: list[set[Hashable]] = []
+        plain = True
         # For each position, try all neighbors from the inner fragment
         for i in range(self.length):
+            keys: set[Hashable] = set()
             for neighbor_value in self.inner.pattern_neighbors(current[i], radius):
                 neighbor = current.copy()
                 neighbor[i] = neighbor_value
                 neighbors.append(neighbor)
+                keys.add(_config_value_key(neighbor_value))
+                plain = plain and type(neighbor) is list
+            proposed.append(keys)
         # Also propose uniform lists (every element set to the same value):
         # element-at-a-time moves can require crossing worse mixed
         # configurations (e.g. flipping five memory ops from pointer to
@@ -591,10 +607,31 @@ class ListOf(ConfigSpecFragment):
             ]:
                 if not any(_same_search_value(value, prior) for prior in values):
                     values.append(value)
+            current_keys = [_config_value_key(item) for item in current]
             for value in values:
                 uniform = [value] * self.length
-                if not _same_search_value(uniform, current) and not any(
-                    _same_search_value(uniform, prior) for prior in neighbors
+                if _same_search_value(uniform, current):
+                    continue
+                if not plain:
+                    # A list subclass whose copy keeps its type: its neighbors'
+                    # keys carry the type, so compare them one by one.
+                    if not any(
+                        _same_search_value(uniform, prior) for prior in neighbors
+                    ):
+                        neighbors.append(uniform)
+                    continue
+                # Each neighbor above is a plain list differing from
+                # ``current`` at one position at most, so the uniform list
+                # repeats one only where ``current`` differs from it at that
+                # position alone (or nowhere, for a list subclass whose copy is
+                # a plain list) and the position proposed the value; the values
+                # are distinct, and so are their uniform lists.
+                key = _config_value_key(value)
+                differing = [
+                    i for i, item_key in enumerate(current_keys) if item_key != key
+                ]
+                if len(differing) > 1 or not any(
+                    key in proposed[i] for i in (differing or range(self.length))
                 ):
                     neighbors.append(uniform)
         return neighbors
@@ -624,9 +661,27 @@ class ListOf(ConfigSpecFragment):
 
     def encode(self, value: object) -> list[float]:
         assert isinstance(value, list)
-        encoded = []
+        encoded: list[float] = []
+        if not _encodes_by_value_key(self.inner):
+            # Another fragment may encode two values of one key apart: it
+            # encodes every element, as before.
+            for v in value:
+                encoded.extend(self.inner.encode(v))
+            return encoded
+        # Two plain values of one key are one value in all that can be read
+        # of them (``_key_holds_value``), and a fragment of this module gives
+        # them one encoding: it encodes each distinct plain value of the list
+        # once.  Any other element is encoded where it stands, as before.
+        parts: dict[Hashable, tuple[float, ...]] = {}
         for v in value:
-            encoded.extend(self.inner.encode(v))
+            if not _key_holds_value(v):
+                encoded.extend(self.inner.encode(v))
+                continue
+            key = _config_value_key(v)
+            part = parts.get(key)
+            if part is None:
+                part = parts[key] = tuple(self.inner.encode(v))
+            encoded.extend(part)
         return encoded
 
 
@@ -640,6 +695,41 @@ _BUILTIN_TUNABLE_FRAGMENTS = (
     NumThreadsFragment,
     EnumFragment,
 )
+
+
+def _encodes_by_value_key(fragment: ConfigSpecFragment) -> bool:
+    """Whether ``fragment`` is known to encode by the class of this module
+    that it is an instance of: a tunable fragment of this module itself that
+    holds its fields and nothing else (``_plain_builtin_fragment_fields``),
+    or such a list of one.  A subclass, a fragment from elsewhere, or an
+    instance with a state of its own (an ``encode`` set on it) may encode
+    another way."""
+    if type(fragment) is ListOf:
+        return set(vars(fragment)) == {"inner", "length"} and _encodes_by_value_key(
+            fragment.inner
+        )
+    # (the class itself, not one that compares equal to it)
+    return (
+        any(type(fragment) is kind for kind in _BUILTIN_TUNABLE_FRAGMENTS)
+        and _plain_builtin_fragment_fields(fragment) is not None
+    )
+
+
+def _key_holds_value(value: object) -> bool:
+    """Whether the key of ``value`` (``_config_value_key``) holds all that
+    can be read of it: ``value`` is exactly a bool, an int, a float, a str
+    or None, or exactly a list or a tuple of such values.  The key of
+    another value may follow that value's own equality, which can be coarser
+    than what an encoding reads."""
+    kind = type(value)
+    # (each class itself: ``in`` would take a class that compares equal to one)
+    if kind is list or kind is tuple:
+        return all(
+            _key_holds_value(item)
+            for item in cast("list[object] | tuple[object, ...]", value)
+        )
+    return kind is str or kind is int or kind is bool or kind is float or value is None
+
 
 _FRAGMENT_CHANGED_MESSAGE = (
     "Config fragment changed during compilation; keep registered domains immutable."

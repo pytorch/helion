@@ -200,8 +200,21 @@ def codegen_where_cute(ctx: LoweringContext, node: Node) -> object:
     x_ast = ensure_ast(x)
     y_ast = ensure_ast(y)
     if isinstance(output, torch.Tensor):
-        x_ast = env.backend.cast_ast(x_ast, output.dtype)
-        y_ast = env.backend.cast_ast(y_ast, output.dtype)
+        from .handler_ops import unsigned_word_numeric_type
+
+        def arm(expr: ast.AST, source: object) -> ast.AST:
+            val = source.meta.get("val") if isinstance(source, Node) else None
+            carrier = (
+                unsigned_word_numeric_type(val.dtype, ctx.cg.device_function)
+                if isinstance(val, torch.Tensor) and val.dtype != output.dtype
+                else None
+            )
+            if carrier is not None:
+                expr = expr_from_string(f"{carrier}({{value}})", value=expr)
+            return env.backend.cast_ast(expr, output.dtype)
+
+        x_ast = arm(x_ast, node.args[1])
+        y_ast = arm(y_ast, node.args[2])
     return expr_from_string(
         env.backend.where_expr("{cond}", "{x}", "{y}"),
         cond=ensure_ast(cond),
@@ -1843,11 +1856,18 @@ class NumericExtremumLowering(Lowering):
     def codegen(self, ctx: LoweringContext, node: Node) -> ast.AST:
         backend = CompileEnvironment.current().backend
         dtype = node.meta["val"].dtype
-        operands = map_arg(node.args, lambda arg: _env_arg(ctx, arg))
-        assert all(isinstance(arg, ast.AST) for arg in operands)
-        left, right = (
-            backend.cast_ast(cast("ast.AST", arg), dtype) for arg in operands
-        )
+        from .handler_ops import unsigned_word_numeric_expr
+
+        def operand(source: object) -> ast.AST:
+            assert isinstance(source, Node)
+            value = _env_arg(ctx, source)
+            assert isinstance(value, ast.AST)
+            numeric = unsigned_word_numeric_expr(
+                value, source.meta["val"].dtype, ctx.cg.device_function
+            )
+            return backend.cast_ast(numeric, dtype)
+
+        left, right = map(operand, node.args)
         operation = "min" if node.target is torch.ops.aten.fmin.default else "max"
         if dtype == torch.float32:
             cg = cast("GenerateAST", ctx.cg)

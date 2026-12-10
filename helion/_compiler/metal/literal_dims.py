@@ -28,8 +28,10 @@ loops, branches, carries, views and matmuls), since CuTe lowers by the same
 model.  The rest is Metal's: a tile is any
 non-reduction block whatever its block size (so a refusal does not depend on
 the config), ``torch.zeros``-style factories are the same everywhere as
-``hl.full`` is, a subscript keeps a dim only for a tile, a ``:`` or ``None``,
-and the checks and messages are this module's own.
+``hl.full`` is, a literal-length iota's dim is held by the reduction block
+of its extent (the ``:`` dim's index it lowers to), a subscript keeps a dim
+only for a tile, a ``:`` or ``None``, and the checks and messages are this
+module's own.
 """
 
 from __future__ import annotations
@@ -62,6 +64,7 @@ from ..rebound_dims import operand_positions
 from ..rebound_dims import rebound_consumer_dims
 from ..rebound_dims import rebound_operands
 from ..variable_origin import BlockSizeOrigin
+from .random_ops import _philox_uniform
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -94,6 +97,18 @@ _FACTORY_TARGETS = frozenset(
         torch.ops.aten.new_full.default,
         torch.ops.aten.new_zeros.default,
         torch.ops.aten.new_ones.default,
+    }
+)
+
+# The iotas.  Unlike a factory's, an iota's value varies along its dim, and
+# Metal holds a literal-length iota's dim on the reduction block of its extent
+# (``free_arange._reduction_dim_index``), as a ``:`` slice's.
+_IOTA_TARGETS = frozenset(
+    {
+        torch.ops.prims.iota.default,
+        torch.ops.aten.arange.default,
+        torch.ops.aten.arange.start,
+        torch.ops.aten.arange.start_step,
     }
 )
 
@@ -142,7 +157,15 @@ class _MetalLiteralDims(LiteralDimAnalysis):
         if node.op == "call_function" and node.target in _FACTORY_TARGETS:
             value = self.value(node)
             return None if value is None else self.default(value, FREE)
+        if node.op == "call_function" and node.target in _IOTA_TARGETS:
+            value = self.value(node)
+            return None if value is None else self.default(value, SIZE)
         return super().compute(info, node)
+
+    def pointwise(self, node: Node) -> bool:
+        # The uniform draw is element-wise over its offsets, with a 0-d seed
+        # (``random_ops``), like the pointwise ops it replaces.
+        return node.target is _philox_uniform or super().pointwise(node)
 
     def kind(self, node: Node, dim: int, holder: Holder) -> str:
         if isinstance(holder, int):

@@ -582,7 +582,7 @@ class TestFoldOneHotReductions(TestCase):
         ):
             settings = {"config": helion.Config(**config)} if config else {}
             folded = _kernel(fn, **settings)
-            with patch(_FOLD, return_value=0):
+            with patch(_FOLD, return_value={}):
                 swept = _kernel(fn, **settings)
                 # The fold runs while the kernel binds.
                 swept.bind(_ce_args(32, 1000, DEVICE))
@@ -614,7 +614,7 @@ class TestFoldOneHotReductions(TestCase):
             x = torch.full((16, 100), 1 + 2 * eps, dtype=dtype, device=DEVICE)
             args = (labels, s, x)
             folded = _kernel(_one_hot_scaled_fn)
-            with patch(_FOLD, return_value=0):
+            with patch(_FOLD, return_value={}):
                 swept = _kernel(_one_hot_scaled_fn)
                 # The fold runs while the kernel binds.
                 swept.bind(args)

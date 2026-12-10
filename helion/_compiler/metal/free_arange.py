@@ -26,7 +26,9 @@ plan rejects every layout where those differ:
 
 The iota length must be exactly a free block's symbol: a tile-bound, derived
 or literal length is rejected by the lowering, except a tile widened by a
-constant, which :mod:`factored_dims` holds as per-thread parts.
+constant, which :mod:`factored_dims` holds as per-thread parts, and the
+whole extent of a reduction dim (a ``:`` slice's) whose loop holds the iota,
+which is that dim's index (:func:`_reduction_dim_index`).
 """
 
 from __future__ import annotations
@@ -713,8 +715,13 @@ def check_free_lanes(
             owned.update((a, b))
         for level in group.levels:
             owned.update((level.arg, level.placeholder, level.exit, level.phi))
-        # A ``_mpp_coop`` seed is staged from the Scalar layout, by thread.
-        if group.seed is not None and group.seed.target is _mpp_coop:
+        # A ``_mpp_coop`` seed is staged from the Scalar layout, by thread,
+        # unless it carries another group's result in registers.
+        if (
+            group.seed is not None
+            and group.seed.target is _mpp_coop
+            and group.seed not in mpp_plan.carried
+        ):
             owned.discard(group.seed)
     for block_id in laned:
         why = (
@@ -799,24 +806,30 @@ def _codegen_iota(
     length = node.meta["val"].shape[0]
     block_id = env.get_block_id(length)
     planned = None if block_id is None else backend.free_arange_plan.get(block_id)
+    dtype = node.kwargs.get("dtype")
+    dtype_str = backend.dtype_str(
+        dtype if isinstance(dtype, torch.dtype) else env.index_dtype
+    )
     if planned is None:
         if (factored := factored_iota(ctx, node)) is not None:
             return factored
+        if (index := _reduction_dim_index(ctx, length)) is not None:
+            return _offset_iota(
+                ctx, backend.cast_expr(index, dtype_str), dtype_str, start, step
+            )
         raise exc.BackendUnsupported(
             "metal",
             f"hl.arange() of length {length}: Metal lowers only a range over a "
-            "block size that no loop owns (hl.register_block_size), or a tile "
-            "widened by a constant c (start c * tile.begin, length c * block_size)",
+            "block size that no loop owns (hl.register_block_size), a tile "
+            "widened by a constant c (start c * tile.begin, length c * "
+            "block_size), or the whole extent of a reduction dim (a ':' "
+            "slice's) inside its loop",
         )
     assert block_id is not None
     axis, threads, lanes = planned
     assert isinstance(ctx.cg, GenerateAST)
     dims = ctx.cg.max_thread_block_dims
     dims[axis] = max(dims[axis], threads)
-    dtype = node.kwargs.get("dtype")
-    dtype_str = backend.dtype_str(
-        dtype if isinstance(dtype, torch.dtype) else env.index_dtype
-    )
     # Not ``backend.thread_index``: that records the axes loops read, which must
     # exclude this one.  ``tid`` and a grid index are unsigned, so both the
     # thread index and the sum are cast, keeping a negative start or step
@@ -824,6 +837,39 @@ def _codegen_iota(
     expr = backend.cast_expr(f"tid[{axis}]", dtype_str)
     if lanes > 1:
         expr = backend.cast_expr(f"{expr} * {lanes} + {lane_name(block_id)}", dtype_str)
+    return _offset_iota(ctx, expr, dtype_str, start, step)
+
+
+def _reduction_dim_index(ctx: LoweringContext, length: object) -> str | None:
+    """The index variable of the reduction dim of extent ``length`` (a
+    whole-dim ``:`` slice's, or the padded dim of a literal extent's) whose
+    loop holds this statement, or None when there is none.
+    ``hl.arange(length)`` over such a dim's whole extent is that dim's index,
+    element by element: a value's dim of that size is laid out over the same
+    reduction dim (``resolve_block_id``), so the range meets the slice's
+    values position by position, and the dim's mask covers its positions
+    past the extent wherever they are read.  Metal's literal-dim check holds
+    the range's dim by that reduction dim too, so it refuses the range where
+    it meets a tile (``literal_dims._MetalLiteralDims.compute``)."""
+    from ..generate_ast import GenerateAST
+
+    env = CompileEnvironment.current()
+    block_id = env.resolve_block_id(length)
+    if block_id is None or not env.block_sizes[block_id].reduction:
+        return None
+    assert isinstance(ctx.cg, GenerateAST)
+    if not ctx.cg.active_device_loops.get(block_id):
+        return None
+    return ctx.cg.index_var(block_id)
+
+
+def _offset_iota(
+    ctx: LoweringContext, expr: str, dtype_str: str, start: object, step: object
+) -> ast.AST:
+    """``start + step * expr``, the iota's element at the position ``expr``
+    (already of type ``dtype_str``), cast back to ``dtype_str`` when it
+    computes a sum or a product."""
+    backend = CompileEnvironment.current().backend
     if step != 1:
         expr = f"{{step}} * {expr}"
     if start != 0:

@@ -178,8 +178,13 @@ settings between configurations.
 
    .. note::
       When using a list, provide one strategy for each load and store operation in the order
-      they appear in the kernel. The indexing list is ordered as:
-      ``[load1, load2, ..., loadN, store1, store2, ..., storeM]``
+      they appear in the kernel. Loads and stores share one numbering: a kernel that loads
+      ``x``, stores ``a``, then loads ``y`` and stores ``b`` takes the list
+      ``[load x, store a, load y, store b]``, not its loads ahead of its stores.
+      Two cases leave that order: a load of a ``tile.index`` value or of a stack tensor
+      is not counted in its place (the list keeps an entry for it at its end, which is
+      not read), and a config that rolls a reduction (``reduction_loops``) numbers the
+      loads that the reduction's loop does not need ahead of the loop's.
 
 .. autoattribute:: Config.prefetch_indexing
 
@@ -314,7 +319,7 @@ def kernel_uniform_indexing(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 # Per-operation indexing strategies for fine-grained control
-# Indexing list is ordered: [load1, load2, ..., store1, store2, ...]
+# One entry per load and store, numbered together in the order the kernel has them
 @helion.kernel(
     config={
         "block_size": 16,

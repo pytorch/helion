@@ -705,6 +705,42 @@ def test_a_pinned_source_alias_pins_the_config_that_holds_its_kernel(
     assert other.config not in search._pinned_finalist_configs
 
 
+@pytest.mark.parametrize("explicit", [True, False])
+def test_a_pin_that_passes_to_the_kernels_config_keeps_what_it_was(
+    explicit: bool,
+) -> None:
+    """A pin is made for a compiler seed or for another reason (a user's
+    seed, the autotuning reference config): a backend may take a compiler
+    seed out of the final selection's shortlist by its reading
+    (``Backend.final_selection_seed_spread``), never a config another pin
+    holds.  The pin that passes to the config holding the kernel is of the
+    kind the alias's was."""
+    search = _pinning_search(collapse=True)
+    first = _member(None, 2)
+    seed = _member(None, 3)
+    search.pin_finalist_config(seed.config, compiler_seed=not explicit)
+    results = [
+        SimpleNamespace(
+            config=seed.config,
+            perf=9.0,
+            fn=first.fn,
+            status="deduplicated",
+            compile_time=None,
+        ),
+        SimpleNamespace(
+            config=first.config, perf=9.0, fn=first.fn, status="ok", compile_time=1.0
+        ),
+    ]
+    with (
+        patch.object(search, "benchmark_batch", return_value=results),
+        patch.object(search, "_final_rebenchmark_top_k", return_value=8),
+    ):
+        search.benchmark_population([seed, first])
+
+    assert first.config in search._pinned_finalist_configs
+    assert (first.config in search._explicit_finalist_configs) is explicit
+
+
 @pytest.mark.parametrize("collapse", [True, False])
 def test_a_reverified_pinned_alias_takes_no_final_selection_entry(
     collapse: bool,
@@ -2525,10 +2561,12 @@ def test_settling_on_the_trace_times_each_initial_kernel_once() -> None:
     holds a copy of its kernel's trace reading, which is no reading of its
     own)."""
     search = _pinning_search(collapse=True)
+    search.settings = SimpleNamespace(get_rebenchmark_threshold=lambda: 1.5)  # type: ignore[assignment]
     kernel = _member(0.0164, 1)
     alias = _member(0.0164, 2, "deduplicated")
     alias.fn = kernel.fn
-    far = _member(0.0900, 3)
+    # (within the trace's reach of the best: 2.5 x 16.4 us)
+    far = _member(0.0350, 3)
     failed = _member(float("inf"), 4, "error")
     search.best_perf_so_far = kernel.perf
     timed: list[tuple[list[PopulationMember], object]] = []
@@ -2552,7 +2590,7 @@ def test_settling_on_the_trace_times_each_initial_kernel_once() -> None:
     assert timed == [([kernel, far], True)]
     assert kernel.perfs == alias.perfs == [0.0164 - 0.0046]
     assert search.best_perf_so_far == kernel.perf
-    assert far.perfs == [0.0900 - 0.0046]
+    assert far.perfs == [0.0350 - 0.0046]
     assert failed.perfs == [float("inf")]
     assert [member.timer_readings_from for member in members] == [1, 0, 0, 0]
     # The history is recorded again from the trace readings: one entry per
@@ -2562,6 +2600,51 @@ def test_settling_on_the_trace_times_each_initial_kernel_once() -> None:
         for entry in search._benchmarked_members.values()
     }
     assert history == {1: kernel.perfs, 3: far.perfs}
+
+
+def test_an_alias_of_a_kernel_beyond_reach_keeps_its_reading_too() -> None:
+    """Whether a member is within the trace's reach is asked of its kernel
+    (``_settled_reach``): the alias of a kernel that the events read far
+    beyond the best is not read either, and holds the event reading with
+    its kernel. Neither pairs it with a reading it takes later, and the
+    final selection's history keeps the kernel's entry as it was."""
+    search = _pinning_search(collapse=True)
+    search.settings = SimpleNamespace(get_rebenchmark_threshold=lambda: 1.5)  # type: ignore[assignment]
+    search.log = Mock()  # type: ignore[assignment]
+    best = _member(0.0164, 1)
+    # (beyond one replay batch of kernel time, within which every member
+    # is read)
+    slow = _member(9.0, 2)
+    alias = _member(9.0, 3, "deduplicated")
+    alias.fn = slow.fn
+    search.best_perf_so_far = best.perf
+    timed: list[list[PopulationMember]] = []
+
+    def rebenchmark(members: list[PopulationMember], **kwargs: object) -> None:
+        timed.append(list(members))
+        for member in members:
+            member.perfs.append(member.perf - 0.0046)
+        search._refresh_benchmarked_members_after_rebenchmark(members)
+
+    members = [alias, best, slow]
+    with (
+        patch.object(search, "rebenchmark", side_effect=rebenchmark),
+        patch.object(search, "_final_rebenchmark_top_k", return_value=8),
+    ):
+        search._record_benchmarked_member(best)
+        search._record_benchmarked_member(slow)
+        assert search._read_on_settled_timer(members) is True
+
+    assert timed == [[best]]
+    assert best.perfs == [0.0164 - 0.0046]
+    assert slow.perfs == alias.perfs == [9.0]
+    assert [member.timer_readings_from for member in members] == [1, 0, 1]
+    assert members == [alias, best, slow]
+    history = {
+        entry.config.num_warps: entry.perfs
+        for entry in search._benchmarked_members.values()
+    }
+    assert history == {1: [0.0164 - 0.0046], 2: [9.0]}
 
 
 @pytest.mark.parametrize("traces", [True, False], ids=["trace", "events"])

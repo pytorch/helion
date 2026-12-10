@@ -5,14 +5,13 @@ import ast
 import numpy as np
 import pytest
 
-from test.test_cute_resident_sequence import _execute
-from test.test_cute_resident_sequence import _indent
-from test.test_cute_resident_sequence import _reference
-from test.test_cute_resident_sequence import _rewrite
-from test.test_cute_resident_sequence import _source
-from test.test_cute_resident_sequence import _Tensor
-
 from helion._compiler.cute.resident_sequence_cache import memory_key
+from helion._testing.cute_resident_sequence import _execute
+from helion._testing.cute_resident_sequence import _indent
+from helion._testing.cute_resident_sequence import _reference
+from helion._testing.cute_resident_sequence import _rewrite
+from helion._testing.cute_resident_sequence import _source
+from helion._testing.cute_resident_sequence import _Tensor
 
 pytestmark = pytest.mark.cpu_only
 
@@ -33,6 +32,7 @@ def test_cache_key_distinguishes_coordinates_from_real_boundary_names(
             [],
             **arguments,
             rename_groups={},
+            tensor_dtypes={"x": "cutlass.Float32"},
         )
 
     assert key(actual) is not None
@@ -79,6 +79,7 @@ def test_coordinate_keys_stay_equal_with_colliding_names_and_renamed_sweeps() ->
             lane=lane,
             vector=vector,
             rename_groups={},
+            tensor_dtypes={"x": "cutlass.Float32"},
         )
 
     assert key("offset", "lane", "vec") is not None
@@ -97,6 +98,7 @@ def test_later_real_binding_cannot_resolve_an_unknown_reaching_definition() -> N
             lane="lane",
             vector=None,
             rename_groups={},
+            tensor_dtypes={"x": "cutlass.Float32"},
         )
         is None
     )
@@ -255,6 +257,7 @@ def test_proof_expansion_has_a_bound() -> None:
             lane="lane",
             vector=None,
             rename_groups={},
+            tensor_dtypes={"x": "cutlass.Float32"},
         )
         is None
     )
@@ -290,3 +293,58 @@ def test_readonly_cache_hints_preserve_vector_reuse(policy: str) -> None:
     np.testing.assert_array_equal(copied.values.view(np.uint32), values.view(np.uint32))
     assert np.all(tensor.reads == 1)
     assert np.all(copied.writes == 1)
+
+
+@pytest.mark.parametrize("policy", ["streaming", "first", "last"])
+def test_readonly_cache_hints_preserve_scalar_reuse(policy: str) -> None:
+    hint = (
+        "cop='cs'"
+        if policy == "streaming"
+        else f"level1_eviction_priority='evict_{policy}'"
+    )
+    producer = _source(vector=1).replace(
+        "(x.iterator + row * width + column).load()",
+        f"cute.arch.load(x.iterator + row * width + column, cutlass.Float32, {hint})",
+    )
+    _, lowered = _rewrite(producer + _consumer(1), vector=1)
+    assert "if sequence_initialized" in lowered
+    values = np.random.default_rng(922).normal(size=(2, 128)).astype(np.float32)
+    copied = _Tensor(np.full_like(values, np.nan))
+    _, tensor = _execute(
+        lowered,
+        values,
+        rows=2,
+        threads=32,
+        groups=2,
+        initial=(3.0, -0.5, 1.0),
+        copied=copied,
+    )
+    np.testing.assert_array_equal(copied.values, values)
+    assert np.all(tensor.reads == 1)
+    assert np.all(copied.writes == 1)
+
+
+def test_scalar_arch_load_memory_key_checks_carrier_dtype() -> None:
+    plain = ast.parse("(x.iterator + lane).load()", mode="eval").body
+    hinted_f32 = ast.parse(
+        "cute.arch.load(x.iterator + lane, cutlass.Float32, level1_eviction_priority='evict_first')",
+        mode="eval",
+    ).body
+    hinted_cs = ast.parse(
+        "cute.arch.load(x.iterator + lane, cutlass.Float32, cop='cs')",
+        mode="eval",
+    ).body
+    hinted_u32 = ast.parse(
+        "cute.arch.load(x.iterator + lane, cutlass.Uint32, cop='cs')",
+        mode="eval",
+    ).body
+    kwargs = {
+        "origin": "offset",
+        "lane": "lane",
+        "vector": None,
+        "rename_groups": {},
+        "tensor_dtypes": {"x": "cutlass.Float32"},
+    }
+    assert memory_key(hinted_f32, [], **kwargs) == memory_key(hinted_cs, [], **kwargs)
+    assert memory_key(hinted_f32, [], **kwargs) == memory_key(plain, [], **kwargs)
+    assert memory_key(hinted_u32, [], **kwargs) != memory_key(plain, [], **kwargs)

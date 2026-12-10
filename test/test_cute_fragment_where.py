@@ -40,6 +40,8 @@ def _fragment_where(
             condition = ni.index[None, None, :] % 2 == 0
         elif mode == "data":
             condition = acc >= 0.0
+        elif mode == "data_coord":
+            condition = (acc >= 0.0) & (mi.index[None, :, None] >= 0)
         elif mode == "cross_thread_condition":
             condition = acc.transpose(-1, -2) >= 0.0
         else:
@@ -96,14 +98,33 @@ def _code(args: tuple[torch.Tensor, ...], mode: str, n: int) -> str:
         return bound.to_code(_config(n))
 
 
+# Full n x mode product: n in (64, 128) exercises narrow vs full epilogue tiles
+# and each mode exercises a distinct predicate/branch lowering path.
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("n", [64, 128])
 @pytest.mark.parametrize(
     "mode",
-    ["causal", "row", "column", "data", "nan_false", "nan_true", "nested", "promoted"],
+    [
+        "causal",
+        "row",
+        "column",
+        "data",
+        "data_coord",
+        "nan_false",
+        "nan_true",
+        "nested",
+        "promoted",
+    ],
 )
 def test_fragment_where_codegen(mode: str, n: int) -> None:
     code = _code(_args("cpu", n=n), mode, n)
     assert "cute.gemm(" in code
+    if mode == "data":
+        # Pure carrier-condition selects lower through the vectorized TensorSSA
+        # epilogue chain (``cute.where``) rather than the scalar fragment loop;
+        # ``data_coord`` keeps coverage of data-dependent ``tcgen05_epi_where``.
+        assert "cute.where(" in code
+        return
     assert "tcgen05_epi_where" in code
     selections = [
         node
@@ -233,11 +254,23 @@ def test_fragment_where_real_cpu_compile(mode: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+# Full dtype x mode product: bf16 and fp16 exercise distinct conversion and
+# store-packing paths for each where predicate/branch form.
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "mode",
-    ["causal", "row", "column", "data", "nan_false", "nan_true", "nested", "promoted"],
+    [
+        "causal",
+        "row",
+        "column",
+        "data",
+        "data_coord",
+        "nan_false",
+        "nan_true",
+        "nested",
+        "promoted",
+    ],
 )
 def test_fragment_where_runtime(dtype: torch.dtype, mode: str) -> None:
     args = _args(DEVICE, dtype)
@@ -257,6 +290,8 @@ def test_fragment_where_runtime(dtype: torch.dtype, mode: str) -> None:
         condition = col % 2 == 0
     elif mode == "data":
         condition = acc >= 0.0
+    elif mode == "data_coord":
+        condition = (acc >= 0.0) & (row >= 0)
     other: torch.Tensor | float = 0.0
     if mode == "nan_false":
         other = float("nan")

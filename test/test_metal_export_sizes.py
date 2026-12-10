@@ -48,6 +48,19 @@ def row_sum(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=False)
+def double_first_four(x: torch.Tensor) -> torch.Tensor:
+    """Each row's first four elements doubled, one ``hl.static_range`` step
+    an element: a straight-line run whose alignment reads ``x``'s row
+    stride, its run-time width (``lane_vectors.vector_straight_runs``)."""
+    m, _ = x.size()
+    out = torch.empty([m, 4], dtype=x.dtype, device=x.device)
+    for tm in hl.tile(m):
+        for v in hl.static_range(4):
+            out[tm, v] = x[tm, v] * 2
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
 def matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     m, k = x.size()
     n = y.size(1)
@@ -68,6 +81,19 @@ def flat_div(x: torch.Tensor) -> torch.Tensor:
     flat = x.view(-1)
     for tile in hl.tile(n):
         out[tile] = flat[tile] / 7.0
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def lead_rows(x: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+    """Rows of [1, R, H] tensors at index 0 of their leading dim, which only
+    ``x`` specializes: ``res``'s size-1 dim stays a dynamic size."""
+    one, r, h = x.size()
+    hl.specialize(one)
+    hl.specialize(h)
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(r):
+        out[0, tile_r, :] = x[0, tile_r, :] + res[0, tile_r, :]
     return out
 
 
@@ -324,6 +350,16 @@ class TestRuntimeSizes(unittest.TestCase):
         self.assertIn("long(x_shape[0])", ka.source)
         self.assertIn("int(long(y_shape[1] * sizeof(y[0]) / 4))", ka.source)
         self.assertEqual(ka.output_shapes, ((100, 70),))
+        # The program id splits by a uint tile count, not by the long size;
+        # a 64-bit kernel keeps the long split.
+        self.assertIn("const long m", ka.header)
+        self.assertIn("num_blocks_0 = static_cast<uint>(", ka.header)
+        wide = helion.kernel(
+            add_rows.fn, backend="metal", static_shapes=False, index_dtype=torch.int64
+        )
+        kw = _capture(wide, _pair(100, 70), _CASES[0][3]).to_mlx(init_value=None)
+        self.assertIn("num_blocks_0 = (", kw.header)
+        self.assertNotIn("static_cast<uint>", kw.header)
 
     def test_sizes_match_captures_at_other_sizes(self) -> None:
         """At other sizes, the grid and the inputs' and outputs' shapes the
@@ -396,6 +432,18 @@ class TestRuntimeSizes(unittest.TestCase):
         _, inputs, outputs = k.runtime_sizes.at({"x": (1, 40, 8, 16), "w": (128,)})
         self.assertEqual((inputs, outputs), (((40, 8, 16), (8, 16)), ((40, 8, 16),)))
 
+    def test_literal_zero_index_bakes_no_stride(self) -> None:
+        """A dim indexed by the literal 0 adds nothing to the offset, so its
+        stride, which here grows with the rows, is not in the source: the
+        launch's source is the same at any row count."""
+        config = helion.Config(block_sizes=[1], num_warps=4)
+        sources = []
+        for r in (16, 23):
+            args = (torch.randn(1, r, 64), torch.randn(1, r, 64))
+            sources.append(_capture(lead_rows, args, config).source)
+        self.assertNotIn("res_stride_0", sources[0])
+        self.assertEqual(sources[0], sources[1])
+
     def test_static_kernel_bakes_its_sizes(self) -> None:
         """A static-shape kernel has no sizes to read: its launch carries
         none, and its MLX kernel binds no shape."""
@@ -466,6 +514,22 @@ class TestGuards(unittest.TestCase):
         assert sizes is not None
         return sizes.guards
 
+    def test_runs_keep_the_strides_they_read(self) -> None:
+        """A straight-line run whose alignment reads ``x``'s row stride, its
+        run-time width, keeps that stride modulo four: the export refuses a
+        width whose rows the run's vectors would read misaligned.  Its step,
+        ``x``'s unit stride at every size, takes no guard."""
+        x = torch.randn(13, 1000).bfloat16()
+        launch = _capture(double_first_four, (x,), helion.Config(block_sizes=[16]))
+        self.assertIn("_helion_vrun4_at(", launch.source)
+        self.assertEqual(launch.msl.baked_reads, (("x_stride_0", 4), ("x_stride_1", 0)))
+        sizes = launch.to_mlx(init_value=None).runtime_sizes
+        assert sizes is not None
+        self.assertIn(("eq", ("mod", ("size", "x", 1), 4), 0), sizes.guards)
+        sizes.at({"x": (9, 1004)})
+        with self.assertRaisesRegex(ValueError, "'eq'"):
+            sizes.at({"x": (9, 1002)})
+
     def test_nonempty_and_index_width(self) -> None:
         """Every tensor argument is nonempty, and the kernel's 32-bit
         indices cover each tensor's elements."""
@@ -480,6 +544,19 @@ class TestGuards(unittest.TestCase):
         ):
             with self.subTest(x=x, y=y), self.assertRaisesRegex(ValueError, "'le'"):
                 sizes.at({"x": x, "y": y})
+
+    def test_grid_limit(self) -> None:
+        """The threadgroups along x stay below 2**31, as metal_jit's launch
+        requires: a flat launch's program ids are int sums of them."""
+        guards = self._guards(
+            add_rows, _pair(100, 70), helion.Config(block_sizes=[16, 32])
+        )
+        groups = (
+            "mul",
+            ("floordiv", ("add", 15, ("size", "x", 0)), 16),
+            ("floordiv", ("add", 31, ("size", "x", 1)), 32),
+        )
+        self.assertIn(("le", groups, 2**31 - 1), guards)
 
     def test_long_arithmetic_fits(self) -> None:
         """Every partial product the source computes on the way to an

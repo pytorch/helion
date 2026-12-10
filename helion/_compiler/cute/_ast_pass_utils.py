@@ -56,6 +56,7 @@ from typing import TypeGuard
 from typing import TypeVar
 from typing import cast
 
+from ..ast_extension import _STATEMENT_LIST_FIELDS
 from ..ast_extension import ExtendedAST
 from ..ast_extension import expr_from_string
 from ..ast_read_writes import ReadWrites
@@ -67,12 +68,20 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
     from ..device_ir import DeviceIR
 
 _A = TypeVar("_A", bound=ast.AST)
+
+# Physical thread axes owned by the logical blocks an atomic RMW varies along
+# (``atomic_ops._cute_unindexed_leader_axes``): subset of the launch axes
+# recorded in ``HELION_ATOMIC_THREAD_AXES_ATTR``, excluding leader-guarded,
+# ghost, and unrelated axes so ``owner_guards`` only exempts value-varying
+# sibling axes that the atomic logically covers.
+HELION_ATOMIC_INDEXED_AXES_ATTR = "_helion_atomic_indexed_axes"
 
 
 # --------------------------------------------------------------------------
@@ -683,6 +692,16 @@ def dealias_shared_nodes(body: list[ast.stmt]) -> None:
 
     for index, stmt in enumerate(body):
         body[index] = cast("ast.stmt", fresh(stmt))
+
+
+def own_nodes(statement: ast.stmt) -> Iterator[ast.AST]:
+    """The nodes of ``statement`` outside the statement lists it holds."""
+    for field, value in ast.iter_fields(statement):
+        if field in _STATEMENT_LIST_FIELDS:
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, ast.AST):
+                yield from ast.walk(item)
 
 
 def statement_lists(

@@ -227,6 +227,85 @@ def static_smem_budget() -> int:
     return _STATIC_SMEM_BUDGET_BYTES
 
 
+# The 4-CTA clusters a device co-schedules, one CTA per SM, by capability and
+# SM count. A cluster lives inside one GPC, and floorsweeping leaves the GPCs
+# uneven TPC counts, so a device holds fewer than a quarter of its SMs; the
+# launcher asks the driver (``helion.runtime.cute.occupancy``), the planners
+# read this model: B200 33 clusters of its 148 SMs, GB300 36 of 152.
+FOUR_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
+    ((10, 0), 148): 33,
+    ((10, 3), 152): 36,
+}
+
+# Co-resident cluster counts for larger clusters (8 and 16 one-CTA-per-SM CTAs)
+# by capability and SM count. Measured via ``cuOccupancyMaxActiveClusters`` on
+# the 148-SM B200 and 152-SM GB200/GB300 (``helion.runtime.cute.occupancy``):
+# seven full GPCs hold 2 eight-CTA clusters or 1 sixteen-CTA cluster each, and
+# the eighth floorswept GPC holds 1 eight-CTA cluster and 0 sixteen-CTA ones.
+EIGHT_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
+    ((10, 0), 148): 15,
+    ((10, 0), 152): 15,
+    ((10, 3), 152): 15,
+}
+SIXTEEN_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
+    ((10, 0), 148): 7,
+    ((10, 0), 152): 7,
+    ((10, 3), 152): 7,
+}
+
+
+def resident_four_cta_clusters(
+    capability: tuple[int, int] | None, num_sm: int, reserved_sms: int = 0
+) -> int:
+    """The 4-CTA clusters a persistent grid holds at once on the device of
+    ``capability`` whose ``num_sm`` SMs are left after ``reserved_sms``
+    (``FOUR_CTA_CLUSTERS``; where the device is not modelled, B200's ratio
+    of 33 clusters to 148 SMs, which no known device undercuts), at most a
+    quarter of the SMs left: the cap ``get_max_active_clusters(device, 4,
+    reserved_sms=...)`` gives the launch, without a driver query. A device
+    whose floorsweeping holds fewer runs the surplus clusters as a later
+    wave: slower, never wrong."""
+    total = num_sm + reserved_sms
+    modelled = total * 33 // 148
+    if capability is not None:
+        modelled = FOUR_CTA_CLUSTERS.get((capability, total), modelled)
+    return min(modelled, num_sm // 4)
+
+
+def resident_clusters(
+    capability: tuple[int, int] | None,
+    num_sm: int,
+    cluster_size: int,
+    reserved_sms: int = 0,
+) -> int:
+    """Co-resident ``cluster_size``-CTA clusters (one CTA per SM) on the device
+    of ``capability`` with ``num_sm`` SMs left after ``reserved_sms``.
+
+    Pairs (``cluster_size <= 2``) pack into TPCs without GPC loss
+    (``num_sm // cluster_size``). Larger clusters (4, 8, 16) live inside one
+    GPC and lose slots to floorsweeping: on a 152-SM Blackwell die, 16 clusters
+    of 8 CTAs (128 CTAs) exceed ``EIGHT_CTA_CLUSTERS`` (15) by one cluster and
+    spill that cluster into a second hardware wave (~1.8x slower).
+    """
+    assert cluster_size >= 1
+    if cluster_size <= 2:
+        return num_sm // cluster_size
+    if cluster_size == 4:
+        return resident_four_cta_clusters(capability, num_sm, reserved_sms)
+    total = num_sm + reserved_sms
+    if cluster_size == 8:
+        modelled = total * 15 // 148
+        if capability is not None:
+            modelled = EIGHT_CTA_CLUSTERS.get((capability, total), modelled)
+        return min(modelled, num_sm // 8)
+    if cluster_size == 16:
+        modelled = total * 7 // 148
+        if capability is not None:
+            modelled = SIXTEEN_CTA_CLUSTERS.get((capability, total), modelled)
+        return min(modelled, num_sm // 16)
+    return num_sm // cluster_size
+
+
 # The CPU test models.  ``B200`` is what ``test/_cute_binding.py`` /
 # ``test/cute_population_contracts.py`` pin: capability (10, 0), 148 SMs, the
 # 227 KiB opt-in SMEM as the tcgen05 capacity (the budget derives from it in
@@ -243,5 +322,14 @@ GB300 = TargetFacts(
     num_sm=152,
     smem_capacity_bytes=232448,
     hardware_name="NVIDIA GB300",
+    is_hip=False,
+)
+# The SM120 model of the SM120 plans' CPU tests (``helion._testing.cute_sm120``): an RTX 5090, capability (12, 0),
+# 170 SMs and 99 KiB of opt-in SMEM per CTA.
+RTX5090 = TargetFacts(
+    capability=(12, 0),
+    num_sm=170,
+    smem_capacity_bytes=SM12X_MAX_SMEM_PER_BLOCK,
+    hardware_name="NVIDIA GeForce RTX 5090",
     is_hip=False,
 )

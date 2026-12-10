@@ -20,11 +20,15 @@ Features:
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from collections.abc import Mapping
 import contextlib
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from itertools import starmap
+import math
+import operator
 import os
 import textwrap
 from typing import TYPE_CHECKING
@@ -35,24 +39,36 @@ from typing import cast
 
 import sympy
 import torch
+from torch._prims_common import compute_required_storage_length
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.node import Node
+from torch.utils._sympy.functions import FloorDiv
 
 from ... import exc
+from ...runtime.cute.arg_signature import tensor_map_describes
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
+from ..compile_environment import LoopSpecBlockSizeSource
+from ..compile_environment import RuntimeInputSpecialization
+from ..compile_environment import _symint_expr
+from ..compile_environment import _to_sympy
 from ..dtype_utils import cast_ast
 from ..fx_load_trace import TRACE_THROUGH_TARGETS
 from ..fx_load_trace import trace_to_load_tensor
 from ..host_function import HostFunction
 from ..indexing_strategy import exact_tile_block_ids
+from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import subscript_tile_info
+from ..inductor_lowering import PointwiseLowering
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ..tile_strategy import DeviceLoopState
+from ..variable_origin import BlockSizeOrigin
+from ..variable_origin import GridOrigin
 from ..variable_origin import TileBeginOrigin
 from ..variable_origin import TileEndOrigin
+from ..variable_origin import TileIdOrigin
 from . import target_facts
 from .admission import Declined
 from .admission import refused
@@ -66,10 +82,14 @@ from .cp_async_operand import tcgen05_cp_async_a_operand_layout
 from .cute_epilogue import _ZERO_ARG_TARGETS
 from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
 from .cute_epilogue import find_tcgen05_grouped_tail_epilogue_for_mma
+from .cute_reshape import thread_moving_split
 from .cutedsl_compat import CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION
 from .cutedsl_compat import emit_pipeline_advance
 from .cutedsl_compat import tcgen05_runtime_n_ptx_compatible
 from .cutedsl_compat import warn_tcgen05_runtime_n_ptx_fallback
+from .dense_aligned_n import N_PAIRED_ALIGNED_N_CHOICES
+from .dense_aligned_n import SWAP_AB_KEY
+from .dense_gemm import is_swapped_pointwise_or_rowvec_epilogue
 from .device_state import CuteDeviceFunctionState
 from .device_state import CuteTcgen05GroupedPlan
 from .device_state import CuteTcgen05MatmulPlan
@@ -84,12 +104,17 @@ from .execution_plans import node_matmul_plan
 from .fallback_cluster import enable_fallback_cluster
 from .fallback_cluster import fallback_cluster_select
 from .fallback_cluster import physical_cluster_rank_expr
+from .fragment_epilogue import Tcgen05EpilogueDecline
 from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
+from .fragment_epilogue import Tcgen05WorklistRows
 from .fragment_epilogue import _tcgen05_fragment_dtype_supported
 from .fragment_epilogue import _tcgen05_fragment_source_layout_reachable
 from .fragment_epilogue import _tcgen05_fragment_source_layout_supported
+from .fragment_epilogue import _UnsupportedFragment
 from .fragment_epilogue import analyze_tcgen05_fragment_epilogue_candidate
 from .fragment_epilogue import analyze_tcgen05_fragment_epilogue_plan
+from .fragment_epilogue import unplanned_load_refusal
+from .fragment_epilogue import worklist_window
 from .grouped_ab_k import physical_grouped_ab_k
 from .grouped_ab_k import prove_grouped_ab_k_loop
 from .grouped_balanced_workers import GroupedBalancedWorkersPlan
@@ -103,6 +128,7 @@ from .grouped_full_coverage import full_coverage_pipeline_supported
 from .grouped_full_coverage import full_coverage_smem_upper_bound
 from .grouped_full_coverage import full_row_union_predicate
 from .grouped_full_coverage import full_row_union_statements
+from .grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from .grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from .grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from .grouped_panel_raster import grouped_device_panel_index_domain
@@ -121,6 +147,7 @@ from .grouped_row_union import physical_schedule
 from .grouped_row_union import resident_ctas_supported
 from .grouped_row_union import schedule_supported as row_union_schedule_supported
 from .grouped_static_tail import analyze_grouped_static_tail
+from .loop_nesting import k_loop_in_a_loop
 from .matmul_utils import _cute_matmul_reread_unsafe
 from .matmul_utils import analyze_direct_grouped_n_loads
 from .matmul_utils import cute_f32_mma_matches_dot
@@ -130,16 +157,22 @@ from .matmul_utils import strip_new_vars
 from .mma_support import cute_fp32_dot_uses_tf32
 from .mma_support import get_cute_mma_support
 from .mma_support import tcgen05_supports_input_dtype
+from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from .pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
+from .pipeline_smem import tcgen05_epi_tma_ring_split
+from .pipeline_smem import tcgen05_priced_epilogue_tile
 from .radix_store import RadixStoreLayout
 from .radix_store import accept_radix_store_layout
 from .radix_store import proven_radix_store_layout
 from .radix_store import radix_store_layout
+from .register_loads import host_storages_may_alias
 from .simt_gemm import mark_simt_gemm
 from .simt_gemm import simt_mma_requested
 from .simt_gemm import simt_owned_loop_declined
 from .split_k_exchange import render_split_k_exchange
+from .split_k_exchange import render_split_k_exchange_persistent
 from .split_k_exchange import render_split_k_prologue
+from .split_k_exchange import render_split_k_store_addend
 from .state import cute_codegen_state
 from .state import cute_env_state
 from .strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
@@ -157,11 +190,22 @@ from .strategies import tcgen05_smem_layout_expr
 from .strategies import tcgen05_smem_stage_expr
 from .strategies import warp_spec_from_config
 from .tcgen05 import universal_mma
+from .tcgen05.dual_b import DualBMatch
+from .tcgen05.dual_b import match_dual_b_pair
 from .tcgen05.knobs import Tcgen05Knobs
 from .tcgen05.knobs import cluster_m_knob
 from .tcgen05.knobs import cluster_n_knob
 from .tcgen05.knobs import epi_subtile_n_knob
 from .tcgen05.knobs import int_knob
+from .tcgen05.operand_row_view import OperandRowView
+from .tcgen05.operand_row_view import operand_row_view
+from .tcgen05.pointwise_epilogue import is_tensorssa_dtype
+from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+from .tcgen05.row_scatter import tcgen05_row_scatter_sinks
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
+from .tcgen05_config import TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
 from .tcgen05_config import facts
 from .tcgen05_config import knobs
 from .tcgen05_config import parse_tcgen05_grouped_static_problem_signature
@@ -197,23 +241,33 @@ from .tcgen05_constants import TCGEN05_FLAT_L2_PREFETCH_MIN_K_BLOCKS
 from .tcgen05_constants import TCGEN05_FLAT_L2_PREFETCH_WARPS
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
 from .tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE
 from .tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE_LOCAL
+from .tcgen05_constants import TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
 from .tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_MODE_DIRECT
 from .tcgen05_constants import TCGEN05_GROUPED_MODE_DYNAMIC
 from .tcgen05_constants import TCGEN05_GROUPED_MODE_STATIC
 from .tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
 from .tcgen05_constants import TCGEN05_GROUPED_MODES
+from .tcgen05_constants import TCGEN05_GROUPED_OUTPUT_REGISTERS
+from .tcgen05_constants import TCGEN05_GROUPED_OUTPUT_RING
+from .tcgen05_constants import TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS
+from .tcgen05_constants import TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_BLOCK_K_CHOICES
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_COMMON_K_BLOCK_PAIRS
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_STATIC_SPECIALIZATION_MAX_GROUPS
+from .tcgen05_constants import TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
+from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
+from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CHOICES
+from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE
 from .tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES
@@ -225,10 +279,13 @@ from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CLUSTER_M
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PID_TYPE
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PROBLEM_SHAPE
+from .tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_MIXED_MAJOR_PAIR_L2_PREFETCH_MAX_BN
 from .tcgen05_constants import TCGEN05_ODD_WIDTH_SUBTILE_N
 from .tcgen05_constants import TCGEN05_ONE_CTA_L2_PREFETCH_EARLY_GRID_MAX_LINES
 from .tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+from .tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from .tcgen05_constants import TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES
 from .tcgen05_constants import TCGEN05_PDL_L2_WARMUP_CTAS
 from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
@@ -236,31 +293,55 @@ from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_M
 from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_N
 from .tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
+from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
+from .tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from .tcgen05_constants import TCGEN05_SPLIT_K_BARRIER_ID
+from .tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
+from .tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
 from .tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
 from .tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
+from .tcgen05_constants import tcgen05_c_smem_bytes_per_cta
+from .tcgen05_constants import (
+    tcgen05_cluster_split_k_one_cta as tcgen05_cluster_split_k_one_cta_config,
+)
+from .tcgen05_constants import tcgen05_cluster_split_k_recv_elements
+from .tcgen05_constants import tcgen05_default_epilogue_tile_size
 from .tcgen05_constants import tcgen05_fallback_cluster_shape
+from .tcgen05_constants import tcgen05_flat_pdl_wait_before_tmem_applies
+from .tcgen05_constants import tcgen05_grouped_mn_tile_unseeded
+from .tcgen05_constants import tcgen05_grouped_nm_tile_unseeded
+from .tcgen05_constants import tcgen05_grouped_worklist_block_sizes
 from .tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from .tcgen05_constants import tcgen05_grouped_worklist_store_shape
+from .tcgen05_constants import tcgen05_m_pair_keeps_wide_epilogue_subtile
+from .tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
+from .tcgen05_constants import tcgen05_one_cta_cluster_split_k_thread_owned
 from .tcgen05_constants import tcgen05_one_cta_l2_prefetch_max_lines
 from .tcgen05_constants import tcgen05_operand_l2_prefetch_lines
 from .tcgen05_constants import tcgen05_pdl_l2_warmup_cta_rows
 from .tcgen05_constants import tcgen05_pdl_l2_warmup_kblocks
 from .tcgen05_constants import tcgen05_plain_narrow_subtile_covers_n
 from .tcgen05_constants import tcgen05_role_launch_n_width
+from .tcgen05_constants import tcgen05_swap_ab_block_ks
+from .tcgen05_constants import tcgen05_swap_ab_block_ms
+from .tcgen05_constants import tcgen05_tma_l2_prefetch_kblocks
 from .tcgen05_constants import tcgen05_two_cta_max_k_tiles
 from .tcgen05_lifecycle import Tcgen05LifecycleContext
 from .tcgen05_prologue import floordiv_nonneg_expr
 from .tcgen05_prologue import mod_nonneg_expr
 from .tcgen05_prologue import prologue_runtime
 from .tcgen05_prologue import split_barrier_init_supported
+from .tensormap_fetch_window import fetch_window_elements
+from .tensormap_fetch_window import fetch_window_rows
+from .tensormap_fetch_window import row_shift_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -271,6 +352,7 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
     from ...autotuner.config_spec import MatmulFact
     from ...runtime.config import Config
+    from ..ast_extension import ExtendedAST
     from ..aten_lowering import LoweringContext
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
@@ -279,6 +361,7 @@ if TYPE_CHECKING:
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import DeviceGridState
     from .dense_aligned_n import DenseAlignedNPlan
+    from .grouped_row_placement import GroupedRowPlacement
     from .strategies import Tcgen05WarpSpec
     from .tcgen05.search_plan import CuteTcgen05SearchPlan
 
@@ -430,6 +513,10 @@ class _MmaOperandInfo:
     rhs_safe_group: _Rank3RhsSafeGroupInfo | None = None
     rhs_n_block_id: int | None = None
     rhs_k_block_id: int | None = None
+    # The rows of a grouped RHS as a permuted view of the stored rows
+    # (``weight[group, f(tile_n.index), tile_k]``, ``operand_row_view``), or
+    # None for the stored rows themselves.
+    rhs_row_view: OperandRowView | None = None
     rhs_rank3_grouped_nt: bool = False
     rhs_shared_group_count: int | None = None
     rhs_segment_group: _Rank3RhsSegmentGroupInfo | None = None
@@ -443,6 +530,10 @@ class _MmaOperandInfo:
     # the tensor core and never sees a cast operand (``allow_integer_casts``
     # on ``analyze_cute_mma_node`` is opt-in for exactly that reason).
     cast_dtype: torch.dtype | None = None
+    # General 2-slot RHS slice (rank-3 [2, J, K]/[J, 2, K] or rank-4
+    # [H, 2, J, K]/[H, J, 2, K]): slot literal (0 or 1) and axis index, or None.
+    slot_index: int | None = None
+    slot_axis: int | None = None
 
     @property
     def mma_dtype(self) -> torch.dtype:
@@ -598,13 +689,51 @@ class _Rank3RhsLhsScaffold:
     valid_extent: Node
 
 
+def _grouped_worklist_output_staging(
+    *, row_placement: bool, program: bool, window: bool = False
+) -> str:
+    """What the store of a grouped worklist keeps in shared memory.
+
+    Args:
+        row_placement: The worklist's rows are placed through a table.
+        program: The worklist stores a program of its accumulator.
+        window: The program stores into rows of a flat buffer.
+
+    Returns:
+        One of ``TCGEN05_GROUPED_OUTPUT_STAGINGS``: the lanes of placed rows
+        stage one epilogue subtile, the lanes of a program store from their
+        registers (and keep the source's first row of every group where a
+        store of theirs goes to rows of a flat buffer), and any other
+        worklist keeps the TMA store's output ring and TensorMap.
+    """
+    if row_placement:
+        return TCGEN05_GROUPED_OUTPUT_STAGED_SUBTILE
+    if program:
+        return (
+            TCGEN05_GROUPED_OUTPUT_SOURCE_ROWS
+            if window
+            else TCGEN05_GROUPED_OUTPUT_REGISTERS
+        )
+    return TCGEN05_GROUPED_OUTPUT_RING
+
+
 @dataclass(frozen=True)
 class _Rank3RhsWorklistLhsInfo:
+    """The rows of a worklist's group in the source: ``row_index`` and
+    ``valid_m`` over the row tile, made of the group's first row
+    (``row_start``) and its size (``group_m``).
+
+    ``layout_loads`` are the loads the two are made of: of the worklist's
+    layout (a group's offsets, or its size and the sizes ahead of it), or of
+    the metadata of a worklist the host lays out.  The worklist reads the
+    tensor in their place."""
+
     row_start: Node
     group_m: Node
     row_index: Node
     valid_m: Node
     dependency_nodes: tuple[Node, ...]
+    layout_loads: tuple[Node, ...]
 
 
 @dataclass(frozen=True)
@@ -614,6 +743,38 @@ class _Rank3RhsWorklistStoreInfo:
     valid_m: Node
     extent_load: Node
     uses_scheduler_store_extent: bool = False
+    # The worklist's rows go to destinations read from a table instead of
+    # ``row_index`` (``grouped_row_placement``); ``store_node`` is then the
+    # first of the two placed stores.
+    row_placement: GroupedRowPlacement | None = None
+    # The store writes a program of the accumulator (``worklist_program``):
+    # the rows the planner names in it and the nodes it owns, which the
+    # epilogue's lanes compute and store.
+    program: _WorklistProgramStore | None = None
+
+    def __post_init__(self) -> None:
+        # A program stores the rows of its tile, plain or through a window:
+        # a placed store is no program, and what reads a program's rows
+        # (its lanes, a window's bounds) reads the plain worklist's.
+        assert self.program is None or self.row_placement is None
+
+
+@dataclass(frozen=True)
+class _WorklistProgramStore:
+    rows: Tcgen05WorklistRows
+    # The stores of the program, in the kernel's order (the worklist's
+    # ``store_node`` is the first), and the nodes that feed them.
+    stores: tuple[Node, ...]
+    nodes: frozenset[Node]
+    # The (N,M orientation, physical column tile) pairs whose lanes can run
+    # the program (``worklist_program_tiles``).
+    tiles: frozenset[tuple[bool, int]]
+    # The math library calls an output of the program pays
+    # (``program_library_calls``).
+    library_calls: int = 0
+    # The instructions an output of the program is estimated to pay
+    # (``program_instructions``).
+    instructions: int = 0
 
 
 @dataclass(frozen=True)
@@ -636,6 +797,29 @@ class _Rank3RhsGroupedProof:
     worklist_lhs: _Rank3RhsWorklistLhsInfo | None
     worklist_store: _Rank3RhsWorklistStoreInfo | None
     packed_split: _Rank3RhsPackedSplitInfo | None = None
+    # Whether a grouped schedule, which replaces the root's traversal with
+    # its own, runs the work the kernel's loops spell.  The worklist forms
+    # have no other tcgen05 lowering, so their conditions decline the proof;
+    # a per-row layout kernel that fails this
+    # (``_per_row_layout_root_covers_operands``) keeps the pipeline over its
+    # root's own tiles.
+    grouped_schedule_runs_root: bool = True
+    # Whether the output of a matrix that the groups share can have a storage
+    # that the kernel must not write (``_grouped_sink_can_be_read``), asked
+    # of a kernel whose reach is not proven, which is a grouped kernel
+    # without the proof of a fresh output. Such a kernel keeps the plan it
+    # had; a lowering that runs a grouped schedule by this proof refuses the
+    # config it compiles (``grouped_read_sink_refusal``).
+    sink_can_be_read: bool = False
+    # Whether the launch has to ask what the bind does not know: such a
+    # kernel's output is not proved fresh (``_grouped_worklist_has_fresh_sink``),
+    # so a launch can hand the kernel an output with the storage of one of
+    # its reads that the trace did not show (a Python function of the host
+    # code returns or re-points a tensor by what it is given at that launch).
+    # A lowering that runs a grouped schedule by this proof gives the wrapper
+    # the alias guard over the kernel's loads and the output
+    # (``grouped_sink_alias_plan``).
+    sink_guarded_at_launch: bool = False
 
     @property
     def is_worklist(self) -> bool:
@@ -663,7 +847,9 @@ class Tcgen05GroupedWorklistSeedFacts(NamedTuple):
     """Structural proof plus first-binding hints for worklist seed ranking.
 
     The integer fields are deliberately named ``*_hint``: they are not static
-    compiler facts and must not escape the grouped-worklist heuristic.
+    compiler facts. The grouped-worklist heuristic ranks and filters its
+    seeds with them and hands the search the extents it repairs a sample's
+    panel at (``grouped_panel_extents``); no lowering reads them.
     """
 
     groups_hint: int
@@ -672,6 +858,11 @@ class Tcgen05GroupedWorklistSeedFacts(NamedTuple):
     k_hint: int
     b_major: Literal["k", "n"]
     device_split_sizes: bool
+    # The K block sizes under which a statement beside the product runs for
+    # every row or column of a root tile
+    # (``_per_element_statement_beside_the_product``): code generation
+    # refuses a worklist with such a K block, and no seed is built with one.
+    per_element_block_k: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -696,6 +887,154 @@ class Tcgen05GroupedWorklistAnalysis:
     dense_row_union_paired_clc_supported: bool = False
     ab_k_fusion_supported: bool = False
     d_shift_supported: bool = False
+    # Whether the worklist reads its weights through a view of their rows
+    # (``_MmaOperandInfo.rhs_row_view``). Such a kernel had no worklist
+    # before the view's, so it takes no bounded output shift: normalization
+    # refuses a config that names one, no search proposes it, and the
+    # prefix-adaptive recipes, which carry it, are not offered
+    # (``CuteTcgen05Config.grouped_operand_row_view``). The proof behind
+    # ``d_shift_supported`` stays what it is for its other readers: the
+    # seeds on immutable input descriptors and the M,N seeds.
+    operand_row_view: bool = False
+    # False when a tensor of the kernel is not proven to lie within the reach
+    # of its row indices (``_index_reach_proven``): a tensor known to lie out
+    # of it, a size or stride that the bind holds as a symbol, and every
+    # kernel without static shapes. The generic lowering addresses a tensor
+    # out of that reach outside its storage, so such a bind keeps the
+    # worklist plan it had whatever the facts below hold against its
+    # layouts: the seeds as they were listed and the promoted default, which
+    # compiles or is refused as it was, where without them the default would
+    # be the generic lowering's, which compiles. Nothing is withheld from it
+    # or added to it, nothing that is new is admitted for it, and the
+    # judgments of a destination that stand behind what is withheld (a
+    # descriptor of the worklist that does not address it) are not made of
+    # it: the launcher makes them at each launch, as it did. False too
+    # where the bind is not held (``_held_bind_proven``): host code that is
+    # written in more than the constructs that the key holds, under either
+    # index type, and every bind under 64-bit row indices, where no key
+    # holds the caller. The sizes, strides and storages of its trace are
+    # then no launch's, and the bind keeps its plan in the same way.
+    # The heuristic, normalization
+    # (``CuteTcgen05Config.grouped_worklist_index_reach_proven``) and the
+    # planner each ask this one fact. Two rules have nothing to do with
+    # extents and hold for every kernel: the proof of a fresh output that
+    # an immutable input descriptor needs
+    # (``_grouped_worklist_has_fresh_sink``) and the refusal of an M,N
+    # worklist over weights stored along N.
+    index_reach_proven: bool = True
+    # Only reopening a masked offset row tile may use this extra scalar key.
+    scalar_offset_pair: bool = False
+    retire_idle_supported: bool = False
+    # True when the worklist's root loop holds nothing but the contraction
+    # and its store (``_shared_rhs_region_is_exclusive``) and its output is
+    # fresh (``_grouped_worklist_has_fresh_sink``) or a caller's tensor
+    # behind the launch guard (``_guarded_grouped_output``): what the
+    # planner asks of the region and of the output before an N,M worklist
+    # takes an immutable input descriptor (a one-CTA worklist,
+    # full-allocation A).
+    immutable_inputs_proved: bool = False
+    # False when the worklist's store targets a tensor this bind is known to
+    # give a layout no TensorMap store addresses (a base, storage offset or
+    # outer stride off a 16-byte multiple, columns that are not contiguous:
+    # ``tcgen05_tma_store_destination_problems``). The grouped store is not
+    # part of ``host_function_matmul_operands_tma_provable``, which exempts
+    # it, and codegen refuses every worklist config of such a bind.
+    store_tma_addressable: bool = True
+    # False when that tensor is known not to be what a host worklist's fixed
+    # full-allocation descriptor maps: the whole of a compact D[M, N] in the
+    # operands' dtype, any other being refused by the launcher at every
+    # launch (``_grouped_fixed_d_descriptor_problems``).
+    store_fits_fixed_descriptor: bool = True
+    # False when this bind stores the packed input or the grouped weights in
+    # a layout the planner's ``contiguous_a_packed`` and
+    # ``contiguous_b_grouped`` checks refuse
+    # (``_grouped_worklist_operands_compact``), whatever their alignment.
+    operands_compact: bool = True
+    # The groups share one rank-2 matrix instead of indexing grouped weights.
+    shared_rhs: bool = False
+    # Something is known against the output of such a matrix
+    # (``_Rank3RhsGroupedProof.sink_can_be_read``): every grouped schedule
+    # of the bind is refused where it is compiled, so none is its default.
+    sink_can_be_read: bool = False
+    # The K64 proof of ``d_shift_supported`` with the fresh output replaced
+    # by a caller's output behind the launch guard (``_guarded_grouped_output``).
+    # It admits the M,N worklist's immutable input descriptors and the
+    # retiring workers on that output, not the bounded D shift.
+    guarded_d_shift_supported: bool = False
+    # False when the worklist's root loop holds an effect that is not the
+    # worklist's own (``_grouped_worklist_owns_every_write``: a store, an
+    # atomic, a print, a prefetch, an impure instruction): a statement beside
+    # the contraction, which no proof above looks at and which the collective
+    # path runs once a thread. It refuses a store that reads per-element
+    # tile coordinates or a print of a per-element load.
+    owns_every_write: bool = True
+    # True for a worklist over a table of records whose store has the mask of
+    # its loads (``_worklist_stores_unloaded_rows``): it stores zero into the
+    # rows between the rows that a record loads and its extent, which the
+    # source does not store. Such a bind keeps the N,M rings it had.
+    stores_unloaded_rows: bool = False
+    # The worklist's rows are placed through a table
+    # (``grouped_row_placement``): its lanes store them, which only the M,N
+    # orientation renders, without an output ring or an output TensorMap.
+    row_placement: bool = False
+    # The pure worklist proof of a worklist whose lanes store its values
+    # themselves, in the M,N orientation: placed rows behind the launch guard
+    # of both destinations and both tables, a program on its fresh output.
+    # Its inputs may keep their immutable descriptors (full allocation A).
+    # There is no output descriptor to shift.
+    mn_full_allocation_supported: bool = False
+    # The worklist stores a program of its accumulator (``worklist_program``):
+    # its lanes compute and store it, without an output ring or TensorMap.
+    # ``program_tiles`` are the (N,M orientation, physical column tile) pairs
+    # whose lanes can, and ``program_library_calls`` the math library calls
+    # an output of it pays (``program_library_calls``).
+    program: bool = False
+    # The program stores into rows of a flat buffer
+    # (``_worklist_program_stores_a_window``).
+    program_window: bool = False
+    program_tiles: frozenset[tuple[bool, int]] = frozenset()
+    program_library_calls: int = 0
+    # The instructions an output of the program is estimated to pay
+    # (``program_instructions``): the measure of the lanes' subtile loop.
+    program_instructions: int = 0
+    # Whether the program's root has no effect but one store, into a tensor
+    # of the worklist's rows that is fresh or behind the launch guard (a
+    # program that stores into rows of a flat buffer keeps each group's own
+    # row map, ``_worklist_program_keeps_row_maps``): what the render asks before
+    # it gives an N,M worklist one CTA (the packed input's immutable
+    # descriptor) or immutable weights (full allocation A), with
+    # ``_shared_rhs_region_is_exclusive``.  A program of several stores has
+    # no such proof, and its seeds leave those worklists out.
+    program_exclusive: bool = False
+    # The K64 proof of ``d_shift_supported`` held by a worklist that stores a
+    # program, with every store of the program into storage of the kernel's
+    # own.  It has no output descriptor to shift, but the order of a group's
+    # tiles is as free as the pure worklist's
+    # (``grouped_program_mn_panel_supported``).  The immutable inputs
+    # (``mn_full_allocation_supported``) and the K tile of two MMA steps
+    # (``ab_k_fusion_supported``) rest on the proof with one store.
+    program_k64_supported: bool = False
+    # The same K64 proof with a caller's output, the two destinations of
+    # placed rows, or the callers' tensors a program stores into, behind the
+    # launch guard (``_guarded_grouped_output``,
+    # ``_guarded_program_buffers``): the tiles are then as independent as
+    # the pure worklist's, and their order as free
+    # (``grouped_named_mn_panel_supported``).
+    guarded_k64_supported: bool = False
+    # The weights are the transposed view of stored ones, and this bind is
+    # offered the M,N device worklist on them
+    # (``_mn_major_b_worklist_offered``).
+    mn_major_b_offered: bool = False
+
+    @property
+    def output_staging(self) -> str:
+        """What the worklist's store keeps in shared memory
+        (``TCGEN05_GROUPED_OUTPUT_STAGINGS``)."""
+        return _grouped_worklist_output_staging(
+            row_placement=self.row_placement,
+            program=self.program,
+            window=self.program_window,
+        )
 
     @property
     def input_kind(self) -> Literal["device_split_sizes", "external_worklist"]:
@@ -730,6 +1069,7 @@ class _Tcgen05AuxPerDescriptorRingNames:
     smem: str
     tma_atom: str | None
     tma_tensor: str | None
+    has_leading_passthrough: bool = False
 
 
 @dataclass(frozen=True)
@@ -823,6 +1163,9 @@ class _Tcgen05SchedPipelinePlan:
     # Named barrier pacing the CLC queries to the TMA-load warp's tile starts
     # (``TCGEN05_CLC_QUERY_PACING_CONFIG_KEY`` = "tile"); empty when eager.
     clc_throttle_barrier: str = ""
+    # Hardware multicast CLC pipeline (``PipelineClcFetchAsync`` + direct Tile 0
+    # in consumer roles + ``issue_clc_query(..., multicast=True)``).
+    clc_multicast: bool = False
 
 
 _ConfigLike = Mapping[str, object]
@@ -960,6 +1303,25 @@ def _operand_infos_exclusive_for_mma(
     if not (
         lhs_info.collective_dependency_nodes or rhs_info.collective_dependency_nodes
     ):
+        members = _mma_member_chains(fx_node)
+        shared = _member_shared_operand(members) if members else None
+        if shared is not None:
+            # a members loop's chains share the A load (``_mma_member_chains``),
+            # or the B load (the transposed form or a swapped loop)
+            shared_node = fx_node.args[shared]
+            if lhs_info.terminal is shared_node:
+                shared_info, own_info = lhs_info, rhs_info
+            elif rhs_info.terminal is shared_node:
+                shared_info, own_info = rhs_info, lhs_info
+            else:
+                return False
+            shared_path = (
+                set(shared_info.load.users) <= set(members)
+                if shared_info.terminal is shared_info.load
+                else _sole_user_is(shared_info.load, shared_info.terminal)
+                and set(shared_info.terminal.users) <= set(members)
+            )
+            return shared_path and _operand_load_path_exclusive(own_info, fx_node)
         return _operand_load_path_exclusive(
             lhs_info, fx_node
         ) and _operand_load_path_exclusive(rhs_info, fx_node)
@@ -1045,8 +1407,12 @@ def _rank3_rhs_safe_group_consumed_nodes_exclusive(
 
 def _mma_loop_is_exclusive(node: Node) -> bool:
     """Require the loop body to contain only the candidate MMA dataflow."""
-    required = _collect_node_dependencies(node)
-    for graph_node in node.graph.nodes:
+    return _loop_holds_only(node.graph, _collect_node_dependencies(node))
+
+
+def _loop_holds_only(graph: torch.fx.Graph, required: set[Node]) -> bool:
+    """Whether every call of ``graph`` belongs to ``required``."""
+    for graph_node in graph.nodes:
         if graph_node in required or graph_node.op in {
             "placeholder",
             "output",
@@ -1058,13 +1424,125 @@ def _mma_loop_is_exclusive(node: Node) -> bool:
     return True
 
 
-def _shared_rhs_region_is_exclusive(cg: GenerateAST, mma: Node, store: Node) -> bool:
+def _is_members_loop_graph(graph: torch.fx.Graph) -> bool:
+    """Whether ``graph`` is the K loop of a members loop
+    (``_mma_member_chains``)."""
+    first = next(
+        (
+            graph_node
+            for graph_node in graph.nodes
+            if graph_node.op == "call_function"
+            and graph_node.target is torch.ops.aten.addmm.default
+        ),
+        None,
+    )
+    return first is not None and bool(_mma_member_chains(first))
+
+
+def _mma_member_chains(node: Node) -> tuple[Node, ...]:
+    """The accumulation chains of the members loop ``node`` belongs to, in
+    program order, or ``()``.
+
+    A members loop runs G >= 2 GEMMs over one A tile in one K loop, the form
+    helion.inductor emits for horizontally fused matmuls that read a common
+    input (``x @ w1, x @ w2``: each dot keeps its own accumulator)::
+
+        for tile_m, tile_n in hl.tile([m, n]):
+            acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                xa = x[tile_m, tile_k]
+                acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+                acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+            y0[tile_m, tile_n] = acc0.to(x.dtype)
+            y1[tile_m, tile_n] = acc1.to(x.dtype)
+
+    The chains share the A operand node, each accumulates its own carry
+    from its own B operand, every result leaves the loop only through its
+    output, and the loop holds nothing else. Lowered as one GEMM whose B
+    tile stacks the G members' tiles (one MMA of N = G * bn, one
+    accumulator; ``cute_mma``'s member-interleaved virtual concat), or on
+    member-major tiles when the members do not stack into one MMA
+    (``tcgen05_member_major``).
+
+    The chains may instead share their B operand and run over their own A
+    operands, the swap-AB decode form (``w_g^T @ x^T``: each member's
+    weights on the MMA's M side, ``_member_shared_operand``), which runs
+    member-major tiles.
+    """
+    if node.op != "call_function" or node.target is not torch.ops.aten.addmm.default:
+        return ()
+    chains = tuple(
+        graph_node
+        for graph_node in node.graph.nodes
+        if graph_node.op == "call_function"
+        and graph_node.target is torch.ops.aten.addmm.default
+    )
+    if len(chains) < 2 or node not in chains:
+        return ()
+    if any(len(chain.args) != 3 or chain.kwargs for chain in chains):
+        return ()
+    shared = _member_shared_operand(chains)
+    if shared is None:
+        return ()
+    accumulators = [chain.args[0] for chain in chains]
+    # each chain's own operand: B over a shared A, or A over a shared B
+    operands = [chain.args[3 - shared] for chain in chains]
+    if len(set(accumulators)) != len(chains) or len(set(operands)) != len(chains):
+        return ()
+    if not all(_mma_result_can_be_deferred(chain) for chain in chains):
+        return ()
+    required: set[Node] = set()
+    for chain in chains:
+        required |= _collect_node_dependencies(chain)
+    if not _loop_holds_only(node.graph, required):
+        return ()
+    return chains
+
+
+def _member_shared_operand(chains: Sequence[Node]) -> int | None:
+    """The ``addmm`` argument index every chain of a members loop shares: 1
+    for one A over the members' own B operands (``x @ w_g``), 2 for one B
+    under their own A operands (helion.inductor's transposed form,
+    ``w_g^T @ x^T``), or None."""
+    if not chains:
+        return None
+    for index in (1, 2):
+        operand = chains[0].args[index]
+        if isinstance(operand, Node) and all(
+            chain.args[index] is operand for chain in chains
+        ):
+            return index
+    return None
+
+
+def tcgen05_member_varies_a(candidate: _CuteMmaNode) -> bool:
+    """Whether a members loop's chains share B and run over their own A
+    operands (``_member_shared_operand``; a swapped shared-A loop puts the
+    shared tokens on B and each member's weights on A)."""
+    shared = _member_shared_operand(candidate.member_chains)
+    return shared == 1 if candidate.operands.swapped else shared == 2
+
+
+def _shared_rhs_region_is_exclusive(
+    cg: GenerateAST,
+    mma: Node,
+    store: Node,
+    *,
+    paired_store: Node | None = None,
+    program_stores: Collection[Node] = (),
+) -> bool:
     """Keep rescheduling confined to one pure contraction and its fresh store.
 
     Operand/scaffold use counts do not prove effect ordering: an unrelated
     store or atomic can modify an input before this region reads it. Require
     the complete active root and its sole K loop to have no other effects.
-    Unknown calls and other control flow fail closed.
+    Unknown calls and other control flow fail closed. ``paired_store`` is the
+    second store of a placed worklist (``grouped_row_placement``), which the
+    epilogue renders with ``store`` as one store of each row.
+    ``program_stores`` are the stores of a worklist's program, which its
+    epilogue renders together; the caller has shown each of their
+    destinations fresh or behind the launch guard, as ``store``'s.
     """
     from ...language import _tracing_ops
     from ...language import creation_ops
@@ -1087,9 +1565,19 @@ def _shared_rhs_region_is_exclusive(cg: GenerateAST, mma: Node, store: Node) -> 
     loops = [node for node in root.graph.nodes if _is_tracing_for_loop_node(node)]
     if len(loops) != 1 or loops[0].args[0] != reduction.graph_id:
         return False
+    if paired_store is not None and paired_store.graph is not store.graph:
+        return False
+    if any(owned.graph is not store.graph for owned in program_stores):
+        return False
     for graph in cg.codegen_graphs:
         for node in graph.graph.nodes:
-            if node is store or node is loops[0] or node.op == "output":
+            if (
+                node is store
+                or node is paired_store
+                or node in program_stores
+                or node is loops[0]
+                or node.op == "output"
+            ):
                 continue
             if node.op == "call_function" and node.target in (
                 creation_ops.full,
@@ -1097,9 +1585,675 @@ def _shared_rhs_region_is_exclusive(cg: GenerateAST, mma: Node, store: Node) -> 
                 _tracing_ops._phi,
             ):
                 continue
-            if not _is_read_only(node):
+            if not _is_read_only(node) and not _is_register_arithmetic(node):
                 return False
     return True
+
+
+def _kernel_writes_tensor(cg: GenerateAST, tensor: torch.Tensor) -> bool:
+    """Whether a statement of the kernel writes ``tensor``: a store or an
+    atomic whose target has its storage, ``tensor`` itself or a view of it
+    that the host made (``counts = worklist[:, 2]``)."""
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from .view_ops import _host_tensor_node
+
+    def underlying_tensor(target: Node) -> object:
+        # The fake produced by a tile-local SSA copy owns new storage.
+        host = _host_tensor_node(target)
+        return (target if host is None else host).meta.get("val")
+
+    storage = tensor.untyped_storage()._cdata
+    return any(
+        node.op == "call_function"
+        and (node.target is memory_ops.store or node.target in ATOMIC_OPS)
+        and isinstance(target := node.args[0], Node)
+        and isinstance(value := underlying_tensor(target), torch.Tensor)
+        and value.untyped_storage()._cdata == storage
+        for graph in cg.codegen_graphs
+        for node in graph.graph.nodes
+    )
+
+
+def _is_register_arithmetic(node: Node) -> bool:
+    """An ``hl.inline_asm_elementwise`` call that is declared pure and is
+    scalar arithmetic on registers alone
+    (``pure_lane_packets.is_pure_scalar_assembly``): an instruction a source
+    writes to fix an operation's rounding has no effect to order."""
+    from ...language.inline_asm_ops import inline_asm_elementwise
+    from .pure_lane_packets import is_pure_scalar_assembly
+
+    # (asm, constraints, args, dtype, is_pure, pack)
+    return (
+        node.op == "call_function"
+        and node.target is inline_asm_elementwise
+        and len(node.args) >= 5
+        and is_pure_scalar_assembly(node.args[0], node.args[1], node.args[4])
+    )
+
+
+def _worklist_paired_store(store: _Rank3RhsWorklistStoreInfo) -> Node | None:
+    """The second store of a placed worklist, ``None`` for a plain one."""
+    placement = store.row_placement
+    return None if placement is None else placement.secondary
+
+
+def _grouped_worklist_load_bases(cg: GenerateAST) -> Iterator[torch.Tensor | None]:
+    from ...language import memory_ops
+
+    for graph in cg.codegen_graphs:
+        for node in graph.graph.nodes:
+            if node.op == "call_function" and node.target is memory_ops.load:
+                base = node.args[0]
+                tensor = base.meta.get("val") if isinstance(base, Node) else None
+                yield tensor if isinstance(tensor, torch.Tensor) else None
+
+
+def _grouped_worklist_has_fresh_sink(
+    cg: GenerateAST, env: CompileEnvironment, output: torch.Tensor
+) -> bool:
+    # A host conditional can create a synthetic fake storage for one of several
+    # runtime tensors. A factory fact is positive evidence; a missing input
+    # identity is not. A load could also read that very allocation or a view.
+    origins = env.tensor_storage_provenance(output)
+    if not origins or not all(fresh for _, fresh in origins):
+        return False
+    if not env.tensor_storage_is_compiler_allocated(output):
+        # The merged fake may start at byte zero even if one branch returns
+        # an underaligned slice. Prove the physical layout of each alternative.
+        alternatives = env.tensor_layout_alternatives(output)
+        if not alternatives or not all(
+            env.traced_strides_hold(owner)
+            and not env.tensor_has_runtime_layout(owner)
+            and owner.ndim == output.ndim
+            and all(
+                starmap(
+                    env.known_equal,
+                    zip(
+                        (*owner.shape, *owner.stride()),
+                        (*output.shape, *output.stride()),
+                        strict=True,
+                    ),
+                )
+            )
+            and isinstance(offset := owner.storage_offset(), int)
+            and offset * owner.element_size() % 16 == 0
+            for owner in alternatives
+        ):
+            return False
+    return all(
+        read is not None and tensors_have_proven_disjoint_storage(env, output, read)
+        for read in _grouped_worklist_load_bases(cg)
+    )
+
+
+def _grouped_sink_can_be_read(
+    cg: GenerateAST, env: CompileEnvironment, output: torch.Tensor
+) -> bool:
+    """Whether the output of a grouped schedule can have, at a launch, a
+    storage that the kernel must not write: something known against an
+    output that must be none of the kernel's reads, where
+    ``_grouped_worklist_has_fresh_sink`` asks for the proof that it is none.
+
+    A kernel whose host code points a tensor at another storage, or calls,
+    once it holds a selection of tensors, a Python function that can do so
+    unseen (``CompileEnvironment.host_changed_tensor_storage``), does not
+    know which storage its tensors have at a launch, and the answer is yes,
+    whichever tensor it is and wherever the statement stands: the tensors of
+    the trace have the storages that the statements it ran left them, a
+    launch may run others, and a view keeps the storage that its tensor had
+    when it was taken. The answer is yes for an output that no launch can
+    give the storage of a read, too.
+
+    Otherwise the storages that the output can have
+    (``CompileEnvironment.tensor_storage_alternatives``: its own and, of an
+    output that the kernel picks on the host, the storage of each tensor
+    that the selection can return) are asked against two kinds of storage.
+    That of a tensor from outside the kernel, an argument or a tensor of the
+    module's scope: the caller may read it, and may have passed it twice.
+    And each storage that a tensor loaded by the kernel can have, a tensor
+    that the host code computes and the layout that the schedule reads among
+    them. A view shares the storage of what it views, and the bind keeps the
+    storages of a selection behind a call of the host code, where it has
+    discarded what it knew of them.
+    """
+    if env.host_changed_tensor_storage:
+        return True
+    kept = {id(tensor.untyped_storage()) for tensor in env.input_sources}
+    for read in _grouped_worklist_load_bases(cg):
+        if read is not None:
+            kept.update(
+                id(storage) for storage in env.tensor_storage_alternatives(read)
+            )
+    return any(
+        id(storage) in kept for storage in env.tensor_storage_alternatives(output)
+    )
+
+
+def grouped_sink_alias_plan(
+    cg: GenerateAST,
+    df: DeviceFunction,
+    output: torch.Tensor,
+    *,
+    worklist_layout: torch.Tensor | None = None,
+    additional_reads: Sequence[torch.Tensor] = (),
+) -> dict[str, object]:
+    """The wrapper plan of the launcher's alias guard (``MmaDagAliasGuard``)
+    for a grouped schedule into an output that is not proved fresh
+    (``_Rank3RhsGroupedProof.sink_guarded_at_launch``): every tensor that the
+    kernel loads, the reads that ``_grouped_worklist_has_fresh_sink`` asks
+    the proof for, and ``output``, the stored one, which is none of them (a
+    kernel that loads its output is refused, ``_grouped_sink_can_be_read``).
+    A launch that hands the kernel an output overlapping one of them is
+    refused. The guard is asked about arguments of the device function, so
+    each name stays one.
+
+    The guard measures the tensors of the launch, and the kernel addresses
+    them by the layout it was compiled with. So the plan names that layout,
+    and the guard refuses a launch that lays a tensor out otherwise than
+    the kernel addresses it: the element type of the trace
+    (``compiled_dtypes``), the sizes that the trace holds as constants
+    (``compiled_sizes``, None for a size that the kernel reads at the
+    launch), and what the emitter of a schedule adds of the tensors that it
+    compiled more of: their strides (``grouped_sink_compiled_strides``).
+    The guard takes an output with elements to spare, and a loaded tensor
+    of integers in a signed type that is narrower than the trace's signed
+    one: the operands of a grouped schedule are floating types, so such a
+    tensor is one that the kernel indexes by, whose elements it loads by
+    the launch's width as signed numbers and converts to the trace's type,
+    which changes a value that the trace's type does not hold and one in
+    the upper half of an unsigned type. Each value of the narrower type is
+    read right, and the source's arithmetic then runs in the trace's type.
+
+    ``worklist_layout`` is the layout of a worklist that reads its groups on
+    the device. This plan names no type for it: the worklist's own plan
+    names the type where its config holds a launch to it
+    (``_worklist_names_layout_type``), and a worklist that the bind had
+    without the guard is launched on an int32 or an int64 layout, as it
+    was: the two types that the launcher's own check of a worklist's
+    layout takes (int32 alone on the 64-row source tile)."""
+    from .cute_mma_dag_codegen import ALIAS_KIND
+
+    env = CompileEnvironment.current()
+    output_name = df.tensor_arg(output).name
+    reads = {
+        df.tensor_arg(read).name: read
+        for read in _grouped_worklist_load_bases(cg)
+        if read is not None
+    }
+    for read in additional_reads:
+        reads[df.tensor_arg(read).name] = read
+    df.placeholder_args.update((*reads, output_name))
+    guarded = (*reads.items(), (output_name, output))
+    unnamed = None if worklist_layout is None else df.tensor_arg(worklist_layout).name
+    return {
+        "kind": ALIAS_KIND,
+        "tensor_names": [*reads, output_name],
+        "stored": [*(False for _ in reads), True],
+        "compiled_dtypes": {
+            name: str(tensor.dtype) for name, tensor in guarded if name != unnamed
+        },
+        "compiled_sizes": {
+            name: [_trace_constant(env, size) for size in tensor.shape]
+            for name, tensor in guarded
+        },
+    }
+
+
+def _trace_constant(env: CompileEnvironment, size: int | torch.SymInt) -> int | None:
+    """A size that the trace holds as a constant (every size of a tensor with
+    static shapes), or None for one that it holds as a symbol."""
+    if isinstance(size, int):
+        return size
+    expr = env.specialize_expr(env.shape_env.simplify(size._sympy_()))
+    return None if expr.free_symbols else int(expr)
+
+
+def _grouped_sink_plan_of(
+    cg: GenerateAST, df: DeviceFunction, tensor: torch.Tensor
+) -> tuple[dict[str, object], str]:
+    """The alias plan of a grouped schedule's output that is guarded at the
+    launch (``grouped_sink_alias_plan``) and the name under which it guards
+    ``tensor``. The emitters that tell the guard what they compiled run after
+    the plan is emitted, in a kernel that has one: asked of another kernel,
+    or of a tensor that the plan does not guard, this fails."""
+    name = df.tensor_arg(tensor).name
+    found = [
+        plan
+        for plan in cute_codegen_state(cg).wrapper_plans
+        if isinstance(sizes := plan.get("compiled_sizes"), dict) and name in sizes
+    ]
+    assert len(found) == 1, f"no plan of the alias guard guards {name!r}"
+    return found[0], name
+
+
+def grouped_sink_compiled_strides(
+    cg: GenerateAST, df: DeviceFunction, tensor: torch.Tensor, strides: Sequence[int]
+) -> None:
+    """Tells the alias guard of a grouped schedule's output, in a kernel
+    whose proof has one (``_Rank3RhsGroupedProof.sink_guarded_at_launch``),
+    that the kernel addresses ``tensor`` by ``strides``, the ones it was
+    compiled with, where the guard would measure the launch's."""
+    plan, name = _grouped_sink_plan_of(cg, df, tensor)
+    compiled = plan.setdefault("compiled_strides", {})
+    assert isinstance(compiled, dict)
+    compiled[name] = [int(stride) for stride in strides]
+
+
+def grouped_read_sink_refusal(env: CompileEnvironment) -> exc.BackendUnsupported:
+    """The refusal of a config that runs a grouped schedule of a matrix that
+    the groups share into an output that can be one of the kernel's reads
+    (``_Rank3RhsGroupedProof.sink_can_be_read``), with what is known against
+    the output (``_grouped_sink_can_be_read``)."""
+    known = (
+        "the host code points a tensor at another storage, or calls a Python "
+        "function after it selects one of several tensors, which can do so "
+        "unseen (any call but a native torch operation, a tensor method or a "
+        "builtin), and which storage this output has at a launch is not known "
+        "(the ways out: host code that leaves every tensor its storage and "
+        "makes such calls before it selects a tensor, or 64-bit row indices, "
+        "index_dtype=torch.int64)"
+        if env.host_changed_tensor_storage
+        else "this output can have the storage of a tensor that the kernel is "
+        "given or loads"
+    )
+    return exc.BackendUnsupported(
+        "cute",
+        "a grouped schedule of a matrix that the groups share needs an output "
+        f"that is none of the kernel's reads: {known}",
+    )
+
+
+def _grouped_worklist_operands_compact(
+    env: CompileEnvironment, proof: _Rank3RhsGroupedProof
+) -> bool:
+    """The worklist planner's ``contiguous_a_packed`` and
+    ``contiguous_b_grouped`` checks (``plan_tcgen05_pipeline``) on this
+    bind's sizes and strides.
+
+    The planner reads them with ``int()``, which guards a dynamic one on its
+    hint. This reads the hints themselves and installs no guard.
+    """
+    hint = env.size_hint
+    lhs = proof.lhs.source_fake
+    rhs = proof.rhs.source_fake
+    if not (
+        lhs.ndim == 2
+        and hint(lhs.stride(1)) == 1
+        and hint(lhs.stride(0)) == hint(lhs.shape[1])
+    ):
+        return False
+    strides = tuple(hint(rhs.stride(dim)) for dim in range(rhs.ndim))
+    if rhs.ndim == 3:
+        # [G, N, K] weights, K-major or N-major.
+        n = hint(rhs.shape[1])
+        k = hint(rhs.shape[2])
+        return strides in ((n * k, k, 1), (n * k, 1, n))
+    # A matrix the groups share, stored along either dimension.
+    return (
+        proof.rhs.rhs_shared_group_count is not None
+        and rhs.ndim == 2
+        and strides in ((hint(rhs.shape[1]), 1), (1, hint(rhs.shape[0])))
+    )
+
+
+def _grouped_worklist_owns_every_write(
+    cg: GenerateAST, proof: _Rank3RhsGroupedProof
+) -> bool:
+    """Whether every effect in the root loop of a worklist is the worklist's
+    own (``write_beside_collective_matmul``): no store, atomic, print,
+    prefetch or impure instruction of the kernel stands beside the
+    contraction.
+
+    No proof of the worklist looks at such a statement, and the collective
+    path runs it once a thread, not once an element: it refuses a store that
+    reads per-element tile coordinates and an effect that consumes a
+    per-element load. A worklist beside one keeps the configs it had; a ring past
+    ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``, the launch guard of
+    a caller's output and what stands behind it (``_guarded_grouped_output``)
+    ask this fact, at bind time for what is offered and here again for the
+    config that is compiled."""
+    owned = _grouped_worklist_owned_effects(proof)
+    return (
+        bool(owned) and write_beside_collective_matmul(cg.codegen_graphs, owned) is None
+    )
+
+
+def _worklist_stores_unloaded_rows(proof: _Rank3RhsGroupedProof) -> bool:
+    """Whether a worklist of the proof stores rows that its source does not:
+    a worklist over a table of records (one without a device layout) whose
+    store has the mask of its loads.
+
+    Such a worklist stores a record's tiles whole: zero into the rows between
+    the rows that the record loads and its extent (KNOWN_GAPS.md,
+    ``cute-segment-worklist-zero-fills-unloaded-rows``). A store with a mask
+    of its own takes its extent from the table
+    (``uses_scheduler_store_extent``) and stores its rows alone. The kernel
+    keeps the worklist configs it had: a ring past
+    ``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES`` asks this fact, at
+    bind time for what normalization admits and again for the config that is
+    compiled."""
+    return (
+        proof.is_worklist
+        and proof.packed_split is None
+        and proof.worklist_store is not None
+        and not proof.worklist_store.uses_scheduler_store_extent
+    )
+
+
+def _grouped_fixed_d_descriptor_problems(
+    env: CompileEnvironment,
+    output: torch.Tensor,
+    *,
+    n_size: int,
+    operand_dtype: torch.dtype,
+) -> list[str]:
+    """What is known of a host worklist's destination that its fixed
+    full-allocation descriptor cannot address.
+
+    That descriptor maps the whole of ``output`` once, as a compact
+    D[M, N] of the operands' dtype: the launcher takes rows exactly
+    ``n_size`` elements apart on a 16-byte base, in the dtype of A
+    (``_validate_tcgen05_grouped_fixed_tensormaps``), and refuses any other
+    at every launch. The answer is read for a held bind alone, which has
+    static shapes: its strides are the bound ones."""
+    from .tcgen05.store_epilogue import tcgen05_tma_store_destination_problems
+
+    problems = tcgen05_tma_store_destination_problems(
+        env, output, grouped_worklist=True
+    )
+    if output.dtype != operand_dtype:
+        problems.append(
+            f"dtype {output.dtype} (the fixed descriptor stores the "
+            f"operands' {operand_dtype})"
+        )
+    if output.ndim == 2:
+        stride = output.stride(0)
+        if type(stride) is int and stride != n_size:
+            problems.append(
+                f"stride(0)={stride} (the fixed descriptor maps rows {n_size} apart)"
+            )
+    return problems
+
+
+def _mn_major_b_worklist_offered(
+    env: CompileEnvironment,
+    *,
+    operands_compact: bool,
+    owns_every_write: bool,
+) -> bool:
+    """Whether a bind whose weights are the transposed view of stored ones
+    (the worklist's MN-major B) is offered the M,N device worklist: its
+    seeds, and the repair that keeps a sampled one on the descriptors the
+    launch takes.
+
+    Before the launch took that layout for the M,N worklist, a kernel on
+    such weights had the N,M worklist alone.  The M,N one is offered where
+    it is known to compile, and to mean what the kernel means:
+
+    - With static shapes.  A kernel without them is bound once for calls it
+      was not traced from (Inductor binds one from placeholders, in which
+      every stride its graph keeps symbolic is 1), and the tensors of
+      another call are not the ones this bind was judged on.
+    - On an ``A`` and weights that are compact (``operands_compact``: the
+      planner's ``contiguous_a_packed`` and ``contiguous_b_grouped`` checks
+      at this bind's strides): the output dimension is then the contiguous
+      one of every group's matrix, a group's matrix behind the one before
+      it, which is what the launch asks of an MN-major B.  Weights whose
+      rows lie apart in their storage have the same major and are refused
+      by the planner.
+    - With no effect of the kernel's own beside the worklist
+      (``owns_every_write``, ``write_beside_collective_matmul`` over the
+      worklist's stores): the collective path runs the rest of the root's
+      body once a thread, not once an element.
+    - At a bind that is held (``_held_bind_proven``: every tensor of the
+      kernel proven within the reach of its row indices, by host code and
+      a caller that the bind's key holds).  A bind without that proof is
+      offered nothing that is added to the plan it had; none is held under
+      64-bit row indices.  A destination that the bind's host code makes
+      (a view of a selection, a slice of an input) is one such bind's, and
+      one that no TensorMap addresses is refused by what is known of it,
+      where its store is compiled.
+
+    Elsewhere the bind keeps the seeds and the repairs it had.  Beside a
+    statement of the kernel's own no config compiles the worklist either
+    (``_MN_MAJOR_B_BESIDE_A_STATEMENT``), and none without static shapes
+    or where the bind is not held: the planner
+    keeps the check that refused the M,N worklist over such weights
+    (``k_major_b_grouped_for_mn``) for those binds.
+    """
+    return (
+        env.settings.static_shapes
+        and operands_compact
+        and owns_every_write
+        and _held_bind_proven(env)
+    )
+
+
+# The refusals of a panel with mixed rows that a config names where nothing
+# is added to the worklist configs a bind had: in a kernel without static
+# shapes, which is bound once for calls it was not traced from (Inductor
+# binds one from placeholders), and at a bind that is not held
+# (``_held_bind_proven``: a tensor not proven within the reach of its row
+# indices, or host code or a caller that the bind's key does not hold; no
+# bind is held under 64-bit row indices).  Normalization refuses it by the
+# same texts.
+_MIXED_ROWS_WITHOUT_STATIC_SHAPES = (
+    f"{GROUPED_MIXED_ROWS_KEY}=True is refused in a kernel without static "
+    "shapes, which keeps the worklist configs it had"
+)
+_MIXED_ROWS_REACH_NOT_PROVEN = (
+    f"{GROUPED_MIXED_ROWS_KEY}=True is refused where a tensor of the kernel is "
+    "not proven to lie within the reach of its row indices"
+)
+
+
+# The refusal of an M,N worklist over weights stored along N that a config
+# names in a kernel with a statement of its own beside the worklist.
+_MN_MAJOR_B_BESIDE_A_STATEMENT = (
+    "tcgen05_grouped_worklist_orientation='mn' takes grouped weights stored "
+    "along N only where every effect of the root loop is the worklist's own: "
+    "beside a statement of the kernel's (a store, an atomic, a print or an "
+    "impure instruction that is not the worklist's store) such weights take "
+    "the N,M worklist"
+)
+
+
+@dataclass(frozen=True)
+class _BorrowedGroupedOutput:
+    output: torch.Tensor
+    # Dtype and exact bound strides, in logical A, weights, layout order
+    # (none for a program's ``buffers``, which borrow no descriptor).
+    reads: tuple[tuple[str, tuple[int, ...]], ...]
+    layout_alignment: int
+    # A placed worklist (``grouped_row_placement``): ``output`` is its first
+    # destination, and the guard also covers the second destination and the
+    # two tables.
+    placement: GroupedRowPlacement | None = None
+    # A worklist program (``worklist_program``) with stores into callers'
+    # tensors (a destination, a window of a flat buffer): all of those
+    # tensors, ``output`` the first of them, and the tensors its lanes load
+    # beside the three reads (a window's place, side loads).  The guard
+    # covers them all; there is no output descriptor
+    # (``_guarded_program_buffers``).
+    buffers: tuple[torch.Tensor, ...] = ()
+    buffer_reads: tuple[torch.Tensor, ...] = ()
+
+
+def _guarded_grouped_output(
+    cg: GenerateAST,
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    *,
+    registering: bool = False,
+) -> _BorrowedGroupedOutput | None:
+    from .memory_ops import tensor_proven_base_alignment
+
+    if (
+        proof.worklist_store is None
+        or proof.packed_split is None
+        or proof.rhs.rhs_shared_group_count is not None
+        or proof.tail_epilogue is not None
+        or proof.k_mask is not None
+        # The guard keeps the output disjoint from the three reads. It says
+        # nothing of a statement beside the contraction.
+        or not _grouped_worklist_owns_every_write(cg, proof)
+        # The guard and the descriptors behind it read the traced strides
+        # of a caller's output, which hold for a kernel with static shapes
+        # (``CuteTcgen05Config.grouped_worklist_traced_strides_hold``).
+        or not env.settings.static_shapes
+        # A kernel one of whose tensors is not proven to lie within the
+        # reach of its row indices, or whose host code is not held by
+        # its key, keeps the worklist configs it had
+        # (``CuteTcgen05Config.grouped_worklist_index_reach_proven``).
+        or not _held_bind_proven(env)
+    ):
+        return None
+    placement = proof.worklist_store.row_placement
+    stores = (
+        (proof.worklist_store.store_node,) if placement is None else placement.stores
+    )
+    outputs: list[torch.Tensor] = []
+    for store in stores:
+        base = store.args[0]
+        if not isinstance(base, Node) or any(user is not store for user in base.users):
+            return None
+        output = base.meta.get("val")
+        if (
+            not isinstance(output, torch.Tensor)
+            or output not in env.input_sources
+            or output.ndim != 2
+            or not output.is_contiguous()
+        ):
+            return None
+        outputs.append(output)
+    reads = (proof.lhs.source_fake, proof.rhs.source_fake, proof.layout_tensor)
+    # A placed worklist also reads its two tables.
+    guarded_reads = (
+        reads if placement is None else (*reads, placement.routes, placement.owners)
+    )
+    if not all(tensor in env.input_sources for tensor in guarded_reads):
+        return None
+    if any(
+        all(read is not t for t in guarded_reads)
+        for read in _grouped_worklist_load_bases(cg)
+    ):
+        return None
+    # Matmul registration already specializes the binding's input spans, even
+    # when argument positions alias on the first call. Only these reads may
+    # depend on moving the store; unused arguments are not emitted. The two
+    # destinations of a placed worklist are disjoint from each other as well:
+    # a slot of each may be owned by a different row.
+    if not all(
+        tensors_have_proven_disjoint_storage(env, output, t, allow_unbound=registering)
+        for index, output in enumerate(outputs)
+        for t in (*guarded_reads, *outputs[index + 1 :])
+    ):
+        return None
+    output = outputs[0]
+    layouts = []
+    for t in reads:
+        strides: list[int] = []
+        for dim in range(t.ndim):
+            stride = env.known_stride(t, dim)
+            if stride is None or stride <= 0:
+                return None
+            strides.append(stride)
+        layouts.append((str(t.dtype), tuple(strides)))
+    layout = proof.layout_tensor
+    alignment = max(
+        tensor_proven_base_alignment(env, layout) or 1, layout.element_size()
+    )
+    return _BorrowedGroupedOutput(output, tuple(layouts), alignment, placement)
+
+
+def _guarded_program_buffers(
+    cg: GenerateAST,
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    *,
+    registering: bool = False,
+) -> _BorrowedGroupedOutput | None:
+    """The callers' tensors a worklist program stores into, behind the launch guard.
+
+    A program stores rows of its tile: into storage the kernel allocates,
+    into a caller's destination, or into a window of a caller's flat buffer
+    at a place the device reads.  A caller's tensor cannot be proved fresh,
+    but the launch guard keeps each of them disjoint from everything the
+    lanes and the contraction load (the rows, the weights, the layout, a
+    window's place, side loads) and from one another.  No tile's store then
+    reaches another tile's reads, as with stores that are all fresh: the
+    tiles are independent and their order is free.  (A window's stores lie
+    inside its buffer whatever place the device reads, so the buffer's span
+    is all the guard has to know of it.)
+
+    None for a worklist that stores no program, or that is not the worklist
+    the guard is built for (groups the device splits, each with weights of
+    its own, no tail epilogue and no K mask); when every store is fresh
+    (nothing to guard); when a tensor is not one the guard can name; and
+    when the binding does not prove a stored tensor's bytes apart from those
+    of another tensor the guard names (arguments that overlap bind without
+    that proof; ``registering`` asks before a call has bound them).  The
+    guard cannot name a destination that is no argument of the kernel, that
+    is not contiguous or that the kernel uses outside the program's stores
+    (it also loads from it, say), nor a loaded tensor that is no argument.
+    A value the device computes counts among the last where the source
+    indexes it (a tile's index under a new axis is a load to this
+    analysis).  The guard records no layout of the reads: a program borrows
+    no descriptor, and its inputs keep the worklist's.
+    """
+    store = proof.worklist_store
+    if (
+        store is None
+        or store.program is None
+        or proof.packed_split is None
+        or proof.rhs.rhs_shared_group_count is not None
+        or proof.tail_epilogue is not None
+        or proof.k_mask is not None
+    ):
+        return None
+    stores = store.program.stores
+    buffers: list[torch.Tensor] = []
+    for node in stores:
+        base = node.args[0]
+        if not isinstance(base, Node):
+            return None
+        tensor = base.meta.get("val")
+        if not isinstance(tensor, torch.Tensor):
+            return None
+        if env.tensor_storage_is_compiler_allocated(tensor):
+            # (the worklist proof asks of it what it asks of a fresh output)
+            continue
+        if (
+            tensor not in env.input_sources
+            or not tensor.is_contiguous()
+            or any(user not in stores for user in base.users)
+        ):
+            return None
+        if all(tensor is not seen for seen in buffers):
+            buffers.append(tensor)
+    if not buffers:
+        return None
+    reads = (proof.lhs.source_fake, proof.rhs.source_fake, proof.layout_tensor)
+    loaded: list[torch.Tensor] = []
+    for read in _grouped_worklist_load_bases(cg):
+        if read is None:
+            return None
+        if all(read is not seen for seen in (*reads, *loaded)):
+            loaded.append(read)
+    if not all(tensor in env.input_sources for tensor in (*reads, *loaded)):
+        return None
+    if not all(
+        tensors_have_proven_disjoint_storage(
+            env, buffer, other, allow_unbound=registering
+        )
+        for index, buffer in enumerate(buffers)
+        for other in (*reads, *loaded, *buffers[index + 1 :])
+    ):
+        return None
+    return _BorrowedGroupedOutput(
+        buffers[0], (), 1, buffers=tuple(buffers), buffer_reads=tuple(loaded)
+    )
 
 
 def _grouped_ab_k_loop_supported(
@@ -1109,8 +2263,20 @@ def _grouped_ab_k_loop_supported(
     *,
     static_k: int | None,
     k_multiple: int = 128,
+    borrowed: _BorrowedGroupedOutput | None = None,
+    program_stores: bool = False,
 ) -> bool:
-    """Retain the complete native worklist proof before grouping K iterations."""
+    """Retain the complete native worklist proof before grouping K iterations.
+
+    A worklist that stores a program holds the proof with one store, as the
+    worklist without a program does. ``program_stores`` admits its other
+    stores, each into storage of the kernel's own or into a caller's tensor
+    that ``borrowed`` holds behind the launch guard
+    (``_guarded_program_buffers``): the proof that the order of a group's
+    tiles is free (a named panel). The immutable input
+    descriptors and the K tile of two MMA steps are checked by their plans
+    against one store, so their facts stay on the proof without it.
+    """
     from ..compile_environment import CompileEnvironment
 
     env = CompileEnvironment.current()
@@ -1144,22 +2310,52 @@ def _grouped_ab_k_loop_supported(
         return False
     output_node = store.store_node.args[0]
     output = output_node.meta.get("val") if isinstance(output_node, Node) else None
+
+    def fresh(tensor: object) -> bool:
+        return (
+            isinstance(tensor, torch.Tensor)
+            and env.tensor_storage_is_compiler_allocated(tensor)
+            and all(
+                tensors_have_proven_disjoint_storage(env, tensor, other)
+                for other in (
+                    *env.input_sources,
+                    proof.lhs.source_fake,
+                    proof.rhs.source_fake,
+                )
+            )
+        )
+
+    def guarded(tensor: object) -> bool:
+        # A caller's tensor of a program behind the launch guard
+        # (``_guarded_program_buffers``).
+        return borrowed is not None and any(
+            tensor is buffer for buffer in borrowed.buffers
+        )
+
     if not (
         isinstance(output, torch.Tensor)
         and output.is_contiguous()
-        and env.tensor_storage_is_compiler_allocated(output)
-        and all(
-            tensors_have_proven_disjoint_storage(env, output, tensor)
-            for tensor in (
-                *env.input_sources,
-                proof.lhs.source_fake,
-                proof.rhs.source_fake,
-            )
-        )
+        and ((borrowed is not None and borrowed.output is output) or fresh(output))
         and all(
             0 < env.size_hint(tensor.numel()) <= (1 << 31) - 1
             for tensor in (proof.lhs.source_fake, rhs, output)
         )
+    ):
+        return False
+    # The other stores of a worklist's program: each into storage of the
+    # kernel's own, or into a caller's tensor behind the launch guard, so
+    # that no tile's store reaches another tile's reads.
+    # Without ``program_stores`` they are left to the region check below,
+    # which knows one store and refuses the rest.
+    owned_stores = (
+        tuple(owned for owned in store.program.stores if owned is not store.store_node)
+        if program_stores and store.program is not None
+        else ()
+    )
+    if not all(
+        isinstance(base := owned.args[0], Node)
+        and (fresh(value := base.meta.get("val")) or guarded(value))
+        for owned in owned_stores
     ):
         return False
     acc = mma.args[0]
@@ -1171,7 +2367,13 @@ def _grouped_ab_k_loop_supported(
         rhs_load=proof.rhs.load,
         static_k=static_k,
         zero_seed=_is_zero_init_acc_node(acc, graphs=cg.codegen_graphs),
-        exclusive_region=_shared_rhs_region_is_exclusive(cg, mma, store.store_node),
+        exclusive_region=_shared_rhs_region_is_exclusive(
+            cg,
+            mma,
+            store.store_node,
+            paired_store=_worklist_paired_store(store),
+            program_stores=owned_stores,
+        ),
         k_multiple=k_multiple,
     )
 
@@ -1202,6 +2404,10 @@ _MMA_SUPPORTED_DTYPES = {
     torch.float32,
     torch.float8_e4m3fn,
 }
+# Matrix operand dtypes of an MMA: the float ones and signed int8, which only
+# the warp INT8 atom lowers (int32 accumulation); an int8 dot no warp atom
+# takes runs on the scalar path, summing in int32.
+_MMA_OPERAND_DTYPES = _MMA_SUPPORTED_DTYPES | {torch.int8}
 
 
 def _tcgen05_tma_matrix_major(tensor: torch.Tensor) -> str | None:
@@ -1241,8 +2447,10 @@ def _tcgen05_tma_tensor_is_aligned(
     for later tensors), fresh host allocations are allocator-aligned at
     offset zero, and a static alias view of exactly one input inherits that
     input's guarded base.  Exactly one unit stride; every other stride a
-    whole 16-byte multiple.  Shared by the TMA-load operands and the
-    TMA-store destination.
+    whole 16-byte multiple (``tensor_map_describes``, which every static
+    TensorMap of the dense plans is asked again at each launch:
+    ``plan_facts.Tcgen05StaticTensorMap``).  Shared by the TMA-load operands
+    and the TMA-store destination.
     """
     from .input_view_layout import input_view_copy_facts
     from .memory_ops import tensor_has_specialized_tma_alignment
@@ -1252,7 +2460,10 @@ def _tcgen05_tma_tensor_is_aligned(
         return True
     if env.tensor_input_source(tensor) is not None:
         return tensor_has_specialized_tma_alignment(env, tensor)
-    if tensor in _fresh_tensors(HostFunction.current()):
+    # Integer helpers in the host code (``helion.cdiv``, a registered
+    # tunable) cannot reach tensor storage, so they leave the allocation
+    # fresh.
+    if tensor in _fresh_tensors(HostFunction.current(), integer_metadata_calls=True):
         storage_offset = tensor.storage_offset()
         if not isinstance(storage_offset, int) or storage_offset != 0:
             return False
@@ -1264,22 +2475,23 @@ def _tcgen05_tma_tensor_is_aligned(
         if facts is None:
             return False
         strides = facts.strides
-    unit_strides = 0
+    stride_facts = []
     for stride in strides:
         if isinstance(stride, torch.SymInt):
             expression = env.specialize_expr(env.shape_env.replace(stride._sympy_()))
             if expression.free_symbols:
                 return False
             stride = int(expression)
-        if stride == 1:
-            unit_strides += 1
-        elif stride * tensor.element_size() % 16:
-            return False
-    return unit_strides == 1
+        stride_facts.append((stride == 1, stride * tensor.element_size()))
+    return tensor_map_describes(0, stride_facts)
 
 
 def _tcgen05_tma_destination_is_legal(
-    env: CompileEnvironment, store: Node, *, output_column_major: bool
+    env: CompileEnvironment,
+    store: Node,
+    *,
+    output_column_major: bool,
+    transposed: bool = False,
 ) -> bool:
     """Whether the TMA store may address ``store``'s destination.
 
@@ -1287,12 +2499,23 @@ def _tcgen05_tma_destination_is_legal(
     (row-major for the plain MN epilogue, column-major when the analysis
     saw a column-major destination); the destination's contiguous axis has
     to be that one, and its base and outer strides have to satisfy the
-    TensorMap proof above.
+    TensorMap proof above. A swapped GEMM (``transposed``) stores through
+    the destination's transposed view, which the check reads instead.
     """
     tensor_node = store.args[0] if store.args else None
     tensor = tensor_node.meta.get("val") if isinstance(tensor_node, Node) else None
     if not isinstance(tensor, torch.Tensor):
         return False
+    if transposed:
+        # (the view's base and strides are the destination's: the alignment
+        # proof reads the destination, which the environment knows)
+        return (
+            tensor.ndim == 2
+            and proven_radix_store_layout(store) is None
+            and _tcgen05_tma_matrix_major(tensor.mT)
+            == ("col" if output_column_major else "row")
+            and _tcgen05_tma_tensor_is_aligned(env, tensor)
+        )
     radix_layout = proven_radix_store_layout(store)
     if radix_layout is not None:
         # The hierarchical destination's TensorMap: its innermost column run
@@ -1377,9 +2600,13 @@ def _tcgen05_mma_output_tma_store_provable(
     output_column_major = (
         codegen_candidate is not None and codegen_candidate.output_column_major
     )
+    transposed = codegen_candidate is not None and codegen_candidate.operands.swapped
     return all(
         _tcgen05_tma_destination_is_legal(
-            env, store, output_column_major=output_column_major
+            env,
+            store,
+            output_column_major=output_column_major,
+            transposed=transposed,
         )
         for store in stores
     )
@@ -1403,6 +2630,11 @@ def host_function_matmul_output_matches_extents(
                 candidate = analyze_cute_mma_node(node, device_ir=device_ir)
                 if candidate is None:
                     continue
+                if candidate.operands.swapped:
+                    # the one-CTA N-edge tiles are unmeasured on a swapped
+                    # GEMM's transposed destination view (its N edge is the
+                    # tokens' edge, the destination's rows)
+                    return False
                 stores = _trace_mma_to_stores(node, device_ir.graphs)
                 if stores is None:
                     return False
@@ -1424,6 +2656,68 @@ def host_function_matmul_output_matches_extents(
                     ):
                         return False
     return True
+
+
+def host_function_matmul_output_staging(
+    env: CompileEnvironment, host_function: HostFunction
+) -> tuple[int, bool] | None:
+    """The element size every store an MMA's accumulator reaches writes, and
+    whether every such destination is a fresh rank-2 allocation (offset zero)
+    whose rows are contiguous (strides (N, 1)), or None where an MMA reaches
+    more than one store (fanout does not stage), writes a column-major or
+    non-unit-inner-stride destination, or writes different element sizes.
+
+    The staged store's SMEM tile follows it (``store_epilogue``'s
+    ``_staged_store_bulk`` and ``unaligned_rows``): a fresh destination's
+    tile packs its rows for one bulk copy, any other unit-inner-stride
+    row-major destination keeps the padded tile stored row by row. The seeds
+    that size an AB ring beside that tile read it
+    (``smem.odd_row_bulk_ab_stage_limit``).
+    """
+    from .promote_output_axis import _fresh_tensors
+
+    device_ir = host_function.device_ir
+    fresh = _fresh_tensors(host_function, integer_metadata_calls=True)
+    itemsizes: set[int] = set()
+    bulk_rows = True
+    with _host_function_tma_proof_scope(env, host_function):
+        for graph_info in device_ir.graphs:
+            for node in graph_info.graph.nodes:
+                candidate = analyze_cute_mma_node(node, device_ir=device_ir)
+                if candidate is None:
+                    continue
+                if candidate.output_column_major:
+                    return None
+                stores = _trace_mma_to_stores(node, device_ir.graphs)
+                if stores is None or len(stores) != 1:
+                    return None
+                (store,) = stores
+                tensor_node = store.args[0] if store.args else None
+                tensor = (
+                    tensor_node.meta.get("val")
+                    if isinstance(tensor_node, Node)
+                    else None
+                )
+                if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2:
+                    return None
+                strides = tuple(tensor.stride())
+                if not all(isinstance(stride, int) for stride in strides) or (
+                    strides[-1] != 1
+                ):
+                    return None
+                itemsizes.add(tensor.element_size())
+                offset = tensor.storage_offset()
+                n_dim = tensor.shape[1]
+                bulk_rows = bulk_rows and (
+                    tensor in fresh
+                    and isinstance(offset, int)
+                    and offset == 0
+                    and isinstance(n_dim, int)
+                    and strides == (n_dim, 1)
+                )
+    if len(itemsizes) != 1:
+        return None
+    return itemsizes.pop(), bulk_rows
 
 
 def host_function_matmul_operands_tma_provable(
@@ -1532,9 +2826,10 @@ def host_function_exact_aux_tma_provable(
     """Return False when a staged auxiliary operand fails the aux TMA proof.
 
     The aux rings of ``tcgen05_aux_load_mode`` ``"tma"`` / ``"epi_tma"`` are
-    filled through a row-major TensorMap over every exact-shape rank-2
-    auxiliary operand of the analyzed store chains (the descriptors
-    ``c_input_aux_tensor_descriptors`` stages); codegen refuses either mode
+    filled through a row-major TensorMap over every exact-shape rank-2 or
+    rank-3 auxiliary operand of the analyzed store chains (the descriptors
+    ``epi_tma_aux_tensor_descriptors`` / ``c_input_aux_tensor_descriptors``
+    stage); codegen refuses either mode
     unless each passes ``_tcgen05_tma_aux_tensor_is_legal``. Evaluated at
     bind time (``CuteTcgen05ClusterM2FfiHeuristic.register_facts``) under
     the same proof scope as the operand proof, so the search surface, the
@@ -1552,12 +2847,22 @@ def host_function_exact_aux_tma_provable(
 
 @contextlib.contextmanager
 def _host_function_tma_proof_scope(
-    env: CompileEnvironment, host_function: HostFunction
+    env: CompileEnvironment,
+    host_function: HostFunction,
+    *,
+    keep_recorded: bool = False,
 ) -> Iterator[None]:
     """The bind-time TMA proofs' scope: ``env`` and ``host_function`` current,
     the active runtime argument values classified into a temporary alignment
     snapshot that is restored afterwards (see
-    ``host_function_matmul_operands_tma_provable``)."""
+    ``host_function_matmul_operands_tma_provable``).
+
+    ``keep_recorded`` is for a proof that code generation runs again: the
+    facts the runtime has recorded for the bind stay as they are, and only a
+    bind without recorded facts takes the snapshot.  A render reads the
+    bind's tensors through weak references, so its active values are those
+    still alive, and a snapshot of them would lose the facts of a tensor
+    that died after the bind."""
     from ..compile_environment import CompileEnvironment
 
     saved = env.bound_runtime_input_specialization_results
@@ -1567,7 +2872,7 @@ def _host_function_tma_proof_scope(
         else:
             stack.enter_context(env)
         try:
-            if env.runtime_arg_values_by_name:
+            if env.runtime_arg_values_by_name and not (keep_recorded and saved):
                 env.snapshot_runtime_input_specialization_results(
                     env.runtime_arg_values_by_name
                 )
@@ -2178,6 +3483,7 @@ def _rank3_rhs_packed_offsets_lhs_info(
             row_index=lhs_scaffold.row_index,
             valid_m=lhs_scaffold.valid_m,
             dependency_nodes=dependency_nodes,
+            layout_loads=(start_load, end_load),
         ),
         _Rank3RhsPackedSplitInfo(
             layout_tensor=offsets,
@@ -2268,6 +3574,7 @@ def _rank3_rhs_packed_split_lhs_info(
     if len(prefix_terms) != group_count - 1:
         return None
     scaffold_nodes: list[Node] = [packed_group.group_index, group_m_load]
+    layout_loads = [group_m_load]
     prefix_indices: set[int] = set()
     for term in prefix_terms:
         if (
@@ -2302,6 +3609,7 @@ def _rank3_rhs_packed_split_lhs_info(
         if prefix_loaded is None:
             return None
         _tensor, prefix_load = prefix_loaded
+        layout_loads.append(prefix_load)
         scaffold_nodes.extend((prefix_load, condition))
         zero = term.args[2]
         if isinstance(zero, Node):
@@ -2332,6 +3640,7 @@ def _rank3_rhs_packed_split_lhs_info(
             row_index=lhs_scaffold.row_index,
             valid_m=lhs_scaffold.valid_m,
             dependency_nodes=dependency_nodes,
+            layout_loads=tuple(layout_loads),
         ),
         _Rank3RhsPackedSplitInfo(
             layout_tensor=split_sizes,
@@ -2373,6 +3682,8 @@ def _rank3_rhs_segment_lhs_info(
     lhs_info: _MmaOperandInfo,
     rhs_info: _MmaOperandInfo,
     *,
+    device_ir: DeviceIR,
+    mma: Node,
     segment_block_id: int,
     m_block_id: int,
     k_block_id: int,
@@ -2389,6 +3700,37 @@ def _rank3_rhs_segment_lhs_info(
     ) or canonical_block_id(segment_group.segment_block_id) in (
         canonical_block_id(m_block_id),
         canonical_block_id(k_block_id),
+    ):
+        return None
+    rhs_n_block_id = rhs_info.rhs_n_block_id
+    if (
+        lhs_info.source_fake.ndim != 2
+        or rhs_n_block_id is None
+        # The worklist runs every record of the metadata, every row a record
+        # names, over all the weights' columns and the whole reduction
+        # extent.  The launch holds a record inside the activations' rows
+        # (``validate_tcgen05_grouped_worklist_rows``), so a root M range
+        # that reaches them covers every row of a record.  The idiom's
+        # earlier spelling, one tile of the M block's largest size, keeps
+        # its worklist (``_grouped_root_runs_one_named_tile``).
+        or not _grouped_root_extent_is(
+            env, device_ir, segment_block_id, segment_group.metadata_tensor.shape[0]
+        )
+        or not (
+            _grouped_root_extent_covers(
+                env, device_ir, m_block_id, lhs_info.source_fake.shape[0]
+            )
+            or _grouped_root_runs_one_named_tile(env, device_ir, m_block_id)
+        )
+        or not _grouped_root_extent_is(
+            env, device_ir, rhs_n_block_id, rhs_info.matrix_cols
+        )
+        # Dynamic operands carry distinct K symbols, and a kernel names its
+        # reduction by either: that the two agree is the host's guard, as
+        # for the search gate.
+        or not _grouped_reduction_extent_is(
+            cg, mma, lhs_info.source_fake.shape[1], rhs_info.matrix_rows
+        )
     ):
         return None
     lhs_scaffold = _rank3_rhs_lhs_scaffold(
@@ -2433,6 +3775,7 @@ def _rank3_rhs_segment_lhs_info(
                 )
             )
         ),
+        layout_loads=(segment_start_load, actual_m_load),
     )
 
 
@@ -2652,6 +3995,46 @@ def _trace_rank3_grouped_rhs_nt_operand(
                 return None
     rhs_n_block_id = _rank3_rhs_exact_index_block_id(indices[1], reduction=False)
     rhs_k_block_id = _rank3_rhs_exact_index_block_id(indices[2], reduction=None)
+    rhs_row_view = None
+    stored_rows = source_fake.shape[1]
+    row_stride = source_fake.stride(1)
+    # A view is taken only in a kernel with static shapes.  Without them a
+    # row count may be a symbol of the kernel (taking its number here would
+    # bake it into a kernel that is bound for every size of the weight), and
+    # a graph that marks every size static may keep a stride symbolic behind
+    # the number its placeholder has (an Inductor lowering): the worklist's
+    # descriptors are not built for such an operand, so the kernel keeps the
+    # generic lowering and the default config it has without the view.
+    # Every digit of a view is a dimension of the descriptor, whose stride
+    # is a whole number of stored rows: the rows are a multiple of 16 bytes
+    # apart, as a TensorMap's strides are.  And the worklist that reads the
+    # view is planned only over contiguous K-major [G, N, K] weights
+    # (``plan_tcgen05_pipeline``'s ``contiguous_b_grouped``): weights whose
+    # rows are the contiguous axis, or whose rows are padded, keep the
+    # generic lowering.  (The sizes are numbers before the plan's predicate
+    # reads them: it would take the number of a symbol.)
+    if (
+        rhs_n_block_id is None
+        and packed_group_info is not None
+        and CompileEnvironment.current().settings.static_shapes
+        and all(
+            type(extent) is int
+            for extent in (*source_fake.shape, *source_fake.stride())
+        )
+        and row_stride * source_fake.element_size() % 16 == 0
+        and _is_contiguous_grouped_rhs_source_fake(source_fake, k_major=True)
+    ):
+        # Rows the program computed from the tile's own index: a permuted
+        # view of the stored rows, which the descriptor of the operand reads.
+        # Only the device-offset worklist (the packed group index) builds its
+        # descriptors that way; every other form keeps the generic lowering
+        # such an index always had.
+        rhs_row_view = operand_row_view(
+            _trace_to_outer_graph_arg(cg, indices[1]),
+            stored_rows=stored_rows,
+        )
+        if rhs_row_view is not None:
+            rhs_n_block_id = rhs_row_view.block_id
     if rhs_n_block_id is None or rhs_k_block_id is None:
         return None
     grouped_k_mask = None
@@ -2698,6 +4081,7 @@ def _trace_rank3_grouped_rhs_nt_operand(
         rhs_safe_group=safe_group_info,
         rhs_n_block_id=rhs_n_block_id,
         rhs_k_block_id=rhs_k_block_id,
+        rhs_row_view=rhs_row_view,
         rhs_rank3_grouped_nt=True,
         rhs_segment_group=segment_group_info,
         rhs_packed_group=packed_group_info,
@@ -3154,19 +4538,61 @@ def _owned_scalar_statement_pass_rewrite_plan(
 
 
 def _grouped_scaffold_value_escapes(
-    cg: GenerateAST, node: Node, matmul_node: Node
+    cg: GenerateAST,
+    node: Node,
+    matmul_node: Node,
+    config: Config | None = None,
+    program_stores: Collection[Node] = (),
 ) -> bool:
-    """Whether ``node`` reaches a statement the grouped matmul does not take over.
+    """Whether ``node`` reaches a statement the grouped matmul does not take
+    over (:func:`_grouped_scaffold_escapes`)."""
+    escapes = _grouped_scaffold_escapes(cg, node, matmul_node, config, program_stores)
+    return next(escapes, None) is not None
+
+
+def _grouped_scaffold_escapes(
+    cg: GenerateAST,
+    node: Node,
+    matmul_node: Node,
+    config: Config | None = None,
+    program_stores: Collection[Node] = (),
+    *,
+    element_values_only: bool = False,
+) -> Iterator[Node]:
+    """The statements that ``node`` reaches and the grouped matmul does not
+    take over, each as the walk comes to it.
 
     The grouped worklist schedule reads the worklist from its own tables and
     rewrites the scalar scaffolding the kernel computed from it to constants.
     That is only sound while the scaffolding feeds nothing but the matmul (its
     operand loads and their masks) and the store of its result (addressing
-    and mask): a side statement of ``store_m`` would read the constant.
+    and mask): a side statement of ``store_m`` would read the constant, a
+    loop the value bounds or steps, or a ``while`` whose condition reads it,
+    would run by the constant, and a device print or an atomic update would
+    act on it.
+
+    The plan asks the same of each value beside the product that has an
+    element for every row or column of the root's row or column tile, and of
+    each load that is no scalar (``_per_element_statement_beside_the_product``):
+    a statement that such a value feeds is one of every row or column, for
+    which a collective matmul's body has no lane loop.  It asks under a
+    ``config``: a branch that its block sizes decide is compiled on one side
+    (:func:`_branch_side`), and the value is followed into that side alone.
+    Without one a branch that takes the value is an escape, whatever decides
+    it.  A worklist's schedule asks the same values, under its config, for
+    the effectful calls among those statements
+    (``_per_element_call_effects``).
+
+    ``program_stores`` are the stores of the worklist's program, which its
+    epilogue renders from those tables. When tracking tile elements for a
+    side call, a query of shape or stride only reads metadata.
     """
     from ...language import _tracing_ops
-    from ...language.atomic_ops import ATOMIC_OPS
+    from ...language.memory_ops import prefetch
     from ...language.memory_ops import store
+    from ..device_ir import control_flow_child_graph_ids
+    from ..fx_side_effects import is_impure_node
+    from ..node_masking import METADATA_TARGETS
     from .cute_fx_walk import build_inner_outputs_index_from_graphs
     from .cute_fx_walk import reach_matmul_anchors
 
@@ -3177,10 +4603,84 @@ def _grouped_scaffold_value_escapes(
     while stack:
         current = stack.pop()
         for user in current.users:
-            if user is matmul_node or user in seen:
+            if (
+                user is matmul_node
+                or element_values_only
+                and user.target in METADATA_TARGETS
+            ):
+                continue
+            # A loop is read for every value that reaches it, not once: its
+            # bounds and the operands it hands to its graphs are read for
+            # the value being followed.
+            if user.op == "call_function" and _tracing_ops.is_for_loop_target(
+                user.target
+            ):
+                graph_id, begin, end, loop_args, *steps = user.args
+                assert isinstance(graph_id, int) and isinstance(loop_args, list)
+                # A value among the loop's begin, end or step values decides
+                # how often its body runs: by the schedule's constant, a loop
+                # beside the product would run another number of times. Each
+                # is read as a list or a tuple, as ``device_loop_bounds``
+                # reads the first two; a stepped loop has its steps as one
+                # more operand. An end the source writes as ``None``
+                # (``hl.grid((2, 1), None)``) is traced as it is written and
+                # holds no value.
+                for bounds in (begin, end, *steps):
+                    if bounds is None:
+                        continue
+                    assert isinstance(bounds, (list, tuple))
+                    if any(bound is current for bound in bounds):
+                        yield user
+                        break
+                placeholders = list(graphs[graph_id].graph.find_nodes(op="placeholder"))
+                stack.extend(
+                    placeholder
+                    for arg, placeholder in zip(loop_args, placeholders, strict=False)
+                    if arg is current
+                )
+                continue
+            if user.op == "call_function" and user.target is _tracing_ops._while_loop:
+                # A ``while`` runs by what its condition reads. The condition
+                # and the body are graphs of their own over the call's
+                # operands: follow the value into both, where a value the
+                # condition reads, or the body carries on, leaves its graph.
+                loop_args = user.args[2]
+                assert isinstance(loop_args, list)
+                for child_id in control_flow_child_graph_ids(user):
+                    placeholders = graphs[child_id].graph.find_nodes(op="placeholder")
+                    stack.extend(
+                        placeholder
+                        for arg, placeholder in zip(
+                            loop_args, placeholders, strict=False
+                        )
+                        if arg is current
+                    )
+                continue
+            if (
+                config is not None
+                and user.op == "call_function"
+                and user.target is _tracing_ops._if
+                and (side := _branch_side(user.args[0], config)) is not None
+            ):
+                graph_id, branch_args = (
+                    (user.args[1], user.args[3])
+                    if side
+                    else (user.args[2], user.args[4])
+                )
+                assert isinstance(graph_id, int) and isinstance(branch_args, list)
+                placeholders = graphs[graph_id].graph.find_nodes(op="placeholder")
+                stack.extend(
+                    placeholder
+                    for arg, placeholder in zip(branch_args, placeholders, strict=False)
+                    if arg is current
+                )
+                continue
+            if user in seen:
                 continue
             seen.add(user)
-            if user.target is store or user.target in ATOMIC_OPS:
+            if user.target is store:
+                if user in program_stores:
+                    continue
                 value = user.args[2]
                 if not (
                     isinstance(value, Node)
@@ -3190,19 +4690,7 @@ def _grouped_scaffold_value_escapes(
                         inner_outputs_by_graph_id=inner_outputs,
                     )
                 ):
-                    return True
-                continue
-            if user.op == "call_function" and _tracing_ops.is_for_loop_target(
-                user.target
-            ):
-                graph_id, _begin, _end, loop_args = user.args[:4]
-                assert isinstance(graph_id, int) and isinstance(loop_args, list)
-                placeholders = list(graphs[graph_id].graph.find_nodes(op="placeholder"))
-                stack.extend(
-                    placeholder
-                    for arg, placeholder in zip(loop_args, placeholders, strict=False)
-                    if arg is current
-                )
+                    yield user
                 continue
             if (
                 user.op != "call_function"
@@ -3212,9 +4700,22 @@ def _grouped_scaffold_value_escapes(
                     and user.target._schema.is_mutable
                 )
             ):
-                return True
+                yield user
+                continue
+            # Any other call kept for its effect (a device print, a remote
+            # copy, an atomic update) would act on the constant. An atomic
+            # is one of them whatever operand the value reaches it by: it is
+            # never the product's store, which the grouped proof finds among
+            # plain stores (``_trace_mma_to_stores``). Two calls kept for
+            # their effect act on nothing and are followed like a pure call:
+            # a phi merges the values of two paths, and a prefetch is a hint.
+            if user.target not in (
+                _tracing_ops._phi,
+                prefetch,
+            ) and is_impure_node(user, impure_random=False):
+                yield user
+                continue
             stack.append(user)
-    return False
 
 
 def _apply_owned_scalar_statement_pass_rewrite(
@@ -3234,6 +4735,7 @@ def _owned_scalar_statement_expr_rewrite_plan(
     replacements: dict[Node, str],
     *,
     cast_then_expr_nodes: tuple[Node, ...] = (),
+    cast_type: Literal["Int32", "Int64"] = "Int32",
 ) -> tuple[tuple[list[ast.AST], int, ast.Assign, ast.expr | None], ...] | None:
     import operator
 
@@ -3278,12 +4780,15 @@ def _owned_scalar_statement_expr_rewrite_plan(
         result_name = _assignment_target_name(result_stmt)
         cast_call = cast_stmt.value
         codegen_result = node.meta.get("codegen")
-        is_int32_cast = (
+        # The one cast taken: of a layout's value to the type of the row
+        # indices, which the caller names (``cutlass.Int32``; for an int32
+        # device layout under int64 row indices ``cutlass.Int64``).
+        is_layout_cast = (
             isinstance(cast_call, ast.Call)
             and len(cast_call.args) == 1
             and not cast_call.keywords
             and isinstance(cast_call.func, ast.Attribute)
-            and cast_call.func.attr == "Int32"
+            and cast_call.func.attr == cast_type
             and isinstance(cast_call.func.value, ast.Name)
             and cast_call.func.value.id == "cutlass"
         )
@@ -3297,7 +4802,7 @@ def _owned_scalar_statement_expr_rewrite_plan(
             cast_name is None
             or result_name is None
             or cast_name == result_name
-            or not (is_int32_cast or is_clamp_zero)
+            or not (is_layout_cast or is_clamp_zero)
             or name_access_count(cast_body, cast_name, ast.Store) != 1
             or name_access_count(cast_body, cast_name, ast.Load) != 1
             or name_access_count([result_stmt], cast_name, ast.Load) != 1
@@ -3485,8 +4990,8 @@ def _has_mma_operands(
     lhs_fake = lhs_info.logical_fake
     rhs_fake = rhs_info.logical_fake
     return (
-        lhs_fake.dtype in _MMA_SUPPORTED_DTYPES
-        and rhs_fake.dtype in _MMA_SUPPORTED_DTYPES
+        lhs_fake.dtype in _MMA_OPERAND_DTYPES
+        and rhs_fake.dtype in _MMA_OPERAND_DTYPES
         and lhs_fake.dtype == rhs_fake.dtype
         and lhs_fake.ndim == 2
         and rhs_fake.ndim == 2
@@ -3497,6 +5002,13 @@ def _has_mma_operands(
 class _MmaOperandAnalysis:
     lhs: _MmaOperandInfo
     rhs: _MmaOperandInfo
+    # The MMA computes the program's product transposed, C^T = B^T A^T
+    # (``swapped_view``, ``CuteTcgen05Config.swap_ab``): ``lhs`` is the
+    # program's B read transposed (``w[tile_n, tile_k]``: the weights' rows
+    # on the MMA's M side), ``rhs`` its A read transposed (the tokens on the
+    # MMA's N side), and the MMA's output tile is the program's transposed
+    # (``grid_block_ids``).
+    swapped: bool = False
 
     @property
     def lhs_tma_major_supported(self) -> bool:
@@ -3571,10 +5083,60 @@ class _MmaOperandAnalysis:
             return matrix_block_ids
         return (self.leading_passthrough_block_id, *matrix_block_ids)
 
+    @property
+    def grid_block_ids(self) -> tuple[int, ...]:
+        """The program's output block ids (its root grid's order): the MMA's
+        output ids, transposed back for a swapped product."""
+        ids = self.output_block_ids
+        if not self.swapped:
+            return ids
+        return (*ids[:-2], ids[-1], ids[-2])
+
+    def swapped_view(self) -> _MmaOperandAnalysis:
+        """The same product computed transposed: C^T = B^T A^T."""
+        return _MmaOperandAnalysis(
+            lhs=_transposed_operand(self.rhs),
+            rhs=_transposed_operand(self.lhs),
+            swapped=not self.swapped,
+        )
+
+
+def _transposed_operand(info: _MmaOperandInfo) -> _MmaOperandInfo:
+    """A rank-2 MMA operand read transposed: its logical axes swapped."""
+    order = (1, 0) if info.source_to_logical_order is None else None
+    return replace(
+        info,
+        logical_fake=(
+            info.source_fake if order is None else info.source_fake.permute(order)
+        ),
+        block_ids=tuple(reversed(info.block_ids)),
+        source_to_logical_order=order,
+    )
+
 
 @dataclass(frozen=True)
 class _MmaSearchGraphView:
+    """What the analysis reads of a ``GenerateAST`` while the search surface
+    is registered: the graphs, and whether a loop of the kernel does not
+    begin at 0 in unit steps (the device IR is not the host function's yet)."""
+
     codegen_graphs: list[GraphInfo]
+    shifted_loops: bool
+
+    @staticmethod
+    def of(device_ir: DeviceIR) -> _MmaSearchGraphView:
+        return _MmaSearchGraphView(
+            device_ir.graphs, bool(device_ir.noncanonical_task_origin_block_ids)
+        )
+
+
+def _kernel_has_shifted_loops(cg: GenerateAST) -> bool:
+    """Whether a loop of the kernel does not begin at 0 in unit steps
+    (``DeviceIR.noncanonical_task_origin_block_ids``), for the search's graph
+    view and for codegen."""
+    if isinstance(cg, _MmaSearchGraphView):
+        return cg.shifted_loops
+    return bool(HostFunction.current().device_ir.noncanonical_task_origin_block_ids)
 
 
 @dataclass(frozen=True)
@@ -3582,6 +5144,26 @@ class _MmaOutputStoreAnalysis:
     explicit_epi_tile_compatible: bool
     output_column_major: bool
     requires_fragment_epilogue: bool = False
+    # A batched contraction that names a batch off its tile's begin, in an
+    # operand's load or in a store of its value
+    # (``_analyze_mma_output_stores``).  The lowerings that address the batch
+    # of a batched contraction at its tile refuse such a kernel:
+    # ``plan_tcgen05_pipeline`` and ``detect_warp_mma_gemm``.
+    batch_off_its_begin: bool = False
+    # The fragment epilogue applies a row mask to its store, which only the
+    # register-direct store can predicate.
+    fragment_epilogue_masked: bool = False
+    # The planner declines the fragment epilogue's program, and the kernel
+    # stays the candidate it was before the planner's later forms
+    # (``fragment_epilogue._extract_region_before_the_forms``): each config
+    # that asks for the plan is refused for this reason.
+    fragment_epilogue_unplanned: Tcgen05EpilogueDecline | None = None
+    # The planner took the fragment epilogue's program before its later
+    # forms (``fragment_epilogue._planned_before_the_forms``).
+    fragment_epilogue_planned_before: bool = False
+    # A grouped worklist stores a program of its accumulator
+    # (``worklist_program``), planned per configuration at codegen.
+    worklist_program: bool = False
 
 
 def _mma_tiles_are_static_full(
@@ -3747,9 +5329,33 @@ def ensure_tcgen05_fragment_epilogue_plan(
         node, bm=bm, bn=bn, bk=bk
     ):
         return False
+    output_store = candidate.output_store_analysis
+    unplanned = (
+        None if output_store is None else output_store.fragment_epilogue_unplanned
+    )
+    if unplanned is not None:
+        # The planner declined the program at bind, and the kernel stayed the
+        # candidate it was (``_analyze_mma_output_stores``): the config is
+        # refused for the decline's reason.
+        cute_state.reject_tcgen05_fragment_epilogue_plan(
+            node, bm=bm, bn=bn, bk=bk, decline=unplanned
+        )
+        return False
 
-    def reject() -> bool:
-        cute_state.reject_tcgen05_fragment_epilogue_plan(node, bm=bm, bn=bn, bk=bk)
+    def reject(code: str | None = None, message: str = "", where: Node = node) -> bool:
+        # A refusal names the node it is about: the contraction, or the store
+        # of the plan once there is one.
+        cute_state.reject_tcgen05_fragment_epilogue_plan(
+            node,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            decline=(
+                None
+                if code is None
+                else _UnsupportedFragment(code, message, where).decline()
+            ),
+        )
         return False
 
     analysis = candidate.operands
@@ -3761,7 +5367,9 @@ def ensure_tcgen05_fragment_epilogue_plan(
         is not None
     ]
     if anchors != [node]:
-        return reject()
+        return reject(
+            "E-REGION", f"the kernel has {len(anchors)} contractions, not one"
+        )
     if not (
         _tcgen05_fragment_epilogue_operands_supported(analysis)
         and _tcgen05_fragment_source_layout_supported(
@@ -3770,11 +5378,19 @@ def ensure_tcgen05_fragment_epilogue_plan(
             input_dtype=analysis.lhs.source_fake.dtype,
         )
         and _mma_tiles_are_static_full(analysis, bm=bm, bn=bn, bk=bk)
-        and cluster_m_knob(config) == 1
-        and cluster_n_knob(config) == 1
-        and config.get(
-            TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL
+    ):
+        return reject(
+            "C-RESIDENCY",
+            f"no thread-local ownership layout for {bm}x{bn}x{bk} tiles of this "
+            "contraction (whole 128x64 or 128x128 tiles of a batched FP16/BF16 "
+            "product)",
         )
+    if not (cluster_m_knob(config) == 1 and cluster_n_knob(config) == 1):
+        return reject(
+            "C-RESIDENCY", "the thread-local epilogue runs on one-CTA tiles only"
+        )
+    if not (
+        config.get(TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL)
         == TCGEN05_EPILOGUE_LAYOUT_NORMAL
         and config.get(
             TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY,
@@ -3783,7 +5399,12 @@ def ensure_tcgen05_fragment_epilogue_plan(
         == Tcgen05LayoutStrategy.DEFAULT.value
         and warp_spec_from_config(config).store_warps == 0
     ):
-        return reject()
+        return reject(
+            "C-SINK",
+            "the thread-local epilogue needs the default epilogue layout and "
+            "layout strategy and no dedicated store warp",
+        )
+    declines: list[Tcgen05EpilogueDecline] = []
     plan = analyze_tcgen05_fragment_epilogue_plan(
         fn.codegen.codegen_graphs,
         node,
@@ -3794,13 +5415,51 @@ def ensure_tcgen05_fragment_epilogue_plan(
         bk=bk,
         input_dtype=analysis.lhs.source_fake.dtype,
         source_global_shape=_tcgen05_fragment_epilogue_source_global_shape(analysis),
+        declines=declines,
     )
     if plan is None:
-        return reject()
-    if not _tcgen05_fragment_epilogue_plan_output_supported(plan) or any(
-        "codegen" in owned.meta for owned in plan.owned_nodes
+        cute_state.reject_tcgen05_fragment_epilogue_plan(
+            node, bm=bm, bn=bn, bk=bk, decline=declines[0] if declines else None
+        )
+        return False
+    if plan.new_in_no_form:
+        # A program in the later source forms is asked this at bind
+        # (``_ordinary_epilogue_decline``), where a decline leaves its kernel
+        # the lowering it had.  This is the new program that names none of
+        # them: its kernel was a candidate all along, refused under every
+        # config, so its bind stays and each config answers.
+        decline = _new_program_decline(
+            fn.codegen.codegen_graphs,
+            shifted_loops=bool(
+                HostFunction.current().device_ir.noncanonical_task_origin_block_ids
+            ),
+            stores=(plan.store_node,),
+        )
+        if decline is not None:
+            cute_state.reject_tcgen05_fragment_epilogue_plan(
+                node, bm=bm, bn=bn, bk=bk, decline=decline
+            )
+            return False
+    if not _tcgen05_fragment_epilogue_plan_output_supported(plan):
+        return reject("E-STORE", "the destination is not row-major", plan.store_node)
+    if plan.mask_node is not None and (
+        config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+        != TCGEN05_C_STORE_MODE_DIRECT
     ):
-        return reject()
+        # The TMA store writes whole tiles; only the register-direct store
+        # predicates the rows a lane writes.
+        return reject(
+            "C-SINK",
+            "a row-masked store needs the register-direct store "
+            f"({TCGEN05_C_STORE_MODE_CONFIG_KEY}={TCGEN05_C_STORE_MODE_DIRECT!r})",
+            plan.store_node,
+        )
+    if any("codegen" in owned.meta for owned in plan.owned_nodes):
+        return reject(
+            "E-REGION",
+            "a program value was generated before the plan was committed",
+            plan.store_node,
+        )
     cute_state.register_tcgen05_fragment_epilogue_plan(plan)
     return True
 
@@ -3942,12 +5601,161 @@ def _unwrap_integer_operand_cast(node: Node) -> tuple[Node, torch.dtype] | None:
     return source, dtype
 
 
+# The answer of a lowering that addresses the batch at its tile to a batched
+# contraction that names a batch off its tile's begin
+# (``_MmaOutputStoreAnalysis.batch_off_its_begin``).
+_BATCH_OFF_ITS_BEGIN_REFUSAL = (
+    "a batched contraction that loads or stores a batch at a scalar of its "
+    "batch tile other than the tile's begin, such as a[batch.end]: the "
+    "tensor-core lowerings address the batch at the tile's begin"
+)
+
+
+def _is_tile_scalar_off_its_begin(subscript: object) -> bool:
+    """Whether ``subscript`` is a scalar of a tile other than its begin and
+    its id: the tile's end, its count or its extent.
+
+    ``subscript_tile_info`` takes every scalar of a tile for the tile, and
+    the MMA lowerings address the batch of a batched contraction at the
+    begin of its batch tile.  The id is ``begin // block_size``, which is
+    the begin in the tiles one batch wide that those lowerings take, and the
+    index of an ``hl.grid`` loop is its begin.
+
+    The scalar is read as ``CompileEnvironment.resolve_block_id`` reads it,
+    with the sizes that the bind specialized replaced by their values:
+    ``batch.end + size - 5`` is the tile's end where ``size`` is specialized
+    to 5."""
+    value = subscript.meta.get("val") if isinstance(subscript, Node) else subscript
+    if not isinstance(value, torch.SymInt):
+        return False
+    expr = _symint_expr(value)
+    if expr is None:
+        return False
+    expr = CompileEnvironment.current().specialize_expr(expr)
+    origin_info = HostFunction.current().expr_to_origin.get(expr)
+    if origin_info is None:
+        return False
+    origin = origin_info.origin
+    return isinstance(origin, GridOrigin) and type(origin) not in (
+        GridOrigin,
+        TileBeginOrigin,
+        TileIdOrigin,
+    )
+
+
+def _analyze_slot_slice_rhs_operand(
+    node: Node,
+    env: CompileEnvironment,
+) -> _MmaOperandInfo | None:
+    """Match a K-major 2-slot RHS slice ``w[..., 0|1, ..., tile_k].T`` over any
+    rank-3 (``[2, J, K]`` / ``[J, 2, K]``) or head-batched rank-4
+    (``[H, 2, J, K]`` / ``[H, J, 2, K]``) tensor with contiguous K, static
+    size-2 slot axis indexed by literal ``0`` or ``1``, and 16B-aligned non-K
+    strides."""
+    permute = _unwrap_mma_operand_permute(node)
+    if permute is None:
+        return None
+    load_value, source_to_logical_order = permute
+    if source_to_logical_order != (1, 0):
+        return None
+    info = _direct_load_tensor(load_value)
+    if info is None:
+        return None
+    load_node, _, source_fake = info
+    if not _is_unmasked_load(load_node):
+        return None
+    rank = source_fake.ndim
+    if (
+        rank not in (3, 4)
+        or source_fake.dtype not in (torch.bfloat16, torch.float16)
+        or source_fake.stride(rank - 1) != 1
+        or any(
+            (source_fake.stride(d) * source_fake.element_size()) % 16 != 0
+            for d in range(rank - 1)
+        )
+    ):
+        return None
+    value_fake = node.meta.get("val")
+    if not isinstance(value_fake, torch.Tensor) or value_fake.ndim != 2:
+        return None
+    subscript = load_node.args[1] if len(load_node.args) > 1 else None
+    if not isinstance(subscript, (list, tuple)) or len(subscript) != rank:
+        return None
+    k_axis = rank - 1
+    k_sub = subscript[k_axis]
+    # Locate the unique static size-2 slot axis indexed by literal 0 or 1.
+    cand_axes = (0, 1) if rank == 3 else (1, 2)
+    slot_axes = [
+        d
+        for d in cand_axes
+        if type(subscript[d]) is int
+        and subscript[d] in (0, 1)
+        and source_fake.shape[d] == 2
+    ]
+    if len(slot_axes) != 1:
+        return None
+    slot_axis = slot_axes[0]
+    slot = subscript[slot_axis]
+    assert isinstance(slot, int)
+    n_axis = cand_axes[1] if slot_axis == cand_axes[0] else cand_axes[0]
+    n_sub = subscript[n_axis]
+    nk_bids = exact_tile_block_ids(env, (n_sub, k_sub))
+    if nk_bids is None:
+        return None
+    n_bid, k_bid = nk_bids
+    if not (
+        _operand_dim_tiled_by_block(
+            env, n_bid, source_fake.size(n_axis), dtype=source_fake.dtype
+        )
+        and _operand_dim_tiled_by_block(
+            env, k_bid, source_fake.size(k_axis), dtype=source_fake.dtype
+        )
+    ):
+        return None
+    if rank == 4:
+        h_sub = subscript[0]
+        h_bid = _tile_begin_block_id(h_sub) if isinstance(h_sub, Node) else None
+        if h_bid is None:
+            return None
+        h_info = env.block_sizes[env.canonical_block_id(h_bid)]
+        if not (
+            isinstance(h_info.block_size_source, FixedBlockSizeSource)
+            and type(h_info.block_size_source.value) is int
+            and h_info.block_size_source.value == 1
+        ):
+            return None
+        if not _operand_dim_tiled_by_block(
+            env, h_bid, source_fake.size(0), dtype=source_fake.dtype
+        ):
+            return None
+        logical_fake = source_fake.select(slot_axis, slot).permute(0, 2, 1)
+        block_ids: tuple[int, ...] = (h_bid, k_bid, n_bid)
+    else:
+        logical_fake = source_fake.select(slot_axis, slot).permute(1, 0)
+        block_ids = (k_bid, n_bid)
+    return _MmaOperandInfo(
+        load=load_node,
+        terminal=node,
+        source_fake=source_fake,
+        logical_fake=logical_fake,
+        block_ids=block_ids,
+        source_to_logical_order=None,
+        slot_index=slot,
+        slot_axis=slot_axis,
+    )
+
+
 def _analyze_mma_operand(
     node: Node,
     env: CompileEnvironment,
     *,
     allow_integer_casts: bool = False,
+    allow_slot_slice_rhs: bool = False,
 ) -> _MmaOperandInfo | None:
+    if allow_slot_slice_rhs:
+        slot_op = _analyze_slot_slice_rhs_operand(node, env)
+        if slot_op is not None:
+            return slot_op
     permute = _unwrap_mma_operand_permute(node)
     if permute is None:
         return None
@@ -3968,7 +5776,7 @@ def _analyze_mma_operand(
     value_fake = node.meta.get("val")
     if not isinstance(value_fake, torch.Tensor):
         return None
-    if cast_dtype is None and source_fake.dtype not in _MMA_SUPPORTED_DTYPES:
+    if cast_dtype is None and source_fake.dtype not in _MMA_OPERAND_DTYPES:
         return None
     subscript = load_node.args[1] if len(load_node.args) > 1 else None
     if not isinstance(subscript, (list, tuple)) or len(subscript) != source_fake.ndim:
@@ -3981,12 +5789,40 @@ def _analyze_mma_operand(
             env, block_id, source_fake.size(dim), dtype=source_fake.dtype
         ):
             return None
-    if source_to_logical_order is not None:
-        block_ids = tuple(block_ids[dim] for dim in source_to_logical_order)
     if source_fake.ndim not in (2, 3):
         return None
-    if source_to_logical_order is not None and source_fake.ndim == 3:
-        return None
+    from ...language import tile_ops
+
+    if source_to_logical_order is not None:
+        if source_fake.ndim == 3:
+            # Slice-tiled 3-D operand with an in-kernel 2-D transpose
+            # (e.g. ``w3[tile_h.begin, tile_d, tile_k].T``): require dim 0 to
+            # be the sole scalar ``tile_begin`` slice so lifting the 2-D
+            # transpose permutes only the trailing matrix axes.
+            if (
+                value_fake.ndim != 2
+                or len(source_to_logical_order) != 2
+                or not isinstance(load_value.meta.get("val"), torch.Tensor)
+                or load_value.meta["val"].ndim != 2
+                or not (
+                    isinstance(subscript[0], Node)
+                    and subscript[0].op == "call_function"
+                    and subscript[0].target is tile_ops.tile_begin
+                )
+                or any(
+                    isinstance(idx, Node)
+                    and idx.op == "call_function"
+                    and idx.target is tile_ops.tile_begin
+                    for idx in subscript[1:]
+                )
+            ):
+                return None
+            source_to_logical_order = (
+                0,
+                1 + source_to_logical_order[0],
+                1 + source_to_logical_order[1],
+            )
+        block_ids = tuple(block_ids[dim] for dim in source_to_logical_order)
     if value_fake.ndim not in (2, source_fake.ndim):
         return None
     return _MmaOperandInfo(
@@ -4010,9 +5846,15 @@ def _analyze_mma_operands(
     env: CompileEnvironment,
     *,
     allow_integer_casts: bool = False,
+    allow_slot_slice_rhs: bool = False,
 ) -> _MmaOperandAnalysis | None:
     lhs = _analyze_mma_operand(lhs_node, env, allow_integer_casts=allow_integer_casts)
-    rhs = _analyze_mma_operand(rhs_node, env, allow_integer_casts=allow_integer_casts)
+    rhs = _analyze_mma_operand(
+        rhs_node,
+        env,
+        allow_integer_casts=allow_integer_casts,
+        allow_slot_slice_rhs=allow_slot_slice_rhs,
+    )
     if lhs is None or rhs is None:
         return None
     if lhs.mma_dtype != rhs.mma_dtype:
@@ -4049,10 +5891,395 @@ def _analyze_mma_operands(
             # with block_n=8``), which the search's 16-deep default does not
             # have: N=8 and N=24 raised at the default config. 16 columns
             # tile N at 16.
-            or (rhs.matrix_major == "col" and rhs_cols % 16 != 0 and rhs_cols < 32)
+            or (
+                rhs.matrix_major == "col"
+                and rhs_cols % 16 != 0
+                and rhs_cols < 32
+                # (a 16-bit single column, which the search may run as one
+                # zero-filled 32-column tile: ``search_plan``'s
+                # ``batched_unit_n``; where it does not, the planner keeps
+                # the SIMT lowering, as for a rank-2 single column)
+                and not (
+                    rhs_cols == 1
+                    and lhs.mma_dtype in (torch.float16, torch.bfloat16)
+                    and env.settings.cute_flat_edge_tma
+                )
+            )
         ):
             return None
     return _MmaOperandAnalysis(lhs=lhs, rhs=rhs)
+
+
+def _grouped_root_starts_at_zero(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    root_block_ids: Collection[int | None],
+) -> bool:
+    """Whether the root loop over ``root_block_ids`` starts at the literal 0
+    in unit steps.
+
+    The grouped schedules behind the search gate and
+    ``_analyze_rank3_rhs_grouped_mma`` replace the root's traversal with
+    their own, which numbers the groups, each group's rows and the columns
+    from zero and never adds the root's begin.  On a root that starts
+    elsewhere they would run work the source leaves out:
+    ``hl.tile([0, 1, 0], [groups, rows + 1, n])`` never reaches row 0 of a
+    group.  Such a kernel keeps the traversal its source spells.  (The flat
+    grouped template is not behind this proof: ``prove_flat_grouped_rna``
+    takes a root only over the weights' whole group extent.)
+
+    The origin read is the root loop's own (``TaskAxis.canonical_origin``).
+    ``DeviceIR.noncanonical_task_origin_block_ids`` also names the loops
+    inside the root, and such a loop may run over a root axis's registered
+    block: a begin of its own says nothing about where the root starts.
+    """
+    canonical = env.canonical_block_id
+    wanted = {
+        canonical(block_id) for block_id in root_block_ids if block_id is not None
+    }
+    return all(
+        axis.canonical_origin
+        for family in device_ir.task_families
+        # Registered sizes may alias the ids of a root's axes.
+        if wanted & {canonical(axis.block_id) for axis in family.axes}
+        for axis in family.axes
+    )
+
+
+def _grouped_root_end(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> int | torch.SymInt | None:
+    """The end the kernel's one root loop spells for its axis over
+    ``block_id``.
+
+    The root starts at zero (``_grouped_root_starts_at_zero``), so its extent
+    on an axis is the end its ``hl.tile`` call spells.
+    ``BlockSizeInfo.size`` is not the loop's own: every loop over a block
+    registered with ``hl.register_block_size`` shares it, and it holds
+    nothing once a second loop runs the block over another extent.
+
+    An end that the source spells by an integer of a module is a symbol:
+    the checks read it as it is and as that integer (``_end_readings``).
+    """
+    if len(device_ir.root_nodes) != 1 or len(device_ir.grid_block_ids) != 1:
+        return None
+    call = device_ir.root_nodes[0].iter
+    if (
+        not isinstance(call, ast.Call)
+        or not call.args
+        or any(isinstance(arg, ast.Starred) for arg in call.args)
+    ):
+        return None
+    # ``hl.tile(end)`` or ``hl.tile(begin, end)``, as the device IR reads
+    # the begin.
+    only_end = len(call.args) == 1 or (
+        isinstance(call.args[1], ast.Constant) and call.args[1].value is None
+    )
+    end_info = cast("ExtendedAST", call.args[0 if only_end else 1])._type_info
+    if end_info is None:
+        return None
+    ends = end_info.proxy()
+    if not isinstance(ends, list | tuple):
+        ends = [ends]
+    root_block_ids = device_ir.grid_block_ids[0]
+    if len(ends) != len(root_block_ids):
+        return None
+    canonical = env.canonical_block_id
+    own = [
+        end
+        for axis, end in zip(root_block_ids, ends, strict=True)
+        if canonical(axis) == canonical(block_id)
+    ]
+    if len(own) != 1 or not isinstance(own[0], int | torch.SymInt):
+        return None
+    return own[0]
+
+
+def _end_readings(
+    env: CompileEnvironment, end: int | torch.SymInt
+) -> tuple[int | torch.SymInt, ...]:
+    """What a check may compare for a loop's ``end``: the end as the trace
+    has it, and behind it, where the source spells it by an integer of a
+    module, that integer.
+
+    The trace has such a global as a symbol of its own, and the
+    environment keeps the value that the trace took for it
+    (``CompileEnvironment.fragment_global_literals``), under the symbol: a
+    local name of the global reads the same, a global of another module
+    reads its own, and so does the copy of the symbol that a loop's node
+    carries.  The symbol comes first: an extent that the same
+    global sizes is equal to it as a symbol, and not as an integer."""
+    if isinstance(end, torch.SymInt):
+        symbol = end._sympy_()
+        constant = next(
+            (
+                value
+                for captured, value in env.fragment_global_literals.values()
+                if isinstance(captured, torch.SymInt) and captured._sympy_() == symbol
+            ),
+            None,
+        )
+        if type(constant) is int:
+            return end, constant
+    return (end,)
+
+
+def _grouped_root_extent_is(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    block_id: int,
+    expected: int | torch.SymInt,
+) -> bool:
+    """Whether the kernel's one root loop runs its axis over ``block_id`` to
+    exactly ``expected`` (``_grouped_root_end``).
+
+    A grouped schedule takes its extents from its operands and its metadata:
+    the root's work, row and column ranges have to be those extents, or the
+    schedule runs work the source leaves out (records behind the root's
+    last, columns behind its N range).
+    """
+    end = _grouped_root_end(env, device_ir, block_id)
+    return end is not None and any(
+        env.known_equal(reading, expected) for reading in _end_readings(env, end)
+    )
+
+
+def _rounds_up(end: sympy.Expr, extent: sympy.Expr) -> bool:
+    """Whether ``end`` spells ``extent`` rounded up to a multiple of a
+    positive constant: ``((extent + d) // c) * c`` with ``d >= c - 1``,
+    which is never less than an integer ``extent``."""
+    if not isinstance(end, sympy.Mul) or len(end.args) != 2:
+        return False
+    factor, quotient = end.args
+    if not isinstance(factor, sympy.Integer):
+        factor, quotient = quotient, factor
+    if (
+        not isinstance(factor, sympy.Integer)
+        or factor <= 0
+        or not isinstance(quotient, FloorDiv)
+        or quotient.args[1] != factor
+    ):
+        return False
+    slack = sympy.Add(quotient.args[0], sympy.Mul(-1, extent))
+    return isinstance(slack, sympy.Integer) and slack >= factor - 1
+
+
+def _grouped_root_extent_covers(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    block_id: int,
+    extent: int | torch.SymInt,
+) -> bool:
+    """Whether the kernel's one root loop runs its axis over ``block_id`` to
+    ``extent`` or behind it (``_grouped_root_end``): the extent itself, a
+    larger constant, or the extent rounded up to a tile
+    (``((rows + 255) // 256) * 256``), which dynamic shapes leave symbolic."""
+    end = _grouped_root_end(env, device_ir, block_id)
+    if end is None:
+        return False
+    extent_expr = _to_sympy(extent)
+    for reading in _end_readings(env, end):
+        end_expr = _to_sympy(reading)
+        if env.known_nonnegative(
+            sympy.Add(end_expr, sympy.Mul(-1, extent_expr))
+        ) or _rounds_up(end_expr, extent_expr):
+            return True
+    return False
+
+
+def _grouped_root_runs_one_named_tile(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> bool:
+    """Whether the kernel's one root loop runs its axis over ``block_id``
+    over one tile of the block's largest size (``_grouped_root_end``): the
+    upper bound its registration records, or its literal size.
+
+    ``hl.register_block_size`` records the size the kernel passes rounded up
+    to a power of two, the largest tile a config may give the block.  So
+    ``hl.register_block_size(256)`` and a 256-row range are one such tile,
+    and so are a registration of any size from 129 to 255 and a 256-row
+    range (192 records 256); a 192-row range on a block that registers 192
+    is not.
+
+    The segment-metadata idiom spelled its root's M range this way, as the
+    source tile a record is split by and not as a bound on a record's rows
+    (KNOWN_GAPS.md, cute-segment-worklist-runs-every-row-of-a-record).
+
+    The range may be spelled by an integer of the kernel's module
+    (``hl.tile([records, TILE_M, n], ...)`` beside
+    ``hl.register_block_size(TILE_M)``): the trace has such a global as a
+    symbol, and the range is the value that the trace took for it, which is
+    what the registration read (``_end_readings``).
+    """
+    end = _grouped_root_end(env, device_ir, block_id)
+    if end is not None:
+        end = _end_readings(env, end)[-1]
+    block_id = env.canonical_block_id(block_id)
+    specs = env.config_spec.block_sizes
+    if block_id in specs.valid_block_ids():
+        bounds = specs.block_id_lookup(block_id).registered_bounds
+        tile = None if bounds is None else bounds[1]
+    else:
+        source = env.block_sizes[block_id].block_size_source
+        tile = source.value if isinstance(source, FixedBlockSizeSource) else None
+    return isinstance(end, int) and isinstance(tile, int) and end == tile
+
+
+def _grouped_reduction_end(
+    cg: GenerateAST, body_node: Node
+) -> int | torch.SymInt | None:
+    """The end of the loop whose body holds ``body_node`` (a grouped
+    contraction or one of its operands), when that loop runs from zero in
+    unit steps, by the bounds of its own ``_for_loop`` node.  The loop's
+    block may be a registered one, as for ``_grouped_root_extent_is``."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+    from ..device_ir import device_loop_bounds
+
+    reduction = next(
+        (info for info in cg.codegen_graphs if info.graph is body_node.graph), None
+    )
+    if not isinstance(reduction, ForLoopGraphInfo) or len(reduction.block_ids) != 1:
+        return None
+    # The loop's own entry is the first: rolling appends bookkeeping copies
+    # of a graph, which enter the loop again (``control_flow_parent_ids``).
+    parent = next(
+        (
+            node
+            for info in cg.codegen_graphs
+            for node in info.graph.nodes
+            if reduction.graph_id in control_flow_child_graph_ids(node)
+        ),
+        None,
+    )
+    if parent is None or not _is_tracing_for_loop_node(parent):
+        return None
+    bounds = device_loop_bounds(
+        reduction, {reduction.graph_id: parent}, reduction.block_ids[0]
+    )
+    if bounds is None:
+        return None
+    begin, end = bounds
+    if not isinstance(begin, int) or begin != 0:
+        return None
+    return end if isinstance(end, int | torch.SymInt) else None
+
+
+def _grouped_reduction_extent_is(
+    cg: GenerateAST, body_node: Node, *expected: int | torch.SymInt
+) -> bool:
+    """Whether the loop whose body holds ``body_node`` runs from zero to
+    exactly one of ``expected`` (``_grouped_reduction_end``, in either of
+    its readings: ``_end_readings``)."""
+    end = _grouped_reduction_end(cg, body_node)
+    if end is None:
+        return False
+    env = CompileEnvironment.current()
+    return any(
+        env.known_equal(reading, extent)
+        for reading in _end_readings(env, end)
+        for extent in expected
+    )
+
+
+def _per_row_layout_tiles_read_operands(
+    cg: GenerateAST,
+    lhs_info: _MmaOperandInfo,
+    rhs_info: _MmaOperandInfo,
+    *,
+    body_node: Node,
+    m_block_id: int,
+) -> bool:
+    """Whether a tcgen05 pipeline reads what the tiles of a per-row layout
+    kernel read.
+
+    Every tcgen05 lowering of ``weight[layout[tile_m.begin], tile_n, tile_k]``
+    under a two-axis root, the pipeline over the root's own tiles included,
+    stages its operands by the tiles' offsets:
+
+    - the activations' rows of an M tile in their stored order.  Rows read by
+      another subscript (``a[rows - 1 - tile_m.index, tile_k]``) keep the
+      generic lowering.  The tile's own index is the tile: a load beside the
+      tile writes ``a[tile_m.index, tile_k]`` as the tile, and one inside the
+      reduction loop of an index taken ahead of it (``row = tile_m.index``)
+      receives the index through the loop's arguments;
+    - whole K tiles of the operands, staged forward and prefetched against
+      the activations'
+      depth (the pipeline's ``k_total_size``), as for the plain GEMM
+      (``_operand_dim_tiled_by_block``).  The reduction loop has to run from
+      zero to that depth: where it ends before it (half the depth; the depth
+      of shallower weights, ``a`` of 128 columns over weights of 64), the
+      producer stages a K tile behind the loop's end, which no MMA consumes,
+      and the launch never returns.  Weights deeper than the activations
+      are read over the loop's range.  The form is no candidate under
+      dynamic shapes, so the depth is an integer.
+
+    The root's M and N ranges may be shorter than the operands: the pipeline
+    over the root's tiles stores inside the root's extents.
+    """
+    env = CompileEnvironment.current()
+    load_args = lhs_info.load.args
+    subscript = load_args[1] if len(load_args) > 1 else None
+    if (
+        lhs_info.source_fake.ndim != 2
+        or not isinstance(subscript, list | tuple)
+        or len(subscript) != 2
+        or not isinstance(subscript[0], Node)
+        or not isinstance(subscript[1], Node)
+    ):
+        return False
+    # The activations' K subscript is the reduction loop's tile itself, the
+    # weights' where they name one: columns read in another order
+    # (``a[tile_m, k - 1 - tile_k.index]``) are not what the pipeline stages.
+    k_block_id = _rank3_rhs_exact_index_block_id(subscript[1], reduction=None)
+    if k_block_id is None or rhs_info.rhs_k_block_id not in (None, k_block_id):
+        return False
+    return (
+        _rank3_rhs_exact_index_block_id(subscript[0], reduction=False)
+        == env.canonical_block_id(m_block_id)
+        or _is_tile_index_for_block(cg, subscript[0], block_id=m_block_id)
+    ) and _grouped_reduction_extent_is(cg, body_node, lhs_info.source_fake.shape[1])
+
+
+def _per_row_layout_root_covers_operands(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    lhs_info: _MmaOperandInfo,
+    rhs_info: _MmaOperandInfo,
+    *,
+    m_block_id: int,
+) -> bool:
+    """Whether the root of a per-row layout kernel spells the work its
+    grouped schedules run.
+
+    A grouped schedule of ``weight[layout[tile_m.begin], tile_n, tile_k]``
+    under a two-axis root replaces the root's traversal with its own: it
+    takes its rows and columns from the operands and groups every row of the
+    layout at the launch.  So the root has to run over the activations' rows
+    and the weights' columns, and the layout has to have a row for each of
+    the activations' and none behind them (the launch refuses a group behind
+    the last row the program reads).
+
+    The pipeline over the root's own tiles asks none of this
+    (``_per_row_layout_tiles_read_operands``): it runs the tiles the source
+    names and reads the layout at their first rows.
+    """
+    safe_group = rhs_info.rhs_safe_group
+    rhs_n_block_id = rhs_info.rhs_n_block_id
+    if lhs_info.source_fake.ndim != 2 or rhs_n_block_id is None or safe_group is None:
+        return False
+    layout_node = safe_group.group_load.args[0]
+    layout = layout_node.meta.get("val") if isinstance(layout_node, Node) else None
+    rows = lhs_info.source_fake.shape[0]
+    return (
+        isinstance(layout, torch.Tensor)
+        and layout.ndim == 1
+        and env.known_equal(layout.shape[0], rows)
+        and _grouped_root_extent_is(env, device_ir, m_block_id, rows)
+        and _grouped_root_extent_is(
+            env, device_ir, rhs_n_block_id, rhs_info.matrix_cols
+        )
+    )
 
 
 def _analyze_rank3_rhs_grouped_search_operands(
@@ -4070,7 +6297,7 @@ def _analyze_rank3_rhs_grouped_search_operands(
     """
     from ..device_ir import ForLoopGraphInfo
 
-    graph_view = cast("GenerateAST", _MmaSearchGraphView(device_ir.graphs))
+    graph_view = cast("GenerateAST", _MmaSearchGraphView.of(device_ir))
     lhs = _trace_to_mma_operand(
         lhs_node,
         role="lhs",
@@ -4114,6 +6341,8 @@ def _analyze_rank3_rhs_grouped_search_operands(
     if len(device_ir.grid_block_ids) != 1:
         return None
     root_grid_ids = device_ir.grid_block_ids[0]
+    if not _grouped_root_starts_at_zero(env, device_ir, root_grid_ids):
+        return None
     leading_group_block_id = rhs.rhs_grouped_leading_block_id
     segment_block_id = (
         canonical_block_id(leading_group_block_id)
@@ -4137,6 +6366,17 @@ def _analyze_rank3_rhs_grouped_search_operands(
         return None
     m_block_id = m_root_ids[0]
     n_block_id = n_root_ids[0]
+    if (
+        leading_group_block_id is None
+        and rhs.rhs_safe_group is not None
+        and not _per_row_layout_tiles_read_operands(
+            graph_view, lhs, rhs, body_node=rhs_node, m_block_id=m_block_id
+        )
+    ):
+        # A per-row layout kernel whose tiles read other rows or another
+        # depth than a pipeline stages: no candidate, as the proof declines
+        # every lowering for it.
+        return None
 
     k_loop_ids = [
         block_id
@@ -4233,6 +6473,337 @@ def _rank3_grouped_root_axes(
     )
 
 
+def _row_view_worklist_store(
+    node: Node,
+    operands: _MmaOperandAnalysis,
+    device_ir: DeviceIR,
+) -> _Rank3RhsWorklistStoreInfo | None:
+    """The store of the device-offset worklist that the grouped MMA ``node``
+    is proven to be, or None.  The weights of ``node`` are read through a
+    permuted view of their rows (``operand_row_view``).
+
+    Only that worklist's operand descriptors read a view, and the trace takes
+    one from the index alone.  The search gate admits every other grouped
+    operand by its axes and leaves the proof to the later phases; a view the
+    proof declines (rows computed inside the reduction loop, rows another
+    statement reads again) has no tcgen05 schedule to fall back on, so its
+    kernel is no candidate: it keeps the lowering, the default config and the
+    config space it has without the view.  So does a kernel
+
+    - one of whose tensors is not proven to lie within the reach of its row
+      indices (``_index_reach_proven``): a bind without that proof is
+      offered nothing that is added to the plan it had, and a worklist over
+      a view is added to the generic lowering such a kernel has;
+    - whose row indices are of a type the worklist's schedule does not read
+      its layout in (``worklist_schedule_reads_layout``: it reads rows of the
+      layout's own type, and 32-bit rows over int64 offsets; not 64-bit rows
+      over int32 offsets, and no unsigned rows), every worklist config of
+      which the planner refuses;
+    - whose bind the worklist heuristic gives no worklist that compiles
+      (``_row_view_bind_is_seeded``: rows, columns or a depth that the seeds'
+      256 by 128 by 64 tile does not divide, block sizes registered in
+      another order, operands that are not compact rows of one 16-bit float
+      type under a TensorMap, more groups than the bound of a plain
+      worklist's default admits), which left a candidate that started from
+      a tcgen05 tile on the generic lowering, or from a worklist the
+      planner refuses;
+    - that stores no program and has a tensor on another device than the
+      rest when the bind is created (``_row_view_tensors_on_one_device``;
+      a conservative exclusion: the launch of a device worklist refuses
+      such a tensor where it is given it);
+    - with an effect the worklist does not own
+      (``_grouped_worklist_owns_every_write``), whose worklist would be
+      refused or would run that statement once a thread;
+    - that stores through a TensorMap into a destination none is proven to
+      address, or whose rows overlap (``_row_view_destination_proven``): the
+      planner refuses its worklists.
+
+    Those conditions hold the entries of the planner's static checks that no
+    config decides (``plan_tcgen05_pipeline``'s ``worklist_nm_static_checks``):
+    whole tiles are whole 32-column stores and whole K tiles, the bind's
+    operands are FP16 or BF16 and compact, and the proof takes no operands
+    of two depths and no accumulator that does not start at zero.  The
+    store's type is asked beside this gate, by the store analysis of the
+    search, which reads the store returned here
+    (``_analyze_packed_split_mma_output_store``).
+    """
+    env = CompileEnvironment.current()
+    axes = _rank3_grouped_root_axes(
+        env,
+        device_ir,
+        m_block_id=operands.m_block_id,
+        n_block_id=operands.n_block_id,
+        k_block_id=operands.k_block_id,
+    )
+    if axes is None:
+        return None
+    graph_view = cast("GenerateAST", _MmaSearchGraphView.of(device_ir))
+    proof = _analyze_rank3_rhs_grouped_mma(
+        graph_view, node, axes=axes, device_ir=device_ir
+    )
+    if proof is None or proof.packed_split is None:
+        return None
+    store = proof.worklist_store
+    if (
+        store is None
+        or not _index_reach_proven(env)
+        or not worklist_schedule_reads_layout(env, proof.layout_tensor.dtype)
+        or not _row_view_bind_is_seeded(
+            env,
+            proof,
+            store,
+            (operands.m_block_id, operands.n_block_id, operands.k_block_id),
+        )
+        or not _grouped_worklist_owns_every_write(graph_view, proof)
+        or not _row_view_destination_proven(env, store)
+        # (program admission follows the stored order's worklist tiles)
+        or (store.program is None and not _row_view_tensors_on_one_device(env))
+    ):
+        return None
+    return store
+
+
+# The shallowest operand ring at which the worklist heuristic lists the seed
+# that a plain worklist's default config is promoted from.
+_ROW_VIEW_DEFAULT_RING_STAGES = 3
+
+
+def _plain_worklist_destination(
+    store: _Rank3RhsWorklistStoreInfo,
+) -> torch.Tensor | None:
+    """The tensor a plain worklist stores its accumulator to through a
+    TensorMap, or None: for a worklist of placed rows or of a program, whose
+    lanes store, and for a destination that is no tensor of the trace."""
+    if store.row_placement is not None or store.program is not None:
+        return None
+    base = store.store_node.args[0]
+    destination = base.meta.get("val") if isinstance(base, Node) else None
+    return destination if isinstance(destination, torch.Tensor) else None
+
+
+def _plain_worklist_default_smem_bytes(
+    groups: int, operand_bytes: int, output_bytes: int
+) -> int:
+    """An upper bound of the shared memory the default config of a plain
+    device worklist allocates in a CTA, for ``groups`` groups.
+
+    A device worklist keeps its groups' layout in shared memory, 20 bytes a
+    group, beside its rings.  The worklist heuristic's first seed for a
+    device layout, which becomes the default config, is an N,M worklist on
+    a pair of CTAs and 64 of K with a ring of seven operand stages (also
+    where the kernel's K tile reaches 128: the first family of a device
+    layout lists its K64 seeds first), and the heuristic lists it on the
+    deepest ring that fits beside the layout, down to
+    ``_ROW_VIEW_DEFAULT_RING_STAGES``; where those do not fit, its families
+    rank no seed and it promotes no default
+    (``_grouped_worklist_families_within_footprint``).  The bound is that
+    last ring with two accumulator stages and the output ring of two stages
+    of the store's type, on a tile of 256 rows of the group, the widest a
+    seed family takes.  The default's own tile takes 224, which is 6,144
+    bytes less on three stages, so the bound is no footprint the planner
+    refuses: it ends at 5,857 groups with a 16-bit store and at 5,037 with
+    a 32-bit one, where the default itself fits through 6,164 and 5,345.
+    It prices the default alone: a seed on a tile or a ring the bind does
+    not hold is refused, as any such config is, when it is normalized or
+    compiled.
+    """
+    return tcgen05_grouped_worklist_smem_bytes(
+        group_count=groups,
+        device_split_sizes=True,
+        sched_stage_count=1,
+        bm=TCGEN05_TWO_CTA_BLOCK_M,
+        bn=TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+        bk=_WORKLIST_SEED_CARRIER_TILE[2],
+        dtype_bytes=operand_bytes,
+        output_dtype_bytes=output_bytes,
+        ab_stages=_ROW_VIEW_DEFAULT_RING_STAGES,
+        acc_stages=2,
+        c_stages=2,
+        cluster_m=2,
+    )
+
+
+def _row_view_bind_is_seeded(
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    store: _Rank3RhsWorklistStoreInfo,
+    block_ids: tuple[int, int, int],
+) -> bool:
+    """Whether the worklist heuristic gives this bind of a kernel that names
+    its weights' rows a worklist that compiles
+    (``CuteTcgen05GroupedWorklistHeuristic``), by the tiles and the groups of
+    the bind.
+
+    The view is taken before the search surface, as a worklist of placed
+    rows or of a program is, and the search it starts is not withdrawn: a
+    bind the heuristic does not seed would be left a candidate whose default
+    config is a tcgen05 tile on the generic lowering, with neither a
+    worklist nor the default config and the seeds it had.  So the gate asks
+    of the bind what those proofs ask (``_worklist_bind_unseeded``: the
+    block sizes every worklist seed carries in whole tiles of the static
+    extents, as the kernel's three block sizes in that order, within the
+    ranges they were registered with; compact operands of one 16-bit float
+    type under a TensorMap).
+
+    And it asks, ahead of the heuristic, what the heuristic asks of the
+    seed that leads its families: that it fits the device's shared memory,
+    by a bound priced on the widest tile of a seed family
+    (``_plain_worklist_default_smem_bytes``).  Some hundreds of groups past
+    the bound's cutoff the heuristic promotes no default for a plain
+    worklist, and a kernel that names its rows would be the candidate
+    without one described above, where its generic lowering compiles.
+    Between the cutoff and that count the gate declines a kernel whose
+    default would compile, and it keeps its generic lowering.
+
+    A worklist of placed rows starts from M,N tiles, which its own proof
+    prices (``_placed_rows_bind_is_seeded``).  A program is not priced
+    here: for a qualifying paired-panel epilogue (``_ordinary_epilogue_decline``), the worklist
+    follows the stored order on the same bind at any number of groups:
+    the same seeds,
+    and the default that is promoted from the first of them.
+
+    The heuristic seeds the two Blackwell datacenter capabilities alone
+    (``TCGEN05_GROUPED_SUPPORTED_CAPABILITIES``); on another target whose
+    DSL has the tcgen05 atom the view is no candidate either.
+
+    And of a plain store it asks a bound on the bind's sizes: a grid of no
+    more clusters than an Int32 counts, which the launch of a device
+    worklist asks of the tile it is launched on before it reads an offset
+    (``launcher._tcgen05_grouped_device_split_total_clusters``), taken
+    here at the tile of the most clusters that a worklist launch takes, 8
+    rows by 128 columns.  This is a conservative exclusion made when the
+    bind is created, not a launch that would be refused: past the bound
+    some worklist tile of the bind's search is refused at its launch, and
+    a larger tile, the default's among them, can still be within the
+    count. An excluded bind keeps its generic lowering. Program binds use
+    the same worklist candidates as the stored order. A launch of more
+    clusters than the count is refused by
+    the launcher, as that kernel's is.  (The tensors' devices are asked
+    of a plain store too: ``_row_view_tensors_on_one_device``.)
+    """
+    capability = env.config_spec.target_device_capability
+    if (
+        capability is None
+        or f"sm{capability[0]}{capability[1]}"
+        not in TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
+    ):
+        return False
+    if (
+        _worklist_bind_unseeded(proof.lhs.source_fake, proof.rhs, block_ids=block_ids)
+        is not None
+    ):
+        return False
+    if store.row_placement is not None or store.program is not None:
+        return True
+    # (the extents are whole tiles of the bind's static sizes, asked above)
+    rows, columns = (
+        env.block_sizes[env.canonical_block_id(block_id)].size
+        for block_id in block_ids[:2]
+    )
+    if (
+        proof.rhs.rhs_group_count
+        * -(-cast("int", rows) // 8)
+        * -(-cast("int", columns) // 128)
+        > (1 << 31) - 1
+    ):
+        return False
+    destination = _plain_worklist_destination(store)
+    return destination is not None and _plain_worklist_default_smem_bytes(
+        proof.rhs.rhs_group_count,
+        proof.lhs.source_fake.dtype.itemsize,
+        destination.dtype.itemsize,
+    ) <= target_facts.per_cta_smem_capacity_bytes(env.device)
+
+
+def _row_view_tensors_on_one_device(env: CompileEnvironment) -> bool:
+    """Whether every tensor of the bind is on one device: the tensor
+    arguments of the kernel and the tensors its host code forms.  Asked of
+    a view that stores no program, which has a generic lowering to keep.
+
+    A conservative exclusion made when the bind is created.  The launch of
+    a device worklist refuses a tensor that it is given on another device
+    than its layout (``launcher._validate_tcgen05_grouped_tensor_devices``),
+    and it is given the tensors that the device function reads or stores:
+    a bind with such a tensor would get a default that its launch
+    refuses, where the generic lowering compiles.  The tensors asked here
+    are more than those: a bind with an argument on another device that
+    the kernel does not read, which no launch would refuse, is excluded
+    too and keeps its generic lowering.
+
+    The answer is that of the call that creates the bind.  A kernel's key
+    holds the type and the capability of one device of a call and no
+    tensor's device index (``_device_specialization_key``), so one bind
+    serves the calls of either kind that have its key, in both orders
+    (but for a view with placed rows, whose key holds whether its packed
+    rows, its tables and its destinations are on one device,
+    ``_placed_rows_on_one_device``: a call with one of those on another
+    device has a bind of its own, in either order):
+
+    - a bind created by a call with its tensors on one device is the
+      view's worklist, and a later call with a tensor on another device is
+      served by it: the launch refuses that call, as the launch of the
+      stored order's worklist does;
+    - a bind created by a call with a tensor on another device keeps the
+      generic lowering, and a later call with its tensors on one device is
+      served by it: that call runs the generic lowering, with the result
+      it had without the view, and not the worklist.
+
+    Program admission uses the stored order's native worklist rule
+    on both devices. Its kernel stays the same native candidate in both
+    orders (a call with a tensor on another device is refused at its
+    launch, and the next one-device call runs)."""
+    devices = {tensor.device for tensor in env.input_sources}
+    devices.update(tensor.device for tensor in HostFunction.current().tensor_to_origin)
+    return len(devices) == 1
+
+
+def _row_view_destination_proven(
+    env: CompileEnvironment, store: _Rank3RhsWorklistStoreInfo
+) -> bool:
+    """Whether the worklist of a view stores to its destination at every
+    launch, where it stores through a TensorMap (the lanes store placed rows
+    and a program's values).  Its operands' TensorMaps are among what
+    ``_worklist_bind_unseeded`` asks.
+
+    A TensorMap is proven over the destination by the pipeline's own proof
+    (``_tcgen05_tma_tensor_is_aligned``): a kernel argument whose bound base
+    and outer strides are 16-byte multiples, a fresh allocation, or a view
+    of one input.  A tensor off a boundary, a tensor the host selects
+    between two, a view of such a selection and a tensor the host restrides
+    fail it.  And nothing is known of the destination that the worklist's
+    store cannot address (``tcgen05_tma_store_destination_problems`` of a
+    device worklist, which the worklist heuristic reads of it too).  The
+    worklist starts a group's descriptor
+    at the group's first row, so the columns are the unit-stride axis (an
+    output stored along M has its rows one element apart) and no two rows
+    overlap (the rows of an expanded output are one row).  The planner
+    refuses every worklist config over a destination with such a fact.
+
+    The launcher refuses, at every launch, a destination whose last row
+    lies past the bind's index type.  The gate asks the reach of every
+    tensor of the kernel before this (``_index_reach_proven``), which holds
+    the offset of that row among them.
+
+    The search gate runs before the runtime records the bound alignment
+    facts: the proofs read them over the active runtime arguments
+    (``_host_function_tma_proof_scope``), as ``batched_ab_tma_provable``
+    does.
+    """
+    if store.row_placement is not None or store.program is not None:
+        return True
+    destination = _plain_worklist_destination(store)
+    if destination is None:
+        return False
+    from .tcgen05.store_epilogue import tcgen05_tma_store_destination_problems
+
+    with _host_function_tma_proof_scope(env, HostFunction.current()):
+        return _tcgen05_tma_tensor_is_aligned(
+            env, destination
+        ) and not tcgen05_tma_store_destination_problems(
+            env, destination, grouped_worklist=True, device_worklist=True
+        )
+
+
 def is_mma_compatible_aten(
     node: Node,
     with_acc: bool,
@@ -4323,6 +6894,12 @@ class _CuteMmaTarget:
     is_dot: bool
     requires_accumulator_seed: bool
 
+    @property
+    def accumulates_into_acc(self) -> bool:
+        """Whether this target accumulates into an explicit accumulator operand
+        (``aten.addmm``/``baddbmm`` or ``hl.dot(..., acc=acc)``)."""
+        return self.with_acc or (self.is_dot and self.acc is not None)
+
 
 @dataclass(frozen=True)
 class _CuteMmaNode(_CuteMmaTarget):
@@ -4333,6 +6910,16 @@ class _CuteMmaNode(_CuteMmaTarget):
     explicit_epi_tile_compatible: bool
     output_column_major: bool
     requires_fragment_epilogue: bool = False
+    # The accumulation chains of the members loop this MMA belongs to
+    # (``_mma_member_chains``), ``()`` for a loop of one chain.
+    member_chains: tuple[Node, ...] = ()
+    # Whether those members may run member-major tiles: their outputs are
+    # proved disjoint and the root grid walks the MMA's (m, n)
+    # (``_member_outputs_are_disjoint_and_unread``, ``_member_grid_walks_mn``).
+    member_major_admissible: bool = False
+    # Dual-accumulator stacked-B match (``tcgen05/dual_b.py``), when a 2-chain
+    # shared-A loop feeds a cross-accumulator combined or paired store.
+    dual_b: DualBMatch | None = None
 
     @property
     def requires_scalar_fallback(self) -> bool:
@@ -4486,6 +7073,19 @@ def tcgen05_fragment_epilogue_present(graphs: list[GraphInfo]) -> bool:
     )
 
 
+def tcgen05_fragment_epilogue_masked(graphs: list[GraphInfo]) -> bool:
+    """Whether a thread-local epilogue region applies a row mask to its store."""
+    return any(
+        isinstance(
+            output_analysis := node.meta.get(_MMA_OUTPUT_STORE_ANALYSIS_META_KEY),
+            _MmaOutputStoreAnalysis,
+        )
+        and output_analysis.fragment_epilogue_masked
+        for graph_info in graphs
+        for node in graph_info.graph.nodes
+    )
+
+
 def can_codegen_cute_mma_aten(
     node: Node,
     with_acc: bool,
@@ -4511,12 +7111,40 @@ def can_codegen_cute_mma_aten(
     )
 
 
+def _names_a_batch_off_its_begin(operand: _MmaOperandInfo) -> bool:
+    """Whether an operand names its batch, its leading subscript, by a scalar
+    of the batch tile off its begin (``_is_tile_scalar_off_its_begin``):
+    ``a[batch.end, ...]`` names the next batch, and the operand's block ids
+    read it as the batch tile.  A matrix operand's leading subscript is a
+    tile, never a scalar."""
+    subscripts = operand.load.args[1]
+    if not isinstance(subscripts, (list, tuple)):
+        return False
+    return _is_tile_scalar_off_its_begin(subscripts[0])
+
+
+def _stores_a_batch_off_its_begin(
+    analysis: _MmaOperandAnalysis, stores: list[Node]
+) -> bool:
+    """Whether a store of a batched contraction's value has a subscript that
+    is a scalar of a tile off its begin (``_is_tile_scalar_off_its_begin``):
+    ``out[batch.end, ...]``, which the store's block ids read as the batch
+    tile."""
+    return analysis.has_leading_passthrough and any(
+        _is_tile_scalar_off_its_begin(index)
+        for store in stores
+        if isinstance((subscripts := store.args[1]), (list, tuple))
+        for index in subscripts
+    )
+
+
 def analyze_cute_mma_node(
     node: Node,
     *,
     device_ir: DeviceIR | None = None,
     graphs: Sequence[GraphInfo] | None = None,
     allow_integer_casts: bool = False,
+    config: Config | Mapping[str, object] | None = None,
 ) -> _CuteMmaNode | None:
     """Match a codegen-able MMA and analyze its matrix operand structure.
 
@@ -4524,6 +7152,12 @@ def analyze_cute_mma_node(
     ``load.to(bf16 | fp16)`` of an int16 tile (``_MmaOperandInfo.cast_dtype``);
     only the register-MMA family lowers such an operand, so the tcgen05
     callers keep the default and never see one.
+
+    ``config`` supplies the active kernel config for the per-config
+    ``tcgen05_swap_ab`` option when ``analyze_cute_mma_node`` runs before
+    ``DeviceFunction`` enters its context (loop/strategy detection); when
+    omitted, the active ``DeviceFunction.current().config`` is consulted if
+    present.
     """
     target = _decode_cute_mma_target(node, device_ir=device_ir, graphs=graphs)
     if target is None:
@@ -4535,7 +7169,9 @@ def analyze_cute_mma_node(
         target.rhs,
         CompileEnvironment.current(),
         allow_integer_casts=allow_integer_casts,
+        allow_slot_slice_rhs=_is_members_loop_graph(node.graph),
     )
+    row_view_store = None
     if operands is None and device_ir is not None:
         operands = _analyze_rank3_rhs_grouped_search_operands(
             target.lhs,
@@ -4543,10 +7179,71 @@ def analyze_cute_mma_node(
             CompileEnvironment.current(),
             device_ir,
         )
+        if operands is not None and operands.rhs.rhs_row_view is not None:
+            row_view_store = _row_view_worklist_store(node, operands, device_ir)
+            if row_view_store is None:
+                return None
     if operands is None:
         return None
-    if not _mma_result_can_be_deferred(node) or not _mma_loop_is_exclusive(node):
+    if not _mma_result_can_be_deferred(node):
         return None
+    member_chains: tuple[Node, ...] = ()
+    member_major_admissible = False
+    dual_b: DualBMatch | None = None
+    if not _mma_loop_is_exclusive(node):
+        chains = _mma_member_chains(node)
+        member_graphs = (
+            list(device_ir.graphs) if device_ir is not None else list(graphs or ())
+        )
+        # Shared multi-dot K-loop matcher feeds both dual-B (2 shared-A dots
+        # with cross-accumulator combined/paired stores) and members loops
+        # (disjoint per-accumulator stores).
+        if len(chains) == 2 and _member_shared_operand(chains) == 1:
+            dual_b = match_dual_b_pair(
+                chains[0],
+                chains[1],
+                graphs=member_graphs,
+                env=CompileEnvironment.current(),
+            )
+            if dual_b is not None and node is not chains[0]:
+                return None
+        if dual_b is None:
+            member_chains = chains
+            member_major_admissible = (
+                bool(member_chains)
+                and _member_outputs_are_disjoint_and_unread(
+                    member_chains, member_graphs
+                )
+                and _member_grid_walks_mn(operands, device_ir)
+            )
+            if (
+                not member_chains
+                or operands.has_leading_passthrough
+                or (
+                    member_graphs
+                    and not (
+                        _member_chains_store_plainly(
+                            member_chains,
+                            member_graphs,
+                            output_block_ids=operands.grid_block_ids,
+                        )
+                        and _member_chains_have_tensor_maps(
+                            member_chains, member_graphs
+                        )
+                        and all(
+                            isinstance(acc := chain.args[0], Node)
+                            and _is_zero_init_acc_node(acc, graphs=member_graphs)
+                            for chain in member_chains
+                        )
+                    )
+                )
+                or not _member_chains_have_a_tile(member_chains, operands)
+                or (
+                    _member_chains_run_member_major(member_chains, operands)
+                    and not member_major_admissible
+                )
+            ):
+                return None
     cached = node.meta.get(_MMA_OUTPUT_STORE_ANALYSIS_META_KEY)
     output_store_analysis = (
         cached if isinstance(cached, _MmaOutputStoreAnalysis) else None
@@ -4560,10 +7257,20 @@ def analyze_cute_mma_node(
     # writing through a column-major view.
     if needs_output_store_analysis or device_ir is not None:
         if device_ir is not None:
-            if operands.rhs.rhs_packed_group is not None:
+            if dual_b is not None:
+                output_store_analysis = None
+            elif row_view_store is not None:
+                # (the store of the view's proof, found above)
+                output_store_analysis = _analyze_packed_split_mma_output_store(
+                    node,
+                    operands,
+                    row_view_store,
+                    graphs=device_ir.graphs,
+                )
+            elif operands.rhs.rhs_packed_group is not None:
                 graph_view = cast(
                     "GenerateAST",
-                    _MmaSearchGraphView(device_ir.graphs),
+                    _MmaSearchGraphView.of(device_ir),
                 )
                 packed_lhs = _rank3_rhs_packed_split_lhs_info(
                     graph_view,
@@ -4578,12 +7285,21 @@ def analyze_cute_mma_node(
                     k_block_id=operands.k_block_id,
                 )
                 if packed_lhs is not None:
-                    worklist_lhs, _packed_split = packed_lhs
+                    worklist_lhs, packed_split = packed_lhs
                     worklist_store = _rank3_rhs_worklist_store_info(
                         graph_view,
                         node,
                         worklist_lhs,
                         n_block_id=operands.n_block_id,
+                        placed_rows=(
+                            operands.rhs.rhs_packed_group.group_index,
+                            operands.rhs.rhs_group_count,
+                            operands.m_block_id,
+                            operands.lhs.source_fake,
+                            operands.rhs,
+                            operands.k_block_id,
+                            packed_split.layout_tensor,
+                        ),
                     )
                     if worklist_store is not None:
                         output_store_analysis = _analyze_packed_split_mma_output_store(
@@ -4595,12 +7311,14 @@ def analyze_cute_mma_node(
             elif (segment_group := operands.rhs.rhs_segment_group) is not None:
                 graph_view = cast(
                     "GenerateAST",
-                    _MmaSearchGraphView(device_ir.graphs),
+                    _MmaSearchGraphView.of(device_ir),
                 )
                 segment_lhs = _rank3_rhs_segment_lhs_info(
                     graph_view,
                     operands.lhs,
                     operands.rhs,
+                    device_ir=device_ir,
+                    mma=node,
                     segment_block_id=segment_group.segment_block_id,
                     m_block_id=operands.m_block_id,
                     k_block_id=operands.k_block_id,
@@ -4626,9 +7344,14 @@ def analyze_cute_mma_node(
                     node,
                     operands,
                     graphs=device_ir.graphs,
+                    shifted_loops=bool(device_ir.noncanonical_task_origin_block_ids),
                 )
             node.meta[_MMA_OUTPUT_STORE_ANALYSIS_META_KEY] = output_store_analysis
-        if needs_output_store_analysis and output_store_analysis is None:
+        if (
+            needs_output_store_analysis
+            and dual_b is None
+            and output_store_analysis is None
+        ):
             return None
     acc_dtype: torch.dtype | None = None
     if target.acc is not None:
@@ -4645,7 +7368,7 @@ def analyze_cute_mma_node(
         cast("torch.dtype | None", target.out_dtype),
     ):
         return None
-    return _CuteMmaNode(
+    candidate = _CuteMmaNode(
         lhs=target.lhs,
         rhs=target.rhs,
         acc=target.acc,
@@ -4674,6 +7397,331 @@ def analyze_cute_mma_node(
         with_acc=target.with_acc,
         is_dot=target.is_dot,
         requires_accumulator_seed=target.requires_accumulator_seed,
+        member_chains=member_chains,
+        member_major_admissible=member_major_admissible,
+        dual_b=dual_b,
+    )
+    tcgen05 = CompileEnvironment.current().config_spec.tcgen05
+    graph_list = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
+    if node.name in tcgen05.swap_ab_nodes and _tcgen05_swap_ab_admissible(
+        candidate, node, graph_list
+    ):
+        return _tcgen05_swapped_candidate(candidate)
+    if node.name == tcgen05.swap_ab_option_node:
+        active_config = config
+        if active_config is None:
+            from ..device_function import DeviceFunction
+            from ..device_function import NoCurrentFunction
+
+            try:
+                active_config = DeviceFunction.current().config
+            except NoCurrentFunction:
+                active_config = None
+        if active_config is not None and active_config.get(SWAP_AB_KEY) is True:
+            if not (
+                _tcgen05_swap_ab_pair_admissible(candidate, node, graph_list)
+                or (
+                    tcgen05.dense_swap_ab_eligible
+                    and _tcgen05_swap_ab_skinny_admissible(candidate, node, graph_list)
+                )
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_swap_ab=True requires an admissible 16-bit or FP8 e4m3 "
+                    "rank-2 GEMM",
+                )
+            return _tcgen05_swapped_candidate(candidate)
+    return candidate
+
+
+# The rows of A a plain GEMM runs swapped on (``tcgen05_swap_ab_preferred``):
+# at most 48, under the 64 rows of the plain orientation's narrowest MMA
+# tile, which more rows fill: the best searched config of each orientation
+# (GB300, bf16, cold) ran 1.26-1.27x faster swapped at 48 x 1024 x 1024 and
+# 48 x 14336 x 4096, and 1-9% slower at 64 rows. At least the 8 columns the
+# MMA's narrowest N tile holds: fewer would pad the tokens' tile past their
+# extent, which the swapped view's N does not do (one row keeps the plain
+# orientation's zero-filled 64-row tile, ``BlockSizeSpec.pads_unit_extent``).
+TCGEN05_SWAP_AB_MAX_M = 48
+# A swapped members loop runs member-major one-CTA whole tiles, so it only
+# swaps token counts that fit one whole MMA N tile (8, 16, or 32 rows; one
+# pass over the weights). Multi-pass or partial-token counts lose on wide
+# weights (GB300 cold, G=2, N=14336, K=4096: 24 rows -> bn=8, 3 passes,
+# 45.2 us vs plain 44.5; 48 rows -> bn=16, 3 passes, 45.8 vs 45.3; 20 rows
+# has no whole-tile seed), whereas 16 and 32 rows run 36.5 and 37.1 us vs
+# plain 45.0 and 45.1 us.
+TCGEN05_SWAP_AB_MEMBERS_MS: frozenset[int] = frozenset({8, 16, 32})
+TCGEN05_SWAP_AB_MIN_M = 8
+# The fewest columns of B it takes: one MMA M tile of the weights.
+TCGEN05_SWAP_AB_MIN_N = 128
+
+
+def _tcgen05_swap_ab_common_admissible(
+    candidate: _CuteMmaNode,
+    node: Node,
+    graphs: Sequence[GraphInfo],
+    *,
+    allow_members: bool,
+    lhs_majors: tuple[str, ...],
+    output_dtypes: tuple[torch.dtype, ...] | None = None,
+    allow_single_rowvec_bias: bool = False,
+) -> bool:
+    """Shared structural admissibility check for ``C^T = B^T A^T`` swapping:
+    a rank-2 16-bit GEMM (optionally a shared-A members loop) without batch,
+    grouped operands, or operand casts, stored plainly (or, when
+    ``allow_single_rowvec_bias`` is set, through any epilogue accepted by
+    ``is_swapped_pointwise_or_rowvec_epilogue``: general pointwise chains with
+    zero or one contiguous length-N row-vector operand) into row-major
+    destination(s) of exact shape ``(M, N)``, with swapped B (``A^T``) K-major
+    and swapped A (``B^T``) in ``lhs_majors``."""
+    operands = candidate.operands
+    if (
+        candidate.dual_b is not None
+        or operands.swapped
+        or operands.has_leading_passthrough
+        or operands.lhs.source_fake.ndim != 2
+        or operands.rhs.source_fake.ndim != 2
+        or operands.lhs.logical_fake.ndim != 2
+        or operands.rhs.logical_fake.ndim != 2
+        or operands.rhs.rhs_is_grouped
+        or operands.lhs.cast_dtype is not None
+        or operands.rhs.cast_dtype is not None
+        or operands.lhs.mma_dtype not in (torch.float16, torch.bfloat16)
+        or candidate.output_store_analysis is None
+        or candidate.requires_fragment_epilogue
+        or candidate.output_column_major
+        or not candidate.with_acc
+        # (a seeded accumulator would stay in the program's frame)
+        or candidate.requires_accumulator_seed
+    ):
+        return False
+    if candidate.member_chains:
+        if (
+            not allow_members
+            or _member_shared_operand(candidate.member_chains) != 1
+            or not candidate.member_major_admissible
+        ):
+            return False
+    swapped = operands.swapped_view()
+    if swapped.lhs.matrix_major not in lhs_majors or swapped.rhs.matrix_major != "col":
+        return False
+    chains = candidate.member_chains or (node,)
+    graph_list = list(graphs)
+    if not graph_list:
+        return False
+    if not _member_chains_store_plainly(chains, graph_list):
+        if not (allow_single_rowvec_bias and len(chains) == 1):
+            return False
+        store_chains = analyze_tcgen05_matmul_store_chains(graph_list, chains[0])
+        m_ext = operands.lhs.matrix_rows
+        n_ext = operands.rhs.matrix_cols
+        k_ext = operands.lhs.matrix_cols
+        if not (
+            store_chains is not None
+            and len(store_chains) == 1
+            and type(m_ext) is int
+            and type(n_ext) is int
+            and type(k_ext) is int
+            and is_swapped_pointwise_or_rowvec_epilogue(
+                store_chains[0][1], (m_ext, n_ext, k_ext)
+            )
+        ):
+            return False
+    # every destination is row-major and of exactly the GEMM's (M, N): its
+    # transposed view is the TensorMap's whole tensor
+    extents = (operands.lhs.matrix_rows, operands.rhs.matrix_cols)
+    for chain in chains:
+        stores = _trace_mma_to_stores(chain, graph_list)
+        if stores is None or len(stores) != 1:
+            return False
+        destination = stores[0].args[0]
+        output = destination.meta.get("val") if isinstance(destination, Node) else None
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.ndim != 2
+            or tuple(output.shape) != extents
+            or _tcgen05_tma_matrix_major(output) != "row"
+            or (output_dtypes is not None and output.dtype not in output_dtypes)
+        ):
+            return False
+    return True
+
+
+def _tcgen05_swap_ab_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``candidate`` may run swapped at bind time
+    (``CuteTcgen05Config.swap_ab_nodes``): a plain rank-2 16-bit GEMM or
+    shared-A members loop over few tokens whose swapped operands are both
+    K-major."""
+    if not _tcgen05_swap_ab_common_admissible(
+        candidate, node, graphs, allow_members=True, lhs_majors=("row",)
+    ):
+        return False
+    operands = candidate.operands
+    # An 8-column K-major B stage needs block_k * itemsize >= 64 (``cute_mma``:
+    # "tcgen05 K-major B TMA with block_n=8 needs block_k * itemsize >= 64"):
+    # keep the plain orientation when K is pinned below that depth and the
+    # swapped loop may take an 8-column tile (M < 16, or a members loop whose
+    # seed narrowing can shrink bn to 8).
+    if isinstance(operands.lhs.matrix_rows, int) and (
+        operands.lhs.matrix_rows < 16 or bool(candidate.member_chains)
+    ):
+        from .tcgen05.search_plan import _k_block_reaches
+
+        lhs_val = candidate.lhs.meta.get("val")
+        min_k = TCGEN05_SMALL_N_MIN_K_BYTES // operands.lhs.mma_dtype.itemsize
+        if not isinstance(lhs_val, torch.Tensor) or not _k_block_reaches(
+            CompileEnvironment.current(), lhs_val.shape[-1], min_k
+        ):
+            return False
+    return True
+
+
+def _tcgen05_swap_ab_pair_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``candidate`` may run swapped under the per-config aligned-N
+    knob ``tcgen05_swap_ab=True``: a plain single rank-2 16-bit GEMM with
+    K-major A and either N-major or K-major B, whose swapped operands are
+    M-major or K-major A' (``B^T``, 128B swizzle atoms) and K-major B'
+    (``A^T``, 128B atoms), stored plainly into a 16-bit row-major
+    destination of exact shape ``(M, N)``."""
+    return (
+        candidate.operands.lhs.matrix_major == "row"
+        and _tcgen05_swap_ab_common_admissible(
+            candidate,
+            node,
+            graphs,
+            allow_members=False,
+            lhs_majors=("row", "col"),
+            output_dtypes=(torch.float16, torch.bfloat16),
+            allow_single_rowvec_bias=True,
+        )
+    )
+
+
+def _tcgen05_swap_ab_skinny_admissible(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether ``candidate`` may run swapped under one-CTA skinny-M
+    ``tcgen05_swap_ab=True`` (1 <= M < 64): a static 16-bit or FP8 e4m3
+    rank-2 single GEMM without batch, grouped operands, casts, or
+    row-reduction/scatter sinks, with logical row-major A (and K-major B for
+    FP8), N multiple of 64, and K multiple of 64 (16-bit) or 128 (FP8). Fused
+    epilogues, column-major outputs, and multi-output stores are admitted via
+    transposed views in ``store_epilogue.py``."""
+    operands = candidate.operands
+    if (
+        operands.swapped
+        or operands.has_leading_passthrough
+        or operands.lhs.source_fake.ndim != 2
+        or operands.rhs.source_fake.ndim != 2
+        or operands.lhs.logical_fake.ndim != 2
+        or operands.rhs.logical_fake.ndim != 2
+        or operands.rhs.rhs_is_grouped
+        or operands.lhs.cast_dtype is not None
+        or operands.rhs.cast_dtype is not None
+        or operands.lhs.mma_dtype
+        not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+        or operands.rhs.mma_dtype != operands.lhs.mma_dtype
+        or candidate.output_store_analysis is None
+        or candidate.requires_fragment_epilogue
+        or not candidate.accumulates_into_acc
+        or candidate.requires_accumulator_seed
+        or bool(candidate.member_chains)
+    ):
+        return False
+    is_fp8 = operands.lhs.mma_dtype == torch.float8_e4m3fn
+    swapped = operands.swapped_view()
+    if (
+        swapped.lhs.matrix_major not in (("row",) if is_fp8 else ("row", "col"))
+        or swapped.rhs.matrix_major != "col"
+    ):
+        return False
+    m, n, k = (
+        operands.lhs.matrix_rows,
+        operands.rhs.matrix_cols,
+        operands.lhs.matrix_cols,
+    )
+    n_granularity = min(TCGEN05_SWAP_AB_BLOCK_NKS)
+    k_granularity = min(tcgen05_swap_ab_block_ks(is_fp8))
+    if not (
+        isinstance(m, int)
+        and 1 <= m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        and isinstance(n, int)
+        and n >= n_granularity
+        and n % n_granularity == 0
+        and isinstance(k, int)
+        and k >= k_granularity
+        and k % k_granularity == 0
+    ):
+        return False
+    graph_list = list(graphs)
+    if not graph_list or tcgen05_row_reduction_sinks(graph_list, node):
+        return False
+    # Every output destination must have exact shape ``(M, N)``: its transposed
+    # view is the whole tensor (no out-of-bounds write past M into a taller
+    # destination buffer).
+    stores = _trace_mma_to_stores(node, graph_list)
+    if not stores:
+        return False
+    extents = (m, n)
+    for store in stores:
+        destination = store.args[0]
+        output = destination.meta.get("val") if isinstance(destination, Node) else None
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.ndim != 2
+            or tuple(output.shape) != extents
+        ):
+            return False
+    return True
+
+
+def _tcgen05_swapped_candidate(candidate: _CuteMmaNode) -> _CuteMmaNode:
+    """``candidate`` computed swapped (``_MmaOperandAnalysis.swapped_view``):
+    its accumulator is the program's output tile transposed, so the
+    epilogue stores it column-major in the MMA's frame."""
+    store_analysis = candidate.output_store_analysis
+    assert store_analysis is not None
+    return replace(
+        candidate,
+        operands=candidate.operands.swapped_view(),
+        output_column_major=not candidate.output_column_major,
+        output_store_analysis=replace(
+            store_analysis,
+            output_column_major=not store_analysis.output_column_major,
+        ),
+    )
+
+
+def tcgen05_swap_ab_preferred(
+    candidate: _CuteMmaNode, node: Node, graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether the kernel's one plain GEMM or shared-A members loop runs
+    swapped (``CuteTcgen05Config.swap_ab``): ``TCGEN05_SWAP_AB_MIN_M`` to
+    ``TCGEN05_SWAP_AB_MAX_M`` rows of A (or a single-tile count in
+    ``TCGEN05_SWAP_AB_MEMBERS_MS`` for a members loop), known at bind, over
+    at least ``TCGEN05_SWAP_AB_MIN_N`` columns of B
+    (``_tcgen05_swap_ab_admissible``), unless the register-MMA family takes
+    the plain GEMM (the caller's check). The MMA's M side, 64 rows or more,
+    then holds the weights' columns instead of a few tokens zero-filled to a
+    whole tile: bf16 16 x 4096 x 4096 (GB300, cold, the best of each
+    orientation's seeds) ran 7.1 us swapped, 9.8 us plain and 10.9 us in
+    cuBLAS."""
+    m = candidate.operands.lhs.matrix_rows
+    n = candidate.operands.rhs.matrix_cols
+    m_ok = (
+        isinstance(m, int)
+        and TCGEN05_SWAP_AB_MIN_M <= m <= TCGEN05_SWAP_AB_MAX_M
+        and (not candidate.member_chains or m in TCGEN05_SWAP_AB_MEMBERS_MS)
+    )
+    return (
+        m_ok
+        and isinstance(n, int)
+        and n >= TCGEN05_SWAP_AB_MIN_N
+        and _tcgen05_swap_ab_admissible(candidate, node, graphs)
     )
 
 
@@ -4684,21 +7732,403 @@ def _node_has_static_empty_tensor_result(node: Node) -> bool:
     )
 
 
+def _worklist_counts_fit_int32(
+    groups: int, source_rows: int, columns: int, *, row_tile: int, column_tile: int
+) -> bool:
+    """Whether a persistent worklist over a device layout counts in int32
+    all that it counts in that type, for ``groups`` groups of a packed
+    source of ``source_rows`` rows and ``columns`` output columns.
+
+    The prologue of a worklist over an int32 device layout clips a group's
+    rows to the source's row count, an int32 literal of its text, and
+    stores the clipped start and extent as int32
+    (``_emit_tcgen05_device_segments_setup``). And the scheduler
+    (``StaticPersistentGroupTileScheduler`` of the CuTe DSL) counts a
+    group's tiles in int32: the group's rows and the columns, each rounded
+    up to its tile (``row_tile`` and ``column_tile``, the scheduler's
+    cluster tile on the two axes), the product of the two counts, and the
+    sum of the products over the groups. A group has at most ``source_rows``
+    rows after the prologue's clip, and the groups may each hold every row,
+    so the bound is the one ``balanced_workers_index_domain`` gives the same
+    scheduler: each rounding and the product for ``groups`` whole sources
+    stay at or under ``2**31 - 1``.
+
+    ``source_rows`` is the count that the text is compiled for: the bind's
+    own or, where the bind has a symbol, the one that the compile reads for
+    it. The text counts with that literal whatever tensors it is launched
+    on, so the bound is asked for the number that the text holds. The
+    binding's key holds the count too (for a symbol, the tcgen05 search
+    publishes the product's sizes as guards of the bind:
+    ``search_surface._finalize_cute_tcgen05_search_planning``), so a call of
+    the kernel with another count binds anew. The launch of a worklist over
+    a device layout refuses a source of another shape
+    (``_validate_tcgen05_grouped_dynamic_ab_tensormaps`` of the launcher)."""
+    return balanced_workers_index_domain(
+        groups, source_rows, columns, row_tile, column_tile
+    )
+
+
+def _worklist_stores_own_tensor(
+    env: CompileEnvironment,
+    proof: _Rank3RhsGroupedProof,
+    *,
+    apart_from_layout: bool = False,
+) -> bool:
+    """Whether a worklist stores into a tensor that the kernel allocates and
+    that is proved apart from the bind's inputs and from the product's two
+    operands and, with ``apart_from_layout``, from the layout: the offsets
+    or split sizes that the prologue of every CTA reads, which a kernel can
+    lay out in memory of its own. Such a store lands in no memory that a
+    later load of the worklist reads."""
+    store = proof.worklist_store
+    if store is None:
+        return False
+    output_node = store.store_node.args[0]
+    output = output_node.meta.get("val") if isinstance(output_node, Node) else None
+    return (
+        isinstance(output, torch.Tensor)
+        and env.tensor_storage_is_compiler_allocated(output)
+        and all(
+            tensors_have_proven_disjoint_storage(env, output, tensor)
+            for tensor in (
+                *env.input_sources,
+                proof.lhs.source_fake,
+                proof.rhs.source_fake,
+                *((proof.layout_tensor,) if apart_from_layout else ()),
+            )
+        )
+    )
+
+
+def worklist_schedule_reads_layout(
+    env: CompileEnvironment,
+    layout_dtype: torch.dtype,
+    *,
+    host_worklist: bool = False,
+    stores_own_tensor: bool = False,
+    names_d_shift: bool = False,
+    names_full_coverage: bool = False,
+    counts_fit_int32: bool = False,
+) -> bool:
+    """Whether a grouped worklist's schedule can read a layout of
+    ``layout_dtype`` in this kernel: a device layout's offsets or split sizes
+    or, with ``host_worklist``, the rows of a host worklist.
+
+    A worklist schedule replaces the scalar statements of the row index and of
+    the row masks (``_owned_scalar_statement_expr_rewrite_plan``). The lowering
+    writes them in the type of the row indices, the backend's
+    ``tile_index_dtype`` of the kernel's ``index_dtype``: where the layout has
+    another type it casts a group's start and its sizes to that type first,
+    each in a statement of its own. The rewrite takes the statements without
+    a cast and, for a device layout, behind two casts:
+
+    * the ``cutlass.Int32`` cast of an int64 layout under int32 row indices;
+    * the ``cutlass.Int64`` cast of an int32 layout under int64 row indices
+      (which a kernel has by its ``index_dtype`` or because an input has more
+      than ``2**31 - 1`` elements), where four things hold together. The
+      worklist stores into a tensor that the kernel allocates and that is
+      proved apart from the bind's inputs, from the product's two operands
+      and from the layout itself (``stores_own_tensor``, which
+      ``_worklist_stores_own_tensor`` answers for a plan): the work items
+      of a worklist store while others still load and while the prologue
+      of another CTA still reads the layout, so a worklist that stores
+      into memory of either would read what it has stored. The
+      config does not name ``tcgen05_grouped_d_shift`` (``names_d_shift``):
+      the shift is ``grouped-d-shift-store-below-output`` of KNOWN_GAPS.md.
+      Nor does it name full coverage (``names_full_coverage``: a
+      ``tcgen05_grouped_full_coverage`` of ``fixed_tma_dense`` or
+      ``fixed_tma_dense_local``), whose prologue and store are a text of
+      their own that no test renders or launches under this pair.
+      And the worklist counts in int32 all that it counts in that type
+      (``counts_fit_int32``): a persistent worklist the rows that its
+      prologue clips a group to and the tiles that its scheduler counts,
+      which ``_worklist_counts_fit_int32`` answers for a plan; a dense row
+      union, which has no scheduler of the groups, what the domain of its
+      plan holds (``_grouped_row_union_metadata``).
+
+    It takes no other cast: none of a device layout under unsigned row
+    indices, and none for a host worklist. Every tcgen05 worklist config of
+    a kernel whose layout the schedule does not read is refused when it is
+    compiled, and the kernel is planned as a worklist all the same
+    (KNOWN_GAPS.md, ``grouped-worklist-refused-by-its-layout-type``).
+
+    A layout that is neither int32 nor int64 is read under no row indices,
+    its own type among them: the grouped proofs take a layout of those two
+    types alone (``_rank3_rhs_packed_split_load`` for offsets and split sizes,
+    ``_rank3_rhs_segment_metadata_load`` for the table of a host worklist), so
+    no worklist is planned over another."""
+    if layout_dtype not in (torch.int32, torch.int64):
+        return False
+    rows = env.backend.tile_index_dtype(env.index_dtype)
+    if rows == layout_dtype:
+        return True
+    if host_worklist:
+        return False
+    if rows == torch.int32:
+        return True
+    return (
+        rows == torch.int64
+        and stores_own_tensor
+        and not names_d_shift
+        and not names_full_coverage
+        and counts_fit_int32
+    )
+
+
+def _reach_tensors(env: CompileEnvironment) -> set[torch.Tensor]:
+    """The tensors whose elements the reach of the row indices is asked of:
+    the kernel's inputs and the tensors of its host code that a device loop
+    can address (``HostFunction.tensor_to_origin``, which takes in the
+    host's tensors where a device loop begins), its output among them. A
+    tensor that the host code makes behind its last device loop is addressed
+    by no device code, and is not asked."""
+    return {*env.input_sources, *HostFunction.current().tensor_to_origin}
+
+
+def _proven_span(env: CompileEnvironment, tensor: torch.Tensor) -> int | None:
+    """The offset of the last element of a tensor of the kernel from its
+    first, where the sizes and strides that give it are proven, or None.
+
+    The offset is one less than the storage length the sizes and strides
+    require (``compute_required_storage_length``, which Triton's refusal of a
+    far tensor reads too: ``SubscriptIndexing._needs_int64``). A concrete
+    size or stride is the trace's, and holds where the tensor's traced
+    strides do (``CompileEnvironment.traced_strides_hold``: not for an input
+    whose strides Inductor's graph keeps symbolic, which its placeholder has
+    as 1). A symbolic one is not proven, whatever its value at the bind.
+    (The strides of a tensor that the host code selects among tensors of
+    several layouts are symbols with the values of the one the trace took,
+    which is a tensor of the kernel itself.)
+
+    The trace's sizes and strides are those of a launch only where the
+    tensor as it is launched comes from what the bind's key holds, the
+    sizes and strides of the kernel's arguments
+    (``Kernel._specialization_key``), or from an allocation of the kernel's
+    own. One kind of tensor is not proven for that reason, however concrete
+    the trace holds it: one that the trace took from a real tensor
+    (``CompileEnvironment.input_sources``) which no argument supplies
+    (``CompileEnvironment.tensor_input_source``), a module global that a
+    device loop reads. The dispatch guards no global, and the generated code
+    reads the tensor behind the name at each launch, at whatever sizes and
+    strides it has then.
+
+    What the host code does with its tensors and the values that it lays
+    them out by are asked of the bind as a whole (``unheld_host_value``):
+    the host code of a proven bind names no global, calls nothing that the
+    compiler does not know and restrides no tensor in place."""
+    if tensor in env.input_sources and env.tensor_input_source(tensor) is None:
+        return None
+    concrete_holds = env.traced_strides_hold(tensor)
+    extents: list[list[int]] = []
+    for symbolic in (tensor.shape, tensor.stride()):
+        values: list[int] = []
+        for extent in symbolic:
+            if not isinstance(extent, int) or not concrete_holds:
+                return None
+            values.append(extent)
+        extents.append(values)
+    return compute_required_storage_length(extents[0], extents[1], 0) - 1
+
+
+def _index_reach_limit(env: CompileEnvironment) -> int | None:
+    """The furthest offset of an element from the first element of its
+    tensor that the generic lowering addresses under the kernel's row
+    indices, or None under 64-bit ones, which reach every element.
+
+    Except for a guarded compressed-split exchange, which widens the
+    physical strides to Int64, the ordinary scalar lowering addresses an
+    element by products in the row indices' type (``_cute_scalar_pointer_expr``), and the
+    index type is chosen from the elements each argument has
+    (``_resolve_index_widths``): not from how far apart they lie (a view of
+    few elements in a large storage is addressed outside it), and not from a
+    tensor the kernel allocates, which can have more elements than any
+    argument. The reach is the signed range of that type's width, for
+    unsigned row indices too: the DSL adds an offset to a pointer as a signed
+    number (under uint32 row indices the PTX extends the product by
+    ``cvt.s64.s32``, as under int32). KNOWN_GAPS.md records the three under
+    ``index-type-chosen-from-element-count``."""
+    rows = env.backend.tile_index_dtype(env.index_dtype)
+    return None if rows.itemsize >= 8 else 2 ** (8 * rows.itemsize - 1) - 1
+
+
+def launch_index_reach(env: CompileEnvironment) -> int | None:
+    """The reach that a launch of this bind's kernels is held to
+    (``<kernel>._helion_cute_index_reach``,
+    ``launcher._validate_index_reach``), or None for a bind whose launches
+    are held to none.
+
+    A bind every grouped schedule of which is refused, where that takes
+    the place of a worklist that the heuristic would have promoted
+    (``CuteTcgen05Config.grouped_worklist_default_displaced``), has the
+    default it has without the worklist, where it had the promoted
+    worklist: the generic lowering, which addresses a tensor out of the reach of its row
+    indices outside its storage (``_index_reach_limit``). The worklist's
+    launch checked the rows of its destination; the bind's reach is not
+    proven (a tensor that the host code re-points or selects has the
+    trace's strides at no launch, and a module global has whatever strides
+    it has then), so nothing at the bind says that the tensors of a launch
+    lie within it. The kernels of such a bind state the limit, and the
+    launcher refuses a launch with a tensor that lies past it. A bind
+    for which the heuristic would have promoted no worklist without the
+    refusal either (the heuristics off, or one of ``should_promote``'s
+    other conditions failing: a K extent that the worklist's fact holds as
+    no number, seeds that are not ranked) has the default and the launches
+    it had, and states nothing. The promotion decides, not the
+    static-shapes setting: a kernel without static shapes whose worklist
+    would have been promoted states the limit as one with them does."""
+    if not env.config_spec.tcgen05.grouped_worklist_default_displaced:
+        return None
+    return _index_reach_limit(env)
+
+
+def _index_reach_proven(
+    env: CompileEnvironment, *, scalar_worklist: bool = False
+) -> bool:
+    """Whether every tensor of the kernel (``_reach_tensors``) is proven to
+    lie within the reach of the row indices (``_index_reach_limit``) in every
+    call that the bind's code serves. A bind has one of three answers:
+
+    - Proven, True: 64-bit row indices, which reach every element; or static
+      shapes under which every size and stride of every tensor is a concrete
+      integer of the trace that holds at every launch (``_proven_span``) and
+      every span lies within the limit.
+    - Out of reach, False: a tensor's proven span exceeds the limit.
+    - Not proven, False: neither. No tensor is known to lie out of reach,
+      and a size or stride of one is not proven.
+
+    Whoever plans by this answer gives the last two one plan: a proven bind
+    alone may be handed code that addresses its elements in the row indices'
+    type where it had none. A bind of the
+    kernels that ``ir_passes.index_reach_is_asked`` names is asked about the
+    caller of the call that it is made for, ahead of the first plan that
+    reads the answer, and where it is held it asks every call again before
+    it launches and refuses one that it is not proven for
+    (``host_values.refuse_unheld_launches``): no key of a bind holds the
+    caller. A bind of any other kernel under row indices with a limit is
+    not proven.
+
+    A proof is of what the bind's key holds, and a bind as a whole is not
+    proven where its host code is written in anything but the constructs
+    that the key holds (``unheld_host_value``, a closed list): a size or
+    stride that the host code lays out by anything else is the trace's and
+    no launch's. The next two are said of row indices with a limit, as the
+    rest of this paragraph is: 64-bit ones are proven whoever asks. Asked
+    where no host function is being compiled (a check of a config that is
+    called on its own), there is no host code to hold, and nothing is
+    proven. Nor is anything proven for code that is launched without the
+    bind's dispatch, an export or what Inductor renders of the bind into a
+    graph (``CompileEnvironment.per_call_facts_enforced``). A guarded
+    static AOT worklist can instead check the single-device tensor layouts,
+    tensor classes, and caller modes at its actual generated host entry;
+    its measured candidate and exact static export both enforce that guard.
+
+    Under static shapes the bind's key holds the sizes and strides of its
+    inputs, and Inductor's lowering refuses a graph that keeps one of them
+    symbolic (``lower_helion_kernel``). Without static shapes nothing is
+    proven under 32-bit row indices. Such a bind fixes the sizes and strides
+    of its own launches at most, where it keys the exact input metadata, and
+    its default config is rendered again for sizes and strides that the bind
+    never saw: Inductor's lowering binds a kernel without static shapes to
+    placeholders and renders the bind's default for every size and stride
+    its graph accepts. Under static shapes a size or stride that the trace
+    holds as a symbolic integer is not proven either, whatever its value
+    there: an input from an outer trace has that trace's symbols; a tensor
+    that the kernel allocates has one where a size or stride is computed
+    from an integer argument, which a bind traces as a symbol and serves at
+    every value; and the strides of a tensor that the host code selects
+    among tensors of several layouts are symbols too."""
+    from .host_values import has_static_worklist_call_guard
+
+    # A scalar-dependent search may check the same reach for the offered
+    # row pair. That fact never turns the general bind into a held bind.
+    limit = _index_reach_limit(env)
+    return limit is None or (
+        env.settings.static_shapes
+        and HostFunction.has_current()
+        and (
+            (
+                cute_env_state(env).unheld_host_value is None
+                and (env.per_call_facts_enforced or has_static_worklist_call_guard(env))
+            )
+            or (
+                scalar_worklist
+                and cute_env_state(env).scalar_worklist_eligible
+                and env.per_call_facts_enforced
+            )
+        )
+        and all(
+            (span := _proven_span(env, tensor)) is not None and span <= limit
+            for tensor in _reach_tensors(env)
+        )
+    )
+
+
+def _held_bind_proven(env: CompileEnvironment) -> bool:
+    """``_index_reach_proven`` of a bind that is held, which is what is
+    asked before a bind is planned otherwise than it was.
+
+    A bind is held where its host code is written in the constructs that a
+    bind's key holds and the key holds its caller (``unheld_host_value`` is
+    None): only then are the sizes, the strides and the storages of its
+    trace those of every launch of the key, and a plan, a seed or a guard
+    that a bind did not have rests on those. What no key holds of a call,
+    the classes of its tensors and its torch modes, a held bind asks of
+    every call before it launches (``host_values.refuse_unheld_launches``).
+    The key takes the caller only
+    under static shapes and row indices with a limit
+    (``ir_passes.key_host_values_pass``). So under 64-bit row indices no
+    bind is held, although every tensor lies within reach there: the
+    function is False for every such bind, which keeps the worklist configs
+    it had but for the rules that hold for every bind (an immutable input
+    descriptor needs the proof of a fresh output, no M,N worklist runs over
+    weights stored along N, and the output of a matrix that the groups
+    share is judged, ``_grouped_sink_can_be_read``), and nothing that is
+    added is offered under 64-bit row indices; what is judged of a held
+    bind's destination when it is compiled is left to the launcher there,
+    as it was.
+
+    The proof holds two facts of a worklist's destination that a plan
+    added to a bind rests on, so that neither is asked apart. Its rows lie
+    inside the index type: a grouped store forms a group's row offset, its
+    first row times the row stride, in the type of the row indices, and a
+    destination whose last row lies past that type is a tensor out of
+    their reach. And its base is known: the constructs that a key holds
+    make no tensor but an allocation of the kernel's own, which starts on
+    a 16-byte boundary, so a held bind's destination is such an allocation
+    or an argument, whose bound residue says whether it lies on one
+    (``tcgen05_tma_store_destination_problems`` refuses the store of one
+    that does not). A destination that the host code makes otherwise (a
+    view, a slice, one of several tensors, an operator's result) is no
+    held bind's."""
+    return _index_reach_proven(env) and cute_env_state(env).unheld_host_value is None
+
+
 def _analyze_rank3_rhs_grouped_mma(
     cg: GenerateAST,
     node: Node,
     *,
     axes: _GroupedMmaAxes,
     allow_missing_empty_store: bool = False,
+    device_ir: DeviceIR | None = None,
 ) -> _Rank3RhsGroupedProof | None:
-    """Analyze rank-3 RHS grouped semantics independently of a schedule."""
-    from ..compile_environment import CompileEnvironment
+    """Analyze rank-3 RHS grouped semantics independently of a schedule.
 
+    ``device_ir`` is the IR of a caller that analyzes one before the host
+    function holds it; codegen reads the host function's.
+    """
     # Grouped semantics are recognized only for the rank-2 addmm form emitted
     # by Helion's tiled reduction. Other Aten MMA forms remain supported by the
     # ordinary collective path, but must not enter this analysis through only a
     # subset of the compiler phases.
     if node.target is not torch.ops.aten.addmm.default:
+        return None
+    if device_ir is None:
+        device_ir = HostFunction.current().device_ir
+    if not _grouped_root_starts_at_zero(
+        CompileEnvironment.current(),
+        device_ir,
+        (axes.segment_block_id, axes.m_block_id, axes.n_block_id),
+    ):
         return None
     if not can_codegen_cute_mma_aten(
         node,
@@ -4780,11 +8210,20 @@ def _analyze_rank3_rhs_grouped_mma(
     worklist_lhs = None
     worklist_store = None
     packed_split = None
+    grouped_schedule_runs_root = True
+    sink_can_be_read = False
+    sink_guarded_at_launch = False
     if rhs_info.rhs_packed_group is not None:
         packed_group = rhs_info.rhs_packed_group
         if axes.segment_block_id is None or canonical_block_id(
             packed_group.group_block_id
         ) != canonical_block_id(axes.segment_block_id):
+            return None
+        # As for a host worklist below: with the product in a loop of the
+        # tile loop the warp roles stand where the partition of the per-tile
+        # body does not reach them, and a config that names the worklist is
+        # refused.
+        if k_loop_in_a_loop(cg.codegen_graphs, node.graph):
             return None
         packed_lhs = _rank3_rhs_packed_split_lhs_info(
             cg,
@@ -4803,6 +8242,15 @@ def _analyze_rank3_rhs_grouped_mma(
             node,
             worklist_lhs,
             n_block_id=axes.n_block_id,
+            placed_rows=(
+                packed_group.group_index,
+                rhs_info.rhs_group_count,
+                axes.m_block_id,
+                lhs_info.source_fake,
+                rhs_info,
+                axes.k_block_id,
+                packed_split.layout_tensor,
+            ),
         )
         if worklist_store is None:
             return None
@@ -4811,10 +8259,34 @@ def _analyze_rank3_rhs_grouped_mma(
             output = (
                 output_node.meta.get("val") if isinstance(output_node, Node) else None
             )
-            if not isinstance(output, torch.Tensor) or id(output.untyped_storage()) in {
+            if not isinstance(output, torch.Tensor):
+                return None
+            # A grouped schedule of a matrix that the groups share
+            # reschedules the contraction, which is sound only while the
+            # output is none of the kernel's reads: without the proof of
+            # that a kernel is no grouped kernel. A kernel whose reach is not
+            # proven is one by the storage of its output alone, the storage
+            # of no input: without its grouped plan its default is the
+            # generic lowering's, which addresses a tensor out of reach
+            # outside its storage. What is known against the output of such
+            # a kernel is asked here, once, and kept in the proof: whoever
+            # plans by the proof keeps the plan the kernel had, and whoever
+            # runs a grouped schedule by it refuses the config it compiles.
+            # What the bind does not know of such an output, one that is not
+            # proved fresh, is left to the launch: the schedule's wrapper
+            # gets the alias guard over the kernel's reads and the output.
+            if _index_reach_proven(env):
+                if not _grouped_worklist_has_fresh_sink(cg, env, output):
+                    return None
+            elif id(output.untyped_storage()) in {
                 id(tensor.untyped_storage()) for tensor in env.input_sources
             }:
                 return None
+            else:
+                sink_can_be_read = _grouped_sink_can_be_read(cg, env, output)
+                sink_guarded_at_launch = not _grouped_worklist_has_fresh_sink(
+                    cg, env, output
+                )
             if not _shared_rhs_region_is_exclusive(cg, node, worklist_store.store_node):
                 return None
         if not _rank3_rhs_packed_split_consumers_are_exclusive(
@@ -4835,10 +8307,22 @@ def _analyze_rank3_rhs_grouped_mma(
     elif segment_group is not None:
         if axes.segment_block_id is None:
             return None
+        # A worklist's warp roles are gated where their statements stand in
+        # the per-tile body. With the product in a ``for`` or a ``while`` of
+        # the tile loop they stand in that loop, where the partition of the
+        # per-tile body does not reach them, and a tile through this proof
+        # would allocate TMEM on every pass (KNOWN_GAPS.md,
+        # cute-tcgen05-allocation-after-relinquish): no grouped candidate.
+        # The graphs alone say so, for the seeds at bind time and for every
+        # config alike; a branch on the way decides nothing here.
+        if k_loop_in_a_loop(cg.codegen_graphs, node.graph):
+            return None
         worklist_lhs = _rank3_rhs_segment_lhs_info(
             cg,
             lhs_info,
             rhs_info,
+            device_ir=device_ir,
+            mma=node,
             segment_block_id=axes.segment_block_id,
             m_block_id=axes.m_block_id,
             k_block_id=axes.k_block_id,
@@ -4859,8 +8343,17 @@ def _analyze_rank3_rhs_grouped_mma(
             return None
         layout_tensor = segment_group.metadata_tensor
     else:
-        if axes.segment_block_id is not None or not _is_unmasked_load(lhs_info.load):
+        if (
+            axes.segment_block_id is not None
+            or not _is_unmasked_load(lhs_info.load)
+            or not _per_row_layout_tiles_read_operands(
+                cg, lhs_info, rhs_info, body_node=node, m_block_id=axes.m_block_id
+            )
+        ):
             return None
+        grouped_schedule_runs_root = _per_row_layout_root_covers_operands(
+            env, device_ir, lhs_info, rhs_info, m_block_id=axes.m_block_id
+        )
         if not _rank3_rhs_safe_group_consumed_nodes_exclusive(
             cg,
             rhs_info,
@@ -4877,6 +8370,17 @@ def _analyze_rank3_rhs_grouped_mma(
         if not isinstance(layout_tensor, torch.Tensor):
             return None
 
+    # A worklist's schedule reads its records as the launch has them, a host
+    # worklist's as the launcher copied them from the host table, while the
+    # program's own loads follow its stores: a kernel that stores into the
+    # tensor of the records has no worklist.
+    if worklist_lhs is not None and _kernel_writes_tensor(cg, layout_tensor):
+        return None
+    if worklist_lhs is not None and _worklist_stores_into_a_loaded_tensor(
+        cg, lhs_info, rhs_info, layout_tensor, worklist_store
+    ):
+        return None
+
     return _Rank3RhsGroupedProof(
         lhs=lhs_info,
         rhs=rhs_info,
@@ -4886,6 +8390,9 @@ def _analyze_rank3_rhs_grouped_mma(
         worklist_lhs=worklist_lhs,
         worklist_store=worklist_store,
         packed_split=packed_split,
+        grouped_schedule_runs_root=grouped_schedule_runs_root,
+        sink_can_be_read=sink_can_be_read,
+        sink_guarded_at_launch=sink_guarded_at_launch,
     )
 
 
@@ -4897,9 +8404,43 @@ def _rank3_rhs_grouped_schedule_is_legal(
     """Return whether a requested grouped schedule can lower a semantic proof."""
     if grouped_mode is None and proof.requires_explicit_grouped_mode:
         return False
+    if grouped_mode is not None and not proof.grouped_schedule_runs_root:
+        return False
     return not (
         grouped_mode != TCGEN05_GROUPED_MODE_WORKLIST_NM
         and proof.requires_worklist_nm_schedule
+    )
+
+
+def _rank3_rhs_grouped_loops_run_whole_tiles(
+    env: CompileEnvironment,
+    *,
+    m_block_id: int,
+    n_block_id: int,
+    k_block_id: int,
+    blocks: tuple[int, int, int],
+) -> bool:
+    """Whether the root's M and N ranges and the reduction's range are whole
+    tiles of ``blocks``, as the root's thread layout asks.
+
+    A grouped form that is no worklist gets the tcgen05 role launch's thread
+    layout, one warp along M and a role warp a row, only on whole tiles of
+    the loops' own ranges (``_rank3_rhs_grouped_nt_can_use_specialized_mma``).
+    The lowering has to ask the same: on a root over part of whole-tile
+    operands that ends inside a tile, the operands' extents say whole tiles
+    and the root keeps the SIMT layout, whose block (16 threads along M)
+    holds no MMA or TMA role warp, so a role launch on it never returns.
+    """
+    from .analysis.specialized_mma import _cute_rank3_rhs_static_full_tiles
+
+    bm, bn, bk = blocks
+    return _cute_rank3_rhs_static_full_tiles(
+        env,
+        root_grid_ids=(m_block_id, n_block_id),
+        k_block_id=k_block_id,
+        bm=bm,
+        bn=bn,
+        bk=bk,
     )
 
 
@@ -5060,13 +8601,302 @@ def _grouped_row_union_metadata(
     return groups, m, n, k
 
 
+def _persistent_worklist_scaffold(proof: _Rank3RhsGroupedProof) -> tuple[Node, ...]:
+    """The scalar scaffolding of a worklist that its persistent schedule
+    replaces by constants: the values code generation asks
+    :func:`_grouped_scaffold_value_escapes` about when it lowers a persistent
+    worklist (its ``segment_scalar_replacements``)."""
+    lhs = proof.worklist_lhs
+    assert lhs is not None
+    nodes = [lhs.row_index, lhs.valid_m, lhs.row_start, lhs.group_m]
+    if proof.rhs.rhs_segment_group is not None:
+        nodes.append(proof.rhs.rhs_segment_group.group_load)
+    if proof.worklist_store is not None:
+        nodes += [proof.worklist_store.valid_m, proof.worklist_store.extent_load]
+    return tuple(nodes)
+
+
+def _branch_side(test: object, config: Config) -> bool | None:
+    """Which side of a branch on ``test`` stands under ``config``'s block
+    sizes, where the test reads block sizes alone: what code generation
+    decides for it (``DeviceFunction.evaluate_constexpr_condition``), which
+    compiles that side and drops the other.  None where the device decides."""
+    from ..compile_environment import CompileEnvironment
+    from ..variable_origin import BlockSizeOrigin
+
+    value = test.meta.get("val") if isinstance(test, Node) else test
+    if isinstance(value, (bool, int)):
+        return bool(value)
+    if not isinstance(value, torch.SymBool):
+        return None
+    expr = value._sympy_()
+    if not isinstance(expr, sympy.Basic):
+        return None
+    block_sizes = CompileEnvironment.current().block_sizes
+    origins = HostFunction.current().expr_to_origin
+    sizes: dict[sympy.Basic, sympy.Basic] = {}
+    for symbol in expr.free_symbols:
+        origin_info = origins.get(symbol)
+        if origin_info is None or not isinstance(origin_info.origin, BlockSizeOrigin):
+            return None
+        size = block_sizes[origin_info.origin.block_id].from_config(config)
+        if not isinstance(size, int):
+            return None
+        sizes[symbol] = sympy.Integer(size)
+    return bool(expr.xreplace(sizes))
+
+
+def _statement_graphs(
+    cg: GenerateAST, device_ir: DeviceIR, config: Config
+) -> tuple[torch.fx.Graph, ...]:
+    """The graphs of ``cg`` whose statements stand in the root loop under
+    ``config``: the root's own, those of its loops, both sides of a branch
+    that the device decides, and of a branch that ``config``'s block sizes
+    decide the side that stands (:func:`_branch_side`).  The bind's analysis
+    reads the kernel's graphs, code generation the copies it lowers."""
+    from ...language import _tracing_ops
+    from ..device_ir import control_flow_child_graph_ids
+
+    by_id = {info.graph_id: info.graph for info in cg.codegen_graphs}
+    (root_id,) = device_ir.root_ids
+    graphs = []
+    pending = [root_id]
+    while pending:
+        graph = by_id[pending.pop()]
+        graphs.append(graph)
+        for node in graph.nodes:
+            children = control_flow_child_graph_ids(node)
+            if node.target is _tracing_ops._if:
+                side = _branch_side(node.args[0], config)
+                if side is not None:
+                    children = children[:1] if side else children[1:]
+            pending.extend(children)
+    return tuple(graphs)
+
+
+def _root_tile_statements(
+    cg: GenerateAST, device_ir: DeviceIR, block_ids: tuple[int, ...], config: Config
+) -> tuple[tuple[Node, ...], tuple[Node, ...], tuple[Node, ...]]:
+    """The values, the stores and the loads that hold an element for every
+    row or column of a root tile, among the statements of
+    :func:`_statement_graphs` under ``config``.
+
+    The values are each value, other than a load's, that is a tensor with a
+    dimension of a root tile of ``block_ids``: the tile's own index, a value
+    made at the tile's shape, and what is computed from them or from a load
+    there.  The stores are each store with such a tile in its subscript
+    (``seen[tile] = ...``), or with a tensor of indices there that has one for
+    every row or column of it (``seen[rows] = ...``), whatever it stores.  A
+    scalar of the tile (its begin, its id) names one element and is no such
+    subscript; an offset tile (``tile + 1``) is the tile's index plus a
+    number.  The loads are each load whose value is no scalar, at whatever
+    tile: the loads that a collective matmul's body lowers as placeholders
+    (``memory_ops._cute_load_has_placeholder_value``)."""
+    from ...language import memory_ops
+    from ..compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
+    wanted = {env.canonical_block_id(block_id) for block_id in block_ids}
+
+    def a_root_tile(tile: Node) -> bool:
+        return _rank3_rhs_index_block_id(tile, reduction=False) in wanted
+
+    def one_for_each_element(value: object) -> bool:
+        return isinstance(value, torch.Tensor) and any(
+            (block_id := env.resolve_block_id(size)) is not None
+            and env.canonical_block_id(block_id) in wanted
+            for size in value.shape
+        )
+
+    values = []
+    stores = []
+    loads = []
+    for graph in _statement_graphs(cg, device_ir, config):
+        for node in graph.nodes:
+            if node.op != "call_function":
+                continue
+            if node.target is memory_ops.store:
+                subscripts = node.args[1]
+                if isinstance(subscripts, (list, tuple)) and any(
+                    isinstance(subscript, Node)
+                    and (
+                        one_for_each_element(value := subscript.meta.get("val"))
+                        or (is_block_size_index(value) and a_root_tile(subscript))
+                    )
+                    for subscript in subscripts
+                ):
+                    stores.append(node)
+            elif node.target is memory_ops.load:
+                value = node.meta.get("val")
+                if not (isinstance(value, torch.Tensor) and value.ndim == 0):
+                    loads.append(node)
+            elif one_for_each_element(node.meta.get("val")):
+                values.append(node)
+    return tuple(values), tuple(stores), tuple(loads)
+
+
+def _grouped_worklist_owned_effects(proof: _Rank3RhsGroupedProof) -> set[Node]:
+    """The effects of its root loop that a worklist's proof owns: every store
+    the proof matched. That is the store of the product, the two stores of a
+    worklist whose rows are placed (``grouped_row_placement``), or every
+    store of a worklist's program."""
+    if proof.worklist_store is None:
+        return set()
+    if proof.worklist_store.row_placement is not None:
+        return set(proof.worklist_store.row_placement.stores)
+    if proof.worklist_store.program is not None:
+        # (a program owns every store of its own)
+        return set(proof.worklist_store.program.stores)
+    return {proof.worklist_store.store_node}
+
+
+def _grouped_worklist_owned_loads(proof: _Rank3RhsGroupedProof) -> tuple[Node, ...]:
+    """The loads of its root loop that a worklist's schedule reads itself, as
+    code generation registers them (``_register_collective_handled_loads``):
+    the product's two operands, and the table loads of a worklist whose rows
+    are placed, which its epilogue reads itself (``grouped_row_placement``).
+    A schedule that registers more loads as
+    handled names them here too: of any other load that is no scalar the
+    plan asks code generation's question
+    (:func:`_per_element_statement_beside_the_product`)."""
+    loads = (proof.lhs.load, proof.rhs.load)
+    store = proof.worklist_store
+    if store is not None and store.row_placement is not None:
+        loads += store.row_placement.loads
+    return loads
+
+
+def _per_element_statement_beside_the_product(
+    cg: GenerateAST,
+    device_ir: DeviceIR,
+    matmul_node: Node,
+    block_ids: tuple[int, ...],
+    owned_loads: Collection[Node],
+    owned: Collection[Node],
+    config: Config,
+) -> bool:
+    """Whether a statement beside the product runs for every row or column of
+    a root tile of ``block_ids`` under ``config``'s block sizes.  A collective
+    matmul's body has no lane loop for one, and code generation refuses the
+    worklist (``reject_lane_reads_without_lane_loops``; of a load,
+    ``memory_ops._cute_load_has_placeholder_value``).
+
+    Three questions, of the statements that stand in the root loop under
+    ``config`` (:func:`_root_tile_statements`).  Does a store other than the
+    stores of ``owned`` stand at such a tile, or go through an index for each
+    of its rows or columns?  The worklist's proof has settled which stores are
+    the product's (``owned``: it takes a product that reaches exactly one), so
+    any other store there is a statement of its own, whatever it stores.  Does
+    a value with an element for each row or column of such a tile, or a load
+    that is no scalar, feed a statement that the product does not take over?
+    The walk of the worklist's scaffolding answers, asked from each such value
+    that is not computed from the product and following it into the side of a
+    branch that stands under ``config``: the product's own rows, masks and
+    operands are such values, and they feed the product and its store alone.
+    A store, an effectful call or a loop's bound that takes one requires an
+    element for every row or column. The worklist's schedule refuses such
+    calls (:func:`_per_element_call_effects`).
+    And does a load that is no scalar, other than those the schedule reads
+    itself (``owned_loads``), reach beyond the product's epilogue?  That is
+    code generation's question of such a load, asked by its own function
+    (``memory_ops._cute_value_reaches_beyond_matmul_epilogue``) with the
+    product and ``owned`` where code generation has the matmuls and the stores
+    it registered; it answers where the walk does not, for a load that a loop
+    takes and stores nowhere."""
+    from .memory_ops import _cute_value_reaches_beyond_matmul_epilogue
+
+    values, stores, loads = _root_tile_statements(cg, device_ir, block_ids, config)
+    if any(store not in owned for store in stores):
+        return True
+    computed_from_the_product = _computed_from_the_product(cg, matmul_node)
+    if any(
+        not computed_from_the_product(value)
+        and _grouped_scaffold_value_escapes(cg, value, matmul_node, config)
+        for value in (*values, *loads)
+    ):
+        return True
+    return any(
+        load not in owned_loads
+        and _cute_value_reaches_beyond_matmul_epilogue(
+            load,
+            graphs=cg.codegen_graphs,
+            depends_on_matmul=computed_from_the_product,
+            is_output_store=owned.__contains__,
+        )
+        for load in loads
+    )
+
+
+def _computed_from_the_product(
+    cg: GenerateAST, matmul_node: Node
+) -> Callable[[Node], bool]:
+    """The question whether a value is computed from the product
+    ``matmul_node``, over the graphs of ``cg``."""
+    from .cute_fx_walk import build_inner_outputs_index_from_graphs
+    from .cute_fx_walk import reach_matmul_anchors
+
+    inner_outputs = build_inner_outputs_index_from_graphs(cg.codegen_graphs)
+
+    def computed_from_the_product(value: Node) -> bool:
+        return bool(
+            reach_matmul_anchors(
+                value,
+                target_fx_nodes={matmul_node},
+                inner_outputs_by_graph_id=inner_outputs,
+            )
+        )
+
+    return computed_from_the_product
+
+
+def _per_element_call_effects(
+    cg: GenerateAST,
+    device_ir: DeviceIR,
+    matmul_node: Node,
+    block_ids: tuple[int, ...],
+    config: Config,
+) -> tuple[Node, ...]:
+    """Effectful calls that consume per-element values beside the product.
+
+    The bind and code generator follow the same live values. Stores and
+    control flow have their own checks. Other effects, even calls whose
+    result is unused, must see their input for each element.
+    """
+    from ...language.memory_ops import store
+    from ..device_ir import control_flow_child_graph_ids
+    from ..fx_side_effects import is_impure_node
+
+    values, _stores, loads = _root_tile_statements(cg, device_ir, block_ids, config)
+    computed_from_the_product = _computed_from_the_product(cg, matmul_node)
+    return tuple(
+        dict.fromkeys(
+            escape
+            for value in (*values, *loads)
+            if not computed_from_the_product(value)
+            for escape in _grouped_scaffold_escapes(
+                cg, value, matmul_node, config, element_values_only=True
+            )
+            if escape.op == "call_function"
+            and escape.target is not store
+            and not control_flow_child_graph_ids(escape)
+            and is_impure_node(escape, impure_random=False)
+        )
+    )
+
+
 def analyze_tcgen05_grouped_worklist(
     env: CompileEnvironment,
     device_ir: DeviceIR,
     fact: MatmulFact,
 ) -> Tcgen05GroupedWorklistAnalysis | None:
-    """Analyze a grouped worklist without assuming a compiler config."""
+    """Analyze a grouped worklist without assuming a compiler config.
+
+    One thing is read as a config has it: a branch that block sizes decide,
+    under the block sizes that every worklist config has
+    (``tcgen05_grouped_worklist_block_sizes``)."""
+    from ...runtime.config import Config
     from ..compile_environment import CompileEnvironment
+    from .autotune.heuristics.cute import _block_size_value_reachable
 
     host_function = device_ir.host_function
     if (
@@ -5080,7 +8910,15 @@ def analyze_tcgen05_grouped_worklist(
         return None
     if fact.n_block_id is None and fact.static_n != 0:
         return None
-    graph_view = _MmaSearchGraphView(device_ir.graphs)
+    # An atomic update of the kernel, wherever it stands and whatever it
+    # reads, runs once per CTA beside the warp roles of a persistent tcgen05
+    # matmul, not once per tile, and code generation refuses it
+    # (``reject_atomics_beside_warp_roles``; a grouped plan is never the
+    # one-shot scheduler that it lets pass): no worklist of such a kernel
+    # compiles, so plan none.
+    if device_ir.has_atomic_ops():
+        return None
+    graph_view = _MmaSearchGraphView.of(device_ir)
     if CompileEnvironment.has_current():
         assert CompileEnvironment.current() is env, (
             "grouped worklist analysis must use the provided compile environment"
@@ -5142,8 +8980,83 @@ def analyze_tcgen05_grouped_worklist(
                     node,
                     axes=axes,
                     allow_missing_empty_store=True,
+                    device_ir=device_ir,
                 )
                 if proof is None or not proof.is_worklist:
+                    continue
+                # Code generation replaces a worklist's scalar scaffolding by
+                # constants and takes no worklist whose scaffolding feeds a
+                # statement beside the product (a branch around the product,
+                # a second store of the row index): a config that names the
+                # worklist is refused. Ask what it asks, over the values a
+                # persistent worklist replaces, and plan no worklist where it
+                # answers, so that the default and the seeds name what
+                # compiles.
+                if any(
+                    _grouped_scaffold_value_escapes(
+                        cast("GenerateAST", graph_view), value, node
+                    )
+                    for value in _persistent_worklist_scaffold(proof)
+                ):
+                    continue
+                # A statement beside the product that runs for every row or
+                # column of the root's M or N tile has no lane loop beside a
+                # collective matmul, and code generation refuses the worklist
+                # (``reject_lane_reads_without_lane_loops``). A branch that
+                # block sizes decide is read at the block sizes of a
+                # worklist's configs, its tile and each block of its K loop:
+                # plan none where the statement stands under every K block
+                # that a worklist of this kernel can have, and hand the K
+                # blocks under which it stands to the seeds otherwise, which
+                # are built with the others. A worklist can have a K block
+                # that the kernel's K block size reaches and that divides
+                # the K extent: the two questions the seeds are held to
+                # (``_block_size_value_reachable``, the K extent's
+                # remainder) and code generation's own of the second. Where
+                # the statement stands under each of those the kernel has no
+                # analysis: nothing of a worklist is registered for it.
+                # The branch is read at those block sizes alone: at another
+                # one its test may not even evaluate
+                # (``if 97 % (128 - bk) == 1:`` under a K block of 128), and
+                # the tile of 256 by 128 is every worklist config's, whatever
+                # the kernel's row and column block sizes reach (a device
+                # worklist over 128 rows is one). A kernel
+                # that can have none of them is asked nothing here.
+                k = env.size_hint(proof.rhs.matrix_rows)
+                reachable_block_k = tuple(
+                    block_k
+                    for block_k in TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
+                    if k % block_k == 0
+                    and _block_size_value_reachable(env.config_spec, 2, block_k)
+                )
+                stands_under: list[int] = []
+                for block_k in reachable_block_k:
+                    # A branch whose test cannot be evaluated at a
+                    # worklist's block sizes (``if 97 % (256 - bm) == 1:``
+                    # at its row tile of 256) has no worklist of that K
+                    # block, as a statement that stands under it has none.
+                    try:
+                        stands = _per_element_statement_beside_the_product(
+                            cast("GenerateAST", graph_view),
+                            device_ir,
+                            node,
+                            (axes.m_block_id, axes.n_block_id),
+                            _grouped_worklist_owned_loads(proof),
+                            _grouped_worklist_owned_effects(proof),
+                            Config(
+                                block_sizes=tcgen05_grouped_worklist_block_sizes(
+                                    block_k
+                                )
+                            ),
+                        )
+                    except ZeroDivisionError:
+                        stands = True
+                    if stands:
+                        stands_under.append(block_k)
+                per_element_block_k = tuple(stands_under)
+                if per_element_block_k and all(
+                    block_k in per_element_block_k for block_k in reachable_block_k
+                ):
                     continue
                 rhs_major = proof.rhs.matrix_major
                 if rhs_major == "col":
@@ -5155,13 +9068,140 @@ def analyze_tcgen05_grouped_worklist(
                 groups = proof.rhs.rhs_group_count
                 packed_m = env.size_hint(proof.lhs.source_fake.shape[0])
                 n = env.size_hint(proof.rhs.matrix_cols)
-                k = env.size_hint(proof.rhs.matrix_rows)
                 device_split_sizes = proof.packed_split is not None
                 # Resolve and cache the input path while HostFunction is active.
                 # Seed ranking later replays this path against real bind values.
                 env.tensor_input_source(proof.layout_tensor)
                 env.tensor_input_source(proof.lhs.source_fake)
                 env.tensor_input_source(proof.rhs.source_fake)
+                store_base = (
+                    proof.worklist_store.store_node.args[0]
+                    if proof.worklist_store is not None
+                    else None
+                )
+                destination = (
+                    store_base.meta.get("val") if isinstance(store_base, Node) else None
+                )
+                row_placement = (
+                    proof.worklist_store is not None
+                    and proof.worklist_store.row_placement is not None
+                )
+                program = (
+                    proof.worklist_store is not None
+                    and proof.worklist_store.program is not None
+                )
+                store_tma_addressable = True
+                store_fits_fixed_descriptor = True
+                # Placed rows and a program's values are stored by the lanes, not
+                # through a TensorMap: no descriptor has to address their
+                # destinations.
+                if (
+                    isinstance(destination, torch.Tensor)
+                    and not row_placement
+                    and not program
+                ):
+                    from .tcgen05.store_epilogue import (
+                        tcgen05_tma_store_destination_problems,
+                    )
+
+                    # The bound base residue is read as the operand proofs
+                    # read it, from this bind's argument values.
+                    with _host_function_tma_proof_scope(env, host_function):
+                        store_tma_addressable = (
+                            not tcgen05_tma_store_destination_problems(
+                                env,
+                                destination,
+                                grouped_worklist=True,
+                                device_worklist=device_split_sizes,
+                            )
+                        )
+                        store_fits_fixed_descriptor = store_tma_addressable and not (
+                            _grouped_fixed_d_descriptor_problems(
+                                env,
+                                destination,
+                                n_size=n,
+                                operand_dtype=proof.lhs.source_fake.dtype,
+                            )
+                        )
+                # A caller's output cannot be proved fresh, but the launch
+                # guard keeps it disjoint from the three reads: the same K64
+                # worklist proof then holds with that output borrowed.
+                borrowed = _guarded_grouped_output(
+                    cast("GenerateAST", graph_view), env, proof, registering=True
+                )
+                # (a program's store has no output descriptor to shift, and
+                # its inputs keep the descriptors they had)
+                guarded_worklist_proof = (
+                    borrowed is not None
+                    and not program
+                    and _grouped_ab_k_loop_supported(
+                        cast("GenerateAST", graph_view),
+                        node,
+                        proof,
+                        static_k=fact.static_k,
+                        k_multiple=64,
+                        borrowed=borrowed,
+                    )
+                )
+                # A program that stores into callers' tensors holds the
+                # proof behind the same guard, for the order of its tiles
+                # (it has no output descriptor and keeps its inputs').
+                guarded_program_proof = False
+                if program:
+                    guarded_buffers = _guarded_program_buffers(
+                        cast("GenerateAST", graph_view), env, proof, registering=True
+                    )
+                    guarded_program_proof = (
+                        guarded_buffers is not None
+                        and _grouped_ab_k_loop_supported(
+                            cast("GenerateAST", graph_view),
+                            node,
+                            proof,
+                            static_k=fact.static_k,
+                            k_multiple=64,
+                            borrowed=guarded_buffers,
+                            program_stores=True,
+                        )
+                    )
+                # Placed rows have no output descriptor: the guarded proof
+                # admits their immutable inputs alone.
+                guarded_d_shift_supported = guarded_worklist_proof and not row_placement
+                program_window = proof.worklist_store is not None and (
+                    _worklist_program_stores_a_window(proof.worklist_store)
+                )
+                # (the render's own conjuncts for a one-CTA worklist and for
+                # immutable weights, asked of the program's first store)
+                program_exclusive = (
+                    program
+                    and not program_window
+                    and proof.worklist_store is not None
+                    and isinstance(destination, torch.Tensor)
+                    and (
+                        (borrowed is not None and borrowed.output is destination)
+                        or _grouped_worklist_has_fresh_sink(
+                            cast("GenerateAST", graph_view), env, destination
+                        )
+                    )
+                    and _shared_rhs_region_is_exclusive(
+                        cast("GenerateAST", graph_view),
+                        node,
+                        proof.worklist_store.store_node,
+                    )
+                )
+                # (with every store of a program: what the order of a group's
+                # tiles rests on. A worklist without a program has one store.)
+                k64_worklist_proof = not row_placement and _grouped_ab_k_loop_supported(
+                    cast("GenerateAST", graph_view),
+                    node,
+                    proof,
+                    static_k=fact.static_k,
+                    k_multiple=64,
+                    program_stores=True,
+                )
+                operands_compact = _grouped_worklist_operands_compact(env, proof)
+                owns_every_write = _grouped_worklist_owns_every_write(
+                    cast("GenerateAST", graph_view), proof
+                )
                 return Tcgen05GroupedWorklistAnalysis(
                     seed_facts=Tcgen05GroupedWorklistSeedFacts(
                         groups,
@@ -5170,29 +9210,109 @@ def analyze_tcgen05_grouped_worklist(
                         k,
                         b_major,
                         device_split_sizes,
+                        per_element_block_k,
                     ),
                     metadata_tensor=proof.layout_tensor,
                     packed_tensor=proof.lhs.source_fake,
                     grouped_tensor=proof.rhs.source_fake,
-                    output_dtype=_trace_mma_to_store_dtype(node, device_ir.graphs),
+                    output_dtype=(
+                        destination.dtype
+                        if program and isinstance(destination, torch.Tensor)
+                        else _trace_mma_to_store_dtype(node, device_ir.graphs)
+                    ),
                     device_layout_kind=(
                         proof.packed_split.layout_kind
                         if proof.packed_split is not None
                         else None
                     ),
-                    ab_k_fusion_supported=_grouped_ab_k_loop_supported(
+                    # (both are facts of the worklist's own store: a placed
+                    # worklist keeps neither, whatever its destinations are)
+                    ab_k_fusion_supported=not row_placement
+                    and _grouped_ab_k_loop_supported(
                         cast("GenerateAST", graph_view),
                         node,
                         proof,
                         static_k=fact.static_k,
                     ),
-                    d_shift_supported=_grouped_ab_k_loop_supported(
-                        cast("GenerateAST", graph_view),
-                        node,
-                        proof,
-                        static_k=fact.static_k,
-                        k_multiple=64,
+                    operand_row_view=proof.rhs.rhs_row_view is not None,
+                    d_shift_supported=k64_worklist_proof and not program,
+                    retire_idle_supported=(
+                        proof.packed_split is not None
+                        and proof.packed_split.layout_kind == "offsets"
+                        and guarded_d_shift_supported
                     ),
+                    immutable_inputs_proved=(
+                        proof.worklist_store is not None
+                        and _shared_rhs_region_is_exclusive(
+                            cast("GenerateAST", graph_view),
+                            node,
+                            proof.worklist_store.store_node,
+                        )
+                        and (
+                            borrowed is not None
+                            or (
+                                isinstance(destination, torch.Tensor)
+                                and _grouped_worklist_has_fresh_sink(
+                                    cast("GenerateAST", graph_view), env, destination
+                                )
+                            )
+                        )
+                    ),
+                    store_tma_addressable=store_tma_addressable,
+                    store_fits_fixed_descriptor=store_fits_fixed_descriptor,
+                    operands_compact=operands_compact,
+                    shared_rhs=proof.rhs.rhs_shared_group_count is not None,
+                    sink_can_be_read=proof.sink_can_be_read,
+                    guarded_d_shift_supported=guarded_d_shift_supported,
+                    row_placement=row_placement,
+                    program=program,
+                    program_window=program_window,
+                    program_k64_supported=k64_worklist_proof and program,
+                    guarded_k64_supported=(
+                        guarded_worklist_proof or guarded_program_proof
+                    ),
+                    mn_major_b_offered=b_major == "n"
+                    and _mn_major_b_worklist_offered(
+                        env,
+                        operands_compact=operands_compact,
+                        owns_every_write=owns_every_write,
+                    ),
+                    program_tiles=(
+                        proof.worklist_store.program.tiles
+                        if proof.worklist_store is not None
+                        and proof.worklist_store.program is not None
+                        else frozenset()
+                    ),
+                    program_library_calls=(
+                        proof.worklist_store.program.library_calls
+                        if proof.worklist_store is not None
+                        and proof.worklist_store.program is not None
+                        else 0
+                    ),
+                    program_instructions=(
+                        proof.worklist_store.program.instructions
+                        if proof.worklist_store is not None
+                        and proof.worklist_store.program is not None
+                        else 0
+                    ),
+                    program_exclusive=program_exclusive,
+                    # (a program's immutable inputs: with its one store, the
+                    # proof the plan checks them against)
+                    mn_full_allocation_supported=(
+                        guarded_worklist_proof
+                        if row_placement
+                        else program
+                        and not program_window
+                        and _grouped_ab_k_loop_supported(
+                            cast("GenerateAST", graph_view),
+                            node,
+                            proof,
+                            static_k=fact.static_k,
+                            k_multiple=64,
+                        )
+                    ),
+                    owns_every_write=owns_every_write,
+                    stores_unloaded_rows=_worklist_stores_unloaded_rows(proof),
                     full_coverage_supported=_grouped_full_coverage_semantics(
                         cast("GenerateAST", graph_view), node, proof
                     ),
@@ -5228,6 +9348,17 @@ def analyze_tcgen05_grouped_worklist(
                         )
                         is not None
                     ),
+                    index_reach_proven=_held_bind_proven(env),
+                    scalar_offset_pair=(
+                        owns_every_write
+                        and not row_placement
+                        and not program
+                        and proof.rhs.rhs_row_view is None
+                        and proof.packed_split is not None
+                        and proof.packed_split.layout_kind == "offsets"
+                        and cute_env_state(env).scalar_worklist_eligible
+                        and _index_reach_proven(env, scalar_worklist=True)
+                    ),
                 )
     return None
 
@@ -5258,7 +9389,7 @@ def _tcgen05_grouped_static_seed_has_proof(
     grouped_mode = (
         TCGEN05_GROUPED_MODE_DYNAMIC if require_exact_k else TCGEN05_GROUPED_MODE_STATIC
     )
-    graph_view = _MmaSearchGraphView(device_ir.graphs)
+    graph_view = _MmaSearchGraphView.of(device_ir)
     env_context = contextlib.nullcontext() if CompileEnvironment.has_current() else env
     with env_context, host_function:
         for graph_info in device_ir.graphs:
@@ -5271,6 +9402,7 @@ def _tcgen05_grouped_static_seed_has_proof(
                     cast("GenerateAST", graph_view),
                     node,
                     axes=axes,
+                    device_ir=device_ir,
                 )
                 if proof is None or not _rank3_rhs_grouped_schedule_is_legal(
                     proof,
@@ -5388,6 +9520,11 @@ def _trace_acc_init_node(
             if (
                 _graph_tensor_output_count(current.graph) > 1
                 or _graph_tensor_output_count(graph_info.graph) > 1
+            ) and not (
+                # a members loop carries one accumulator per chain, each
+                # placeholder bound to its own initial value
+                current.graph is graph_info.graph
+                and _is_members_loop_graph(current.graph)
             ):
                 return current
             if current.graph is graph_info.graph:
@@ -5759,6 +9896,89 @@ def _has_non_root_lane_loops(
     return False
 
 
+def _dual_b_tensors_base_aligned(
+    env: CompileEnvironment,
+    dual_b: DualBMatch,
+    *,
+    lhs_tensor: torch.Tensor,
+    rhs0_tensor: torch.Tensor,
+) -> bool:
+    """Verify 16-byte base alignment on every TMA operand and destination of a
+    dual-B match so misaligned views fall back cleanly instead of failing the
+    TensorMap base-alignment check at launch."""
+    from .memory_ops import tensor_proven_base_alignment
+
+    tensors: list[torch.Tensor] = [lhs_tensor, rhs0_tensor]
+    if dual_b.rhs_slot_axis is None:
+        tensors.append(dual_b.rhs2_tensor)
+    if dual_b.combined_tensor is not None:
+        tensors.append(dual_b.combined_tensor)
+    if dual_b.interleaved_store is not None:
+        tensors.append(dual_b.interleaved_store.tensor)
+    return all(tensor_proven_base_alignment(env, t, (16,)) == 16 for t in tensors)
+
+
+def dual_b_base_aligned_provable(
+    env: CompileEnvironment,
+    dual_b: DualBMatch,
+    *,
+    lhs_tensor: torch.Tensor,
+    rhs0_tensor: torch.Tensor,
+) -> bool:
+    """``_dual_b_tensors_base_aligned`` at bind time (for search-surface
+    admission), snapshotting active runtime argument alignments when the
+    runtime has not yet recorded them."""
+    with _host_function_tma_proof_scope(
+        env, HostFunction.current(), keep_recorded=True
+    ):
+        return _dual_b_tensors_base_aligned(
+            env, dual_b, lhs_tensor=lhs_tensor, rhs0_tensor=rhs0_tensor
+        )
+
+
+def _dual_b_config_supported(
+    config: Mapping[str, object],
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    dtype_bytes: int,
+    b_k_major: bool,
+) -> bool:
+    """Shared dual-B config envelope used by both lane-loop suppression and
+    ``plan_tcgen05_pipeline`` so suppression never leaves zero placeholders for
+    a config the planner subsequently declines."""
+    cluster_m = config.get("tcgen05_cluster_m", 1)
+    if cluster_m not in (1, 2):
+        return False
+    if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M:
+        return False
+    if (
+        config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+        != TCGEN05_C_STORE_MODE_NORMAL
+    ):
+        return False
+    is_two_cta = cluster_m == 2 and (
+        bm == TCGEN05_TWO_CTA_BLOCK_M
+        or (bm == 128 and config.get(TCGEN05_CTA_GROUP_CONFIG_KEY) == "two")
+    )
+    if cluster_m == 2 and not is_two_cta:
+        # CtaGroup.ONE under cluster_m=2 disallows role-local TMA store epilogue.
+        return False
+    if not is_two_cta:
+        # On CtaGroup.ONE, sB0 and sB1 split the stage buffer in half along N.
+        # That matches make_smem_layout_b(tiled_mma, (bm, 2*bn, bk)) only when
+        # bk fits in one 128B swizzle atom, no custom smem_swizzle_b override
+        # shrinks the atom, and MN-major B has bn % 64 == 0.
+        if (
+            bk * dtype_bytes > 128
+            or layout_overrides_from_config(config).smem_swizzle_b is not None
+            or (not b_k_major and bn % 64 != 0)
+        ):
+            return False
+    return True
+
+
 def prepare_cute_collective_lane_loop_suppression(
     cg: GenerateAST, graph: torch.fx.Graph
 ) -> None:
@@ -5799,7 +10019,7 @@ def prepare_cute_collective_lane_loop_suppression(
             if candidate.requires_accumulator_seed:
                 continue
             analysis = candidate.operands
-            if tuple(grid_state.block_ids) != analysis.output_block_ids:
+            if tuple(grid_state.block_ids) != analysis.grid_block_ids:
                 continue
             leading_block_id = analysis.leading_passthrough_block_id
             if leading_block_id is not None and (
@@ -5828,6 +10048,7 @@ def prepare_cute_collective_lane_loop_suppression(
             bk = k_loop_info[3]
             if not isinstance(bm, int) or not isinstance(bn, int):
                 continue
+            effective_bn = 2 * bn if candidate.dual_b is not None else bn
             if (
                 _choose_mma_impl(
                     lhs_fake.dtype,
@@ -5838,7 +10059,7 @@ def prepare_cute_collective_lane_loop_suppression(
                         rhs_operand,
                         bm=bm,
                     ),
-                    bn=bn,
+                    bn=effective_bn,
                     bk=bk,
                     config=cg.device_function.config,
                     input_device=lhs_fake.device,
@@ -5854,6 +10075,16 @@ def prepare_cute_collective_lane_loop_suppression(
                 config=cg.device_function.config,
             ):
                 continue
+            if candidate.member_chains and not _tcgen05_member_group_planned(
+                cg.device_function, candidate, bm=bm, bn=bn, bk=bk
+            ):
+                # the plan declines this members loop the same way: every
+                # chain keeps its lowering, over loads the lane loops read
+                continue
+            if candidate.dual_b is not None and not _tcgen05_dual_b_planned(
+                cg.device_function, candidate, bm=bm, bn=bn, bk=bk
+            ):
+                continue
             if (
                 analysis.has_leading_passthrough
                 and not _mma_tiles_are_static_full(analysis, bm=bm, bn=bn, bk=bk)
@@ -5862,7 +10093,9 @@ def prepare_cute_collective_lane_loop_suppression(
                 )
             ):
                 continue
-            if not _operand_infos_exclusive_for_mma(lhs_operand, rhs_operand, node):
+            if candidate.dual_b is None and not _operand_infos_exclusive_for_mma(
+                lhs_operand, rhs_operand, node
+            ):
                 continue
             allowed_k_lane_loops: tuple[DeviceLoopState, ...] = (
                 (k_loop_info[0],)
@@ -5871,7 +10104,7 @@ def prepare_cute_collective_lane_loop_suppression(
             )
             if _has_non_root_lane_loops(cg, allowed_loop_states=allowed_k_lane_loops):
                 continue
-            if not ensure_tcgen05_fragment_epilogue_plan(
+            if candidate.dual_b is None and not ensure_tcgen05_fragment_epilogue_plan(
                 cg.device_function,
                 node,
                 candidate,
@@ -5882,18 +10115,33 @@ def prepare_cute_collective_lane_loop_suppression(
             ):
                 continue
             cute_state = cg.device_function.cute_state
-            _register_collective_handled_loads(
-                cute_state,
+            handled_nodes: list[Node] = [
                 lhs_load,
                 rhs_load,
                 lhs_operand.terminal,
                 rhs_operand.terminal,
-            )
+            ]
+            if candidate.dual_b is not None:
+                rhs2_op = _analyze_mma_operand(
+                    candidate.dual_b.rhs2_node,
+                    env,
+                    allow_slot_slice_rhs=candidate.dual_b.rhs_slot_axis is not None,
+                )
+                assert rhs2_op is not None, (
+                    "matched dual-B secondary operand must remain analyzable"
+                )
+                handled_nodes.extend([rhs2_op.load, rhs2_op.terminal])
+            _register_collective_handled_loads(cute_state, *handled_nodes)
             if grid_state.has_lane_loops():
                 cute_state.request_root_lane_loop_suppression()
             continue
 
         if node.target is torch.ops.aten.addmm.default:
+            if any(
+                c.dual_b is not None and c.dual_b.secondary_dot is node
+                for c in analyzed_candidates.values()
+            ):
+                continue
             with_acc = True
             lhs_node = node.args[1]
             rhs_node = node.args[2]
@@ -6081,6 +10329,13 @@ def prepare_cute_collective_lane_loop_suppression(
                     lhs_fake.shape[0] % bm != 0
                     or rhs_fake.shape[1] % bn != 0
                     or lhs_fake.shape[1] % bk != 0
+                    or not _rank3_rhs_grouped_loops_run_whole_tiles(
+                        env,
+                        m_block_id=m_block_id,
+                        n_block_id=n_block_id,
+                        k_block_id=k_block_id,
+                        blocks=(bm, bn, bk),
+                    )
                 ):
                     continue
                 m_offset_var = grid_state.strategy.offset_var(m_block_id)
@@ -6283,10 +10538,30 @@ class _InitialPrefetchTmaArgs:
     # Empty strings when m_subtile_count == 1.
     tma_gA2: str = ""
     tma_sA2: str = ""
+    # N-paired tiles: second B staging buffer's (gmem, smem) TMA partitions.
+    # Empty strings when n_subtile_count == 1.
+    tma_gB2: str = ""
+    tma_sB2: str = ""
     a_producer_predicate: str | None = None
     # The epilogue warps copy A with ``cp.async`` (``cp_async_operand``):
     # no A TMA copy.
     cp_async_a: bool = False
+    # A members loop (or 1-CTA dual-B): per member its B atom and its
+    # per-tile (gmem, smem) TMA partitions, which fill the stacked B stage
+    # in place of the one B copy.
+    member_b: tuple[tuple[str, str, str], ...] = ()
+    # Members over their own A operands (``tcgen05_member_varies_a``): per
+    # member its A atom and per-tile (gmem, smem) TMA partitions.
+    member_a: tuple[tuple[str, str, str], ...] = ()
+    # Member-major tiles: the member index each tile's member copy is chosen
+    # by (``CuteTcgen05State.member_index_var``); empty for the stacked copies.
+    member_select: str = ""
+    # 2-CTA dual-B specialization (``tcgen05/dual_b.py``): CTA 0 copies B0 and
+    # CTA 1 copies B1 (1 B-copy/CTA vs members' G B-copies/CTA). 1-CTA dual-B
+    # reuses ``member_b`` above.
+    dual_b: bool = False
+    tma_atom_b2: str = ""
+    dual_b_cta_v: str = ""
 
 
 def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
@@ -6302,6 +10577,16 @@ def _tma_copy_a_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
         return ""
     mcast = f", mcast_mask={args.tma_a_mcast_mask}" if args.is_two_cta else ""
     desc = f", tma_desc_ptr={args.tma_desc_ptr_a}" if args.tma_desc_ptr_a else ""
+    if args.member_a:
+        # member-major tiles over the members' own A: the tile's member loads
+        return "".join(
+            f"    if {args.member_select} == cutlass.Int32({g}):\n"
+            f"        cute.copy({atom}, "
+            f"{gmem}[None, {k_offset}], "
+            f"{smem}[None, {args.tma_producer_state}.index], "
+            f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+            for g, (atom, gmem, smem) in enumerate(args.member_a)
+        )
     src = (
         f"    cute.copy({args.tma_atom_a}, "
         f"{args.tma_gA}[None, {k_offset}], "
@@ -6327,14 +10612,52 @@ def _tma_copy_b_src(args: _InitialPrefetchTmaArgs, *, k_offset: str) -> str:
     """
     if not args.use_tma_b:
         return ""
+    if args.dual_b:
+        assert args.is_two_cta and args.dual_b_cta_v
+        assert args.tma_atom_b2 and args.tma_gB2 and args.tma_sB2
+        copy0 = (
+            f"cute.copy({args.tma_atom_b}, "
+            f"{args.tma_gB}[None, {k_offset}], "
+            f"{args.tma_sB}[None, {args.tma_producer_state}.index], "
+            f"tma_bar_ptr={args.tma_barrier_ptr})"
+        )
+        copy1 = (
+            f"cute.copy({args.tma_atom_b2}, "
+            f"{args.tma_gB2}[None, {k_offset}], "
+            f"{args.tma_sB2}[None, {args.tma_producer_state}.index], "
+            f"tma_bar_ptr={args.tma_barrier_ptr})"
+        )
+        return (
+            f"    if {args.dual_b_cta_v} == cutlass.Int32(0):\n"
+            f"        {copy0}\n"
+            "    else:\n"
+            f"        {copy1}\n"
+        )
     mcast = f", mcast_mask={args.tma_b_mcast_mask}" if args.use_tma_b_mcast_mask else ""
     desc = f", tma_desc_ptr={args.tma_desc_ptr_b}" if args.tma_desc_ptr_b else ""
-    return (
-        f"    cute.copy({args.tma_atom_b}, "
-        f"{args.tma_gB}[None, {k_offset}], "
-        f"{args.tma_sB}[None, {args.tma_producer_state}.index], "
-        f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+    copies = args.member_b or (
+        (
+            (args.tma_atom_b, args.tma_gB, args.tma_sB),
+            (args.tma_atom_b, args.tma_gB2, args.tma_sB2),
+        )
+        if args.tma_gB2
+        else ((args.tma_atom_b, args.tma_gB, args.tma_sB),)
     )
+    srcs = [
+        f"    cute.copy({atom}, "
+        f"{gmem}[None, {k_offset}], "
+        f"{smem}[None, {args.tma_producer_state}.index], "
+        f"tma_bar_ptr={args.tma_barrier_ptr}{mcast}{desc})\n"
+        for atom, gmem, smem in copies
+    ]
+    if args.member_select and args.member_b:
+        # member-major over the members' own B: the tile's member loads it
+        srcs = [
+            f"    if {args.member_select} == cutlass.Int32({g}):\n"
+            + textwrap.indent(src, "    ")
+            for g, src in enumerate(srcs)
+        ]
+    return "".join(srcs)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -6362,10 +10685,11 @@ class _PerKiterTmaArgs(_InitialPrefetchTmaArgs):
     exec_active: str
     scalar_load_a: ast.stmt
     scalar_load_b: ast.stmt
-    # ``cluster_n`` is only consulted when ``is_two_cta=True`` to pick the
-    # V-leader vs cluster-leader form for the AB consumer-release predicate
-    # (cute_plan.md §6.12.7). Default 1 preserves byte-identity for the
-    # validated cluster_m=2 cluster_n=1 path.
+    # ``cluster_m`` and ``cluster_n`` are only consulted when ``is_two_cta=True``
+    # to pick the V-leader vs cluster-leader form for the AB consumer-release
+    # predicate (cute_plan.md §6.12.7). Default (1, 1) preserves byte-identity
+    # for the validated cluster_m=2 cluster_n=1 path.
+    cluster_m: int = 1
     cluster_n: int = 1
     # Static-full pipelined TMA loops can drop the per-K runtime full-tile
     # branch and scalar fallback. Non-pipelined/asymmetric paths must keep the
@@ -6383,25 +10707,26 @@ def _tcgen05_two_cta_owner_predicate(
     *,
     is_two_cta: bool,
     gate_exec_warp: bool,
+    cluster_m: int = 1,
     cluster_n: int = 1,
 ) -> str | None:
     """Owner-of-the-V-pair predicate for AB consumer release / MMA issuance.
 
     At ``is_two_cta=True`` V=2; the predicate must fire only on the V-leader
     of each V-pair so the AB consumer-release barrier and MMA issuance are
-    *not* duplicated by the V-non-leader CTA. With ``cluster_n=1`` the only
-    V-pair has V-leader rank 0 (cluster-leader), so the cheaper ``rank == 0``
-    spelling keeps the validated cluster_n=1 predicate shape. With
-    ``cluster_n=2`` there are two V-pairs (V-leaders {0, 2}) so the predicate
-    must use ``rank % 2 == 0``; rank 2 must commit on its own V-pair's empty
-    barrier or the cluster races (cycle-26 hang root cause; see cute_plan.md
-    §6.12.3).
+    *not* duplicated by the V-non-leader CTA. With a single V-pair
+    (``cluster_m <= 2`` and ``cluster_n == 1``) the only V-pair has V-leader
+    rank 0 (cluster-leader), so the cheaper ``rank == 0`` spelling keeps the
+    validated single-pair predicate shape. With two V-pairs (``cluster_n=2``
+    2x2 or ``cluster_m=4`` 4x1, V-leaders {0, 2}) the predicate must use
+    ``rank % 2 == 0``; rank 2 must commit on its own V-pair's empty barrier
+    or the cluster races (cycle-26 hang root cause; see cute_plan.md §6.12.3).
     """
     predicate_terms = []
     if gate_exec_warp:
         predicate_terms.append(exec_active)
     if is_two_cta:
-        if cluster_n > 1:
+        if cluster_n > 1 or cluster_m > 2:
             predicate_terms.append(_TCGEN05_V_LEADER_PREDICATE)
         else:
             predicate_terms.append(_TCGEN05_CLUSTER_LEADER_PREDICATE)
@@ -6512,6 +10837,7 @@ def _build_kloop_pipeline_consumer_if(
             args.exec_active,
             is_two_cta=args.is_two_cta,
             gate_exec_warp=gate_exec_warp,
+            cluster_m=args.cluster_m,
             cluster_n=args.cluster_n,
         ),
         indent="" if args.static_full_tiles else "    ",
@@ -6549,6 +10875,7 @@ def _build_kloop_pipeline_consumer_prefetch_stmts(
         args.exec_active,
         is_two_cta=args.is_two_cta,
         gate_exec_warp=gate_exec_warp,
+        cluster_m=args.cluster_m,
         cluster_n=args.cluster_n,
     )
     if owner_predicate is not None:
@@ -6588,6 +10915,7 @@ def _build_kloop_pipeline_release_if(
         args.exec_active,
         is_two_cta=args.is_two_cta,
         gate_exec_warp=gate_exec_warp,
+        cluster_m=args.cluster_m,
         cluster_n=args.cluster_n,
     )
     advance_src = emit_pipeline_advance(args.tma_consumer_state)
@@ -6611,6 +10939,7 @@ def _build_kloop_pipeline_release_if(
                 args.exec_active,
                 is_two_cta=True,
                 gate_exec_warp=False,
+                cluster_m=args.cluster_m,
                 cluster_n=args.cluster_n,
             )
             assert owner_gate is not None
@@ -6654,6 +10983,7 @@ def _build_tcgen05_mma_accumulate_reset_stmt(
     acc_dtype_str: str,
     gate_exec_warp: bool = True,
     is_two_cta: bool = False,
+    cluster_m: int = 1,
     cluster_n: int = 1,
     runtime_mma_n: str | None = None,
     runtime_instr_desc: str | None = None,
@@ -6714,6 +11044,7 @@ def _build_tcgen05_mma_accumulate_reset_stmt(
         exec_active,
         is_two_cta=is_two_cta,
         gate_exec_warp=gate_exec_warp,
+        cluster_m=cluster_m,
         cluster_n=cluster_n,
     )
     if predicate is None:
@@ -6736,15 +11067,31 @@ def _build_tcgen05_mma_issue_stmt(
     acc_dtype_str: str,
     gate_exec_warp: bool = True,
     is_two_cta: bool = False,
+    cluster_m: int = 1,
     cluster_n: int = 1,
     runtime_mma_n: str | None = None,
     runtime_instr_desc: str | None = None,
     static_mma_n: int | None = None,
+    paired_subtile: tuple[str, str, str, str] | None = None,
 ) -> ast.stmt:
     runtime_args = (runtime_mma_n, runtime_instr_desc, static_mma_n)
     assert all(arg is None for arg in runtime_args) or all(
         arg is not None for arg in runtime_args
     )
+    paired_src = ""
+    if paired_subtile is not None:
+        tiled_mma2, acc_frag2, frag_a2, frag_b2 = paired_subtile
+        paired_src = (
+            "\n"
+            "    cute.gemm(\n"
+            f"        {tiled_mma2},\n"
+            f"        {acc_frag2},\n"
+            f"        [{frag_a2}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]],\n"
+            f"        [{frag_b2}[None, None, cutlass.Int32(_tcgen05_kblk_idx), {mma_stage}]],\n"
+            f"        {acc_frag2},\n"
+            "    )\n"
+            f"    {tiled_mma2}.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, True)"
+        )
     full_issue_src = (
         f"for _tcgen05_kblk_idx in range(cute.size({tcgen05_frag_a}, mode=[2])):\n"
         f"    cute.gemm(\n"
@@ -6755,6 +11102,7 @@ def _build_tcgen05_mma_issue_stmt(
         f"        {acc_frag},\n"
         "    )\n"
         f"    {tiled_mma}.set(cute.nvgpu.tcgen05.Field.ACCUMULATE, True)"
+        f"{paired_src}"
     )
     issue_src = full_issue_src
     if runtime_mma_n is not None:
@@ -6826,6 +11174,7 @@ def _build_tcgen05_mma_issue_stmt(
         exec_active,
         is_two_cta=is_two_cta,
         gate_exec_warp=gate_exec_warp,
+        cluster_m=cluster_m,
         cluster_n=cluster_n,
     )
     if predicate is not None:
@@ -7128,7 +11477,8 @@ def _tcgen05_operand_l2_prefetch_lines(
     ``one_cta_max_lines`` on a one-CTA tile
     (``tcgen05_one_cta_l2_prefetch_max_lines``). With K-major A and B, the
     128-byte lines per operand row: every line of the K extent where the
-    CTA's A and B rows hold at most the budget in all. With an M-major A and
+    CTA's A and B rows hold at most the budget in all (the CTA's footprint,
+    whose lines the tiles sharing a row split among them). With an M-major A and
     an N-major B (``_tcgen05_operand_l2_prefetch_lines_mn_major``) or, on a
     one-CTA tile, mixed majors (``_flat_operand_l2_prefetch_footprint``), the
     footprint's lines in all where they fit the budget: there the count only
@@ -7139,7 +11489,8 @@ def _tcgen05_operand_l2_prefetch_lines(
     first loads then wait on DRAM for ~800 ns. Lines prefetched in that
     window land in L2 instead: one SM pulls ~180 GB/s, so ~72-96 KB per CTA
     arrive before the release, and a footprint that fits runs its whole K
-    loop from L2 (bf16, GB300, CUDA graphs over cold inputs, in one process
+    loop from L2 (as each CTA still prefetched all of its rows' lines:
+    bf16, GB300, CUDA graphs over cold inputs, in one process
     against cuBLAS: 1500x384x384, 128x64 pairs with 576 lines per CTA, 0.95
     -> 1.08; 768x768x384 0.95 -> 1.06; 1500x384x256 +8%, 2000x384x384 +5%).
     A larger footprint competes with the loads it was meant to precede:
@@ -7147,6 +11498,10 @@ def _tcgen05_operand_l2_prefetch_lines(
     1000x1024x1024 (2048) -8%, and so does a partial prefetch of a long K
     (1000x1024x2048, the first 4 lines: -0.8%).
     """
+    if plan.tcgen05_member_major:
+        # each tile reads its member's operand; the prefetch names the plan's
+        # (the first member's)
+        return 0
     # A one-CTA tile takes up to ``one_cta_max_lines``
     # (``tcgen05_one_cta_l2_prefetch_max_lines``: more where most of its grid
     # starts early), a pair's CTA ``TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES``
@@ -7236,6 +11591,143 @@ def _l2_prefetch_stmt(tensor: str, index: str, dim: int, offset: str) -> str:
     )
 
 
+def _build_tma_l2_prefetch(
+    plan: Tcgen05PipelinePlan,
+    args: _InitialPrefetchTmaArgs,
+    *,
+    kblocks: int,
+    names: Callable[[str], str],
+    fn: DeviceFunction,
+) -> ast.If:
+    """The TMA-load warp prefetches its first tile's leading ``kblocks``
+    k-blocks into L2 ahead of its dependent-launch wait
+    (``tcgen05_tma_l2_prefetch_kblocks``): one bulk tensor prefetch per
+    operand and k-block, of the box its own TMA copy loads (a pair's CTA its
+    half).  The tiles reading the same A box (those along N) take turns over
+    its k-blocks, as do those reading the same B box (along M), as the
+    one-tile line prefetch's sharers do (``_build_operand_l2_prefetch``).
+    1024x256x1024 on one-CTA [64, 32, 128] tiles, 4 k-blocks, A's box read
+    by the 8 tiles along N and B's by the 16 along M::
+
+        if tcgen05_ab_producer_state.count == cutlass.Int32(0):
+            tcgen05_l2_tma_pf_first = _helion_tc_pro.mod_nonneg(
+                _helion_tc_pro.floordiv_nonneg(tile_offset_1, 32), 4
+            )
+            for tcgen05_l2_tma_pf_r in cutlass.range_constexpr(1):
+                tcgen05_l2_tma_pf_k = tcgen05_l2_tma_pf_first + cutlass.Int32(
+                    4
+                ) * cutlass.Int32(tcgen05_l2_tma_pf_r)
+                cute.prefetch(tma_atom_a, tma_gA[None, tcgen05_l2_tma_pf_k])
+            ...  # B: from tile_offset_0 // 64 % 4, cute.prefetch(tma_atom_b, ...)
+
+    The ring's count is 0 until the first stage commits, so a persistent
+    CTA prefetches at its first tile only.  Every CTA prefetching all of its
+    boxes' leading k-blocks instead sends L2 each shared box once per
+    sharer, and loses where the boxes are read by many tiles: 256x512x512 on
+    128 one-CTA [64, 16, 128] tiles (A's box read by 32), no prefetch /
+    every CTA its 2 k-blocks / turns over 2: 0.983 / 0.963 / 1.001 of cuBLAS;
+    1024x256x1024, 3 k-blocks: 0.988 / 1.034 / 1.041, 4 in turns 1.049.
+    One instruction per box: the same bytes by per-line ``prefetch`` (32
+    lanes, one line each) gain less (1024x256x1024, every CTA its 4
+    k-blocks: 1.006 against 1.026).  As ``_build_operand_l2_prefetch``, the
+    prefetch is a cache hint: L2 is the point of coherence, so a line the
+    previous grid writes after it was prefetched holds that write when the
+    loads after the wait read it.
+    """
+    src = [f"if {args.tma_producer_state}.count == cutlass.Int32(0):"]
+    # Each entry carries ``(atom, (views...), tile_offset, tile, sharers, guard)``
+    # so an M-paired tile (``args.tma_gA2``) prefetches both A subtiles inside
+    # one sharer-turns loop and a members loop prefetches its members' boxes.
+    b_mcast = max(1, plan.tcgen05_cluster_m // (2 if plan.tcgen05_is_two_cta else 1))
+    b_tile = plan.bm * b_mcast
+    b_boxes = [
+        (atom, (gmem,), f"{args.member_select} == cutlass.Int32({g})")
+        for g, (atom, gmem, _smem) in enumerate(args.member_b)
+    ] or [
+        (
+            args.tma_atom_b,
+            (args.tma_gB, args.tma_gB2) if args.tma_gB2 else (args.tma_gB,),
+            "",
+        )
+    ]
+    if not args.member_select:
+        b_boxes = [(atom, views, "") for atom, views, _guard in b_boxes]
+    a_boxes = [
+        (atom, (gmem,), f"{args.member_select} == cutlass.Int32({g})")
+        for g, (atom, gmem, _smem) in enumerate(args.member_a)
+    ] or [
+        (
+            args.tma_atom_a,
+            (args.tma_gA, args.tma_gA2) if args.tma_gA2 else (args.tma_gA,),
+            "",
+        )
+    ]
+    for atom, views, tile_offset, tile, sharers, guard in (
+        *(
+            (
+                a_atom,
+                a_views,
+                plan.n_offset_var,
+                plan.bn,
+                -(-plan.n_size // plan.bn),
+                a_guard,
+            )
+            for a_atom, a_views, a_guard in a_boxes
+        ),
+        *(
+            (
+                b_atom,
+                b_views,
+                plan.m_offset_var,
+                b_tile,
+                -(-plan.m_size // b_tile),
+                b_guard,
+            )
+            for b_atom, b_views, b_guard in b_boxes
+        ),
+    ):
+        first, r, k = (
+            names(f"tcgen05_l2_tma_pf_{field}") for field in ("first", "r", "k")
+        )
+        step = min(sharers, kblocks)
+        turns = -(-kblocks // step)
+        first_src = (
+            mod_nonneg_expr(fn, floordiv_nonneg_expr(fn, tile_offset, tile), step)
+            if step > 1
+            else "cutlass.Int32(0)"
+        )
+        if atom == args.tma_atom_b and args.dual_b:
+            assert args.is_two_cta and args.dual_b_cta_v
+            assert args.tma_atom_b2 and args.tma_gB2
+            prefetch = [
+                f"if {args.dual_b_cta_v} == cutlass.Int32(0):",
+                f"    cute.prefetch({atom}, {args.tma_gB}[None, {k}])",
+                "else:",
+                f"    cute.prefetch({args.tma_atom_b2}, {args.tma_gB2}[None, {k}])",
+            ]
+        else:
+            prefetch = [f"cute.prefetch({atom}, {view}[None, {k}])" for view in views]
+        if guard:
+            prefetch = [f"if {guard}:", *(f"    {line}" for line in prefetch)]
+        src += [
+            f"    {first} = {first_src}",
+            f"    for {r} in cutlass.range_constexpr({turns}):",
+            f"        {k} = {first} + cutlass.Int32({step}) * cutlass.Int32({r})",
+        ]
+        if turns * step > kblocks:
+            # (the last turn of a tile whose first k-block lies past the
+            # remainder)
+            src += [
+                f"        if {k} < cutlass.Int32({kblocks}):",
+                *(f"            {line}" for line in prefetch),
+            ]
+        else:
+            src.extend(f"        {line}" for line in prefetch)
+    stmt = statement_from_string("\n".join(src) + "\n")
+    assert isinstance(stmt, ast.If)
+    return stmt
+
+
 def _build_operand_l2_prefetch(
     plan: Tcgen05PipelinePlan,
     *,
@@ -7246,14 +11738,19 @@ def _build_operand_l2_prefetch(
     fn: DeviceFunction,
 ) -> ast.stmt:
     """The A/B-load warps prefetch the CTA's operand rows into L2
-    (``_tcgen05_operand_l2_prefetch_lines``). bf16 1500x384x384 on the
-    128x64 pair, one A/B-load warp (each CTA 64 A rows and 32 B rows of six
-    lines)::
+    (``_tcgen05_operand_l2_prefetch_lines``), K-major rows read by several
+    tiles of the one-wave grid split among them (below). bf16 1500x384x384
+    on the 128x64 pair, one A/B-load warp (each CTA 64 A rows and 32 B rows
+    of six lines; A's rows read by the 6 tiles along N, B's by the 12 along
+    M, so each tile prefetches one line of each of its rows)::
 
         tcgen05_l2_pf_rank = cute.arch.make_warp_uniform(
             cute.arch.block_idx_in_cluster()
         ) & cutlass.Int32(1)
         tcgen05_l2_pf_lane = cute.arch.lane_idx()
+        tcgen05_l2_pf_line = _helion_tc_pro.mod_nonneg(
+            _helion_tc_pro.floordiv_nonneg(tile_offset_1, 64), 6
+        )
         for tcgen05_l2_pf_i in cutlass.range_constexpr(2):
             tcgen05_l2_pf_row = tcgen05_l2_pf_lane + cutlass.Int32(32) * cutlass.Int32(
                 tcgen05_l2_pf_i
@@ -7266,17 +11763,20 @@ def _build_operand_l2_prefetch(
             if tcgen05_l2_pf_row < cutlass.Int32(
                 64
             ) and tcgen05_l2_pf_index < cutlass.Int32(1500):
-                for tcgen05_l2_pf_k in cutlass.range_constexpr(6):
+                for tcgen05_l2_pf_r in cutlass.range_constexpr(1):
+                    tcgen05_l2_pf_k = tcgen05_l2_pf_line + cutlass.Int32(
+                        6
+                    ) * cutlass.Int32(tcgen05_l2_pf_r)
                     cute.arch.prefetch(
                         (
                             in0.iterator
                             + tcgen05_l2_pf_index * cutlass.Int64(in0.layout.stride[0])
-                            + cutlass.Int32(64) * cutlass.Int32(tcgen05_l2_pf_k)
+                            + cutlass.Int32(64) * tcgen05_l2_pf_k
                         ).llvm_ptr,
                         cache_level="L2",
                     )
         ...  # the same over the 32 B rows of in1 ([K, N] K-major: row n at
-        ...  # n * in1.layout.stride[1])
+        ...  # n * in1.layout.stride[1]), from line tile_offset_0 // 128 % 6
 
     Each row starts at the operand's own row stride, not at K: a K-major
     operand may be padded (``a[:, :384]`` of a 1500x512 tensor), where
@@ -7368,13 +11868,38 @@ def _build_operand_l2_prefetch(
     # prefetch the first rows' lines over and over.
     analysis = plan.analysis
 
-    for tensor, row_stride, offset, extent, cta_rows in (
+    # Every tile of a one-wave grid row reads the same A rows, every tile of
+    # a grid column the same B rows, and all of them are in flight at once:
+    # the sharers of a row take turns over its lines, the tile with index
+    # ``t`` along the sharing axis taking the lines ``j = t % step + step *
+    # r`` (``step``: the sharers, at most the lines per row), so every line
+    # is prefetched by one tile, or by a few where a row has more sharers
+    # than lines.  Each CTA prefetching all of its rows' lines instead sends
+    # L2 every shared line once per sharer (1024x1024x256 on 128x128 pairs:
+    # 8 MB of requests for 1 MB of operands), issued while the previous
+    # call's last CTAs still run, which finish later for it: the prefetch
+    # then costs more than it saves.  GB300, bf16, CUDA graphs over cold
+    # inputs, of the best library, every line of every row / no prefetch /
+    # the sharers' turns (burst; sustained): on 2x2 clusters, 1024x1024x256
+    # on 128x128 pairs 0.932 / 0.977 / 0.985 (0.930 / 0.987 / 0.974),
+    # 768x768x384 on 128x64 pairs 0.909 / 0.934 / 0.979 (0.909 / 0.944 /
+    # 0.975), 1500x384x384 on 128x64 pairs 1.000 / 0.943 / 1.027 (1.003 /
+    # 0.936 / 1.018); 128x768x768 on 96 one-CTA [64, 16, 128] tiles 0.979 /
+    # 0.971 / 1.019 (0.984 / 0.983 / 1.027).  The turns take every sharer to
+    # run in the one wave (``tcgen05_one_tile_per_cta``, which counts SMs):
+    # on a grid of 2x2 clusters a B200 cannot co-schedule all of, a
+    # later-wave tile prefetches its turns only after the release (slower,
+    # never wrong).
+    for tensor, row_stride, offset, extent, cta_rows, tile_offset, tile, sharers in (
         (
             plan.lhs_arg_name,
             _operand_source_dim(None if analysis is None else analysis.lhs, 0),
             plan.m_offset_var,
             plan.m_size,
             plan.tcgen05_mma_bm // pair,
+            plan.n_offset_var,
+            plan.bn,
+            -(-plan.n_size // plan.bn),
         ),
         (
             plan.rhs_arg_name,
@@ -7382,25 +11907,43 @@ def _build_operand_l2_prefetch(
             plan.n_offset_var,
             plan.n_size,
             plan.tcgen05_mma_bn // pair,
+            plan.m_offset_var,
+            plan.bm,
+            -(-plan.m_size // plan.bm),
         ),
     ):
-        i, row, index, k = (
-            names(f"tcgen05_l2_pf_{field}") for field in ("i", "row", "index", "k")
+        i, row, index, first, r, k = (
+            names(f"tcgen05_l2_pf_{field}")
+            for field in ("i", "row", "index", "line", "r", "k")
         )
+        step = min(sharers, lines)
+        turns = -(-lines // step)
         src += [
+            f"{first} = "
+            + (
+                mod_nonneg_expr(fn, floordiv_nonneg_expr(fn, tile_offset, tile), step)
+                if step > 1
+                else "cutlass.Int32(0)"
+            ),
             f"for {i} in cutlass.range_constexpr({-(-cta_rows // threads)}):",
             f"    {row} = {lane} + cutlass.Int32({threads}) * cutlass.Int32({i})",
             f"    {index} = {offset} + {rank} * cutlass.Int32({cta_rows}) + {row}",
             f"    if {row} < cutlass.Int32({cta_rows}) and {index} < cutlass.Int32({extent}):",
-            f"        for {k} in cutlass.range_constexpr({lines}):",
-            "            "
-            + _l2_prefetch_stmt(
-                tensor,
-                index,
-                row_stride,
-                f"cutlass.Int32({line_elems}) * cutlass.Int32({k})",
-            ),
+            f"        for {r} in cutlass.range_constexpr({turns}):",
+            f"            {k} = {first} + cutlass.Int32({step}) * cutlass.Int32({r})",
         ]
+        prefetch = _l2_prefetch_stmt(
+            tensor, index, row_stride, f"cutlass.Int32({line_elems}) * {k}"
+        )
+        if turns * step > lines:
+            # (the last turn of a tile whose first line lies past the
+            # remainder)
+            src += [
+                f"            if {k} < cutlass.Int32({lines}):",
+                "                " + prefetch,
+            ]
+        else:
+            src.append("            " + prefetch)
     return statement_from_string("if True:\n" + textwrap.indent("\n".join(src), "    "))
 
 
@@ -8434,6 +12977,52 @@ def _trace_mma_to_stores(
     epilogue writes, for its store protocol, TMA legality and C rings. The
     adoption's alias proof reads the bound arguments, so a kernel with such
     a store must be traced inside its host function."""
+    stores = _trace_mma_tile_stores(mma_node, graphs)
+    if not stores:
+        return None
+    # A store of epilogue inputs alone beside the accumulator's
+    # (``out1[tile] = in2[tile].to(torch.float32)``) is one of the epilogue's
+    # output stores: it walks the same subtiles with its own C ring, waits
+    # for the accumulator as the first store and releases it as the last.
+    traced = tuple(stores)
+    return traced + tuple(
+        store
+        for store, _chain in tcgen05_aux_only_epilogue_stores(graphs, mma_node, traced)
+    )
+
+
+def tcgen05_sinks_only(graphs: list[GraphInfo], mma_node: Node) -> bool:
+    """Whether every store ``mma_node``'s accumulator reaches is one of its
+    row-reduction or row-scatter sinks (``tcgen05.row_reduction``,
+    ``tcgen05.row_scatter``): an epilogue that stores no tile."""
+    return _trace_mma_tile_stores(mma_node, graphs) == set() and bool(
+        tcgen05_row_reduction_sinks(graphs, mma_node)
+        or tcgen05_row_scatter_sinks(graphs, mma_node)
+    )
+
+
+def _is_shape_preserving_tensorssa_pointwise(cur: Node, user: Node) -> bool:
+    """Whether ``user`` is a shape-preserving ``PointwiseLowering`` node whose
+    dtype is supported on ``cute.TensorSSA`` (excluding index-remapping ops
+    such as ``prims.rev`` / ``torch.flip``)."""
+    lowering = user.meta.get("lowering")
+    if not isinstance(lowering, PointwiseLowering):
+        return False
+    cur_val = cur.meta.get("val")
+    user_val = user.meta.get("val")
+    if not isinstance(cur_val, torch.Tensor) or not isinstance(user_val, torch.Tensor):
+        return False
+    if tuple(cur_val.shape) != tuple(user_val.shape):
+        return False
+    if not is_tensorssa_dtype(user_val.dtype):
+        return False
+    return user.target is not torch.ops.prims.rev.default
+
+
+def _trace_mma_tile_stores(mma_node: Node, graphs: list[GraphInfo]) -> set[Node] | None:
+    """The stores ``mma_node``'s accumulator reaches through traced ops, its
+    row-reduction and row-scatter sinks left out; ``None`` past an op the trace
+    does not follow."""
     import operator
 
     from ...language import _tracing_ops
@@ -8456,6 +13045,12 @@ def _trace_mma_to_stores(
     if mma_node.graph not in graph_id_of:
         return None
 
+    # A row-reduction or row-scatter sink is an epilogue site but no tile store.
+    sink_nodes = {
+        node
+        for sink in tcgen05_row_reduction_sinks(graphs, mma_node)
+        for node in sink.owned
+    } | {sink.store for sink in tcgen05_row_scatter_sinks(graphs, mma_node)}
     stores: set[Node] = set()
     visited: set[Node] = set()
     stack: list[Node] = [mma_node]
@@ -8465,6 +13060,8 @@ def _trace_mma_to_stores(
             continue
         visited.add(cur)
         for user in cur.users:
+            if user in sink_nodes:
+                continue
             if user.op == "output":
                 graph_id = graph_id_of.get(cur.graph)
                 if graph_id is None:
@@ -8499,22 +13096,12 @@ def _trace_mma_to_stores(
                 or target is operator.getitem
                 or target in TRACE_THROUGH_TARGETS
                 or target in _DTYPE_TRACE_EXTRA_TARGETS
+                or _is_shape_preserving_tensorssa_pointwise(cur, user)
             ):
                 stack.append(user)
                 continue
             return None
-
-    if not stores:
-        return None
-    # A store of epilogue inputs alone beside the accumulator's
-    # (``out1[tile] = in2[tile].to(torch.float32)``) is one of the epilogue's
-    # output stores: it walks the same subtiles with its own C ring, waits
-    # for the accumulator as the first store and releases it as the last.
-    traced = tuple(stores)
-    return traced + tuple(
-        store
-        for store, _chain in tcgen05_aux_only_epilogue_stores(graphs, mma_node, traced)
-    )
+    return stores
 
 
 def _trace_mma_to_store_dtypes(
@@ -8533,6 +13120,14 @@ def _trace_mma_to_store_dtypes(
         fake = tensor_node.meta.get("val")
         if not isinstance(fake, torch.Tensor):
             return None
+        if fake.dtype is torch.bool:
+            val_node = store.args[2] if len(store.args) > 2 else None
+            if not (
+                isinstance(val_node, Node)
+                and val_node.op == "call_function"
+                and val_node.target is torch.ops.prims.convert_element_type.default
+            ):
+                return None
         discovered.add(fake.dtype)
     return frozenset(discovered)
 
@@ -8602,32 +13197,67 @@ def _analyze_packed_split_mma_output_store(
     store = worklist_store.store_node
     tensor_node = store.args[0] if store.args else None
     tensor_fake = tensor_node.meta.get("val") if isinstance(tensor_node, Node) else None
+    if not isinstance(tensor_fake, torch.Tensor):
+        return None
+    env = CompileEnvironment.current()
+    if worklist_store.program is not None:
+        # The planner proved the rows, columns and mask of every store, and
+        # the destinations were judged with them, each as what it is, the
+        # first one as any other: rows of a tensor, or rows of a flat buffer
+        # (``_rank3_rhs_program_store_info``).  The column maps and the
+        # tiles that hold them are judged per configuration.
+        assert (
+            _worklist_program_destination_decline(
+                worklist_store.program.stores,
+                analysis.lhs.source_fake,
+                analysis.rhs.source_fake,
+            )
+            is None
+        )
+        return _MmaOutputStoreAnalysis(
+            explicit_epi_tile_compatible=True,
+            output_column_major=_tcgen05_tma_matrix_major(tensor_fake) == "col",
+            worklist_program=True,
+        )
     subscripts = store.args[1] if len(store.args) > 1 else None
     if (
-        not isinstance(tensor_fake, torch.Tensor)
-        or tensor_fake.ndim != 2
+        tensor_fake.ndim != 2
         or tensor_fake.dtype not in (analysis.lhs.source_fake.dtype, torch.float32)
         or not isinstance(subscripts, list | tuple)
         or len(subscripts) != 2
         or not isinstance(subscripts[1], Node)
     ):
         return None
-    env = CompileEnvironment.current()
+    placement = worklist_store.row_placement
     store_n_block_id = _rank3_rhs_exact_index_block_id(subscripts[1], reduction=False)
     if (
         store_n_block_id is None
         or env.canonical_block_id(store_n_block_id)
         != env.canonical_block_id(analysis.n_block_id)
-        or not env.known_equal(tensor_fake.shape[0], analysis.lhs.source_fake.shape[0])
+        # Placed rows land in a destination of its own row count.
+        or not (
+            placement is not None
+            or env.known_equal(tensor_fake.shape[0], analysis.lhs.source_fake.shape[0])
+        )
         or not env.known_equal(tensor_fake.shape[1], analysis.rhs.matrix_cols)
     ):
         return None
     analyzed_stores = analyze_tcgen05_matmul_store_chains(graphs, mma_node)
+    expected_stores = (store,) if placement is None else placement.stores
     if (
         analyzed_stores is None
-        or len(analyzed_stores) != 1
-        or analyzed_stores[0][0] is not store
-        or analyzed_stores[0][1].steps
+        or tuple(sorted(id(analyzed) for analyzed, _chain in analyzed_stores))
+        != tuple(sorted(id(expected) for expected in expected_stores))
+        or any(chain.steps for _store, chain in analyzed_stores)
+    ):
+        return None
+    if placement is not None and (
+        tensor_fake.dtype != analysis.lhs.source_fake.dtype
+        or any(
+            destination.dtype != tensor_fake.dtype
+            or not env.known_equal(destination.shape[1], analysis.rhs.matrix_cols)
+            for destination in placement.destinations
+        )
     ):
         return None
     return _MmaOutputStoreAnalysis(
@@ -8638,28 +13268,376 @@ def _analyze_packed_split_mma_output_store(
     )
 
 
+def write_beside_collective_matmul(
+    graphs: Sequence[GraphInfo], owned: Collection[Node]
+) -> Node | None:
+    """An effect that stands beside a collective matmul: a node with a side
+    effect under the root loop of ``owned``, the matmul's own effects (its
+    fused epilogue's store, or the stores of its worklist), that is none of
+    them.
+
+    The proofs that make a kernel a tcgen05 candidate look at the contraction
+    and at what reads its nodes.  A statement beside it that reads none of
+    them is outside every such proof, and the collective path runs the rest
+    of the root's body once a thread, not once an element: it refuses a
+    store or an atomic that reads per-element tile coordinates when it
+    generates the code (``kept[tile_n] = other[tile_n]``), and it refuses
+    an impure instruction that would receive a load placeholder.  A
+    source form that makes new tcgen05 candidates asks this first: a kernel
+    with such an effect is none, and keeps the default config and the
+    configs it had.
+
+    What counts is what the device IR's dead-code elimination keeps
+    (``fx_side_effects.is_impure_node``: a store, a prefetch, an atomic, a
+    device print, a breakpoint, an assertion, inline assembly that is not
+    declared pure, a remote copy), less the tracing ops, which are the
+    kernel's structure and no effect of their own.  The graphs read are the
+    root loop's, every graph nested under it, the bodies of its ``if``,
+    ``for`` and ``while`` statements, and after them the combine functions
+    of the ``hl.reduce`` and ``hl.associative_scan`` calls in these graphs:
+    an impure node of a combine function is an effect of the statement
+    that reduces with it.  A random draw counts only as an operation that
+    ``rewrite_implicit_random_ops`` has left (``Node.is_impure`` takes one
+    for impure).  The draws it lowers are, when the planner reads the
+    kernel, arithmetic on a seed and on positions, in a combine function
+    as in the root loop, and one that nothing reads has left no node: such
+    a value reaches memory through an effect or not at all.  Another root
+    loop of the kernel is a grid of its own, which the generic lowering
+    emits whatever the matmul's loop becomes: a row mover in front of
+    ``hl.barrier()`` stores there and stands beside nothing.
+    """
+    from ...language import _tracing_ops
+    from ...language import reduce_ops
+    from ...language import scan_ops
+    from ..device_ir import RootGraphInfo
+    from ..fx_side_effects import is_impure_node
+    from .local_atomic import _reachable_graphs
+
+    structure = (
+        _tracing_ops._for_loop,
+        _tracing_ops._for_loop_step,
+        _tracing_ops._while_loop,
+        _tracing_ops._if,
+        _tracing_ops._phi,
+    )
+    combined = (reduce_ops._reduce, scan_ops._associative_scan)
+    by_id = {info.graph_id: info for info in graphs}
+    nested = [info for info in graphs if not isinstance(info, RootGraphInfo)]
+    for root in graphs:
+        if not isinstance(root, RootGraphInfo):
+            continue
+        read = {info.graph_id: info for info in _reachable_graphs([root, *nested])}
+        # The combine functions follow the statements' graphs, each once.
+        pending = list(read.values())
+        while pending:
+            for node in pending.pop(0).graph.nodes:
+                if node.target in combined:
+                    combine = by_id[cast("int", node.args[0])]
+                    if combine.graph_id not in read:
+                        read[combine.graph_id] = combine
+                        pending.append(combine)
+        nodes = [node for info in read.values() for node in info.graph.nodes]
+        if not any(node in owned for node in nodes):
+            continue
+        for node in nodes:
+            if (
+                node.op == "call_function"
+                and node not in owned
+                and node.target not in structure
+                and is_impure_node(node)
+            ):
+                return node
+    return None
+
+
+def _config_picks_the_side(if_node: Node) -> bool:
+    """Whether a config, not the device, picks the side of ``if_node`` that
+    runs, under every config: its test is a constant, or it reads nothing but
+    block sizes that every config makes integers (a searched block, a fixed
+    one written as an integer).  Codegen folds such a test and emits one side
+    inline (``DeviceFunction.evaluate_constexpr_condition``).  A test on
+    loaded data, on a tile's position or on a block whose size is no integer
+    is the device's."""
+    test = if_node.args[0]
+    value = test.meta["val"] if isinstance(test, Node) else test
+    if isinstance(value, (bool, int)):
+        return True
+    if not isinstance(value, torch.SymBool):
+        return False
+    expr = value._sympy_()
+    if not isinstance(expr, sympy.Basic):
+        return False
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
+    for symbol in expr.free_symbols:
+        info = origins.get(symbol)
+        if info is None or not isinstance(info.origin, BlockSizeOrigin):
+            return False
+        source = env.block_sizes[info.origin.block_id].block_size_source
+        if isinstance(source, FixedBlockSizeSource):
+            if not isinstance(source.value, int):
+                return False
+        elif not isinstance(source, LoopSpecBlockSizeSource):
+            return False
+    return True
+
+
+def _ifs_over(graphs: Sequence[GraphInfo], nodes: Collection[Node]) -> list[Node]:
+    """The ``if`` statements that a node of ``nodes`` runs under, each once,
+    from a node's innermost one outwards.
+
+    A graph can stand under several ids, and an id can have several callers:
+    reduction rolling appends a rolled graph under a new id and points the
+    original entry at the same graph object, and it gives a caller's sweep
+    copies of the bodies the sweep owns, beside their standalone entries.
+    The walk follows every entry of a graph and every caller of an entry, so
+    an ``if`` over any of them counts."""
+    from ...language import _tracing_ops
+    from ..device_ir import control_flow_child_graph_ids
+
+    entries: dict[int, list[int]] = {}
+    for info in graphs:
+        entries.setdefault(id(info.graph), []).append(info.graph_id)
+    callers: dict[int, dict[Node, None]] = {}
+    for info in graphs:
+        for node in info.graph.nodes:
+            for child in control_flow_child_graph_ids(node):
+                callers.setdefault(child, {})[node] = None
+    over: dict[Node, None] = {}
+    walked: set[int] = set()
+    pending = [node.graph for node in nodes]
+    while pending:
+        graph = pending.pop(0)
+        if id(graph) in walked:
+            continue
+        walked.add(id(graph))
+        for graph_id in entries.get(id(graph), ()):
+            for call in callers.get(graph_id, ()):
+                if call.target is _tracing_ops._if:
+                    over[call] = None
+                pending.append(call.graph)
+    return list(over)
+
+
+def _new_program_decline(
+    graphs: Sequence[GraphInfo],
+    *,
+    shifted_loops: bool,
+    stores: Collection[Node],
+) -> Tcgen05EpilogueDecline | None:
+    """What the kernel of a program that is new to the thread-local planner
+    must hold: a program the planner did not take before its later source
+    forms (``fragment_epilogue._planned_before_the_forms``), in one of them
+    or in none.
+
+    * No effect beside the program's ``stores``
+      (``write_beside_collective_matmul``): the collective path refuses a
+      per-element store beside the contraction and an effect consuming a
+      per-element load.
+    * No ``shifted_loops``, a loop of the kernel that is not written to
+      begin at 0 in unit steps (``DeviceIR.noncanonical_task_origin_block_ids``):
+      the planner's proofs for these programs take a tile's begin from 0 up
+      to its loop's extent (``fragment_epilogue._begin_variable``).
+    * No store under an ``if`` whose side the device picks (``_ifs_over``,
+      less the ones a config decides, ``_config_picks_the_side``): the
+      tcgen05 pipeline is planned for a contraction that every tile of the
+      grid runs, and its role partitioner does not enter a branch.  The
+      region check alone does not see this branch: it refuses one that
+      hands a program value on, and a branch that binds the accumulator
+      again after the store hands on none.
+    """
+    beside = write_beside_collective_matmul(graphs, stores)
+    if beside is not None:
+        return _UnsupportedFragment(
+            "E-REGION",
+            "the kernel has an effect of its own beside the contraction's store "
+            "(a statement beside a collective matmul runs once a thread, not "
+            "once an element)",
+            beside,
+        ).decline()
+    if shifted_loops:
+        return Tcgen05EpilogueDecline(
+            "E-LIMIT",
+            "a loop of the kernel is not written to begin at 0 in unit steps "
+            "(tile begins of such a loop are not modelled in the bounds proofs)",
+        )
+    for branch in _ifs_over(graphs, stores):
+        if not _config_picks_the_side(branch):
+            return _UnsupportedFragment(
+                "E-REGION",
+                "the program's store runs under an `if` that the device decides "
+                "(the tcgen05 pipeline is planned for a contraction that every "
+                "tile of the grid runs)",
+                branch,
+            ).decline()
+    return None
+
+
+def _ordinary_epilogue_decline(
+    graphs: list[GraphInfo],
+    *,
+    shifted_loops: bool,
+    stores: Collection[Node],
+    owned: Collection[Node],
+    kept: bool = False,
+) -> Tcgen05EpilogueDecline | None:
+    """Why a program in the planner's later source forms is not planned.
+
+    The forms of ``fragment_epilogue._ordinary_forms`` were admitted into
+    kernels that existed before the planner took them.  A config of such a
+    kernel, saved or written then, must mean what it meant, so the planner
+    keeps its historical admission: a program in these forms must split
+    a view of three or more factors with ``hl.split`` (``cute_reshape.thread_moving_split``: the gate of interleaved
+    panels, ``value.reshape(m, n // 16, 2, 8)``), and stands under no ``if``
+    that a config decides (``_config_picks_the_side``): a branch on block
+    sizes leaves the program out under some configs, and the generic
+    lowering compiles what is left.  Every other kernel keeps the lowering
+    it had in full, with its default config, its seeds and the meaning of
+    each of its configs.
+
+    An ordinary scalar config can exchange two compressed halves when
+    its layout and single store have a proof. Native planning still declines:
+
+    * with several contractions, where the plan, which needs the kernel's
+      only one, could not own the region under any config, and candidacy
+      would only take the tcgen05 search from the other contractions;
+    * where it fails what every new program is asked
+      (``_new_program_decline``): an effect beside the program's
+      ``stores``, ``shifted_loops``, or a store under an ``if`` that the
+      device decides.
+
+    ``kept`` says that the kernel had no lowering to keep: it was a candidate
+    of the tcgen05 search before these forms, and no config planned it
+    (``Tcgen05FragmentEpilogueCandidate.kept``).
+    """
+    stays = (
+        "this kernel stays the candidate it was, which no config plans"
+        if kept
+        else "this kernel keeps its lowering"
+    )
+    if not any(thread_moving_split(node) is not None for node in owned):
+        return Tcgen05EpilogueDecline(
+            "E-LIMIT",
+            "a program in these source forms requires hl.split of a view that "
+            f"factors a dimension of the accumulator's tile into three or more; {stays}",
+        )
+    for branch in _ifs_over(graphs, [*stores, *owned]):
+        if _config_picks_the_side(branch):
+            return _UnsupportedFragment(
+                "E-LIMIT",
+                "a config decides this `if` over the program (the generic lowering "
+                f"can compile the kernel where the config leaves the program out); {stays}",
+                branch,
+            ).decline()
+    contractions = sum(
+        _decode_cute_mma_target(node, graphs=graphs) is not None
+        for graph_info in graphs
+        for node in graph_info.graph.nodes
+    )
+    if contractions != 1:
+        return Tcgen05EpilogueDecline(
+            "E-REGION", f"the kernel has {contractions} contractions, not one"
+        )
+    return _new_program_decline(graphs, shifted_loops=shifted_loops, stores=stores)
+
+
 def _analyze_mma_output_stores(
     mma_node: Node,
     analysis: _MmaOperandAnalysis,
     *,
     graphs: list[GraphInfo],
+    shifted_loops: bool,
 ) -> _MmaOutputStoreAnalysis | None:
     from ..compile_environment import CompileEnvironment
 
-    analyzed_stores = analyze_tcgen05_matmul_store_chains(graphs, mma_node)
-    if analyzed_stores is None:
-        if analyze_tcgen05_fragment_epilogue_candidate(
+    env = CompileEnvironment.current()
+    # A batched contraction that names a batch off its tile's begin, in an
+    # operand's load (``a[batch.end]``) or in a store of its value
+    # (``out[batch.end]``): the block ids read the scalar as the batch tile,
+    # and a tensor-core lowering would load or store the tile's own batch.
+    # The contraction stays what it is and is marked
+    # (``_MmaOutputStoreAnalysis.batch_off_its_begin``): the lowerings that
+    # address the batch at the tile refuse it, and a config under which none
+    # of them takes the contraction keeps the generic lowering, which loads
+    # and stores what the source names.
+    off_its_begin = _names_a_batch_off_its_begin(
+        analysis.lhs
+    ) or _names_a_batch_off_its_begin(analysis.rhs)
+
+    def fragment_epilogue() -> _MmaOutputStoreAnalysis | None:
+        """The thread-local epilogue planner's answer for this accumulator.
+
+        Asked when the code after the contraction is no whitelisted chain, and
+        when it is one whose store the chain path cannot emit: the planner
+        owns such a region, or its reason is what the kernel's user is told.
+
+        A kernel that the preflight held before the planner's later forms,
+        and that compiled under no config then, is not handed to the generic
+        lowering by a decline of the planner's
+        (``analyze_tcgen05_fragment_epilogue_candidate``): a candidate whose
+        program no plan took stays one, refused with each config for the
+        decline's reason (``fragment_epilogue_unplanned``), and a bind that
+        ended at a load of one entry at a scalar of a tile ends the same way.
+        """
+        if tcgen05_sinks_only(graphs, mma_node):
+            # Row-reduction / row-scatter sinks alone: no output tile, so
+            # neither an explicit epilogue tile nor the TMA-store direct-entry
+            # path.
+            # Asked ahead of the planner, which has no tile store to plan
+            # and whose decline or refusal would take the sinks' lowering
+            # from the kernel.  The operands still name their batch: one off
+            # its tile's begin is marked as it is beside a tile store.
+            return _MmaOutputStoreAnalysis(
+                explicit_epi_tile_compatible=False,
+                output_column_major=False,
+                batch_off_its_begin=off_its_begin,
+            )
+        candidate = analyze_tcgen05_fragment_epilogue_candidate(
             graphs,
             mma_node,
             expected_output_block_ids=analysis.output_block_ids,
-        ):
+        )
+        decline, unplanned = candidate.decline, candidate.unplanned
+        if decline is None and unplanned is None and candidate.ordinary_forms:
+            gate = _ordinary_epilogue_decline(
+                graphs,
+                shifted_loops=shifted_loops,
+                stores=candidate.stores,
+                owned=candidate.owned,
+                kept=candidate.kept,
+            )
+            if gate is not None:
+                if candidate.ends_the_bind:
+                    raise unplanned_load_refusal()
+                if candidate.kept:
+                    unplanned = gate
+                else:
+                    decline = gate
+        if decline is None:
             return _MmaOutputStoreAnalysis(
                 explicit_epi_tile_compatible=False,
                 output_column_major=False,
                 requires_fragment_epilogue=True,
+                # The stores of the fragment epilogue's region are asked as
+                # the chains' stores are: ``hl.store(out, [batch.end, tile_m,
+                # tile_n], value)`` takes a value of rank 3, a store that the
+                # region's plans emit at the batch tile's begin or refuse.
+                batch_off_its_begin=off_its_begin
+                or _stores_a_batch_off_its_begin(analysis, list(candidate.stores)),
+                fragment_epilogue_masked=candidate.masked,
+                fragment_epilogue_unplanned=unplanned,
+                fragment_epilogue_planned_before=candidate.planned_before,
             )
+        env.config_spec.tcgen05.note_epilogue_decline(decline)
         return None
-    env = CompileEnvironment.current()
+
+    analyzed_stores = analyze_tcgen05_matmul_store_chains(graphs, mma_node)
+    if analyzed_stores is None:
+        return fragment_epilogue()
+    # Asked are the stores of the epilogue's chains, with the stores it adopts.
+    off_its_begin = off_its_begin or _stores_a_batch_off_its_begin(
+        analysis, [store for store, _chain in analyzed_stores]
+    )
     explicit_epi_tile_compatible = True
     output_column_major: bool | None = None
     radix_layout: RadixStoreLayout | None = None
@@ -8669,16 +13647,29 @@ def _analyze_mma_output_stores(
         tensor_fake = (
             tensor_node.meta.get("val") if isinstance(tensor_node, Node) else None
         )
-        if (
-            not isinstance(tensor_fake, torch.Tensor)
-            or tensor_fake.dtype not in _MMA_SUPPORTED_DTYPES
+        # A chain whose store this path cannot emit for a reason the
+        # thread-local planner may lift (the destination's dtype, the
+        # subscript form, a mask, several stores) is the planner's to judge.
+        # A refused hierarchical layout or store major below is a fact about
+        # the destination, which keeps the generic store lowering.
+        if not isinstance(tensor_fake, torch.Tensor) or tensor_fake.dtype not in (
+            *_MMA_SUPPORTED_DTYPES,
+            torch.bool,
         ):
-            return None
+            return fragment_epilogue()
+        if tensor_fake.dtype is torch.bool:
+            val_node = store.args[2] if len(store.args) > 2 else None
+            if not (
+                isinstance(val_node, Node)
+                and val_node.op == "call_function"
+                and val_node.target is torch.ops.prims.convert_element_type.default
+            ):
+                return fragment_epilogue()
         subscripts = store.args[1] if len(store.args) > 1 else None
         if not isinstance(subscripts, (list, tuple)):
-            return None
+            return fragment_epilogue()
         if len(store.args) > 3 and store.args[3] is not None:
-            return None
+            return fragment_epilogue()
         if exact_tile_block_ids(env, subscripts) != analysis.output_block_ids:
             # A fused view/permute store (the only store of the accumulator)
             # whose address separates into hierarchical row and column
@@ -8686,7 +13677,7 @@ def _analyze_mma_output_stores(
             # chain runs on the accumulator's registers as for any store; only
             # the TMA store addresses the destination.
             if len(analyzed_stores) != 1:
-                return None
+                return fragment_epilogue()
             radix_layout = _mma_output_radix_layout(store, analysis)
             if radix_layout is None:
                 return None
@@ -8715,6 +13706,7 @@ def _analyze_mma_output_stores(
     return _MmaOutputStoreAnalysis(
         explicit_epi_tile_compatible=explicit_epi_tile_compatible,
         output_column_major=bool(output_column_major),
+        batch_off_its_begin=off_its_begin,
     )
 
 
@@ -8895,6 +13887,581 @@ def _tcgen05_fp32_lowering_blocked(
     return analyze_tcgen05_matmul_store_chains(cg.codegen_graphs, node) is None
 
 
+# The block sizes every worklist seed carries (rows, columns, K).
+_WORKLIST_SEED_CARRIER_TILE = (256, 128, 64)
+
+
+def _worklist_bind_unseeded(
+    packed: torch.Tensor,
+    rhs: _MmaOperandInfo,
+    *,
+    block_ids: tuple[int, int, int],
+) -> str | None:
+    """What of this bind keeps the worklist heuristic from seeding a
+    worklist (``CuteTcgen05GroupedWorklistHeuristic``), as the phrase of a
+    decline, or None.
+
+    A proof that gives a kernel a worklist of a form of its own (placed
+    rows, a program) runs before the search surface, and makes the kernel a
+    tcgen05 candidate: its block sizes are narrowed to tcgen05 tiles and
+    the seeds it had go (``enable_cute_tcgen05_search``).  The heuristic
+    seeds afterwards, and nothing withdraws a search: a bind it does not
+    seed would be left with neither a worklist nor the default and the
+    seeds it had.  So such a proof asks of the bind what the heuristic and
+    the planner ask of it, in facts that read the same before the search
+    surface, in the heuristic's analysis and in code generation:
+
+    - The block sizes every worklist seed carries, 256 rows by 128 columns
+      by 64 of K, in whole tiles of the static extents: the planner
+      searches the power-of-two divisors of a grouped GEMM's static
+      extents (``_plan_cute_tcgen05_search_candidate``), and the heuristic
+      seeds where the search holds those sizes (``_eligible_inputs``).  The
+      three blocks are the kernel's only block sizes, in that order
+      (``_tcgen05_grouped_worklist_structural_fact``), and a range one was
+      registered with holds its size.  (An operand of 128 rows in all gets
+      the 256-row tile too where its layout is a table of offsets,
+      ``expose_grouped_offset_m_pair``; no proof follows that one case, and
+      such a kernel stays what it was.)
+    - Operands of one 16-bit float type (the same function).
+    - ``A`` and the weights compact, a group's matrix behind the one before
+      it in either of its two layouts (the planner's ``contiguous_a_packed``
+      and ``contiguous_b_grouped``: ``_grouped_worklist_operands_compact``),
+      and both addressable by a TensorMap
+      (``host_function_matmul_operands_tma_provable``).
+    """
+    env = CompileEnvironment.current()
+    spec = env.config_spec
+    extents = tuple(
+        env.block_sizes[env.canonical_block_id(block_id)].size for block_id in block_ids
+    )
+    tiles = (
+        "whole tiles of 256 rows, 128 columns and 64 of K, the kernel's three "
+        "block sizes"
+    )
+    if (
+        len(spec.matmul_facts) != 1
+        or len(spec.block_sizes) != len(block_ids)
+        or any(
+            type(extent) is not int or extent % tile
+            for extent, tile in zip(extents, _WORKLIST_SEED_CARRIER_TILE, strict=True)
+        )
+    ):
+        return tiles
+    (fact,) = spec.matmul_facts
+    registered = spec.block_sizes.valid_block_ids()
+    for index, (block_id, fact_block_id, tile) in enumerate(
+        zip(
+            block_ids,
+            (fact.m_block_id, fact.n_block_id, fact.k_block_id),
+            _WORKLIST_SEED_CARRIER_TILE,
+            strict=True,
+        )
+    ):
+        if (
+            fact_block_id is None
+            or fact_block_id not in registered
+            or spec.block_sizes.block_id_to_index(fact_block_id) != index
+            or env.canonical_block_id(fact_block_id) != env.canonical_block_id(block_id)
+        ):
+            return tiles
+        bounds = spec.block_sizes[index].registered_bounds
+        if bounds is not None and not bounds[0] <= tile <= bounds[1]:
+            return tiles
+    weights = rhs.source_fake
+    layout = (
+        "A and the weights of one 16-bit float type, each compact (a row "
+        "behind the one before it, a group's matrix behind the one before "
+        "it) and addressable by a TensorMap"
+    )
+    if (
+        fact.lhs_dtype not in (torch.float16, torch.bfloat16)
+        or fact.rhs_dtype != fact.lhs_dtype
+        or tuple(packed.stride()) != (packed.shape[1], 1)
+        or weights.ndim != 3
+    ):
+        return layout
+    inner, last = weights.shape[1], weights.shape[2]
+    if tuple(weights.stride()) not in (
+        (inner * last, last, 1),
+        (inner * last, 1, inner),
+    ):
+        return layout
+    # (the proof runs again in code generation, on the bind's recorded facts)
+    with _host_function_tma_proof_scope(
+        env, HostFunction.current(), keep_recorded=True
+    ):
+        if not (
+            _tcgen05_tma_tensor_is_aligned(env, packed)
+            and _tcgen05_tma_tensor_is_aligned(env, weights)
+        ):
+            return layout
+    return None
+
+
+def _mn_worklist_tile_unseeded(
+    env: CompileEnvironment,
+    packed: torch.Tensor,
+    rhs: _MmaOperandInfo,
+    *,
+    groups: int,
+    block_ids: tuple[int, int, int],
+    output_bytes: int,
+    output_staging: str,
+    column_tile: int = 128,
+) -> str | None:
+    """What keeps the worklist heuristic from seeding an M,N worklist of
+    ``column_tile`` columns for this bind, as a phrase about the
+    orientation, or None: the heuristic's own conditions
+    (``tcgen05_grouped_mn_tile_unseeded``), asked of a bind that
+    ``_worklist_bind_unseeded`` accepts, in the facts a proof ahead of the
+    search surface has.  ``output_staging`` is what the bind's store keeps
+    in shared memory (``_grouped_worklist_output_staging``).  The smallest
+    tile is 128 columns."""
+    columns, reduction = (
+        env.block_sizes[env.canonical_block_id(block_id)].size
+        for block_id in block_ids[1:]
+    )
+    return tcgen05_grouped_mn_tile_unseeded(
+        groups=groups,
+        n=cast("int", columns),
+        k=cast("int", reduction),
+        b_major="k" if rhs.matrix_major == "col" else "n",
+        dtype_bytes=packed.dtype.itemsize,
+        output_dtype_bytes=output_bytes,
+        capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+        column_tile=column_tile,
+        output_staging=output_staging,
+        # (a proof that asks this owns every effect of its root loop, and
+        # ``_worklist_bind_unseeded`` has found its operands compact)
+        mn_major_b_offered=_mn_major_b_worklist_offered(
+            env,
+            operands_compact=True,
+            owns_every_write=True,
+        ),
+    )
+
+
+def _nm_worklist_tile_unseeded(
+    env: CompileEnvironment,
+    packed: torch.Tensor,
+    *,
+    groups: int,
+    block_ids: tuple[int, int, int],
+    output_bytes: int,
+    output_staging: str,
+    column_tile: int,
+) -> str | None:
+    """What keeps the worklist heuristic from seeding an N,M worklist whose
+    row clusters hold ``column_tile`` columns (128 a CTA), as a phrase about
+    the orientation, or None: the heuristic's own condition
+    (``tcgen05_grouped_nm_tile_unseeded``), asked of a bind that
+    ``_worklist_bind_unseeded`` accepts, in the facts a proof ahead of the
+    search surface has.  ``output_staging`` is what the bind's store keeps
+    in shared memory (``_grouped_worklist_output_staging``)."""
+    columns, reduction = (
+        env.block_sizes[env.canonical_block_id(block_id)].size
+        for block_id in block_ids[1:]
+    )
+    return tcgen05_grouped_nm_tile_unseeded(
+        groups=groups,
+        n=cast("int", columns),
+        k=cast("int", reduction),
+        dtype_bytes=packed.dtype.itemsize,
+        output_dtype_bytes=output_bytes,
+        capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+        cluster_m=column_tile // 128,
+        output_staging=output_staging,
+    )
+
+
+def _worklist_program_unseeded(
+    env: CompileEnvironment,
+    tiles: frozenset[tuple[bool, int]],
+    packed: torch.Tensor,
+    rhs: _MmaOperandInfo,
+    *,
+    block_ids: tuple[int, int, int],
+    window: bool,
+) -> str | None:
+    """Why the worklist heuristic seeds none of ``tiles``, those in which a
+    lane holds a program, as the end of the sentence "the lanes of a
+    worklist hold what an output of the program reads ..."; or None where it
+    seeds one of them.
+
+    The heuristic prices its seeds against a CTA's shared memory, which the
+    layout of the groups shares with the operand stages and with what the
+    program's store keeps there (``window``: the source's first row of
+    every group, for a program that stores into rows of a flat buffer), and
+    the tiles are asked the heuristic's own conditions.  An N,M tile is
+    seeded where one operand stage of a device tile of its row cluster fits
+    (``_nm_worklist_tile_unseeded``).  An M,N tile is seeded where the
+    weights lie along K, or along N on a column tile of whole swizzle units,
+    the columns of all groups are within 32 bits, and two operand stages of
+    the tile fit (``_mn_worklist_tile_unseeded``).
+    (The seeds are priced with the output element of the program's first
+    store, which has the operands' type.)
+
+    A bind that is not held (``_held_bind_proven``, the heuristic's own
+    question: one of its tensors is not proven to lie within the reach of
+    its row indices, as a destination whose rows lie further apart than the
+    index type holds among them; or its key does not hold it, as under
+    64-bit row indices) keeps the worklist
+    plan it had (``Tcgen05GroupedWorklistAnalysis.index_reach_proven``): the
+    heuristic adds no M,N seed to it, and lists the candidates of its N,M
+    families as it did, their rings not judged.  Its device tiles are priced
+    there as at any bind, and a family's shallowest ring takes more than a
+    device tile's one stage.  So there an M,N tile has no seed, and an N,M
+    tile is asked the same condition as at any bind.
+
+    So a program has no seed where none of its tiles has one: a column tile
+    that weights stored along N are not seeded on for a program whose lanes
+    are M,N lanes alone, and the layout of many thousand groups for any.
+    The tiles themselves are not narrowed to the seeded ones: a config that
+    names a tile without a seed is held to its footprint, as one of any other
+    tile is.
+    """
+    staging = _grouped_worklist_output_staging(
+        row_placement=False, program=True, window=window
+    )
+    reach_proven = _held_bind_proven(env)
+    unheld = (
+        "has no seed where the bind is not held (64-bit row indices, or host "
+        "code that a bind's key does not hold)"
+        if _index_reach_proven(env)
+        else "has no seed where a tensor of the kernel is not proven to lie "
+        "within the reach of its row indices"
+    )
+    output_bytes = packed.dtype.itemsize
+    why: dict[bool, str] = {}
+    for transposed, columns in sorted(tiles):
+        if transposed:
+            fact = _nm_worklist_tile_unseeded(
+                env,
+                packed,
+                groups=rhs.rhs_group_count,
+                block_ids=block_ids,
+                output_bytes=output_bytes,
+                output_staging=staging,
+                column_tile=columns,
+            )
+        else:
+            fact = (
+                _mn_worklist_tile_unseeded(
+                    env,
+                    packed,
+                    rhs,
+                    groups=rhs.rhs_group_count,
+                    block_ids=block_ids,
+                    output_bytes=output_bytes,
+                    output_staging=staging,
+                    column_tile=columns,
+                )
+                if reach_proven
+                else unheld
+            )
+        if fact is None:
+            return None
+        why.setdefault(transposed, fact)
+    if True not in why:
+        return f"in the M,N orientation alone, which {why[False]}"
+    return "in tiles without a seed: the N,M orientation " + (
+        f"{why[True]}, and the M,N orientation {why[False]}"
+        if False in why
+        else why[True]
+    )
+
+
+def _placed_rows_bind_is_seeded(
+    env: CompileEnvironment,
+    placement: GroupedRowPlacement,
+    packed: torch.Tensor,
+    rhs: _MmaOperandInfo,
+    *,
+    groups: int,
+    block_ids: tuple[int, int, int],
+) -> bool:
+    """Whether the worklist heuristic seeds an M,N worklist for this bind of
+    a placed kernel (``CuteTcgen05GroupedWorklistHeuristic``).
+
+    The placement is proven before the search surface, which makes the
+    kernel a tcgen05 candidate, and the heuristic seeds afterwards: the
+    proof asks of the bind what every worklist of a form of its own asks
+    (``_worklist_bind_unseeded``), and what an M,N worklist asks besides:
+
+    - The weights K-major, or the transposed view of stored ones at a bind
+      that is offered the M,N worklist on them (its MN-major B).
+    - The smallest M,N tile, 128 rows by 128 columns on two operand
+      stages, within the device's shared memory, which the layout of
+      many groups exceeds, and the columns of every group within Int32
+      (``_tcgen05_grouped_mn_device_tile_seeds``).
+    - A bind that is held (``_held_bind_proven``: every tensor proven
+      within the reach of the row indices, by host code and a caller that
+      the bind's key holds): any other keeps the plan it had and is offered
+      nothing that the heuristic adds
+      (``Tcgen05GroupedWorklistAnalysis.index_reach_proven``), and the M,N
+      worklist of a placed kernel, which had none, is one of those. No
+      bind is held under 64-bit row indices, so no kernel is placed there.
+      Not placed, the kernel has its generic lowering, as it had, and a
+      config of the placed form is refused for it by name.
+    - What the launch of a placed worklist asks before it reads an offset,
+      of the bind's sizes: a grid of no more clusters than an Int32 counts
+      at the smallest tile, 128 rows by 128 columns
+      (``_tcgen05_grouped_device_split_total_clusters``; every other seed
+      has fewer).  The cluster bound is conservative: it is taken at the
+      tile of the most clusters, so it also declines a bind of which a
+      larger tile would launch.  (What the launch asks of the tensors'
+      devices is ``_placed_rows_on_one_device``, asked last.)
+    """
+    if not _held_bind_proven(env):
+        return False
+    if _worklist_bind_unseeded(packed, rhs, block_ids=block_ids) is not None:
+        return False
+    # (the launch's cluster bound, at the tile of the most clusters; the
+    # extents are whole tiles of the bind's static sizes, asked above)
+    rows, columns = (
+        env.block_sizes[env.canonical_block_id(block_id)].size
+        for block_id in block_ids[:2]
+    )
+    if (
+        groups * -(-cast("int", rows) // 128) * -(-cast("int", columns) // 128)
+        > (1 << 31) - 1
+    ):
+        return False
+    # (the heuristic sizes the output ring by the stores' one dtype, or by
+    # the operands' where the two destinations differ)
+    output_dtypes = {destination.dtype for destination in placement.destinations}
+    output_bytes = (
+        output_dtypes.pop() if len(output_dtypes) == 1 else packed.dtype
+    ).itemsize
+    return (
+        _mn_worklist_tile_unseeded(
+            env,
+            packed,
+            rhs,
+            groups=groups,
+            block_ids=block_ids,
+            output_bytes=output_bytes,
+            output_staging=_grouped_worklist_output_staging(
+                row_placement=True, program=False
+            ),
+        )
+        is None
+    )
+
+
+def _placed_rows_on_one_device(
+    env: CompileEnvironment, placement: GroupedRowPlacement, packed: torch.Tensor
+) -> bool:
+    """Whether the tables and both destinations of ``placement`` are on the
+    device of the ``packed`` rows, which the launch of a placed worklist
+    asks (``_validate_tcgen05_grouped_placed_rows``; the supported form of
+    peer memory is a tensor of that device that maps it): a bind on another
+    device would get a default that no launch takes.
+
+    A kernel's key holds the type and the capability of one device of a
+    call and no tensor's device index, so the answer is made a fact of the
+    key (``placed_rows_one_device``): a call with a destination on another
+    device then has a bind of its own.  The fact reads the call's
+    arguments, so the five tensors are arguments of the kernel: a table or
+    a destination that the kernel's host code allocates is on a device the
+    key does not hold, and such a bind is not placed.
+
+    Asked behind every question of the store proof that the devices do not
+    answer, of the one contraction whose bind would be placed: a bind that
+    is declined before has no such fact in its key.  A module exported
+    without Helion keeps no key: the export writes the fact of a bind that
+    has it into the module as a check of each call's five tensors
+    (``standalone._input_specializations``,
+    ``_standalone_validate_one_device``), whatever config is exported."""
+    from .grouped_row_placement import PLACED_ROWS_ONE_DEVICE_KEY
+    from .grouped_row_placement import placed_rows_one_device
+
+    tensors = (packed, placement.routes, placement.owners, *placement.destinations)
+    sources = [env.tensor_input_source(tensor) for tensor in tensors]
+    if any(source is None for source in sources):
+        return False
+    env.register_runtime_input_specialization(
+        PLACED_ROWS_ONE_DEVICE_KEY,
+        RuntimeInputSpecialization(
+            sources=tuple(source for source in sources if source is not None),
+            classifier_identity=PLACED_ROWS_ONE_DEVICE_KEY,
+            classifier=placed_rows_one_device,
+            export_metadata_properties=frozenset(("device",)),
+        ),
+    )
+    return placed_rows_one_device(tensors)
+
+
+def _placed_destinations_lie_apart(
+    env: CompileEnvironment,
+    placement: GroupedRowPlacement,
+    operands: tuple[torch.Tensor, ...],
+) -> bool:
+    """Whether the bind shows each destination of ``placement`` apart from
+    every tensor the placed kernel loads: ``operands`` (the packed rows, the
+    weights and the layout) and the two tables.
+
+    A placed kernel is a grouped worklist, whose launch refuses a
+    destination that overlaps a loaded tensor
+    (``_grouped_worklist_alias_plan``), and the generic lowering runs such
+    a call.  So a bind whose own arguments may overlap that way is not
+    placed: its default would refuse the call it was bound from.  Apart is
+    what the bind proves apart (``tensors_have_proven_disjoint_storage``,
+    with the storage facts of the call the bind is made from): a tensor
+    that the kernel allocates and a tensor of the caller, and two arguments
+    in separate allocations.  The kernel's key holds the span of each
+    argument's allocation and no tensor's own bytes, so a destination in
+    the allocation of a loaded tensor is not proved apart whether or not
+    their bytes overlap, and the kernel has its generic lowering for both.
+    The destinations are not compared with each other: both are stored, in
+    rows that the owners' table tells apart."""
+    loaded = (*operands, placement.routes, placement.owners)
+    return all(
+        tensors_have_proven_disjoint_storage(
+            env, destination, tensor, allow_unbound=True
+        )
+        for destination in placement.destinations
+        for tensor in loaded
+    )
+
+
+def _rank3_rhs_placed_store_info(
+    cg: GenerateAST,
+    stores: tuple[Node, ...],
+    worklist_lhs_info: _Rank3RhsWorklistLhsInfo,
+    *,
+    group_index: Node,
+    groups: int,
+    m_block_id: int,
+    n_block_id: int,
+    k_block_id: int,
+    packed: torch.Tensor,
+    rhs: _MmaOperandInfo,
+    layout: torch.Tensor,
+) -> _Rank3RhsWorklistStoreInfo | None:
+    """The store proof of a worklist whose rows are placed through a table
+    (``grouped_row_placement``): two stores of the accumulator, one per
+    destination tensor.
+
+    A group may run past the ``packed`` operand: the source's masked gather
+    reads a row behind the operand's last row as zeros and stores its
+    result at the row's destination.  The worklist reads those rows through
+    the operand's row map, which ends at the operand's last row, and a map
+    that the kernel rewrites for a group gives the zeros without a fetch
+    outside the operand only where it holds the device's fetch window
+    (``tensormap_fetch_window``).  An operand with fewer
+    elements than the window cannot hold it: such a kernel is not placed
+    and keeps its generic lowering.
+
+    So does a kernel without static shapes.  A placed worklist addresses
+    its operands at the sizes and strides the binding traced, and a binding
+    of a kernel without static shapes serves calls it was not traced from:
+    Inductor binds such a kernel from placeholders
+    (``template_buffer.lower_helion_kernel``), in which each stride its
+    graph keeps symbolic is 1.  That binding would choose the placed
+    worklist as its default config, and the render for a graph that keeps
+    a stride of the operand or of the weights symbolic refuses it.  Not
+    placed, the kernel has its generic lowering as its default and in
+    every graph.
+
+    And so does a kernel with an effect besides the two placed stores
+    under their root loop (``write_beside_collective_matmul``: a store, an
+    atomic, a prefetch, a print, an impure instruction): a statement beside
+    the contraction is outside this proof, and the collective path refuses
+    one that reads per-element tile coordinates when it generates the code
+    and runs any other once a thread, so the worklist default of such a
+    kernel would not render, or would not do what the source does.
+
+    And so does a kernel whose ``layout`` the worklist's schedule cannot
+    read in the type of the row indices
+    (``worklist_schedule_reads_layout``): 64-bit indices, which a kernel
+    has by its ``index_dtype`` or, chosen for it, with an operand of more
+    than ``2**31 - 1`` elements, over the 32-bit offsets or sizes of its
+    groups, for one.  The render would refuse the worklist configs of such
+    a kernel, the default among them.
+
+    And so does a bind the worklist heuristic gives no M,N worklist
+    (``_placed_rows_bind_is_seeded``): proven placed, the kernel is a
+    tcgen05 candidate, and without a worklist seed it would have neither
+    the worklist nor the default and the seeds of its generic lowering.
+    A bind that has such a seed is placed whether or not the heuristic
+    promotes a default from its seeds (``should_promote``): one without
+    has the plain default of the search surface.
+
+    And so does a bind that does not prove each destination apart from
+    every tensor the kernel loads (``_placed_destinations_lie_apart``):
+    the launch of the placed worklist would refuse the bind's own call.
+    (A kernel whose K loop stands in a loop of the tile loop is declined
+    before this proof, ``_rank3_rhs_worklist_store_info``.)
+    """
+    from ..compile_environment import CompileEnvironment
+    from .grouped_row_placement import match_row_placement
+
+    env = CompileEnvironment.current()
+    if len(stores) != 2 or stores[0].graph is not stores[1].graph:
+        return None
+    if packed.numel() < fetch_window_elements(packed.element_size()):
+        return None
+    if not env.settings.static_shapes:
+        return None
+    if not worklist_schedule_reads_layout(env, layout.dtype):
+        return None
+    if write_beside_collective_matmul(cg.codegen_graphs, stores) is not None:
+        return None
+    order = {node: index for index, node in enumerate(stores[0].graph.nodes)}
+    ordered = sorted(stores, key=order.__getitem__)
+
+    def is_tile(node: Node, block_id: int) -> bool:
+        found = _rank3_rhs_exact_index_block_id(node, reduction=False)
+        return found is not None and env.canonical_block_id(
+            found
+        ) == env.canonical_block_id(block_id)
+
+    # The rows of the row tile's loop, which the worklist's proof ties to
+    # the rows of ``A``: the route table has a column for each.
+    rows = env.block_sizes[env.canonical_block_id(m_block_id)].size
+    if type(rows) is not int:
+        return None
+    placement = match_row_placement(
+        ordered,
+        resolve=lambda node: _trace_to_outer_graph_arg(cg, node),
+        group_index=group_index,
+        groups=groups,
+        rows=rows,
+        valid_m=worklist_lhs_info.valid_m,
+        is_m_tile=lambda node: is_tile(node, m_block_id),
+        is_m_tile_index=lambda node: _is_tile_index_for_block(
+            cg, node, block_id=m_block_id
+        ),
+        is_n_tile=lambda node: is_tile(node, n_block_id),
+    )
+    if placement is None or not _placed_rows_bind_is_seeded(
+        env,
+        placement,
+        packed,
+        rhs,
+        groups=groups,
+        block_ids=(m_block_id, n_block_id, k_block_id),
+    ):
+        return None
+    # (asked of a held bind, whose key holds its arguments' storages)
+    if not _placed_destinations_lie_apart(
+        env, placement, (packed, rhs.source_fake, layout)
+    ):
+        return None
+    # Last, behind every question that the devices do not answer: a bind
+    # declined above gets no fact in its key.
+    if not _placed_rows_on_one_device(env, placement, packed):
+        return None
+    return _Rank3RhsWorklistStoreInfo(
+        store_node=placement.primary,
+        row_index=worklist_lhs_info.row_index,
+        valid_m=worklist_lhs_info.valid_m,
+        extent_load=worklist_lhs_info.group_m,
+        row_placement=placement,
+    )
+
+
 def _rank3_rhs_worklist_store_info(
     cg: GenerateAST,
     mma_node: Node,
@@ -8903,13 +14470,446 @@ def _rank3_rhs_worklist_store_info(
     *,
     n_block_id: int,
     allow_store_extent_metadata: bool = False,
+    placed_rows: tuple[Node, int, int, torch.Tensor, _MmaOperandInfo, int, torch.Tensor]
+    | None = None,
 ) -> _Rank3RhsWorklistStoreInfo | None:
+    """The store of a worklist: the plain or placed form, or, for the
+    device-offset worklist (``placed_rows``: its group index node, group
+    count, row block, packed operand, weights, K block and layout tensor),
+    a program of the accumulator the thread-local planner owns
+    (``worklist_program``)."""
+    info = _rank3_rhs_plain_worklist_store_info(
+        cg,
+        mma_node,
+        worklist_lhs_info,
+        segment_group,
+        n_block_id=n_block_id,
+        allow_store_extent_metadata=allow_store_extent_metadata,
+        placed_rows=placed_rows,
+    )
+    if placed_rows is None or (info is not None and info.row_placement is not None):
+        return info
+    if info is not None:
+        chains = analyze_tcgen05_matmul_store_chains(cg.codegen_graphs, mma_node)
+        if (
+            chains is not None
+            and len(chains) == 1
+            and chains[0][0] is info.store_node
+            and not chains[0][1].steps
+        ):
+            return info
+    program = _rank3_rhs_program_store_info(
+        cg,
+        mma_node,
+        worklist_lhs_info,
+        m_block_id=placed_rows[2],
+        n_block_id=n_block_id,
+        k_block_id=placed_rows[5],
+        packed=placed_rows[3],
+        rhs=placed_rows[4],
+        layout=placed_rows[6],
+    )
+    return info if program is None else program
+
+
+def _worklist_program_stores_a_window(store: _Rank3RhsWorklistStoreInfo) -> bool:
+    """Whether the worklist's program stores into rows of a flat buffer."""
+    return store.program is not None and any(
+        worklist_window(node) is not None for node in store.program.stores
+    )
+
+
+_WORKLIST_PROGRAM_KEEPS_ROW_MAPS = (
+    "a worklist whose program stores into rows of a flat buffer reads each "
+    "group's rows through the group's own row map: it has no one-CTA form and "
+    "no immutable input descriptor"
+)
+
+
+def _worklist_program_keeps_row_maps(
+    store: _Rank3RhsWorklistStoreInfo | None,
+) -> bool:
+    """Whether the worklist's rows need the row map of each group: a program
+    that stores into rows of a flat buffer.
+
+    Its worklist keeps the rows of a group that lie ahead of the packed
+    operand, and schedules them behind the rows the operand has of the
+    group: behind the end of the group's own map, where the boxes load zeros
+    (``_emit_tcgen05_device_segments_setup``).  An immutable map over the
+    whole operand has the rows of other groups there.  So the worklist has
+    neither of the forms that keep one: a one-CTA worklist under N,M, and
+    immutable inputs (``tcgen05_grouped_full_allocation_a``) in either
+    orientation.  Its seeds leave them out
+    (``Tcgen05GroupedWorklistAnalysis.program_exclusive``), and a config that
+    asks for one is refused.
+    """
+    return store is not None and _worklist_program_stores_a_window(store)
+
+
+def _worklist_program_destination_decline(
+    stores: Sequence[Node], packed: torch.Tensor, weights: torch.Tensor
+) -> Tcgen05EpilogueDecline | None:
+    """Why the lanes of a worklist do not store into a destination of its
+    program, or None: they store values of the type of the contraction's
+    operands, into a tensor that has the worklist's ``packed`` rows and a
+    static column count, or into rows of a flat buffer (which the planner
+    sized: ``_check_worklist_window``), and into memory that neither
+    ``packed`` nor the ``weights`` have.
+
+    A tile of the source reads its operands ahead of its stores.  The
+    worklist may run that tile as several work items (a row block of two
+    source tiles, a column tile of its own), and the loads of one can come
+    behind the stores of another: a destination inside an operand's memory
+    would have a work item contract what another has stored.  So a
+    destination is proved disjoint from both operands, by the proof two
+    destinations need of each other (``_extract_worklist_regions``: the
+    storage facts of the tensors the kernel was bound with, which an output
+    the kernel allocates has by provenance).  The proof is of the program's
+    destinations, not of every store of the kernel: an operand that an
+    earlier loop of the kernel fills is read behind that loop, as the source
+    orders them.
+
+    The lanes address a destination, and the field of a window, at the
+    strides the kernel is traced with.  A kernel with static shapes has
+    them as numbers for every tensor but one: the tensor a host ``if``
+    selects among tensors of other layouts, whose strides are the launch's
+    to know (``CompileEnvironment.runtime_layout_tensor``).  The lanes of a
+    program store into no such tensor.
+
+    A flat buffer can hold rows that ``packed`` does not have: a group may
+    run past the operand, where the source's masked gather reads a row
+    behind the operand's last row as zeros and stores the program of them
+    wherever the row's index lies inside the buffer.  The worklist keeps
+    those rows as a placed one does (``_rank3_rhs_placed_store_info``): it
+    reads them through the operand's row map, which gives the zeros without
+    a fetch outside the operand only where it holds the device's fetch
+    window, so an operand smaller than the window has no such store.  (A
+    tensor of the worklist's rows has none of them: the source's store
+    leaves a row it does not have out.)"""
+    env = CompileEnvironment.current()
+    for store in stores:
+        destination = cast("Node", store.args[0]).meta["val"]
+        window = worklist_window(store)
+        addressed = [destination]
+        if window is not None:
+            addressed.append(window.field.meta["val"])
+        if not all(
+            isinstance(stride, int)
+            for tensor in addressed
+            for stride in tensor.stride()
+        ):
+            return Tcgen05EpilogueDecline(
+                "E-STORE",
+                "a tensor the lanes of the program address has strides that a "
+                "launch chooses (a host selection among tensors of other "
+                "layouts)",
+            )
+        if destination.dtype != packed.dtype:
+            return Tcgen05EpilogueDecline(
+                "E-STORE",
+                f"a store of the program writes {destination.dtype}, not the "
+                f"{packed.dtype} of the contraction's operands",
+            )
+        if window is None:
+            if not (
+                env.known_equal(destination.shape[0], packed.shape[0])
+                and isinstance(destination.shape[1], int)
+            ):
+                return Tcgen05EpilogueDecline(
+                    "E-STORE",
+                    "a destination of the program does not have the rows of the "
+                    "worklist and a static column count",
+                )
+        elif packed.numel() < fetch_window_elements(packed.element_size()):
+            return Tcgen05EpilogueDecline(
+                "E-STORE",
+                "a store into rows of a flat buffer keeps the rows behind the "
+                "packed operand, which is smaller than the device's fetch window",
+            )
+        for operand, name in ((packed, "packed rows"), (weights, "weights")):
+            if host_storages_may_alias(env, destination, operand, allow_unbound=True):
+                return Tcgen05EpilogueDecline(
+                    "E-ALIAS",
+                    "a destination of the program is not proved disjoint from "
+                    f"the contraction's {name}",
+                )
+    return None
+
+
+def _worklist_program_bind_decline(
+    packed: torch.Tensor,
+    rhs: _MmaOperandInfo,
+    layout: torch.Tensor,
+    *,
+    block_ids: tuple[int, int, int],
+) -> Tcgen05EpilogueDecline | None:
+    """Why this bind of a kernel whose worklist would store a program has
+    no worklist config that renders, or None.
+
+    The worklist's schedule does not read the ``layout`` in the type of the
+    kernel's row indices (``worklist_schedule_reads_layout``: 64-bit indices,
+    which a kernel has by its ``index_dtype`` or, chosen for it, with an
+    operand of more than ``2**31 - 1`` elements, over 32-bit offsets or
+    sizes; unsigned indices).  Every worklist config of such a kernel is
+    refused when it is compiled, the default and the seeds of a program
+    among them (``_rank3_rhs_placed_store_info`` asks the same of placed
+    rows).
+
+    Or the worklist heuristic seeds no worklist for the bind
+    (``_worklist_bind_unseeded``).  The heuristic prices its seeds against
+    the device's shared memory, which the layout of several thousand groups
+    exceeds, and the tiles differ in what fits beside it: a program is
+    declined where none of the tiles that hold it gets a seed
+    (``_worklist_program_unseeded``, asked once the tiles are planned).
+    """
+    if not worklist_schedule_reads_layout(CompileEnvironment.current(), layout.dtype):
+        return Tcgen05EpilogueDecline(
+            "E-LIMIT",
+            "a worklist's program is planned for a kernel whose row indices the "
+            "worklist's schedule reads its layout in (indices of the layout's "
+            "type, or 32-bit indices over a 64-bit layout: no worklist config "
+            "of a kernel with another pairing renders)",
+        )
+    fact = _worklist_bind_unseeded(packed, rhs, block_ids=block_ids)
+    if fact is None:
+        return None
+    return Tcgen05EpilogueDecline(
+        "E-LIMIT",
+        "a worklist's program is planned for a bind the worklist's "
+        f"heuristic seeds: {fact}",
+    )
+
+
+def _rank3_rhs_program_store_info(
+    cg: GenerateAST,
+    mma_node: Node,
+    worklist_lhs_info: _Rank3RhsWorklistLhsInfo,
+    *,
+    m_block_id: int,
+    n_block_id: int,
+    k_block_id: int,
+    packed: torch.Tensor,
+    rhs: _MmaOperandInfo,
+    layout: torch.Tensor,
+) -> _Rank3RhsWorklistStoreInfo | None:
+    """The store of a worklist whose value is a program of the accumulator.
+
+    A worklist runs a program under the rule of the planner's later source
+    forms (``_ordinary_epilogue_decline``): the program splits a factored
+    view of the accumulator's tiles
+    (``cute_reshape.thread_moving_split``: the gate of interleaved panels,
+    ``h.reshape(m, n // 16, 2, 8)`` read through ``hl.split``), with one
+    contraction, no effect of its own beside the program's stores
+    (``write_beside_collective_matmul``) and loops written from 0.  A kernel
+    without such a split compiled through the generic lowering before the
+    planner owned the form, or may have: it keeps that lowering, with the
+    default config, the seeds and the meaning of every config it had.
+
+    A kernel with the split is not planned either without static shapes,
+    for a bind that has no worklist config that renders
+    (``_worklist_program_bind_decline``: one the worklist heuristic does not
+    seed, or row indices the worklist's schedule does not read its
+    ``layout`` in), or where the planner, the destinations
+    (``_worklist_program_destination_decline``, against the worklist's
+    ``packed`` rows) or the lanes of every worklist refuse the program.  The
+    lanes are those of either orientation, on stored weights and on weights
+    stored along N: a program's bind has what the M,N worklist asks of such
+    weights (``_mn_major_b_worklist_offered``: static shapes, compact
+    operands, no effect of its own beside its stores).  One of the tiles in
+    which a lane holds a program has to be a tile the heuristic seeds
+    (``_worklist_program_unseeded``), and on such weights it seeds the M,N
+    tiles of whole swizzle units alone: a program that only an M,N lane of
+    another width holds is no native worklist program of such a bind.
+    The worklist admission records the planner's decline.
+
+    Static shapes, because the lanes address their tensors at the sizes and
+    strides the binding traced, and a binding of a kernel without them
+    serves calls it was not traced from: Inductor binds such a kernel from
+    placeholders (``template_buffer.lower_helion_kernel``), in which each
+    stride its graph keeps symbolic is 1, so that an operand may look
+    contiguous to the bind and be anything to the graph's render.
+    """
+    from .tcgen05.worklist_program import program_instructions
+    from .tcgen05.worklist_program import program_library_calls
+
+    rows = Tcgen05WorklistRows(
+        worklist_lhs_info.row_index,
+        worklist_lhs_info.valid_m,
+        m_block_id,
+        n_block_id,
+        worklist_lhs_info.layout_loads,
+    )
+    candidate = analyze_tcgen05_fragment_epilogue_candidate(
+        cg.codegen_graphs,
+        mma_node,
+        expected_output_block_ids=(m_block_id, n_block_id),
+        rows=rows,
+    )
+    decline = candidate.decline
+    if decline is None:
+        decline = _ordinary_epilogue_decline(
+            cg.codegen_graphs,
+            shifted_loops=_kernel_has_shifted_loops(cg),
+            stores=candidate.stores,
+            owned=candidate.owned,
+        )
+    if decline is None and not CompileEnvironment.current().settings.static_shapes:
+        decline = Tcgen05EpilogueDecline(
+            "E-LIMIT",
+            "a worklist's program needs a kernel with static shapes (its lanes "
+            "address their tensors at the sizes and strides of the binding)",
+        )
+    if decline is None:
+        decline = _worklist_program_destination_decline(
+            candidate.stores, packed, rhs.source_fake
+        )
+    tiles: frozenset[tuple[bool, int]] = frozenset()
+    if decline is None and candidate.stores:
+        # A program no lane of a worklist can run leaves the kernel what it
+        # was: the generic lowering's, as before the planner owned the form.
+        env = CompileEnvironment.current()
+        columns = env.block_sizes[n_block_id].size
+        declines: list[Tcgen05EpilogueDecline] = []
+        if isinstance(columns, int):
+            from ...runtime.config import Config
+            from .tcgen05.worklist_program import worklist_program_tiles
+
+            # The answer is the binding's, found once: a render asks on
+            # copies of the binding's graphs, in which the program is the
+            # same nodes under the same names, so it is kept by their text.
+            # What the bind's operands say is part of it
+            # (``_worklist_program_bind_decline``): its TensorMap proof reads
+            # the facts the runtime recorded of the tensors the kernel was
+            # bound with, and a render has only those that are still alive.
+            proved = cute_env_state(env).worklist_program_tiles
+            key = (
+                columns,
+                rows.row_index.name,
+                rows.valid.name,
+                f"{mma_node.format_node()}",
+                *sorted(
+                    f"{node.format_node()}"
+                    for node in {*candidate.stores, *candidate.owned}
+                ),
+            )
+            if key not in proved:
+                refused: list[Tcgen05EpilogueDecline] = []
+                found: frozenset[tuple[bool, int]] = frozenset()
+                unseeded = _worklist_program_bind_decline(
+                    packed, rhs, layout, block_ids=(m_block_id, n_block_id, k_block_id)
+                )
+                if unseeded is not None:
+                    refused.append(unseeded)
+                else:
+                    # Planned for the tile every worklist seed carries, which
+                    # ``_worklist_program_bind_decline`` found inside the
+                    # kernel's three block sizes: what a seed renders,
+                    # whatever larger sizes the kernel registers.
+                    found = worklist_program_tiles(
+                        cg.codegen_graphs,
+                        mma_node,
+                        rows,
+                        config=Config(block_sizes=list(_WORKLIST_SEED_CARRIER_TILE)),
+                        source_columns=columns,
+                        mn_column_tiles=TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES,
+                        declines=refused,
+                    )
+                    if found:
+                        # One of the tiles has to be a tile the heuristic
+                        # seeds.  A program whose lanes hold it in tiles
+                        # without a seed would leave the bind a worklist
+                        # kernel that no seed renders.
+                        fact = _worklist_program_unseeded(
+                            env,
+                            found,
+                            packed,
+                            rhs,
+                            block_ids=(m_block_id, n_block_id, k_block_id),
+                            window=any(
+                                worklist_window(node) is not None
+                                for node in candidate.stores
+                            ),
+                        )
+                        if fact is not None:
+                            found = frozenset()
+                            refused.append(
+                                Tcgen05EpilogueDecline(
+                                    "E-LIMIT",
+                                    "the lanes of a worklist hold what an output "
+                                    f"of the program reads {fact}",
+                                )
+                            )
+                proved[key] = (found, tuple(refused))
+            tiles, kept = cast(
+                "tuple[frozenset[tuple[bool, int]], tuple[Tcgen05EpilogueDecline, ...]]",
+                proved[key],
+            )
+            declines.extend(kept)
+        if declines:
+            decline = declines[0]
+    if decline is not None or not candidate.stores or not tiles:
+        if decline is not None and CompileEnvironment.has_current():
+            CompileEnvironment.current().config_spec.tcgen05.note_epilogue_decline(
+                decline
+            )
+        return None
+    return _Rank3RhsWorklistStoreInfo(
+        store_node=candidate.stores[0],
+        row_index=worklist_lhs_info.row_index,
+        valid_m=worklist_lhs_info.valid_m,
+        extent_load=worklist_lhs_info.group_m,
+        program=_WorklistProgramStore(
+            rows,
+            candidate.stores,
+            candidate.owned,
+            tiles,
+            program_library_calls(candidate.owned),
+            program_instructions(candidate.owned),
+        ),
+    )
+
+
+def _rank3_rhs_plain_worklist_store_info(
+    cg: GenerateAST,
+    mma_node: Node,
+    worklist_lhs_info: _Rank3RhsWorklistLhsInfo,
+    segment_group: _Rank3RhsSegmentGroupInfo | None = None,
+    *,
+    n_block_id: int,
+    allow_store_extent_metadata: bool = False,
+    placed_rows: tuple[Node, int, int, torch.Tensor, _MmaOperandInfo, int, torch.Tensor]
+    | None = None,
+) -> _Rank3RhsWorklistStoreInfo | None:
+    """``placed_rows`` is the device-offset worklist's group index node,
+    group count, row block, packed operand, weights, K block and layout
+    tensor: with it a pair of placed stores is accepted too."""
     import operator
 
     from ...language import memory_ops
     from ..compile_environment import CompileEnvironment
 
     stores = _trace_mma_to_stores(mma_node, cg.codegen_graphs)
+    if stores is not None and len(stores) == 2 and placed_rows is not None:
+        # The worklist's own proof plans none for a product in a loop of
+        # the tile loop (``_analyze_rank3_rhs_grouped_mma``); a kernel
+        # placed here would be a tcgen05 candidate that is seeded no
+        # worklist.
+        if k_loop_in_a_loop(cg.codegen_graphs, mma_node.graph):
+            return None
+        group_index, groups, m_block_id, packed, rhs, k_block_id, layout = placed_rows
+        return _rank3_rhs_placed_store_info(
+            cg,
+            stores,
+            worklist_lhs_info,
+            group_index=group_index,
+            groups=groups,
+            m_block_id=m_block_id,
+            n_block_id=n_block_id,
+            k_block_id=k_block_id,
+            packed=packed,
+            rhs=rhs,
+            layout=layout,
+        )
     if stores is None or len(stores) != 1:
         return None
     store_node = stores[0]
@@ -9023,18 +15023,36 @@ def _rank3_rhs_packed_split_consumers_are_exclusive(
         return False
     (mma_loop,) = tuple(row_loop_users)
 
-    store_mask = store_info.store_node.args[3]
-    if not isinstance(store_mask, Node):
-        return False
-    store_mask = _trace_to_outer_graph_arg(cg, store_mask)
-    if store_mask is lhs_info.valid_m:
-        valid_store_user = store_info.store_node
+    placement = store_info.row_placement
+    # The nodes of a placed store read the group index and the validity mask;
+    # they feed the two stores alone (``match_row_placement``).
+    placed_nodes: set[Node] = set()
+    if placement is not None:
+        placed_nodes = set(placement.nodes)
+        row_users: set[Node] = {mma_loop}
+        valid_users: set[Node] = {mma_loop}
+    elif store_info.program is not None:
+        # So do the nodes of a program and its store (``worklist_program``).
+        placed_nodes = {*store_info.program.nodes, *store_info.program.stores}
+        row_users = {mma_loop}
+        valid_users = {mma_loop}
     else:
-        if _rank3_rhs_broadcast_mask_base(
-            store_mask, broadcast_dim=1
-        ) is not lhs_info.valid_m or set(store_mask.users) != {store_info.store_node}:
+        store_mask = store_info.store_node.args[3]
+        if not isinstance(store_mask, Node):
             return False
-        valid_store_user = store_mask
+        store_mask = _trace_to_outer_graph_arg(cg, store_mask)
+        if store_mask is lhs_info.valid_m:
+            valid_store_user = store_info.store_node
+        else:
+            if _rank3_rhs_broadcast_mask_base(
+                store_mask, broadcast_dim=1
+            ) is not lhs_info.valid_m or set(store_mask.users) != {
+                store_info.store_node
+            }:
+                return False
+            valid_store_user = store_mask
+        row_users = {mma_loop, store_info.store_node}
+        valid_users = {mma_loop, valid_store_user}
 
     scaffold_nodes = set(lhs_info.dependency_nodes)
     if not {
@@ -9047,11 +15065,18 @@ def _rank3_rhs_packed_split_consumers_are_exclusive(
         return False
     allowed_external_users = {
         group_index: expected_group_loops,
-        lhs_info.row_index: {mma_loop, store_info.store_node},
-        lhs_info.valid_m: {mma_loop, valid_store_user},
+        lhs_info.row_index: row_users,
+        lhs_info.valid_m: valid_users,
     }
+    if rhs_info.rhs_row_view is not None:
+        # The rows of the weights' view are read by the operand's descriptor:
+        # the index tensor feeds the load in the MMA loop and nothing else,
+        # and the arithmetic behind it feeds that tensor alone.
+        scaffold_nodes |= set(rhs_info.rhs_row_view.nodes)
+        allowed_external_users[rhs_info.rhs_row_view.root] = {mma_loop}
     return all(
-        set(node.users) - scaffold_nodes == allowed_external_users.get(node, set())
+        set(node.users) - scaffold_nodes - placed_nodes
+        == allowed_external_users.get(node, set())
         for node in scaffold_nodes
     )
 
@@ -9073,6 +15098,26 @@ def _tcgen05_full_allocation_b_index_domain(m: int, k: int, tile_m: int) -> bool
         and tile_m > 0
         and m * k <= (1 << 31) - 1
         and m + tile_m - 1 <= (1 << 31) - 1
+    )
+
+
+def grouped_packed_input_in_index_domain(
+    analysis: Tcgen05GroupedWorklistAnalysis, tile: int
+) -> bool:
+    """Whether the planner's index bound lets this bind's packed input sit
+    behind an immutable descriptor (``_tcgen05_full_allocation_b_index_domain``):
+    its element offsets, and its row coordinates padded by ``tile``, the
+    physical tile along the rows, stay signed 32-bit.
+
+    With ``immutable_inputs_proved`` this is what the planner asks of
+    a bind before an N,M device worklist takes an immutable input descriptor
+    (a one-CTA worklist, full-allocation A). The worklist heuristic asks
+    both of the seeds of such profiles, so that a bind is given none that
+    every compile refuses.
+    """
+    facts = analysis.seed_facts
+    return _tcgen05_full_allocation_b_index_domain(
+        facts.packed_m_hint, facts.k_hint, tile
     )
 
 
@@ -9101,15 +15146,78 @@ def _emit_tcgen05_device_segments_setup(
     n_size: int,
     k_size: int,
     layout_dtype: torch.dtype,
+    row_dtype: torch.dtype,
+    keep_all_rows: bool = False,
 ) -> None:
-    """Materialize clipped source intervals from a compact device layout."""
+    """Materialize clipped source intervals from a compact device layout.
+
+    The table holds the rows that the source names, clipped to the rows of
+    the packed input.  The source adds a group's start to the indices of its
+    row tile and compares those indices with the group's size, both in the
+    type of the indices, ``row_dtype``: a 0-dim value of a wider layout is
+    narrowed where it meets them, so a 64-bit start of ``2**32 + 5`` names
+    row 5 under 32-bit indices, which is what reference mode and the
+    kernel's generic lowering compute.  The prologue reads the layout as
+    the source's arithmetic does:
+
+    * offsets: the start and the difference of the two entries are narrowed
+      (the difference wraps to the same value from the narrowed entries);
+    * split sizes: each size is narrowed, and the running start after each
+      addition (the source's sum in the layout's type, narrowed, is the sum
+      of the narrowed sizes that wraps at the narrow type);
+    * a clamped start (``clipped_negative_start``): the source clamps start
+      and size in the layout's type before they meet the indices, so the
+      clamped values are narrowed, and a narrowed start may again lie in
+      front of row 0 or behind the last row: its rows are clipped like those
+      of an unclamped start.
+
+    Narrowed values are sign-extended back to the layout's type, in which the
+    clipping statements stay as they are.  Row indices no narrower than the
+    layout narrow nothing: a group's start and size are the layout's values.
+    Under row indices wider than the layout (an int32 layout under int64
+    ones) the source's difference of two offsets and its running sum of
+    split sizes still wrap in the layout's type, and the source adds a row
+    index to a group's start in the wider type: a group's end is formed in
+    that type (``group_end``), where the layout's would wrap for a start
+    among the rows of a source of more than ``2**30`` rows.
+
+    A worklist that stores to a table-selected destination or a flat window
+    keeps the source loop's rows, including rows outside the packed operand.
+    Its extent is at most M. A group wholly outside starts at M, where TMA
+    returns zeros. A placed group crossing row zero starts at its signed
+    source coordinate. Its dynamic map starts at the operand's base and its
+    immutable map already covers the operand. Either map zero-fills the
+    prefix and fetches the remaining rows in the source's order. The route
+    and owner tables are indexed by the group's unchanged row numbers.
+    The signed tensor coordinates, including the tile's padded tail, lie
+    between -M and 2*M + one tile. Placed worklists fit A in fewer than
+    2**31 elements and require at least 64 elements per row, so these
+    coordinates fit the TMA instruction's signed 32-bit type.
+
+    A flat-window program instead rotates a crossing group's missing prefix
+    behind its group-specific map. Its lanes recover source row numbers
+    from the original start in the separate Int64 source_starts table.
+    """
     assert grouped.device_split_sizes
     assert grouped.m_size is not None
     assert grouped.device_layout_kind in ("split_sizes", "offsets")
     assert layout_dtype in (torch.int32, torch.int64)
+    assert row_dtype in (torch.int32, torch.int64)
     layout_int_type = (
         "cutlass.Int64" if layout_dtype is torch.int64 else "cutlass.Int32"
     )
+    # Only 32-bit row indices under a 64-bit layout narrow anything.
+    narrow = row_dtype.itemsize < layout_dtype.itemsize
+    # Only 64-bit row indices over a 32-bit layout widen anything: a group's
+    # end (``group_end``).
+    widen = row_dtype.itemsize > layout_dtype.itemsize
+
+    def at_rows(value: str) -> str:
+        """``value``, of the layout's type or an entry of the layout, as the
+        row indices read it: its low 32 bits, sign-extended to the layout's
+        type.  ``value`` itself where nothing is narrowed."""
+        return f"{layout_int_type}(cutlass.Int32({value}))" if narrow else value
+
     group_count = int(grouped.count)
     problem_sizes_ptr = df.new_var("tcgen05_grouped_problem_sizes_smem_ptr")
     starts_ptr = df.new_var("tcgen05_grouped_starts_smem_ptr")
@@ -9124,10 +15232,33 @@ def _emit_tcgen05_device_segments_setup(
         raw_start = None
         raw_extent = None
     raw_end = df.new_var("tcgen05_grouped_raw_end")
+    if narrow and grouped.clipped_negative_start:
+        source_start = df.new_var("tcgen05_grouped_source_start")
+        source_extent = df.new_var("tcgen05_grouped_source_extent")
+    else:
+        source_start = source_extent = None
     source_end = df.new_var("tcgen05_grouped_source_end")
     visible_start = df.new_var("tcgen05_grouped_visible_start")
     visible_end = df.new_var("tcgen05_grouped_visible_end")
     visible_extent = df.new_var("tcgen05_grouped_visible_extent")
+
+    def group_end(start: str, rows: str) -> tuple[str, str]:
+        """A group's end, ``start`` plus its ``rows`` (each of the layout's
+        type), and the end clipped to the rows of the source, of the layout's
+        type.  The source adds a row index to a group's start in the type of
+        the row indices.  Where that type is wider than the layout's, a start
+        plus a group's rows does not wrap in it as it can in the layout's, so
+        the end is formed and clipped in the wider type; the clipped end is a
+        row count of the source, which the layout's type holds."""
+        end_type = "cutlass.Int64" if widen else layout_int_type
+        end = (
+            f"{end_type}({start}) + {end_type}({rows})"
+            if widen
+            else f"{start} + {rows}"
+        )
+        clipped = f"min(max({source_end}, {end_type}(0)), {end_type}({grouped.m_size}))"
+        return end, f"{layout_int_type}({clipped})" if widen else clipped
+
     prefix.extend(
         [
             statement_from_string(
@@ -9149,6 +15280,45 @@ def _emit_tcgen05_device_segments_setup(
             ),
         ]
     )
+    rotate_prefix = grouped.source_starts is not None
+    assert keep_all_rows or not rotate_prefix
+    kept_start = df.new_var("tcgen05_grouped_kept_start") if keep_all_rows else None
+    if rotate_prefix:
+        source_starts_ptr = df.new_var("tcgen05_grouped_source_starts_smem_ptr")
+        prefix.extend(
+            [
+                statement_from_string(
+                    f"{source_starts_ptr} = cute.arch.alloc_smem("
+                    f"cutlass.Int64, {group_count}, alignment=16)"
+                ),
+                statement_from_string(
+                    f"{grouped.source_starts} = cute.make_tensor("
+                    f"{source_starts_ptr}, cute.make_layout(({group_count},), "
+                    "stride=(1,)))"
+                ),
+            ]
+        )
+
+    def kept(start: str, extent: str) -> list[str]:
+        """The schedule of a group whose every row of the loop the worklist
+        keeps: ``start`` is the source's first row of the group and
+        ``extent`` its rows of the loop, both in the layout's type."""
+        assert kept_start is not None
+        zero = f"{layout_int_type}(0)"
+        rows = f"{layout_int_type}({grouped.m_size})"
+        # Placed rows use a signed TMA coordinate for a crossing group;
+        # a flat-window program rotates that group's prefix behind its map.
+        crossing_start = zero if rotate_prefix else kept_start
+        return [
+            f"    {visible_extent} = {extent}",
+            f"    {kept_start} = {start}",
+            (
+                f"    {visible_start} = min({kept_start}, {rows}) if "
+                f"{kept_start} >= {zero} else ({crossing_start} if {kept_start} + "
+                f"{visible_extent} > {zero} else {rows})"
+            ),
+        ]
+
     # Each offset pair describes an independent group. Full-coverage folds
     # consume the complete metadata table in the leader's setup region.
     parallel_offsets = (
@@ -9200,17 +15370,83 @@ def _emit_tcgen05_device_segments_setup(
                 f"({grouped.layout}.iterator + cutlass.Int64({next_group_idx}) * "
                 f"cutlass.Int64({grouped.layout}.layout.stride[0])).load()"
             )
+            # A clamped start's entries meet the clamps first, in the layout's
+            # type; the others meet the row indices.
+            entries = [
+                f"{layout_int_type}({layout_load})",
+                f"{layout_int_type}({next_layout_load})",
+            ]
+            difference = f"{raw_end} - {raw_start}"
+            if narrow and not grouped.clipped_negative_start:
+                entries = [at_rows(layout_load), at_rows(next_layout_load)]
+                difference = at_rows(difference)
             setup_lines.extend(
                 [
-                    f"    {raw_start} = {layout_int_type}({layout_load})",
-                    f"    {raw_end} = {layout_int_type}({next_layout_load})",
-                    (
-                        f"    {raw_extent} = max({raw_end} - {raw_start}, "
-                        f"{layout_int_type}(0))"
-                    ),
+                    f"    {raw_start} = {entries[0]}",
+                    f"    {raw_end} = {entries[1]}",
+                    f"    {raw_extent} = max({difference}, {layout_int_type}(0))",
                 ]
             )
-            if grouped.clipped_negative_start:
+            if source_start is not None and source_extent is not None:
+                # The source's clamped start and size where they meet the row
+                # indices, then the rows of an unclamped start: the narrowed
+                # start can be negative or behind the last row.
+                clamped_start = f"max({raw_start}, {layout_int_type}(0))"
+                clamped_extent = (
+                    f"max({raw_extent} + min({raw_start}, {layout_int_type}(0)), "
+                    f"{layout_int_type}(0))"
+                )
+                setup_lines.extend(
+                    [
+                        f"    {source_start} = {at_rows(clamped_start)}",
+                        f"    {source_extent} = {at_rows(clamped_extent)}",
+                    ]
+                )
+                if keep_all_rows:
+                    setup_lines.extend(
+                        kept(
+                            source_start,
+                            f"min(max({source_extent}, {layout_int_type}(0)), "
+                            f"{layout_int_type}({grouped.m_size}))",
+                        )
+                    )
+                else:
+                    setup_lines.extend(
+                        [
+                            (
+                                f"    {source_end} = {source_start} + min(max("
+                                f"{source_extent}, {layout_int_type}(0)), "
+                                f"{layout_int_type}({grouped.m_size}))"
+                            ),
+                            (
+                                f"    {visible_start} = min(max({source_start}, "
+                                f"{layout_int_type}(0)), "
+                                f"{layout_int_type}({grouped.m_size}))"
+                            ),
+                            (
+                                f"    {visible_end} = min(max({source_end}, "
+                                f"{layout_int_type}(0)), "
+                                f"{layout_int_type}({grouped.m_size}))"
+                            ),
+                            (
+                                f"    {visible_extent} = max({visible_end} - "
+                                f"{visible_start}, {layout_int_type}(0)) if "
+                                f"{source_extent} > {layout_int_type}(0) else "
+                                f"{layout_int_type}(0)"
+                            ),
+                        ]
+                    )
+            elif grouped.clipped_negative_start and keep_all_rows:
+                # The source's own clamps leave no row ahead of the operand.
+                setup_lines.extend(
+                    kept(
+                        f"max({raw_start}, {layout_int_type}(0))",
+                        f"min(max({raw_extent} + min({raw_start}, "
+                        f"{layout_int_type}(0)), {layout_int_type}(0)), "
+                        f"{layout_int_type}({grouped.m_size}))",
+                    )
+                )
+            elif grouped.clipped_negative_start:
                 setup_lines.extend(
                     [
                         (
@@ -9226,23 +15462,27 @@ def _emit_tcgen05_device_segments_setup(
                         ),
                     ]
                 )
+            elif keep_all_rows:
+                setup_lines.extend(
+                    kept(
+                        raw_start,
+                        f"min({raw_extent}, {layout_int_type}({grouped.m_size}))",
+                    )
+                )
             else:
+                end, clipped_end = group_end(
+                    raw_start,
+                    f"min({raw_extent}, {layout_int_type}({grouped.m_size}))",
+                )
                 setup_lines.extend(
                     [
-                        (
-                            f"    {source_end} = {raw_start} + min({raw_extent}, "
-                            f"{layout_int_type}({grouped.m_size}))"
-                        ),
+                        f"    {source_end} = {end}",
                         (
                             f"    {visible_start} = min(max({raw_start}, "
                             f"{layout_int_type}(0)), "
                             f"{layout_int_type}({grouped.m_size}))"
                         ),
-                        (
-                            f"    {visible_end} = min(max({source_end}, "
-                            f"{layout_int_type}(0)), "
-                            f"{layout_int_type}({grouped.m_size}))"
-                        ),
+                        f"    {visible_end} = {clipped_end}",
                         (
                             f"    {visible_extent} = max({visible_end} - "
                             f"{visible_start}, {layout_int_type}(0)) if "
@@ -9253,33 +15493,48 @@ def _emit_tcgen05_device_segments_setup(
                 )
         else:
             assert running_start is not None and raw_split_value is not None
+            # The narrowed running start wraps where the rows' type does.
+            split_value = (
+                at_rows(layout_load) if narrow else f"{layout_int_type}({layout_load})"
+            )
+            running_end = at_rows(f"{running_start} + {raw_split_value}")
+            end, clipped_end = group_end(
+                running_start,
+                f"min(max({raw_split_value}, {layout_int_type}(0)), "
+                f"{layout_int_type}({grouped.m_size}))",
+            )
             setup_lines.extend(
                 [
-                    f"    {raw_split_value} = {layout_int_type}({layout_load})",
-                    f"    {raw_end} = {running_start} + {raw_split_value}",
-                    (
-                        f"    {source_end} = {running_start} + min(max("
-                        f"{raw_split_value}, {layout_int_type}(0)), "
-                        f"{layout_int_type}({grouped.m_size}))"
-                    ),
-                    (
-                        f"    {visible_start} = min(max({running_start}, "
-                        f"{layout_int_type}(0)), "
-                        f"{layout_int_type}({grouped.m_size}))"
-                    ),
-                    (
-                        f"    {visible_end} = min(max({source_end}, "
-                        f"{layout_int_type}(0)), "
-                        f"{layout_int_type}({grouped.m_size}))"
-                    ),
-                    (
-                        f"    {visible_extent} = max({visible_end} - "
-                        f"{visible_start}, {layout_int_type}(0)) if "
-                        f"{raw_split_value} > {layout_int_type}(0) else "
-                        f"{layout_int_type}(0)"
-                    ),
+                    f"    {raw_split_value} = {split_value}",
+                    f"    {raw_end} = {running_end}",
                 ]
             )
+            if keep_all_rows:
+                setup_lines.extend(
+                    kept(
+                        running_start,
+                        f"min(max({raw_split_value}, {layout_int_type}(0)), "
+                        f"{layout_int_type}({grouped.m_size}))",
+                    )
+                )
+            else:
+                setup_lines.extend(
+                    [
+                        f"    {source_end} = {end}",
+                        (
+                            f"    {visible_start} = min(max({running_start}, "
+                            f"{layout_int_type}(0)), "
+                            f"{layout_int_type}({grouped.m_size}))"
+                        ),
+                        f"    {visible_end} = {clipped_end}",
+                        (
+                            f"    {visible_extent} = max({visible_end} - "
+                            f"{visible_start}, {layout_int_type}(0)) if "
+                            f"{raw_split_value} > {layout_int_type}(0) else "
+                            f"{layout_int_type}(0)"
+                        ),
+                    ]
+                )
         setup_lines.extend(
             [
                 (
@@ -9304,6 +15559,11 @@ def _emit_tcgen05_device_segments_setup(
                 ),
             ]
         )
+        if rotate_prefix:
+            setup_lines.append(
+                f"    {grouped.source_starts}[cutlass.Int32({group_idx})] = "
+                f"cutlass.Int64({kept_start})"
+            )
         if grouped.device_layout_kind == "split_sizes":
             assert running_start is not None
             setup_lines.append(f"    {running_start} = {raw_end}")
@@ -9469,6 +15729,37 @@ class Tcgen05PipelinePlan:
     tcgen05_mma_bn: int
     tcgen05_source_bn: int
     tcgen05_m_subtile_count: int
+    # N-paired tiles: UMMA subtiles per work tile along N
+    # (block_n // mma tile N); 2 shares each A stage across both subtiles.
+    # At most one of the two subtile counts exceeds 1.
+    tcgen05_n_subtile_count: int
+    tcgen05_swapped_colvec_bias: bool = False
+    # A members loop's member count and its members' own operands
+    # (``_mma_member_chains``: each member's B, or each member's A under a
+    # shared B). The stacked MMA's N is ``tcgen05_member_count * bn``;
+    # member-major tiles keep ``bn`` (``tcgen05_member_major``).
+    tcgen05_member_count: int
+    tcgen05_member_names: tuple[str, ...]
+    # The explicit epilogue subtile N of a members loop's stores (0: no
+    # members loop).
+    tcgen05_member_epi_tile_n: int
+    # Member-major tiles (``tcgen05_member_major``): each tile is one
+    # member's, the persistent scheduler's leading axis naming it; the MMA
+    # is the plain ``bn`` wide one.
+    tcgen05_member_major: bool
+    # The members run over their own A operands under one B
+    # (``tcgen05_member_varies_a``; member-major).
+    tcgen05_member_varies_a: bool
+    tcgen05_dual_b: bool = False
+    tcgen05_dual_b_rhs2_name: str = ""
+    tcgen05_dual_b_match: DualBMatch | None = None
+
+    @property
+    def tcgen05_dual_b_slot_axis(self) -> int | None:
+        if not self.tcgen05_dual_b or self.tcgen05_dual_b_match is None:
+            return None
+        return self.tcgen05_dual_b_match.rhs_slot_axis
+
     mma_impl: str
     acc_expr: ast.AST | None
     k_offset_var: str
@@ -9483,8 +15774,17 @@ class Tcgen05PipelinePlan:
     tcgen05_is_two_cta: bool
     tcgen05_cluster_n: int
     # ``tcgen05_cluster_split_k``: K splits of one output tile on the
-    # cluster's N lanes (2 or 1).
+    # cluster's N lanes (1, 2, or a one-CTA tile's ``tcgen05_split_k``).
     tcgen05_cluster_split_k: int
+    # ``tcgen05_split_k_cluster`` on a one-CTA tile: the K splits run on the
+    # S CTAs of a ``(1, S, 1)`` cluster whose pipelines stay CTA-local
+    # (``tcgen05_cluster_split_k_one_cta``).
+    tcgen05_cluster_split_k_one_cta: bool
+    # Thread-owned direct-store variant of ``tcgen05_cluster_split_k_one_cta``
+    # (``tcgen05_one_cta_cluster_split_k_thread_owned``): partitions the 128
+    # epilogue threads across the S CTAs and stores via ``CopyR2GOp`` with no
+    # C staging ring in SMEM.
+    tcgen05_cluster_split_k_thread_owned: bool
     # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
     # (2, 1, 1) as the fallback (``fallback_cluster``).
     tcgen05_fallback_cluster: bool
@@ -9549,6 +15849,7 @@ class Tcgen05PipelinePlan:
     tcgen05_grouped_dynamic_d_tensormap: bool
     tcgen05_grouped_full_allocation_b: bool
     tcgen05_grouped_full_allocation_b_rank3: bool
+    tcgen05_guarded_output: _BorrowedGroupedOutput | None
     tcgen05_grouped_full_allocation_a: bool
     tcgen05_grouped_two_cta_full_allocation_b: bool
     tcgen05_grouped_d_shift: bool
@@ -9571,6 +15872,10 @@ class Tcgen05PipelinePlan:
     tcgen05_runtime_mma_n: str | None
     tcgen05_runtime_instr_desc: str | None
     tcgen05_simt_aux_partial_output: bool
+    # The materialized GEMM launch whose arena the edge stores were judged
+    # against (``smem.materialized_region``), or None (a single GEMM, or a
+    # merged launch whose roots disagree on the region route).
+    tcgen05_materialized_region: int | None
     tcgen05_cp_async_a: bool
     tcgen05_cp_async_a_layout: Tcgen05CpAsyncALayout | None
 
@@ -9584,6 +15889,12 @@ class Tcgen05PipelinePlan:
             static_output_tiles=self.tcgen05_static_output_tiles,
             partial_output_tma_store=partial_output_tma_store,
         )
+
+    @property
+    def tcgen05_subtile_count(self) -> int:
+        """UMMA subtiles per work tile (M- or N-paired: 2; else 1), each with
+        its own TMEM accumulator stage."""
+        return self.tcgen05_m_subtile_count * self.tcgen05_n_subtile_count
 
 
 def _tma_store_full_tiles_only_for(
@@ -9660,6 +15971,603 @@ class SimtGemmPlan:
         )
 
 
+def _static_int(value: object) -> int | None:
+    with contextlib.suppress(TypeError, ValueError):
+        return int(cast("Any", value))
+    return None
+
+
+def _is_contiguous_grouped_rhs_source_fake(
+    source_fake: torch.Tensor,
+    *,
+    k_major: bool,
+) -> bool:
+    """Recognize contiguous physical [G,N,K] or [G,K,N] storage."""
+    if source_fake.ndim != 3:
+        return False
+    source_n = _static_int(source_fake.shape[1])
+    source_k = _static_int(source_fake.shape[2])
+    stride_g = _static_int(source_fake.stride(0))
+    contiguous_axis = 2 if k_major else 1
+    outer_axis = 1 if k_major else 2
+    contiguous_extent = source_k if k_major else source_n
+    stride_outer = _static_int(source_fake.stride(outer_axis))
+    return (
+        source_n is not None
+        and source_k is not None
+        and stride_g is not None
+        and contiguous_extent is not None
+        and stride_outer is not None
+        and _static_int(source_fake.stride(contiguous_axis)) == 1
+        and stride_outer == contiguous_extent
+        and stride_g == source_n * source_k
+    )
+
+
+def _tcgen05_member_group_refusal(
+    fn: DeviceFunction,
+    candidate: _CuteMmaNode,
+    *,
+    mma_impl_requested: bool,
+    bm: int,
+    bn: int,
+) -> tuple[tuple[torch.Tensor, ...], int] | Declined:
+    """The members' own operands (each member's B, or each member's A under
+    a shared B, ``tcgen05_member_varies_a``), in chain order, and the
+    epilogue subtile N their stores walk (0 on member-major tiles), or the
+    decline of a members loop the tcgen05 lowering does not render.
+
+    Every chain must be the same GEMM over its own operand: one shared
+    operand, own operands of one dtype, majorness and shape, and on the
+    stacked form the MMA N (members x bn) at most one tcgen05 MMA's 256
+    columns.
+    """
+    # The lane-loop suppression planner asks the same question
+    # (``prepare_cute_collective_lane_loop_suppression``), so a quiet decline
+    # below leaves every chain the lowering a members loop had before
+    # (``codegen_cute_mma`` sends the later chains after the first) and no
+    # load registered as collective-handled.
+    if not mma_impl_requested:
+        # the repair keeps a members loop off these schedules
+        return refused(
+            exc.BackendUnsupported(
+                "cute",
+                "a members loop runs on the plain tcgen05 schedule only "
+                "(no grouped, row-union, transposed or M-paired tile)",
+            )
+        )
+    if fn.config.get("pid_type") not in (
+        "persistent_blocked",
+        "persistent_interleaved",
+    ):
+        # the member loads run on the persistent role-local producer
+        return Declined("a members loop runs on a persistent pid type")
+    # The member views and atoms take the default SMEM layouts and their
+    # own epilogue subtile: a layout override would put the stacked ring
+    # and the member descriptors on different swizzles.
+    overrides = [
+        key
+        for key in (
+            "tcgen05_layout_overrides_epi_tile_m",
+            "tcgen05_layout_overrides_epi_tile_n",
+            "tcgen05_layout_overrides_smem_swizzle_a",
+            "tcgen05_layout_overrides_smem_swizzle_b",
+            "tcgen05_layout_overrides_d_store_box_n",
+        )
+        if fn.config.get(key) is not None
+    ]
+    if overrides:
+        return Declined(f"a members loop takes no tcgen05 layout overrides {overrides}")
+    count = len(candidate.member_chains)
+    member_major = _tcgen05_member_major_tiles(candidate, fn.config)
+    if member_major:
+        state = CompileEnvironment.current().config_spec.tcgen05
+        root_block_ids = HostFunction.current().device_ir.grid_block_ids
+        if (
+            not state.member_major_tiles(fn.config)
+            or state.matmul_block_ids is None
+            or len(root_block_ids) != 1
+            or tuple(candidate.operands.output_block_ids)
+            != tuple(state.matmul_block_ids[:2])
+            or tuple(root_block_ids[0]) != candidate.operands.grid_block_ids
+        ):
+            # The backend gives a launch the member axis
+            # (``CuteBackend.leading_virtual_pid_axis``) where the search
+            # shaped the loop and its grid walks the MMA's expected grid order
+            # (``grid_block_ids``: (m, n), or (n, m) for a swapped loop).
+            return Declined(
+                "member-major tiles run on a searched members loop whose grid "
+                "matches the MMA's grid order"
+            )
+    if not member_major and count * bn > TCGEN05_TWO_CTA_BLOCK_N:
+        return Declined(
+            f"a members loop stacks {count} x {bn} = {count * bn} B rows "
+            f"into one MMA, past its {TCGEN05_TWO_CTA_BLOCK_N} columns"
+        )
+    if not member_major and bn % 32 != 0:
+        return Declined(f"a members loop's tile N is a multiple of 32 (got {bn})")
+    two_cta = bool(fn.config.get("tcgen05_cluster_m", 1) == 2)
+    share = bn // (2 if two_cta else 1)
+    if not member_major and candidate.operands.rhs.matrix_major != "col" and share % 64:
+        return Declined(
+            "an N-major members loop stacks whole 64-column swizzle atoms "
+            f"per CTA (tile N {bn})"
+        )
+    # the operand each member brings: B over a shared A, or A under a
+    # shared B (``tcgen05_member_varies_a``)
+    varies_a = tcgen05_member_varies_a(candidate)
+    first = candidate.operands.lhs if varies_a else candidate.operands.rhs
+    own_operands: list[torch.Tensor] = []
+    out_dtypes: set[torch.dtype] = set()
+    for chain in candidate.member_chains:
+        stores = _trace_mma_to_stores(chain, fn.codegen.codegen_graphs)
+        if (
+            stores is None
+            or len(stores) != 1
+            or not _plain_member_store(chain, stores[0])
+        ):
+            return Declined(
+                f"member chain {chain.name} must end in one plain store of "
+                "its accumulator"
+            )
+        destination = stores[0].args[0]
+        assert isinstance(destination, Node)
+        out_fake = destination.meta["val"]
+        if not out_fake.dtype.is_floating_point:
+            return Declined("a members loop requires a floating-point output dtype")
+        subscripts = stores[0].args[1] if len(stores[0].args) >= 2 else None
+        if (
+            out_fake.ndim != len(candidate.operands.grid_block_ids)
+            or not isinstance(subscripts, (list, tuple))
+            or exact_tile_block_ids(CompileEnvironment.current(), subscripts)
+            != candidate.operands.grid_block_ids
+        ):
+            return Declined(
+                "member store must index the exact zero-offset output tile axes"
+            )
+        out_bits = out_fake.dtype.itemsize * 8
+        # the member stores share one C ring (``store_epilogue``)
+        if out_dtypes and out_fake.dtype not in out_dtypes:
+            return Declined("a members loop's outputs share one dtype (one C ring)")
+        out_dtypes.add(out_fake.dtype)
+        member = analyze_cute_mma_node(chain, graphs=fn.codegen.codegen_graphs)
+        if member is None:
+            return Declined(f"member chain {chain.name} is not a native MMA")
+        own = member.operands.lhs if varies_a else member.operands.rhs
+        shares = (
+            member.operands.rhs.load is candidate.operands.rhs.load
+            if varies_a
+            else member.operands.lhs.load is candidate.operands.lhs.load
+        )
+        if (
+            not shares
+            or own.matrix_major != first.matrix_major
+            or own.source_fake.dtype != first.source_fake.dtype
+            or tuple(own.source_fake.shape) != tuple(first.source_fake.shape)
+            or member.operands.output_block_ids != candidate.operands.output_block_ids
+            or member.operands.k_block_id != candidate.operands.k_block_id
+            or own.source_to_logical_order != first.source_to_logical_order
+        ):
+            return Declined(
+                f"member chain {chain.name}'s {'A' if varies_a else 'B'} is not "
+                f"the same GEMM as {candidate.member_chains[0].name}'s"
+            )
+        shared = member.operands.rhs if varies_a else member.operands.lhs
+        if not (
+            _tcgen05_tma_operand_is_aligned(CompileEnvironment.current(), own)
+            and _tcgen05_tma_operand_is_aligned(CompileEnvironment.current(), shared)
+        ):
+            # The admission proved the strides (``_member_chains_have_tensor_maps``);
+            # a base off 16 bytes is only known to the bound specialization.
+            return Declined(
+                f"member chain {chain.name}'s operands have no TensorMap "
+                "(a 16-byte aligned base)"
+            )
+        own_operands.append(own.source_fake)
+    # Each member store walks whole epilogue subtiles of its share
+    # (``CuteTcgen05StoreValue.member_acc_subtile``): the stacked tile's
+    # default subtile, or the share's own width when the share is narrower.
+    # The subtile is always explicit: a member's destination tile is
+    # (bm, bn), whose own default subtile (the host D atom's) can differ
+    # from the stacked accumulator's ((256, 128) -> 32 columns, (256, 256)
+    # -> 64).
+    if member_major:
+        # each tile is one member's: its stores walk a plain GEMM's subtiles
+        return tuple(own_operands), 0
+    _, default_epi_n = tcgen05_default_epilogue_tile_size(
+        bm, count * bn, elem_width_d=out_bits, elem_width_c=out_bits
+    )
+    epi_n = math.gcd(share, default_epi_n)
+    if epi_n < 16:
+        return Declined(
+            f"a members loop's per-CTA member share ({share} columns) "
+            "needs whole epilogue subtiles of at least 16 columns"
+        )
+    return tuple(own_operands), epi_n
+
+
+def _tcgen05_member_group_planned(
+    fn: DeviceFunction, candidate: _CuteMmaNode, *, bm: int, bn: int, bk: int
+) -> bool:
+    """Whether ``plan_tcgen05_pipeline`` lowers this members loop: the
+    stacked MMA's own impl choice (its N is the members' stacked columns)
+    and the member checks (``_tcgen05_member_group_refusal``). Every gate
+    that commits a K loop to an MMA asks
+    it for a members loop, so a loop it declines keeps its lowering
+    everywhere: the lane-loop suppression planner before it registers the
+    chains' loads (``prepare_cute_collective_lane_loop_suppression``), the
+    lane-free K loop (``backend._detect_specialized_mma_loop``), the root
+    thread layout and scheduler
+    (``analysis.specialized_mma._analyzed_specialized_mma_plan``) and the
+    plan itself."""
+    lhs = candidate.operands.lhs
+    stacked_bn = (
+        bn
+        if _tcgen05_member_major_tiles(candidate, fn.config)
+        else len(candidate.member_chains) * bn
+    )
+    if (
+        _choose_mma_impl(
+            lhs.source_fake.dtype,
+            bm=bm,
+            bn=stacked_bn,
+            bk=bk,
+            config=fn.config,
+            input_device=lhs.source_fake.device,
+        )
+        != "tcgen05"
+    ):
+        return False
+    refusal = _tcgen05_member_group_refusal(
+        fn, candidate, mma_impl_requested=True, bm=bm, bn=bn
+    )
+    return not isinstance(refusal, Declined)
+
+
+def _tcgen05_dual_b_planned(
+    fn: DeviceFunction, candidate: _CuteMmaNode, *, bm: int, bn: int, bk: int
+) -> bool:
+    """Whether ``plan_tcgen05_pipeline`` lowers this dual-B pair: the stacked
+    ``2 * bn`` MMA selects tcgen05, ``_dual_b_config_supported`` admits the
+    tile/knobs (1-CTA ``bk <= 64`` and N-major ``bn % 64 == 0``, no direct
+    store, ``2 * bn <= 256``), and every operand/destination has a proven
+    16-byte-aligned base. Every gate committing a K-loop to a lane-free
+    specialized MMA asks this so declined configs fall back to the lane-based
+    lowering."""
+    dual_b = candidate.dual_b
+    if dual_b is None:
+        return False
+    lhs = candidate.operands.lhs
+    rhs = candidate.operands.rhs
+    stacked_bn = 2 * bn
+    if (
+        _choose_mma_impl(
+            lhs.source_fake.dtype,
+            bm=bm,
+            bn=stacked_bn,
+            bk=bk,
+            config=fn.config,
+            input_device=lhs.source_fake.device,
+        )
+        != "tcgen05"
+    ):
+        return False
+    if not _dual_b_config_supported(
+        fn.config,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        dtype_bytes=lhs.source_fake.dtype.itemsize,
+        b_k_major=rhs.matrix_major == "col",
+    ):
+        return False
+    return _dual_b_tensors_base_aligned(
+        CompileEnvironment.current(),
+        dual_b,
+        lhs_tensor=lhs.source_fake,
+        rhs0_tensor=rhs.source_fake,
+    )
+
+
+def _member_chains_have_a_tile(
+    chains: Sequence[Node], operands: _MmaOperandAnalysis
+) -> bool:
+    """Whether some tile renders the stacked MMA for every config the search
+    repairs into (``tcgen05_config.repair._normalize_member_group``): the
+    members' narrowest tiles (32 columns K-major, a 64-column swizzle atom
+    per CTA N-major) fit one MMA of 256 columns, and N-major members past
+    two, whose 64-column tile runs on one CTA only (a pair's share would be
+    32 columns), have whole one-CTA tiles (the one-CTA persistent launch
+    runs no output edge). Any other members loop keeps its lowering."""
+    if _member_chains_run_member_major(chains, operands):
+        # member-major tiles are plain GEMM tiles
+        return True
+    count = len(chains)
+    n_major = operands.rhs.matrix_major != "col"
+    if n_major and count > 2:
+        m, n = operands.lhs.matrix_rows, operands.rhs.matrix_cols
+        return isinstance(m, int) and isinstance(n, int) and m % 128 == n % 64 == 0
+    return True
+
+
+def _member_chains_run_member_major(
+    chains: Sequence[Node], operands: _MmaOperandAnalysis
+) -> bool:
+    """``tcgen05_member_major`` before the candidate exists."""
+    if _member_shared_operand(chains) == 2:
+        return True
+    floor = 32 if operands.rhs.matrix_major == "col" else 64
+    return len(chains) * floor > TCGEN05_TWO_CTA_BLOCK_N
+
+
+def _member_grid_walks_mn(
+    operands: _MmaOperandAnalysis, device_ir: DeviceIR | None
+) -> bool:
+    """Whether the kernel's one root grid walks the MMA's (m, n) in that
+    order, where member-major tiles take the persistent scheduler's member
+    axis (``CuteBackend.leading_virtual_pid_axis``); a loop written
+    ``hl.tile([n, m])`` keeps its lowering."""
+    ir = device_ir if device_ir is not None else HostFunction.current().device_ir
+    roots = ir.grid_block_ids
+    return len(roots) == 1 and tuple(roots[0]) == (
+        operands.m_block_id,
+        operands.n_block_id,
+    )
+
+
+def _member_outputs_are_disjoint_and_unread(
+    chains: Sequence[Node], graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether a members loop's outputs are allocated by the kernel (no
+    argument, which a caller could pass overlapping another) and over
+    distinct storages (no view of another member's output). Member-major
+    tiles store each member's tile from its own CTA, so two members writing
+    overlapping memory would race where the source orders the stores within
+    a tile (``y0t[...] = ...`` then ``y1t[...] = ...``); a loop whose outputs
+    are not proved disjoint keeps its lowering. The proof is the
+    environment's storage provenance (``tensor_storage_provenance``): every
+    possible origin of every output (a host branch joins several) is a
+    recorded factory allocation, and no origin is two outputs'. A host view
+    of an argument (``out0.T``) or a join of two buffers proves nothing.
+    No output is an operand of the members either: one member's tile could
+    overwrite the A rows another member's tile, a later tile on the (member,
+    m, n) scheduler, still reads (``y0[tile_m, tile_k]`` read as the shared
+    A, then ``y0[tile_m, tile_n] = acc0``), where the stacked form reads
+    every member's A rows in the CTA that stores them. A host view of an
+    output carries that output's origin."""
+    env = CompileEnvironment.current()
+    claimed: set[torch.UntypedStorage] = set()
+    operand_origins: set[torch.UntypedStorage] = set()
+    for chain in chains:
+        stores = _trace_mma_to_stores(chain, list(graphs))
+        if stores is None or len(stores) != 1:
+            return False
+        destination = stores[0].args[0]
+        if not isinstance(destination, Node):
+            return False
+        output = destination.meta.get("val")
+        if not isinstance(output, torch.Tensor):
+            return False
+        provenance = env.tensor_storage_provenance(output)
+        if provenance is None or not all(fresh for _origin, fresh in provenance):
+            return False
+        origins = {origin for origin, _fresh in provenance}
+        if origins & claimed:
+            return False
+        claimed |= origins
+        target = _decode_cute_mma_target(chain, graphs=graphs)
+        operands = (
+            None
+            if target is None
+            else _analyze_mma_operands(target.lhs, target.rhs, env)
+        )
+        if operands is None:
+            return False
+        for operand in (operands.lhs, operands.rhs):
+            operand_provenance = env.tensor_storage_provenance(operand.source_fake)
+            if operand_provenance is None:
+                return False
+            operand_origins |= {origin for origin, _fresh in operand_provenance}
+    return not operand_origins & claimed
+
+
+def _member_chains_have_tensor_maps(
+    chains: Sequence[Node], graphs: Sequence[GraphInfo]
+) -> bool:
+    """Whether the members are one GEMM over each member's own operand (its
+    B, or its A under a shared B, ``_member_shared_operand``) whose
+    operands have TensorMaps by the rule that can be proved before the
+    binding's alignment facts exist. Every member's own operand has the
+    first member's majorness, dtype, shape and logical order, over the same
+    output and K block ids; every operand is 16-bit (fp16, bf16) with a known
+    majorness, one unit stride and every other stride a 16-byte multiple
+    (``search_plan._tma_strides_aligned``). The stacked B stage fills from
+    the members' TensorMaps only, so a members loop that fails it keeps the
+    lowering it had before members loops were admitted (``w1 =
+    torch.empty(n, k + 1)[:, :k]``, whose 8194-byte rows no TensorMap
+    addresses; the staging pass copies such an operand of
+    ``STAGING_MIN_ELEMENTS`` or more first). The 16-byte bases are proved at
+    code generation (``_tcgen05_member_group_refusal``).
+    """
+    env = CompileEnvironment.current()
+    first: _MmaOperandAnalysis | None = None
+    # the operand each member brings (``_member_shared_operand``)
+    varies_a = _member_shared_operand(chains) == 2
+    for chain in chains:
+        target = _decode_cute_mma_target(chain, graphs=graphs)
+        operands = (
+            None
+            if target is None
+            else _analyze_mma_operands(target.lhs, target.rhs, env)
+        )
+        # 16-bit operands (an fp8 or tf32 members loop keeps its lowering:
+        # tf32's lowering can still move to the universal MMA after the
+        # member checks, ``_tcgen05_fp32_lowering_blocked``)
+        if operands is None or operands.lhs.source_fake.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            return False
+        if first is None:
+            first = operands
+        own, first_own = (
+            (operands.lhs, first.lhs) if varies_a else (operands.rhs, first.rhs)
+        )
+        if (
+            own.matrix_major != first_own.matrix_major
+            or own.source_fake.dtype != first_own.source_fake.dtype
+            or tuple(own.source_fake.shape) != tuple(first_own.source_fake.shape)
+            or own.source_to_logical_order != first_own.source_to_logical_order
+            or operands.output_block_ids != first.output_block_ids
+            or operands.k_block_id != first.k_block_id
+        ):
+            return False
+        for operand in (operands.lhs, operands.rhs):
+            strides = operand.source_fake.stride()
+            itemsize = operand.source_fake.element_size()
+            if (
+                operand.matrix_major is None
+                or not all(isinstance(stride, int) for stride in strides)
+                or sum(stride == 1 for stride in strides) != 1
+                or any(stride != 1 and stride * itemsize % 16 for stride in strides)
+            ):
+                return False
+    return True
+
+
+def tcgen05_member_major(candidate: _CuteMmaNode) -> bool:
+    """Whether a members loop must run member-major tiles: each output tile
+    is one member's, on the persistent scheduler's leading axis, because its
+    members' narrowest tiles do not stack into one MMA of 256 columns
+    (32 columns per member K-major, a 64-column swizzle atom N-major).
+    Twelve 512-wide members (helion.inductor's 12x512) take 384 columns at
+    the narrowest; the member-interleaved stack takes up to eight. A loop
+    whose members stack may run member-major tiles too, where the
+    ``tcgen05_member_major`` knob asks for them
+    (``tcgen05_member_major_offered``, ``_tcgen05_member_major_tiles``)."""
+    if not candidate.member_chains:
+        return False
+    if tcgen05_member_varies_a(candidate):
+        # members over their own A operands: an MMA's M does not stack
+        return True
+    floor = 32 if candidate.operands.rhs.matrix_major == "col" else 64
+    return len(candidate.member_chains) * floor > 256
+
+
+def tcgen05_member_major_offered(candidate: _CuteMmaNode) -> bool:
+    """Whether a members loop whose members stack into one MMA may run
+    member-major tiles instead, by the search's ``tcgen05_member_major``
+    knob: its outputs are proved disjoint and its grid walks the MMA's
+    (m, n), as member-major tiles require. At two members they make twice
+    the tiles of the stacked form, the tiles of one GEMM over the
+    concatenated weight: two 64 x 1024 x 1024 members run 32 stacked tiles
+    of 64 x (2 x 32) or 64 member tiles of 64 x 32."""
+    return (
+        bool(candidate.member_chains)
+        and not tcgen05_member_major(candidate)
+        and candidate.member_major_admissible
+    )
+
+
+def _tcgen05_member_major_tiles(
+    candidate: _CuteMmaNode, config: Mapping[str, object]
+) -> bool:
+    """Whether ``config`` runs ``candidate``'s members loop on member-major
+    tiles (``CuteTcgen05Config.member_major_tiles``)."""
+    return tcgen05_member_major(candidate) or (
+        tcgen05_member_major_offered(candidate)
+        and config.get(TCGEN05_MEMBER_MAJOR_CONFIG_KEY) is True
+    )
+
+
+def _member_chains_store_plainly(
+    chains: tuple[Node, ...],
+    graphs: list[GraphInfo],
+    *,
+    output_block_ids: tuple[int, ...] | None = None,
+) -> bool:
+    """Whether every chain of a members loop ends in one plain floating-point
+    store of its accumulator at the exact zero-offset output tile axes, all of
+    one dtype, with no other side effect in the root loop: the stores the
+    member-interleaved and member-major epilogues render (one shared C ring,
+    ``_tcgen05_member_group_refusal``). A loop that combines its accumulators
+    (``out = acc0 + acc1``) or carries another side effect (such as an atomic
+    or read-modify-write store, which member-major tiles would repeat once per
+    member) is not a members loop and keeps its lowering."""
+    dtypes: set[torch.dtype] = set()
+    member_stores: list[Node] = []
+    env = CompileEnvironment.current() if output_block_ids is not None else None
+    for chain in chains:
+        stores = _trace_mma_to_stores(chain, graphs)
+        if stores is None or len(stores) != 1:
+            return False
+        store = stores[0]
+        if not _plain_member_store(chain, store):
+            return False
+        target = store.args[0]
+        if not isinstance(target, Node) or not isinstance(
+            target.meta.get("val"), torch.Tensor
+        ):
+            return False
+        out_fake = target.meta["val"]
+        if not out_fake.dtype.is_floating_point:
+            return False
+        if output_block_ids is not None:
+            assert env is not None
+            subscripts = store.args[1] if len(store.args) >= 2 else None
+            if (
+                out_fake.ndim != len(output_block_ids)
+                or not isinstance(subscripts, (list, tuple))
+                or exact_tile_block_ids(env, subscripts) != output_block_ids
+            ):
+                return False
+        dtypes.add(out_fake.dtype)
+        member_stores.append(store)
+    if len(dtypes) != 1:
+        return False
+    return write_beside_collective_matmul(graphs, member_stores) is None
+
+
+def _tcgen05_store_bits(cg: GenerateAST, mma: _CuteMmaNode | Node) -> int:
+    """The bit width of a members loop's output dtype (one for all members,
+    ``_member_chains_store_plainly``)."""
+    assert isinstance(mma, _CuteMmaNode)
+    stores = _trace_mma_to_stores(mma.member_chains[0], cg.codegen_graphs)
+    assert stores
+    destination = stores[0].args[0]
+    assert isinstance(destination, Node)
+    return destination.meta["val"].dtype.itemsize * 8
+
+
+def _plain_member_store(chain: Node, store: Node) -> bool:
+    """Whether ``store`` writes the members loop chain ``chain``'s result as
+    is, with no ``extra_mask`` and through at most a dtype conversion
+    (``y_g[tile_m, tile_n] = acc_g.to(x.dtype)``): the member-interleaved
+    epilogue renders no other chain yet."""
+    if len(store.args) >= 4 and store.args[3] is not None:
+        return False
+    value = store.args[2] if len(store.args) >= 3 else None
+    if not isinstance(value, Node):
+        return False
+    if value.target is torch.ops.prims.convert_element_type.default:
+        source = value.args[0]
+        if not isinstance(source, Node):
+            return False
+        value = source
+    # the loop's carried result, through its getitem / phi
+    from ...language import _tracing_ops
+
+    seen = 0
+    while value is not None and seen < 4:
+        seen += 1
+        if value.target is _tracing_ops._phi:
+            arg = value.args[1]
+            value = arg if isinstance(arg, Node) else None
+            continue
+        return value.target is operator.getitem
+    return False
+
+
 def plan_tcgen05_pipeline(
     cg: GenerateAST,
     mma: _CuteMmaNode | Node,
@@ -9710,11 +16618,6 @@ def plan_tcgen05_pipeline(
             )
         return Declined(reason)
 
-    def _static_int(value: object) -> int | None:
-        with contextlib.suppress(TypeError, ValueError):
-            return int(cast("Any", value))
-        return None
-
     def _is_contiguous_mk_source_fake(source_fake: torch.Tensor) -> bool:
         if source_fake.ndim != 2:
             return False
@@ -9725,32 +16628,6 @@ def plan_tcgen05_pipeline(
             and stride_m is not None
             and _static_int(source_fake.stride(1)) == 1
             and stride_m == source_k
-        )
-
-    def _is_contiguous_grouped_rhs_source_fake(
-        source_fake: torch.Tensor,
-        *,
-        k_major: bool,
-    ) -> bool:
-        """Recognize contiguous physical [G,N,K] or [G,K,N] storage."""
-        if source_fake.ndim != 3:
-            return False
-        source_n = _static_int(source_fake.shape[1])
-        source_k = _static_int(source_fake.shape[2])
-        stride_g = _static_int(source_fake.stride(0))
-        contiguous_axis = 2 if k_major else 1
-        outer_axis = 1 if k_major else 2
-        contiguous_extent = source_k if k_major else source_n
-        stride_outer = _static_int(source_fake.stride(outer_axis))
-        return (
-            source_n is not None
-            and source_k is not None
-            and stride_g is not None
-            and contiguous_extent is not None
-            and stride_outer is not None
-            and _static_int(source_fake.stride(contiguous_axis)) == 1
-            and stride_outer == contiguous_extent
-            and stride_g == source_n * source_k
         )
 
     tcgen05_grouped_static_persistent_requested = grouped_mode is not None
@@ -9909,9 +16786,10 @@ def plan_tcgen05_pipeline(
         torch.bfloat16: "cutlass.BFloat16",
         torch.float32: "cutlass.Float32",
         torch.float8_e4m3fn: "cutlass.Float8E4M3FN",
+        torch.int8: "cutlass.Int8",
     }
     input_dtype_str = _dtype_map[input_dtype]
-    acc_dtype_str = "cutlass.Float32"
+    acc_dtype_str = "cutlass.Int32" if input_dtype == torch.int8 else "cutlass.Float32"
     # The kernel-side `tcgen05_epi_tile` (built in
     # `_make_tcgen05_layout_plan_setup`) and the store-side
     # `tcgen05_store_epi_tile` (built in `_codegen_cute_store_tcgen05_tile`)
@@ -9929,14 +16807,17 @@ def plan_tcgen05_pipeline(
     # `BackendUnsupported` if the runtime D-tensor is wider than the matmul
     # plan's assumption.
     epi_elem_dtype: torch.dtype | None = None
+    _epi_dtype_map = {**_dtype_map, torch.bool: "cutlass.Uint8"}
     if fx_node is not None:
         epi_elem_dtype = _tcgen05_epilogue_tile_dtype(
             _trace_mma_to_store_dtypes(fx_node, cg.codegen_graphs),
             input_dtype,
-            _dtype_map,
+            _epi_dtype_map,
         )
     epi_elem_dtype_str = (
-        _dtype_map[epi_elem_dtype] if epi_elem_dtype is not None else input_dtype_str
+        _epi_dtype_map[epi_elem_dtype]
+        if epi_elem_dtype is not None
+        else input_dtype_str
     )
 
     _dtype_tma_ok = _tcgen05_tma_dtype(input_dtype)
@@ -10054,7 +16935,7 @@ def plan_tcgen05_pipeline(
     grid_state = cg.current_grid_state
     if analysis is not None:
         if grid_state is not None and (
-            tuple(grid_state.block_ids) == analysis.output_block_ids
+            tuple(grid_state.block_ids) == analysis.grid_block_ids
             or (
                 simt_mma_requested(df.config)
                 and input_dtype == torch.float32
@@ -10232,6 +17113,7 @@ def plan_tcgen05_pipeline(
                 )
             groups, row_m, row_n, row_k = metadata
             row_union_plan = GroupedRowUnionPlan(
+                guarded_output=rhs_rank3_grouped_proof.sink_guarded_at_launch,
                 groups=groups,
                 m=row_m,
                 n=row_n,
@@ -10255,6 +17137,17 @@ def plan_tcgen05_pipeline(
             rhs_rank3_grouped_proof, grouped_mode=grouped_mode
         ):
             return _unsupported_schedule("rank3 grouped semantic proof failed")
+        elif (
+            not rhs_rank3_grouped_proof.is_worklist
+            and not _rank3_rhs_grouped_loops_run_whole_tiles(
+                env,
+                m_block_id=m_block_id,
+                n_block_id=n_block_id,
+                k_block_id=k_block_id,
+                blocks=(bm, bn, bk),
+            )
+        ):
+            return _unsupported_schedule("the root's ranges are not whole tiles")
         lhs_info = rhs_rank3_grouped_proof.lhs
         rhs_info = rhs_rank3_grouped_proof.rhs
         rhs_fake = rhs_info.logical_fake
@@ -10420,6 +17313,11 @@ def plan_tcgen05_pipeline(
     else:
         tcgen05_mma_bm = tcgen05_source_bm = bm
         tcgen05_mma_bn = tcgen05_source_bn = bn
+        if isinstance(mma, _CuteMmaNode) and mma.dual_b is not None:
+            # Dual-accumulator stacked-B: both contractions run in one
+            # ``2 * bn``-wide tcgen05 UMMA so ``acc_0`` sits in TMEM columns
+            # ``0..bn-1`` and ``acc_1`` in ``bn..2*bn-1``.
+            tcgen05_mma_bn = 2 * bn
         if bm == 2 * TCGEN05_TWO_CTA_BLOCK_M:
             # M-paired tiles (nvjet's B-reuse design): block_m=512 lowers as
             # TWO 256-row CtaGroup.TWO UMMA subtiles per work tile. B is
@@ -10429,6 +17327,16 @@ def plan_tcgen05_pipeline(
             # Full eligibility (plain full-tile static family) is enforced
             # after the family flags are derived below.
             tcgen05_mma_bm = TCGEN05_TWO_CTA_BLOCK_M
+        elif _tcgen05_n_paired_block(
+            input_dtype, bm=bm, bn=bn, tcgen05_cluster_m=tcgen05_cluster_m
+        ):
+            # N-paired tiles (A-reuse design): block_n in {512} or
+            # N_PAIRED_ALIGNED_N_CHOICES (e.g. 352 = 2 x 176) lowers as TWO
+            # CtaGroup.TWO UMMA subtiles per work tile along N sharing each A
+            # stage, halving A's SMEM/L2 traffic; each subtile owns one TMEM
+            # accumulator (the two acc stages) and the epilogue drains both.
+            # Eligibility is enforced with M-paired tiles' below.
+            tcgen05_mma_bn = bn // 2
         elif (
             bm == 2 * TCGEN05_ONE_CTA_MAX_BLOCK_M
             and tcgen05_cluster_m == 1
@@ -10448,6 +17356,72 @@ def plan_tcgen05_pipeline(
         if requested_schedule is None and not tcgen05_nm_orientation
         else 1
     )
+    tcgen05_n_subtile_count = (
+        bn // tcgen05_mma_bn
+        if requested_schedule is None
+        and not tcgen05_nm_orientation
+        and bn >= tcgen05_mma_bn
+        else 1
+    )
+    # A members loop (``_mma_member_chains``) runs as one GEMM whose B tile
+    # stacks the G members' bn-row tiles: the MMA's N is G * bn, its one
+    # accumulator holds every member's columns, and each member's store
+    # drains its own columns (the member-interleaved virtual concat).
+    tcgen05_member_count = (
+        len(candidate.member_chains)
+        if candidate is not None and candidate.member_chains
+        else 1
+    )
+    tcgen05_member_names: tuple[str, ...] = ()
+    tcgen05_member_epi_tile_n = 0
+    member_major_tiles = False
+    member_varies_a = False
+    if tcgen05_member_count > 1:
+        assert candidate is not None
+        if not _tcgen05_member_group_planned(
+            cg.device_function, candidate, bm=tcgen05_mma_bm, bn=bn, bk=bk
+        ):
+            # every gate that commits the K loop asks the same question, so
+            # the chains keep their lowering
+            return Declined("the members loop keeps its lowering")
+        member_refusal = _tcgen05_member_group_refusal(
+            cg.device_function,
+            candidate,
+            mma_impl_requested=row_profile is None
+            and requested_schedule is None
+            and not tcgen05_nm_orientation
+            and tcgen05_m_subtile_count == 1
+            and tcgen05_n_subtile_count == 1,
+            bm=tcgen05_mma_bm,
+            bn=bn,
+        )
+        if isinstance(member_refusal, Declined):
+            return member_refusal
+        member_operands, tcgen05_member_epi_tile_n = member_refusal
+        tcgen05_member_names = tuple(
+            df.tensor_arg(operand).name for operand in member_operands
+        )
+        member_major_tiles = _tcgen05_member_major_tiles(
+            candidate, cg.device_function.config
+        )
+        member_varies_a = tcgen05_member_varies_a(candidate)
+        if not member_major_tiles:
+            tcgen05_mma_bn = tcgen05_member_count * bn
+        elif cg.device_function.cute_state.tcgen05.member_index_var is None:
+            # the member refusal admits member-major tiles only where the
+            # backend gives the launch its member axis
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "member-major tiles run on the persistent scheduler's member "
+                    "axis (CuteBackend.leading_virtual_pid_axis)",
+                )
+            )
+        # The member copies fill from the members' TensorMaps only: the
+        # admission proved their dtypes and strides and the member refusal
+        # their bases, so A and B load through TMA.
+        assert tcgen05_use_tma_a and tcgen05_use_tma_b
+        assert tcgen05_cp_async_a_layout is None
 
     tcgen05_large_bn_proof = _tcgen05_large_bn_proof_enabled(df.config)
     if tcgen05_large_bn_proof and (
@@ -10570,13 +17544,32 @@ def plan_tcgen05_pipeline(
     )
     if unplanned_fragment_candidate is not None:
         if env.config_spec.tcgen05.search_enabled:
+            output_store = unplanned_fragment_candidate.output_store_analysis
+            if (
+                output_store is not None
+                and output_store.batch_off_its_begin
+                and output_store.fragment_epilogue_planned_before
+            ):
+                # A program that the planner took before its later forms, in
+                # a kernel that names a batch off its tile's begin: where the
+                # plan was committed then, a store at ``out[batch.end]`` with
+                # it, the batch's refusal answered the config.  The plan
+                # proves a store's subscripts now and refuses that one; the
+                # kernel keeps the batch's refusal.
+                return refused(
+                    exc.BackendUnsupported("cute", _BATCH_OFF_ITS_BEGIN_REFUSAL)
+                )
             # A thread-local tcgen05 config suppresses root lane loops on the
             # promise that the exhaustive plan can rendezvous all demanded values.
             # Refuse that config if the plan was not committed.
+            decline = df.cute_state.tcgen05_fragment_epilogue_decline()
+            if decline is not None:
+                env.config_spec.tcgen05.epilogue_plan_decline = decline
             return refused(
                 exc.BackendUnsupported(
                     "cute",
-                    "tcgen05 thread-local epilogue ownership proof rejected this config",
+                    "tcgen05 thread-local epilogue ownership proof rejected this "
+                    "config" + ("" if decline is None else f": {decline}"),
                 )
             )
         if mma_impl == "tcgen05":
@@ -10640,6 +17633,11 @@ def plan_tcgen05_pipeline(
             zero_acc_expr = True
     if acc_expr is not None and mma_impl != "universal" and not zero_acc_expr:
         mma_impl = "universal"
+    if input_dtype == torch.int8 and mma_impl != "warp":
+        # ``_choose_mma_impl`` falls back to the universal atom, and a seeded
+        # accumulator moves to it: it has no int8 form (its FMA takes float
+        # types only), so the scalar path sums the products in int32.
+        return _unsupported_schedule("int8 operands lower on the warp INT8 MMA only")
     if mma_impl != "universal" and zero_acc_expr:
         acc_expr = None
     if analysis is None and mma_impl != "tcgen05" and _has_non_root_lane_loops(cg):
@@ -10733,6 +17731,18 @@ def plan_tcgen05_pipeline(
             "the universal MMA tile exceeds shared memory or has a leading "
             "passthrough axis"
         )
+    if (
+        candidate is not None
+        and candidate.output_store_analysis is not None
+        and candidate.output_store_analysis.batch_off_its_begin
+    ):
+        # From here on a batched contraction is a tensor-core lowering's,
+        # which addresses the batch at the begin of its batch tile (a tile
+        # of one batch: a wider one was declined above, as was the
+        # universal lowering).  The configs declined before this line keep
+        # the generic lowering, which loads and stores what the source
+        # names.
+        return refused(exc.BackendUnsupported("cute", _BATCH_OFF_ITS_BEGIN_REFUSAL))
     # Non-tcgen05 paths inspect runtime layouts. tcgen05 wrapper schemas are
     # specialized by shape and stride, so they can keep tensor layouts baked.
     if analysis is not None and mma_impl != "tcgen05":
@@ -10798,15 +17808,52 @@ def plan_tcgen05_pipeline(
     tcgen05_output_bn = (
         tcgen05_source_bn if tcgen05_grouped_worklist_static_full_tiles else bn
     )
+    # A merged launch (``tcgen05_merge_roots``) shares one kernel across
+    # every root: when any root ends its M or N axis in a partial tile on
+    # the merged tile, every root lowers under that combined edge pattern so
+    # whole-tile and partial-tile roots render the same setup and store
+    # statements (the TMA loads zero-fill and the store clips to each root's
+    # own TensorMap extents). Without this, 39200x192 into N = (64, 48, 64)
+    # cannot merge on 256x64 pairs (only the 48-wide root has an N edge) and
+    # falls back to 256x128 pairs: 9.48 vs 7.48 us (GB300).
+    tcgen05_merged_shapes = (
+        env.config_spec._cute_tcgen05_config.materialized_matmul_shapes
+        if df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        else ()
+    )
+    tcgen05_output_m_edge = m_size % tcgen05_output_bm != 0 or any(
+        rm % tcgen05_output_bm != 0 for rm, _rn, _rk in tcgen05_merged_shapes
+    )
+    tcgen05_output_n_edge = n_size % tcgen05_output_bn != 0 or any(
+        rn % tcgen05_output_bn != 0 for _rm, rn, _rk in tcgen05_merged_shapes
+    )
     tcgen05_static_output_tiles = (
-        m_size % tcgen05_output_bm == 0 and n_size % tcgen05_output_bn == 0
+        not tcgen05_output_m_edge and not tcgen05_output_n_edge
     )
-    tcgen05_static_full_tiles = mma_tiles_are_static_full
+    # Only a merged launch's other roots' edges clear ``static_full_tiles``;
+    # a standalone grouped worklist whose physical output tile differs from
+    # ``(bm, bn)`` keeps ``mma_tiles_are_static_full`` unchanged.
+    tcgen05_merged_has_edge = any(
+        rm % tcgen05_output_bm != 0 or rn % tcgen05_output_bn != 0
+        for rm, rn, _rk in tcgen05_merged_shapes
+    )
+    tcgen05_static_full_tiles = (
+        mma_tiles_are_static_full and not tcgen05_merged_has_edge
+    )
     tcgen05_has_k_tail = k_total_size > bk and k_total_size % bk != 0
-    tcgen05_k_tail_only = tcgen05_static_output_tiles and tcgen05_has_k_tail
-    tcgen05_double_edge_output = (
-        m_size % tcgen05_output_bm != 0 and n_size % tcgen05_output_bn != 0
+    # Single partial K tile (0 < K < block_k) on a persistent CtaGroup.TWO
+    # cluster_n=1 schedule: the role-local TMA producer issues the one K box
+    # and TMA hardware zero-fills columns past K, matching multi-tile K tails.
+    tcgen05_two_cta_single_k_tile = (
+        0 < k_total_size < bk
+        and tcgen05_cluster_m == 2
+        and tcgen05_cluster_n_requested == 1
+        and tcgen05_requested_two_cta
     )
+    tcgen05_k_tail_only = tcgen05_static_output_tiles and (
+        tcgen05_has_k_tail or tcgen05_two_cta_single_k_tile
+    )
+    tcgen05_double_edge_output = tcgen05_output_m_edge and tcgen05_output_n_edge
     tcgen05_double_edge_tma = (
         mma_impl == "tcgen05"
         and tcgen05_use_tma_pipeline
@@ -10860,6 +17907,42 @@ def plan_tcgen05_pipeline(
     )
     if tcgen05_flat_edge_tma:
         tcgen05_mixed_tma_scalar_fallback = False
+    tcgen05_skinny_swap_ab = (
+        analysis is not None
+        and analysis.swapped
+        and env.config_spec.tcgen05.dense_swap_ab_eligible
+    )
+    if tcgen05_skinny_swap_ab:
+        is_fp8_skinny_swap = input_dtype == torch.float8_e4m3fn
+        skinny_swap_ms = tcgen05_swap_ab_block_ms(is_fp8_skinny_swap)
+        skinny_swap_ks = tcgen05_swap_ab_block_ks(is_fp8_skinny_swap)
+        if (
+            tcgen05_cluster_m != 1
+            or bm not in TCGEN05_SWAP_AB_BLOCK_NKS
+            or bn not in skinny_swap_ms
+            or bk not in skinny_swap_ks
+            or not isinstance(m_size, int)
+            or not isinstance(n_size, int)
+            or not isinstance(k_total_size, int)
+            or m_size % bm != 0
+            or k_total_size % bk != 0
+        ):
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_swap_ab=True on skinny-M requires one-CTA tiles "
+                    f"bm in {set(skinny_swap_ms)}, bn in {{64, 128}} dividing N, "
+                    f"and bk in {set(skinny_swap_ks)} dividing K",
+                )
+            )
+        if tcgen05_mixed_tma_scalar_fallback:
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_swap_ab=True with flat partial-M tiles requires "
+                    "cute_flat_edge_tma=True",
+                )
+            )
     tcgen05_edge_scalar_fallback_needs_inter_smem_a = (
         tcgen05_mixed_tma_scalar_fallback
         and bk >= 128
@@ -10901,7 +17984,8 @@ def plan_tcgen05_pipeline(
         and tcgen05_cluster_m == 1
         and tcgen05_cluster_n_requested == 1
         and not tcgen05_requested_two_cta
-        and tcgen05_k_tail_only
+        and tcgen05_static_output_tiles
+        and tcgen05_has_k_tail
         # the 16-bit rank-2 GEMMs the search admits it for
         # (``search_plan``'s ``allow_k_tail_persistent_pid_types``)
         and input_dtype in (torch.float16, torch.bfloat16)
@@ -10915,10 +17999,16 @@ def plan_tcgen05_pipeline(
     # K tile as a whole box, which TMA zero-fills past K, the same way the
     # double edge does (``tcgen05_role_local_uses_k_tail_tma`` below).
     tcgen05_single_edge_k_tail = (
-        tcgen05_has_k_tail
+        (tcgen05_has_k_tail or tcgen05_two_cta_single_k_tile)
         and tcgen05_cluster_m == 2
         and tcgen05_cluster_n_requested == 1
         and tcgen05_requested_two_cta
+    )
+    tcgen05_tile_m_edge = m_size % bm != 0 or any(
+        rm % bm != 0 for rm, _rn, _rk in tcgen05_merged_shapes
+    )
+    tcgen05_tile_n_edge = n_size % bn != 0 or any(
+        rn % bn != 0 for _rm, rn, _rk in tcgen05_merged_shapes
     )
     tcgen05_m_edge_only = (
         mma_impl == "tcgen05"
@@ -10927,8 +18017,8 @@ def plan_tcgen05_pipeline(
         and tcgen05_cluster_m == 2
         and tcgen05_cluster_n_requested in (1, 2)
         and tcgen05_requested_two_cta
-        and m_size % bm != 0
-        and n_size % bn == 0
+        and tcgen05_tile_m_edge
+        and not tcgen05_tile_n_edge
         and (k_total_size % bk == 0 or tcgen05_single_edge_k_tail)
     )
     # The new N-multicast edge family keeps every peer's tile origin in
@@ -10966,13 +18056,13 @@ def plan_tcgen05_pipeline(
         and tcgen05_use_tma_pipeline
         and tcgen05_pid_is_persistent
         and (tcgen05_cluster_n_requested == 1 or tcgen05_even_n_cluster_edge)
-        and m_size % bm == 0
-        and n_size % bn != 0
+        and not tcgen05_tile_m_edge
+        and tcgen05_tile_n_edge
         and (k_total_size % bk == 0 or tcgen05_single_edge_k_tail)
         # Both supported tcgen05 CTA protocols can consume a general N
         # remainder through the role-local TMA producer.
         and (
-            (tcgen05_cluster_m == 2 and tcgen05_requested_two_cta)
+            (tcgen05_cluster_m in (2, 4) and tcgen05_requested_two_cta)
             or tcgen05_cluster_m == 1
         )
     )
@@ -11086,9 +18176,31 @@ def plan_tcgen05_pipeline(
     tcgen05_cluster_split_k = (
         2
         if mma_impl == "tcgen05"
+        and (candidate is None or candidate.dual_b is None)
         and tcgen05_cluster_n == 2
         and knobs.int_or(knobs.split_k, 1) == 2
         else 1
+    )
+    # ``tcgen05_split_k_cluster``: a one-CTA tile's S K splits on the S CTAs
+    # of a ``(1, S, 1)`` cluster (``tcgen05_cluster_split_k_one_cta``); the
+    # envelope is checked with the pair's.
+    tcgen05_cluster_split_k_one_cta = (
+        mma_impl == "tcgen05"
+        and not tcgen05_is_two_cta
+        and tcgen05_cluster_m == 1
+        and tcgen05_cluster_n == 1
+        and tcgen05_cluster_split_k_one_cta_config(cg.device_function.config)
+    )
+    if tcgen05_cluster_split_k_one_cta:
+        tcgen05_cluster_split_k = knobs.int_or(knobs.split_k, 1)
+    tcgen05_cluster_split_k_thread_owned = (
+        tcgen05_cluster_split_k_one_cta
+        and tcgen05_one_cta_cluster_split_k_thread_owned(
+            bm=tcgen05_mma_bm,
+            bn=tcgen05_mma_bn,
+            splits=tcgen05_cluster_split_k,
+            direct_store=knobs.c_store_mode == TCGEN05_C_STORE_MODE_DIRECT,
+        )
     )
     # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
     # as the fallback; the envelope is checked where the plan's facts are
@@ -11103,11 +18215,16 @@ def plan_tcgen05_pipeline(
     # partials rounded to the 16-bit output dtype (repair admits it under
     # ``split_k_reduction="output"`` on a 16-bit output only).
     tcgen05_split_k_exchange_dtype = None
-    if tcgen05_cluster_split_k > 1 and (
-        cg.device_function.config.get(
-            TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY, TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
+    if (
+        tcgen05_cluster_split_k > 1
+        and not tcgen05_cluster_split_k_one_cta
+        and (
+            cg.device_function.config.get(
+                TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY,
+                TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR,
+            )
+            == TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
         )
-        == TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
     ):
         if epi_elem_dtype not in (torch.bfloat16, torch.float16):
             return refused(
@@ -11146,6 +18263,56 @@ def plan_tcgen05_pipeline(
                 "gives an even N tile count.",
             )
         )
+    # Swapped 1-D rowvec bias (``tcgen05_swap_ab=True`` on a single-rowvec-bias
+    # GEMM): in the transposed MMA frame the bias vector indexes physical M, so
+    # each epilogue thread hoists its 4 scalar elements per 256-row subtile
+    # before ``acc_pipeline.consumer_wait`` with zero bias SMEM and no aux-TMA
+    # warp or rowvec staging ring.
+    tcgen05_swapped_colvec_bias = bool(
+        analysis is not None
+        and analysis.swapped
+        and env.config_spec.tcgen05.swapped_dense_gemm_facts is not None
+        and env.config_spec.tcgen05.swapped_dense_gemm_facts.swapped_colvec_bias
+    )
+    if mma_impl == "tcgen05" and tcgen05_cluster_m == 4:
+        # 4x1 cluster: two CtaGroup.TWO pairs along M multicasting B. Each pair
+        # owns one logical M tile (2 CTA slots); the scheduler groups pairs of
+        # consecutive M tiles into 4-CTA clusters, so the logical M tile count
+        # must be even and the schedule must stay ungrouped / unswizzled /
+        # unbatched static persistent without split-K or grouped worklists.
+        cluster_m_tiles = (m_size + bm - 1) // bm
+        if not (
+            tcgen05_is_two_cta
+            and tcgen05_mma_bm == TCGEN05_TWO_CTA_BLOCK_M
+            and tcgen05_cluster_n == 1
+            and tcgen05_cluster_split_k == 1
+            and knobs.int_or(knobs.split_k, 1) == 1
+            and not tcgen05_fallback_cluster
+            and tcgen05_member_count <= 1
+            and tcgen05_use_tma_pipeline
+            and tcgen05_pid_is_persistent
+            and knobs.persistence_model
+            == Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+            and df.config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is None
+            and row_profile is None
+            and (
+                not env.config_spec.tcgen05.aux_kernel_detected
+                or tcgen05_swapped_colvec_bias
+            )
+            and (analysis is None or not analysis.has_leading_passthrough)
+            and cluster_m_tiles % 2 == 0
+            and l2_swizzle_size_from_config(df.config) == 1
+            and all(g == 1 for g in df.config.l2_groupings)
+        ):
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_cluster_m=4 requires a plain unbatched static-persistent "
+                    "CtaGroup.TWO TMA kernel with tcgen05_cluster_n=1, bm in (256, 512), "
+                    "an even M-tile count (cdiv(M, block_m) % 2 == 0), l2_groupings=[1], "
+                    "and tcgen05_l2_swizzle_size=1.",
+                )
+            )
     tcgen05_role_local_k_tail_tma = (
         tcgen05_preserve_tma_for_two_cta_k_tail
         and tcgen05_is_two_cta
@@ -11183,7 +18350,7 @@ def plan_tcgen05_pipeline(
             or tcgen05_role_local_m_edge_tma
             or (tcgen05_role_local_n_edge_tma and tcgen05_is_two_cta)
         )
-        and tcgen05_has_k_tail
+        and (tcgen05_has_k_tail or tcgen05_two_cta_single_k_tile)
     )
     if (
         tcgen05_cluster_n > 1
@@ -11274,17 +18441,23 @@ def plan_tcgen05_pipeline(
     # waits/releases) instead of paying the per-iteration branch tax on every
     # tile; the store-side full-tile/fringe split is governed separately by
     # the TMA-store epilogue flags.
-    # Aux kernels stay on the predicated slow path: their guarded epilogue
-    # aux loads and the aux-TMA hybrid store protocol were validated with the
-    # per-iteration predicates present (removing them deadlocks the aux edge
-    # hybrid TMA-store runtime test), and only plain kernels were measured.
+    # Aux-TMA and hybrid-store kernels stay on the predicated slow path: their
+    # guarded epilogue aux loads and aux-TMA hybrid store protocol were
+    # validated with the per-iteration predicates present (removing them deadlocks
+    # the aux edge hybrid TMA-store runtime test). Two-CTA SIMT-aux
+    # partial-output TMA-store kernels have no aux-TMA warp or full/fringe
+    # split and opt into the fast path once ``tcgen05_use_tma_store_epilogue``
+    # is resolved below.
     tcgen05_static_full_tma_fast_path = (
         (
             tcgen05_static_full_tiles
             or tcgen05_flat_edge_tma
             or (
                 tcgen05_is_two_cta
-                and not env.config_spec.tcgen05.aux_kernel_detected
+                and (
+                    not env.config_spec.tcgen05.aux_kernel_detected
+                    or tcgen05_swapped_colvec_bias
+                )
                 and (
                     tcgen05_role_local_k_tail_tma
                     or tcgen05_role_local_m_edge_tma
@@ -11321,23 +18494,27 @@ def plan_tcgen05_pipeline(
     if tcgen05_m_subtile_count > 1:
         # M-paired tiles: validated envelope is the plain (no-aux, no
         # leading passthrough) role-local CtaGroup.TWO family over whole
-        # 512-row M tiles, N whole or ending in a partial last tile, K whole
-        # or ending in a tail (below); cluster_n=2 composes over whole N
-        # tiles (the 2x2 super-tile: A multicast across the cluster-N pairs
-        # on top of the SMEM-shared B within each pair), while a partial last
-        # N tile keeps one pair per cluster (``tcgen05_n_edge_only`` admits a
-        # 2x2 only through the 256-row pair's N-edge cluster schedule). Both
-        # TMEM accumulator stages are repurposed as the
-        # two subtiles' accumulators, so acc_stages must be 2 (the pipeline
-        # still double-buffers ACROSS work tiles at the pair granularity
-        # via the two stages' phase flips).
+        # 512-row M tiles (N whole or ending in a partial last tile, K whole
+        # or ending in a tail), or a partial last M tile with M > 512,
+        # M % 512 > 256, whole 256-wide N and whole K (below); cluster_n=2
+        # composes over whole N tiles (the 2x2 super-tile: A multicast across
+        # the cluster-N pairs on top of the SMEM-shared B within each pair),
+        # while a partial last N tile keeps one pair per cluster
+        # (``tcgen05_n_edge_only`` admits a 2x2 only through the 256-row
+        # pair's N-edge cluster schedule). Both TMEM accumulator stages are
+        # repurposed as the two subtiles' accumulators, so acc_stages must be
+        # 2 (the pipeline still double-buffers ACROSS work tiles at the pair
+        # granularity via the two stages' phase flips).
         # The cp.async-A flat one-CTA kernel pairs two 128-row subtiles
         # (``tcgen05_mma_bm`` above), its epilogue draining both.
         if not (
             mma_impl == "tcgen05"
             and tcgen05_is_two_cta
-            and tcgen05_cluster_m == 2
+            and tcgen05_cluster_m in (2, 4)
             and tcgen05_cluster_n in (1, 2)
+            and (tcgen05_cluster_m != 4 or tcgen05_cluster_n == 1)
+            and tcgen05_mma_bn <= TCGEN05_TWO_CTA_BLOCK_N
+            and tcgen05_n_subtile_count == 1
             and (
                 tcgen05_static_full_tiles
                 # Whole output tiles over a K tail run the 256-row pair's
@@ -11361,11 +18538,25 @@ def plan_tcgen05_pipeline(
                 #     ...
                 #     for _tcgen05_msub in cutlass.range(2, unroll_full=True):
                 #         tcgen05_gC = cute.local_tile(tcgen05_tma_store_tensor, (256, 256), (tile_offset_0 // cutlass.Int32(256) + cutlass.Int32(_tcgen05_msub), tile_offset_1 // cutlass.Int32(256)))
+                # A partial last M tile with an even 256-row tile count
+                # (``M % 512 > 256``) runs the pair's role-local M-edge
+                # producer, which issues both 256-row A boxes whole (TMA
+                # zero-fills rows past M) beside B, and each subtile's TMA
+                # store clips the tile at M (bf16 1000x28672x4096: 2 M tiles
+                # of 512 rows share B, halving B's L2 reads vs 4 of 256).
                 or tcgen05_role_local_n_edge_tma
+                or (
+                    tcgen05_role_local_m_edge_tma
+                    and isinstance(m_size, int)
+                    and m_size > bm
+                    and m_size % bm > tcgen05_mma_bm
+                    and k_total_size % bk == 0
+                )
             )
             and tcgen05_use_tma_pipeline
             and tcgen05_pid_is_persistent
-            and not env.config_spec.tcgen05.aux_kernel_detected
+            and df.config.get("tcgen05_warp_spec_c_input_warps", 0) == 0
+            and knobs.aux_load_mode != TCGEN05_AUX_LOAD_MODE_TMA
             and (analysis is None or not analysis.has_leading_passthrough)
             and tcgen05_acc_stage_count_value == 2
             and input_dtype in (torch.float16, torch.bfloat16)
@@ -11373,17 +18564,59 @@ def plan_tcgen05_pipeline(
             return refused(
                 exc.BackendUnsupported(
                     "cute",
-                    "block_m=512 (tcgen05 M-paired tiles) requires the plain "
-                    "16-bit persistent CtaGroup.TWO family over whole 512-row "
-                    "M tiles: "
-                    "tcgen05_cluster_m=2, tcgen05_cluster_n in (1, 2), "
-                    "tcgen05_acc_stages=2, M divisible by block_m, N divisible "
-                    "by block_n or a partial last N tile on one pair per "
-                    "cluster, and K whole or a K tail the TMA producer "
-                    "zero-fills, TMA pipeline, and no aux/batch operands. Use "
-                    "block_m=256 otherwise.",
+                    "block_m=512 (tcgen05 M-paired tiles) requires the 16-bit "
+                    "persistent CtaGroup.TWO family: "
+                    "tcgen05_cluster_m in (2, 4) (tcgen05_cluster_n=1 at cluster_m=4, "
+                    "else in (1, 2)), "
+                    "tcgen05_acc_stages=2, either whole 512-row M tiles (with "
+                    "N divisible by block_n or a partial last N tile on one "
+                    "pair per cluster, and K whole or a K tail the TMA "
+                    "producer zero-fills) or a partial last M tile with "
+                    "M > 512, M % 512 > 256, whole N, and whole K, TMA "
+                    "pipeline, no dedicated c_input producer warp, and no "
+                    "batch operands. Use block_m=256 otherwise.",
                 )
             )
+    if tcgen05_n_subtile_count > 1 and not (
+        # N-paired tiles (256 x 2*subtile_n, e.g. 256x512 or 256x352 = 2x176):
+        # the plain 16-bit persistent CtaGroup.TWO family of one pair per
+        # cluster, both acc stages repurposed as the two subtiles'
+        # accumulators, over whole M and K tiles and either whole N tiles or a
+        # partial last N tile where both subtiles start inside N
+        # (``N % bn > mma_bn``).
+        mma_impl == "tcgen05"
+        and tcgen05_is_two_cta
+        and tcgen05_cluster_m == 2
+        and tcgen05_cluster_n == 1
+        and tcgen05_m_subtile_count == 1
+        and (
+            tcgen05_static_full_tiles
+            or (
+                tcgen05_role_local_n_edge_tma
+                and isinstance(n_size, int)
+                and n_size % bn > tcgen05_mma_bn
+                and k_total_size % bk == 0
+            )
+        )
+        and not tcgen05_cp_async_a
+        and tcgen05_use_tma_pipeline
+        and tcgen05_pid_is_persistent
+        and not env.config_spec.tcgen05.aux_kernel_detected
+        and (analysis is None or not analysis.has_leading_passthrough)
+        and tcgen05_acc_stage_count_value == 2
+        and input_dtype in (torch.float16, torch.bfloat16)
+    ):
+        return refused(
+            exc.BackendUnsupported(
+                "cute",
+                f"block_n={bn} (tcgen05 N-paired tiles) requires the plain "
+                "16-bit persistent CtaGroup.TWO family: tcgen05_cluster_m=2, "
+                "tcgen05_cluster_n=1, tcgen05_acc_stages=2, whole M and K "
+                "tiles, N divisible by block_n or a partial last N tile with "
+                "N % block_n > block_n // 2, TMA pipeline, and no aux/batch "
+                "operands. Use block_n <= 256 otherwise.",
+            )
+        )
     # Budget-driven admission for the output-edge TMA-store epilogue's extra
     # C ring: the flat <=2 AB-stage cap was calibrated for the residual
     # (source-C) family's (128, 64) epilogue tile; plain kernels stage a
@@ -11426,6 +18659,58 @@ def plan_tcgen05_pipeline(
             c_stages=tcgen05_c_stage_count_value,
         )
     )
+    # A materialized GEMM launch (an ordered chain's, independent roots')
+    # has none of the single-GEMM store facts the checks above read, which
+    # fail closed without them, so every partial tile of a multi-root kernel
+    # stored through predicated SIMT copies and its full tiles through
+    # unpredicated ones; it judges its own arena instead
+    # (``smem.region_output_edge_store_fits``). Two bias roots 91 and 364
+    # wide over 8192x1024 on 256x128 pairs (91- and 364-wide bias roots) issued per
+    # launch, without the TMA store:
+    #
+    #     LDG.E.U16 55040    (the bias, one element per thread and load)
+    #     STG.E.NA.U16 25344, STG.E.NA.128 13056
+    #
+    # against 1024 UTMASTG.2D for the hand kernel on the same tile.
+    tcgen05_materialized_region = smem.materialized_region(
+        env.config_spec._cute_tcgen05_config, m_block_id, n_block_id
+    )
+    # A merged launch (``tcgen05_merge_roots``) shares its setup statements
+    # between its roots, so they take this route together or not at all
+    # (``smem.merged_region_routes_agree``). Two roots 96 and 91 wide on
+    # 256x128 pairs (the 91-wide rows are no 16-byte multiple: no TensorMap)
+    # merged on the SIMT store; the 96-wide root alone on the TMA store would
+    # leave them unmergeable:
+    #
+    #     InvalidConfig: tcgen05_merge_roots: the roots differ in kernel structure
+    if (
+        tcgen05_materialized_region is not None
+        and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+        and not smem.merged_region_routes_agree(
+            env.config_spec._cute_tcgen05_config,
+            df.config.config,
+            bm=tcgen05_source_bm,
+            bn=tcgen05_source_bn,
+            bk=bk,
+            ab_stages=tcgen05_ab_stage_count_value,
+            c_stages=tcgen05_c_stage_count_value,
+        )
+    ):
+        tcgen05_materialized_region = None
+    if tcgen05_materialized_region is not None:
+        tcgen05_output_edge_tma_store_fits_smem = (
+            tcgen05_output_edge_tma_store_fits_smem
+            or smem.region_output_edge_store_fits(
+                env.config_spec._cute_tcgen05_config,
+                df.config.config,
+                tcgen05_materialized_region,
+                bm=tcgen05_source_bm,
+                bn=tcgen05_source_bn,
+                bk=bk,
+                ab_stages=tcgen05_ab_stage_count_value,
+                c_stages=tcgen05_c_stage_count_value,
+            )
+        )
     # ``tcgen05_is_two_cta`` below gates only the hybrid output-store protocol,
     # not role-local edge-TMA input loading. The mixed full-tile TMA-store plus
     # edge SIMT-store epilogue is validated for CtaGroup.TWO; enabling its
@@ -11457,6 +18742,21 @@ def plan_tcgen05_pipeline(
         ab_stages=tcgen05_ab_stage_count_value,
         c_stages=tcgen05_c_stage_count_value,
         output_column_major=output_column_major,
+    ) or (
+        tcgen05_materialized_region is not None
+        and smem.region_simt_aux_partial_output_fits(
+            env.config_spec._cute_tcgen05_config,
+            df.config.config,
+            tcgen05_materialized_region,
+            bm=tcgen05_source_bm,
+            bn=tcgen05_source_bn,
+            bk=bk,
+            ab_stages=tcgen05_ab_stage_count_value,
+            c_stages=tcgen05_c_stage_count_value,
+        )
+    )
+    tcgen05_roots_cover_bn = n_size >= bn and all(
+        rn >= bn for _rm, rn, _rk in tcgen05_merged_shapes
     )
     tcgen05_one_cta_n_edge_tma_store = (
         not tcgen05_is_two_cta
@@ -11467,7 +18767,11 @@ def plan_tcgen05_pipeline(
         # does not match the accumulator's layout (``one_cta_n_edge_tiles``).
         and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
         and tcgen05_role_local_n_edge_tma
-        and n_size >= bn
+        and tcgen05_roots_cover_bn
+        and (
+            not tcgen05_merged_shapes
+            or all(env.config_spec._cute_tcgen05_config.materialized_output_tma_legal)
+        )
         and tcgen05_simt_aux_partial_output
     )
     # A CTA pair whose N tile is wider than N (no full tile at all: bf16
@@ -11484,14 +18788,26 @@ def plan_tcgen05_pipeline(
     #     cute.copy(tcgen05_simt_atom, tcgen05_edge_src, tcgen05_edge_dst, pred=tcgen05_edge_pred)
     # GB300, CUDA graphs over cold inputs, that pair at five AB stages: 7.59
     # us through TMA (1.04 of cuBLAS), 56.9 us through the SIMT store. An
-    # auxiliary epilogue keeps that store below one full tile: its full-tile
-    # TMA store with SIMT fringe tiles is validated with full tiles present.
+    # auxiliary epilogue keeps that store below one full tile (its full-tile
+    # TMA store with SIMT fringe tiles is validated with full tiles present),
+    # except on a materialized launch whose register loads take the
+    # partial-output body, which puts every tile on the TMA store, full tiles
+    # or not: the 91-wide bias root on 256x128 pairs,
+    # whose merged sibling (364 wide) stores through TMA as well.
     tcgen05_use_output_edge_tma_store_for_full_tiles = (
         tcgen05_role_local_m_edge_tma
         or (
             tcgen05_role_local_n_edge_tma
             and tcgen05_is_two_cta
-            and (n_size >= bn or not env.config_spec.tcgen05.aux_kernel_detected)
+            and (
+                tcgen05_roots_cover_bn
+                or not env.config_spec.tcgen05.aux_kernel_detected
+                or tcgen05_swapped_colvec_bias
+                or (
+                    tcgen05_materialized_region is not None
+                    and tcgen05_simt_aux_partial_output
+                )
+            )
         )
         or tcgen05_one_cta_n_edge_tma_store
         or tcgen05_role_local_double_edge_tma
@@ -11516,6 +18832,40 @@ def plan_tcgen05_pipeline(
         if mma_impl == "tcgen05" and fx_node is not None
         else None
     )
+    if (
+        tcgen05_traced_output_stores is not None
+        and rhs_rank3_worklist_store_info is not None
+        and rhs_rank3_worklist_store_info.row_placement is not None
+    ):
+        # The two placed stores are one store of the epilogue: its first
+        # store site renders both destinations, the second renders nothing.
+        tcgen05_traced_output_stores = (
+            rhs_rank3_worklist_store_info.row_placement.primary,
+        )
+    if (
+        mma_impl == "tcgen05"
+        and rhs_rank3_worklist_store_info is not None
+        and rhs_rank3_worklist_store_info.program is not None
+    ):
+        # The planner traced the program to its stores (``worklist_program``).
+        tcgen05_traced_output_stores = rhs_rank3_worklist_store_info.program.stores
+    if tcgen05_member_count > 1 and tcgen05_traced_output_stores is not None:
+        # every member's stores read the one accumulator: the last of them
+        # releases its stage
+        assert candidate is not None
+        member_stores = [
+            _trace_mma_to_stores(chain, cg.codegen_graphs)
+            for chain in candidate.member_chains
+        ]
+        tcgen05_traced_output_stores = (
+            None
+            if any(stores is None for stores in member_stores)
+            else tuple(
+                store
+                for stores in member_stores
+                for store in cast("tuple[Node, ...]", stores)
+            )
+        )
     # The TMA store needs a TensorMap over the destination: a 16-byte-aligned
     # base, outer strides that are whole 16-byte multiples and a matrix whose
     # contiguous axis is the one the staged D layout assumes.  The host
@@ -11531,28 +18881,126 @@ def plan_tcgen05_pipeline(
     # lowering still refuses a destination known to break the rules. The
     # structural grouped exemption is shared with the bind-time direct-entry
     # seed gate (``_tcgen05_mma_output_tma_store_provable``).
+    tcgen05_dual_b_match = (
+        mma.dual_b if isinstance(mma, _CuteMmaNode) and mma.dual_b is not None else None
+    )
+    tcgen05_dual_b = tcgen05_dual_b_match is not None
+    tcgen05_dual_b_rhs2_name = ""
+    if tcgen05_dual_b:
+        assert tcgen05_dual_b_match is not None
+        dual_b_suppressed = lhs_info.load in df.cute_state.collective_handled_loads
+        if (
+            mma_impl != "tcgen05"
+            or not tcgen05_use_tma_pipeline
+            or tcgen05_m_subtile_count != 1
+            or not _dual_b_config_supported(
+                df.config,
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                dtype_bytes=input_dtype.itemsize,
+                b_k_major=tcgen05_b_k_major,
+            )
+            or not _dual_b_tensors_base_aligned(
+                env,
+                tcgen05_dual_b_match,
+                lhs_tensor=lhs_info.source_fake,
+                rhs0_tensor=rhs_info.source_fake,
+            )
+        ):
+            if dual_b_suppressed:
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute", "dual-B stacked tcgen05 envelope not met"
+                    )
+                )
+            return Declined("dual-B stacked tcgen05 envelope not met")
+        if tcgen05_dual_b_match.rhs_slot_axis is None:
+            tcgen05_dual_b_rhs2_name = df.tensor_arg(
+                tcgen05_dual_b_match.rhs2_tensor
+            ).name
+            df.placeholder_args.add(tcgen05_dual_b_rhs2_name)
     tcgen05_output_tma_store_proven = (
-        tcgen05_nm_orientation
+        tcgen05_dual_b
+        or tcgen05_nm_orientation
         or row_union_plan is not None
         or _tcgen05_grouped_rhs_keeps_store_protocol(rhs_info)
         or grouped_mode is not None
         or tcgen05_traced_output_stores is None
         or all(
             _tcgen05_tma_destination_is_legal(
-                env, store, output_column_major=output_column_major
+                env,
+                store,
+                output_column_major=output_column_major,
+                transposed=analysis is not None and analysis.swapped,
             )
             for store in tcgen05_traced_output_stores
         )
     )
+    # An epilogue of row-reduction / row-scatter sinks alone stores no tile:
+    # no D TensorMap.
+    tcgen05_sinks_only_value = fx_node is not None and tcgen05_sinks_only(
+        cg.codegen_graphs, fx_node
+    )
+    tcgen05_skinny_tma_store_ok = False
+    if (
+        tcgen05_skinny_swap_ab
+        and bm == 128
+        and bn >= 16
+        and output_column_major
+        and tcgen05_traced_output_stores is not None
+        and len(tcgen05_traced_output_stores) == 1
+        and isinstance(tcgen05_traced_output_stores[0].args[0], torch.fx.Node)
+        and isinstance(
+            tcgen05_traced_output_stores[0].args[0].meta.get("val"),
+            torch.Tensor,
+        )
+        and tcgen05_traced_output_stores[0].args[0].meta["val"].dtype
+        in (torch.bfloat16, torch.float16)
+    ):
+        if not env.config_spec.tcgen05.aux_kernel_detected:
+            tcgen05_skinny_tma_store_ok = True
+        elif (
+            not env.config_spec.tcgen05.exact_shape_aux_kernel_detected
+            and env.config_spec.tcgen05.rowvec_aux_facts is not None
+            and len(env.config_spec.tcgen05.rowvec_aux_facts.rows) == 1
+            and fx_node is not None
+            and isinstance(n_size, int)
+            and isinstance(m_size, int)
+            and isinstance(k_total_size, int)
+        ):
+            # Only admit 1-CTA skinny TMA store when the single aux operand is
+            # a hoisted 1-D rowvec bias (no colvec/2-D aux); mixed colvec +
+            # rowvec epilogues (e.g. rowwise FP8 scaling ``acc * sa * sb``)
+            # must stay on direct transposed SIMT store so ``store_epilogue``
+            # never rejects a multi-aux TMA store.
+            skinny_store_chains = analyze_tcgen05_matmul_store_chains(
+                cg.codegen_graphs, fx_node
+            )
+            tcgen05_skinny_tma_store_ok = (
+                skinny_store_chains is not None
+                and len(skinny_store_chains) == 1
+                and is_swapped_pointwise_or_rowvec_epilogue(
+                    skinny_store_chains[0][1], (n_size, m_size, k_total_size)
+                )
+            )
     tcgen05_use_tma_store_epilogue = (
         mma_impl == "tcgen05"
+        and not tcgen05_sinks_only_value
         and (row_union_plan is None or row_profile is not None)
         and tcgen05_use_tma_pipeline
         and not prefer_simt_narrow_store
         and not tcgen05_direct_store_requested
+        and not tcgen05_cluster_split_k_thread_owned
+        and (not tcgen05_skinny_swap_ab or tcgen05_skinny_tma_store_ok)
         and tcgen05_output_tma_store_proven
         and (
-            tcgen05_static_full_tiles
+            not tcgen05_merged_shapes
+            or all(env.config_spec._cute_tcgen05_config.materialized_output_tma_legal)
+        )
+        and (
+            tcgen05_dual_b
+            or tcgen05_static_full_tiles
             or (row_profile is not None and row_profile.linear_record_clc)
             or tcgen05_grouped_worklist_static_full_tiles
             or tcgen05_role_local_k_tail_tma
@@ -11561,10 +19009,38 @@ def plan_tcgen05_pipeline(
         and tcgen05_role_local_codegen_allowed
         and (not _is_persistent_pid_config(df.config) or tcgen05_use_role_local_epi)
     )
+    if tcgen05_dual_b and not tcgen05_use_tma_store_epilogue:
+        if lhs_info.load in df.cute_state.collective_handled_loads:
+            return refused(
+                exc.BackendUnsupported(
+                    "cute", "dual-B stacked tcgen05 requires TMA store epilogue"
+                )
+            )
+        return Declined("dual-B stacked tcgen05 requires TMA store epilogue")
     # A proven compact fragment destination can use the same SMEM-staged TMA
     # store pipeline as a same-shape epilogue.  The store renderer builds the
     # destination-sized TMA descriptor and keeps the source T2R ownership
     # separate from the compact destination partition.
+
+    # Two-CTA SIMT-aux partial-output TMA-store kernels have no aux-TMA warp
+    # and no full/fringe store split: every tile runs the same TMA A/B producer
+    # and TMA store as a plain edge kernel, so take the predicate-free K-loop
+    # fast path (hoisted CTA-0 owner gate and unguarded per-K TMA loads).
+    if (
+        not tcgen05_grouped_static_persistent_requested
+        and tcgen05_is_two_cta
+        and env.config_spec.tcgen05.aux_kernel_detected
+        and tcgen05_simt_aux_partial_output
+        and tcgen05_use_tma_store_epilogue
+        and tcgen05_use_output_edge_tma_store_for_full_tiles
+        and (
+            tcgen05_role_local_k_tail_tma
+            or tcgen05_role_local_m_edge_tma
+            or tcgen05_role_local_n_edge_tma
+            or tcgen05_role_local_double_edge_tma
+        )
+    ):
+        tcgen05_static_full_tma_fast_path = True
 
     tcgen05_partial_output_tma_store = False
     tcgen05_tma_store_full_tiles_only = _tma_store_full_tiles_only_for(
@@ -11596,7 +19072,10 @@ def plan_tcgen05_pipeline(
         mma_impl == "tcgen05"
         and fx_node is not None
         and cg.current_grid_state is not None
-        and _operand_infos_exclusive_for_mma(lhs_info, rhs_info, fx_node)
+        and (
+            tcgen05_dual_b
+            or _operand_infos_exclusive_for_mma(lhs_info, rhs_info, fx_node)
+        )
     )
     tcgen05_grouped_dynamic_ab_tensormap_rank: int | None = None
     # The selected host-worklist profile can address the packed A, grouped B,
@@ -11627,6 +19106,7 @@ def plan_tcgen05_pipeline(
     tcgen05_grouped_sched_params: str | None = None
     tcgen05_grouped_problem_sizes: str | None = None
     tcgen05_grouped_starts: str | None = None
+    tcgen05_grouped_source_starts: str | None = None
     tcgen05_grouped_runtime_tile_records: str | None = None
     tcgen05_grouped_runtime_nm_direct = False
     tcgen05_grouped_use_runtime_n_ptx = False
@@ -11636,6 +19116,9 @@ def plan_tcgen05_pipeline(
         and knobs.persistence_model == Tcgen05PersistenceModel.CLC_PERSISTENT.value
     )
     tcgen05_l2_swizzle_size_value = 1
+    # The guarded output on which a named M,N panel rests, when its worklist
+    # has no fresh one.
+    panel_guarded_output: _BorrowedGroupedOutput | None = None
     tcgen05_grouped_static_quota_args: tuple[str, ...] = ()
     tcgen05_grouped_real_groups: str | None = None
     tcgen05_grouped_metadata_idx: str | None = None
@@ -11692,6 +19175,16 @@ def plan_tcgen05_pipeline(
                     and rhs_rank3_grouped_proof.packed_split is not None
                 )
             ),
+            # The M,N schedule walks the rows that the device splits. Over
+            # the rows of a host worklist there is no such schedule, and the
+            # plan below has no form for one (its constructor asserted).
+            "mn_device_metadata": (
+                requested_schedule is not Tcgen05Orientation.MN
+                or (
+                    rhs_rank3_grouped_proof is not None
+                    and rhs_rank3_grouped_proof.packed_split is not None
+                )
+            ),
             "f16_or_bf16_operands": input_dtype in (torch.float16, torch.bfloat16),
             "input_or_accumulator_store": epi_elem_dtype_str
             in (input_dtype_str, "cutlass.Float32"),
@@ -11719,6 +19212,15 @@ def plan_tcgen05_pipeline(
             "contiguous_a_packed": lhs_contiguous_mk,
             "contiguous_b_grouped": (
                 rhs_contiguous_gnk or rhs_contiguous_gkn or rhs_contiguous_shared
+            ),
+            # The launch takes grouped weights stored along N for an M,N
+            # worklist that was compiled for them, and one is compiled in a
+            # kernel with static shapes at a bind that is held.  Any other
+            # bind keeps the refusal it had.
+            "k_major_b_grouped_for_mn": (
+                requested_schedule is not Tcgen05Orientation.MN
+                or not rhs_contiguous_gkn
+                or (env.settings.static_shapes and _held_bind_proven(env))
             ),
             "aligned_shared_rhs_bases": (
                 not tcgen05_shared_rhs
@@ -11752,21 +19254,85 @@ def plan_tcgen05_pipeline(
                     "store; failed checks: " + ", ".join(failed_static_checks),
                 )
             )
+        # Weights stored along N reach the M,N worklist where a bind is
+        # offered it (``_mn_major_b_worklist_offered``).  Beside a statement
+        # of the kernel's own none is offered and none compiles: the
+        # collective path would run the statement once a thread.
+        if (
+            requested_schedule is Tcgen05Orientation.MN
+            and rhs_contiguous_gkn
+            and not (
+                rhs_rank3_grouped_proof is not None
+                and _grouped_worklist_owns_every_write(cg, rhs_rank3_grouped_proof)
+            )
+        ):
+            return refused(
+                exc.BackendUnsupported("cute", _MN_MAJOR_B_BESIDE_A_STATEMENT)
+            )
         if requested_schedule is Tcgen05Orientation.MN and (
             knobs.int_or(knobs.l2_swizzle_size, 1) > 1
             or knobs.grouped_panel_alternate is not None
         ):
+            # A caller's output, the destinations of placed rows, or the
+            # callers' tensors a program stores into hold the proof behind
+            # the launch guard, which this plan then emits. Only a named
+            # panel takes it: the alternate width stays with the pure
+            # worklist.  And only in a kernel with static shapes at a bind
+            # that is held, both of
+            # which the guarded proof asks itself: any other bind names the
+            # panels it had, the pure worklist's, in the order they had.
+            panels_added = env.settings.static_shapes and _held_bind_proven(env)
+            if (
+                not panels_added
+                and cg.device_function.config.get(GROUPED_MIXED_ROWS_KEY) is True
+            ):
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute",
+                        _MIXED_ROWS_REACH_NOT_PROVEN
+                        if env.settings.static_shapes
+                        else _MIXED_ROWS_WITHOUT_STATIC_SHAPES,
+                    )
+                )
+            if (
+                rhs_rank3_grouped_proof is not None
+                and fx_node is not None
+                and knobs.grouped_panel_alternate is None
+                and not _grouped_ab_k_loop_supported(
+                    cg,
+                    fx_node,
+                    rhs_rank3_grouped_proof,
+                    static_k=k_total_size,
+                    k_multiple=64,
+                    program_stores=True,
+                )
+            ):
+                # (a program's callers' tensors first: it borrows no
+                # output descriptor)
+                panel_guarded_output = _guarded_program_buffers(
+                    cg, env, rhs_rank3_grouped_proof
+                ) or _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
             if (
                 rhs_rank3_grouped_proof is None
                 or rhs_rank3_grouped_proof.packed_split is None
                 or rhs_rank3_grouped_proof.packed_split.layout_kind != "offsets"
                 or fx_node is None
+                # A program's panel is added, with one store (which holds
+                # the proof below as the pure worklist's does) as with
+                # several: none where nothing is added.
+                or (
+                    not panels_added
+                    and rhs_rank3_grouped_proof.worklist_store is not None
+                    and rhs_rank3_grouped_proof.worklist_store.program is not None
+                )
                 or not _grouped_ab_k_loop_supported(
                     cg,
                     fx_node,
                     rhs_rank3_grouped_proof,
                     static_k=k_total_size,
                     k_multiple=64,
+                    borrowed=panel_guarded_output,
+                    program_stores=True,
                 )
                 or not grouped_device_panel_index_domain(
                     int(rhs_rank3_grouped_proof.rhs.rhs_group_count),
@@ -12174,6 +19740,34 @@ def plan_tcgen05_pipeline(
             and k_total_size % bk == 0
         )
         if tcgen05_grouped_fixed_tensormaps:
+            assert rhs_rank3_worklist_store_info is not None
+            fixed_d_node = rhs_rank3_worklist_store_info.store_node.args[0]
+            fixed_d = (
+                fixed_d_node.meta.get("val") if isinstance(fixed_d_node, Node) else None
+            )
+            fixed_d_problems = (
+                _grouped_fixed_d_descriptor_problems(
+                    env,
+                    fixed_d,
+                    n_size=n_size,
+                    operand_dtype=lhs_info.source_fake.dtype,
+                )
+                # (a kernel that is not proven keeps the configs it had: the
+                # launcher refuses such a destination)
+                if isinstance(fixed_d, torch.Tensor) and _held_bind_proven(env)
+                else []
+            )
+            if fixed_d_problems:
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute",
+                        "the host worklist's fixed full-allocation TensorMap "
+                        "cannot address its destination: "
+                        + ", ".join(fixed_d_problems)
+                        + " (it maps a compact D[M, N] of the operands' dtype "
+                        "on a 16-byte base, and the launcher refuses any other)",
+                    )
+                )
             # The host wrapper builds full-allocation descriptors.  Per-group
             # starts and valid extents remain scheduler metadata, but no longer
             # require rebasing A/B/D descriptors in the kernel.
@@ -12255,9 +19849,11 @@ def plan_tcgen05_pipeline(
         nm_deep_ab = (
             requested_schedule is not None
             and grouped_worklist_supported
+            # The worklist's exact per-CTA footprint bounds the ring in both
+            # orientations (the resolved allocation check below this plan).
             and 4
             <= tcgen05_ab_stage_count_value
-            <= (32 if requested_schedule is Tcgen05Orientation.MN else 7)
+            <= TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
             and tcgen05_c_stage_count_value
             in ((2, 3, 4) if requested_schedule is Tcgen05Orientation.MN else (2,))
             and knobs.int_or(knobs.acc_stages, _tcgen05_acc_stage_count(tcgen05_mma_bn))
@@ -12287,6 +19883,43 @@ def plan_tcgen05_pipeline(
                 c_stages=tcgen05_c_stage_count_value,
             )
         )
+        if (
+            nm_deep_ab
+            and requested_schedule is Tcgen05Orientation.NM
+            and tcgen05_ab_stage_count_value
+            > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+        ):
+            deep_ring_mismatch = None
+            if rhs_rank3_grouped_proof is None or not (
+                _grouped_worklist_owns_every_write(cg, rhs_rank3_grouped_proof)
+            ):
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH
+            elif not env.settings.static_shapes:
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH
+            elif not _held_bind_proven(env):
+                # A ring this deep is no config the worklist had, and none
+                # of a kernel one of whose tensors is not proven to lie
+                # within the reach of its row indices, the destination or
+                # any other, or whose host code is not held by its key:
+                # such a kernel keeps the worklist configs it had. (The
+                # rows and the base of a held bind's destination are held
+                # by that proof, ``_held_bind_proven``; a destination that
+                # no TensorMap addresses is refused by what is known of
+                # it, where its store is compiled.)
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH
+            elif _worklist_stores_unloaded_rows(rhs_rank3_grouped_proof):
+                # (the worklist of such a kernel stores zero into rows that
+                # the source does not store, at every depth it had: it is
+                # given no depth beyond them)
+                deep_ring_mismatch = TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH
+            if deep_ring_mismatch is not None:
+                return refused(
+                    exc.BackendUnsupported(
+                        "cute",
+                        f"tcgen05_ab_stages={tcgen05_ab_stage_count_value} "
+                        f"{deep_ring_mismatch}",
+                    )
+                )
         if tcgen05_ab_stage_count_value > 3 and not (
             nm_deep_ab or grouped_dynamic_deep_ab
         ):
@@ -12294,8 +19927,8 @@ def plan_tcgen05_pipeline(
                 exc.BackendUnsupported(
                     "cute",
                     f"{TCGEN05_GROUPED_MODE_CONFIG_KEY} admits explicit "
-                    "tcgen05_ab_stages>3 only for the generated N,M-oriented "
-                    "worklist schedule up to 7 stages within target-device SMEM "
+                    "tcgen05_ab_stages>3 only for the generated worklist "
+                    "schedules within target-device SMEM "
                     "headroom, or an admitted deep pipeline for the FP16/BF16 rank3 "
                     "grouped-NT dynamic TensorMap 128x64x64 CtaGroup.ONE "
                     "path with cluster_m=cluster_n=1, acc_stages=2, "
@@ -12307,6 +19940,12 @@ def plan_tcgen05_pipeline(
         tcgen05_grouped_sched_params = df.new_var("tcgen05_grouped_tile_sched_params")
         tcgen05_grouped_problem_sizes = df.new_var("tcgen05_grouped_problem_sizes")
         tcgen05_grouped_starts = df.new_var("tcgen05_grouped_starts")
+        if (
+            rhs_rank3_worklist_store_info is not None
+            and _worklist_program_stores_a_window(rhs_rank3_worklist_store_info)
+        ):
+            # (``CuteTcgen05GroupedPlan.source_starts``)
+            tcgen05_grouped_source_starts = df.new_var("tcgen05_grouped_source_starts")
         if tcgen05_grouped_runtime_nm_direct:
             tcgen05_grouped_runtime_tile_records = df.new_var(
                 "tcgen05_grouped_runtime_tile_records"
@@ -12373,6 +20012,7 @@ def plan_tcgen05_pipeline(
             sched_params=cast("str", tcgen05_grouped_sched_params),
             problem_sizes=cast("str", tcgen05_grouped_problem_sizes),
             starts=cast("str", tcgen05_grouped_starts),
+            source_starts=tcgen05_grouped_source_starts,
             metadata_idx=cast("str", tcgen05_grouped_metadata_idx),
             group_idx=cast("str", tcgen05_grouped_group_idx),
             cta_tile_idx_m=cast("str", tcgen05_grouped_cta_tile_idx_m),
@@ -12495,6 +20135,7 @@ def plan_tcgen05_pipeline(
             and tcgen05_cluster_n == 1
         )
     )
+    guarded_output = None
     full_coverage_output: torch.Tensor | None = None
     if tcgen05_grouped_full_allocation_b or tcgen05_grouped_two_cta_full_allocation_b:
         # In N,M orientation physical B is the packed input. Its device
@@ -12502,7 +20143,7 @@ def plan_tcgen05_pipeline(
         # TensorMap immutable and add the interval start to its coordinates,
         # rather than replacing its base/extent while TMA uses the descriptor.
         # Padding may read a different interval, so require a pure contraction
-        # into a fresh output. The dynamic D TensorMap still masks that padding.
+        # into a fresh or proven-disjoint output. The D TensorMap still masks padding.
         # Bound both the old signed element offset and the new TMA coordinates;
         # this is not pointer reassociation across an overflowing Int32 product.
         assert rhs_rank3_worklist_store_info is not None
@@ -12511,8 +20152,24 @@ def plan_tcgen05_pipeline(
         output = output_node.meta.get("val") if isinstance(output_node, Node) else None
         if isinstance(output, torch.Tensor):
             full_coverage_output = output
+        if (
+            isinstance(output, torch.Tensor)
+            and rhs_rank3_grouped_proof is not None
+            and (
+                grouped_worklist_one_cta or tcgen05_grouped_full_allocation_a_requested
+            )
+        ):
+            guarded_output = _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
+        if _worklist_program_keeps_row_maps(rhs_rank3_worklist_store_info) and (
+            tcgen05_grouped_full_allocation_b
+            or tcgen05_grouped_full_allocation_a_requested
+        ):
+            return refused(
+                exc.BackendUnsupported("cute", _WORKLIST_PROGRAM_KEEPS_ROW_MAPS)
+            )
         full_allocation_b_checks = (
             tcgen05_nm_orientation
+            and not _worklist_program_keeps_row_maps(rhs_rank3_worklist_store_info)
             and tcgen05_grouped_dynamic_ab_tensormaps
             and tcgen05_grouped_dynamic_ab_tensormap_rank == 2
             and not tcgen05_grouped_direct_pointer_metadata
@@ -12522,8 +20179,10 @@ def plan_tcgen05_pipeline(
                 m_size, k_total_size, tcgen05_mma_bn
             )
             and isinstance(output, torch.Tensor)
-            and id(output.untyped_storage())
-            not in {id(tensor.untyped_storage()) for tensor in env.input_sources}
+            and (
+                (guarded_output is not None and guarded_output.output is output)
+                or _grouped_worklist_has_fresh_sink(cg, env, output)
+            )
             and _shared_rhs_region_is_exclusive(
                 cg, fx_node, rhs_rank3_worklist_store_info.store_node
             )
@@ -12534,7 +20193,7 @@ def plan_tcgen05_pipeline(
                     "cute",
                     "one-CTA device worklists require an immutable full-allocation "
                     "packed B TensorMap: contiguous signed-Int32-sized input, "
-                    "a pure contraction into a fresh output, and dynamic D tail masking",
+                    "a pure contraction into a fresh or proven-disjoint output, and dynamic D tail masking",
                 )
             )
         # ONE retains its existing mandatory proof. The new TWO profile opts
@@ -12572,10 +20231,27 @@ def plan_tcgen05_pipeline(
         assert rhs_rank3_grouped_proof is not None
         assert tcgen05_grouped_plan is not None
         assert fx_node is not None
+        if _worklist_program_keeps_row_maps(rhs_rank3_worklist_store_info):
+            return refused(
+                exc.BackendUnsupported("cute", _WORKLIST_PROGRAM_KEEPS_ROW_MAPS)
+            )
         output_node = rhs_rank3_worklist_store_info.store_node.args[0]
         output = output_node.meta.get("val") if isinstance(output_node, Node) else None
+        # The packed input and the grouped weights keep one immutable
+        # descriptor each, so a tile may read rows of another interval.
+        # That is unobservable for a pure contraction whose output is fresh,
+        # or is a caller's tensor that the launch guard keeps disjoint from
+        # the three reads (as the N,M worklist admits above): the store
+        # still writes exactly the interval's rows.
+        guarded_output = _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
+        if guarded_output is not None and guarded_output.output is not output:
+            guarded_output = None
         packed_input_checks = (
             tcgen05_grouped_device_split_sizes
+            # Weights stored along N keep the descriptors the worklist
+            # rewrites per group: the host wrapper builds an immutable A for
+            # K-major weights alone (its ``immutable_mn_profile``).
+            and tcgen05_b_k_major
             and tcgen05_grouped_dynamic_ab_tensormaps
             and tcgen05_grouped_dynamic_ab_tensormap_rank == 2
             and tcgen05_grouped_plan.d_mode is Tcgen05GroupedDMode.ALL_TILES
@@ -12587,10 +20263,20 @@ def plan_tcgen05_pipeline(
                 m_size, k_total_size, tcgen05_mma_bm
             )
             and isinstance(output, torch.Tensor)
-            and id(output.untyped_storage())
-            not in {id(tensor.untyped_storage()) for tensor in env.input_sources}
+            and (
+                guarded_output is not None
+                # Placed rows have two destinations: only the launch guard
+                # covers both (``_guarded_grouped_output``).
+                or (
+                    rhs_rank3_worklist_store_info.row_placement is None
+                    and _grouped_worklist_has_fresh_sink(cg, env, output)
+                )
+            )
             and _shared_rhs_region_is_exclusive(
-                cg, fx_node, rhs_rank3_worklist_store_info.store_node
+                cg,
+                fx_node,
+                rhs_rank3_worklist_store_info.store_node,
+                paired_store=_worklist_paired_store(rhs_rank3_worklist_store_info),
             )
         )
         tcgen05_grouped_full_allocation_a = packed_input_checks
@@ -12610,6 +20296,7 @@ def plan_tcgen05_pipeline(
                 rhs_rank3_grouped_proof,
                 static_k=k_total_size,
                 k_multiple=64,
+                borrowed=guarded_output,
             )
         )
         tcgen05_grouped_full_allocation_b = (
@@ -12640,15 +20327,60 @@ def plan_tcgen05_pipeline(
                 "cute",
                 "full-allocation physical A requires contiguous K-major grouped "
                 "weights in a signed-Int32-sized allocation, whole output feature "
-                "tiles, and the pure fresh-output device worklist proof",
+                "tiles, and a pure contraction into a fresh or proven-disjoint output",
             )
         )
+    if rhs_info.rhs_row_view is not None:
+        # Rows of the weights that are a permuted view of the stored rows are
+        # read by a descriptor with a dimension per mode.  Only the per-group
+        # descriptors of the device-offset worklist are built that way; every
+        # other form addresses stored rows.
+        # The weights are physical A in the N,M orientation and physical B
+        # in M,N.  Their descriptor is rewritten for every group, or is one
+        # immutable descriptor over all groups, whose group axis is then a
+        # dimension beside the view's modes (at most three: five dimensions
+        # with the reduction axis).
+        row_view_immutable = (
+            tcgen05_grouped_fixed_tensormaps or tcgen05_grouped_full_allocation_a
+            if tcgen05_nm_orientation
+            else tcgen05_grouped_full_allocation_b
+        )
+        row_view_decline = (
+            "the device-offset worklist, with its operand descriptors"
+            if (
+                not tcgen05_grouped_static_persistent
+                or rhs_info.rhs_packed_group is None
+                or tcgen05_grouped_direct_pointer_metadata
+                or tcgen05_shared_rhs
+                or not (tcgen05_grouped_dynamic_ab_tensormaps or row_view_immutable)
+            )
+            else rhs_info.rhs_row_view.tile_decline(
+                tcgen05_mma_bm if tcgen05_nm_orientation else tcgen05_mma_bn
+            )
+        )
+        if row_view_decline is not None:
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "an operand whose rows are a permuted view of the stored "
+                    f"rows needs {row_view_decline}",
+                )
+            )
     tcgen05_grouped_d_shift = knobs.grouped_d_shift is True
     if tcgen05_grouped_d_shift:
         if (
             tcgen05_grouped_plan is None
             or rhs_rank3_grouped_proof is None
             or fx_node is None
+            # A kernel that reads its weights through a view of their rows
+            # had no worklist to shift: the shift stays with the worklists
+            # that had it (KNOWN_GAPS.md, grouped-d-shift-store-below-output).
+            or rhs_info.rhs_row_view is not None
+            # placed rows have no output descriptor to shift
+            or (
+                rhs_rank3_worklist_store_info is not None
+                and rhs_rank3_worklist_store_info.row_placement is not None
+            )
             or not tcgen05_grouped_plan.device_split_sizes
             or tcgen05_grouped_plan.d_mode is not Tcgen05GroupedDMode.ALL_TILES
             or tcgen05_grouped_plan.direct_pointers is not None
@@ -12683,12 +20415,26 @@ def plan_tcgen05_pipeline(
         tcgen05_grouped_dynamic_d_tensormap = False
         # Both inputs and D are fixed TensorMaps; no mutable workspace is read.
         tcgen05_grouped_ab_tensormaps = None
-    if knobs.grouped_balanced_workers is True:
+    retire_idle = knobs.grouped_balanced_workers == "retire_idle"
+    if retire_idle and rhs_rank3_grouped_proof is not None:
+        guarded_output = _guarded_grouped_output(cg, env, rhs_rank3_grouped_proof)
+    if retire_idle or knobs.grouped_balanced_workers is True:
         if (
             tcgen05_grouped_plan is None
             or rhs_rank3_grouped_proof is None
             or fx_node is None
-            or tcgen05_nm_orientation
+            or tcgen05_nm_orientation != retire_idle
+            or (
+                retire_idle
+                and (
+                    guarded_output is None
+                    or tcgen05_grouped_full_allocation_a
+                    or tcgen05_grouped_full_allocation_b
+                    or tcgen05_cluster_n != 1
+                    or tcgen05_grouped_plan.device_layout_kind != "offsets"
+                    or tcgen05_l2_swizzle_size_value != 1
+                )
+            )
             or not tcgen05_grouped_plan.device_split_sizes
             or tcgen05_cluster_m != 2
             or tcgen05_cluster_n not in (1, 2)
@@ -12708,11 +20454,12 @@ def plan_tcgen05_pipeline(
                 rhs_rank3_grouped_proof,
                 static_k=k_total_size,
                 k_multiple=64,
+                borrowed=guarded_output if retire_idle else None,
             )
             or not balanced_workers_index_domain(
                 int(tcgen05_grouped_plan.count),
-                m_size,
-                n_size,
+                n_size if retire_idle else m_size,
+                m_size if retire_idle else n_size,
                 tcgen05_mma_bm,
                 tcgen05_mma_bn * tcgen05_cluster_n,
             )
@@ -12720,7 +20467,10 @@ def plan_tcgen05_pipeline(
             return refused(
                 exc.BackendUnsupported(
                     "cute",
-                    "balanced workers require a pure fresh-output signed device "
+                    "grouped worker retirement needs a closed device worklist, a "
+                    "guarded destination and bounded physical scheduler tile counts"
+                    if retire_idle
+                    else "balanced workers require a pure fresh-output signed device "
                     "M,N worklist with complete feature clusters and bounded SDK "
                     "tile counts",
                 )
@@ -12728,6 +20478,7 @@ def plan_tcgen05_pipeline(
         tcgen05_grouped_plan = replace(
             tcgen05_grouped_plan,
             worker_balance=GroupedBalancedWorkersPlan(
+                retire_idle=retire_idle,
                 total_tiles=df.new_var("tcgen05_grouped_total_tiles"),
                 workers=df.new_var("tcgen05_grouped_balanced_workers"),
                 grid=df.new_var("tcgen05_grouped_virtual_grid"),
@@ -12904,8 +20655,24 @@ def plan_tcgen05_pipeline(
             valid_m_node: "cutlass.Boolean(0)",
         }
         packed_scaffold_pass_rewrite_plan = ()
+        # The casts this rewrite takes are the rule
+        # ``worklist_schedule_reads_layout`` states: change the two together.
         cast_then_expr_nodes: tuple[Node, ...] = ()
+        cast_type: Literal["Int32", "Int64"] = "Int32"
+        row_dtype = env.backend.tile_index_dtype(env.index_dtype)
         if tcgen05_grouped_worklist_persistent or row_union_plan is not None:
+            # The cluster tile of a persistent worklist's scheduler on the
+            # rows' axis and on the columns' (the tile it is created with:
+            # ``_tcgen05_group_search_scheduler_create_expr``; an N,M
+            # worklist counts the columns on the scheduler's first axis).
+            scheduler_row_tile = (
+                tcgen05_mma_bn if tcgen05_nm_orientation else tcgen05_mma_bm
+            )
+            scheduler_column_tile = (
+                tcgen05_mma_bm
+                if tcgen05_nm_orientation
+                else tcgen05_mma_bn * tcgen05_cluster_n
+            )
             if rhs_info.rhs_segment_group is not None:
                 segment_scalar_replacements.update(
                     {
@@ -12919,15 +20686,50 @@ def plan_tcgen05_pipeline(
                     rhs_rank3_grouped_proof is not None
                     and rhs_rank3_grouped_proof.packed_split is not None
                 )
-                if (
-                    rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype
-                    is torch.int64
-                ):
+                layout_dtype = rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype
+                if layout_dtype is torch.int64:
                     # Int64 split sizes lower these exact proof nodes to an
                     # Int32 cast followed by the row/mask operation. The
                     # rewrite helper validates that two-statement shape before
                     # removing the cast temporary.
                     cast_then_expr_nodes = (row_index_node, valid_m_node)
+                elif (
+                    layout_dtype is torch.int32
+                    and row_dtype is torch.int64
+                    and worklist_schedule_reads_layout(
+                        env,
+                        layout_dtype,
+                        stores_own_tensor=_worklist_stores_own_tensor(
+                            env, rhs_rank3_grouped_proof, apart_from_layout=True
+                        ),
+                        names_d_shift=tcgen05_grouped_d_shift,
+                        names_full_coverage=knobs.grouped_full_coverage
+                        in (
+                            TCGEN05_GROUPED_FULL_COVERAGE_DENSE,
+                            TCGEN05_GROUPED_FULL_COVERAGE_DENSE_LOCAL,
+                        ),
+                        # A dense row union creates no group scheduler and
+                        # fills no table of the groups' sizes: what its
+                        # text counts in int32 is held where its plan is
+                        # made (``_grouped_row_union_metadata``), under
+                        # either type of the row indices.
+                        counts_fit_int32=row_union_plan is not None
+                        or _worklist_counts_fit_int32(
+                            int(rhs_info.rhs_group_count),
+                            # The count that the prologue clips a group's
+                            # rows to: the one this text is compiled for.
+                            m_size,
+                            n_size,
+                            row_tile=scheduler_row_tile,
+                            column_tile=scheduler_column_tile,
+                        ),
+                    )
+                ):
+                    # An int32 layout under int64 row indices lowers the same
+                    # two nodes to an Int64 cast followed by the row/mask
+                    # operation; the rule takes that cast for this plan.
+                    cast_then_expr_nodes = (row_index_node, valid_m_node)
+                    cast_type = "Int64"
                 if rhs_rank3_grouped_proof.packed_split.clipped_negative_start:
                     # Scalar clamp lowering materializes its zero argument in
                     # an owned temporary before the final max expression.
@@ -12975,16 +20777,47 @@ def plan_tcgen05_pipeline(
         if escaped := [
             scaffold.name
             for scaffold in segment_scalar_replacements
-            if _grouped_scaffold_value_escapes(cg, scaffold, fx_node)
+            if _grouped_scaffold_value_escapes(
+                cg,
+                scaffold,
+                fx_node,
+                program_stores=()
+                if rhs_rank3_worklist_store_info is None
+                or rhs_rank3_worklist_store_info.program is None
+                else rhs_rank3_worklist_store_info.program.stores,
+            )
         ]:
             return _unsupported_schedule(
                 f"the worklist scaffolding ({', '.join(sorted(escaped))}) the "
                 "schedule replaces feeds statements beside the matmul"
             )
+        # A per-element effect here would run once per thread with the
+        # schedule's placeholder in place of its input.
+        if effects := _per_element_call_effects(
+            cg,
+            HostFunction.current().device_ir,
+            fx_node,
+            (m_block_id, n_block_id),
+            df.config,
+        ):
+            from ...language.device_print import device_print
+
+            if all(node.target is device_print for node in effects):
+                prefixes = sorted({repr(node.args[0]) for node in effects})
+                what = f"device prints beside the matmul ({', '.join(prefixes)}) print"
+            else:
+                names = ", ".join(node.name for node in effects)
+                what = f"side effects beside the matmul ({names}) consume"
+            return _unsupported_schedule(
+                f"{what} a load that is no scalar or a value with an element for every "
+                "row or column of the tile, and the schedule runs the rest of "
+                "the tile body once per thread"
+            )
         segment_expr_rewrite_plan = _owned_scalar_statement_expr_rewrite_plan(
             cg,
             segment_scalar_replacements,
             cast_then_expr_nodes=cast_then_expr_nodes,
+            cast_type=cast_type,
         )
         if segment_expr_rewrite_plan is None:
             return _unsupported_schedule("segment scalar scaffold replacement failed")
@@ -13012,6 +20845,24 @@ def plan_tcgen05_pipeline(
             lhs_info.load,
             rhs_info.load,
         )
+        if (
+            rhs_rank3_worklist_store_info is not None
+            and rhs_rank3_worklist_store_info.row_placement is not None
+        ):
+            # The epilogue reads the placement tables per row itself.
+            _register_collective_handled_loads(
+                cute_state, *rhs_rank3_worklist_store_info.row_placement.loads
+            )
+        if tcgen05_member_count > 1:
+            # every member's own operand load feeds the pipeline (its B into
+            # the stacked B tile, or its A on member-major tiles)
+            assert candidate is not None
+            varies_a = tcgen05_member_varies_a(candidate)
+            for chain in candidate.member_chains[1:]:
+                member = analyze_cute_mma_node(chain, graphs=cg.codegen_graphs)
+                assert member is not None
+                own = member.operands.lhs if varies_a else member.operands.rhs
+                _register_collective_handled_loads(cute_state, own.load, own.terminal)
         grid_state = cg.current_grid_state
         assert grid_state is not None
         if grid_state.has_lane_loops():
@@ -13087,10 +20938,20 @@ def plan_tcgen05_pipeline(
         if tcgen05_runtime_n_specialization
         else None
     )
+    # A grouped schedule of a matrix that the groups share is sound only
+    # while its output is none of the kernel's reads. A kernel whose reach is
+    # not proven is a grouped kernel without the proof of that
+    # (``_analyze_rank3_rhs_grouped_mma``), and its proof holds what is known
+    # against its output. The schedule is refused here, behind every refusal
+    # above (what they refuse, they refuse first): the worklists and the
+    # dense row union are lowered by this plan.
+    if rhs_rank3_grouped_proof is not None and rhs_rank3_grouped_proof.sink_can_be_read:
+        return refused(grouped_read_sink_refusal(env))
     return Tcgen05PipelinePlan(
         tcgen05_cp_async_a_layout=tcgen05_cp_async_a_layout,
         tcgen05_cp_async_a=tcgen05_cp_async_a,
         tcgen05_simt_aux_partial_output=tcgen05_simt_aux_partial_output,
+        tcgen05_materialized_region=tcgen05_materialized_region,
         candidate=candidate,
         output_column_major=output_column_major,
         knobs=knobs,
@@ -13157,7 +21018,17 @@ def plan_tcgen05_pipeline(
         tcgen05_source_bm=tcgen05_source_bm,
         tcgen05_mma_bn=tcgen05_mma_bn,
         tcgen05_source_bn=tcgen05_source_bn,
+        tcgen05_member_count=tcgen05_member_count,
+        tcgen05_member_names=tcgen05_member_names,
+        tcgen05_member_epi_tile_n=tcgen05_member_epi_tile_n,
+        tcgen05_member_major=member_major_tiles,
+        tcgen05_member_varies_a=member_varies_a,
         tcgen05_m_subtile_count=tcgen05_m_subtile_count,
+        tcgen05_n_subtile_count=tcgen05_n_subtile_count,
+        tcgen05_swapped_colvec_bias=tcgen05_swapped_colvec_bias,
+        tcgen05_dual_b=tcgen05_dual_b,
+        tcgen05_dual_b_rhs2_name=tcgen05_dual_b_rhs2_name,
+        tcgen05_dual_b_match=tcgen05_dual_b_match,
         mma_impl=mma_impl,
         acc_expr=acc_expr,
         k_offset_var=k_offset_var,
@@ -13172,6 +21043,8 @@ def plan_tcgen05_pipeline(
         tcgen05_is_two_cta=tcgen05_is_two_cta,
         tcgen05_cluster_n=tcgen05_cluster_n,
         tcgen05_cluster_split_k=tcgen05_cluster_split_k,
+        tcgen05_cluster_split_k_one_cta=tcgen05_cluster_split_k_one_cta,
+        tcgen05_cluster_split_k_thread_owned=tcgen05_cluster_split_k_thread_owned,
         tcgen05_fallback_cluster=tcgen05_fallback_cluster,
         tcgen05_split_k_exchange_dtype=tcgen05_split_k_exchange_dtype,
         tcgen05_role_local_m_edge_tma=tcgen05_role_local_m_edge_tma,
@@ -13232,6 +21105,14 @@ def plan_tcgen05_pipeline(
         tcgen05_grouped_dynamic_d_tensormap=tcgen05_grouped_dynamic_d_tensormap,
         tcgen05_grouped_full_allocation_b=tcgen05_grouped_full_allocation_b,
         tcgen05_grouped_full_allocation_b_rank3=tcgen05_grouped_full_allocation_b_rank3,
+        tcgen05_guarded_output=guarded_output
+        if tcgen05_grouped_full_allocation_a
+        or tcgen05_grouped_full_allocation_b
+        or retire_idle
+        # The panel order of a worklist whose output is a caller's, whose
+        # rows are placed, or whose program stores into callers' tensors
+        # rests on the guard as well.
+        else panel_guarded_output,
         tcgen05_grouped_full_allocation_a=tcgen05_grouped_full_allocation_a,
         tcgen05_grouped_two_cta_full_allocation_b=tcgen05_grouped_two_cta_full_allocation_b,
         tcgen05_grouped_d_shift=tcgen05_grouped_d_shift,
@@ -13256,6 +21137,118 @@ def plan_tcgen05_pipeline(
     )
 
 
+def _worklist_names_layout_type(plan: Tcgen05PipelinePlan) -> bool:
+    """Whether the plan of a worklist that reads its groups on the device
+    names the element type of its layout (``device_layout_dtype``), which
+    holds a launch to that type (``launcher._validate_held_layouts``).
+
+    The prologue loads each entry of the layout by the width of the launch's
+    type, as a signed number, and converts it to the type of the bind before
+    the source's arithmetic runs, which changes an entry that the bind's
+    type does not hold (KNOWN_GAPS.md,
+    ``cute-grouped-launch-reads-offsets-of-another-integer-type``). A
+    worklist of the eight kinds that a bind is offered beyond the kinds it
+    had names the type, and its launch on a layout of another type is
+    refused:
+
+    - a worklist that stores a program of its accumulator
+      (``grouped_worklist_program``), at any tile and ring: its kernel had
+      no worklist before, so no launch that worked is turned away;
+    - a worklist whose rows are placed (``grouped_row_placement``), whose
+      prologue computes each group's signed start and extent from the entries;
+    - an N,M ring past seven stages
+      (``TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES``);
+    - a row tile above 128 rows on a buffer whose tile the heuristic
+      reopened to the CTA pair
+      (``CuteTcgen05Config.grouped_offset_m_pair_reopened``). On a scalar-
+      keyed bind this applies only to the checked search config
+      (``tcgen05_grouped_specialized_int``);
+    - an M,N worklist of a bind that is seeded with M,N worklists beyond
+      the fresh-output proof (``CuteTcgen05Config.grouped_d_shift_supported``):
+      a held bind with static shapes whose worklist owns every effect of
+      its root loop, without that proof. The heuristic lists the M,N tiles
+      for it (``CuteTcgen05GroupedWorklistHeuristic._seed_configs``): on
+      the worklist's mutable descriptors, or behind the guard of a caller's
+      output where the bind has one, and a search that starts from those
+      samples the mutable descriptors too. These are the facts it lists
+      them by, which it registers with the bind: none holds of a bind
+      whose worklist it has not analyzed;
+    - an M,N worklist over weights stored along N (the plan's own B is
+      not K-major, whatever order the kernel registers its block sizes
+      in), with the fresh-output proof too: such weights had the N,M
+      worklist alone before the launch took their layout for the M,N one
+      (``_mn_major_b_worklist_offered``);
+    - a worklist whose panels hold mixed rows (``GROUPED_MIXED_ROWS_KEY``),
+      with that proof too: the key is new, so no launch that worked is
+      turned away;
+    - a worklist whose weights are read through a permuted view of their
+      rows (``operand_row_view``): without the view's worklist such a
+      kernel has the generic lowering, which reads each entry of the
+      layout in its own type, or, where the worklist runs a program of
+      its accumulator, no lowering at all; neither had a worklist whose
+      launch is turned away.
+
+    A guarded caller's output needs no name: its launch is held to the bound
+    layout of every read (``borrowed_read_layouts``). The guard of a program's
+    stored tensors (``_guarded_program_buffers``) borrows no descriptor and
+    holds no read layout, so its worklist is named as it is in its own order.
+    Any other worklist names none and is launched on an int32 or an int64
+    layout, as it was: the launcher's own check of a worklist's layout takes
+    those two types (int32 alone on the 64-row source tile)."""
+    guarded = plan.tcgen05_guarded_output
+    if guarded is not None and not guarded.buffers:
+        return False
+    store = plan.rhs_rank3_worklist_store_info
+    if store is not None and (
+        store.row_placement is not None or store.program is not None
+    ):
+        return True
+    state = CompileEnvironment.current().config_spec.tcgen05
+    from ..device_function import DeviceFunction
+
+    if (
+        state.grouped_offset_m_pair_reopened
+        and plan.bm > 128
+        and (
+            not state.grouped_scalar_offset_pair_reopened
+            or DeviceFunction.current().config.get(knobs.GROUPED_SPECIALIZED_INT)
+            is True
+        )
+    ):
+        return True
+    if plan.rhs_operand.rhs_row_view is not None:
+        return True
+    if (
+        plan.requested_schedule is Tcgen05Orientation.MN
+        and not plan.tcgen05_mma_b_k_major
+    ):
+        return True
+    if DeviceFunction.current().config.get(GROUPED_MIXED_ROWS_KEY) is True:
+        return True
+    if plan.requested_schedule is Tcgen05Orientation.NM:
+        return (
+            plan.tcgen05_ab_stage_count_value
+            > TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
+        )
+    return (
+        plan.requested_schedule is Tcgen05Orientation.MN
+        and state.grouped_device_worklist_supported
+        and state.grouped_worklist_owns_every_write
+        and state.grouped_worklist_traced_strides_hold
+        and state.grouped_worklist_index_reach_proven
+        and not state.grouped_d_shift_supported
+    )
+
+
+def _device_layout_dtype(plan: Tcgen05PipelinePlan) -> str:
+    """The integer type of the layout that a worklist which reads its groups
+    on the device was bound with (``device_layout_dtype`` of the wrapper
+    plan, where ``_worklist_names_layout_type`` names it)."""
+    proof = plan.rhs_rank3_grouped_proof
+    assert proof is not None and proof.packed_split is not None
+    return str(proof.packed_split.layout_tensor.dtype)
+
+
 def _grouped_static_persistent_wrapper_plan(
     plan: Tcgen05PipelinePlan,
     *,
@@ -13274,7 +21267,11 @@ def _grouped_static_persistent_wrapper_plan(
         "kind": "tcgen05_grouped_static_persistent",
         "scheduler_mode": grouped_plan.scheduler_mode.value,
         **(
-            {"balanced_workers": True}
+            {
+                "balanced_workers": "retire_idle"
+                if grouped_plan.worker_balance.retire_idle
+                else True
+            }
             if grouped_plan.worker_balance is not None
             else {}
         ),
@@ -13357,6 +21354,11 @@ def _grouped_static_persistent_wrapper_plan(
             {
                 "device_split_sizes": True,
                 "device_layout_kind": grouped_plan.device_layout_kind,
+                **(
+                    {"device_layout_dtype": _device_layout_dtype(plan)}
+                    if _worklist_names_layout_type(plan)
+                    else {}
+                ),
                 "m_size": cast("int", grouped_plan.m_size),
             }
             if grouped_plan.device_split_sizes
@@ -13463,14 +21465,308 @@ def _grouped_static_persistent_wrapper_plan(
     }
 
 
+def _host_tensor_loads_and_stores(
+    cg: GenerateAST,
+) -> tuple[list[tuple[Node, torch.Tensor]], list[tuple[Node, torch.Tensor]]]:
+    """The kernel's loads of host tensors and its stores into host tensors,
+    atomic updates among the stores, each with its node.  A tensor counts
+    under each name that the kernel gives it (``dst = weights`` in a tile).
+    An access also loads the host tensors of no dimension among its indices
+    (``lookup[position]`` reads ``position`` for its address)."""
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from .view_ops import _host_tensor_node
+
+    loads: list[tuple[Node, torch.Tensor]] = []
+    stores: list[tuple[Node, torch.Tensor]] = []
+    for graph in cg.codegen_graphs:
+        for node in graph.graph.nodes:
+            if node.op != "call_function" or node.target not in (
+                memory_ops.load,
+                memory_ops.store,
+                *ATOMIC_OPS,
+            ):
+                continue
+            indices = node.args[1]
+            for index in indices if isinstance(indices, (list, tuple)) else ():
+                holder = _host_tensor_node(index)
+                position = None if holder is None else holder.meta.get("val")
+                if isinstance(position, torch.Tensor) and position.ndim == 0:
+                    loads.append((node, position))
+            base = _host_tensor_node(node.args[0])
+            if base is None:
+                continue
+            tensor = base.meta.get("val")
+            if not isinstance(tensor, torch.Tensor):
+                continue
+            if node.target is memory_ops.load:
+                loads.append((node, tensor))
+            else:
+                stores.append((node, tensor))
+    return loads, stores
+
+
+def _worklist_stores_into_a_loaded_tensor(
+    cg: GenerateAST,
+    lhs: _MmaOperandInfo,
+    rhs: _MmaOperandInfo,
+    layout_tensor: torch.Tensor,
+    worklist_store: _Rank3RhsWorklistStoreInfo | None,
+) -> bool:
+    """Whether a kernel that would run as a grouped worklist stores into a
+    tensor that its tile loads (a store or an atomic update), other than by
+    the product's store into a left operand that only the product loads.
+
+    A worklist runs one tile of the program as several work items with no
+    order between them, where the tile's statements load ahead of its
+    stores: a later work item would load what an earlier one stored.  The
+    launch guard (``_grouped_worklist_alias_plan``) compares the launch's
+    arguments and has nothing to compare one argument with, so this is
+    decided at the proof, and such a kernel has no worklist.  The product's
+    own store into its left operand is taken where the operand's load is
+    the kernel's one load of that tensor: a work item stores the rows that
+    it loaded, and the columns of a tile that a work item holds are whole
+    column tiles of the program.  Any other load of the tensor (a row read
+    ahead of the product, the product's epilogue reading the output back)
+    is one that another work item's store can reach."""
+    loads, stores = _host_tensor_loads_and_stores(cg)
+    loaded = [
+        lhs.source_fake,
+        rhs.source_fake,
+        layout_tensor,
+        *(tensor for _node, tensor in loads),
+    ]
+    product = None if worklist_store is None else worklist_store.store_node
+    only_the_product_loads_its_left = all(
+        node is lhs.load for node, tensor in loads if tensor is lhs.source_fake
+    )
+    return any(
+        any(tensor is other for other in loaded)
+        and not (
+            node is product
+            and tensor is lhs.source_fake
+            and only_the_product_loads_its_left
+        )
+        for node, tensor in stores
+    )
+
+
+def _grouped_worklist_alias_plan(
+    cg: GenerateAST, plan: Tcgen05PipelinePlan
+) -> dict[str, object] | None:
+    """The launcher's alias guard (``MmaDagAliasGuard``) for a grouped
+    worklist whose stored tensor the bind does not prove apart from every
+    tensor the kernel loads; ``None`` otherwise.
+
+    A worklist runs one tile of the program as several work items, each with
+    a store of its own, where the tile's statements load ahead of its store:
+    with the output in a loaded tensor's memory a later item loads what an
+    earlier item stored.  The bind tells two tensors apart by their origins
+    and whole storages (``tensors_have_proven_disjoint_storage``): a tensor
+    that the kernel allocates is apart from every tensor of the caller, and
+    two arguments are apart where they lie in separate allocations.  A host
+    view counts as the tensor it views, so a view of an argument with memory
+    of its own is proved apart, and a view of an argument in the allocation
+    of a loaded tensor, or of a loaded tensor itself, is not.  A tensor that
+    a host branch picks is proved apart only when every tensor it may pick
+    is, and behind a host call that the compiler does not know no argument
+    is proved apart.  Code that a graph runs on its own buffers (Inductor's
+    render, ``CompileEnvironment.inputs_are_graph_buffers``) is bound on
+    example tensors, whose storages prove nothing of the graph's buffers:
+    there a stored tensor counts as apart only where the graph gives it
+    memory of its own (``graph_gives_own_memory``): a copy that the lowering
+    makes of an argument for the call (``torch.compile`` copies the
+    arguments that its capture names as mutated) or a tensor that the
+    kernel allocates.  Code for a module that asks no call which of its
+    arguments share memory (``CompileEnvironment.storage_facts_enforced``:
+    the ahead-of-time cache's standalone module without a structural policy)
+    proves no two arguments apart, whatever the bind proved.  Where the
+    proof fails the launch has the views: the
+    guard compares the byte spans of the launch's tensor arguments and
+    refuses a stored one whose span overlaps another's.  The plan names
+    every host tensor that the kernel loads and every one that it stores
+    into or updates atomically.  A kernel whose stored tensors are all proved apart carries no
+    plan: its launch is the one it had.  One tensor that the kernel both
+    loads and stores is one argument of the launch, which the guard does not
+    compare with itself: the one such store that a worklist has is the
+    product's into its left operand
+    (``_worklist_stores_into_a_loaded_tensor``).
+    """
+    from .cute_mma_dag_codegen import ALIAS_KIND
+    from .view_ops import _no_call_is_asked
+
+    proof = plan.rhs_rank3_grouped_proof
+    if proof is None or not proof.is_worklist:
+        return None
+    env = CompileEnvironment.current()
+    loads, stores = _host_tensor_loads_and_stores(cg)
+    loaded: list[torch.Tensor] = [
+        proof.lhs.source_fake,
+        proof.rhs.source_fake,
+        proof.layout_tensor,
+        *(tensor for _node, tensor in loads),
+    ]
+    stored = [tensor for _node, tensor in stores]
+    # What the bind proved of two arguments holds for the calls that are asked
+    # which of their tensors share memory.
+    runtime_proof = None if env.storage_facts_enforced else _no_call_is_asked
+    if all(
+        output is tensor
+        or tensors_have_proven_disjoint_storage(
+            env, output, tensor, runtime_proof=runtime_proof
+        )
+        for output in stored
+        for tensor in loaded
+    ) and (
+        not env.inputs_are_graph_buffers
+        or all(env.graph_gives_own_memory(output) for output in stored)
+    ):
+        return None
+    df = cg.device_function
+    names: list[str] = []
+    is_stored: list[bool] = []
+    for tensors, stores in ((loaded, False), (stored, True)):
+        for tensor in tensors:
+            name = df.tensor_arg(tensor).name
+            if name in names:
+                index = names.index(name)
+                is_stored[index] = is_stored[index] or stores
+            else:
+                names.append(name)
+                is_stored.append(stores)
+    # The guard reads the launch's arguments, so each named tensor stays one
+    # where the device code no longer names it.
+    df.placeholder_args.update(names)
+    return {
+        "kind": ALIAS_KIND,
+        "family": "grouped worklist",
+        "tensor_names": names,
+        "stored": is_stored,
+    }
+
+
+def _fused_epilogue_alias_plan(
+    cg: GenerateAST, fragment_plan: Tcgen05FragmentEpiloguePlan
+) -> dict[str, object] | None:
+    """The launcher's alias guard (``MmaDagAliasGuard``) for a fused tcgen05
+    epilogue whose calls are not checked against the bind's storage facts;
+    ``None`` otherwise.
+
+    The fused epilogue loads a program's host tensors with each subtile of a
+    tile, behind the stores of the tile's earlier subtiles, where the source
+    loads them ahead of the tile's store: with a loaded tensor in the
+    destination's memory a later subtile loads what an earlier one stored.
+    For a kernel's own launches the planner proves the loaded tensors apart
+    from the destination on the bound tensors and declines the kernel
+    otherwise (``fragment_epilogue._extract_store_region``), and the launch
+    carries no guard.  That proof says nothing of the calls of code that a
+    graph runs on its own buffers (``inputs_are_graph_buffers``), unless the
+    graph gives the destination memory of its own (``graph_gives_own_memory``),
+    nor of the calls of a module that asks none which of its arguments share
+    memory (``storage_facts_enforced``): there the launch has the views, and
+    the guard compares the byte spans of the destination and of the loaded
+    tensors and refuses a call whose destination overlaps one of them.  The
+    conditions are those of ``_grouped_worklist_alias_plan``.
+    """
+    from ...language import _tracing_ops
+    from ...language import memory_ops
+    from .cute_mma_dag_codegen import ALIAS_KIND
+    from .view_ops import _no_call_is_asked
+
+    def host_tensor(node: object) -> torch.Tensor | None:
+        if not (
+            isinstance(node, Node)
+            and node.op == "call_function"
+            and node.target is _tracing_ops._host_tensor
+        ):
+            return None
+        tensor = node.meta.get("val")
+        return tensor if isinstance(tensor, torch.Tensor) else None
+
+    env = CompileEnvironment.current()
+    output = host_tensor(fragment_plan.store_node.args[0])
+    if output is None:
+        return None
+    # In the graphs' order: the plan's nodes are a set.
+    loaded: list[torch.Tensor] = []
+    for graph in cg.codegen_graphs:
+        for node in graph.graph.nodes:
+            if (
+                node not in fragment_plan.owned_nodes
+                or node.target is not memory_ops.load
+                or not node.args
+            ):
+                continue
+            tensor = host_tensor(node.args[0])
+            if tensor is not None and all(tensor is not other for other in loaded):
+                loaded.append(tensor)
+    if not loaded:
+        return None
+    runtime_proof = None if env.storage_facts_enforced else _no_call_is_asked
+    if all(
+        output is tensor
+        or tensors_have_proven_disjoint_storage(
+            env, output, tensor, runtime_proof=runtime_proof
+        )
+        for tensor in loaded
+    ) and (not env.inputs_are_graph_buffers or env.graph_gives_own_memory(output)):
+        return None
+    df = cg.device_function
+    # The destination is named ahead of the loaded tensors, as the code that
+    # follows names them: the device function keeps its arguments' order.
+    stored_name = df.tensor_arg(output).name
+    names = [
+        name
+        for name in dict.fromkeys(df.tensor_arg(tensor).name for tensor in loaded)
+        if name != stored_name
+    ]
+    names.append(stored_name)
+    # The guard reads the launch's arguments, so each named tensor stays one
+    # where the device code no longer names it.
+    df.placeholder_args.update(names)
+    return {
+        "kind": ALIAS_KIND,
+        "family": "fused tcgen05 epilogue",
+        "tensor_names": names,
+        "stored": [name == stored_name for name in names],
+    }
+
+
+def _add_alias_plan(
+    plans: list[dict[str, object]], alias_plan: dict[str, object]
+) -> None:
+    """Add ``alias_plan`` to a kernel's wrapper plans.  A launch has one
+    alias guard: where the plans hold one already, it takes the new plan's
+    tensors, a tensor stored in either stored."""
+    for plan in plans:
+        if plan.get("kind") != alias_plan["kind"]:
+            continue
+        names = cast("list[str]", plan["tensor_names"])
+        stored = cast("list[bool]", plan["stored"])
+        for name, is_stored in zip(
+            cast("list[str]", alias_plan["tensor_names"]),
+            cast("list[bool]", alias_plan["stored"]),
+            strict=True,
+        ):
+            if name in names:
+                index = names.index(name)
+                stored[index] = stored[index] or is_stored
+            else:
+                names.append(name)
+                stored.append(is_stored)
+        return
+    plans.append(alias_plan)
+
+
 def _fallback_cluster_refusal(
     plan: Tcgen05PipelinePlan, matmul_plan: CuteTcgen05MatmulPlan
 ) -> str | None:
     """What a ``tcgen05_fallback_cluster`` kernel lacks, or ``None``: the
-    role-local persistent CtaGroup.TWO pipeline of a plain GEMM on a 4-CTA
-    cluster, static or CLC, TMA-loading one 256-row A subtile per stage, with
-    an epilogue that loads no auxiliary tensor.  Its fallback body differs
-    from the preferred one in the physical cluster only (``fallback_cluster``):
+    role-local persistent CtaGroup.TWO pipeline of a plain or ``c_input_warps=0``
+    aux GEMM (SIMT/rowvec aux or ``epi_tma``) on a 4-CTA cluster, static or
+    CLC, TMA-loading one or two 256-row A subtiles per stage.  Its fallback
+    body differs from the preferred one in
+    the physical cluster only (``fallback_cluster``):
     the cluster layout behind the pipelines and multicast masks, the CTA rank
     mask, the A/B ring's release count, the CLC mailbox fan-out and its
     release count, the N lane that splits the operand L2 prefetch's A rows
@@ -13498,12 +21794,13 @@ def _fallback_cluster_refusal(
         return "a plain GEMM schedule (no grouped or row-union worklist)"
     if (
         plan.tcgen05_cp_async_a
-        or matmul_plan.m_subtile_count != 1
+        or matmul_plan.m_subtile_count not in (1, 2)
+        or matmul_plan.n_subtile_count != 1
         or plan.tcgen05_mma_bm != TCGEN05_TWO_CTA_BLOCK_M
     ):
-        return "TMA loads of one 256-row A subtile per stage"
-    if matmul_plan.c_input_warp_count or matmul_plan.aux_tensor_descriptors:
-        return "an epilogue that loads no auxiliary tensor"
+        return "TMA loads of 256-row A subtiles and one B box per stage"
+    if matmul_plan.c_input_warp_count:
+        return "an epilogue without a dedicated c_input producer warp"
     return None
 
 
@@ -13515,8 +21812,11 @@ def _ab_tma_wrapper_plan(
     tma_tensor_a: str,
     tma_atom_b: str,
     tma_tensor_b: str,
+    tma_atom_b2: str = "",
+    tma_tensor_b2: str = "",
     smem_swizzle_a: int | None,
     smem_swizzle_b: int | None,
+    tma_clipped_edges: bool = False,
 ) -> dict[str, object]:
     """The ``tcgen05_ab_tma`` host wrapper plan: the A/B TMA descriptors' facts.
 
@@ -13536,8 +21836,13 @@ def _ab_tma_wrapper_plan(
         "bk": plan.bk,
         "cluster_m": plan.tcgen05_cluster_m,
         # The A multicast width: a K-split cluster's pairs load their own A
-        # (the launch keeps the (2, 2, 1) cluster, ``cluster_shape``).
-        "cluster_n": plan.tcgen05_cluster_n // plan.tcgen05_cluster_split_k,
+        # (the launch keeps the (2, 2, 1) cluster, ``cluster_shape``); a
+        # one-CTA K-split cluster's CTAs multicast nothing (``(1, S, 1)``).
+        "cluster_n": (
+            plan.tcgen05_cluster_n
+            if plan.tcgen05_cluster_split_k_one_cta
+            else plan.tcgen05_cluster_n // plan.tcgen05_cluster_split_k
+        ),
         "ab_stage_count": plan.tcgen05_ab_stage_count_value,
         "input_dtype": plan.input_dtype_str,
         "acc_dtype": plan.acc_dtype_str,
@@ -13549,11 +21854,32 @@ def _ab_tma_wrapper_plan(
         "kernel_args": (
             [tma_atom_b, tma_tensor_b]
             if plan.tcgen05_cp_async_a
-            else [tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b]
+            else (
+                [
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    tma_atom_b2,
+                    tma_tensor_b2,
+                ]
+                if plan.tcgen05_dual_b and plan.tcgen05_is_two_cta
+                else [tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b]
+            )
         ),
     }
+    if plan.tcgen05_dual_b and plan.tcgen05_is_two_cta:
+        ab_tma_plan["dual_b"] = True
+        if plan.tcgen05_dual_b_slot_axis is not None:
+            assert plan.tcgen05_dual_b_match is not None
+            ab_tma_plan["rhs_slot_axis"] = plan.tcgen05_dual_b_slot_axis
+            ab_tma_plan["rhs_slot_rank"] = plan.tcgen05_dual_b_match.rhs_slot_rank
+        else:
+            ab_tma_plan["rhs2_name"] = plan.tcgen05_dual_b_rhs2_name
     if plan.tcgen05_cp_async_a:
         ab_tma_plan["a_cp_async"] = True
+    if tma_clipped_edges:
+        ab_tma_plan["tma_clipped_edges"] = True
     if plan.tcgen05_nm_orientation:
         ab_tma_plan["orientation"] = "nm"
     if plan.row_profile is not None:
@@ -13592,7 +21918,9 @@ def _ab_tma_wrapper_plan(
     # bm=256 path leaves the key absent so its golden wrapper-plan
     # literal stays byte-identical and the wrapper falls back to the
     # derivation. See ``_tcgen05_use_2cta_instrs``.
-    if plan.tcgen05_is_two_cta and plan.tcgen05_mma_bm != TCGEN05_TWO_CTA_BLOCK_M:
+    if plan.tcgen05_is_two_cta and (
+        plan.tcgen05_mma_bm != TCGEN05_TWO_CTA_BLOCK_M or plan.tcgen05_cluster_m != 2
+    ):
         ab_tma_plan["use_2cta_instrs"] = True
     if not plan.tcgen05_mma_a_k_major:
         ab_tma_plan["a_k_major"] = False
@@ -13607,20 +21935,39 @@ def _ab_tma_wrapper_plan(
     if plan.rhs_rank3_group_expr is not None:
         grouped_operand = "lhs" if plan.tcgen05_nm_orientation else "rhs"
         ab_tma_plan[f"{grouped_operand}_rank3_grouped_nt"] = True
+        if (
+            plan.rhs_operand.rhs_row_view is not None
+            and not plan.rhs_operand.rhs_row_view.stored_order
+        ):
+            # The weights' rows are a permuted view of the stored rows: the
+            # host's atom has a dimension per mode, as the device's
+            # per-group descriptor has.
+            ab_tma_plan[f"{grouped_operand}_tma_row_modes"] = [
+                list(mode) for mode in plan.rhs_operand.rhs_row_view.modes
+            ]
     if plan.tcgen05_grouped_dynamic_ab_tensormaps:
         ab_tma_plan["dynamic_ab_tensormaps"] = True
         if plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2:
             ab_tma_plan["dynamic_ab_tensormap_rank"] = 2
     if plan.lhs_operand.is_leading_passthrough:
-        ab_tma_plan["lhs_tma_order"] = (1, 2, 0)
+        order = plan.lhs_operand.source_to_logical_order
+        ab_tma_plan["lhs_tma_order"] = (
+            _compose_axis_orders(order, (1, 2, 0)) if order is not None else (1, 2, 0)
+        )
     elif plan.lhs_operand.source_to_logical_order is not None:
         # A TensorMaps use logical (M, K) order. Compose that order
         # with the program's source-to-logical permutation.
         ab_tma_plan["lhs_tma_order"] = _compose_axis_orders(
             plan.lhs_operand.source_to_logical_order, (0, 1)
         )
-    if plan.rhs_operand.is_leading_passthrough:
-        ab_tma_plan["rhs_tma_order"] = (2, 1, 0)
+    if (
+        plan.rhs_operand.is_leading_passthrough
+        and plan.tcgen05_dual_b_slot_axis is None
+    ):
+        order = plan.rhs_operand.source_to_logical_order
+        ab_tma_plan["rhs_tma_order"] = (
+            _compose_axis_orders(order, (2, 1, 0)) if order is not None else (2, 1, 0)
+        )
     elif plan.rhs_operand.source_to_logical_order is not None:
         # B TensorMaps use logical (N, K) order. For B=x.T, composing
         # that swap with x's source-to-logical swap produces identity.
@@ -13657,6 +22004,195 @@ def _ab_tma_wrapper_plan(
     ):
         ab_tma_plan["use_pdl"] = True
     return ab_tma_plan
+
+
+@dataclass(frozen=True)
+class _Tcgen05Members:
+    """Generated names of a members loop's own operands
+    (``_mma_member_chains``: each member's B, or each member's A under one
+    shared B, ``tcgen05_member_varies_a``): the tiled MMA and SMEM layout of
+    one member's ``(bm, bn)`` tile, and per member its SMEM view, TMA atom
+    and tensor, and TMA partitions."""
+
+    tiled_mma: str
+    thr_mma: str
+    smem_layout: str
+    smem_views: tuple[str, ...]
+    tma_atoms: tuple[str, ...]
+    tma_tensors: tuple[str, ...]
+    tma_s: tuple[str, ...]
+    tma_g_all: tuple[str, ...]
+    tma_g: tuple[str, ...]
+
+
+def _tcgen05_member_names(
+    df: DeviceFunction, count: int, *, operand: str = "b"
+) -> _Tcgen05Members:
+    """The members' operand names; ``operand`` ``"a"`` for members over
+    their own A operands (``tcgen05_member_varies_a``)."""
+    upper = operand.upper()
+
+    def per_member(name: str) -> tuple[str, ...]:
+        return tuple(df.new_var(f"{name}_m{g}") for g in range(count))
+
+    return _Tcgen05Members(
+        tiled_mma=df.new_var("tcgen05_member_tiled_mma"),
+        thr_mma=df.new_var("tcgen05_member_thr_mma"),
+        smem_layout=df.new_var(f"tcgen05_member_s{upper}_layout"),
+        smem_views=per_member(f"tcgen05_member_s{upper}"),
+        tma_atoms=per_member(f"tma_atom_{operand}"),
+        tma_tensors=per_member(f"tma_tensor_{operand}"),
+        tma_s=per_member(f"tma_s{upper}"),
+        tma_g_all=per_member(f"tma_g{upper}_all"),
+        tma_g=per_member(f"tma_g{upper}"),
+    )
+
+
+def _tcgen05_member_smem_setup(
+    plan: Tcgen05PipelinePlan,
+    names: _Tcgen05Members,
+    *,
+    smem_b_ptr: str,
+    smem_b: str,
+    smem_a: str = "",
+) -> list[ast.AST]:
+    """The members' views of the stacked B ring (on member-major tiles, of
+    the plain A or B ring, which each tile's member fills). Each CTA's
+    stage stacks the
+    members' shares of it in member order (``bn / 2`` rows or columns each on
+    a CTA pair: CTA ``v`` holds half ``v`` of every member), and member
+    ``g``'s view is one member's ``(bm, bn)`` tile layout at its share's
+    offset with the stacked ring's strides. bf16 ``bn=128`` on a pair,
+    stacked N 256, K-major (a member's rows sit inside each 64-deep K
+    block, so every stride outside a row comes from the stacked layout):
+
+        sB_layout:          ((128,16),1,4,4):((64,1),0,16,8192)
+        member_sB_layout:   ((64,16),1,4,4):((64,1),0,16,4096)
+        member view (m1):   ((64,16),1,4,4):((64,1),0,16,8192) at +4096
+
+    N-major (a member's columns are whole 64-column swizzle atoms, the
+    outermost mode of a stage, so only the stage stride changes):
+
+        sB_layout:          (((64,2),16),1,4,4):(((1,4096),64),0,1024,8192)
+        member_sB_layout:   ((64,16),1,4,4):((1,64),0,1024,4096)
+        member view (m1):   ((64,16),1,4,4):((1,64),0,1024,8192) at +4096
+
+    The swizzle is a function of the SMEM address, so a view at a whole
+    number of 128-byte rows (K-major) or atoms (N-major) reads and writes
+    the stacked tile's bytes.
+    """
+    share = plan.tcgen05_source_bn // (2 if plan.tcgen05_is_two_cta else 1)
+    k_major = plan.tcgen05_mma_b_k_major
+    if plan.tcgen05_member_major:
+        # Member-major tiles are one member's: every member loads into the
+        # plain ring of its operand, whose stage is one member's tile.
+        ring = smem_a if plan.tcgen05_member_varies_a else smem_b
+        return [
+            statement_from_string(f"{names.tiled_mma} = {plan.tiled_mma}"),
+            *(statement_from_string(f"{view} = {ring}") for view in names.smem_views),
+        ]
+    tcgen05_plan = plan.tcgen05_plan
+    assert tcgen05_plan is not None
+    # K-major: ``share`` rows of the stage's row stride; N-major: ``share``
+    # columns of ``bk`` rows each
+    member_offset = (
+        f"{share} * {tcgen05_plan.smem_b_layout}.outer.stride[0][0]"
+        if k_major
+        else f"{share * plan.bk}"
+    )
+    view_stride = (
+        f"{tcgen05_plan.smem_b_layout}.outer.stride"
+        if k_major
+        else f"(*{names.smem_layout}.outer.stride[:-1], "
+        f"{tcgen05_plan.smem_b_layout}.outer.stride[-1])"
+    )
+    stmts: list[ast.AST] = [
+        statement_from_string(
+            f"{names.tiled_mma} = "
+            + _tcgen05_tiled_mma_expr(
+                plan.input_dtype_str,
+                plan.acc_dtype_str,
+                plan.tcgen05_mma_bm,
+                plan.tcgen05_source_bn,
+                tcgen05_cluster_m=plan.tcgen05_cluster_m,
+                a_k_major=plan.tcgen05_mma_a_k_major,
+                b_k_major=k_major,
+                use_2cta_instrs=plan.tcgen05_is_two_cta,
+            )
+        ),
+        statement_from_string(
+            f"{names.smem_layout} = cutlass.utils.blackwell_helpers.make_smem_layout_b("
+            f"{names.tiled_mma}, ({plan.tcgen05_mma_bm}, {plan.tcgen05_source_bn}, "
+            f"{plan.bk}), {plan.input_dtype_str}, "
+            f"{plan.tcgen05_ab_stage_count_value}, is_k_major={k_major})"
+        ),
+    ]
+    stmts.extend(
+        statement_from_string(
+            f"{view} = cute.make_tensor(cute.recast_ptr({smem_b_ptr} + {g} * {member_offset}, "
+            f"{tcgen05_plan.smem_b_layout}.inner, dtype={plan.input_dtype_str}), "
+            f"cute.make_layout({names.smem_layout}.outer.shape, stride={view_stride}))"
+        )
+        for g, view in enumerate(names.smem_views)
+    )
+    return stmts
+
+
+def _tcgen05_member_partition_lines(
+    plan: Tcgen05PipelinePlan,
+    names: _Tcgen05Members,
+    *,
+    cta_coord: str,
+    cta_layout: str,
+) -> tuple[str, ...]:
+    """Each member's TMA partition: its ``(bn, bk)`` B tiles (or, members
+    over their own A, its ``(bm, bk)`` A tiles) of its own tensor through
+    its own atom into its view of the ring."""
+    varies_a = plan.tcgen05_member_varies_a
+    tile_rows = plan.tcgen05_mma_bm if varies_a else plan.tcgen05_source_bn
+    partition = "partition_A" if varies_a else "partition_B"
+    lines: list[str] = []
+    for g in range(len(names.tma_atoms)):
+        tiles = f"{names.tma_tensors[g]}_tiles"
+        part = f"{names.tma_tensors[g]}_tiles_part"
+        view = names.smem_views[g]
+        lines.extend(
+            (
+                (
+                    f"{tiles} = cute.local_tile({names.tma_tensors[g]}, "
+                    f"({tile_rows}, {plan.bk}), (None, None))"
+                ),
+                f"{part} = {names.thr_mma}.{partition}({tiles})",
+                (
+                    f"{names.tma_s[g]}, {names.tma_g_all[g]} = cute.nvgpu.cpasync.tma_partition("
+                    f"{names.tma_atoms[g]}, {cta_coord}, {cta_layout}, "
+                    f"cute.group_modes({view}, 0, cute.rank({view}) - 1), "
+                    f"cute.group_modes({part}, 0, cute.rank({part}) - 2))"
+                ),
+            )
+        )
+    return tuple(lines)
+
+
+def _tcgen05_member_select(df: DeviceFunction, plan: Tcgen05PipelinePlan) -> str:
+    """A member-major tile's member index (the persistent scheduler's
+    leading axis, ``CuteBackend.leading_virtual_pid_axis``), or ``""``."""
+    if not plan.tcgen05_member_major:
+        return ""
+    var = df.cute_state.tcgen05.member_index_var
+    # (the plan declines member-major tiles on a launch without the axis)
+    assert var is not None
+    return var
+
+
+def _tcgen05_member_copies(
+    names: _Tcgen05Members | None,
+) -> tuple[tuple[str, str, str], ...]:
+    """The members' own-operand copies of one stage (each member's B, or
+    each member's A under a shared B): (atom, tile gmem, ring smem)."""
+    if names is None:
+        return ()
+    return tuple(zip(names.tma_atoms, names.tma_g, names.tma_s, strict=True))
 
 
 def _emit_mma_pipeline(
@@ -13706,6 +22242,16 @@ def _emit_mma_pipeline(
     # === outer_prefix: MMA setup + shared memory alloc + accumulator init ===
     prefix = plan.device_loop.outer_prefix
     suffix = plan.device_loop.outer_suffix
+    placed_plan = (
+        plan.rhs_rank3_worklist_store_info is not None
+        and plan.rhs_rank3_worklist_store_info.row_placement is not None
+    )
+    # Both destinations can hold rows outside the packed operand. The
+    # worklist contracts them from TMA zero fill just like an in-range row.
+    keep_group_rows = (placed_plan and not plan.tcgen05_nm_orientation) or (
+        plan.rhs_rank3_worklist_store_info is not None
+        and _worklist_program_stores_a_window(plan.rhs_rank3_worklist_store_info)
+    )
     if (
         plan.tcgen05_grouped_plan is not None
         and plan.tcgen05_grouped_plan.device_split_sizes
@@ -13714,6 +22260,9 @@ def _emit_mma_pipeline(
             plan.rhs_rank3_grouped_proof is not None
             and plan.rhs_rank3_grouped_proof.packed_split is not None
         )
+        # The prologue reads the layout as the source's row indices do.
+        worklist_lhs = plan.rhs_rank3_grouped_proof.worklist_lhs
+        assert worklist_lhs is not None
         _emit_tcgen05_device_segments_setup(
             prefix,
             df,
@@ -13721,12 +22270,15 @@ def _emit_mma_pipeline(
             n_size=plan.n_size,
             k_size=plan.k_total_size,
             layout_dtype=plan.rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype,
+            row_dtype=worklist_lhs.row_index.meta["val"].dtype,
+            keep_all_rows=keep_group_rows,
         )
     emitted = Tcgen05EmittedKernel(prefix=prefix)
 
     paired_prefetch_args: _InitialPrefetchTmaArgs | None = None
     tcgen05_tmem_setup_emitted = False
     tcgen05_tmem_publication: ast.stmt | None = None
+    tcgen05_flat_pdl_wait_before_tmem = False
 
     def _emit_tcgen05_tmem_setup() -> None:
         nonlocal tcgen05_tmem_setup_emitted, tcgen05_tmem_publication
@@ -13842,6 +22394,8 @@ def _emit_mma_pipeline(
                 ).body
             )
         if not tcgen05_alloc_tmem_before_cluster_wait:
+            if tcgen05_flat_pdl_wait_before_tmem:
+                prefix.append(statement_from_string("cute.arch.griddepcontrol_wait()"))
             prefix.append(tcgen05_tmem_allocate_stmt)
         prefix.append(
             statement_from_string(
@@ -13886,6 +22440,16 @@ def _emit_mma_pipeline(
                 "cute.arch.mbarrier_init_fence()"
             )
             prefix.append(tcgen05_init_fence)
+            if plan.tcgen05_cluster_split_k_one_cta:
+                # The one-CTA K-split cluster publishes the partial
+                # exchange's receive barrier to its peers: every thread
+                # arrives here (a hoisted TMA-load role, inserted right after
+                # the fence, after issuing its K slice's loads), and the
+                # epilogue waits for the whole cluster ahead of its first
+                # store into a peer (``render_split_k_cluster_exchange``).
+                prefix.append(
+                    statement_from_string("cute.arch.cluster_arrive_relaxed()")
+                )
             tcgen05_init_waiters = f"not {epi_active}"
             if tcgen05_hoist_tma_role:
                 # The TMA-load warp's role block is moved right after the
@@ -14021,7 +22585,7 @@ def _emit_mma_pipeline(
             f"{plan.tcgen05_plan.acc_producer_state}.index]",
             mma_exec=plan.tcgen05_use_role_local_mma_exec,
         )
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             emitted.per_tile_stmt(
                 f"{plan.acc_frag2} = "
                 f"{plan.tcgen05_exec_acc_frag_base}[None, None, None, "
@@ -14033,6 +22597,7 @@ def _emit_mma_pipeline(
                 plan.tcgen05_plan.exec_active,
                 is_two_cta=plan.tcgen05_is_two_cta,
                 gate_exec_warp=False,
+                cluster_m=plan.tcgen05_cluster_m,
                 cluster_n=plan.tcgen05_cluster_n,
             )
             assert ab_consumer_prefetch_owner_predicate is not None
@@ -14067,7 +22632,7 @@ def _emit_mma_pipeline(
             ),
             mma_exec=plan.tcgen05_use_role_local_mma_exec,
         )
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             # Acquire the paired subtile's acc stage up front: both subtiles
             # accumulate across the same K loop, so both stages must be free
             # (the epilogue drained the previous pair) before UMMAs issue.
@@ -14087,6 +22652,7 @@ def _emit_mma_pipeline(
             acc_dtype_str=plan.acc_dtype_str,
             gate_exec_warp=not plan.tcgen05_use_role_local_mma_exec,
             is_two_cta=plan.tcgen05_is_two_cta,
+            cluster_m=plan.tcgen05_cluster_m,
             cluster_n=plan.tcgen05_cluster_n,
             runtime_mma_n=plan.tcgen05_runtime_mma_n,
             runtime_instr_desc=plan.tcgen05_runtime_instr_desc,
@@ -14108,7 +22674,7 @@ def _emit_mma_pipeline(
         emitted.per_tile.extend(reset_accumulate_stmts)
         if plan.tcgen05_use_role_local_mma_exec:
             emitted.mma_exec_role.extend(reset_accumulate_stmts)
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             reset_accumulate_stmts2 = _build_tcgen05_mma_accumulate_reset_stmt(
                 plan.tcgen05_plan.exec_active,
                 tiled_mma=plan.tiled_mma2,
@@ -14116,6 +22682,7 @@ def _emit_mma_pipeline(
                 acc_dtype_str=plan.acc_dtype_str,
                 gate_exec_warp=not plan.tcgen05_use_role_local_mma_exec,
                 is_two_cta=plan.tcgen05_is_two_cta,
+                cluster_m=plan.tcgen05_cluster_m,
                 cluster_n=plan.tcgen05_cluster_n,
                 runtime_mma_n=None,
                 runtime_instr_desc=None,
@@ -14181,6 +22748,11 @@ def _emit_mma_pipeline(
             plan.tcgen05_cluster_n,
             1,
         )
+    elif plan.tcgen05_cluster_split_k_one_cta:
+        # The one-CTA K-split cluster: its S CTAs run one output tile's K
+        # splits (``tcgen05_cluster_split_k_one_cta``); everything but the
+        # launch, the scheduler and the partial exchange stays CTA-local.
+        df.cute_state.tcgen05.cluster_shape = (1, plan.tcgen05_cluster_split_k, 1)
     # PipelineTmaUmma empty barriers are released by the leader CTA with the
     # pipeline's multicast mask. Peer CTAs still advance local consumer state,
     # but they must not add a second empty-barrier arrival: doing so lets the
@@ -14198,7 +22770,9 @@ def _emit_mma_pipeline(
     #   - cluster_m=2 cluster_n=2 V=2: 2 + 1 - 1 = 2 (the cluster_n=2 fix)
     #   - cluster_m=1 cluster_n=1 V=1 (no use_2cta): 1 (collapses to single
     #     CTA; no multicast)
-    if plan.tcgen05_is_two_cta and plan.tcgen05_cluster_n > 1:
+    if plan.tcgen05_is_two_cta and (
+        plan.tcgen05_cluster_n > 1 or plan.tcgen05_cluster_m > 2
+    ):
         # V=2 absorbs cluster_m into the cluster_layout_vmnk V dim; the
         # post-V CTAs along M (= cluster_m // V) carry the B multicast,
         # while cluster_n CTAs along N carry the A multicast (none on a
@@ -14232,6 +22806,16 @@ def _emit_mma_pipeline(
         and plan.row_union_plan is None
         and plan.tcgen05_grouped_plan is None
     )
+    # The one-CTA K-split cluster's receive barrier is published by the
+    # cluster arrive the merged init emits after its fence; the exchange's
+    # cluster wait would hang without it.
+    if plan.tcgen05_cluster_split_k_one_cta and not tcgen05_use_merged_pipeline_init:
+        raise exc.InvalidConfig(
+            f"{TCGEN05_SPLIT_K_CONFIG_KEY}={plan.tcgen05_cluster_split_k} on a "
+            f"one-CTA {TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster requires the "
+            "plain one-CTA TMA pipeline (no row-union or grouped plan), whose "
+            "merged pipeline init publishes the exchange's receive barrier"
+        )
     tcgen05_defer_pipeline_sync_arg = (
         ", defer_sync=True"
         if plan.tcgen05_use_cluster_deferred_pipelines
@@ -14285,10 +22869,14 @@ def _emit_mma_pipeline(
     tcgen05_pipeline_init_barrier = ""
     tcgen05_free_tmem_in_epilogue = False
     tcgen05_one_shot_role_scheduler = False
+    tcgen05_effective_acc_stages = plan.tcgen05_acc_stage_count_value
     tcgen05_hoist_tma_role = False
     tcgen05_hoist_persistent_tma_role = False
+    tcgen05_use_direct_clc_multicast = False
+    tcgen05_tma_clipped_edges = False
     tcgen05_tma_wait_after_first_acquire = False
     tcgen05_operand_l2_prefetch = 0
+    tcgen05_tma_l2_prefetch = 0
     tcgen05_pdl_l2_warmup = 0
     tcgen05_flat_l2_prefetch: tuple[_FlatOperandL2Prefetch, ...] | None = None
     tcgen05_l2_warm_release: str | None = None
@@ -14322,6 +22910,7 @@ def _emit_mma_pipeline(
     tcgen05_explicit_epi_tile_n: int | None = None
     tcgen05_explicit_d_store_box_n: int | None = None
     tcgen05_last_tile_staging_shape = False
+    tcgen05_one_shot_single_c_staging_shape = False
     tcgen05_d_store_layout = (
         "cutlass.utils.layout.LayoutEnum.COL_MAJOR"
         if plan.tcgen05_nm_orientation or plan.output_column_major
@@ -14406,15 +22995,51 @@ def _emit_mma_pipeline(
         # same three values a layout override sets, so the plan, the store
         # body and the wrapper's TMA store box agree). The strict normalizer
         # (``epi_subtile_refusal``) admits the knob on the 16-bit default-layout
-        # static-full tile only, with no layout override beside it; whether
-        # that tile takes the TMA-store epilogue is the plan's fact
-        # (``tcgen05_use_tma_store_epilogue`` also needs the output's TMA
-        # legality, which no validator sees), so the knob fails closed here
-        # on the SIMT store body. The layout-override surface alone (not the
+        # static-full tile, and on the partial tiles of an output-edge GEMM's
+        # plain identity store on the persistent 256-row pair
+        # (``repair._partial_output_pair_tiles``), with no layout override
+        # beside it; whether that tile takes the TMA-store epilogue is the
+        # plan's fact (``tcgen05_use_tma_store_epilogue`` also needs the
+        # output's TMA legality, which no validator sees, and on an output
+        # edge ``tcgen05_use_output_edge_tma_store_for_full_tiles``, which
+        # also needs its SMEM fit), so the knob fails closed here on the
+        # SIMT store body. The layout-override surface alone (not the
         # subtile knob below) takes the explicit-store family's no-unroll K
         # loop.
         tcgen05_explicit_epi_tile_overrides = tcgen05_explicit_epi_tile_configured
         tcgen05_epi_subtile_n_value = epi_subtile_n_knob(df.config)
+        if plan.tcgen05_member_epi_tile_n and not plan.tcgen05_use_tma_store_epilogue:
+            # Register stores (an output edge's SIMT epilogue) read no host
+            # D atom: the default subtile serves when it is whole in a
+            # member's share.
+            member_share = plan.tcgen05_source_bn // (
+                2 if plan.tcgen05_is_two_cta else 1
+            )
+            _, member_default_epi_n = tcgen05_default_epilogue_tile_size(
+                plan.tcgen05_mma_bm,
+                plan.tcgen05_mma_bn,
+                elem_width_d=_tcgen05_store_bits(cg, mma),
+                elem_width_c=_tcgen05_store_bits(cg, mma),
+            )
+            if member_share % member_default_epi_n:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"a members loop's {member_share}-column member shares split "
+                    f"the register epilogue's {member_default_epi_n}-column "
+                    "subtiles",
+                )
+        elif plan.tcgen05_member_epi_tile_n:
+            if tcgen05_epi_subtile_n_value not in (
+                None,
+                plan.tcgen05_member_epi_tile_n,
+            ):
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"{TCGEN05_EPI_SUBTILE_N_CONFIG_KEY}="
+                    f"{tcgen05_epi_subtile_n_value!r} splits a members loop's "
+                    f"{plan.tcgen05_member_epi_tile_n}-column member shares",
+                )
+            tcgen05_epi_subtile_n_value = plan.tcgen05_member_epi_tile_n
         if tcgen05_epi_subtile_n_value is not None:
             if not plan.tcgen05_use_tma_store_epilogue:
                 raise exc.InvalidConfig(
@@ -14473,8 +23098,39 @@ def _emit_mma_pipeline(
         # Admitted on the standard role-local TMA-store schedule only (the
         # config normalizer's ``epi_warp_groups_refusal``); fails closed
         # here on the plan-level facts, the store lowering on the rest.
+        #
+        # A device worklist whose epilogue lanes store a program of the
+        # accumulator (``worklist_program_store``) takes the groups too: its
+        # lanes share nothing (no C ring, no barrier, no TMA store), so a
+        # group is four more warps that compute every G-th subtile's outputs
+        # from the registers they load. The role warps follow the epilogue
+        # warps and every count taken from the plan follows them.
         tcgen05_epi_warp_groups_value = plan.knobs.int_or(plan.knobs.epi_warp_groups, 1)
-        if tcgen05_epi_warp_groups_value != 1 and (
+        tcgen05_worklist_program_groups = (
+            tcgen05_epi_warp_groups_value != 1
+            and plan.tcgen05_grouped_plan is not None
+            and plan.rhs_rank3_worklist_store_info is not None
+            and plan.rhs_rank3_worklist_store_info.program is not None
+        )
+        if tcgen05_worklist_program_groups:
+            assert plan.tcgen05_grouped_plan is not None
+            if (
+                tcgen05_epi_warp_groups_value not in TCGEN05_EPI_WARP_GROUP_CHOICES
+                or tcgen05_epi_warps_per_group_value != 4
+                or not plan.tcgen05_grouped_plan.device_split_sizes
+                or not plan.tcgen05_use_role_local_epi
+                or plan.tcgen05_requested_flat_role_coordinates
+                or plan.tcgen05_m_subtile_count != 1
+                or tcgen05_warp_spec.c_input_warps != 0
+                or tcgen05_warp_spec.store_warps != 0
+            ):
+                raise exc.InvalidConfig(
+                    f"{TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY}="
+                    f"{tcgen05_epi_warp_groups_value!r} on a grouped worklist needs "
+                    "the device worklist whose four epilogue warps store a program "
+                    "of the accumulator (no C-input or store warps)"
+                )
+        elif tcgen05_epi_warp_groups_value != 1 and (
             tcgen05_epi_warp_groups_value not in TCGEN05_EPI_WARP_GROUP_CHOICES
             or tcgen05_epi_warps_per_group_value != 4
             or not plan.tcgen05_use_tma_store_epilogue
@@ -14484,7 +23140,8 @@ def _emit_mma_pipeline(
             or plan.tcgen05_grouped_plan is not None
             or plan.row_union_plan is not None
             or plan.tcgen05_requested_flat_role_coordinates
-            or plan.tcgen05_m_subtile_count != 1
+            or plan.tcgen05_subtile_count != 1
+            or plan.tcgen05_dual_b
             or tcgen05_warp_spec.scheduler_warps != 0
             or tcgen05_warp_spec.c_input_warps != 0
             or tcgen05_warp_spec.store_warps != 0
@@ -14524,10 +23181,11 @@ def _emit_mma_pipeline(
         # Scheduler-warp pipeline depth. The default remains one stage because
         # consumer warps advance their own register-state independently; with
         # one shared mailbox, a multi-stage producer could overwrite metadata
-        # while a slower consumer still reads the previous tile. The optional
-        # two-stage diagnostic is paired with a staged SMEM mailbox in
-        # ``tcgen05/scheduler_pids.py`` so the scheduler can publish the next work tile
-        # without overwriting a slower consumer's current tile.
+        # while a slower consumer still reads the previous tile. A deeper
+        # pipeline (``TCGEN05_SCHED_STAGE_COUNTS``) is paired with a staged
+        # SMEM mailbox in ``tcgen05/scheduler_pids.py``, one record per stage,
+        # so the scheduler can publish the next work tiles without
+        # overwriting a slower consumer's current tile.
         tcgen05_sched_stage_count_value = (
             cast(
                 "int",
@@ -14608,20 +23266,55 @@ def _emit_mma_pipeline(
             "matmul fx_node graph must be a registered codegen graph"
         )
         df.cute_state.tcgen05.matmul_fx_nodes.add(fx_node)
+        if plan.tcgen05_member_count > 1:
+            assert isinstance(mma, _CuteMmaNode)
+            df.cute_state.tcgen05.matmul_fx_nodes.update(mma.member_chains)
         # Every output store this accumulator reaches (``None`` when the
-        # fanout is untraced, which the store lowering limits to one store).
+        # fanout is untraced, which the store lowering limits to one store),
+        # then its row-reduction and row-scatter sinks: epilogue sites without
+        # a C ring.
         tcgen05_output_stores_value = plan.tcgen05_traced_output_stores
-        aux_tensor_descriptors_value = discover_tcgen05_aux_tensor_descriptors(
-            cg, fx_node
+        if sinks := tcgen05_row_reduction_sinks(cg.codegen_graphs, fx_node):
+            tcgen05_output_stores_value = (
+                *(tcgen05_output_stores_value or ()),
+                *(sink.store for sink in sinks),
+            )
+        if scatter_sinks := tcgen05_row_scatter_sinks(cg.codegen_graphs, fx_node):
+            tcgen05_output_stores_value = (
+                *(tcgen05_output_stores_value or ()),
+                *(sink.store for sink in scatter_sinks),
+            )
+        aux_tensor_descriptors_value = (
+            ()
+            if plan.tcgen05_swapped_colvec_bias
+            else discover_tcgen05_aux_tensor_descriptors(cg, fx_node)
         )
         c_input_aux_tensor_descriptors_value = tuple(
             d for d in aux_tensor_descriptors_value if d.stages_through_smem_ring
         )
-        aux_tma_productive_body_gate_open = (
-            tcgen05_warp_spec.c_input_warps > 0
-            and bool(c_input_aux_tensor_descriptors_value)
+        epi_tma_aux_tensor_descriptors_value = tuple(
+            d for d in aux_tensor_descriptors_value if d.stages_through_epi_tma_ring
+        )
+        # The SMEM rings carry the epilogue's staged operands of one store.
+        aux_ring_staged_one_store = (
+            bool(c_input_aux_tensor_descriptors_value)
             and len({d.store_value_node for d in c_input_aux_tensor_descriptors_value})
             <= 1
+        )
+        if tcgen05_warp_spec.c_input_warps > 0 and plan.tcgen05_m_subtile_count > 1:
+            raise exc.BackendUnsupported(
+                "cute",
+                "block_m=512 (tcgen05 M-paired tiles) does not support a "
+                "dedicated c_input producer warp (use tcgen05_aux_load_mode='epi_tma' "
+                "or 'simt' with tcgen05_warp_spec_c_input_warps=0)",
+            )
+        epi_tma_ring_staged_one_store = (
+            bool(epi_tma_aux_tensor_descriptors_value)
+            and len({d.store_value_node for d in epi_tma_aux_tensor_descriptors_value})
+            <= 1
+        )
+        aux_tma_productive_body_gate_open = (
+            tcgen05_warp_spec.c_input_warps > 0 and aux_ring_staged_one_store
         )
         # CuTe's TMA descriptor bounds checks correctly suppress partial M/N
         # output stores for the admitted aux-TMA output-edge family, so keep
@@ -14654,12 +23347,90 @@ def _emit_mma_pipeline(
                     plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_TMA
                     and aux_tma_productive_body_gate_open
                 )
+                # The epilogue-issued ring (``epi_tma``) over an aligned-N
+                # width's clipped last N tile, the one partial tile
+                # ``repair.epi_tma_refusal`` admits: the ring's bulk loads
+                # zero-fill past N and the store clips, so every tile renders
+                # the full-tile body. Without this term the store splits,
+                #
+                #     if tcgen05_full_tile:
+                #         ... ring prefetch and reads, TMA store ...
+                #     else:
+                #         ... predicated register reads of the residual,
+                #             predicated SIMT store ...
+                #
+                # and the clipped tiles run the slow predicated body (bf16
+                # 4096^3 + residual on the 256x224 pair: 82.1 vs 74.3 us).
+                # A row-vector operand beside the ring (a bias row,
+                # ``bias[tile_n]``) stages each N tile through the
+                # partial-output row copy (``store_epilogue``'s
+                # ``stage_partial_tma_rowvec``), which the aligned-N plan
+                # prices beside the rings over a clipped last N tile
+                # (``dense_aligned_n_plan``'s row stage); every other operand
+                # rides the ring.
+                or (
+                    plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                    and epi_tma_ring_staged_one_store
+                    and all(
+                        d.stages_through_epi_tma_ring
+                        or (
+                            d.broadcast_axis == 1
+                            and plan.tcgen05_aligned_n_plan is not None
+                            and not plan.tcgen05_static_output_tiles
+                        )
+                        or (
+                            d.broadcast_axis == 2
+                            and isinstance(plan.m_size, int)
+                            and plan.m_size % plan.bm == 0
+                            and plan.tcgen05_aligned_n_plan is not None
+                            and not plan.tcgen05_static_output_tiles
+                        )
+                        for d in aux_tensor_descriptors_value
+                    )
+                )
                 or not aux_tensor_descriptors_value
                 or plan.tcgen05_simt_aux_partial_output
             )
         )
         tcgen05_tma_store_full_tiles_only = plan.tma_store_full_tiles_only_for(
             tcgen05_partial_output_tma_store
+        )
+        # Pure-TMA clipped-edge plans (every A/B load zero-fills past M/N/K and
+        # every D store clips at M/N in hardware, with no SIMT fringe store or
+        # scalar K-tail fallback) can safely bake static tensor layouts into the
+        # host wrapper schema: eliminates constant-bank stride loads and keeps
+        # TMA coordinates 32-bit for bulk L2 prefetch (GB300 cold A/B on
+        # swapped 5120x1000x2880 512x144 4x1: -0.16 us sustained / -0.22 mJ
+        # from layout baking alone, plus -0.21 us burst / -0.26 us sustained
+        # once bulk TMA L2 prefetch runs over the baked 32-bit coordinates).
+        tcgen05_tma_clipped_edges = (
+            not plan.tcgen05_static_full_tiles
+            and plan.tcgen05_use_tma_store_epilogue
+            and (
+                tcgen05_partial_output_tma_store
+                or (
+                    plan.tcgen05_static_output_tiles
+                    and plan.tcgen05_role_local_uses_k_tail_tma
+                )
+            )
+            and plan.tcgen05_grouped_plan is None
+            and plan.row_profile is None
+            and not plan.tcgen05_nm_orientation
+            and not plan.tcgen05_cp_async_a
+            and not plan.tcgen05_grouped_dynamic_ab_tensormaps
+            and not plan.tcgen05_grouped_fixed_tensormaps
+            and not plan.tcgen05_grouped_full_allocation_a
+            and not plan.tcgen05_shared_rhs
+            and type(plan.m_size) is int
+            and type(plan.n_size) is int
+            and type(plan.k_total_size) is int
+            # Static size-1 M or N modes collapse in CuTe's TMA coordinate
+            # tensor (see ``host_wrappers.context.append_flat_matrix_coordinates``),
+            # faulting on SM100 CtaGroup.TWO clipped-edge launches; keep size-1
+            # extents dynamic.
+            and plan.m_size > 1
+            and plan.n_size > 1
+            and plan.k_total_size > 0
         )
         if plan.tcgen05_grouped_worklist_persistent:
             # The worklist output is either covered by an ALL_TILES dynamic
@@ -14717,6 +23488,54 @@ def _emit_mma_pipeline(
             tcgen05_explicit_epi_tile_m = 128
             tcgen05_explicit_epi_tile_n = 32
             tcgen05_explicit_d_store_box_n = 32
+        # Whether the epilogue's staged operands (if any) can take an explicit
+        # subtile: the epilogue-issued ring (``epi_tma``) stages the plan's
+        # epilogue tile and its TMA box follows the wrapper plan's
+        # ``epi_tile``; the producer-warp ring (``tma``, C-input warps) stages
+        # the default subtile.
+        tcgen05_staged_aux_takes_explicit_subtile = (
+            not c_input_aux_tensor_descriptors_value
+            or (
+                tcgen05_warp_spec.c_input_warps == 0
+                and plan.knobs.aux_load_mode != TCGEN05_AUX_LOAD_MODE_TMA
+            )
+        )
+        # A 16-bit epilogue of the CTA pair that reads two or more auxiliary
+        # operands (a bias row and a residual,
+        # ``(acc + bias[tile_n] + res[tile]).to(bf16)``) keeps the FP32
+        # accumulator subtile, each operand's subtile and the packed output
+        # live at once. At the default (128, 64) subtile ptxas spills: bf16
+        # 16384x768x3072 on the 256x256 pair with the epilogue-issued
+        # residual ring executes 123K local loads and 49K local stores per
+        # launch (4.6K local loads with the residual alone) and runs 54.2 us
+        # against 50.5 for the residual alone. The (128, 32) subtile runs it
+        # in 51.2 us (16384x768x768: 25.1 -> 23.0 us). The operands' rings and
+        # TMA boxes follow the subtile (``tcgen05_aux_tma``'s ``epi_tile``).
+        tcgen05_multi_aux_subtile = (
+            not tcgen05_explicit_epi_tile_configured
+            and not tcgen05_promoted_rowvec_subtile
+            and not plan.tcgen05_nm_orientation
+            and plan.row_union_plan is None
+            and plan.tcgen05_grouped_plan is None
+            and plan.tcgen05_use_tma_store_epilogue
+            # the measured family: whole tiles of a row-major output on the pair
+            and plan.tcgen05_static_output_tiles
+            and not plan.output_column_major
+            and plan.tcgen05_is_two_cta
+            and len(aux_tensor_descriptors_value) >= 2
+            and tcgen05_staged_aux_takes_explicit_subtile
+            and plan.epi_elem_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
+            and tcgen05_explicit_epilogue_tile_supported(
+                is_two_cta=plan.tcgen05_is_two_cta,
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+                tile_shape=(128, 32, 32),
+            )
+        )
+        if tcgen05_multi_aux_subtile:
+            tcgen05_explicit_epi_tile_m = 128
+            tcgen05_explicit_epi_tile_n = 32
+            tcgen05_explicit_d_store_box_n = 32
         # Plain 16-bit epilogues (no auxiliary GMEM operand: the accumulator
         # is converted and stored once, static full tiles) take the same
         # (128, 32) subtile on the two-CTA 256-wide tile (and the aligned-N
@@ -14729,13 +23548,14 @@ def _emit_mma_pipeline(
         # subtile alone, 28.1 with the no-unroll loop as well (cuBLAS 27.0);
         # bmm 16x512x768x1024 (2 tiles per pair) 17.15 -> 16.96; plain
         # 2048x4096x2048 (one tile per pair) 26.8 -> 26.4, within noise. A
-        # configured tile wins, aux epilogues keep the promoted rule above,
-        # and narrower tiles already take (128, 32) from the default rule.
+        # configured tile wins, aux epilogues keep the promoted and
+        # multi-operand rules above, and narrower tiles already take
+        # (128, 32) from the default rule.
         # One 16-bit output through the pair's role-local TMA-store epilogue,
         # no auxiliary operand and no configured or promoted subtile; over a
         # row-major output, the stores the plain narrow and odd-width rules
         # below retile.
-        tcgen05_plain_pair_output = (
+        tcgen05_pair_sixteen_bit_tma_output = (
             not tcgen05_explicit_epi_tile_configured
             and not tcgen05_promoted_rowvec_subtile
             and not plan.tcgen05_nm_orientation
@@ -14743,38 +23563,80 @@ def _emit_mma_pipeline(
             and plan.tcgen05_grouped_plan is None
             and plan.tcgen05_use_tma_store_epilogue
             and plan.tcgen05_is_two_cta
-            and not aux_tensor_descriptors_value
-            and tcgen05_output_stores_value is not None
-            and len(tcgen05_output_stores_value) == 1
+            # one tile store; its row-reduction sinks allocate no C ring
+            and plan.tcgen05_traced_output_stores is not None
+            and len(plan.tcgen05_traced_output_stores) == 1
             and plan.input_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
             and plan.epi_elem_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
+        )
+        tcgen05_plain_pair_output = (
+            tcgen05_pair_sixteen_bit_tma_output and not aux_tensor_descriptors_value
         )
         tcgen05_plain_pair_store = (
             tcgen05_plain_pair_output and not plan.output_column_major
         )
         # (the CTA pairs of one wave, ``tcgen05_plain_narrow_subtile_covers_n``:
         # the count ``dense_aligned_n_plan`` priced the C ring with)
-        tcgen05_sm_pairs = facts._sm_pairs(
+        tcgen05_cfg_state = (
             CompileEnvironment.current().config_spec._cute_tcgen05_config
         )
+        tcgen05_sm_pairs = facts._sm_pairs(tcgen05_cfg_state)
+
+        # In a merged launch, evaluate ``covers_n`` across every root so a
+        # whole-N root and a partial-N root choose the same epilogue tile.
+        def _plain_narrow_subtile_covers() -> bool:
+            shapes = (
+                tcgen05_cfg_state.materialized_matmul_shapes
+                if df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True
+                else ()
+            )
+            if shapes:
+                return all(
+                    rk % plan.bk == 0
+                    and tcgen05_plain_narrow_subtile_covers_n(
+                        rm,
+                        rn,
+                        rk,
+                        bm=plan.tcgen05_mma_bm,
+                        bn=plan.tcgen05_mma_bn,
+                        bk=plan.bk,
+                        sm_pairs=tcgen05_sm_pairs,
+                    )
+                    for rm, rn, rk in shapes
+                )
+            return (
+                plan.k_total_size % plan.bk == 0
+                and tcgen05_plain_narrow_subtile_covers_n(
+                    plan.m_size,
+                    plan.n_size,
+                    plan.k_total_size,
+                    bm=plan.tcgen05_mma_bm,
+                    bn=plan.tcgen05_mma_bn,
+                    bk=plan.bk,
+                    sm_pairs=tcgen05_sm_pairs,
+                )
+            )
+
         tcgen05_plain_narrow_subtile = (
             tcgen05_plain_pair_store
+            # On M-paired 512-row tiles (48 KiB/stage) with two C stages,
+            # saving 16 KiB on the C ring cannot buy another AB stage and
+            # 4 x 48 KiB + 2 x 16 KiB = 224 KiB already fits. Keep CuTe's
+            # default (128, 64) subtile so each 512x256 tile runs 8 TMA
+            # stores of 128-byte cachelines instead of 16 of 64 bytes
+            # (GB300 bf16 1000x28672x4096: 123.83/146.87 -> 123.26/146.36 us
+            # static, 123.52/146.10 us CLC vs QuACK 123.53/145.61 us).
+            and not tcgen05_m_pair_keeps_wide_epilogue_subtile(
+                bm=plan.bm,
+                c_stages=plan.tcgen05_c_stage_count_value,
+            )
             and (
                 plan.tcgen05_static_full_tiles
                 # The aligned-N family's physical tile stores whole K tiles
                 # and clips a partial last M or N tile in its TMA store.
                 or (
                     plan.tcgen05_aligned_n_plan is not None
-                    and plan.k_total_size % plan.bk == 0
-                    and tcgen05_plain_narrow_subtile_covers_n(
-                        plan.m_size,
-                        plan.n_size,
-                        plan.k_total_size,
-                        bm=plan.tcgen05_mma_bm,
-                        bn=plan.tcgen05_mma_bn,
-                        bk=plan.bk,
-                        sm_pairs=tcgen05_sm_pairs,
-                    )
+                    and _plain_narrow_subtile_covers()
                 )
                 # So does the 256-wide tile over whole K tiles, when every
                 # tile takes the TMA store (the partial-output store, which
@@ -14810,19 +23672,7 @@ def _emit_mma_pipeline(
                 # keeps CuTe's four rounds). A full/edge split, whose fringe
                 # tiles take the predicated SIMT store, keeps CuTe's tile (not
                 # measured).
-                or (
-                    tcgen05_partial_output_tma_store
-                    and plan.k_total_size % plan.bk == 0
-                    and tcgen05_plain_narrow_subtile_covers_n(
-                        plan.m_size,
-                        plan.n_size,
-                        plan.k_total_size,
-                        bm=plan.tcgen05_mma_bm,
-                        bn=plan.tcgen05_mma_bn,
-                        bk=plan.bk,
-                        sm_pairs=tcgen05_sm_pairs,
-                    )
-                )
+                or (tcgen05_partial_output_tma_store and _plain_narrow_subtile_covers())
             )
             and plan.tcgen05_mma_bn in TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
             and tcgen05_explicit_epilogue_tile_supported(
@@ -14840,7 +23690,7 @@ def _emit_mma_pipeline(
             tcgen05_explicit_epi_tile_m = 128
             tcgen05_explicit_epi_tile_n = TCGEN05_PLAIN_NARROW_SUBTILE_N
             tcgen05_explicit_d_store_box_n = TCGEN05_PLAIN_NARROW_SUBTILE_N
-        # A plain 16-bit pair of a physical width 48 divides and 32 does not
+        # A plain or SIMT-aux 16-bit pair of a physical width 48 divides and 32 does not
         # (the aligned-N family's 144 and 240) stores (128, 48) subtiles,
         # where CuTe's with-source rule halves its 64 columns to (128, 16):
         #
@@ -14860,11 +23710,19 @@ def _emit_mma_pipeline(
         # 1.009 -> 1.026. The aligned-N plan prices the same subtile
         # (``dense_aligned_n_plan``), and its TMA store clips a partial last M
         # or N tile.
+        tcgen05_odd_width_pair_store = (
+            tcgen05_pair_sixteen_bit_tma_output
+            and not plan.output_column_major
+            and (
+                not aux_tensor_descriptors_value
+                or plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_SIMT
+            )
+        )
         tcgen05_odd_width_subtile_taken = (
-            tcgen05_plain_pair_store
+            tcgen05_odd_width_pair_store
             and not tcgen05_plain_narrow_subtile
-            # the plan priced this C ring (its width and its plain 16-bit
-            # store, ``tcgen05_odd_width_subtile``)
+            # the plan priced this C ring (its width and its 16-bit store,
+            # ``tcgen05_odd_width_subtile``)
             and plan.tcgen05_aligned_n_plan is not None
             and plan.tcgen05_aligned_n_plan.store_subtile_n
             == TCGEN05_ODD_WIDTH_SUBTILE_N
@@ -14902,6 +23760,15 @@ def _emit_mma_pipeline(
         # 1000x2048x2304 transposed on the 256x112 pair 0.957 -> 0.983; a
         # row-major 128x112 pair, 4864x224x1024 and 4864x224x2048, 0.937 ->
         # 0.938 and 0.946 -> 0.946.
+        tcgen05_one_shot_single_c_staging_shape = (
+            plan.tcgen05_c_stage_count_value == 1
+            and plan.tcgen05_is_two_cta
+            and plan.tcgen05_mma_bm == 256
+            and plan.tcgen05_mma_bn == 128
+            and plan.epi_elem_dtype_str == "cutlass.Float32"
+            and not aux_tensor_descriptors_value
+            and not plan.output_column_major
+        )
         tcgen05_last_tile_staging_shape = (
             tcgen05_plain_pair_output
             and plan.tcgen05_aligned_n_plan is not None
@@ -14950,7 +23817,9 @@ def _emit_mma_pipeline(
             tcgen05_explicit_epi_tile_m = tcgen05_radix_store_subtile_m
             tcgen05_explicit_epi_tile_n = TCGEN05_RADIX_STORE_BOX_N
             tcgen05_explicit_d_store_box_n = TCGEN05_RADIX_STORE_BOX_N
-        # Both narrow subtiles also take the explicit-store family's no-unroll
+        # (The multi-operand subtile above keeps the unrolled K loop; it was
+        # measured that way.) Both narrow subtiles also take the explicit-store
+        # family's no-unroll
         # K loop (``cutlass.range(..., unroll=1)`` on the TMA and MMA warps,
         # ``tcgen05_use_nounroll_k_loop`` below), decided here by name rather
         # than inherited from the tile values. Same-process A/B under flushed
@@ -14964,6 +23833,47 @@ def _emit_mma_pipeline(
         tcgen05_narrow_subtile_nounroll_k_loop = (
             tcgen05_promoted_rowvec_subtile or tcgen05_plain_narrow_subtile
         )
+        if (
+            plan.tcgen05_cluster_split_k_one_cta
+            and not plan.tcgen05_cluster_split_k_thread_owned
+        ):
+            # The subtile-owned one-CTA K-split cluster's S CTAs each store
+            # ``1 / S`` of the tile's epilogue subtiles
+            # (``render_split_k_cluster_exchange``), so the subtile count must
+            # be a multiple of S (``tcgen05_one_cta_cluster_split_k_subtile``):
+            # 128x64 tiles in 4 splits store four (128, 16) subtiles, 128x128
+            # tiles in 8 eight:
+            #
+            #     tcgen05_epi_tile = (cute.make_layout(128), cute.make_layout(16))
+            subtile = tcgen05_one_cta_cluster_split_k_subtile(
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+                splits=plan.tcgen05_cluster_split_k,
+            )
+            if tcgen05_explicit_epi_tile_n is not None or subtile is None:
+                # (a configured subtile or a layout override, which the
+                # normalizer refuses beside the split:
+                # ``_one_cta_cluster_split_k_refusal``)
+                raise exc.InvalidConfig(
+                    f"{TCGEN05_SPLIT_K_CONFIG_KEY}={plan.tcgen05_cluster_split_k} "
+                    f"on a one-CTA {TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster "
+                    "picks its own epilogue subtile, a multiple of the split in "
+                    f"count, which a {plan.tcgen05_mma_bm}x{plan.tcgen05_mma_bn} "
+                    "tile beside this config's subtile does not have"
+                )
+            tcgen05_explicit_epi_tile_m, tcgen05_explicit_epi_tile_n = subtile
+            tcgen05_explicit_d_store_box_n = tcgen05_explicit_epi_tile_n
+        elif plan.tcgen05_cluster_split_k_thread_owned and (
+            tcgen05_explicit_epi_tile_m is not None
+            or tcgen05_explicit_epi_tile_n is not None
+            or tcgen05_explicit_d_store_box_n is not None
+        ):
+            raise exc.InvalidConfig(
+                f"{TCGEN05_SPLIT_K_CONFIG_KEY}={plan.tcgen05_cluster_split_k} "
+                f"on a one-CTA {TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster "
+                "uses its default direct-store epilogue subtile and refuses "
+                "explicit subtile or layout overrides"
+            )
         explicit_epi_tile_requested = any(
             value is not None
             for value in (
@@ -14982,11 +23892,7 @@ def _emit_mma_pipeline(
             plan.tcgen05_nm_orientation
             and explicit_epi_tile_shape == nm_default_store_shape
         )
-        explicit_epi_aux_supported = not c_input_aux_tensor_descriptors_value or (
-            tcgen05_warp_spec.c_input_warps == 0
-            and plan.knobs.aux_load_mode
-            not in (TCGEN05_AUX_LOAD_MODE_TMA, TCGEN05_AUX_LOAD_MODE_EPI_TMA)
-        )
+        explicit_epi_aux_supported = tcgen05_staged_aux_takes_explicit_subtile
         explicit_epi_tile_supported = (
             tcgen05_explicit_epilogue_tile_supported(
                 is_two_cta=plan.tcgen05_is_two_cta,
@@ -15110,11 +24016,38 @@ def _emit_mma_pipeline(
                 and plan.tcgen05_cluster_n == 1
                 else None
             )
+        # ``tcgen05_split_k`` on a persistent pid type: the scheduler's L
+        # extent carries every output tile's K splits as separate work units
+        # (``CuteTcgen05MatmulPlan.persistent_split_k``), so the grid's units
+        # are its tiles times the split.
+        tcgen05_persistent_split_k_value = (
+            plan.knobs.int_or(plan.knobs.split_k, 1)
+            if plan.tcgen05_pid_is_persistent
+            and plan.tcgen05_cluster_split_k == 1
+            and not plan.tcgen05_dual_b
+            else 1
+        )
+        if plan.tcgen05_member_major:
+            # Member-major tiles walk the scheduler's leading member axis
+            # (``CuteBackend.leading_virtual_pid_axis``) as a batch.
+            one_shot_l_slots = (
+                plan.tcgen05_member_count
+                if plan.tcgen05_cluster_m == 1 and plan.tcgen05_cluster_n == 1
+                else None
+            )
         one_shot_work_ctas = (
-            one_shot_m_slots * one_shot_n_slots * one_shot_l_slots
+            one_shot_m_slots
+            * one_shot_n_slots
+            * one_shot_l_slots
+            * tcgen05_persistent_split_k_value
             if one_shot_l_slots is not None
             else None
         )
+        if df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True:
+            # A root of a merged launch (``merged_roots``) shares its grid
+            # with the other roots' tiles: its own tile count does not bound
+            # the tiles a CTA runs, so the persistent loop stays.
+            one_shot_work_ctas = None
         tcgen05_one_shot_role_scheduler = (
             plan.tcgen05_pid_is_persistent
             and plan.row_union_plan is None
@@ -15144,6 +24077,11 @@ def _emit_mma_pipeline(
         tcgen05_plan_l2_swizzle_size = (
             1 if tcgen05_one_shot_role_scheduler else tcgen05_l2_swizzle_size_value
         )
+        # With one tile per CTA a second accumulator stage can never overlap a
+        # second tile: collapse to 1 accumulator stage to halve TMEM allocation
+        # and accumulator-pipeline mbarrier setup.
+        if tcgen05_one_shot_role_scheduler and plan.tcgen05_subtile_count == 1:
+            tcgen05_effective_acc_stages = 1
         # The grid's tiles fit one wave and the scheduler hands its clusters
         # no more slots than the grid launches.  A swizzle that does not divide
         # the scheduler's dim-1 cluster count pads that dim
@@ -15186,12 +24124,18 @@ def _emit_mma_pipeline(
                 or plan.tcgen05_use_cluster_deferred_pipelines
             )
             and tcgen05_one_shot_role_scheduler
+            # A persistent split's non-last units skip the store whose last
+            # subtile would free TMEM: the post-loop teardown frees it on
+            # every CTA instead.
+            and tcgen05_persistent_split_k_value == 1
             and plan.tcgen05_static_full_tiles
             and plan.tcgen05_use_tma_store_epilogue
-            and plan.tcgen05_m_subtile_count == 1
+            and plan.tcgen05_subtile_count == 1
+            # one tile store; the accumulator's last site frees TMEM, whether
+            # that store or a row-reduction sinks' walk
             and (
-                tcgen05_output_stores_value is None
-                or len(tcgen05_output_stores_value) == 1
+                plan.tcgen05_traced_output_stores is None
+                or len(plan.tcgen05_traced_output_stores) == 1
             )
             and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
             and plan.knobs.epilogue_layout == TCGEN05_EPILOGUE_LAYOUT_NORMAL
@@ -15263,18 +24207,81 @@ def _emit_mma_pipeline(
         # count is 0 exactly at the first tile's first stage; each thread
         # waits once per ``barrier.cluster.arrive``.
         #
+        # Direct Tile-0 hardware multicast CLC fast path for ungrouped, unbatched
+        # CtaGroup.TWO CLC kernels (``PipelineClcFetchAsync`` +
+        # ``issue_clc_query(..., multicast=True)``). Consumer roles start Tile 0
+        # directly from ``block_idx()`` (enabling TMA role hoisting, deferred
+        # ``pipeline_init_wait``, and hoisted ``tma_partition``) and decode
+        # Tile 1+ from their local multicast CLC response slots with
+        # ``elect_one()`` warp-leader release (32x fewer cross-CTA empty-barrier
+        # arrivals and no ``_cute_store_shared_remote_x4`` mailbox broadcast).
+        # Under default ``cute_pdl_release="auto"``, the TMA-load role releases
+        # dependents once right after its loop exits (once ``try_cancel`` has
+        # drained the launch queue) instead of at entry.
+        tcgen05_use_direct_clc_multicast = bool(
+            tcgen05_persistence_model_str
+            == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+            and tcgen05_effective_scheduler_warps > 0
+            and plan.tcgen05_cluster_m == 2
+            and plan.tcgen05_use_cluster_deferred_pipelines
+            and plan.tcgen05_use_role_local_persistent_body
+            and plan.tcgen05_use_role_local_tma_producer
+            and plan.tcgen05_use_role_local_epi
+            and tcgen05_warp_spec.c_input_warps == 0
+            and tcgen05_warp_spec.store_warps == 0
+            and tcgen05_ab_load_warps == 1
+            and tcgen05_epi_warp_groups_value == 1
+            and grouped_mode is None
+            and plan.tcgen05_grouped_plan is None
+            and plan.row_union_plan is None
+            and not plan.tcgen05_grouped_static_persistent
+            and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
+            and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
+            and not plan.rhs_rank3_segment_metadata
+            and not plan.tcgen05_nm_orientation
+            and not plan.knobs.ab_startup_prefill
+            and not plan.knobs.materialized_pdl
+            and plan.tcgen05_subtile_count == 1
+            and not plan.tcgen05_cp_async_a
+            and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
+            and df.config.get(
+                TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY,
+                TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL,
+            )
+            == TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL
+            and not _tcgen05_swizzle_pads_schedule(
+                df.pid,
+                swizzle=tcgen05_l2_swizzle_size_value,
+                cluster_n=plan.tcgen05_cluster_n,
+            )
+        )
+        df.cute_state.tcgen05.clc_direct_multicast = tcgen05_use_direct_clc_multicast
+        df.cute_state.tcgen05.pdl_clc_after_tma_release = bool(
+            tcgen05_use_direct_clc_multicast
+            and plan.tcgen05_pdl_launch
+            and df.config.get("cute_pdl_release", CUTE_PDL_RELEASE_DEFAULT)
+            == CUTE_PDL_RELEASE_DEFAULT
+        )
         # ``cute_pdl`` on the role-local TMA producer: the role waits for the
         # previous kernel per tile, after the tile's address math and stage 0's
         # acquire (the per-tile statements below).
         tcgen05_tma_wait_after_first_acquire = bool(
-            plan.tcgen05_pdl_launch
+            (plan.tcgen05_pdl_launch or tcgen05_use_direct_clc_multicast)
             and plan.tcgen05_use_role_local_tma_producer
-            and tcgen05_effective_scheduler_warps == 0
+            and (
+                tcgen05_effective_scheduler_warps == 0
+                or tcgen05_use_direct_clc_multicast
+            )
             and not plan.tcgen05_grouped_static_persistent
         )
-        # A plain 2-D 16-bit GEMM released by its TMA warps' dependent-launch
-        # wait: the kernels whose operand rows the L2 prefetches below address
-        # directly (the one-tile prefetch also needs one tile per CTA).  A
+        # A plain 16-bit GEMM released by its TMA warps' dependent-launch
+        # wait: the common envelope of the L2 prefetches below. The per-line
+        # prefetch and PDL warm-up additionally require 2-D operands without a
+        # batch axis (``tcgen05_2d_operand_prefetch``; the one-tile prefetch
+        # also needs one tile per CTA), while the bulk TMA prefetch
+        # (``tcgen05_tma_l2_prefetch``) also covers rank-3 batched one-CTA
+        # grids where both operands carry the batch axis
+        # (``tcgen05_batched_both_operands``).  A
         # grid of 4-CTA clusters (``tcgen05_cluster_n=2``, A multicast across
         # the two pairs) of at most one CTA per SM takes them as the pair grid
         # does, each pair its own tile's rows. bf16 1000x768x128 CR on the
@@ -15290,8 +24297,17 @@ def _emit_mma_pipeline(
         # (the rank in the pair, as on the pair grid): back to back over cold
         # inputs 1.09 of cuBLAS against 0.98 without; 1000x3072x1024 RC's
         # 256x256 2x2 warms its operands (``_build_pdl_l2_warmup``), 1.02 ->
-        # 1.09.  A 4-CTA grid of more CTAs than SMs takes neither: its last
-        # wave's idle SMs are not the pair grid's (``tcgen05_last_wave_idle_sms``).
+        # 1.09.  A non-fallback 4-CTA grid of more CTAs than SMs takes neither:
+        # its last wave's idle SMs are not the pair grid's
+        # (``tcgen05_last_wave_idle_sms``).  With ``tcgen05_fallback_cluster``,
+        # surplus SMs form ``(2, 1, 1)`` pairs so every wave fills the machine
+        # and ``tcgen05_last_wave_idle_sms`` holds for multi-wave fallback
+        # grids too (which take ``_build_pdl_l2_warmup`` while keeping
+        # ``tcgen05_tma_l2_prefetch`` off). Direct-multicast CLC
+        # (``tcgen05_use_direct_clc_multicast``) also takes
+        # ``_build_pdl_l2_warmup`` whenever ``plan.tcgen05_pdl_launch`` is
+        # active, while staying off ``tcgen05_operand_l2_prefetch`` and
+        # ``tcgen05_tma_l2_prefetch``.
         # The test counts SMs, not co-resident clusters (a driver query the
         # host makes at launch: ``helion.runtime.get_max_active_clusters``).
         # A cluster lives inside one GPC, so a B200 co-schedules 33 four-CTA
@@ -15303,26 +24319,44 @@ def _emit_mma_pipeline(
         # free slot starts only as this call's clusters exit, and the release
         # test stops its warm-up once the dependency releases.  The prefetches
         # are cache hints either way.
+        # Per-line operand prefetch and PDL warm-up address 2-D operand rows
+        # directly (a batched GEMM's rows would need its batch offset); bulk
+        # TMA prefetch below reads the already batch-sliced TMA views instead,
+        # restricted to batched products where both operands carry the batch
+        # axis so a batch-shared rank-2 operand is not prefetched once per
+        # batch.
+        tcgen05_2d_operand_prefetch = (
+            plan.analysis is None or not plan.analysis.has_leading_passthrough
+        )
+        tcgen05_batched_both_operands = (
+            plan.analysis is not None
+            and plan.analysis.lhs.is_leading_passthrough
+            and plan.analysis.rhs.is_leading_passthrough
+        )
         tcgen05_prefetch_shape = (
-            tcgen05_tma_wait_after_first_acquire
+            plan.tcgen05_pdl_launch
+            and tcgen05_tma_wait_after_first_acquire
             and not plan.knobs.materialized_pdl
             and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
             and (
-                plan.tcgen05_cluster_n == 1
+                (plan.tcgen05_cluster_n == 1 and plan.tcgen05_cluster_m <= 2)
                 or (
                     plan.tcgen05_cluster_split_k == 1
-                    and one_shot_work_ctas is not None
-                    and one_shot_work_ctas <= env.config_spec.num_sm
+                    and (
+                        plan.tcgen05_fallback_cluster
+                        or (
+                            one_shot_work_ctas is not None
+                            and one_shot_work_ctas <= env.config_spec.num_sm
+                        )
+                    )
                 )
             )
-            and plan.tcgen05_m_subtile_count == 1
+            and plan.tcgen05_subtile_count in (1, 2)
             and not plan.tcgen05_cp_async_a
             and plan.row_union_plan is None
             and plan.tcgen05_grouped_plan is None
             and plan.input_dtype in (torch.bfloat16, torch.float16)
-            # (rows of one 2-D operand: a batched GEMM's rows would need its
-            # batch offset)
-            and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
+            and (tcgen05_2d_operand_prefetch or tcgen05_batched_both_operands)
         )
         # The lines per operand row a one-tile CTA L2-prefetches ahead of its
         # dependent-launch wait (``_build_operand_l2_prefetch``, emitted with
@@ -15338,7 +24372,11 @@ def _emit_mma_pipeline(
                     num_sm=env.config_spec.num_sm,
                 ),
             )
-            if tcgen05_prefetch_shape and tcgen05_one_tile_per_cta
+            if tcgen05_prefetch_shape
+            and tcgen05_2d_operand_prefetch
+            and plan.tcgen05_subtile_count == 1
+            and not tcgen05_use_direct_clc_multicast
+            and tcgen05_one_tile_per_cta
             else 0
         )
         # The flat one-CTA kernel's footprint prefetch, ahead of the
@@ -15358,7 +24396,7 @@ def _emit_mma_pipeline(
                 and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
                 and plan.tcgen05_cluster_m == 1
                 and plan.tcgen05_cluster_n == 1
-                and plan.tcgen05_m_subtile_count == 1
+                and plan.tcgen05_subtile_count == 1
                 and not plan.tcgen05_cp_async_a
                 and plan.row_union_plan is None
                 and plan.tcgen05_grouped_plan is None
@@ -15374,24 +24412,104 @@ def _emit_mma_pipeline(
             work_ctas=cast("int", one_shot_work_ctas), num_sm=env.config_spec.num_sm
         ):
             tcgen05_flat_l2_prefetch = None
+        if (
+            plan.tcgen05_pdl
+            and plan.tcgen05_use_tma
+            and plan.tcgen05_use_tma_pipeline
+            and not plan.tcgen05_pid_is_persistent
+            and not plan.tcgen05_grouped_static_persistent
+            and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
+            and plan.tcgen05_cluster_m == 1
+            and plan.tcgen05_cluster_n == 1
+            and not plan.tcgen05_cp_async_a
+            and tcgen05_ab_load_warps == 1
+            and tcgen05_flat_l2_prefetch is None
+            and one_shot_work_ctas is not None
+            # Restrict to plain single-output TMA or direct epilogues whose
+            # entire SMEM footprint is the AB ring, optional single D ring, and
+            # fixed bookkeeping (no auxiliary operands, no staged SIMT store,
+            # no row-reduction exchange, no multi-output C rings, no cp.async A,
+            # and no members loop).
+            and (
+                plan.tcgen05_use_tma_store_epilogue
+                or plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_DIRECT
+            )
+            and not aux_tensor_descriptors_value
+            and not sinks
+            and (
+                plan.tcgen05_traced_output_stores is None
+                or len(plan.tcgen05_traced_output_stores) == 1
+            )
+        ):
+            tcgen05_flat_ab_bytes = tcgen05_ab_smem_bytes_per_cta(
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+                bk=plan.bk,
+                dtype_bytes=plan.input_dtype.itemsize,
+                ab_stages=plan.tcgen05_ab_stage_count_value,
+                cluster_m=1,
+            )
+            tcgen05_flat_c_bytes = 0
+            if plan.tcgen05_use_tma_store_epilogue:
+                out_bytes = (plan.epi_elem_dtype or plan.input_dtype).itemsize
+                if tcgen05_explicit_epi_tile_n is not None:
+                    flat_epi_m = (
+                        tcgen05_explicit_epi_tile_m
+                        if tcgen05_explicit_epi_tile_m is not None
+                        else min(plan.tcgen05_mma_bm, 128)
+                    )
+                    flat_epi_n = tcgen05_explicit_epi_tile_n
+                else:
+                    flat_epi_m, flat_epi_n = tcgen05_default_epilogue_tile_size(
+                        plan.tcgen05_mma_bm,
+                        plan.tcgen05_mma_bn,
+                        elem_width_d=out_bytes * 8,
+                        elem_width_c=out_bytes * 8,
+                    )
+                tcgen05_flat_c_bytes = tcgen05_c_smem_bytes_per_cta(
+                    epi_tile_m=flat_epi_m,
+                    epi_tile_n=flat_epi_n,
+                    dtype_bytes=out_bytes,
+                    c_stages=(
+                        plan.tcgen05_c_stage_count_value * tcgen05_epi_warp_groups_value
+                    ),
+                )
+            tcgen05_flat_pdl_wait_before_tmem = (
+                plan.tcgen05_member_count <= 1
+                and tcgen05_flat_pdl_wait_before_tmem_applies(
+                    work_ctas=one_shot_work_ctas,
+                    num_sm=env.config_spec.num_sm,
+                    ab_ring_bytes=tcgen05_flat_ab_bytes,
+                    c_ring_bytes=tcgen05_flat_c_bytes,
+                    ab_stages=plan.tcgen05_ab_stage_count_value,
+                    acc_stages=tcgen05_effective_acc_stages,
+                    smem_capacity=target_facts.per_cta_smem_capacity_bytes(env.device),
+                )
+            )
         # The k-blocks per A and B row the grid's first CTAs warm into L2
         # from the SMs the previous call leaves idle
-        # (``_tcgen05_pdl_l2_warmup_kblocks``), 0 for none; a CTA that
-        # prefetches its whole operand footprint itself needs none.
+        # (``_tcgen05_pdl_l2_warmup_kblocks``), 0 for none; a grid whose
+        # one-tile prefetch covers its CTAs' footprints needs none.
         tcgen05_pdl_l2_warmup = (
             _tcgen05_pdl_l2_warmup_kblocks(
                 plan,
                 work_ctas=one_shot_work_ctas,
                 num_sm=env.config_spec.num_sm,
                 # (with the one-tile prefetch's footprint check, which keeps
-                # the warm-up from a CTA that prefetches its operands itself)
+                # the warm-up from a grid whose one-tile prefetch covers its
+                # CTAs' footprints)
                 one_tile_per_cta=tcgen05_one_tile_per_cta,
             )
             if tcgen05_prefetch_shape
+            and tcgen05_2d_operand_prefetch
+            and plan.tcgen05_subtile_count == 1
             and plan.tcgen05_pid_is_persistent
             and one_shot_work_ctas is not None
             and plan.tcgen05_is_two_cta
             and plan.tcgen05_use_cluster_deferred_pipelines
+            # (a member-major tile reads its member's operand, not the
+            # plan's)
+            and not plan.tcgen05_member_major
             # (``one_shot_work_ctas``: the CTAs of all tiles.) Several waves
             # are counted on the CTA pair's persistent grid of one pair per
             # two SMs; a one-wave grid launches its tiles whatever the
@@ -15402,6 +24520,82 @@ def _emit_mma_pipeline(
             )
             else 0
         )
+        # The leading k-blocks of its first tile a CTA that cannot share its
+        # SM with another CTA of its grid TMA-prefetches into L2 ahead of its
+        # dependent-launch wait (``tcgen05_tma_l2_prefetch_kblocks``,
+        # ``_build_tma_l2_prefetch``), 0 for none.  It replaces the one-tile
+        # line prefetch, and the first CTAs' warm-up of a grid of more CTAs
+        # than SMs (more than one wave), which competes with it for the
+        # window before the release and warms the rows of the later waves'
+        # tiles too: 8192x512x512 on 128 tiles of the 256x128 pair, 0.922 of
+        # cuBLASLt with the warm-up, 0.919 with both, 0.949 with the prefetch
+        # alone.  A one-wave grid keeps its warm-up, which starts a whole
+        # kernel ahead on the idle SMs: 1024x512x1024 on 64 pairs of 128x64
+        # (16 stages), 1.054 with it, 1.001 with the prefetch instead (1.028
+        # / 1.002 sustained).
+        if (
+            (
+                not tcgen05_pdl_l2_warmup
+                or (
+                    one_shot_work_ctas is not None
+                    and one_shot_work_ctas > env.config_spec.num_sm
+                )
+            )
+            and tcgen05_prefetch_shape
+            and not tcgen05_use_direct_clc_multicast
+            # All operand majors (K-major, mixed-major, MN-major) and rank-3
+            # batched one-CTA grids where both operands carry the batch axis
+            # (``tcgen05_batched_both_operands``) work: ``cute.prefetch`` reads
+            # the same TMA atom and batch-sliced partitioned view as the copy
+            # (GB300 cold A/B, burst/sustained: 64x6144x4096 col-A 64x48x64
+            # ab=15 1.033x/1.027x; 1024x512x1024 1-wave pair TF 1.170x/1.173x;
+            # 2048x3072x768 2-wave pair FF 1.037x/1.024x; batched
+            # 8x64x4096x4096 64x256x64 ab=4 1.014x/1.013x, 8x512x512x512
+            # 128x128x64 ab=6 1.093x/1.094x).
+            # 32-bit TMA coordinates, which the DSL hands to the bulk tensor
+            # prefetch unconverted, as it does not to TMA copies (with a
+            # 64-bit one NVVM rejects the module; see
+            # ``CuteBackend.finalize_host_statements``, which empties the
+            # prefetch where the host wrapper does not bake the tensor
+            # layouts): whole tiles, and N-edge TMA-clipped tiles whose
+            # layouts the launcher bakes (``tcgen05_tma_clipped_edges``),
+            # 32-bit tile offsets, and a grouped program-id count that fits
+            # Int32 (``ProgramIDs.grouped_count_dtype``).  M-edge grids keep
+            # their existing L2 warm-up path.
+            and (
+                plan.tcgen05_static_full_tiles
+                or (plan.tcgen05_role_local_n_edge_tma and tcgen05_tma_clipped_edges)
+            )
+            and env.index_type() == env.backend.dtype_str(torch.int32)
+            and one_shot_work_ctas is not None
+            and one_shot_work_ctas * max(plan.knobs.l2_groupings, default=1) < 2**31
+            # (a 2x2 cluster's CTAs each load a slice of the pair's A box,
+            # which the turns along N would not cover)
+            and plan.tcgen05_cluster_n == 1
+            and tcgen05_ab_load_warps == 1
+            and plan.row_profile is None
+            and not plan.tcgen05_grouped_dynamic_ab_tensormaps
+        ):
+            tcgen05_tma_stage_bytes = tcgen05_ab_smem_bytes_per_cta(
+                bm=plan.bm,
+                bn=plan.tcgen05_mma_bn * plan.tcgen05_n_subtile_count,
+                bk=plan.bk,
+                dtype_bytes=plan.input_dtype.itemsize,
+                ab_stages=1,
+                cluster_m=2 if plan.tcgen05_is_two_cta else 1,
+            )
+            tcgen05_tma_l2_prefetch = tcgen05_tma_l2_prefetch_kblocks(
+                k_tiles=-(-plan.k_total_size // plan.bk),
+                stage_bytes=tcgen05_tma_stage_bytes,
+                ab_ring_bytes=tcgen05_tma_stage_bytes
+                * plan.tcgen05_ab_stage_count_value,
+                smem_capacity=target_facts.per_cta_smem_capacity_bytes(env.device),
+                work_ctas=one_shot_work_ctas,
+                num_sm=env.config_spec.num_sm,
+            )
+        if tcgen05_tma_l2_prefetch:
+            tcgen05_operand_l2_prefetch = 0
+            tcgen05_pdl_l2_warmup = 0
         if tcgen05_pdl_l2_warmup:
             # The TMA-load warp arrives on it once its dependent-launch wait
             # returns; the warm-up stops at the first k-block after that
@@ -15425,7 +24619,10 @@ def _emit_mma_pipeline(
             and plan.row_union_plan is None
             and plan.tcgen05_grouped_plan is None
             and not plan.tcgen05_grouped_static_persistent
-            and tcgen05_effective_scheduler_warps == 0
+            and (
+                tcgen05_effective_scheduler_warps == 0
+                or tcgen05_use_direct_clc_multicast
+            )
             and not plan.knobs.ab_startup_prefill
             and not plan.knobs.materialized_pdl
             and not tcgen05_operand_l2_prefetch
@@ -15442,7 +24639,7 @@ def _emit_mma_pipeline(
                 and plan.tcgen05_use_tma_pipeline
                 and tcgen05_effective_scheduler_warps == 0
                 and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
-                and plan.tcgen05_m_subtile_count == 1
+                and plan.tcgen05_subtile_count == 1
                 and not plan.tcgen05_cp_async_a
                 and plan.row_union_plan is None
                 and plan.tcgen05_grouped_plan is None
@@ -15513,12 +24710,28 @@ def _emit_mma_pipeline(
             ctas_per_tile=(
                 "two-CTA pairs share each tile"
                 if plan.tcgen05_is_two_cta
+                else "member-major tiles split each source tile across members"
+                if plan.tcgen05_member_major
                 else "persistent CTAs own several tiles"
                 if plan.tcgen05_pid_is_persistent
                 and not tcgen05_one_shot_role_scheduler
                 else None
             )
         )
+        tcgen05_persistent_split_k_names: tuple[str, ...] = ()
+        if tcgen05_persistent_split_k_value > 1:
+            # (split index, K-tile range, K range): every role assigns them
+            # per work unit (``Tcgen05PersistentProgramIDs``)
+            tcgen05_persistent_split_k_names = tuple(
+                df.new_var(name)
+                for name in (
+                    "tcgen05_split_k_idx",
+                    "tcgen05_split_k_tile_begin",
+                    "tcgen05_split_k_tile_end",
+                    "tcgen05_split_k_begin",
+                    "tcgen05_split_k_end",
+                )
+            )
         tcgen05_matmul_plan = CuteTcgen05MatmulPlan(
             bm=plan.tcgen05_mma_bm,
             bn=plan.tcgen05_mma_bn,
@@ -15533,7 +24746,7 @@ def _emit_mma_pipeline(
             uses_role_local_persistent_body=plan.tcgen05_use_role_local_persistent_body,
             cta_thread_count=tcgen05_cta_thread_count,
             physical_m_threads=mma_physical_m_threads,
-            acc_stage_count=plan.tcgen05_acc_stage_count_value,
+            acc_stage_count=tcgen05_effective_acc_stages,
             ab_stage_count=plan.tcgen05_ab_stage_count_value,
             c_stage_count=plan.tcgen05_c_stage_count_value,
             epi_warp_count=tcgen05_epi_warp_count_value,
@@ -15559,10 +24772,22 @@ def _emit_mma_pipeline(
             persistence_model=tcgen05_persistence_model_for_plan,
             cluster_n=plan.tcgen05_cluster_n,
             cluster_split_k=plan.tcgen05_cluster_split_k,
+            persistent_split_k=tcgen05_persistent_split_k_value,
+            persistent_split_k_names=tcgen05_persistent_split_k_names,
+            persistent_split_k_geometry=(
+                (plan.k_total_size + plan.bk - 1) // plan.bk,
+                plan.bk,
+                plan.k_total_size,
+            )
+            if tcgen05_persistent_split_k_value > 1
+            else None,
+            cluster_split_k_one_cta=plan.tcgen05_cluster_split_k_one_cta,
             fallback_cluster=plan.tcgen05_fallback_cluster,
             l2_swizzle_size=tcgen05_plan_l2_swizzle_size,
             tma_store_full_tiles_only=tcgen05_tma_store_full_tiles_only,
             m_subtile_count=plan.tcgen05_m_subtile_count,
+            n_subtile_count=plan.tcgen05_n_subtile_count,
+            swap_ab=bool(plan.analysis is not None and plan.analysis.swapped),
             aux_tensor_descriptors=aux_tensor_descriptors_value,
             flat_role_launch_warp_count=8
             if tcgen05_use_flat_role_coordinates
@@ -15575,10 +24800,13 @@ def _emit_mma_pipeline(
             plan.tcgen05_plan.exec_active,
             is_two_cta=plan.tcgen05_is_two_cta,
             gate_exec_warp=not plan.tcgen05_use_role_local_mma_exec,
+            cluster_m=plan.tcgen05_cluster_m,
             cluster_n=plan.tcgen05_cluster_n,
         )
         candidate_block_shape = tcgen05_matmul_plan.block_shape
-        df.cute_state.register_tcgen05_matmul_plan(tcgen05_matmul_plan)
+        df.cute_state.register_tcgen05_matmul_plan(
+            tcgen05_matmul_plan, graph=fx_node.graph
+        )
         if plan.tcgen05_fallback_cluster:
             fallback_refusal = _fallback_cluster_refusal(plan, tcgen05_matmul_plan)
             if fallback_refusal is not None:
@@ -15884,7 +25112,7 @@ def _emit_mma_pipeline(
                         mod_nonneg_expr(
                             df,
                             "cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())",
-                            plan.tcgen05_cluster_m,
+                            2 if plan.tcgen05_is_two_cta else plan.tcgen05_cluster_m,
                         )
                         if plan.tcgen05_cluster_m > 1
                         else "cutlass.Int32(0)"
@@ -15907,8 +25135,8 @@ def _emit_mma_pipeline(
                     tcgen05_use_2cta_instrs=plan.tcgen05_is_two_cta,
                 )
             )
-            if plan.tcgen05_m_subtile_count > 1:
-                # Second tiled MMA object for the M-paired subtile so each
+            if plan.tcgen05_subtile_count > 1:
+                # Second tiled MMA object for the paired subtile so each
                 # subtile's ACCUMULATE flag is tracked independently.
                 prefix.append(
                     statement_from_string(
@@ -15955,6 +25183,7 @@ def _emit_mma_pipeline(
             grouped_smem_capacity = target_facts.per_cta_smem_capacity_bytes(
                 plan.lhs_info.source_fake.device
             )
+            grouped_store = plan.rhs_rank3_worklist_store_info
             grouped_smem_required = tcgen05_grouped_worklist_smem_bytes(
                 group_count=int(plan.tcgen05_grouped_plan.count),
                 device_split_sizes=plan.tcgen05_grouped_plan.device_split_sizes,
@@ -15965,7 +25194,7 @@ def _emit_mma_pipeline(
                 dtype_bytes=plan.input_dtype.itemsize,
                 output_dtype_bytes=(plan.epi_elem_dtype or plan.input_dtype).itemsize,
                 ab_stages=plan.tcgen05_ab_stage_count_value,
-                acc_stages=plan.tcgen05_acc_stage_count_value,
+                acc_stages=tcgen05_effective_acc_stages,
                 c_stages=plan.tcgen05_c_stage_count_value,
                 cluster_m=plan.tcgen05_cluster_m,
                 orientation="nm" if plan.tcgen05_nm_orientation else "mn",
@@ -15977,6 +25206,14 @@ def _emit_mma_pipeline(
                 ),
                 immutable_ab_tensormaps=plan.tcgen05_grouped_d_shift,
                 immutable_d_tensormap=plan.tcgen05_grouped_d_shift,
+                output_staging=_grouped_worklist_output_staging(
+                    row_placement=grouped_store is not None
+                    and grouped_store.row_placement is not None,
+                    program=grouped_store is not None
+                    and grouped_store.program is not None,
+                    window=grouped_store is not None
+                    and _worklist_program_stores_a_window(grouped_store),
+                ),
             )
             if (
                 grouped_smem_capacity <= 0
@@ -16003,42 +25240,45 @@ def _emit_mma_pipeline(
                 f"({plan.tiled_mma}.thr_id.shape,))"
             )
         )
-        prefix.extend(
-            _make_tcgen05_layout_plan_setup(
-                plan.tcgen05_plan,
-                plan.tiled_mma,
-                bm=plan.tcgen05_mma_bm,
-                bn=plan.tcgen05_mma_bn,
-                bk=plan.bk,
-                ab_stage_count=plan.tcgen05_ab_stage_count_value,
-                is_two_cta=plan.tcgen05_is_two_cta,
-                input_dtype_str=plan.input_dtype_str,
-                acc_dtype_str=plan.acc_dtype_str,
-                epi_elem_dtype_str=plan.epi_elem_dtype_str,
-                smem_swizzle_a=tcgen05_smem_swizzle_a,
-                smem_swizzle_b=tcgen05_smem_swizzle_b,
-                explicit_epi_tile_m=tcgen05_explicit_epi_tile_m,
-                explicit_epi_tile_n=tcgen05_explicit_epi_tile_n,
-                nm_explicit_store_wave=nm_explicit_store_wave
-                and plan.row_profile is None,
-                tmem_load_output_dtype_str=(
-                    plan.epi_elem_dtype_str
-                    if plan.output_column_major
-                    and plan.tcgen05_is_two_cta
-                    and not plan.tcgen05_nm_orientation
-                    else None
-                ),
-                a_k_major=plan.tcgen05_mma_a_k_major,
-                b_k_major=plan.tcgen05_mma_b_k_major,
-                c_layout=tcgen05_d_store_layout,
-            )
+        tcgen05_layout_setup = _make_tcgen05_layout_plan_setup(
+            plan.tcgen05_plan,
+            plan.tiled_mma,
+            bm=plan.tcgen05_mma_bm,
+            bn=plan.tcgen05_mma_bn,
+            bk=plan.bk,
+            ab_stage_count=plan.tcgen05_ab_stage_count_value,
+            is_two_cta=plan.tcgen05_is_two_cta,
+            input_dtype_str=plan.input_dtype_str,
+            acc_dtype_str=plan.acc_dtype_str,
+            epi_elem_dtype_str=plan.epi_elem_dtype_str,
+            smem_swizzle_a=tcgen05_smem_swizzle_a,
+            smem_swizzle_b=tcgen05_smem_swizzle_b,
+            explicit_epi_tile_m=tcgen05_explicit_epi_tile_m,
+            explicit_epi_tile_n=tcgen05_explicit_epi_tile_n,
+            nm_explicit_store_wave=nm_explicit_store_wave and plan.row_profile is None,
+            tmem_load_output_dtype_str=(
+                plan.epi_elem_dtype_str
+                if plan.output_column_major
+                and plan.tcgen05_is_two_cta
+                and not plan.tcgen05_nm_orientation
+                else None
+            ),
+            a_k_major=plan.tcgen05_mma_a_k_major,
+            b_k_major=plan.tcgen05_mma_b_k_major,
+            c_layout=tcgen05_d_store_layout,
         )
+        prefix.extend(tcgen05_layout_setup)
+        if (
+            plan.rhs_rank3_worklist_store_info is not None
+            and plan.rhs_rank3_worklist_store_info.program is not None
+        ):
+            _commit_worklist_program(cg, plan, fx_node, prefix)
         prefix.append(
             statement_from_string(
                 f"{plan.acc_frag_base} = {plan.tiled_mma}.make_fragment_C("
                 f"cute.append({plan.tiled_mma}.partition_shape_C("
                 f"({plan.tcgen05_mma_bm}, {plan.tcgen05_mma_bn})), "
-                f"{plan.tcgen05_acc_stage_count_value}))"
+                f"{tcgen05_effective_acc_stages}))"
             )
         )
         prefix.append(
@@ -16163,19 +25403,37 @@ def _emit_mma_pipeline(
                         if plan.tcgen05_split_k_exchange_dtype is None
                         else env.backend.dtype_str(plan.tcgen05_split_k_exchange_dtype)
                     )
-                    + f", {(plan.tcgen05_mma_bm // 2) * plan.tcgen05_mma_bn // 2}, alignment=128)"
+                    + ", "
+                    + str(
+                        tcgen05_cluster_split_k_recv_elements(
+                            bm=plan.tcgen05_mma_bm,
+                            bn=plan.tcgen05_mma_bn,
+                            splits=plan.tcgen05_cluster_split_k,
+                            one_cta=plan.tcgen05_cluster_split_k_one_cta,
+                        )
+                    )
+                    + ", alignment=128)"
                 )
             )
-            tcgen05_deferred_barrier_inits.append(
+            tcgen05_recv_bar_init = (
                 f"if {warp_idx} == cutlass.Int32(0):\n"
                 "    with cute.arch.elect_one():\n"
                 f"        cute.arch.mbarrier_init({tcgen05_split_k_recv_bar}, 1)"
             )
-            tcgen05_deferred_init_warps.add(0)
+            if plan.tcgen05_cluster_split_k_one_cta:
+                # The one-CTA cluster's pipelines are CTA-local (the merged
+                # init's fence publishes this init too); the cluster arrive
+                # after that fence and the epilogue's cluster wait ahead of
+                # the first peer store publish it to the peers
+                # (``render_split_k_cluster_exchange``).
+                prefix.append(statement_from_string(tcgen05_recv_bar_init))
+            else:
+                tcgen05_deferred_barrier_inits.append(tcgen05_recv_bar_init)
+                tcgen05_deferred_init_warps.add(0)
         prefix.append(
             statement_from_string(
                 f"{plan.tcgen05_plan.acc_pipeline_barriers} = cute.arch.alloc_smem("
-                f"cutlass.Int64, cutlass.Int32({plan.tcgen05_acc_stage_count_value * 2}))"
+                f"cutlass.Int64, cutlass.Int32({tcgen05_effective_acc_stages * 2}))"
             )
         )
         prefix.append(
@@ -16199,7 +25457,7 @@ def _emit_mma_pipeline(
             prefix.append(
                 statement_from_string(
                     f"{plan.tcgen05_plan.acc_pipeline} = {prologue_runtime(df)}.make_umma_async_pipeline("
-                    f"num_stages={plan.tcgen05_acc_stage_count_value}, "
+                    f"num_stages={tcgen05_effective_acc_stages}, "
                     f"producer_group={plan.tcgen05_plan.acc_pipeline_producer_group}, "
                     f"consumer_group={plan.tcgen05_plan.acc_pipeline_consumer_group}, "
                     f"barrier_storage={plan.tcgen05_plan.acc_pipeline_barriers}, "
@@ -16215,7 +25473,7 @@ def _emit_mma_pipeline(
             prefix.append(
                 statement_from_string(
                     f"{plan.tcgen05_plan.acc_pipeline} = cutlass.pipeline.PipelineUmmaAsync.create("
-                    f"num_stages={plan.tcgen05_acc_stage_count_value}, "
+                    f"num_stages={tcgen05_effective_acc_stages}, "
                     f"producer_group={plan.tcgen05_plan.acc_pipeline_producer_group}, "
                     f"consumer_group={plan.tcgen05_plan.acc_pipeline_consumer_group}, "
                     f"barrier_storage={plan.tcgen05_plan.acc_pipeline_barriers}, "
@@ -16226,14 +25484,14 @@ def _emit_mma_pipeline(
         prefix.append(
             statement_from_string(
                 f"{plan.tcgen05_plan.acc_producer_state} = cutlass.pipeline.make_pipeline_state("
-                f"cutlass.pipeline.PipelineUserType.Producer, {plan.tcgen05_acc_stage_count_value})"
+                f"cutlass.pipeline.PipelineUserType.Producer, {tcgen05_effective_acc_stages})"
             )
         )
-        if plan.tcgen05_m_subtile_count > 1:
+        if plan.tcgen05_subtile_count > 1:
             prefix.append(
                 statement_from_string(
                     f"{plan.tcgen05_plan.acc_producer_state2} = cutlass.pipeline.make_pipeline_state("
-                    f"cutlass.pipeline.PipelineUserType.Producer, {plan.tcgen05_acc_stage_count_value})"
+                    f"cutlass.pipeline.PipelineUserType.Producer, {tcgen05_effective_acc_stages})"
                 )
             )
             prefix.append(
@@ -16244,7 +25502,7 @@ def _emit_mma_pipeline(
         prefix.append(
             statement_from_string(
                 f"{plan.tcgen05_plan.acc_consumer_state} = cutlass.pipeline.make_pipeline_state("
-                f"cutlass.pipeline.PipelineUserType.Consumer, {plan.tcgen05_acc_stage_count_value})"
+                f"cutlass.pipeline.PipelineUserType.Consumer, {tcgen05_effective_acc_stages})"
             )
         )
         # ``ROLE_LOCAL_WITH_SCHEDULER`` allocates a scheduler-broadcast
@@ -16267,6 +25525,7 @@ def _emit_mma_pipeline(
                     and plan.tcgen05_use_role_local_tma_producer
                     and plan.knobs.clc_query_pacing == TCGEN05_CLC_QUERY_PACING_TILE
                 ),
+                clc_multicast=tcgen05_use_direct_clc_multicast,
             )
             df.cute_state.register_tcgen05_sched_pipeline_plan(tcgen05_sched_plan)
             # WITH_SCHEDULER's scheduler-warp topology: every CTA in
@@ -16370,49 +25629,82 @@ def _emit_mma_pipeline(
                 # store warp. The store warp is a sched consumer + the C-store
                 # ring consumer; it is NOT an acc-pipeline or AB consumer.
             )
-            # All lanes read the scheduler mailbox and arrive after their own
-            # reads. Count threads, not elected warp leaders: a leader-only
-            # release does not protect other lanes from stage reuse.
-            tcgen05_sched_consumer_thread_count = tcgen05_sched_consumer_role_count * 32
-            if tcgen05_matmul_plan.is_clc_persistent and tcgen05_sched_cluster_size > 1:
-                # (a fallback pair's CTAs alone release the leader's mailbox)
-                tcgen05_sched_consumer_arrive_count = fallback_cluster_select(
+            if tcgen05_use_direct_clc_multicast:
+                # Hardware multicast CLC (`PipelineClcFetchAsync`): each
+                # consumer warp releases with `elect_one()` after reading its
+                # local multicast response slot, so empty-barrier arrival count
+                # is consumer warps x cluster size (not x 32 lanes). Default to
+                # 2 stages so the scheduler overlaps Tile 1+ without stalling
+                # on epilogue while `clc_throttle_barrier` prevents over-eager
+                # stealing on ~2-wave grids.
+                clc_stage_count = max(2, tcgen05_matmul_plan.sched_stage_count)
+                clc_consumer_arrive_count = fallback_cluster_select(
                     df,
-                    tcgen05_sched_consumer_thread_count * tcgen05_sched_cluster_size,
-                    tcgen05_sched_consumer_thread_count * plan.tcgen05_cluster_m,
+                    tcgen05_sched_consumer_role_count * tcgen05_sched_cluster_size,
+                    tcgen05_sched_consumer_role_count * plan.tcgen05_cluster_m,
                 )
-                tcgen05_sched_consumer_mask_to_leader = True
+                prefix.extend(
+                    _emit_clc_multicast_pipeline_setup(
+                        tcgen05_sched_plan,
+                        sched_stage_count=clc_stage_count,
+                        consumer_arrive_count=clc_consumer_arrive_count,
+                        cta_layout_vmnk=plan.tcgen05_cluster_layout_vmnk,
+                        defer_sync=(
+                            plan.tcgen05_use_cluster_deferred_pipelines
+                            or tcgen05_use_merged_pipeline_init
+                        ),
+                    )
+                )
             else:
-                tcgen05_sched_consumer_arrive_count = str(
-                    tcgen05_sched_consumer_thread_count
+                # All lanes read the scheduler mailbox and arrive after their own
+                # reads. Count threads, not elected warp leaders: a leader-only
+                # release does not protect other lanes from stage reuse.
+                tcgen05_sched_consumer_thread_count = (
+                    tcgen05_sched_consumer_role_count * 32
                 )
-                tcgen05_sched_consumer_mask_to_leader = False
-            prefix.extend(
-                _emit_sched_pipeline_setup(
-                    tcgen05_sched_plan,
-                    sched_stage_count=tcgen05_matmul_plan.sched_stage_count,
-                    consumer_arrive_count=tcgen05_sched_consumer_arrive_count,
-                    cluster_size=tcgen05_sched_cluster_size,
-                    defer_sync=(
-                        plan.tcgen05_use_cluster_deferred_pipelines
-                        or tcgen05_use_merged_pipeline_init
-                    ),
-                    consumer_mask_to_leader=tcgen05_sched_consumer_mask_to_leader,
-                    # One leader thread (lane 0 of the scheduler
-                    # warp) arrives on the full barrier per stage
-                    # via ``producer_commit``.
-                    producer_arrive_count=1,
+                if (
+                    tcgen05_matmul_plan.is_clc_persistent
+                    and tcgen05_sched_cluster_size > 1
+                ):
+                    # (a fallback pair's CTAs alone release the leader's mailbox)
+                    tcgen05_sched_consumer_arrive_count = fallback_cluster_select(
+                        df,
+                        tcgen05_sched_consumer_thread_count
+                        * tcgen05_sched_cluster_size,
+                        tcgen05_sched_consumer_thread_count * plan.tcgen05_cluster_m,
+                    )
+                    tcgen05_sched_consumer_mask_to_leader = True
+                else:
+                    tcgen05_sched_consumer_arrive_count = str(
+                        tcgen05_sched_consumer_thread_count
+                    )
+                    tcgen05_sched_consumer_mask_to_leader = False
+                prefix.extend(
+                    _emit_sched_pipeline_setup(
+                        tcgen05_sched_plan,
+                        sched_stage_count=tcgen05_matmul_plan.sched_stage_count,
+                        consumer_arrive_count=tcgen05_sched_consumer_arrive_count,
+                        cluster_size=tcgen05_sched_cluster_size,
+                        defer_sync=(
+                            plan.tcgen05_use_cluster_deferred_pipelines
+                            or tcgen05_use_merged_pipeline_init
+                        ),
+                        consumer_mask_to_leader=tcgen05_sched_consumer_mask_to_leader,
+                        # One leader thread (lane 0 of the scheduler
+                        # warp) arrives on the full barrier per stage
+                        # via ``producer_commit``.
+                        producer_arrive_count=1,
+                    )
                 )
-            )
-            # G2-H (cute_plan.md): allocate the CLC response
-            # buffer + mbarrier on the CLC path. The mbarrier-init
-            # call inside the scheduler-warp body (gated on
-            # lane 0 of the scheduler warp) follows in
-            # ``scheduler_pids._build_scheduler_warp_role_local_while_clc``.
-            # The SMEM allocations themselves are warp-uniform and
-            # safe to emit at the kernel prefix.
-            if tcgen05_matmul_plan.is_clc_persistent:
-                prefix.extend(_emit_clc_smem_setup(tcgen05_sched_plan))
+                # G2-H (cute_plan.md): allocate the CLC response
+                # buffer + mbarrier on the CLC path. The mbarrier-init
+                # call inside the scheduler-warp body (gated on
+                # lane 0 of the scheduler warp) follows in
+                # ``scheduler_pids._build_scheduler_warp_role_local_while_clc``.
+                # The SMEM allocations themselves are warp-uniform and
+                # safe to emit at the kernel prefix.
+                if tcgen05_matmul_plan.is_clc_persistent:
+                    prefix.extend(_emit_clc_smem_setup(tcgen05_sched_plan))
             # C-input warp aux SMEM ring + ``c_pipeline_aux``
             # ``PipelineAsync`` (``cute_plan.md`` §7.5.3.2 cycle 2
             # of the producer-body split). Fires only when the
@@ -16649,14 +25941,15 @@ def _emit_mma_pipeline(
             # requirement, so the monolithic strategy and the two-CTA pair
             # take it. The strict normalizer (``epi_tma_refusal``) admits the
             # mode inside its envelope only: one store reading exact-shape
-            # auxiliary tiles of any dtype, static full tiles, the
-            # default layout, no producer warp and the 256-row pair when
+            # auxiliary tiles of any dtype, static full tiles (or an aligned-N
+            # width's clipped last N tile, on the partial-output TMA store),
+            # the default layout, no producer warp and the 256-row pair when
             # clustered. Two facts stay codegen's proof and fail closed here:
             # the plan's TMA-store epilogue (``tcgen05_use_tma_store_epilogue``
             # also needs the output's TMA legality; the staging asserts on it)
             # and the descriptors' own TMA legality (the bind-time
             # ``exact_aux_tma_provable`` fact mirrors it).
-            epi_tma_descriptors = tcgen05_matmul_plan.c_input_aux_tensor_descriptors
+            epi_tma_descriptors = tcgen05_matmul_plan.epi_tma_aux_tensor_descriptors
             epi_tma_reason: str | None = None
             if not plan.tcgen05_use_tma_store_epilogue:
                 epi_tma_reason = "requires the TMA-store epilogue"
@@ -16675,6 +25968,27 @@ def _emit_mma_pipeline(
                 env.backend.dtype_str(desc.host_tensor_val.dtype)
                 for desc in epi_tma_descriptors
             )
+            # The ring keeps the bytes the SMEM model prices
+            # (``tcgen05_epi_tma_ring_split``): a narrower explicit subtile
+            # (the two-operand ``tcgen05_multi_aux_subtile``) splits each
+            # priced stage into stages of its own width.
+            epi_tma_stage_split = (
+                tcgen05_epi_tma_ring_split(
+                    tcgen05_priced_epilogue_tile(
+                        bm=plan.tcgen05_mma_bm,
+                        bn=plan.tcgen05_mma_bn,
+                        output_dtype_bytes=2,
+                        output_column_major=plan.output_column_major,
+                    ),
+                    (tcgen05_explicit_epi_tile_m, tcgen05_explicit_epi_tile_n),
+                )
+                if plan.tcgen05_is_two_cta
+                and plan.tcgen05_mma_bm == TCGEN05_TWO_CTA_BLOCK_M
+                and plan.epi_elem_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
+                and tcgen05_explicit_epi_tile_m is not None
+                and tcgen05_explicit_epi_tile_n is not None
+                else 1
+            )
             epi_tma_stage_count = _tcgen05_aux_pipeline_stage_count_from_config(
                 df.config
             )
@@ -16684,7 +25998,11 @@ def _emit_mma_pipeline(
                 epi_tile_var=plan.tcgen05_plan.epi_tile,
                 use_tma_load=True,
                 stage_count=epi_tma_stage_count,
+                stage_split=epi_tma_stage_split,
                 epilogue_issued=True,
+                ring_leading_passthrough=tuple(
+                    desc.host_tensor_val.ndim == 3 for desc in epi_tma_descriptors
+                ),
             )
             for desc, ring, aux_dtype_str in zip(
                 epi_tma_descriptors,
@@ -16705,7 +26023,25 @@ def _emit_mma_pipeline(
                         "c_name": aux_tensor_name,
                         "bm": plan.bm,
                         "bn": plan.bn,
-                        "stage_count": epi_tma_stage_count,
+                        **(
+                            {"c_leading_passthrough": True}
+                            if ring.has_leading_passthrough
+                            else {}
+                        ),
+                        # the explicit subtile the ring stages, whenever the
+                        # plan took one (``tcgen05_multi_aux_subtile``)
+                        **(
+                            {
+                                "epi_tile": [
+                                    tcgen05_explicit_epi_tile_m,
+                                    tcgen05_explicit_epi_tile_n,
+                                ]
+                            }
+                            if tcgen05_explicit_epi_tile_m is not None
+                            and tcgen05_explicit_epi_tile_n is not None
+                            else {}
+                        ),
+                        "stage_count": epi_tma_plan.stage_count,
                         "input_dtype": aux_dtype_str,
                         "epi_dtype": plan.epi_elem_dtype_str,
                         "kernel_args": [tma_atom, tma_tensor],
@@ -16743,6 +26079,13 @@ def _emit_mma_pipeline(
     tma_sA2 = df.new_var("tcgen05_msub_tma_sA")
     tcgen05_frag_a2 = df.new_var("tcgen05_msub_tCrA")
     tcgen05_frag_b2 = df.new_var("tcgen05_msub_tCrB")
+    tcgen05_nsub_frag_b2 = df.new_var("tcgen05_nsub_tCrB")
+    smem_b2_ptr = df.new_var("tcgen05_nsub_smem_b")
+    smem_b2 = df.new_var("tcgen05_nsub_sB")
+    gmem_b2_tma = df.new_var("tcgen05_nsub_gB_tma")
+    gmem_b2_tma_part = df.new_var("tcgen05_nsub_gB_tma_part")
+    tma_gB2 = df.new_var("tcgen05_nsub_tma_gB")
+    tma_sB2 = df.new_var("tcgen05_nsub_tma_sB")
     smem_b_ptr = df.new_var("smem_b")
     smem_a = df.new_var("sA")
     smem_b = df.new_var("sB")
@@ -16757,6 +26100,31 @@ def _emit_mma_pipeline(
     gmem_b_tma_part = df.new_var("gB_tma_part")
     tma_atom_a = df.new_var("tma_atom_a")
     tma_atom_b = df.new_var("tma_atom_b")
+    dual_b_two_cta = plan.tcgen05_dual_b and plan.tcgen05_is_two_cta
+    dual_b_one_cta = plan.tcgen05_dual_b and not plan.tcgen05_is_two_cta
+    tcgen05_members = (
+        _tcgen05_member_names(
+            df,
+            plan.tcgen05_member_count,
+            operand="a" if plan.tcgen05_member_varies_a else "b",
+        )
+        if plan.tcgen05_member_count > 1
+        else _tcgen05_member_names(df, 2, operand="b")
+        if dual_b_one_cta
+        else None
+    )
+    if tcgen05_members is not None and plan.tcgen05_member_count > 1:
+        # The members' B tensors reach the kernel only through the host
+        # wrapper's TMA atoms: keep them as launch arguments.
+        df.placeholder_args.update(plan.tcgen05_member_names)
+    tma_atom_b2 = df.new_var("tma_atom_b2") if dual_b_two_cta else ""
+    tma_tensor_b2 = df.new_var("tma_tensor_b2") if dual_b_two_cta else ""
+    if dual_b_two_cta:
+        gmem_b2_tma = df.new_var("gB2_tma")
+        gmem_b2_tma_part = df.new_var("gB2_tma_part")
+        tma_sB2 = df.new_var("tma_sB2")
+        tma_gB2 = df.new_var("tma_gB2")
+    dual_b_cta_v = df.new_var("tcgen05_dual_b_cta_v") if dual_b_two_cta else ""
     tma_store_atom = (
         df.new_var("tcgen05_tma_store_atom")
         if plan.tcgen05_use_tma_store_epilogue
@@ -16868,21 +26236,42 @@ def _emit_mma_pipeline(
     # pipeline (inline producer) over a plain rank-2 MN-oriented GEMM with
     # full or ragged tiles, one epilogue warp group, and a K loop at least
     # ``split_k`` tiles deep.  The strict normalizer (``_normalize_split_k``)
-    # refuses the config-level half -- a non-flat pid type, a body with a
-    # side effect beside the tile store, too few K tiles -- ahead of this
+    # refuses the config-level half -- a non-flat, non-persistent pid type
+    # (persistent pid types go to ``_persistent_split_k_refusal``), a body with
+    # a side effect beside the tile store, too few K tiles -- ahead of this
     # gate, which keeps the plan facts.
     tcgen05_split_k_value = plan.knobs.int_or(plan.knobs.split_k, 1)
     # ``tcgen05_cluster_split_k``: the 4-CTA cluster's two pairs split one
     # output tile's K (see below); ``tcgen05_split_k`` alone is the flat
     # grid's split.
     tcgen05_cluster_split_k = plan.tcgen05_cluster_split_k > 1
-    tcgen05_split_k = tcgen05_split_k_value > 1 and not tcgen05_cluster_split_k
-    tcgen05_split_k_idx = df.new_var("tcgen05_split_k_idx")
+    # ``tcgen05_split_k`` on a persistent pid type: each split is a work unit
+    # of the persistent scheduler (``CuteTcgen05MatmulPlan.persistent_split_k``);
+    # ``tcgen05_split_k`` below is the flat grid's split only.
+    tcgen05_persistent_split_k = (
+        tcgen05_matmul_plan is not None and tcgen05_matmul_plan.persistent_split_k > 1
+    )
+    tcgen05_split_k = (
+        tcgen05_split_k_value > 1
+        and not tcgen05_cluster_split_k
+        and not tcgen05_persistent_split_k
+    )
     tcgen05_split_k_tile = df.new_var("tcgen05_split_k_tile")
-    tcgen05_split_k_tile_begin = df.new_var("tcgen05_split_k_tile_begin")
-    tcgen05_split_k_tile_end = df.new_var("tcgen05_split_k_tile_end")
-    tcgen05_split_k_begin = df.new_var("tcgen05_split_k_begin")
-    tcgen05_split_k_end = df.new_var("tcgen05_split_k_end")
+    if tcgen05_persistent_split_k:
+        assert tcgen05_matmul_plan is not None
+        (
+            tcgen05_split_k_idx,
+            tcgen05_split_k_tile_begin,
+            tcgen05_split_k_tile_end,
+            tcgen05_split_k_begin,
+            tcgen05_split_k_end,
+        ) = tcgen05_matmul_plan.persistent_split_k_names
+    else:
+        tcgen05_split_k_idx = df.new_var("tcgen05_split_k_idx")
+        tcgen05_split_k_tile_begin = df.new_var("tcgen05_split_k_tile_begin")
+        tcgen05_split_k_tile_end = df.new_var("tcgen05_split_k_tile_end")
+        tcgen05_split_k_begin = df.new_var("tcgen05_split_k_begin")
+        tcgen05_split_k_end = df.new_var("tcgen05_split_k_end")
     tcgen05_split_k_last = df.new_var("tcgen05_split_k_last")
     tcgen05_split_k_flag = df.new_var("tcgen05_split_k_flag")
     tcgen05_split_k_workspace = df.new_var("tcgen05_split_k_workspace")
@@ -16899,8 +26288,12 @@ def _emit_mma_pipeline(
         and not plan.rhs_rank3_segment_metadata
         and not plan.tcgen05_nm_orientation
         and (plan.tcgen05_static_full_tiles or plan.tcgen05_flat_edge_tma)
-        and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
-        and plan.tcgen05_m_subtile_count == 1
+        and (
+            plan.analysis is None
+            or not plan.analysis.has_leading_passthrough
+            or plan.tcgen05_dual_b
+        )
+        and plan.tcgen05_subtile_count == 1
         and tcgen05_epi_warp_groups_value == 1
         and tcgen05_epi_warps_per_group_value > 0
         and tcgen05_split_k_tiles_total >= tcgen05_split_k_value
@@ -16913,6 +26306,68 @@ def _emit_mma_pipeline(
         )
     if tcgen05_split_k:
         df.cute_state.tcgen05.split_k_applied = True
+    # The persistent split: the scheduler hands out (output tile, split)
+    # units, every role walks its unit's K range and the epilogue role
+    # exchanges the partials (``split_k_exchange.render_split_k_exchange_persistent``)
+    # ahead of the store, which only the tile's last split (its reducer)
+    # runs.  Validated envelope: the role-local persistent pipeline
+    # (TMA-load, MMA and epilogue roles, one-CTA or CtaGroup.TWO pairs) on
+    # the static scheduler (no scheduler warp) or the CLC schedule (whose
+    # scheduler warp publishes the split) over a plain unbatched rank-2 GEMM
+    # of whole tiles, the plain TMA-store epilogue of one warp group, and a
+    # K loop at least ``split_k`` tiles deep.
+    if tcgen05_persistent_split_k and not (
+        plan.mma_impl == "tcgen05"
+        and plan.tcgen05_use_tma_pipeline
+        and plan.tcgen05_use_role_local_persistent_body
+        and plan.tcgen05_use_role_local_tma_producer
+        and plan.tcgen05_use_role_local_epi
+        and tcgen05_matmul_plan is not None
+        # (a CLC schedule's scheduler warp publishes the split, the work
+        # tile's dim 2, in mailbox slot 2)
+        and (
+            tcgen05_matmul_plan.scheduler_warp_count == 0
+            or (
+                tcgen05_matmul_plan.is_clc_persistent
+                and (plan.m_size // plan.bm) * (plan.n_size // plan.bn)
+                < max(1, env.config_spec.num_sm // plan.tcgen05_cluster_m)
+            )
+        )
+        and tcgen05_matmul_plan.store_warp_count == 0
+        and tcgen05_matmul_plan.c_input_warp_count == 0
+        and plan.tcgen05_cluster_n == 1
+        and grouped_mode is None
+        and plan.tcgen05_grouped_plan is None
+        and plan.row_union_plan is None
+        and not plan.rhs_rank3_segment_metadata
+        and not plan.tcgen05_nm_orientation
+        and plan.tcgen05_static_full_tiles
+        and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
+        and plan.tcgen05_subtile_count == 1
+        and not plan.tcgen05_cp_async_a
+        and not plan.knobs.ab_startup_prefill
+        and not plan.knobs.materialized_pdl
+        and tcgen05_epi_warp_groups_value == 1
+        and plan.tcgen05_use_tma_store_epilogue
+        # a grid of co-resident CTAs: a reducer waits on producers dealt to
+        # other CTAs, which a second hardware wave would not start
+        and plan.knobs.num_sm_multiplier == 1
+        # the producers copy TMEM out through the store's own T2R partition
+        # (``SPLIT_K_STORE_T2R_PARTITION``), which only the normal store sets up
+        and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
+        and tcgen05_split_k_tiles_total >= tcgen05_split_k_value
+    ):
+        raise exc.InvalidConfig(
+            f"{TCGEN05_SPLIT_K_CONFIG_KEY}={tcgen05_split_k_value} on a persistent "
+            "pid type requires the role-local persistent tcgen05 pipeline "
+            "(one-CTA or CtaGroup.TWO, tcgen05_cluster_n=1) on the static "
+            "scheduler or the CLC schedule (with fewer output tiles than "
+            "resident clusters num_sm // cluster_m), over co-resident CTAs "
+            "(num_sm_multiplier=1) and a plain unbatched rank-2 GEMM of whole "
+            "tiles, with one epilogue warp group, the TMA-store epilogue "
+            "(tcgen05_c_store_mode='normal') and "
+            f"at least {tcgen05_split_k_value} K tiles"
+        )
     # The K-split cluster: pair ``p`` of the (2, 2, 1) cluster (its N-lane
     # coordinate) runs K tiles ``[p * K / 2, (p + 1) * K / 2)`` of the
     # cluster's output tile and the two exchange half the tile's fp32
@@ -16930,7 +26385,7 @@ def _emit_mma_pipeline(
     if tcgen05_cluster_split_k and not (
         plan.mma_impl == "tcgen05"
         and plan.tcgen05_use_tma_pipeline
-        and plan.tcgen05_is_two_cta
+        and (plan.tcgen05_is_two_cta or plan.tcgen05_cluster_split_k_one_cta)
         and plan.tcgen05_use_role_local_persistent_body
         and plan.tcgen05_use_role_local_tma_producer
         and plan.tcgen05_use_role_local_epi
@@ -16947,24 +26402,46 @@ def _emit_mma_pipeline(
         and not plan.tcgen05_nm_orientation
         and plan.tcgen05_static_full_tiles
         and (plan.analysis is None or not plan.analysis.has_leading_passthrough)
-        and plan.tcgen05_m_subtile_count == 1
+        and plan.tcgen05_subtile_count == 1
         and not plan.tcgen05_cp_async_a
         and not plan.knobs.ab_startup_prefill
         and not plan.knobs.materialized_pdl
         and tcgen05_epi_warp_groups_value == 1
-        and plan.tcgen05_use_tma_store_epilogue
-        and plan.k_total_size % (2 * plan.bk) == 0
-    ):
-        raise exc.InvalidConfig(
-            f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on a tcgen05_cluster_n=2 cluster "
-            "requires the role-local persistent CtaGroup.TWO pipeline over a "
-            "plain rank-2 GEMM of whole tiles whose K is a multiple of "
-            "2 * block_k, on the static scheduler (no scheduler warp, CLC or "
-            "tcgen05_l2_swizzle_size) with one epilogue warp group and the "
-            "TMA-store epilogue (tcgen05_c_store_mode='normal', an output a "
-            "TensorMap addresses)"
+        and tcgen05_epi_warps_per_group_value == 4
+        and (
+            (
+                plan.tcgen05_use_tma_store_epilogue
+                and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
+            )
+            or (
+                plan.tcgen05_cluster_split_k_thread_owned
+                and plan.knobs.c_store_mode
+                in (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)
+            )
         )
-    tcgen05_k_slice = tcgen05_split_k or tcgen05_cluster_split_k
+        and plan.k_total_size % (plan.tcgen05_cluster_split_k * plan.bk) == 0
+    ):
+        splits = plan.tcgen05_cluster_split_k
+        raise exc.InvalidConfig(
+            (
+                f"{TCGEN05_SPLIT_K_CONFIG_KEY}={splits} on a one-CTA "
+                f"{TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY} cluster requires the "
+                "role-local persistent one-CTA pipeline"
+                if plan.tcgen05_cluster_split_k_one_cta
+                else f"{TCGEN05_SPLIT_K_CONFIG_KEY}=2 on a tcgen05_cluster_n=2 "
+                "cluster requires the role-local persistent CtaGroup.TWO pipeline"
+            )
+            + " over a plain rank-2 GEMM of whole tiles whose K is a multiple "
+            f"of {splits} * block_k, on the static scheduler (no scheduler "
+            "warp, CLC or tcgen05_l2_swizzle_size) with one 4-warp epilogue "
+            "group and either the TMA-store epilogue or (on one-CTA narrow "
+            "tiles) the thread-owned direct store"
+        )
+    tcgen05_k_slice = (
+        tcgen05_split_k or tcgen05_cluster_split_k or tcgen05_persistent_split_k
+    )
+    tcgen05_persistent_split_k_exchange = ""
+    tcgen05_split_k_addend = ""
     split_k_offset = f"{tcgen05_split_k_begin} + " if tcgen05_k_slice else ""
     split_k_tile_offset = f"{tcgen05_split_k_tile_begin} + " if tcgen05_k_slice else ""
     split_k_rel = f" - {tcgen05_split_k_begin}" if tcgen05_k_slice else ""
@@ -17041,6 +26518,119 @@ def _emit_mma_pipeline(
     grouped_tensormap_real_a = df.new_var("tcgen05_grouped_tensormap_real_a")
     grouped_tensormap_real_b = df.new_var("tcgen05_grouped_tensormap_real_b")
     grouped_tensormap_index_dtype = env.index_type()
+    # A grouped kernel reads a group's rows, and its weights, through
+    # TensorMaps that it rewrites for every group unless the operand keeps
+    # one immutable map. A rewritten map inherits the allocation class of
+    # the template it is cut from, and a large-class map is valid only while
+    # the fetch window behind its base is accessible
+    # (``tensormap_alloc_class``, ``tensormap_fetch_window``). So a rewritten
+    # template takes the small class, which asks for no memory behind a
+    # map, one statement behind its initialization. One template keeps the
+    # class it was encoded with, the rows' template whose maps are made to
+    # hold the window: a small-class box that sticks out of its map costs
+    # time, and a group that does not fill its row tile has such a box in
+    # every tile.
+    #
+    # The rows of a worklist under a rank-2 map hold the window: the map of
+    # a group shorter than the window starts ``row_shift`` rows in front of
+    # the group, far enough to hold the window but never in front of the
+    # operand, and the tile's coordinate starts at ``row_shift``. The map
+    # still ends at the group's last row, so the box rows behind the group
+    # are filled with zeros as before. Rows under a rank-2 map are
+    # contiguous (the planner asks that of both operands), so the window
+    # counted in rows of K elements is exact and the operand's elements are
+    # its memory. What decides is the worklist proof, not the grouped mode:
+    # a worklist the caller builds runs under ``dynamic`` as well.
+    #
+    # Every other rewritten template takes the small class:
+    #
+    # * the weights' template under either rank: no shift is rendered for
+    #   its maps;
+    # * both templates under a rank-3 map (every map under ``direct``, and
+    #   under ``dynamic`` where the rows or the weights are not contiguous).
+    #   The kernel learns the strides of such a map at launch: rows may lie
+    #   apart or overlap, so no row count holds the window, and the weights'
+    #   map is built for the whole (N, K, groups) tensor and rewritten to one
+    #   group, behind whose base the window can leave the tensor. Pointer
+    #   tables the caller builds are of this kind and may name any
+    #   allocation;
+    # * the rows under a rank-2 map that take no shift: the rows of a kernel
+    #   without a worklist proof, whose groups are slots of whole tiles
+    #   (``static_full_tiles``) but whose map is still rewritten to a slot's
+    #   live rows, behind whose base the window can leave the operand; and
+    #   the rows of an operand smaller than the window, which no shift can
+    #   make hold it.
+    grouped_tensormap_row_shift = df.new_var("tcgen05_grouped_tensormap_row_shift")
+    # The window in rows of K elements, or None where the rows take no shift.
+    # It is counted for the operand the kernel is compiled for. A launch of
+    # the compiled kernel on fewer rows than these has an operand smaller
+    # than the window, whose template the host's encoder gives the small
+    # class: the kernel leaves that template's class as it was encoded
+    # (``tensormap_fetch_window``).
+    grouped_row_window_rows = (
+        fetch_window_rows(
+            plan.input_dtype.itemsize,
+            plan.k_total_size,
+            plan.m_size * plan.k_total_size,
+        )
+        if plan.tcgen05_grouped_worklist_persistent
+        and plan.tcgen05_grouped_dynamic_ab_tensormaps
+        and plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2
+        and not plan.tcgen05_grouped_d_shift
+        and not (
+            plan.tcgen05_grouped_full_allocation_b
+            if plan.tcgen05_nm_orientation
+            else plan.tcgen05_shared_rhs or plan.tcgen05_grouped_full_allocation_a
+        )
+        else None
+    )
+    grouped_row_maps_windowed = grouped_row_window_rows is not None
+    # The templates that take the small class, by their pointers in shared
+    # memory: both, less the rows' template where its maps hold the window
+    # (the rows are physical B under N,M and physical A otherwise).
+    grouped_windowless_templates = {
+        grouped_tensormap_a_smem_ptr,
+        grouped_tensormap_b_smem_ptr,
+    }
+    if grouped_row_maps_windowed:
+        grouped_windowless_templates.discard(
+            grouped_tensormap_b_smem_ptr
+            if plan.tcgen05_nm_orientation
+            else grouped_tensormap_a_smem_ptr
+        )
+
+    # For a placed group that crosses row zero, the shift is its negative
+    # starting coordinate. Subtraction leaves the descriptor base at A's
+    # first row. Other maps start far enough ahead to keep the fetch window.
+    grouped_row_map_start = (
+        f"{plan.tcgen05_grouped_global_m_start} - {grouped_tensormap_row_shift}"
+        if grouped_row_maps_windowed
+        else f"{plan.tcgen05_grouped_global_m_start}"
+    )
+
+    # A kept group can run past the operand. Its descriptor ends no later
+    # than the packed operand's last row. For a placed group crossing row
+    # zero, map_rows includes its missing prefix and the negative row shift
+    # removes it from the actual map extent. A flat-window program instead
+    # puts that prefix behind the group's map (see source_starts).
+    grouped_tensormap_map_rows = df.new_var("tcgen05_grouped_tensormap_map_rows")
+    grouped_row_map_clipped = keep_group_rows and grouped_row_maps_windowed
+    assert (
+        not keep_group_rows
+        or (
+            plan.tcgen05_grouped_full_allocation_b
+            if plan.tcgen05_nm_orientation
+            else plan.tcgen05_grouped_full_allocation_a
+        )
+        or grouped_row_map_clipped
+    )
+
+    def _grouped_row_extent_expr(group_rows: str) -> str:
+        if not grouped_row_maps_windowed:
+            return group_rows
+        if grouped_row_map_clipped:
+            group_rows = grouped_tensormap_map_rows
+        return f"{group_rows} + {grouped_tensormap_row_shift}"
 
     def _grouped_dynamic_ab_shape_expr(outer_dim: str, k_dim: str) -> str:
         if plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2:
@@ -17075,7 +26665,7 @@ def _emit_mma_pipeline(
             f"{grouped_tensormap_index_dtype}({plan.rhs_arg_name}.layout.stride[0])"
             if plan.tcgen05_nm_orientation
             else f"{plan.lhs_arg_name}.iterator + "
-            f"{grouped_tensormap_index_dtype}({plan.tcgen05_grouped_global_m_start}) * "
+            f"{grouped_tensormap_index_dtype}({grouped_row_map_start}) * "
             f"{grouped_tensormap_index_dtype}({plan.lhs_arg_name}.layout.stride[0])"
         )
     )
@@ -17087,7 +26677,7 @@ def _emit_mma_pipeline(
         if plan.tcgen05_grouped_direct_pointer_metadata
         else (
             f"{plan.lhs_arg_name}.iterator + "
-            f"{grouped_tensormap_index_dtype}({plan.tcgen05_grouped_global_m_start}) * "
+            f"{grouped_tensormap_index_dtype}({grouped_row_map_start}) * "
             f"{grouped_tensormap_index_dtype}({plan.lhs_arg_name}.layout.stride[0])"
             if plan.tcgen05_nm_orientation
             else f"{plan.rhs_arg_name}.iterator + "
@@ -17095,17 +26685,35 @@ def _emit_mma_pipeline(
             f"{grouped_tensormap_index_dtype}({plan.rhs_arg_name}.layout.stride[0])"
         )
     )
+    # The rows of the grouped weights: the stored ones, or the modes of the
+    # view the program reads them through (``operand_row_view``), each a
+    # dimension of the weights' descriptor.
+    rhs_row_view = plan.rhs_operand.rhs_row_view
+    if rhs_row_view is not None and rhs_row_view.stored_order:
+        # The stored rows spelled with an index: the plain descriptor.
+        rhs_row_view = None
+
+    def _weight_rows(rows: str) -> str:
+        if rhs_row_view is None:
+            return rows
+        return rhs_row_view.shape_expr(rows, grouped_tensormap_index_dtype)
+
+    def _weight_row_stride(stride: str) -> str:
+        if rhs_row_view is None:
+            return stride
+        return rhs_row_view.stride_expr(stride, grouped_tensormap_index_dtype)
+
     if grouped_plan is not None:
         grouped_tensormap_real_a_shape_expr = _grouped_dynamic_ab_shape_expr(
-            grouped_plan.problem_n
+            _weight_rows(grouped_plan.problem_n)
             if plan.tcgen05_nm_orientation
-            else grouped_plan.problem_m,
+            else _grouped_row_extent_expr(grouped_plan.problem_m),
             grouped_plan.problem_k,
         )
         grouped_tensormap_real_b_shape_expr = _grouped_dynamic_ab_shape_expr(
-            grouped_plan.problem_m
+            _grouped_row_extent_expr(grouped_plan.problem_m)
             if plan.tcgen05_nm_orientation
-            else grouped_plan.problem_n,
+            else _weight_rows(grouped_plan.problem_n),
             grouped_plan.problem_k,
         )
         grouped_tensormap_real_a_stride_expr = (
@@ -17115,7 +26723,7 @@ def _emit_mma_pipeline(
             )
             if grouped_plan.direct_pointers is not None
             else _grouped_dynamic_ab_stride_expr(
-                f"{plan.rhs_arg_name}.layout.stride[1]"
+                _weight_row_stride(f"{plan.rhs_arg_name}.layout.stride[1]")
                 if plan.tcgen05_nm_orientation
                 else f"{plan.lhs_arg_name}.layout.stride[0]",
                 f"{plan.rhs_arg_name}.layout.stride[2]"
@@ -17132,7 +26740,7 @@ def _emit_mma_pipeline(
             else _grouped_dynamic_ab_stride_expr(
                 f"{plan.lhs_arg_name}.layout.stride[0]"
                 if plan.tcgen05_nm_orientation
-                else f"{plan.rhs_arg_name}.layout.stride[1]",
+                else _weight_row_stride(f"{plan.rhs_arg_name}.layout.stride[1]"),
                 f"{plan.lhs_arg_name}.layout.stride[1]"
                 if plan.tcgen05_nm_orientation
                 else f"{plan.rhs_arg_name}.layout.stride[2]",
@@ -17206,9 +26814,8 @@ def _emit_mma_pipeline(
     #         tcgen05_last_sD = cute.make_tensor(cute.recast_ptr(smem_a, ...), ...)  # 11 stages
     #         for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count, unroll_full=True):
     #             <T2R, convert, R2S into tcgen05_last_sD[_tcgen05_subtile]>
-    #         cute.arch.fence_view_async_shared()
     #         tcgen05_epilog_sync_barrier.arrive_and_wait()
-    #         <warp 0: eleven TMA stores, one commit>
+    #         <warp 0: fence_view_async_shared(), eleven TMA stores, one commit>
     #     else:
     #         <the C-ring loop>
     #
@@ -17225,26 +26832,59 @@ def _emit_mma_pipeline(
     # multicast (another CTA's loads into this A ring), and a static
     # schedule whose next tile the epilogue role computes itself (no CLC,
     # no scheduler warp).
+    # Single-buffered (c_stages == 1) one-shot kernels serialize every TMA
+    # store subtile behind a producer_acquire() round-trip on cold outputs
+    # (limited here to the measured 256x128 fp32 wgrad tile; other one-shot
+    # c_stages == 1 shapes were not evaluated).
+    # Because one_shot_role_scheduler executes at most one tile per CTA, no
+    # later tile ever multicasts into this CTA's A ring (even at cluster_n > 1),
+    # so staging all subtiles at once into the drained A ring is race-free once
+    # acc_pipeline.consumer_wait() returns.
+    tcgen05_one_shot_single_c_staging = (
+        tcgen05_one_shot_single_c_staging_shape
+        and tcgen05_matmul_plan is not None
+        and tcgen05_matmul_plan.one_shot_role_scheduler
+    )
+    epi_elem_bytes = {
+        "cutlass.Float8E4M3FN": 1,
+        "cutlass.Float16": 2,
+        "cutlass.BFloat16": 2,
+        "cutlass.Float32": 4,
+    }.get(plan.epi_elem_dtype_str, 4)
+    input_elem_bytes = plan.lhs_operand.source_fake.dtype.itemsize
     tcgen05_last_tile_staging = (
-        tcgen05_last_tile_staging_shape
+        (tcgen05_last_tile_staging_shape or tcgen05_one_shot_single_c_staging)
         and bool(tma_store_role_tile_counter)
         and plan.tcgen05_use_role_local_epi
         and tcgen05_matmul_plan is not None
         and tcgen05_matmul_plan.uses_role_local_persistent_body
-        and not tcgen05_matmul_plan.one_shot_role_scheduler
+        and (
+            not tcgen05_matmul_plan.one_shot_role_scheduler
+            or tcgen05_one_shot_single_c_staging
+        )
         and tcgen05_matmul_plan.scheduler_warp_count == 0
         and tcgen05_matmul_plan.store_warp_count == 0
         and tcgen05_matmul_plan.c_input_warp_count == 0
-        and tcgen05_matmul_plan.cluster_n == 1
+        and (tcgen05_matmul_plan.cluster_n == 1 or tcgen05_one_shot_single_c_staging)
         and tcgen05_matmul_plan.m_subtile_count == 1
+        and tcgen05_matmul_plan.n_subtile_count in (1, 2)
+        and not plan.tcgen05_dual_b
         and not tcgen05_matmul_plan.is_clc_persistent
         and tcgen05_epi_warp_groups_value == 1
         and plan.knobs.int_or(plan.knobs.split_k, 1) == 1
         and df.config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) == 1
-        # the A ring holds the CTA's C tile (128 x bn against 128 x bk per
-        # stage; 64 rows of each on the 128-row pair); a shorter ring would
-        # spill the staged tile past it
-        and plan.tcgen05_ab_stage_count_value * plan.bk >= plan.tcgen05_mma_bn
+        # the A ring holds subtile 0's C tile (128 x mma_bn x epi_bytes against
+        # 128 x bk x input_bytes per stage; 64 rows of each on the 128-row
+        # pair), and for N-paired tiles the drained B ring holds subtile 1's C
+        # tile (128 x mma_bn against (mma_bn // 2) x bk per stage ->
+        # ab_stages * bk * input_bytes >= 256 * epi_bytes)
+        and plan.tcgen05_ab_stage_count_value * plan.bk * input_elem_bytes
+        >= (
+            max(plan.tcgen05_mma_bn, 256)
+            if tcgen05_matmul_plan.n_subtile_count > 1
+            else plan.tcgen05_mma_bn
+        )
+        * epi_elem_bytes
     )
     tcgen05_last_tile_next_work = (
         df.new_var("tcgen05_epi_next_work") if tcgen05_last_tile_staging else ""
@@ -17333,6 +26973,20 @@ def _emit_mma_pipeline(
                     grouped_wrapper_params.append(grouped_plan.runtime_total_clusters)
                 grouped_wrapper_params.extend(grouped_plan.static_group_quota_args)
                 df.wrapper_only_params.extend(grouped_wrapper_params)
+                # A kernel carries one plan of the alias guard. A worklist
+                # into a guarded caller's output, and one whose sink is
+                # guarded at the launch, get theirs below: it names these
+                # tensors, and the sink's also the layout that the kernel
+                # was compiled with.
+                guarded_below = plan.tcgen05_guarded_output is not None or (
+                    plan.rhs_rank3_grouped_proof is not None
+                    and plan.rhs_rank3_grouped_proof.sink_guarded_at_launch
+                )
+                grouped_alias_plan = (
+                    None if guarded_below else _grouped_worklist_alias_plan(cg, plan)
+                )
+                if grouped_alias_plan is not None:
+                    cute_codegen_state(cg).wrapper_plans.append(grouped_alias_plan)
                 source64_profile: dict[str, object] = {}
                 if (
                     grouped_plan.source_m_tile
@@ -17349,7 +27003,7 @@ def _emit_mma_pipeline(
                             "consumer_local": grouped_plan.full_coverage.consumer_local,
                             "use_2cta_instrs": plan.tcgen05_is_two_cta,
                             "ab_stage_count": plan.tcgen05_ab_stage_count_value,
-                            "acc_stage_count": plan.tcgen05_acc_stage_count_value,
+                            "acc_stage_count": tcgen05_effective_acc_stages,
                             "c_stage_count": plan.tcgen05_c_stage_count_value,
                             "consumer_regs": _tcgen05_consumer_regs_from_config(
                                 df.config
@@ -17361,32 +27015,224 @@ def _emit_mma_pipeline(
                             ),
                         }
                     }
+                grouped_wrapper = _grouped_static_persistent_wrapper_plan(
+                    plan,
+                    grouped_plan=grouped_plan,
+                    source64_profile=source64_profile,
+                    l2_swizzle_size=tcgen05_l2_swizzle_size_value,
+                )
+                if (
+                    plan.tcgen05_guarded_output is not None
+                    and plan.tcgen05_guarded_output.buffers
+                ):
+                    from .cute_mma_dag_codegen import ALIAS_KIND
+
+                    # A program's stores into callers' tensors: the guard
+                    # keeps each disjoint from what the launch loads and
+                    # from the others.  The lanes address them; no output
+                    # descriptor is borrowed.
+                    guarded = plan.tcgen05_guarded_output
+                    read_names = [
+                        plan.lhs_arg_name,
+                        plan.rhs_arg_name,
+                        grouped_plan.layout,
+                        *(df.tensor_arg(t).name for t in guarded.buffer_reads),
+                    ]
+                    stored_names = [df.tensor_arg(t).name for t in guarded.buffers]
+                    cute_codegen_state(cg).wrapper_plans.append(
+                        {
+                            "kind": ALIAS_KIND,
+                            "tensor_names": [*read_names, *stored_names],
+                            "stored": [
+                                *([False] * len(read_names)),
+                                *([True] * len(stored_names)),
+                            ],
+                        }
+                    )
+                elif plan.tcgen05_guarded_output is not None:
+                    from .cute_mma_dag_codegen import ALIAS_KIND
+
+                    guarded = plan.tcgen05_guarded_output
+                    output = guarded.output
+                    output_name = df.tensor_arg(output).name
+                    grouped_wrapper["d_name"] = output_name
+                    grouped_wrapper["borrowed_d_dtype"] = str(output.dtype)
+                    grouped_wrapper["borrowed_read_layouts"] = guarded.reads
+                    grouped_wrapper["borrowed_layout_alignment"] = (
+                        guarded.layout_alignment
+                    )
+                    alias_names = [
+                        plan.lhs_arg_name,
+                        plan.rhs_arg_name,
+                        grouped_plan.layout,
+                        output_name,
+                    ]
+                    alias_stored = [False, False, False, True]
+                    if guarded.placement is not None:
+                        # The guard of a placed worklist also covers its two
+                        # tables and its second destination.
+                        placed = guarded.placement
+                        routes_name, owners_name, other_name = (
+                            df.tensor_arg(tensor).name
+                            for tensor in (
+                                placed.routes,
+                                placed.owners,
+                                placed.destinations[1],
+                            )
+                        )
+                        grouped_wrapper["route_index_name"] = routes_name
+                        grouped_wrapper["inverse_owner_name"] = owners_name
+                        grouped_wrapper["other_out_name"] = other_name
+                        grouped_wrapper["row_placement_slots"] = placed.slots
+                        grouped_wrapper["row_placement_tag_stride"] = placed.tag_stride
+                        alias_names += [routes_name, owners_name, other_name]
+                        alias_stored += [False, False, True]
+                    cute_codegen_state(cg).wrapper_plans.append(
+                        {
+                            "kind": ALIAS_KIND,
+                            "tensor_names": alias_names,
+                            "stored": alias_stored,
+                        }
+                    )
+                elif (
+                    plan.rhs_rank3_worklist_store_info is not None
+                    and plan.rhs_rank3_worklist_store_info.row_placement is not None
+                ):
+                    # Without the guard a placed worklist addresses the same
+                    # tensors with the same compiled sizes: the launch checks
+                    # its tables and both destinations all the same, though
+                    # not their overlap. The tensors are registered in the
+                    # order in which the store epilogue registers them.
+                    placed = plan.rhs_rank3_worklist_store_info.row_placement
+                    routes_name, owners_name, output_name, other_name = (
+                        df.tensor_arg(tensor).name
+                        for tensor in (
+                            placed.routes,
+                            placed.owners,
+                            *placed.destinations,
+                        )
+                    )
+                    grouped_wrapper["d_name"] = output_name
+                    grouped_wrapper["route_index_name"] = routes_name
+                    grouped_wrapper["inverse_owner_name"] = owners_name
+                    grouped_wrapper["other_out_name"] = other_name
+                    grouped_wrapper["row_placement_slots"] = placed.slots
+                    grouped_wrapper["row_placement_tag_stride"] = placed.tag_stride
+                    grouped_wrapper["row_placement_dtype"] = str(
+                        placed.destinations[0].dtype
+                    )
+                cute_codegen_state(cg).wrapper_plans.append(grouped_wrapper)
+            sink_proof = plan.rhs_rank3_grouped_proof
+            if sink_proof is not None and sink_proof.sink_guarded_at_launch:
+                # The worklists and the dense row union of a matrix that the
+                # groups share, into an output that the bind has not proved
+                # fresh: the launch asks whether it overlaps a tensor that
+                # the kernel loads. (A guarded caller's output, which has
+                # the guard of its own above, is one of a proven bind.)
+                assert sink_proof.worklist_store is not None
+                sink_node = sink_proof.worklist_store.store_node.args[0]
+                assert isinstance(sink_node, Node)
                 cute_codegen_state(cg).wrapper_plans.append(
-                    _grouped_static_persistent_wrapper_plan(
-                        plan,
-                        grouped_plan=grouped_plan,
-                        source64_profile=source64_profile,
-                        l2_swizzle_size=tcgen05_l2_swizzle_size_value,
+                    grouped_sink_alias_plan(
+                        cg,
+                        df,
+                        sink_node.meta["val"],
+                        worklist_layout=(
+                            sink_proof.packed_split.layout_tensor
+                            if plan.row_union_plan is None
+                            and grouped_plan is not None
+                            and grouped_plan.device_split_sizes
+                            and sink_proof.packed_split is not None
+                            else None
+                        ),
                     )
                 )
             ab_kernel_args = (
                 [tma_atom_b, tma_tensor_b]
                 if plan.tcgen05_cp_async_a
-                else [tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b]
-            )
-            df.wrapper_only_params.extend(ab_kernel_args)
-            cute_codegen_state(cg).wrapper_plans.append(
-                _ab_tma_wrapper_plan(
-                    plan,
-                    matmul_plan=tcgen05_matmul_plan,
-                    tma_atom_a=tma_atom_a,
-                    tma_tensor_a=tma_tensor_a,
-                    tma_atom_b=tma_atom_b,
-                    tma_tensor_b=tma_tensor_b,
-                    smem_swizzle_a=tcgen05_smem_swizzle_a,
-                    smem_swizzle_b=tcgen05_smem_swizzle_b,
+                else (
+                    [
+                        tma_atom_a,
+                        tma_tensor_a,
+                        tma_atom_b,
+                        tma_tensor_b,
+                        tma_atom_b2,
+                        tma_tensor_b2,
+                    ]
+                    if plan.tcgen05_dual_b
+                    else [tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b]
                 )
             )
+            if tcgen05_members is not None:
+                member_args = [
+                    name
+                    for pair in zip(
+                        tcgen05_members.tma_atoms,
+                        tcgen05_members.tma_tensors,
+                        strict=True,
+                    )
+                    for name in pair
+                ]
+                ab_kernel_args = (
+                    [*member_args, tma_atom_b, tma_tensor_b]
+                    if plan.tcgen05_member_varies_a
+                    else [tma_atom_a, tma_tensor_a, *member_args]
+                )
+            df.wrapper_only_params.extend(ab_kernel_args)
+            ab_wrapper_plan = _ab_tma_wrapper_plan(
+                plan,
+                matmul_plan=tcgen05_matmul_plan,
+                tma_atom_a=tma_atom_a,
+                tma_tensor_a=tma_tensor_a,
+                tma_atom_b=tma_atom_b,
+                tma_tensor_b=tma_tensor_b,
+                tma_atom_b2=tma_atom_b2,
+                tma_tensor_b2=tma_tensor_b2,
+                smem_swizzle_a=tcgen05_smem_swizzle_a,
+                smem_swizzle_b=tcgen05_smem_swizzle_b,
+                tma_clipped_edges=tcgen05_tma_clipped_edges,
+            )
+            if (
+                plan.row_union_plan is not None
+                and not plan.row_union_plan.guarded_output
+            ):
+                # Into an output that is proved fresh the row union has no
+                # alias plan, and no guard holds a launch's offsets. The
+                # kernel loads one entry more than it has groups, a count
+                # that its text holds, whatever tensor a launch brings:
+                # past the end of a shorter one. So this plan names the
+                # offsets (``layout_name``, which resolves to
+                # ``layout_idx``) and their sizes, and the launcher holds a
+                # launch to them (``_validate_held_layouts``). The kernel
+                # reads the stride at the launch, so none is named.
+                assert sink_proof is not None
+                offsets = sink_proof.layout_tensor
+                ab_wrapper_plan["layout_name"] = df.tensor_arg(offsets).name
+                ab_wrapper_plan["layout_sizes"] = [plan.row_union_plan.groups + 1]
+            if tcgen05_members is not None:
+                ab_wrapper_plan["kernel_args"] = ab_kernel_args
+                if dual_b_one_cta:
+                    rhs0_name = cast("str", ab_wrapper_plan["rhs_name"])
+                    if plan.tcgen05_dual_b_slot_axis is not None:
+                        assert plan.tcgen05_dual_b_match is not None
+                        ab_wrapper_plan["rhs_member_names"] = [rhs0_name, rhs0_name]
+                        ab_wrapper_plan["rhs_slot_axis"] = plan.tcgen05_dual_b_slot_axis
+                        ab_wrapper_plan["rhs_slot_rank"] = (
+                            plan.tcgen05_dual_b_match.rhs_slot_rank
+                        )
+                    else:
+                        ab_wrapper_plan["rhs_member_names"] = [
+                            rhs0_name,
+                            plan.tcgen05_dual_b_rhs2_name,
+                        ]
+                else:
+                    ab_wrapper_plan[
+                        "lhs_member_names"
+                        if plan.tcgen05_member_varies_a
+                        else "rhs_member_names"
+                    ] = list(plan.tcgen05_member_names)
+                ab_wrapper_plan["member_bn"] = plan.tcgen05_source_bn
+            cute_codegen_state(cg).wrapper_plans.append(ab_wrapper_plan)
             if plan.tcgen05_fallback_cluster:
                 # The fallback body's A/B atoms: a pair loads its own A,
                 # without the multicast across the cluster's N lanes
@@ -17403,8 +27249,11 @@ def _emit_mma_pipeline(
                     tma_tensor_a=fallback_ab_args[1],
                     tma_atom_b=fallback_ab_args[2],
                     tma_tensor_b=fallback_ab_args[3],
+                    tma_atom_b2=fallback_ab_args[4] if dual_b_two_cta else "",
+                    tma_tensor_b2=fallback_ab_args[5] if dual_b_two_cta else "",
                     smem_swizzle_a=tcgen05_smem_swizzle_a,
                     smem_swizzle_b=tcgen05_smem_swizzle_b,
+                    tma_clipped_edges=tcgen05_tma_clipped_edges,
                 )
                 fallback_ab_plan["cluster_n"] = 1
                 cute_codegen_state(cg).wrapper_plans.append(fallback_ab_plan)
@@ -17419,18 +27268,37 @@ def _emit_mma_pipeline(
             # ones (which additionally re-point their descriptors in-kernel).
             assert tma_warp is not None
             assert warp_idx is not None
+            # a members loop's atoms stand in for its operand's one atom
+            a_atoms: tuple[str, ...] = (
+                ()
+                if plan.tcgen05_cp_async_a
+                else tcgen05_members.tma_atoms
+                if tcgen05_members is not None and plan.tcgen05_member_varies_a
+                else (tma_atom_a,)
+            )
+            b_atoms = (
+                tcgen05_members.tma_atoms
+                if tcgen05_members is not None and not plan.tcgen05_member_varies_a
+                else (tma_atom_b, tma_atom_b2)
+                if dual_b_two_cta
+                else (tma_atom_b,)
+            )
             prefix.append(
                 statement_from_string(
                     f"if {tma_warp}:\n"
-                    + (
-                        ""
-                        if plan.tcgen05_cp_async_a
-                        else f"    cute.nvgpu.cpasync.prefetch_descriptor({tma_atom_a})\n"
+                    + "\n".join(
+                        f"    cute.nvgpu.cpasync.prefetch_descriptor({atom})"
+                        for atom in (*a_atoms, *b_atoms)
                     )
-                    + f"    cute.nvgpu.cpasync.prefetch_descriptor({tma_atom_b})"
                 )
             )
-            if plan.tcgen05_use_tma_store_epilogue:
+            if plan.tcgen05_use_tma_store_epilogue and not (
+                plan.rhs_rank3_worklist_store_info is not None
+                and (
+                    plan.rhs_rank3_worklist_store_info.row_placement is not None
+                    or plan.rhs_rank3_worklist_store_info.program is not None
+                )
+            ):
                 d_prefetch_atoms = [tma_store_atom]
                 if tail_tma_store_atom:
                     d_prefetch_atoms.append(tail_tma_store_atom)
@@ -17446,10 +27314,27 @@ def _emit_mma_pipeline(
                     tcgen05_deferred_init_warps.add(0)
                 else:
                     prefix.append(statement_from_string(d_prefetch_src))
+        # With TMA operands or without: the guard is the epilogue's, and a
+        # grouped worklist's alias plan, where the kernel has one, is in the
+        # wrapper plans by now.
+        fused_plan = (
+            None
+            if fx_node is None
+            else df.cute_state.tcgen05_fragment_epilogue_plan_for_anchor(fx_node)
+        )
+        if fused_plan is not None:
+            fused_alias_plan = _fused_epilogue_alias_plan(cg, fused_plan)
+            if fused_alias_plan is not None:
+                _add_alias_plan(cute_codegen_state(cg).wrapper_plans, fused_alias_plan)
+        smem_ab_align = (
+            1024
+            if tcgen05_last_tile_staging and plan.tcgen05_n_subtile_count > 1
+            else 128
+        )
         prefix.append(
             statement_from_string(
                 f"{smem_a_ptr} = cute.arch.alloc_smem("
-                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_a_layout}.outer), alignment=128)"
+                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_a_layout}.outer), alignment={smem_ab_align})"
             )
         )
         prefix.append(
@@ -17462,7 +27347,7 @@ def _emit_mma_pipeline(
         prefix.append(
             statement_from_string(
                 f"{smem_b_ptr} = cute.arch.alloc_smem("
-                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_b_layout}.outer), alignment=128)"
+                f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_b_layout}.outer), alignment={smem_ab_align})"
             )
         )
         prefix.append(
@@ -17472,6 +27357,16 @@ def _emit_mma_pipeline(
                 f"{plan.tcgen05_plan.smem_b_layout}.outer)"
             )
         )
+        if tcgen05_members is not None:
+            prefix.extend(
+                _tcgen05_member_smem_setup(
+                    plan,
+                    tcgen05_members,
+                    smem_b_ptr=smem_b_ptr,
+                    smem_b=smem_b,
+                    smem_a=smem_a,
+                )
+            )
         if plan.tcgen05_m_subtile_count > 1:
             # Second A staging buffer for the M-paired subtile; B is staged
             # once per K stage and shared by both subtiles.
@@ -17486,6 +27381,22 @@ def _emit_mma_pipeline(
                     f"{smem_a2} = cute.make_tensor("
                     f"cute.recast_ptr({smem_a2_ptr}, {plan.tcgen05_plan.smem_a_layout}.inner, dtype={plan.input_dtype_str}), "
                     f"{plan.tcgen05_plan.smem_a_layout}.outer)"
+                )
+            )
+        if plan.tcgen05_n_subtile_count > 1:
+            # Second B staging buffer for the N-paired subtile; A is staged
+            # once per K stage and shared by both subtiles.
+            prefix.append(
+                statement_from_string(
+                    f"{smem_b2_ptr} = cute.arch.alloc_smem("
+                    f"{plan.input_dtype_str}, cute.cosize({plan.tcgen05_plan.smem_b_layout}.outer), alignment=128)"
+                )
+            )
+            prefix.append(
+                statement_from_string(
+                    f"{smem_b2} = cute.make_tensor("
+                    f"cute.recast_ptr({smem_b2_ptr}, {plan.tcgen05_plan.smem_b_layout}.inner, dtype={plan.input_dtype_str}), "
+                    f"{plan.tcgen05_plan.smem_b_layout}.outer)"
                 )
             )
         prefix.append(
@@ -17504,6 +27415,12 @@ def _emit_mma_pipeline(
                 f"{tcgen05_frag_b} = {plan.tiled_mma}.make_fragment_B({smem_b})"
             )
         )
+        if plan.tcgen05_n_subtile_count > 1:
+            prefix.append(
+                statement_from_string(
+                    f"{tcgen05_nsub_frag_b2} = {plan.tiled_mma2}.make_fragment_B({smem_b2})"
+                )
+            )
         if plan.tcgen05_m_subtile_count > 1 and plan.tcgen05_cp_async_a:
             # The paired subtile's UMMAs read B through a fragment of their own:
             # on one fragment, the barrier pass would order the two subtiles'
@@ -17541,6 +27458,13 @@ def _emit_mma_pipeline(
                     f"{tma_thr_mma} = {plan.tiled_mma}.get_slice({tma_thr_mma_slice})"
                 )
             )
+            if tcgen05_members is not None:
+                prefix.append(
+                    statement_from_string(
+                        f"{tcgen05_members.thr_mma} = "
+                        f"{tcgen05_members.tiled_mma}.get_slice({tma_thr_mma_slice})"
+                    )
+                )
             if (
                 plan.tcgen05_grouped_dynamic_ab_tensormaps
                 and not plan.tcgen05_grouped_d_shift
@@ -17651,12 +27575,18 @@ def _emit_mma_pipeline(
                 # A template is encoded for the whole operand and rewritten
                 # per group: it takes the small allocation class, so that no
                 # group inherits the operand's large one
-                # (``tensormap_alloc_class``).
+                # (``tensormap_alloc_class``), unless its rewritten maps are
+                # known to hold the large class's fetch window
+                # (``grouped_windowless_templates``).
                 dynamic_init = "".join(
                     f"        {grouped_tensormap_manager}.init_tensormap_from_atom("
                     f"{atom}, {smem_ptr}, {tcgen05_matmul_plan.tma_warp_id})\n"
-                    f"        _cute_select_small_alloc_class("
-                    f"{smem_ptr}, {tcgen05_matmul_plan.tma_warp_id})\n"
+                    + (
+                        f"        _cute_select_small_alloc_class("
+                        f"{smem_ptr}, {tcgen05_matmul_plan.tma_warp_id})\n"
+                        if smem_ptr in grouped_windowless_templates
+                        else ""
+                    )
                     for atom, smem_ptr, pointer, real, base, base_expr, shape, stride in dynamic_operands
                 )
                 dynamic_views = "".join(
@@ -17672,6 +27602,68 @@ def _emit_mma_pipeline(
                 grouped_tensormap_update_idx = (
                     plan.tcgen05_grouped_metadata_idx or plan.tcgen05_grouped_group_idx
                 )
+                if grouped_row_maps_windowed:
+                    assert grouped_plan is not None
+                    assert plan.tcgen05_grouped_global_m_start is not None
+                    assert grouped_row_window_rows is not None
+                    # A positive shift keeps the fetch window inside A; a
+                    # negative one keeps the descriptor base at A's start.
+                    map_rows = grouped_plan.problem_m
+                    if grouped_row_map_clipped:
+                        map_rows = grouped_tensormap_map_rows
+                        start = plan.tcgen05_grouped_global_m_start
+                        if placed_plan:
+                            # Negative coordinates are relative to a map at
+                            # row zero. The group has at most M rows, and
+                            # this subtraction must also stay inside Int32.
+                            start = f"max({start}, cutlass.Int32(0))"
+                        inside_rows = (
+                            f"min({grouped_plan.problem_m}, "
+                            f"cutlass.Int32({plan.m_size}) - {start})"
+                        )
+                        if grouped_plan.source_starts is not None:
+                            # A group across row 0 starts at row 0 with the
+                            # rows the operand has of it, and the rows ahead
+                            # of the operand follow them
+                            # (``_emit_tcgen05_device_segments_setup``): its
+                            # map holds the first ``start + rows`` of them.
+                            # ``start`` is the source's first row of the
+                            # group, from the prologue's table.
+                            source_start = df.new_var(
+                                "tcgen05_grouped_tensormap_source_start"
+                            )
+                            emitted.per_tile_stmt(
+                                (
+                                    f"{source_start} = cutlass.Int64(("
+                                    f"{grouped_plan.source_starts}.iterator + "
+                                    f"{grouped_tensormap_update_idx} * cutlass.Int32("
+                                    f"{grouped_plan.source_starts}.layout.stride[0])"
+                                    ").load())"
+                                ),
+                                tma_load=plan.tcgen05_use_role_local_tma_producer,
+                            )
+                            turn = (
+                                f"{source_start} + "
+                                f"cutlass.Int64({grouped_plan.problem_m})"
+                            )
+                            inside_rows = (
+                                f"cutlass.Int32({turn}) if "
+                                f"{source_start} < cutlass.Int64(0) and "
+                                f"{turn} > cutlass.Int64(0) else {inside_rows}"
+                            )
+                        emitted.per_tile_stmt(
+                            f"{grouped_tensormap_map_rows} = {inside_rows}",
+                            tma_load=plan.tcgen05_use_role_local_tma_producer,
+                        )
+                    row_shift = row_shift_expr(
+                        grouped_row_window_rows,
+                        map_rows,
+                        plan.tcgen05_grouped_global_m_start,
+                    )
+                    emitted.per_tile_stmt(
+                        f"{grouped_tensormap_row_shift} = {row_shift}",
+                        tma_load=plan.tcgen05_use_role_local_tma_producer,
+                    )
                 emitted.per_tile_stmt(
                     (
                         f"{grouped_tensormap_group_changed} = "
@@ -17752,7 +27744,11 @@ def _emit_mma_pipeline(
                     df, plan.m_offset_var, plan.tcgen05_mma_bm
                 )
                 a_tile_coord = f"({a_tile_index_expr}, None)"
-                b_index = floordiv_nonneg_expr(df, plan.n_offset_var, plan.bn)
+                # (N-paired tiles index B by subtile width: the paired
+                # subtile's B box is the next one, below)
+                b_index = floordiv_nonneg_expr(
+                    df, plan.n_offset_var, plan.bn // plan.tcgen05_n_subtile_count
+                )
                 if plan.rhs_rank3_tma_group_expr is not None:
                     b_tile_coord = f"({b_index}, None, {plan.rhs_rank3_tma_group_expr})"
                 else:
@@ -17792,7 +27788,11 @@ def _emit_mma_pipeline(
                     )
                 )
             gmem_a_tma_tiler = f"({plan.tcgen05_mma_bm}, {plan.bk})"
-            gmem_b_tma_tiler = f"({plan.tcgen05_mma_bn}, {plan.bk})"
+            gmem_b_tma_tiler = (
+                f"({plan.tcgen05_source_bn}, {plan.bk})"
+                if plan.tcgen05_dual_b
+                else f"({plan.tcgen05_mma_bn}, {plan.bk})"
+            )
             if plan.tcgen05_grouped_fixed_tensormaps and not plan.tcgen05_b_k_major:
                 gmem_a_tma_tiler = f"({plan.tcgen05_mma_bm}, {plan.bk}, 1)"
             if plan.tcgen05_grouped_full_allocation_b_rank3:
@@ -17807,6 +27807,11 @@ def _emit_mma_pipeline(
                 gmem_b_tma_tiler = f"({plan.bn}, {plan.bk}, 1)"
                 b_tile_index_expr = None
                 b_tile_coord = f"({floordiv_nonneg_expr(df, plan.n_offset_var, plan.bn)}, None, {plan.leading_global})"
+            # A windowed row map starts ``row_shift`` rows ahead of its group
+            # (see ``grouped_row_maps_windowed``).
+            grouped_row_shift_origin = (
+                f"({grouped_tensormap_row_shift}, 0{dynamic_ab_tile_trailing_coord})"
+            )
             gmem_a_tma_tensor = tma_tensor_a
             if (
                 plan.tcgen05_grouped_full_allocation_a
@@ -17814,13 +27819,23 @@ def _emit_mma_pipeline(
             ):
                 assert plan.tcgen05_grouped_global_m_start is not None
                 gmem_a_tma_tensor = f"cute.domain_offset(({plan.tcgen05_grouped_global_m_start}, cutlass.Int32(0)), {tma_tensor_a})"
+            elif grouped_row_maps_windowed and not plan.tcgen05_nm_orientation:
+                gmem_a_tma_tensor = (
+                    f"cute.domain_offset({grouped_row_shift_origin}, {tma_tensor_a})"
+                )
             gmem_b_tma_tensor = tma_tensor_b
+            tma_tensor_b_row_shift = ""
             if plan.tcgen05_grouped_full_allocation_b and plan.tcgen05_nm_orientation:
                 assert plan.tcgen05_grouped_global_m_start is not None
                 gmem_b_tma_tensor = (
                     f"cute.domain_offset(({plan.tcgen05_grouped_global_m_start}, "
                     f"cutlass.Int32(0)), {tma_tensor_b})"
                 )
+            elif grouped_row_maps_windowed and plan.tcgen05_nm_orientation:
+                gmem_b_tma_tensor = (
+                    f"cute.domain_offset({grouped_row_shift_origin}, {tma_tensor_b})"
+                )
+                tma_tensor_b_row_shift = f" + {grouped_tensormap_row_shift}"
             if plan.tcgen05_runtime_n_specialization and plan.tcgen05_is_two_cta:
                 assert plan.tcgen05_grouped_valid_m is not None
                 assert tma_runtime_mma_n is not None
@@ -17844,7 +27859,8 @@ def _emit_mma_pipeline(
                 )
                 emitted.per_tile_stmt(
                     f"{tma_tensor_b_tail} = cute.domain_offset("
-                    f"({tma_b_peer_delta}, 0), {tma_tensor_b})",
+                    f"({tma_b_peer_delta}{tma_tensor_b_row_shift}, 0), "
+                    f"{tma_tensor_b})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
                 emitted.per_tile_stmt(
@@ -17857,7 +27873,8 @@ def _emit_mma_pipeline(
                     f"({tma_runtime_mma_n} // cutlass.Int32(2) - "
                     f"cutlass.Int32({plan.tcgen05_mma_bn // 2}))\n"
                     f"    {tma_tensor_b_tail} = cute.domain_offset("
-                    f"({tma_b_peer_delta}, 0), {tma_tensor_b})",
+                    f"({tma_b_peer_delta}{tma_tensor_b_row_shift}, 0), "
+                    f"{tma_tensor_b})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
                 gmem_b_tma_tensor = tma_tensor_b_tail
@@ -17876,9 +27893,13 @@ def _emit_mma_pipeline(
             tcgen05_hoist_tma_partitions = (
                 plan.tcgen05_use_role_local_tma_producer
                 and plan.tcgen05_pid_is_persistent
-                and tcgen05_effective_scheduler_warps == 0
+                and (
+                    tcgen05_effective_scheduler_warps == 0
+                    or tcgen05_use_direct_clc_multicast
+                )
                 and not plan.tcgen05_grouped_static_persistent
                 and plan.tcgen05_m_subtile_count == 1
+                and plan.tcgen05_n_subtile_count in (1, 2)
                 and not plan.tcgen05_cp_async_a
                 and gmem_a_tma_tensor == tma_tensor_a
                 and gmem_b_tma_tensor == tma_tensor_b
@@ -17887,6 +27908,12 @@ def _emit_mma_pipeline(
                 and a_tile_index_expr is not None
                 and b_tile_index_expr is not None
             )
+            if plan.tcgen05_member_count > 1 and not tcgen05_hoist_tma_partitions:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a members loop's stacked B loads run on the persistent "
+                    "role-local TMA producer only",
+                )
             if not tcgen05_hoist_tma_partitions and not plan.tcgen05_cp_async_a:
                 emitted.per_tile_stmt(
                     f"{gmem_a_tma} = cute.local_tile("
@@ -17905,31 +27932,108 @@ def _emit_mma_pipeline(
                     f"{a2_tile_coord})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
-            if not tcgen05_hoist_tma_partitions:
-                emitted.per_tile_stmt(
-                    f"{gmem_b_tma} = cute.local_tile("
-                    f"{gmem_b_tma_tensor}, {gmem_b_tma_tiler}, "
-                    f"{b_tile_coord})",
-                    tma_load=plan.tcgen05_use_role_local_tma_producer,
+            tma_b_part_thr = tma_thr_mma
+            if dual_b_two_cta:
+                # 2-CTA dual-B: CTA 0 loads B0 and CTA 1 loads B1 (each half
+                # of the pair fills its own full per-CTA smem_b). 1-CTA dual-B
+                # reuses ``tcgen05_members`` SMEM setup above.
+                tma_b_sub_mma = df.new_var("tcgen05_dual_b_sub_mma")
+                tma_b_part_thr = df.new_var("tcgen05_dual_b_sub_thr")
+                a_maj = (
+                    "cute.nvgpu.OperandMajorMode.K"
+                    if plan.tcgen05_mma_a_k_major
+                    else "cute.nvgpu.OperandMajorMode.MN"
                 )
+                b_maj = (
+                    "cute.nvgpu.OperandMajorMode.K"
+                    if plan.tcgen05_mma_b_k_major
+                    else "cute.nvgpu.OperandMajorMode.MN"
+                )
+                assert dual_b_cta_v
+                prefix.extend(
+                    statement_from_string(line)
+                    for line in (
+                        (
+                            f"{tma_b_sub_mma} = cutlass.utils.blackwell_helpers.make_trivial_tiled_mma("
+                            f"{plan.input_dtype_str}, {plan.input_dtype_str}, {a_maj}, {b_maj}, "
+                            f"{plan.acc_dtype_str}, cute.nvgpu.tcgen05.CtaGroup.ONE, "
+                            f"({plan.tcgen05_mma_bm // 2}, {plan.tcgen05_source_bn}), "
+                            "cute.nvgpu.tcgen05.OperandSource.SMEM)"
+                        ),
+                        f"{tma_b_part_thr} = {tma_b_sub_mma}.get_slice(0)",
+                        (
+                            f"{dual_b_cta_v} = cute.arch.make_warp_uniform("
+                            "cute.arch.block_idx_in_cluster()) % cutlass.Int32(2)"
+                        ),
+                    )
+                )
+            if not tcgen05_hoist_tma_partitions:
+                if tcgen05_members is not None and not plan.tcgen05_member_varies_a:
+                    for g in range(len(tcgen05_members.tma_atoms)):
+                        m_tile = f"{tcgen05_members.tma_tensors[g]}_tile"
+                        m_part = f"{tcgen05_members.tma_tensors[g]}_tile_part"
+                        emitted.per_tile_stmt(
+                            f"{m_tile} = cute.local_tile("
+                            f"{tcgen05_members.tma_tensors[g]}, {gmem_b_tma_tiler}, "
+                            f"{b_tile_coord})",
+                            tma_load=plan.tcgen05_use_role_local_tma_producer,
+                        )
+                        emitted.per_tile_stmt(
+                            f"{m_part} = {tcgen05_members.thr_mma}.partition_B({m_tile})",
+                            tma_load=plan.tcgen05_use_role_local_tma_producer,
+                        )
+                else:
+                    emitted.per_tile_stmt(
+                        f"{gmem_b_tma} = cute.local_tile("
+                        f"{gmem_b_tma_tensor}, {gmem_b_tma_tiler}, "
+                        f"{b_tile_coord})",
+                        tma_load=plan.tcgen05_use_role_local_tma_producer,
+                    )
+                    if dual_b_two_cta:
+                        emitted.per_tile_stmt(
+                            f"{gmem_b2_tma} = cute.local_tile("
+                            f"{tma_tensor_b2}, {gmem_b_tma_tiler}, "
+                            f"{b_tile_coord})",
+                            tma_load=plan.tcgen05_use_role_local_tma_producer,
+                        )
                 if not plan.tcgen05_cp_async_a:
                     emitted.per_tile_stmt(
                         f"{gmem_a_tma_part} = {tma_thr_mma}.partition_A({gmem_a_tma})",
                         tma_load=plan.tcgen05_use_role_local_tma_producer,
                     )
+            if plan.tcgen05_n_subtile_count > 1 and not tcgen05_hoist_tma_partitions:
+                assert b_tile_index_expr is not None
+                emitted.per_tile_stmt(
+                    f"{gmem_b2_tma} = cute.local_tile("
+                    f"{gmem_b_tma_tensor}, {gmem_b_tma_tiler}, "
+                    f"({b_tile_index_expr} + cutlass.Int32(1), None))",
+                    tma_load=plan.tcgen05_use_role_local_tma_producer,
+                )
             if plan.tcgen05_m_subtile_count > 1 and not plan.tcgen05_cp_async_a:
                 emitted.per_tile_stmt(
                     f"{gmem_a2_tma_part} = {tma_thr_mma}.partition_A({gmem_a2_tma})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
-            if not tcgen05_hoist_tma_partitions:
+            if not tcgen05_hoist_tma_partitions and not (
+                tcgen05_members is not None and not plan.tcgen05_member_varies_a
+            ):
                 emitted.per_tile_stmt(
-                    f"{gmem_b_tma_part} = {tma_thr_mma}.partition_B({gmem_b_tma})",
+                    f"{gmem_b_tma_part} = {tma_b_part_thr}.partition_B({gmem_b_tma})",
+                    tma_load=plan.tcgen05_use_role_local_tma_producer,
+                )
+                if dual_b_two_cta:
+                    emitted.per_tile_stmt(
+                        f"{gmem_b2_tma_part} = {tma_b_part_thr}.partition_B({gmem_b2_tma})",
+                        tma_load=plan.tcgen05_use_role_local_tma_producer,
+                    )
+            if plan.tcgen05_n_subtile_count > 1 and not tcgen05_hoist_tma_partitions:
+                emitted.per_tile_stmt(
+                    f"{gmem_b2_tma_part} = {tma_thr_mma}.partition_B({gmem_b2_tma})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
             tcgen05_use_tma_b_mcast_mask = (
                 plan.tcgen05_cluster_m > 1 or plan.tcgen05_is_two_cta
-            )
+            ) and not dual_b_two_cta
             # A K-split cluster's pairs load different K halves of the same
             # A rows, so A is partitioned, masked and multicast like B
             # (along the cluster's M mode: within the pair) instead of
@@ -17968,6 +28072,41 @@ def _emit_mma_pipeline(
             else:
                 prefix.append(
                     statement_from_string(f"{tma_cta_layout} = cute.make_layout(1)")
+                )
+            if plan.tcgen05_cluster_split_k_one_cta:
+                # The one-CTA K-split cluster's CTA ``s`` (its rank in the
+                # ``(1, S, 1)`` cluster, fixed for the CTA: the grid runs one
+                # cluster per tile) runs K tiles ``[s * K / S, (s + 1) * K /
+                # S)``; every role reads them.  K = 32768 on 64-wide k-blocks
+                # in 8 splits:
+                #
+                #     tcgen05_split_k_idx = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+                #     tcgen05_split_k_tile_begin = tcgen05_split_k_idx * cutlass.Int32(64)
+                #     tcgen05_split_k_begin = tcgen05_split_k_tile_begin * cutlass.Int32(64)
+                #     tcgen05_split_k_end = tcgen05_split_k_begin + cutlass.Int32(4096)
+                tcgen05_cluster_split_k_tiles = (
+                    tcgen05_split_k_tiles_total // plan.tcgen05_cluster_split_k
+                )
+                prefix.extend(
+                    statement_from_string(line)
+                    for line in (
+                        (
+                            f"{tcgen05_split_k_idx} = cute.arch.make_warp_uniform("
+                            "cute.arch.block_idx_in_cluster())"
+                        ),
+                        (
+                            f"{tcgen05_split_k_tile_begin} = {tcgen05_split_k_idx} * "
+                            f"cutlass.Int32({tcgen05_cluster_split_k_tiles})"
+                        ),
+                        (
+                            f"{tcgen05_split_k_begin} = {tcgen05_split_k_tile_begin} * "
+                            f"cutlass.Int32({plan.bk})"
+                        ),
+                        (
+                            f"{tcgen05_split_k_end} = {tcgen05_split_k_begin} + "
+                            f"cutlass.Int32({tcgen05_cluster_split_k_tiles * plan.bk})"
+                        ),
+                    )
                 )
             if plan.tcgen05_cluster_m > 1 or plan.tcgen05_is_two_cta:
                 prefix.append(
@@ -18050,12 +28189,18 @@ def _emit_mma_pipeline(
             # tma_partition consumes the per-tile gA_part / gB_part, so the
             # resulting (tma_sA, tma_gA) / (tma_sB, tma_gB) are also per-tile.
             tma_a_cta_coord_expr = tma_a_cta_coord if plan.tcgen05_is_two_cta else "0"
-            tma_b_cta_coord_expr = tma_b_cta_coord if plan.tcgen05_is_two_cta else "0"
+            tma_b_cta_coord_expr = (
+                "0"
+                if plan.tcgen05_dual_b
+                else (tma_b_cta_coord if plan.tcgen05_is_two_cta else "0")
+            )
             tma_a_cta_layout_expr = (
                 tma_a_cta_layout if plan.tcgen05_is_two_cta else tma_cta_layout
             )
             tma_b_cta_layout_expr = (
-                tma_b_cta_layout if plan.tcgen05_is_two_cta else tma_cta_layout
+                "cute.make_layout(1)"
+                if plan.tcgen05_dual_b
+                else (tma_b_cta_layout if plan.tcgen05_is_two_cta else tma_cta_layout)
             )
             if tcgen05_hoist_tma_partitions:
                 assert a_tile_index_expr is not None
@@ -18066,39 +28211,127 @@ def _emit_mma_pipeline(
                 tma_gB_tiles_part = df.new_var("tma_gB_tiles_part")
                 tma_gA_all = df.new_var("tma_gA_all")
                 tma_gB_all = df.new_var("tma_gB_all")
+                tma_gB2_all = df.new_var("tcgen05_nsub_tma_gB_all")
+                # members over their own A operands (``tcgen05_member_varies_a``)
+                # partition each member's A; the others (and 1-CTA dual-B) each
+                # member's B.
+                member_a_names = (
+                    tcgen05_members if plan.tcgen05_member_varies_a else None
+                )
+                member_b_names = (
+                    None if plan.tcgen05_member_varies_a else tcgen05_members
+                )
+                dual_b_hoist_lines: tuple[str, ...] = ()
+                if dual_b_two_cta:
+                    tma_gB2_tiles = df.new_var("tma_gB2_tiles")
+                    tma_gB2_tiles_part = df.new_var("tma_gB2_tiles_part")
+                    tma_gB2_all = df.new_var("tma_gB2_all")
+                    dual_b_hoist_lines = (
+                        f"{tma_gB2_tiles} = cute.local_tile({tma_tensor_b2}, {gmem_b_tma_tiler}, (None, None))",
+                        f"{tma_gB2_tiles_part} = {tma_b_part_thr}.partition_B({tma_gB2_tiles})",
+                        (
+                            f"{tma_sB2}, {tma_gB2_all} = cute.nvgpu.cpasync.tma_partition("
+                            f"{tma_atom_b2}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                            f"cute.group_modes({smem_b}, 0, cute.rank({smem_b}) - 1), "
+                            f"cute.group_modes({tma_gB2_tiles_part}, 0, cute.rank({tma_gB2_tiles_part}) - 2))"
+                        ),
+                    )
                 tma_partition_prelude = [
                     statement_from_string(line)
                     for line in (
-                        f"{tma_gA_tiles} = cute.local_tile({tma_tensor_a}, {gmem_a_tma_tiler}, (None, None))",
-                        f"{tma_gA_tiles_part} = {tma_thr_mma}.partition_A({tma_gA_tiles})",
-                        (
-                            f"{tma_sA}, {tma_gA_all} = cute.nvgpu.cpasync.tma_partition("
-                            f"{tma_atom_a}, {tma_a_cta_coord_expr}, {tma_a_cta_layout_expr}, "
-                            f"cute.group_modes({smem_a}, 0, cute.rank({smem_a}) - 1), "
-                            f"cute.group_modes({tma_gA_tiles_part}, 0, cute.rank({tma_gA_tiles_part}) - 2))"
+                        *(
+                            (
+                                f"{tma_gA_tiles} = cute.local_tile({tma_tensor_a}, {gmem_a_tma_tiler}, (None, None))",
+                                f"{tma_gA_tiles_part} = {tma_thr_mma}.partition_A({tma_gA_tiles})",
+                                (
+                                    f"{tma_sA}, {tma_gA_all} = cute.nvgpu.cpasync.tma_partition("
+                                    f"{tma_atom_a}, {tma_a_cta_coord_expr}, {tma_a_cta_layout_expr}, "
+                                    f"cute.group_modes({smem_a}, 0, cute.rank({smem_a}) - 1), "
+                                    f"cute.group_modes({tma_gA_tiles_part}, 0, cute.rank({tma_gA_tiles_part}) - 2))"
+                                ),
+                            )
+                            if member_a_names is None
+                            else _tcgen05_member_partition_lines(
+                                plan,
+                                member_a_names,
+                                cta_coord=tma_a_cta_coord_expr,
+                                cta_layout=tma_a_cta_layout_expr,
+                            )
                         ),
-                        f"{tma_gB_tiles} = cute.local_tile({tma_tensor_b}, {gmem_b_tma_tiler}, (None, None))",
-                        f"{tma_gB_tiles_part} = {tma_thr_mma}.partition_B({tma_gB_tiles})",
-                        (
-                            f"{tma_sB}, {tma_gB_all} = cute.nvgpu.cpasync.tma_partition("
-                            f"{tma_atom_b}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
-                            f"cute.group_modes({smem_b}, 0, cute.rank({smem_b}) - 1), "
-                            f"cute.group_modes({tma_gB_tiles_part}, 0, cute.rank({tma_gB_tiles_part}) - 2))"
+                        *(
+                            (
+                                f"{tma_gB_tiles} = cute.local_tile({tma_tensor_b}, {gmem_b_tma_tiler}, (None, None))",
+                                f"{tma_gB_tiles_part} = {tma_b_part_thr}.partition_B({tma_gB_tiles})",
+                                (
+                                    f"{tma_sB}, {tma_gB_all} = cute.nvgpu.cpasync.tma_partition("
+                                    f"{tma_atom_b}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                                    f"cute.group_modes({smem_b}, 0, cute.rank({smem_b}) - 1), "
+                                    f"cute.group_modes({tma_gB_tiles_part}, 0, cute.rank({tma_gB_tiles_part}) - 2))"
+                                ),
+                                *(
+                                    (
+                                        (
+                                            f"{tma_sB2}, {tma_gB2_all} = cute.nvgpu.cpasync.tma_partition("
+                                            f"{tma_atom_b}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                                            f"cute.group_modes({smem_b2}, 0, cute.rank({smem_b2}) - 1), "
+                                            f"cute.group_modes({tma_gB_tiles_part}, 0, cute.rank({tma_gB_tiles_part}) - 2))"
+                                        ),
+                                    )
+                                    if plan.tcgen05_n_subtile_count > 1
+                                    else ()
+                                ),
+                            )
+                            if member_b_names is None
+                            else _tcgen05_member_partition_lines(
+                                plan,
+                                member_b_names,
+                                cta_coord=tma_b_cta_coord_expr,
+                                cta_layout=tma_b_cta_layout_expr,
+                            )
                         ),
+                        *dual_b_hoist_lines,
                     )
                 ]
                 prefix.extend(tma_partition_prelude)
                 df.cute_state.register_tcgen05_tma_role_prelude_stmts(
                     tma_partition_prelude
                 )
-                emitted.per_tile_stmt(
-                    f"{tma_gA} = {tma_gA_all}[(None, {a_tile_index_expr}, None)]",
-                    tma_load=True,
-                )
-                emitted.per_tile_stmt(
-                    f"{tma_gB} = {tma_gB_all}[(None, {b_tile_index_expr}, None)]",
-                    tma_load=True,
-                )
+                if member_a_names is None:
+                    emitted.per_tile_stmt(
+                        f"{tma_gA} = {tma_gA_all}[(None, {a_tile_index_expr}, None)]",
+                        tma_load=True,
+                    )
+                else:
+                    for member_g, member_g_all in zip(
+                        member_a_names.tma_g, member_a_names.tma_g_all, strict=True
+                    ):
+                        emitted.per_tile_stmt(
+                            f"{member_g} = {member_g_all}[(None, {a_tile_index_expr}, None)]",
+                            tma_load=True,
+                        )
+                if member_b_names is None:
+                    emitted.per_tile_stmt(
+                        f"{tma_gB} = {tma_gB_all}[(None, {b_tile_index_expr}, None)]",
+                        tma_load=True,
+                    )
+                    if plan.tcgen05_n_subtile_count > 1:
+                        emitted.per_tile_stmt(
+                            f"{tma_gB2} = {tma_gB2_all}[(None, {b_tile_index_expr} + cutlass.Int32(1), None)]",
+                            tma_load=True,
+                        )
+                    if dual_b_two_cta:
+                        emitted.per_tile_stmt(
+                            f"{tma_gB2} = {tma_gB2_all}[(None, {b_tile_index_expr}, None)]",
+                            tma_load=True,
+                        )
+                else:
+                    for member_g, member_g_all in zip(
+                        member_b_names.tma_g, member_b_names.tma_g_all, strict=True
+                    ):
+                        emitted.per_tile_stmt(
+                            f"{member_g} = {member_g_all}[(None, {b_tile_index_expr}, None)]",
+                            tma_load=True,
+                        )
             elif not plan.tcgen05_cp_async_a:
                 emitted.per_tile_stmt(
                     f"{tma_sA}, {tma_gA} = cute.nvgpu.cpasync.tma_partition("
@@ -18118,12 +28351,42 @@ def _emit_mma_pipeline(
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
             if not tcgen05_hoist_tma_partitions:
+                if tcgen05_members is not None and not plan.tcgen05_member_varies_a:
+                    for g in range(len(tcgen05_members.tma_atoms)):
+                        m_part = f"{tcgen05_members.tma_tensors[g]}_tile_part"
+                        m_view = tcgen05_members.smem_views[g]
+                        emitted.per_tile_stmt(
+                            f"{tcgen05_members.tma_s[g]}, {tcgen05_members.tma_g[g]} = cute.nvgpu.cpasync.tma_partition("
+                            f"{tcgen05_members.tma_atoms[g]}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                            f"cute.group_modes({m_view}, 0, cute.rank({m_view}) - 1), "
+                            f"cute.group_modes({m_part}, 0, cute.rank({m_part}) - 1))",
+                            tma_load=plan.tcgen05_use_role_local_tma_producer,
+                        )
+                else:
+                    emitted.per_tile_stmt(
+                        f"{tma_sB}, {tma_gB} = cute.nvgpu.cpasync.tma_partition("
+                        f"{tma_atom_b}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                        f"cute.group_modes({smem_b}, 0, cute.rank({smem_b}) - 1), "
+                        f"cute.group_modes({gmem_b_tma_part}, 0, "
+                        f"cute.rank({gmem_b_tma_part}) - 1))",
+                        tma_load=plan.tcgen05_use_role_local_tma_producer,
+                    )
+                    if dual_b_two_cta:
+                        emitted.per_tile_stmt(
+                            f"{tma_sB2}, {tma_gB2} = cute.nvgpu.cpasync.tma_partition("
+                            f"{tma_atom_b2}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
+                            f"cute.group_modes({smem_b}, 0, cute.rank({smem_b}) - 1), "
+                            f"cute.group_modes({gmem_b2_tma_part}, 0, "
+                            f"cute.rank({gmem_b2_tma_part}) - 1))",
+                            tma_load=plan.tcgen05_use_role_local_tma_producer,
+                        )
+            if plan.tcgen05_n_subtile_count > 1 and not tcgen05_hoist_tma_partitions:
                 emitted.per_tile_stmt(
-                    f"{tma_sB}, {tma_gB} = cute.nvgpu.cpasync.tma_partition("
+                    f"{tma_sB2}, {tma_gB2} = cute.nvgpu.cpasync.tma_partition("
                     f"{tma_atom_b}, {tma_b_cta_coord_expr}, {tma_b_cta_layout_expr}, "
-                    f"cute.group_modes({smem_b}, 0, cute.rank({smem_b}) - 1), "
-                    f"cute.group_modes({gmem_b_tma_part}, 0, "
-                    f"cute.rank({gmem_b_tma_part}) - 1))",
+                    f"cute.group_modes({smem_b2}, 0, cute.rank({smem_b2}) - 1), "
+                    f"cute.group_modes({gmem_b2_tma_part}, 0, "
+                    f"cute.rank({gmem_b2_tma_part}) - 1))",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
             prefix.append(
@@ -18154,7 +28417,7 @@ def _emit_mma_pipeline(
                 statement_from_string(
                     f"{tma_pipeline_tx_count} = "
                     f"({'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_a_layout + ')' + (' * ' + str(plan.tcgen05_m_subtile_count) if plan.tcgen05_m_subtile_count > 1 else '') if plan.tcgen05_use_tma_a and not plan.tcgen05_cp_async_a else '0'} + "
-                    f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' if plan.tcgen05_use_tma_b else '0'})"
+                    f"{'cute.size_in_bytes(' + plan.input_dtype_str + ', ' + tma_smem_b_layout + ')' + (' * ' + str(plan.tcgen05_n_subtile_count) if plan.tcgen05_n_subtile_count > 1 else '') if plan.tcgen05_use_tma_b else '0'})"
                     + (
                         f" * cute.size({plan.tiled_mma}.thr_id.shape)"
                         if plan.tcgen05_is_two_cta
@@ -18169,7 +28432,9 @@ def _emit_mma_pipeline(
             # pair 0's MMA would also arrive on pair 1's empty barriers and
             # release stages pair 1 has not consumed.
             tcgen05_ab_mcast_mode_arg = (
-                ", mcast_mode_mn=(0, 1)" if plan.tcgen05_cluster_split_k > 1 else ""
+                ", mcast_mode_mn=(0, 1)"
+                if plan.tcgen05_cluster_split_k > 1 and plan.tcgen05_is_two_cta
+                else ""
             )
             if tcgen05_split_barrier_init:
                 prefix.append(
@@ -18313,7 +28578,27 @@ def _emit_mma_pipeline(
                         ),
                         tma_gA2=tma_gA2 if plan.tcgen05_m_subtile_count > 1 else "",
                         tma_sA2=tma_sA2 if plan.tcgen05_m_subtile_count > 1 else "",
+                        tma_gB2=(
+                            tma_gB2
+                            if (plan.tcgen05_n_subtile_count > 1 or dual_b_two_cta)
+                            else ""
+                        ),
+                        tma_sB2=(
+                            tma_sB2
+                            if (plan.tcgen05_n_subtile_count > 1 or dual_b_two_cta)
+                            else ""
+                        ),
                         cp_async_a=plan.tcgen05_cp_async_a,
+                        member_b=_tcgen05_member_copies(
+                            None if plan.tcgen05_member_varies_a else tcgen05_members
+                        ),
+                        member_a=_tcgen05_member_copies(
+                            tcgen05_members if plan.tcgen05_member_varies_a else None
+                        ),
+                        member_select=_tcgen05_member_select(df, plan),
+                        dual_b=dual_b_two_cta,
+                        tma_atom_b2=tma_atom_b2,
+                        dual_b_cta_v=dual_b_cta_v,
                     )
                     # The throttled CLC scheduler's per-tile credit leads the
                     # tile's loads so the next tile's query overlaps them.
@@ -18448,10 +28733,11 @@ def _emit_mma_pipeline(
                                 tcgen05_clc_throttle_credit,
                                 tma_load=plan.tcgen05_use_role_local_tma_producer,
                             )
-                        if tcgen05_cluster_split_k:
+                        if tcgen05_cluster_split_k or tcgen05_persistent_split_k:
                             # Both the TMA-load role's and the MMA role's K
                             # loops (clones of this header) walk the pair's
-                            # half:
+                            # half (the persistent split: the unit's split,
+                            # whose range every role assigns per unit):
                             #     for tile_offset_2 in range(tcgen05_split_k_begin, tcgen05_split_k_end, cutlass.Int32(_BLOCK_SIZE_2)):
                             k_loop_iter = plan.device_loop.for_node.iter
                             assert isinstance(k_loop_iter, ast.Call)
@@ -18686,6 +28972,7 @@ def _emit_mma_pipeline(
                             if (
                                 plan.tcgen05_pdl
                                 and not plan.tcgen05_use_role_local_tma_producer
+                                and not tcgen05_flat_pdl_wait_before_tmem
                             ):
                                 # ``cute_pdl`` on the flat one-CTA kernel: every
                                 # warp passes this point after the prologue and
@@ -18757,6 +29044,22 @@ def _emit_mma_pipeline(
                                                 names=df.new_var,
                                                 fn=df,
                                             )
+                                        )
+                                    if tcgen05_tma_l2_prefetch:
+                                        tcgen05_tma_l2_prefetch_stmt = (
+                                            _build_tma_l2_prefetch(
+                                                plan,
+                                                prefetch_args,
+                                                kblocks=tcgen05_tma_l2_prefetch,
+                                                names=df.new_var,
+                                                fn=df,
+                                            )
+                                        )
+                                        cute_codegen_state(cg).tma_l2_prefetches.append(
+                                            tcgen05_tma_l2_prefetch_stmt
+                                        )
+                                        initial_prefetch.append(
+                                            tcgen05_tma_l2_prefetch_stmt
                                         )
                                     initial_prefetch.append(
                                         "cute.arch.griddepcontrol_wait()"
@@ -19067,6 +29370,13 @@ def _emit_mma_pipeline(
                 )
             )
             tma_kloop_args = _PerKiterTmaArgs(
+                member_b=_tcgen05_member_copies(
+                    None if plan.tcgen05_member_varies_a else tcgen05_members
+                ),
+                member_a=_tcgen05_member_copies(
+                    tcgen05_members if plan.tcgen05_member_varies_a else None
+                ),
+                member_select=_tcgen05_member_select(df, plan),
                 cp_async_a=tcgen05_cpa_plan is not None,
                 cp_async_a_wait=(
                     tcgen05_cpa_plan.consumer_wait_line(tma_consumer_state)
@@ -19105,10 +29415,24 @@ def _emit_mma_pipeline(
                 exec_active=plan.tcgen05_plan.exec_active,
                 scalar_load_a=scalar_load_a,
                 scalar_load_b=scalar_load_b,
+                cluster_m=plan.tcgen05_cluster_m,
                 cluster_n=plan.tcgen05_cluster_n,
                 static_full_tiles=plan.tcgen05_static_full_tma_fast_path,
                 tma_gA2=tma_gA2 if plan.tcgen05_m_subtile_count > 1 else "",
                 tma_sA2=tma_sA2 if plan.tcgen05_m_subtile_count > 1 else "",
+                tma_gB2=(
+                    tma_gB2
+                    if (plan.tcgen05_n_subtile_count > 1 or dual_b_two_cta)
+                    else ""
+                ),
+                tma_sB2=(
+                    tma_sB2
+                    if (plan.tcgen05_n_subtile_count > 1 or dual_b_two_cta)
+                    else ""
+                ),
+                dual_b=dual_b_two_cta,
+                tma_atom_b2=tma_atom_b2,
+                dual_b_cta_v=dual_b_cta_v,
                 tma_desc_ptr_a=(
                     grouped_tensormap_a_desc_ptr
                     if plan.tcgen05_grouped_dynamic_ab_tensormaps
@@ -19290,8 +29614,8 @@ def _emit_mma_pipeline(
                     outer_owner_gated_exec = (
                         plan.tcgen05_static_full_tma_fast_path
                         and plan.tcgen05_is_two_cta
-                        and plan.tcgen05_cluster_m == 2
-                        and plan.tcgen05_cluster_n == 1
+                        and plan.tcgen05_cluster_m in (2, 4)
+                        and plan.tcgen05_cluster_n in (1, 2)
                     )
                     exec_loop_body: list[ast.stmt] = [
                         mma_stage_stmt,
@@ -19342,6 +29666,7 @@ def _emit_mma_pipeline(
                                 acc_dtype_str=plan.acc_dtype_str,
                                 gate_exec_warp=plan.tcgen05_static_full_tma_fast_path,
                                 is_two_cta=plan.tcgen05_is_two_cta,
+                                cluster_m=plan.tcgen05_cluster_m,
                                 cluster_n=plan.tcgen05_cluster_n,
                                 runtime_mma_n=plan.tcgen05_runtime_mma_n,
                                 runtime_instr_desc=plan.tcgen05_runtime_instr_desc,
@@ -19350,12 +29675,24 @@ def _emit_mma_pipeline(
                                     if plan.tcgen05_runtime_n_specialization
                                     else None
                                 ),
+                                paired_subtile=(
+                                    (
+                                        plan.tiled_mma2,
+                                        plan.acc_frag2,
+                                        tcgen05_frag_a,
+                                        tcgen05_nsub_frag_b2,
+                                    )
+                                    if plan.tcgen05_n_subtile_count > 1
+                                    else None
+                                ),
                             ),
                         ]
                     )
                     if plan.tcgen05_m_subtile_count > 1:
-                        # Paired subtile: same B stage, second A buffer,
-                        # second accumulator/tiled-mma.
+                        # Paired M subtile: same B stage, second A buffer,
+                        # second accumulator/tiled-mma. (N-paired subtiles
+                        # interleave inside the single K-block loop above to
+                        # alternate TMEM accumulators and reuse sA[k].)
                         exec_loop_body.append(
                             _build_tcgen05_mma_issue_stmt(
                                 exec_active=plan.tcgen05_plan.exec_active,
@@ -19368,6 +29705,7 @@ def _emit_mma_pipeline(
                                 acc_dtype_str=plan.acc_dtype_str,
                                 gate_exec_warp=plan.tcgen05_static_full_tma_fast_path,
                                 is_two_cta=plan.tcgen05_is_two_cta,
+                                cluster_m=plan.tcgen05_cluster_m,
                                 cluster_n=plan.tcgen05_cluster_n,
                                 runtime_mma_n=None,
                                 runtime_instr_desc=None,
@@ -19395,11 +29733,20 @@ def _emit_mma_pipeline(
                     )
                     exec_role_stmt: ast.stmt = exec_loop
                     if outer_owner_gated_exec:
-                        # Only the V-leader consumes AB stages and issues UMMA.
-                        # Keep the follower out of the cloned K loop entirely;
-                        # it still participates in the TMA-load role.
+                        # Only the V-leader consumes AB stages and issues UMMA
+                        # (rank 0 in a 2x1 pair, ranks 0 and 2 in a 2x2 cluster;
+                        # ``block_idx_in_cluster() % 2 == 0`` also selects rank 0
+                        # in a 2x1 fallback cluster). Keep the follower CTAs out
+                        # of the cloned K loop entirely; they still participate in
+                        # the TMA-load role.
                         exec_role_stmt = _wrap_stmt_in_if(
-                            exec_loop, _TCGEN05_CLUSTER_LEADER_PREDICATE
+                            exec_loop,
+                            _TCGEN05_V_LEADER_PREDICATE
+                            if (
+                                plan.tcgen05_cluster_n == 2
+                                or plan.tcgen05_cluster_m > 2
+                            )
+                            else _TCGEN05_CLUSTER_LEADER_PREDICATE,
                         )
                     exec_stmt: ast.stmt = exec_role_stmt
                     prefix.append(exec_stmt)
@@ -19540,6 +29887,7 @@ def _emit_mma_pipeline(
                     input_dtype_str=plan.input_dtype_str,
                     acc_dtype_str=plan.acc_dtype_str,
                     is_two_cta=plan.tcgen05_is_two_cta,
+                    cluster_m=plan.tcgen05_cluster_m,
                     cluster_n=plan.tcgen05_cluster_n,
                     runtime_mma_n=plan.tcgen05_runtime_mma_n,
                     runtime_instr_desc=plan.tcgen05_runtime_instr_desc,
@@ -19549,6 +29897,7 @@ def _emit_mma_pipeline(
                         else None
                     ),
                 )
+                assert plan.tcgen05_n_subtile_count == 1
                 if plan.tcgen05_m_subtile_count > 1:
                     # Only the cp.async kernel pairs subtiles in the shared K
                     # loop (the CtaGroup.TWO pair's MMA warp runs role-local),
@@ -19665,7 +30014,7 @@ def _emit_mma_pipeline(
                         )
                     )
                 )
-            if plan.tcgen05_m_subtile_count > 1:
+            if plan.tcgen05_subtile_count > 1:
                 suffix_stmt2 = statement_from_string(
                     _tcgen05_emit_optional_gate(
                         f"{plan.tcgen05_plan.acc_pipeline}.producer_commit("
@@ -19679,10 +30028,10 @@ def _emit_mma_pipeline(
                 if plan.tcgen05_use_role_local_mma_exec:
                     emitted.mma_exec_role.append(suffix_stmt2)
             advance_states = [plan.tcgen05_plan.acc_producer_state]
-            if plan.tcgen05_m_subtile_count > 1:
+            if plan.tcgen05_subtile_count > 1:
                 advance_states.append(plan.tcgen05_plan.acc_producer_state2)
             for advance_state in advance_states:
-                for _ in range(plan.tcgen05_m_subtile_count):
+                for _ in range(plan.tcgen05_subtile_count):
                     advance_stmt = statement_from_string(
                         emit_pipeline_advance(advance_state)
                     )
@@ -19699,9 +30048,20 @@ def _emit_mma_pipeline(
             suffix.append(sync_stmt)
             emitted.per_tile.append(sync_stmt)
             if tcgen05_split_k:
+                split_k_batch_count = (
+                    int(plan.rhs_operand.source_fake.shape[0])
+                    if (
+                        plan.tcgen05_dual_b
+                        and plan.analysis is not None
+                        and plan.analysis.has_leading_passthrough
+                    )
+                    else 1
+                )
                 tcgen05_split_k_output_tiles = (
-                    -(-plan.m_size // plan.tcgen05_mma_bm)
-                ) * (-(-plan.n_size // plan.tcgen05_mma_bn))
+                    split_k_batch_count
+                    * (-(-plan.m_size // plan.tcgen05_mma_bm))
+                    * (-(-plan.n_size // plan.tcgen05_source_bn))
+                )
                 exchange_src = render_split_k_exchange(
                     splits=tcgen05_split_k_value,
                     tiles=tcgen05_split_k_output_tiles,
@@ -19738,6 +30098,76 @@ def _emit_mma_pipeline(
                         # counter offsets; the launcher checks the grid.
                         "tiles": tcgen05_split_k_output_tiles,
                         "tile_elems": plan.tcgen05_mma_bm * plan.tcgen05_mma_bn,
+                    }
+                )
+                df.wrapper_only_params.append(tcgen05_split_k_workspace)
+                df.wrapper_only_param_annotations[tcgen05_split_k_workspace] = (
+                    "cutlass.Int64"
+                )
+            if tcgen05_persistent_split_k:
+                # The epilogue role runs the exchange ahead of the tile store
+                # (``CuteTcgen05StoreValue.split_k_exchange``).
+                tcgen05_psk_m_tiles = -(-plan.m_size // plan.tcgen05_mma_bm)
+                tcgen05_psk_tiles = tcgen05_psk_m_tiles * (
+                    -(-plan.n_size // plan.tcgen05_mma_bn)
+                )
+                tcgen05_psk_slots = 2 if plan.tcgen05_is_two_cta else 1
+                tcgen05_persistent_split_k_exchange = render_split_k_exchange_persistent(
+                    splits=tcgen05_split_k_value,
+                    tiles=tcgen05_psk_tiles,
+                    cta_slots=tcgen05_psk_slots,
+                    cta_rank=(
+                        "cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+                        if plan.tcgen05_is_two_cta
+                        else "cutlass.Int32(0)"
+                    ),
+                    mma_m=plan.tcgen05_mma_bm,
+                    bn=plan.tcgen05_mma_bn,
+                    epi_threads=32 * tcgen05_epi_warps_per_group_value,
+                    barrier_id=TCGEN05_SPLIT_K_BARRIER_ID,
+                    workspace=tcgen05_split_k_workspace,
+                    idx=tcgen05_split_k_idx,
+                    tile=tcgen05_split_k_tile,
+                    tile_expr=(
+                        f"{plan.m_offset_var} // cutlass.Int32({plan.tcgen05_mma_bm}) + "
+                        f"{plan.n_offset_var} // cutlass.Int32({plan.tcgen05_mma_bn}) "
+                        f"* cutlass.Int32({tcgen05_psk_m_tiles})"
+                    ),
+                    last=tcgen05_split_k_last,
+                    epi_tidx=epi_tidx,
+                    thr_mma=plan.thr_mma,
+                    epilogue_rest_mode=plan.tcgen05_plan.epilogue_rest_mode,
+                    acc_pipeline=plan.tcgen05_plan.acc_pipeline,
+                    acc_consumer_state=plan.tcgen05_plan.acc_consumer_state,
+                )
+                tcgen05_split_k_addend = render_split_k_store_addend(
+                    splits=tcgen05_split_k_value,
+                    cta_slots=tcgen05_psk_slots,
+                    cta_rank=(
+                        "cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+                        if plan.tcgen05_is_two_cta
+                        else "cutlass.Int32(0)"
+                    ),
+                    epi_threads=32 * tcgen05_epi_warps_per_group_value,
+                    epi_tidx=epi_tidx,
+                    workspace=tcgen05_split_k_workspace,
+                    idx=tcgen05_split_k_idx,
+                    tile=tcgen05_split_k_tile,
+                )
+                cute_codegen_state(cg).wrapper_plans.append(
+                    {
+                        "kind": "helion_tcgen05_split_k",
+                        "param": tcgen05_split_k_workspace,
+                        "splits": tcgen05_split_k_value,
+                        # Per (output tile, CTA slot): the exchange baked the
+                        # counter offset from this count.
+                        "tiles": tcgen05_psk_tiles * tcgen05_psk_slots,
+                        "tile_elems": plan.tcgen05_mma_bm
+                        // tcgen05_psk_slots
+                        * plan.tcgen05_mma_bn,
+                        # The persistent grid holds no CTA per unit; its
+                        # counters are reset by each tile's reducer.
+                        "persistent": True,
                     }
                 )
                 df.wrapper_only_params.append(tcgen05_split_k_workspace)
@@ -19869,9 +30299,12 @@ def _emit_mma_pipeline(
         # The partial-output store's staged rows load one tile ahead on the
         # plain static role-local walk (``scheduler_pids``'
         # ``_tcgen05_row_lookahead_stmts``), where the arena holds a second
-        # slot of each row; elsewhere each tile copies its rows itself.
-        tcgen05_partial_output_row_lookahead = (
+        # slot of each row; elsewhere each tile copies its rows itself, a
+        # merged launch (``tcgen05_merge_roots``) included: its next tile may
+        # be another root's, whose rows are other operands.
+        tcgen05_partial_output_row_lookahead_eligible = (
             tcgen05_partial_output_tma_store
+            and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
             and plan.tcgen05_use_role_local_epi
             and bool(tma_store_role_tile_counter)
             and plan.tcgen05_pid_is_persistent
@@ -19888,17 +30321,121 @@ def _emit_mma_pipeline(
                 TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
             )
             == TCGEN05_C_STORE_MODE_NORMAL
-            and smem.partial_output_row_stage_fits(
-                env.config_spec._cute_tcgen05_config,
-                df.config.config,
-                bm=plan.tcgen05_source_bm,
-                bn=plan.tcgen05_source_bn,
-                bk=plan.bk,
-                cluster_m=plan.tcgen05_cluster_m,
-                ab_stages=plan.tcgen05_ab_stage_count_value,
-                c_stages=plan.tcgen05_c_stage_count_value,
-                slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
+        )
+        tcgen05_partial_output_row_lookahead_promote_f32 = (
+            tcgen05_partial_output_row_lookahead_eligible
+            and (
+                smem.partial_output_row_stage_fits(
+                    env.config_spec._cute_tcgen05_config,
+                    df.config.config,
+                    bm=plan.tcgen05_source_bm,
+                    bn=plan.tcgen05_source_bn,
+                    bk=plan.bk,
+                    cluster_m=plan.tcgen05_cluster_m,
+                    ab_stages=plan.tcgen05_ab_stage_count_value,
+                    c_stages=plan.tcgen05_c_stage_count_value,
+                    slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
+                    promote_f32=True,
+                )
+                if plan.tcgen05_materialized_region is None
+                else smem.region_output_edge_store_fits(
+                    env.config_spec._cute_tcgen05_config,
+                    df.config.config,
+                    plan.tcgen05_materialized_region,
+                    bm=plan.tcgen05_source_bm,
+                    bn=plan.tcgen05_source_bn,
+                    bk=plan.bk,
+                    ab_stages=plan.tcgen05_ab_stage_count_value,
+                    c_stages=plan.tcgen05_c_stage_count_value,
+                    row_slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
+                )
             )
+        )
+        tcgen05_partial_output_row_lookahead = (
+            tcgen05_partial_output_row_lookahead_promote_f32
+            or (
+                tcgen05_partial_output_row_lookahead_eligible
+                and plan.tcgen05_materialized_region is None
+                and smem.partial_output_row_stage_fits(
+                    env.config_spec._cute_tcgen05_config,
+                    df.config.config,
+                    bm=plan.tcgen05_source_bm,
+                    bn=plan.tcgen05_source_bn,
+                    bk=plan.bk,
+                    cluster_m=plan.tcgen05_cluster_m,
+                    ab_stages=plan.tcgen05_ab_stage_count_value,
+                    c_stages=plan.tcgen05_c_stage_count_value,
+                    slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
+                    promote_f32=False,
+                )
+            )
+        )
+        # The epilogue-issued aux ring (``epi_tma``) streams one ring across
+        # the role's tiles on the static, scheduler-warp, and CLC persistent
+        # role-local walks (rank-2 and batched rank-3): the refills of a tile's
+        # last subtiles load the next tile's first ones, whose coordinates come
+        # from a second scheduler one step ahead on the static walk or from
+        # peeking the next scheduler-mailbox entry on the scheduler-warp and
+        # CLC walks (``scheduler_pids``' aux lookahead; ``epi_tma_refusal``
+        # currently reaches CLC only for batched 256x256 2x1 pairs), and that
+        # tile skips its own prefetch. Elsewhere (C-input or store warps,
+        # grouped or row-union walks, the partial-output store, last-tile
+        # staging, one-shot schedulers, several epilogue warp groups, or
+        # non-normal C stores) each tile fills the ring itself. Only over
+        # static full output tiles: a grid with partial tiles either takes the
+        # partial-output store (each tile fills its own ring there) or splits
+        # its store into a full-tile body, which reads the ring, and a
+        # predicated body for the partial tiles, which does not; a full tile's
+        # last refills would then load the first stages of a partial tile that
+        # never reads them, and the full tile after it would read those as its
+        # own.
+        tcgen05_epi_tma_cross_tile = (
+            plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            and plan.tcgen05_subtile_count == 1
+            and plan.tcgen05_static_output_tiles
+            and not tcgen05_partial_output_tma_store
+            and not tcgen05_last_tile_staging
+            and plan.tcgen05_use_role_local_epi
+            and plan.tcgen05_pid_is_persistent
+            and not tcgen05_matmul_plan.one_shot_role_scheduler
+            and tcgen05_matmul_plan.grouped is None
+            and tcgen05_matmul_plan.row_union is None
+            and tcgen05_matmul_plan.c_input_warp_count == 0
+            and tcgen05_matmul_plan.store_warp_count == 0
+            and tcgen05_epi_warp_groups_value == 1
+            and segment_store_node is None
+            and df.config.get(
+                TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
+            )
+            == TCGEN05_C_STORE_MODE_NORMAL
+        )
+        if plan.tcgen05_member_count > 1:
+            assert isinstance(mma, _CuteMmaNode)
+            df.cute_state.tcgen05.member_owner_results[mma.member_chains[0]] = (
+                result_var
+            )
+        tcgen05_col_major_hybrid_32_16 = (
+            plan.tcgen05_use_tma_store_epilogue
+            and plan.input_dtype in (torch.bfloat16, torch.float16)
+            and plan.output_column_major
+            and plan.tcgen05_is_two_cta
+            and plan.tcgen05_mma_bm == TCGEN05_TWO_CTA_BLOCK_M
+            and plan.tcgen05_mma_bn >= 80
+            and plan.tcgen05_mma_bn % 32 == 16
+            and plan.tcgen05_c_stage_count_value == 2
+            and tcgen05_epi_warp_groups_value == 1
+            and df.config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) == 1
+            and not tcgen05_explicit_epi_tile_configured
+            and not tcgen05_last_tile_staging
+            and plan.tcgen05_aligned_n_plan is not None
+            and plan.tcgen05_aligned_n_plan.col_major_hybrid_32_16
+            and not tcgen05_matmul_plan.aux_tensor_descriptors
+            and plan.row_union_plan is None
+            and plan.tcgen05_grouped_plan is None
+            and plan.tcgen05_member_count <= 1
+            and not tcgen05_tma_store_full_tiles_only
+            and bool(tma_store_role_tile_counter)
+            and mma_slice_linear is not None
         )
         df.cute_state.register_tcgen05_store_value(
             result_var,
@@ -19909,7 +30446,25 @@ def _emit_mma_pipeline(
                 bm=plan.tcgen05_mma_bm,
                 bn=plan.tcgen05_mma_bn,
                 bk=plan.bk,
-                thr_mma=plan.thr_mma,
+                tiled_mma=plan.tiled_mma,
+                member_count=plan.tcgen05_member_count,
+                member_bn=plan.tcgen05_source_bn,
+                member_halves=plan.tcgen05_is_two_cta and not plan.tcgen05_member_major,
+                transposed_output=plan.analysis is not None and plan.analysis.swapped,
+                col_major_hybrid_32_16=tcgen05_col_major_hybrid_32_16,
+                mma_slice_tidx=mma_slice_linear or "",
+                member_major=plan.tcgen05_member_major,
+                member_index_var=(
+                    _tcgen05_member_select(df, plan)
+                    if plan.tcgen05_member_major
+                    else None
+                ),
+                # a member store partitions its member's (bm, bn) tile
+                thr_mma=(
+                    tcgen05_members.thr_mma
+                    if tcgen05_members is not None
+                    else plan.thr_mma
+                ),
                 epi_warp_count=tcgen05_epi_warps_per_group_value,
                 epi_warp_groups=tcgen05_epi_warp_groups_value,
                 epi_group=epi_group,
@@ -19934,6 +30489,11 @@ def _emit_mma_pipeline(
                 tail_tma_store_tensor=tail_tma_store_tensor,
                 role_local_tile_counter=tma_store_role_tile_counter,
                 last_tile_smem=smem_a_ptr if tcgen05_last_tile_staging else "",
+                last_tile_smem_sub1=(
+                    smem_b_ptr
+                    if tcgen05_last_tile_staging and plan.tcgen05_n_subtile_count > 1
+                    else ""
+                ),
                 last_tile_next_work=tcgen05_last_tile_next_work,
                 split_k_cluster_idx=(
                     tcgen05_split_k_idx if tcgen05_cluster_split_k else ""
@@ -19941,11 +30501,17 @@ def _emit_mma_pipeline(
                 split_k_cluster_recv=tcgen05_split_k_recv,
                 split_k_cluster_recv_bar=tcgen05_split_k_recv_bar,
                 split_k_cluster_exchange_dtype=plan.tcgen05_split_k_exchange_dtype,
+                split_k_cluster_splits=plan.tcgen05_cluster_split_k,
+                split_k_cluster_one_cta=plan.tcgen05_cluster_split_k_one_cta,
                 use_role_local_epi=plan.tcgen05_use_role_local_epi,
                 use_tma_store_epilogue=plan.tcgen05_use_tma_store_epilogue,
                 tma_store_full_tiles_only=tcgen05_tma_store_full_tiles_only,
                 partial_output_tma_store=tcgen05_partial_output_tma_store,
                 partial_output_row_lookahead=tcgen05_partial_output_row_lookahead,
+                partial_output_row_lookahead_promote_f32=(
+                    tcgen05_partial_output_row_lookahead_promote_f32
+                ),
+                epi_tma_cross_tile=tcgen05_epi_tma_cross_tile,
                 # Mirror the value passed to `_make_tcgen05_layout_plan_setup`
                 # above; every store sizes its `compute_epilogue_tile_shape`
                 # by this dtype rather than its own, so the kernel and store
@@ -19964,9 +30530,28 @@ def _emit_mma_pipeline(
                 orientation=tcgen05_matmul_plan.orientation,
                 output_column_major=plan.output_column_major,
                 row_union=plan.row_union_plan,
-                split_k_last=tcgen05_split_k_last if tcgen05_split_k else "",
+                row_placement=(
+                    plan.rhs_rank3_worklist_store_info.row_placement
+                    if plan.rhs_rank3_worklist_store_info is not None
+                    else None
+                ),
+                split_k_last=tcgen05_split_k_last
+                if tcgen05_split_k or tcgen05_persistent_split_k
+                else "",
+                split_k_exchange=tcgen05_persistent_split_k_exchange,
+                split_k_addend=tcgen05_split_k_addend,
+                dual_b=plan.tcgen05_dual_b,
+                dual_b_source_bn=plan.tcgen05_source_bn if plan.tcgen05_dual_b else 0,
             ),
         )
+        if (
+            plan.tcgen05_dual_b
+            and fx_node is not None
+            and plan.tcgen05_dual_b_match is not None
+        ):
+            dot1 = plan.tcgen05_dual_b_match.secondary_dot
+            df.cute_state.tcgen05.dual_b_primary[dot1] = fx_node
+            df.cute_state.tcgen05.dual_b_matches[fx_node] = plan.tcgen05_dual_b_match
         if fx_node is not None:
             # Map the matmul fx_node -> result_var so the G3.1.1 fused
             # epilogue splice path can reuse the existing
@@ -19982,6 +30567,7 @@ def _emit_mma_pipeline(
         suffix.append(
             universal_mma.result_read_stmt(plan, result_var=result_var, smem_c=smem_c)
         )
+        df.cute_state.mma_result_vars.add(result_var)
 
     emitted.register(df.cute_state)
 
@@ -20089,12 +30675,12 @@ def _tcgen05_use_2cta_instrs(
     # FP8 E4M3 GEMMs the tcgen05 search covers.
     if cta_group == "two":
         return True
-    if cluster_m != 2:
+    if cluster_m not in (2, 4):
         return False
     if bm == TCGEN05_TWO_CTA_BLOCK_M:
         return True
     is_fp8 = input_dtype == torch.float8_e4m3fn or input_dtype == "cutlass.Float8E4M3FN"
-    return bm == 128 and is_fp8
+    return cluster_m == 2 and bm == 128 and is_fp8
 
 
 def _tcgen05_epi_warp_count(
@@ -20138,6 +30724,10 @@ def _mma_impl_matches_problem_shape(
     tcgen05_cluster_m: int = 1,
     tcgen05_large_bn_proof: bool = False,
 ) -> bool:
+    if input_dtype == torch.int8:
+        # Signed int8 runs on the warp m16n8k32 atom only (32 K per
+        # instruction); the universal atom's FMA takes float types only.
+        return mma_impl == "warp" and bk == 32 and bm >= 16 and bm % 16 == 0 and bn == 8
     if mma_impl == "universal":
         return True
     is_fp8 = input_dtype == torch.float8_e4m3fn
@@ -20157,14 +30747,23 @@ def _mma_impl_matches_problem_shape(
         or bn % n_multiple != 0
     ):
         return False
-    if bn > 256 and (
-        mma_impl != "tcgen05"
-        or not tcgen05_large_bn_proof
-        or not _tcgen05_large_bn_proof_shape(
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            tcgen05_cluster_m=tcgen05_cluster_m,
+    # (block_n=512 or N_PAIRED_ALIGNED_N_CHOICES on a pair: the work tile of
+    # two N-paired UMMA subtiles, ``tcgen05_n_subtile_count``)
+    n_paired = mma_impl == "tcgen05" and _tcgen05_n_paired_block(
+        input_dtype, bm=bm, bn=bn, tcgen05_cluster_m=tcgen05_cluster_m
+    )
+    if (
+        bn > 256
+        and not n_paired
+        and (
+            mma_impl != "tcgen05"
+            or not tcgen05_large_bn_proof
+            or not _tcgen05_large_bn_proof_shape(
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                tcgen05_cluster_m=tcgen05_cluster_m,
+            )
         )
     ):
         return False
@@ -20180,25 +30779,42 @@ def _mma_impl_matches_problem_shape(
         # but the tile's K can be any positive multiple of that (the inner
         # cute.gemm loop just runs more instructions per K iteration). Larger
         # tile_k roughly halves the per-K-iter overhead per doubling.
-        # Production remains capped at block_n=256 to keep AB SMEM staging
-        # budget sane; the explicit G4 proof key admits only the smallest
-        # 512-N candidate.
+        # Production single-subtile UMMAs stay at block_n <= 256 to keep AB
+        # SMEM staging budget sane; N-paired CTA pairs admit block_n=512 and
+        # N_PAIRED_ALIGNED_N_CHOICES (two subtiles sharing A), and the explicit
+        # G4 proof key admits the smallest one-CTA 512-N candidate.
         mma_k = 32 if is_fp8 else (8 if is_tf32 else 16)
         if bk < mma_k or bk > 256 or bk % mma_k != 0:
             return False
         if bm in (64, 128):
             return True
-        if bm == TCGEN05_TWO_CTA_BLOCK_M and tcgen05_cluster_m == 2:
+        if bm == TCGEN05_TWO_CTA_BLOCK_M and tcgen05_cluster_m in (2, 4):
             return True
         # block_m=512 lowers as two 256-row M-paired CtaGroup.TWO subtiles
         # (16-bit only); the codegen envelope gate rejects ineligible
         # families with a loud BackendUnsupported.
         return (
             bm == 2 * TCGEN05_TWO_CTA_BLOCK_M
-            and tcgen05_cluster_m == 2
+            and tcgen05_cluster_m in (2, 4)
             and input_dtype in (torch.float16, torch.bfloat16)
         )
     return False
+
+
+def _tcgen05_n_paired_block(
+    input_dtype: torch.dtype, *, bm: int, bn: int, tcgen05_cluster_m: int
+) -> bool:
+    """N-paired tile on a 256-row CTA pair: ``block_n=512`` or an aligned-N
+    N-paired width (``N_PAIRED_ALIGNED_N_CHOICES``, e.g. 352 = 2 x 176) lowers
+    as two CtaGroup.TWO UMMA subtiles per work tile sharing each A stage
+    (``tcgen05_n_subtile_count``); the codegen envelope gate rejects ineligible
+    families loudly."""
+    return (
+        bm == TCGEN05_TWO_CTA_BLOCK_M
+        and tcgen05_cluster_m == 2
+        and input_dtype in (torch.float16, torch.bfloat16)
+        and (bn == 2 * TCGEN05_TWO_CTA_BLOCK_N or bn in N_PAIRED_ALIGNED_N_CHOICES)
+    )
 
 
 def _is_zero_acc_expr(acc_expr: ast.AST) -> bool:
@@ -20377,6 +30993,15 @@ def _choose_mma_impl(
             #     tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (256, 224), ...)
             #     tcgen05_msub_tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (256, 224), ...)
             bm = 2 * bm
+        elif (
+            aligned_n is not None
+            and aligned_n.physical_tile[1] in N_PAIRED_ALIGNED_N_CHOICES
+            and (bm, 2 * bn, bk) == aligned_n.physical_tile
+        ):
+            # The N-paired tile's MMA runs its ``width // 2`` subtile (``bn``
+            # here, ``tcgen05_mma_bn`` in ``plan_tcgen05_pipeline``), while the
+            # plan's physical tile holds both subtiles (e.g. (256, 352, 64)).
+            bn = 2 * bn
     tcgen05_cluster_m = 1
     if config is not None:
         tcgen05_cluster_m = cluster_m_knob(config)
@@ -20494,11 +31119,14 @@ def _make_tiled_mma_setup(
     tcgen05_use_2cta_instrs: bool | None = None,
 ) -> list[ast.AST]:
     if mma_impl == "warp":
+        warp_op = (
+            "_cute_warp_mma_s8()"
+            if input_dtype_str == "cutlass.Int8"
+            else f"cute.nvgpu.warp.MmaF16BF16Op({input_dtype_str}, {acc_dtype_str}, (16, 8, 16))"
+        )
         tiled_mma_expr = (
             "cute.make_tiled_mma("
-            "cute.make_mma_atom("
-            f"cute.nvgpu.warp.MmaF16BF16Op({input_dtype_str}, {acc_dtype_str}, (16, 8, 16))"
-            f"), atom_layout_mnk=({bm // 16}, 1, 1))"
+            f"cute.make_mma_atom({warp_op}), atom_layout_mnk=({bm // 16}, 1, 1))"
         )
     elif mma_impl == "tcgen05":
         tiled_mma_expr = _tcgen05_tiled_mma_expr(
@@ -20600,6 +31228,88 @@ def _new_tcgen05_layout_plan(df: DeviceFunction) -> _Tcgen05LayoutPlan:
     )
 
 
+def _commit_worklist_program(
+    cg: GenerateAST,
+    plan: Tcgen05PipelinePlan,
+    fx_node: Node | None,
+    setup: Sequence[ast.AST],
+) -> None:
+    """Plan and commit the program of a grouped worklist's epilogue.
+
+    Called while the pipeline's prefix is built, ahead of the nodes after
+    the contraction: the committed plan defers the program's own nodes to
+    the store (``Backend.deferred_node_codegen``).  ``setup`` holds the
+    statements that bind the tiled MMA, the epilogue tile and the TMEM load
+    atom, which the planner runs on the CPU to ask the load what a lane
+    holds.
+    """
+    from .tcgen05.worklist_program import plan_worklist_program
+    from .tcgen05.worklist_program import query_lane_registers
+
+    store_info = plan.rhs_rank3_worklist_store_info
+    assert store_info is not None and store_info.program is not None
+    assert plan.tcgen05_plan is not None and fx_node is not None
+    df = cg.device_function
+    names = (
+        plan.tiled_mma,
+        plan.tcgen05_plan.c_layout,
+        plan.tcgen05_plan.epi_tile,
+        plan.tcgen05_plan.tmem_load_atom,
+    )
+    bound = tuple(
+        ast.unparse(statement)
+        for statement in setup
+        if isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+        and statement.targets[0].id in names
+    )
+    tile_shape = (plan.tcgen05_mma_bm, plan.tcgen05_mma_bn)
+    declines: list[Tcgen05EpilogueDecline] = []
+    committed = None
+    registers = None
+    if len(bound) == len(names):
+        try:
+            registers = query_lane_registers(
+                bound,
+                plan.tiled_mma,
+                plan.tcgen05_plan.epi_tile,
+                plan.tcgen05_plan.tmem_load_atom,
+                tile_shape,
+            )
+        except _UnsupportedFragment as error:
+            # A TMEM load whose lanes hold no one layout: no plan, for the
+            # reason the query gives.
+            declines.append(error.decline(fx_node))
+    if registers is not None:
+        committed = plan_worklist_program(
+            cg.codegen_graphs,
+            fx_node,
+            store_info.program.rows,
+            config=df.config,
+            transposed=plan.tcgen05_nm_orientation,
+            tile_shape=tile_shape,
+            registers=registers,
+            source_columns=plan.n_size,
+            declines=declines,
+        )
+    if committed is None:
+        raise exc.BackendUnsupported(
+            "cute",
+            "the program of this grouped worklist's epilogue has no register "
+            "plan for this configuration" + (f": {declines[0]}" if declines else ""),
+        )
+    first, *peers = committed
+    owned = frozenset(node for store in committed for node in store.owned_nodes)
+    if any("codegen" in node.meta for node in owned):
+        raise exc.BackendUnsupported(
+            "cute", "a program value was generated before its plan was committed"
+        )
+    df.cute_state.register_tcgen05_fragment_epilogue_plan(
+        replace(first, owned_nodes=owned, worklist_peers=tuple(peers))
+    )
+
+
 def _make_tcgen05_layout_plan_setup(
     plan: _Tcgen05LayoutPlan,
     tiled_mma: str,
@@ -20696,6 +31406,7 @@ def _new_tcgen05_sched_pipeline_plan(
     *,
     use_clc: bool = False,
     clc_throttle: bool = False,
+    clc_multicast: bool = False,
 ) -> _Tcgen05SchedPipelinePlan:
     """Allocate variable names for the scheduler-broadcast pipeline.
 
@@ -20719,10 +31430,11 @@ def _new_tcgen05_sched_pipeline_plan(
     clc_throttle_barrier = ""
     if use_clc:
         clc_response_smem_ptr = df.new_var("tcgen05_clc_response_smem_ptr")
-        clc_response_tensor = df.new_var("tcgen05_clc_response_tensor")
-        clc_mbar_smem_ptr = df.new_var("tcgen05_clc_mbar_smem_ptr")
-        clc_mbar_tensor = df.new_var("tcgen05_clc_mbar_tensor")
-        clc_mbar_phase = df.new_var("tcgen05_clc_mbar_phase")
+        if not clc_multicast:
+            clc_response_tensor = df.new_var("tcgen05_clc_response_tensor")
+            clc_mbar_smem_ptr = df.new_var("tcgen05_clc_mbar_smem_ptr")
+            clc_mbar_tensor = df.new_var("tcgen05_clc_mbar_tensor")
+            clc_mbar_phase = df.new_var("tcgen05_clc_mbar_phase")
         if clc_throttle:
             clc_throttle_barrier = df.new_var("tcgen05_clc_throttle_barrier")
     return _Tcgen05SchedPipelinePlan(
@@ -20738,7 +31450,72 @@ def _new_tcgen05_sched_pipeline_plan(
         clc_mbar_tensor=clc_mbar_tensor,
         clc_mbar_phase=clc_mbar_phase,
         clc_throttle_barrier=clc_throttle_barrier,
+        clc_multicast=clc_multicast,
     )
+
+
+def _emit_clc_throttle_barrier_stmts(plan: _Tcgen05SchedPipelinePlan) -> list[ast.AST]:
+    if not plan.clc_throttle_barrier:
+        return []
+    return [
+        statement_from_string(
+            f"{plan.clc_throttle_barrier} = cutlass.pipeline.NamedBarrier("
+            f"barrier_id={_TCGEN05_CLC_THROTTLE_BARRIER_ID}, "
+            f"num_threads={_TCGEN05_CLC_THROTTLE_BARRIER_THREADS})"
+        )
+    ]
+
+
+def _emit_clc_multicast_pipeline_setup(
+    plan: _Tcgen05SchedPipelinePlan,
+    *,
+    sched_stage_count: int,
+    consumer_arrive_count: int | str,
+    cta_layout_vmnk: str,
+    defer_sync: bool,
+) -> list[ast.AST]:
+    """Emit ``PipelineClcFetchAsync`` + 16-byte-aligned response slots for
+    direct Tile-0 hardware multicast CLC.
+    """
+    assert plan.clc_multicast and plan.clc_response_smem_ptr
+    defer_arg = ", defer_sync=True" if defer_sync else ""
+    return [
+        statement_from_string(
+            f"{plan.barriers} = cute.arch.alloc_smem("
+            f"cutlass.Int64, cutlass.Int32({sched_stage_count * 2}))"
+        ),
+        statement_from_string(
+            f"{plan.clc_response_smem_ptr} = cute.arch.alloc_smem("
+            f"cutlass.Uint128, cutlass.Int32({sched_stage_count}), alignment=16)"
+        ),
+        statement_from_string(
+            f"{plan.producer_group} = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, 1)"
+        ),
+        statement_from_string(
+            f"{plan.consumer_group} = cutlass.pipeline.CooperativeGroup("
+            f"cutlass.pipeline.Agent.Thread, cutlass.Int32({consumer_arrive_count}))"
+        ),
+        statement_from_string(
+            f"{plan.pipeline} = cutlass.pipeline.PipelineClcFetchAsync.create("
+            f"num_stages={sched_stage_count}, "
+            f"producer_group={plan.producer_group}, "
+            f"consumer_group={plan.consumer_group}, "
+            "tx_count=16, "
+            f"barrier_storage={plan.barriers}, "
+            f"cta_layout_vmnk={cta_layout_vmnk}"
+            f"{defer_arg})"
+        ),
+        statement_from_string(
+            f"{plan.producer_state} = cutlass.pipeline.make_pipeline_state("
+            f"cutlass.pipeline.PipelineUserType.Producer, {sched_stage_count})"
+        ),
+        statement_from_string(
+            f"{plan.consumer_state} = cutlass.pipeline.make_pipeline_state("
+            f"cutlass.pipeline.PipelineUserType.Consumer, {sched_stage_count})"
+        ),
+        *_emit_clc_throttle_barrier_stmts(plan),
+    ]
 
 
 def _emit_clc_smem_setup(plan: _Tcgen05SchedPipelinePlan) -> list[ast.AST]:
@@ -20796,17 +31573,7 @@ def _emit_clc_smem_setup(plan: _Tcgen05SchedPipelinePlan) -> list[ast.AST]:
         # body flips this each iteration; initialized to 0 so the
         # first wait pairs with the first arrival's phase.
         statement_from_string(f"{plan.clc_mbar_phase} = cutlass.Int32(0)"),
-        *(
-            [
-                statement_from_string(
-                    f"{plan.clc_throttle_barrier} = cutlass.pipeline.NamedBarrier("
-                    f"barrier_id={_TCGEN05_CLC_THROTTLE_BARRIER_ID}, "
-                    f"num_threads={_TCGEN05_CLC_THROTTLE_BARRIER_THREADS})"
-                )
-            ]
-            if plan.clc_throttle_barrier
-            else []
-        ),
+        *_emit_clc_throttle_barrier_stmts(plan),
     ]
 
 
@@ -20983,7 +31750,11 @@ def _tcgen05_consumer_regs_from_config(config: object) -> int:
     default-without-knob configuration.
     """
     grouped_static = _tcgen05_grouped_mode(cast("_ConfigLike", config)) is not None
-    default = 240 if grouped_static else TCGEN05_CONSUMER_REGS_DEFAULT
+    default = (
+        TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
+        if grouped_static
+        else TCGEN05_CONSUMER_REGS_DEFAULT
+    )
     value = cast("_ConfigLike", config).get(TCGEN05_CONSUMER_REGS_CONFIG_KEY, default)
     if not isinstance(value, int):
         return default
@@ -20999,7 +31770,9 @@ def _new_tcgen05_aux_pipeline_plan(
     epi_tile_var: str,
     use_tma_load: bool,
     stage_count: int = TCGEN05_AUX_STAGE_COUNT_DEFAULT,
+    stage_split: int = 1,
     epilogue_issued: bool = False,
+    ring_leading_passthrough: tuple[bool, ...] = (),
 ) -> _Tcgen05AuxPipelinePlan:
     """Allocate variable names for the C-input warp's aux-tensor
     SMEM-ring pipeline (``cute_plan.md`` §7.5.3.2).
@@ -21021,6 +31794,11 @@ def _new_tcgen05_aux_pipeline_plan(
     makes this config-driven so the T8 wide-N CLC + aux-TMA seed
     family can sample ``{2, 3}`` while every other path keeps the
     pre-cycle-10 default of 2 (preserving T1-T7 byte-identity).
+
+    ``stage_split`` splits each configured stage into that many stages of
+    a narrower subtile than the one the SMEM model prices
+    (``tcgen05_epi_tma_ring_split``): the ring keeps the configured count's
+    bytes.
     """
     assert num_rings >= 1, (
         "aux pipeline plan requires at least one descriptor; the gate "
@@ -21032,6 +31810,12 @@ def _new_tcgen05_aux_pipeline_plan(
         "TCGEN05_AUX_STAGE_COUNT_VALIDATION_CHOICES="
         f"{TCGEN05_AUX_STAGE_COUNT_VALIDATION_CHOICES!r}"
     )
+    assert stage_split >= 1 and (stage_split == 1 or epilogue_issued), (
+        "only the epilogue-issued ring splits its stages"
+    )
+    assert not ring_leading_passthrough or len(ring_leading_passthrough) == num_rings, (
+        "ring_leading_passthrough must be empty or match num_rings"
+    )
     rings = tuple(
         _Tcgen05AuxPerDescriptorRingNames(
             smem_layout=df.new_var(f"tcgen05_aux_smem_layout_{idx}"),
@@ -21042,6 +31826,9 @@ def _new_tcgen05_aux_pipeline_plan(
             ),
             tma_tensor=(
                 df.new_var(f"tcgen05_aux_tma_tensor_{idx}") if use_tma_load else None
+            ),
+            has_leading_passthrough=(
+                ring_leading_passthrough[idx] if ring_leading_passthrough else False
             ),
         )
         for idx in range(num_rings)
@@ -21055,7 +31842,7 @@ def _new_tcgen05_aux_pipeline_plan(
         consumer_state=df.new_var("tcgen05_aux_pipeline_consumer_state"),
         rings=rings,
         use_tma_load=use_tma_load,
-        stage_count=stage_count,
+        stage_count=stage_count * stage_split,
         epilogue_issued=epilogue_issued,
         epi_tile_var=epi_tile_var,
     )
@@ -21276,6 +32063,24 @@ def _validate_tcgen05_smem_swizzle_override(
 # ---- Aten lowering entry point (addmm/mm/bmm/baddbmm) ----
 
 
+def _member_chain_result(
+    cg: GenerateAST, candidate: _CuteMmaNode, node: Node
+) -> ast.AST:
+    """The result of a members loop's chain after its first: no pipeline of
+    its own, a store value over its member's columns of the first chain's
+    accumulator (``_mma_member_chains``)."""
+    df = cg.device_function
+    owner = df.cute_state.tcgen05.member_owner_results[candidate.member_chains[0]]
+    owner_value = df.cute_state.get_tcgen05_store_value([owner])
+    assert owner_value is not None
+    result_var = df.new_var("mma_member_result")
+    df.cute_state.register_tcgen05_store_value(
+        result_var,
+        replace(owner_value, member_index=candidate.member_chains.index(node)),
+    )
+    return expr_from_string(result_var)
+
+
 def codegen_cute_mma(
     ctx: LoweringContext,
     node: Node,
@@ -21308,9 +32113,28 @@ def codegen_cute_mma(
 
     if ctx.cg.current_grid_state is None:
         return _unsupported_schedule("MMA was not inside a grid tile")
+    if node in ctx.cg.device_function.cute_state.tcgen05.dual_b_primary:
+        primary_dot = ctx.cg.device_function.cute_state.tcgen05.dual_b_primary[node]
+        dead_nodes = _collect_node_dependencies(node) - _collect_node_dependencies(
+            primary_dot
+        )
+        dead_nodes.discard(node)
+        if isinstance(node.args[0], Node):
+            dead_nodes.discard(node.args[0])
+        ctx.cg.allow_dead_assignments_owned_by_nodes(tuple(dead_nodes))
+        return ctx.to_ast(ctx.env[cast("Node", node.args[0])])
     candidate = analyze_cute_mma_node(node, graphs=ctx.cg.codegen_graphs)
     if candidate is not None and (candidate.with_acc != with_acc or candidate.is_dot):
         candidate = None
+    if candidate is not None and node in candidate.member_chains[1:]:
+        if (
+            candidate.member_chains[0]
+            not in ctx.cg.device_function.cute_state.tcgen05.member_owner_results
+        ):
+            # the first chain kept its lowering (no tcgen05 plan admitted
+            # the loop), and so does every other chain
+            return None
+        return _member_chain_result(ctx.cg, candidate, node)
 
     rhs_node: Node | None
     if candidate is None:
@@ -21672,11 +32496,15 @@ def codegen_cute_mma_dot(state: CodegenState) -> object | None:
         return None
 
     acc_proxy = state.proxy_args[2] if len(state.proxy_args) > 2 else None
-    if isinstance(acc_proxy, FakeTensor) and acc_proxy.dtype != torch.float32:
+    # The MMA accumulates int8 operands in int32 and every other dtype in fp32.
+    mma_acc_dtype = (
+        torch.int32 if candidate.operands.lhs.mma_dtype == torch.int8 else torch.float32
+    )
+    if isinstance(acc_proxy, FakeTensor) and acc_proxy.dtype != mma_acc_dtype:
         return cast_ast(result, acc_proxy.dtype)
 
     out_dtype_proxy = state.proxy_args[3] if len(state.proxy_args) > 3 else None
-    if isinstance(out_dtype_proxy, torch.dtype) and out_dtype_proxy != torch.float32:
+    if isinstance(out_dtype_proxy, torch.dtype) and out_dtype_proxy != mma_acc_dtype:
         return cast_ast(result, out_dtype_proxy)
 
     return result

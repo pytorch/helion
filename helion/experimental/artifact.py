@@ -9,6 +9,8 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import importlib
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version
 import inspect
 import json
 import math
@@ -22,27 +24,27 @@ from typing import cast
 
 import torch
 from torch._inductor.codecache import PyCodeCache
+from torch.overrides import _get_current_function_mode_stack
+from torch.utils._device import DeviceContext
 from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 
 from .._compat import device_num_sm
 from .._compat import get_device_name
 from .._compat import target_device_capability
-from .._compiler.output_code_utils import close_artifact_source
 from .._utils import indexing_uses_tensor_descriptor
-from ..autotuner.aot_compile import _standalone_call_key
 from ..autotuner.aot_compile import generate_standalone_file
 from ..runtime.kernel import Kernel
-from ..runtime.kernel import OutputCodeOptions
+from ._artifact_source import close_artifact_source
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from collections.abc import Sequence
     import os
+    from types import ModuleType
 
     from ..runtime.kernel import ConfigLike
 
 _FORMAT = "helion.explicit-triton-program"
-_VERSION = 2
+_VERSION = 3
 _HEADER = "# Helion artifact: "
 
 
@@ -57,14 +59,18 @@ class ArtifactCase:
 
 def _check_execution_context() -> None:
     if (
-        torch._C._is_torch_function_mode_enabled()
+        (
+            torch._C._is_torch_function_mode_enabled()
+            and any(
+                type(mode) is not DeviceContext
+                for mode in _get_current_function_mode_stack()
+            )
+        )
         or _get_current_dispatch_mode_stack()
         or torch.is_autocast_enabled("cpu")
         or torch.is_autocast_enabled("cuda")
     ):
-        raise ValueError(
-            "Artifacts require ordinary execution without Torch modes or autocast"
-        )
+        raise ValueError("Artifacts do not support custom Torch modes or autocast")
 
 
 def _runtime_identity() -> dict[str, object]:
@@ -104,97 +110,126 @@ def _target_identity(device: torch.device) -> dict[str, object]:
     }
 
 
-def _value_spec(
-    value: object,
-    tensors: list[torch.Tensor],
-    *,
-    allow_tensor: bool = True,
-    seen: frozenset[int] = frozenset(),
-) -> object:
-    if type(value) in (tuple, list, dict):
-        if id(value) in seen:
-            raise ValueError("Artifact inputs cannot contain cyclic containers")
-        seen = seen | {id(value)}
-    if isinstance(value, torch.Tensor):
-        if not allow_tensor or type(value) not in (torch.Tensor, torch.nn.Parameter):
-            raise ValueError("Artifacts require ordinary Tensor or Parameter inputs")
-        tensor = cast("torch.Tensor", value)
-        if (
-            tensor.layout != torch.strided
-            or tensor.is_quantized
-            or tensor.requires_grad
-            or tensor.is_conj()
-            or tensor.is_neg()
-        ):
-            raise ValueError(
-                "Artifacts require strided inference tensors without conjugate or negative views"
+class _InputKey:
+    """Collect tensor alias relationships in order of first occurrence."""
+
+    def __init__(self) -> None:
+        self.tensors: list[torch.Tensor] = []
+        self.objects: dict[int, int] = {}
+        self.storages: dict[int, int] = {}
+
+    def value(
+        self,
+        value: object,
+        *,
+        allow_tensor: bool = True,
+        seen: frozenset[int] = frozenset(),
+    ) -> tuple[object, ...]:
+        kind = type(value)
+        if kind is torch.Tensor or kind is torch.nn.Parameter:
+            if not allow_tensor:
+                raise ValueError(
+                    "Artifact defaults and dictionary keys cannot contain tensors"
+                )
+            tensor = cast("torch.Tensor", value)
+            if (
+                tensor.layout != torch.strided
+                or tensor.is_quantized
+                or tensor.requires_grad
+                or tensor.is_conj()
+                or tensor.is_neg()
+            ):
+                raise ValueError(
+                    "Artifacts require strided inference tensors without conjugate or negative views"
+                )
+            storage = tensor.untyped_storage()
+            index = len(self.tensors)
+            self.tensors.append(tensor)
+            return (
+                "tensor",
+                "parameter" if kind is torch.nn.Parameter else "tensor",
+                str(tensor.dtype),
+                str(tensor.device),
+                tuple(tensor.shape),
+                tensor.stride(),
+                tensor.storage_offset(),
+                storage.nbytes(),
+                self.objects.setdefault(id(tensor), index),
+                self.storages.setdefault(storage._cdata, index),
             )
-        storage = tensor.untyped_storage()
-        object_alias = next(
-            (i for i, other in enumerate(tensors) if other is tensor), len(tensors)
-        )
-        storage_alias = next(
-            (
-                i
-                for i, other in enumerate(tensors)
-                if other.untyped_storage()._cdata == storage._cdata
-            ),
-            len(tensors),
-        )
-        tensors.append(tensor)
-        return {
-            "type": "tensor",
-            "tensor_type": "parameter"
-            if type(tensor) is torch.nn.Parameter
-            else "tensor",
-            "dtype": str(tensor.dtype),
-            "device": str(tensor.device),
-            "shape": list(tensor.shape),
-            "stride": list(tensor.stride()),
-            "offset": tensor.storage_offset(),
-            "storage_bytes": storage.nbytes(),
-            "object_alias": object_alias,
-            "storage_alias": storage_alias,
-        }
-    if value is None:
-        return {"type": "none"}
-    if type(value) in (bool, int, str):
-        return {"type": type(value).__name__, "value": value}
-    if type(value) is float:
-        if math.isnan(value):
-            raise ValueError("Artifacts do not support NaN scalar values")
-        return {"type": "float", "value": value.hex()}
-    if isinstance(value, (torch.dtype, torch.device)):
-        return {
-            "type": "dtype" if isinstance(value, torch.dtype) else "device",
-            "value": str(value),
-        }
-    if type(value) in (tuple, list):
-        return {
-            "type": type(value).__name__,
-            "items": [
-                _value_spec(item, tensors, allow_tensor=allow_tensor, seen=seen)
+        if value is None:
+            return ("none",)
+        if kind in (bool, int, str):
+            return kind.__name__, value
+        if kind is float:
+            number = cast("float", value)
+            if math.isnan(number):
+                raise ValueError("Artifacts do not support NaN scalar values")
+            return "float", number.hex()
+        if isinstance(value, torch.dtype):
+            return "dtype", str(value)
+        if isinstance(value, torch.device):
+            return "device", str(value)
+        if kind in (tuple, list, dict):
+            if id(value) in seen:
+                raise ValueError("Artifact inputs cannot contain cyclic containers")
+            seen = seen | {id(value)}
+            if isinstance(value, dict):
+                return "dict", tuple(
+                    (
+                        self.value(key, allow_tensor=False, seen=seen),
+                        self.value(item, allow_tensor=allow_tensor, seen=seen),
+                    )
+                    for key, item in value.items()
+                )
+            return kind.__name__, tuple(
+                self.value(item, allow_tensor=allow_tensor, seen=seen)
                 for item in cast("Sequence[object]", value)
-            ],
-        }
-    if type(value) is dict:
-        return {
-            "type": "dict",
-            "items": [
-                [
-                    _value_spec(key, [], allow_tensor=False, seen=seen),
-                    _value_spec(item, tensors, allow_tensor=allow_tensor, seen=seen),
-                ]
-                for key, item in value.items()
-            ],
-        }
-    raise ValueError(f"Unsupported artifact input type {type(value).__name__}")
+            )
+        if isinstance(value, torch.Tensor):
+            raise ValueError("Artifacts require ordinary Tensor or Parameter inputs")
+        raise ValueError(f"Unsupported artifact input type {kind.__name__}")
+
+
+def _legacy_input_key(spec: dict[str, object]) -> tuple[object, ...]:
+    kind = spec["type"]
+    if kind == "tensor":
+        return (
+            kind,
+            spec["tensor_type"],
+            spec["dtype"],
+            spec["device"],
+            tuple(cast("list[int]", spec["shape"])),
+            tuple(cast("list[int]", spec["stride"])),
+            spec["offset"],
+            spec["storage_bytes"],
+            spec["object_alias"],
+            spec["storage_alias"],
+        )
+    if kind in ("tuple", "list"):
+        return kind, tuple(
+            _legacy_input_key(item)
+            for item in cast("list[dict[str, object]]", spec["items"])
+        )
+    if kind == "dict":
+        return kind, tuple(
+            (_legacy_input_key(key), _legacy_input_key(value))
+            for key, value in cast("list[list[dict[str, object]]]", spec["items"])
+        )
+    return (kind,) if kind == "none" else (kind, spec["value"])
+
+
+def _freeze_json_lists(value: object) -> object:
+    if isinstance(value, list):
+        return tuple(_freeze_json_lists(item) for item in value)
+    return value
 
 
 def _literal_from_spec(spec: object) -> object:
-    if not isinstance(spec, dict):
+    if not isinstance(spec, tuple) or not spec:
         raise ValueError("Invalid artifact default value")
-    kind, value = spec.get("type"), spec.get("value")
+    kind, *items = spec
+    value = items[0] if len(items) == 1 else None
     if kind == "none":
         return None
     if kind in ("bool", "int", "str") and type(value).__name__ == kind:
@@ -210,13 +245,12 @@ def _literal_from_spec(spec: object) -> object:
         dtype = vars(torch).get(value.removeprefix("torch."))
         if isinstance(dtype, torch.dtype):
             return dtype
-    if kind in ("tuple", "list") and isinstance(spec.get("items"), list):
-        items = [_literal_from_spec(item) for item in spec["items"]]
-        return tuple(items) if kind == "tuple" else items
-    if kind == "dict" and isinstance(spec.get("items"), list):
+    if kind in ("tuple", "list") and isinstance(value, tuple):
+        values = [_literal_from_spec(item) for item in value]
+        return tuple(values) if kind == "tuple" else values
+    if kind == "dict" and isinstance(value, tuple):
         return {
-            _literal_from_spec(key): _literal_from_spec(item)
-            for key, item in spec["items"]
+            _literal_from_spec(key): _literal_from_spec(item) for key, item in value
         }
     raise ValueError("Invalid artifact default value")
 
@@ -231,12 +265,12 @@ def _signature_spec(signature: inspect.Signature) -> list[dict[str, object]]:
             raise ValueError("Artifacts require a fixed positional parameter signature")
         item: dict[str, object] = {"name": parameter.name, "kind": parameter.kind.name}
         if parameter.default is not inspect.Parameter.empty:
-            item["default"] = _value_spec(parameter.default, [], allow_tensor=False)
+            item["default"] = _InputKey().value(parameter.default, allow_tensor=False)
         result.append(item)
     return result
 
 
-def _signature_from_spec(spec: object) -> inspect.Signature:
+def _signature_from_spec(spec: object, *, legacy: bool) -> inspect.Signature:
     if not isinstance(spec, list):
         raise ValueError("Invalid artifact signature")
     kinds = {
@@ -247,14 +281,14 @@ def _signature_from_spec(spec: object) -> inspect.Signature:
     for item in spec:
         if not isinstance(item, dict) or item.get("kind") not in kinds:
             raise ValueError("Invalid artifact parameter")
-        parameters.append(
-            inspect.Parameter(
-                item["name"],
-                kinds[item["kind"]],
-                default=_literal_from_spec(item["default"])
-                if "default" in item
-                else inspect.Parameter.empty,
+        default = inspect.Parameter.empty
+        if "default" in item:
+            encoded = item["default"]
+            default = _literal_from_spec(
+                _legacy_input_key(encoded) if legacy else _freeze_json_lists(encoded)
             )
+        parameters.append(
+            inspect.Parameter(item["name"], kinds[item["kind"]], default=default)
         )
     return inspect.Signature(parameters)
 
@@ -285,7 +319,7 @@ def export_artifact(
         raise ValueError("Artifact path must end in .py")
     signature = _signature_spec(kernel.signature)
     codes: list[str] = []
-    dispatch_keys: list[tuple[object, ...]] = []
+    input_keys: set[tuple[object, ...]] = set()
     contracts: list[dict[str, object]] = []
     for case in cases:
         if not isinstance(case, ArtifactCase) or case.config is None:
@@ -294,14 +328,14 @@ def export_artifact(
             args = kernel.normalize_args(*case.args, **case.kwargs)
         except TypeError as error:
             raise ValueError(str(error)) from error
-        tensors: list[torch.Tensor] = []
-        inputs = _value_spec(args, tensors)
+        key_builder = _InputKey()
+        inputs = key_builder.value(args)
+        tensors = key_builder.tensors
         if not tensors or len({tensor.device for tensor in tensors}) != 1:
             raise ValueError("Each artifact case requires tensors on one device")
         target = _target_identity(tensors[0].device)
-        dispatch_key = _standalone_call_key(args)
-        if dispatch_key in dispatch_keys:
-            raise ValueError("Artifact cases have ambiguous static dispatch signatures")
+        if inputs in input_keys:
+            raise ValueError("Artifact cases have duplicate input contracts")
         native = Kernel(
             kernel.fn,
             configs=[case.config],
@@ -324,59 +358,48 @@ def export_artifact(
             raise ValueError(
                 "Tensor-descriptor indexing and prefetch are not supported by artifacts"
             )
-        source = bound.to_code(
-            config, options=OutputCodeOptions(allow_helion_deps=False)
-        )
+        source = bound.to_code(config)
         if bound.env.runtime_input_specializations:
             raise ValueError(
                 "Code generation introduced unsupported runtime specialization"
             )
-        if _value_spec(args, []) != inputs:
+        if _InputKey().value(args) != inputs:
             raise ValueError("Artifact inputs changed during export")
-        codes.append(close_artifact_source(source))
-        dispatch_keys.append(dispatch_key)
+        codes.append(source)
+        input_keys.add(inputs)
         contracts.append(
-            {"inputs": inputs, "target": target, "config": config.to_json()}
+            {"inputs": inputs, "target": target, "config": json.loads(config.to_json())}
         )
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix=".helion-artifact-", dir=destination.parent
     ) as temporary:
+        temporary_dir = Path(temporary)
         standalone = generate_standalone_file(
-            kernel.name,
-            codes,
-            "",
-            Path(temporary),
-            dispatch_keys=dispatch_keys,
+            kernel.name, codes, "", temporary_dir, _variants_only=True
         )
-        source = close_artifact_source(standalone.read_text())
-    manifest = _canonical_json(
-        {
-            "format": _FORMAT,
-            "version": _VERSION,
-            "entrypoint": kernel.name,
-            "signature": signature,
-            "runtime": _runtime_identity(),
-            "cases": contracts,
-        }
-    )
-    content = f"{manifest}\n{source}"
-    digest = hashlib.sha256(content.encode()).hexdigest()
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=destination.parent,
-            prefix=f".{destination.name}.",
-            delete=False,
-        ) as output:
-            temporary_path = Path(output.name)
+        source = close_artifact_source(standalone.read_text(encoding="utf-8"))
+        try:
+            helion_version = version("helion")
+        except PackageNotFoundError:
+            helion_version = None
+        manifest = _canonical_json(
+            {
+                "format": _FORMAT,
+                "version": _VERSION,
+                "helion_version": helion_version,
+                "entrypoint": kernel.name,
+                "signature": signature,
+                "runtime": _runtime_identity(),
+                "cases": contracts,
+            }
+        )
+        content = f"{manifest}\n{source}"
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        staged = temporary_dir / "artifact.py"
+        with staged.open("x", encoding="utf-8") as output:
             output.write(f"{_HEADER}{digest} {content}")
-        temporary_path.replace(destination)
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        staged.replace(destination)
     return destination
 
 
@@ -384,48 +407,52 @@ class FrozenKernel:
     """An explicitly loaded program with an exact, inference-only input contract."""
 
     def __init__(
-        self, payload: dict[str, object], signature: inspect.Signature
+        self,
+        source: str,
+        signature: inspect.Signature,
+        variants: dict[tuple[object, ...], tuple[str, bool]],
+        runtime: dict[str, object],
     ) -> None:
-        self._payload = payload
         self.__signature__ = signature
-        self._run: Callable[..., object] | None = None
+        self._arity = len(signature.parameters)
+        self._variants = variants
+        self._default_dtype = runtime["default_dtype"]
+        self._default_device = runtime["default_device"]
+        self._source = source
+        self._module: ModuleType | None = None
         self._load_lock = threading.Lock()
 
     def __call__(self, *args: object, **kwargs: object) -> object:
         _check_execution_context()
-        runtime = cast("dict[str, object]", self._payload["runtime"])
-        if runtime["default_dtype"] != str(torch.get_default_dtype()) or runtime[
-            "default_device"
-        ] != str(torch.get_default_device()):
+        if self._default_dtype != str(torch.get_default_dtype()) or (
+            self._default_device != str(torch.get_default_device())
+        ):
             raise ValueError("Artifact tensor-factory defaults have changed")
-        try:
-            bound = self.__signature__.bind(*args, **kwargs)
-        except TypeError as error:
-            raise ValueError(str(error)) from error
-        bound.apply_defaults()
-        normalized = tuple(bound.arguments.values())
-        tensors: list[torch.Tensor] = []
-        inputs = _value_spec(normalized, tensors)
-        cases = cast("list[dict[str, object]]", self._payload["cases"])
-        matched = next((case for case in cases if case["inputs"] == inputs), None)
-        if matched is None:
+        if kwargs or len(args) != self._arity:
+            try:
+                bound = self.__signature__.bind(*args, **kwargs)
+            except TypeError as error:
+                raise ValueError(str(error)) from error
+            bound.apply_defaults()
+            args = tuple(bound.arguments.values())
+        inputs = _InputKey().value(args)
+        match = self._variants.get(inputs)
+        if match is None:
             raise ValueError(
                 "No artifact case matches the input metadata, values and alias relationships"
             )
-        if not tensors or tensors[0].device.type == "cpu":
+        variant, cpu = match
+        if cpu:
             raise ValueError(
                 "Triton artifacts require accelerator tensors for execution"
             )
-        run = self._run
-        if run is None:
+        module = self._module
+        if module is None:
             with self._load_lock:
-                if self._run is None:
-                    module = PyCodeCache.load(cast("str", self._payload["source"]))
-                    self._run = getattr(
-                        module, cast("str", self._payload["entrypoint"])
-                    )
-                run = self._run
-        return run(*normalized)
+                if self._module is None:
+                    self._module = PyCodeCache.load(self._source)
+                module = self._module
+        return getattr(module, variant)(*args)
 
 
 def load_artifact(path: str | os.PathLike[str]) -> FrozenKernel:
@@ -442,31 +469,52 @@ def load_artifact(path: str | os.PathLike[str]) -> FrozenKernel:
         payload = json.loads(manifest)
         if not isinstance(payload, dict):
             raise ValueError("Invalid artifact manifest")
+        artifact_version = payload["version"]
         if (
             payload["format"] != _FORMAT
-            or type(payload["version"]) is not int
-            or payload["version"] != _VERSION
+            or type(artifact_version) is not int
+            or artifact_version not in (2, _VERSION)
         ):
-            raise ValueError("Unsupported artifact format or version")
-        if payload["runtime"] != _runtime_identity():
-            raise ValueError("Artifact runtime identity is incompatible")
+            raise ValueError(
+                f"Unsupported artifact format or version {artifact_version!r}; re-export the artifact"
+            )
+        legacy = artifact_version == 2
+        producer = payload.get("helion_version")
+        if producer is not None and (not isinstance(producer, str) or not producer):
+            raise ValueError("Invalid artifact producer version")
+        runtime = payload["runtime"]
+        if runtime != _runtime_identity():
+            raise ValueError(
+                f"Artifact runtime identity is incompatible (producer Helion: {producer or 'unknown'})"
+            )
+        entrypoint = payload["entrypoint"]
         if (
-            not isinstance(payload["entrypoint"], str)
-            or not payload["entrypoint"].isidentifier()
+            not source
+            or not isinstance(entrypoint, str)
+            or not entrypoint.isidentifier()
         ):
             raise ValueError("Invalid artifact program")
-        signature = _signature_from_spec(payload["signature"])
+        signature = _signature_from_spec(payload["signature"], legacy=legacy)
         cases = payload["cases"]
         if not isinstance(cases, list) or not cases:
             raise ValueError("Invalid artifact input cases")
-        for case in cases:
-            if not isinstance(case, dict) or not isinstance(case.get("inputs"), dict):
+        variants: dict[tuple[object, ...], tuple[str, bool]] = {}
+        for index, case in enumerate(cases):
+            key = (
+                _legacy_input_key(case["inputs"])
+                if legacy
+                else _freeze_json_lists(case["inputs"])
+            )
+            if not isinstance(key, tuple) or len(key) != 2 or key[0] != "tuple":
                 raise ValueError("Invalid artifact input contract")
+            if key in variants:
+                raise ValueError("Duplicate artifact input contract")
             target = case["target"]
-            if target != _target_identity(torch.device(target["device"])):
+            device = torch.device(target["device"])
+            if target != _target_identity(device):
                 raise ValueError("Artifact target device is incompatible")
-        if close_artifact_source(source) != source:
-            raise ValueError("Artifact source is not closed and canonical")
+            variant = entrypoint if legacy else f"_{entrypoint}_c{index}"
+            variants[key] = variant, device.type == "cpu"
     except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as error:
         raise ValueError("Invalid artifact file") from error
-    return FrozenKernel({**payload, "source": source}, signature)
+    return FrozenKernel(source, signature, variants, runtime)

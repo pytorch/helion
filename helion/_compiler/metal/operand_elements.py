@@ -37,6 +37,7 @@ from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.memory_ops import load
 from ..ast_read_writes import ast_rename
+from ..host_function import HostFunction
 from ..inductor_lowering import ReductionLowering
 from .affine_fold import Affine
 from .affine_fold import Fact
@@ -121,9 +122,15 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
     update, and write nothing; an accumulator starts from a constant (the
     first SIMD group's; the others start from 0); the kernel reads no tensor
     it writes, which the SIMD groups past the first would read without
-    having written it; and it has no reduction, whose threadgroup combine
-    would take every SIMD group's threads as its own, nor an ``hl.dot`` the
-    runs don't take, whose scalar contraction reduces so too."""
+    having written it; it has no reduction, whose threadgroup combine
+    would take every SIMD group's threads as its own, nor a ``torch.topk``,
+    whose merge does so through threadgroup memory, nor an ``hl.dot`` the
+    runs don't take, whose scalar contraction reduces so too; and it has no
+    ``hl.barrier()`` phases, whose ticket, wait and arrival each
+    threadgroup's first thread takes alone (``ticketed_phases``), where
+    each SIMD group's ``tid`` starts from 0."""
+    if len(HostFunction.current().device_ir.phases) > 1:
+        return "the kernel has hl.barrier() phases"
     known = Graphs(graphs)
     live = live_graphs(graphs)
     if any(
@@ -132,6 +139,14 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
         for node in info.graph.nodes
     ):
         return "the kernel has a reduction"
+    if any(
+        info.graph.find_nodes(op="call_function", target=torch.ops.aten.topk.default)
+        for info in live
+    ):
+        return (
+            "the kernel has a torch.topk, whose selection merges across the "
+            "threadgroup's threads through threadgroup memory"
+        )
     if any(
         node not in plan.by_matmul
         for info in live
@@ -277,6 +292,59 @@ def last_tile(begin: int, end: int | None, step: int) -> int | None:
     return begin + (end - begin - 1) // step * step
 
 
+def true_masks(stmts: list[ast.stmt], masks: set[str]) -> list[ast.stmt]:
+    """``stmts`` with each assignment to a name in ``masks`` assigning True:
+    the masks of tiles that every element lies inside (a launch of several
+    SIMD groups masks each thread against the layout and each index against
+    its end, as ``mask_1 = (tid[1] < 16) & (indices_1 < n)``)."""
+
+    class Fold(ast.NodeTransformer):
+        def visit_Assign(self, node: ast.Assign) -> ast.Assign:
+            if (
+                len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in masks
+            ):
+                return ast.copy_location(
+                    ast.Assign(node.targets, ast.Constant(True)), node
+                )
+            return node
+
+    return [Fold().visit(stmt) for stmt in stmts]
+
+
+def unmask_loads(stmts: list[ast.stmt], masks: set[str]) -> list[ast.stmt]:
+    """``stmts`` with each load's mask terms in ``masks`` (masks that hold at
+    every element, which ``stmts`` assign true: :func:`true_masks`) dropped
+    from its mask, and a load with no term left unmasked: a plain load,
+    which a K loop loading a tile ahead may issue early
+    (``fragment_mma._early_load``).  A mask the statements read but don't
+    assign is the thread's, which the load keeps."""
+    masks = masks & {assign_target(s) for s in stmts}
+
+    class Unmask(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            load = tl_load(node)
+            masked = None if load is None else load_mask_other(load)
+            if masked is None:
+                return node
+            terms = _mask_terms(masked[0])
+            kept = [t for t in terms if not (isinstance(t, ast.Name) and t.id in masks)]
+            if len(kept) == len(terms):
+                return node
+            if not kept:
+                return ast.Call(node.func, [node.args[0], ast.Constant(None)], [])
+            rest = kept[0]
+            for term in kept[1:]:
+                rest = ast.BinOp(rest, ast.BitAnd(), term)
+            return ast.Call(
+                node.func, [node.args[0], rest, *node.args[2:]], node.keywords
+            )
+
+    return [Unmask().visit(stmt) for stmt in stmts]
+
+
 def tile_mask(cg: GenerateAST, block: int) -> tuple[str, str, str] | None:
     """The mask, index and offset names of the tile over ``block``, a
     computed operand's M or N, when codegen masks the tile; None when each
@@ -365,10 +433,12 @@ def clamp_past_end(
     offset: str,
     binds: Mapping[str, ast.expr],
     position: str,
+    last: int | None = None,
 ) -> list[ast.stmt]:
     """A computed operand's element statements ``stmts`` with each load
     that its M or N tile's ``mask`` guards reading, where the mask is off,
-    at the tile's first position ``offset`` instead of 0: such an element
+    at the tile's first position ``offset`` instead of 0, or at the loop's
+    ``last`` position where its end is known: such an element
     reaches only accumulator rows or columns past the tile's loop end (or
     past the tile, in a fragment wider than it), which the element loops
     never store, since they re-run the store's ``mask``.  Its value is
@@ -386,7 +456,12 @@ def clamp_past_end(
     Such an address (``tile.index // 2``) would be left neither masked nor
     clamped, and such a term (``tile.index < x.size(0)``) can admit an
     element past the end while it excludes the tile's first position,
-    whose address the kernel then never reads."""
+    whose address the kernel then never reads.  The loop's last position
+    lies inside its range too, and the smaller of ``index`` and ``last``, a
+    comparison and a select that narrow no index (a ``last`` past int32's
+    range widens a uint index to long), reads no mask: in the stepped W4A8
+    GEMM's element loops at 508 rows (M5 Max) the select on the mask ran
+    up to 3% slower."""
     assigned = {assign_target(s) for s in stmts}
     if mask not in assigned or index not in assigned:
         # A mask this thread holds as it stands, not the element's.
@@ -440,7 +515,9 @@ def clamp_past_end(
                         ast.Name(mask, ast.Load()),
                         ast.Name(index, ast.Load()),
                         ast.Name(offset, ast.Load()),
-                    ),
+                    )
+                    if last is None
+                    else parse_expr(f"({index} if {index} < {last} else {last})"),
                 )
             )
     for s in out:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from typing import cast
 
 from ...autotuner.config_fragment import ConfigSpecFragment
 from ...autotuner.config_fragment import EnumFragment
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ...autotuner.config_spec import ConfigSpec
+    from .split_k_workspace import WorkspaceGeometry
 
 WORKSPACE_KEY = "cute_split_k_workspace"
 STAGES_KEY = "cute_split_k_stages"
@@ -39,8 +41,42 @@ PARTIALS_KEY = "cute_split_k_partials"
 PARTIALS_ACCUMULATOR = "accumulator"
 PARTIALS_OUTPUT = "output"
 PARTIALS_CHOICES: tuple[str, ...] = (PARTIALS_ACCUMULATOR, PARTIALS_OUTPUT)
+# The producer's physical N tile where it is not the block size: an aligned
+# width of the 16-bit CTA pair (``dense_aligned_n.ALIGNED_N_CHOICES``) run
+# behind the power-of-two carrier ``block_sizes`` names, as
+# ``tcgen05_tile_n`` runs the plain kernel's (block_n = 256 carries 192).
+# The widths let a few-tile GEMM's partitions fill the CTA pairs' waves:
+# bf16 2304 x 768 x 25344 has 27 tiles of 256x256 (two partitions: 54
+# units, 71% of GB300's 76 SM pairs; three: 81, two waves) and 36 of
+# 256x192 (two partitions: 72 units, 95%). 0 (the default, absent from a
+# config) keeps the block size.
+TILE_N_KEY = "cute_split_k_tile_n"
+# The producer's CTA pairs per cluster along N: 2 pairs an N tile pair of
+# one partition and M tile in a 2x2 cluster, whose two pairs share each A
+# stage by TMA multicast (``tcgen05_cluster_n=2`` on the plain kernel).
+# Absent, the schedule pairs them where they pair evenly and the producer
+# runs one wave on 256-row pairs of a plain store
+# (``split_k_workspace.workspace_schedule``); 1 or 2 asks for the 2x1 or
+# the 2x2 cluster. Not searched: the final selection's per-call-flushed
+# timer reads the 2x2 cluster ~1% long, where back-to-back calls run it
+# faster, the more under the power cap (the halved A traffic is the
+# sustained clock). bf16 2304 x 768 x 25344 on 256x192 tiles in two
+# partitions, GB300, us 2x1 / 2x2: per-call flushed (trace kernel spans)
+# 56.83 / 57.50; one CUDA graph over rotating inputs, burst 55.54 / 54.66,
+# sustained 65.71 / 63.33 (cuBLASLt's best 55.30 / 63.95); 4608 x 768 x 12672
+# on 72 tiles of 256x192, sustained SM MHz 1405 / 1446.
+CLUSTER_N_KEY = "cute_split_k_cluster_n"
+CLUSTER_N_CHOICES: tuple[int, ...] = (1, 2)
 WORKSPACE_CONFIG_KEYS = frozenset(
-    (WORKSPACE_KEY, STAGES_KEY, PARTITIONS_KEY, ATOMIC_EPILOGUE_KEY, PARTIALS_KEY)
+    (
+        WORKSPACE_KEY,
+        STAGES_KEY,
+        PARTITIONS_KEY,
+        ATOMIC_EPILOGUE_KEY,
+        PARTIALS_KEY,
+        TILE_N_KEY,
+        CLUSTER_N_KEY,
+    )
 )
 
 
@@ -52,6 +88,34 @@ def normalize_workspace_config(
     partition_choices: tuple[int, ...] = (),
     atomic_epilogue_available: bool = False,
     partials_available: bool = False,
+    tile_n_choices: tuple[int, ...] = (),
+) -> None:
+    _normalize_schedule_knobs(
+        config,
+        available=available,
+        fix_invalid=fix_invalid,
+        partition_choices=partition_choices,
+        atomic_epilogue_available=atomic_epilogue_available,
+        partials_available=partials_available,
+        producer_knobs_requested=config.get(TILE_N_KEY, 0) != 0
+        or CLUSTER_N_KEY in config,
+    )
+    if available:
+        _normalize_tile_n(
+            config, fix_invalid=fix_invalid, tile_n_choices=tile_n_choices
+        )
+        _normalize_cluster_n(config, fix_invalid=fix_invalid)
+
+
+def _normalize_schedule_knobs(
+    config: dict[str, object],
+    *,
+    available: bool,
+    fix_invalid: bool,
+    partition_choices: tuple[int, ...],
+    atomic_epilogue_available: bool,
+    partials_available: bool,
+    producer_knobs_requested: bool,
 ) -> None:
     if not available:
         if (
@@ -60,6 +124,7 @@ def normalize_workspace_config(
             or config.get(PARTITIONS_KEY, 1) != 1
             or config.get(ATOMIC_EPILOGUE_KEY, False) is not False
             or config.get(PARTIALS_KEY, PARTIALS_ACCUMULATOR) != PARTIALS_ACCUMULATOR
+            or producer_knobs_requested
         ) and not fix_invalid:
             raise InvalidConfig(
                 "native split-K workspace requires a proved split-K reduction "
@@ -150,6 +215,59 @@ def normalize_workspace_config(
         config.pop(PARTIALS_KEY, None)
 
 
+def _normalize_tile_n(
+    config: dict[str, object], *, fix_invalid: bool, tile_n_choices: tuple[int, ...]
+) -> None:
+    """``cute_split_k_tile_n``: 0 (dropped, the block size) or one of the
+    proof's aligned widths (``split_k_workspace.workspace_tile_n_choices``)
+    on the workspace schedule's reducer form. The atomic epilogue walks the
+    power-of-two tiles' staged subtiles (``atomic_epilogue_geometry``) and
+    keeps them. Whether the width suits the tile (its carrier ``block_n``,
+    a 256-row pair) is the producer's geometry: code generation rejects a
+    config as written, the search's repair drops the width
+    (``repair_workspace_geometry``)."""
+    width = config.get(TILE_N_KEY, 0)
+    if type(width) is int and width == 0:
+        config.pop(TILE_N_KEY, None)
+        return
+    if type(width) is not int or width not in tile_n_choices:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{TILE_N_KEY} must be 0 or one of {tile_n_choices}, got {width!r}"
+            )
+        config.pop(TILE_N_KEY, None)
+        return
+    if not config.get(WORKSPACE_KEY) or config.get(ATOMIC_EPILOGUE_KEY):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{TILE_N_KEY} requires {WORKSPACE_KEY} without {ATOMIC_EPILOGUE_KEY}"
+            )
+        config.pop(TILE_N_KEY, None)
+
+
+def _normalize_cluster_n(config: dict[str, object], *, fix_invalid: bool) -> None:
+    """``cute_split_k_cluster_n``: absent (the schedule's choice), or 1 or 2
+    on the workspace schedule's reducer form (the atomic epilogue keeps the
+    2x1 pair, whose subtiles it walks). Whether the producer's N tiles pair
+    evenly is its geometry, as for ``cute_split_k_tile_n``."""
+    if CLUSTER_N_KEY not in config:
+        return
+    value = config[CLUSTER_N_KEY]
+    if type(value) is not int or value not in CLUSTER_N_CHOICES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{CLUSTER_N_KEY} must be one of {CLUSTER_N_CHOICES}, got {value!r}"
+            )
+        config.pop(CLUSTER_N_KEY)
+        return
+    if not config.get(WORKSPACE_KEY) or config.get(ATOMIC_EPILOGUE_KEY):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{CLUSTER_N_KEY} requires {WORKSPACE_KEY} without {ATOMIC_EPILOGUE_KEY}"
+            )
+        config.pop(CLUSTER_N_KEY)
+
+
 def repair_workspace_geometry(
     config: dict[str, object],
     max_stages: Callable[[dict[str, object]], int | None],
@@ -158,8 +276,9 @@ def repair_workspace_geometry(
     partition producer runs. ``max_stages`` reads the deepest AB ring the
     producer fits for the sample's tile, ``None`` for a tile it does not take
     (``split_k_workspace.workspace_tile_max_stages``: 128/256 rows,
-    64/128/256 columns, 64/128/256-deep K steps dividing the GEMM and its
-    partitions).
+    64/128/256 columns or an aligned width behind its carrier on 256 rows,
+    64/128/256-deep K steps dividing the GEMM and its partitions, a 2x2
+    producer cluster over N tiles that pair evenly).
 
     The search mutates the schedule's knobs and the tile independently, and
     its tile projections rewrite the tile afterwards (a sampled
@@ -175,13 +294,26 @@ def repair_workspace_geometry(
     projections leave, for the plain-store and the atomic proofs alike: the
     sample keeps its ring, cut to the deepest that tile fits, or runs the
     plain kernel of the tile (a valid candidate) where the producer does not
-    take it. Strict validation leaves a config as written: code generation
-    rejects it."""
+    take it; a 2x2 cluster or an aligned width the tile does not take is
+    dropped first. Strict validation leaves a config as written: code
+    generation rejects it."""
     if config.get(WORKSPACE_KEY) is not True:
         return
     maximum = max_stages(config)
+    if maximum is None and config.get(CLUSTER_N_KEY) == 2:
+        # A 2x2 cluster over N tiles that do not pair evenly falls back to
+        # the schedule's choice.
+        config.pop(CLUSTER_N_KEY)
+        maximum = max_stages(config)
+    if maximum is None and config.get(TILE_N_KEY, 0) != 0:
+        # A width the producer does not run on the sample's tile (another
+        # carrier than its ``block_n``, a 128-row pair) falls back to the
+        # block size.
+        config.pop(TILE_N_KEY)
+        maximum = max_stages(config)
     if maximum is None:
         config[WORKSPACE_KEY] = False
+        config.pop(CLUSTER_N_KEY, None)
         config[STAGES_KEY] = 2
         if PARTITIONS_KEY in config:
             config[PARTITIONS_KEY] = 1
@@ -192,6 +324,17 @@ def repair_workspace_geometry(
     stages = config.get(STAGES_KEY, 2)
     if type(stages) is int and stages > maximum:
         config[STAGES_KEY] = maximum
+
+
+def workspace_tile_n_choices_of(config_spec: ConfigSpec) -> tuple[int, ...]:
+    """The ``cute_split_k_tile_n`` widths of a proved plain GEMM store's
+    producer (``split_k_workspace.workspace_tile_n_choices``, kept on its
+    ``WorkspaceGeometry``); empty without a proof or for the atomic
+    pattern."""
+    geometry = cast(
+        "WorkspaceGeometry | None", config_spec.cute_split_k_workspace_geometry
+    )
+    return () if geometry is None else geometry.tile_n_choices
 
 
 def workspace_search_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFragment]:
@@ -210,7 +353,10 @@ def workspace_search_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFrag
     itself, no reducer launch) when the proof is an atomic reduction into an
     output kept in a dtype with a packed atomic add; ``cute_split_k_partials``
     (16-bit partials) when a plain store's 16-bit output may take them
-    (``split_k_workspace.partials_admissible``)."""
+    (``split_k_workspace.partials_admissible``); ``cute_split_k_tile_n``
+    when a plain store's producer may run an aligned width
+    (``split_k_workspace.workspace_tile_n_choices``). The producer's cluster
+    (``cute_split_k_cluster_n``) is the schedule's choice, not searched."""
     if not config_spec.cute_split_k_workspace_available:
         return {}
     fields: dict[str, ConfigSpecFragment] = {
@@ -225,4 +371,6 @@ def workspace_search_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFrag
         fields[ATOMIC_EPILOGUE_KEY] = EnumFragment((False, True))
     if config_spec.cute_split_k_partials_available:
         fields[PARTIALS_KEY] = EnumFragment(PARTIALS_CHOICES)
+    if widths := workspace_tile_n_choices_of(config_spec):
+        fields[TILE_N_KEY] = EnumFragment((0, *widths))
     return fields

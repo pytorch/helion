@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 import helion
+from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
 import helion.language as hl
 
 
@@ -82,22 +83,35 @@ def split_paged_attention(
     block_tables: torch.Tensor,
     seq_lens: torch.Tensor,
     scale: float,
-) -> torch.Tensor:
+    split_capacity: int = 64,
+    value_pages: torch.Tensor | None = None,
+    partial_template: torch.Tensor | None = None,
+    observe_old_partial: hl.constexpr = False,  # pyrefly: ignore[bad-function-definition]
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fixture: a causal gathered-dot producer and a split-weighted merge share a grid."""
-    _, query_len, num_heads, query_dim = query.shape
-    query_len = hl.specialize(query_len)
-    num_heads = hl.specialize(num_heads)
-    query_dim = hl.specialize(query_dim)
-    page = hl.specialize(kv_cache.size(2))
+    query_len = hl.specialize(query.size(1)) if value_pages is None else 1
+    num_heads = hl.specialize(query.size(-2))
+    query_dim = hl.specialize(query.size(-1))
+    page = hl.specialize(kv_cache.size(-2))
     value_dim = hl.specialize(query_dim - 64)
-    # A literal: a module-level int reaches the kernel as a runtime scalar.
-    split_capacity = hl.specialize(64)
+    split_capacity = hl.specialize(split_capacity)
     rows = query_len * num_heads
-    q2d = query.view(rows, query_dim)
-    kv3 = kv_cache.view(kv_cache.size(0), page, query_dim)
-    k_lat3 = kv3[:, :, :value_dim]
-    partial = torch.empty(
-        (split_capacity, rows, value_dim), dtype=torch.float32, device=query.device
+    if value_pages is None:
+        q2d = query.view(rows, query_dim)
+        kv3 = kv_cache.view(kv_cache.size(0), page, query_dim)
+        k_lat3 = kv3[:, :, :value_dim]
+    else:
+        q2d, kv3, k_lat3 = query, kv_cache, value_pages
+    if partial_template is None:
+        partial = torch.empty(
+            (split_capacity, rows, value_dim), dtype=torch.float32, device=query.device
+        )
+    else:
+        partial = torch.zeros_like(partial_template, dtype=torch.float32)
+    peer = (
+        partial.view(split_capacity, rows, value_dim)
+        if observe_old_partial
+        else partial
     )
     partial_lse = torch.empty(
         (split_capacity, rows), dtype=torch.float32, device=query.device
@@ -139,13 +153,19 @@ def split_paged_attention(
                 m_i = m_new
             empty = l_i == 0
             safe_l = torch.where(empty, 1.0, l_i)
+            previous = (
+                peer[tile_s.begin, 0, tile_d.begin] + 0.0
+                if observe_old_partial
+                else 0.0
+            )
             partial[tile_s.begin, :, tile_d] = torch.where(
                 empty[:, None], 0.0, acc / safe_l[:, None]
             )
             if tile_d.begin == 0:
-                partial_lse[tile_s.begin, :] = torch.where(
-                    empty, float("-inf"), m_i + torch.log2(safe_l)
-                )
+                lse = torch.where(empty, float("-inf"), m_i + torch.log2(safe_l))
+                if observe_old_partial:
+                    lse = lse + previous
+                partial_lse[tile_s.begin, :] = lse
 
     # Combine over the live splits (masked loads skip the envelope's dead
     # splits): one pass for the maximum log-sum-exp, one for the weighted sum.
@@ -176,4 +196,45 @@ def split_paged_attention(
                 out = out + torch.sum(w[:, :, None] * vals, dim=0)
         output[tile_r, tile_e] = (out / denom[:, None]).to(torch.bfloat16)
 
-    return output.view(1, query_len, num_heads, value_dim)
+    result = output.view(1, query_len, num_heads, value_dim)
+    if observe_old_partial:
+        return result, partial_lse
+    return result
+
+
+def partial_sink_inputs(
+    template: torch.Tensor, observe_old_partial: bool
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    float,
+    int,
+    torch.Tensor,
+    torch.Tensor,
+    bool,
+]:
+    splits, rows, columns = template.shape
+    depth = columns + 64
+    device = template.device
+    query = torch.zeros(rows, depth, device=device, dtype=torch.bfloat16)
+    keys = torch.ones(2, 64, depth, device=device, dtype=torch.bfloat16)
+    # A misplaced store changes the column pattern even with a single page.
+    values = (torch.arange(columns, device=device) % 8 + 1).bfloat16().repeat(2, 64, 1)
+    pages = torch.zeros(1, 1, device=device, dtype=torch.int32)
+    length = torch.tensor([64], device=device, dtype=torch.int32)
+    # Inductor retains fixed sizes even when a template stride is symbolic.
+    for t in (query, keys, values, pages, length, template):
+        setattr(t, HELION_STATIC_DIMS_ATTR, frozenset(range(t.ndim)))
+    return (
+        query,
+        keys,
+        pages,
+        length,
+        depth**-0.5,
+        splits,
+        values,
+        template,
+        observe_old_partial,
+    )

@@ -10,7 +10,11 @@ from torch._inductor.codegen.common import OpOverrides
 from torch._inductor.codegen.common import PythonPrinter
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.utils import TRITON_FLOAT8_DTYPES
+from torch._inductor.utils import upcast_compute_type as inductor_upcast_compute_type
 from torch._inductor.virtualized import V
+
+from .. import config as helion_config
+from ..support import UPCAST_TO_FP32
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -22,12 +26,16 @@ if TYPE_CHECKING:
 
 def upcast_compute_type(dtype: torch.dtype) -> torch.dtype:
     """float16 and bfloat16 values compute in float32, as in Triton kernels,
-    unless config.triton.codegen_upcast_to_fp32 is off. Inductor's own
-    upcast_compute_type() upcasts only for cuda_backend "triton"; with it, a
-    Helion kernel computes relu(a @ b + bias) with
+    unless config.triton.codegen_upcast_to_fp32 is off: Inductor's
+    upcast_compute_type(), which from PyTorch 2.17 on upcasts for
+    cuda_backend "helion" too, by the feature UPCAST_TO_FP32 that
+    HelionScheduling declares. Before 2.17 it upcasts only for cuda_backend
+    "triton"; with that, a Helion kernel computes relu(a @ b + bias) with
         tmp2 = in2[tile_x]
     and adds the bf16 bias to the fp32 accumulator in bf16, rather than with
         tmp2 = in2[tile_x].to(torch.float32)"""
+    if UPCAST_TO_FP32 is not None:
+        return inductor_upcast_compute_type(dtype)
     if (
         dtype in (torch.float16, torch.bfloat16)
         and config.triton.codegen_upcast_to_fp32
@@ -66,6 +74,18 @@ class HelionPrinter(PythonPrinter):
         return self._print_min_max(expr, "maximum")
 
 
+def rounds_narrow_casts() -> bool:
+    """Whether a cast to bf16 or fp16 that computes in float32
+    (use_compute_types) rounds to the narrow dtype before widening back: on
+    Metal, as stock Inductor's MetalOverrides.to_dtype() rounds every such
+    cast, under emulate_precision_casts or not. Triton and CuTe widen without
+    rounding, as stock Triton does (triton_compute_type()): under the mode,
+    its round trips in the IR round their low-precision pointwise ops, and a
+    cast of a float32 value with no downcast before it stays unrounded
+    (KNOWN_GAPS.md, inductor-compute-cast-skips-emulated-rounding)."""
+    return helion_config.backend == "metal"
+
+
 class HelionOverrides(OpOverrides):
     """Inductor ops as Helion device code, i.e. torch ops on tiles. The ops that
     are a single torch function are added from TORCH_FUNCTIONS below."""
@@ -99,7 +119,12 @@ class HelionOverrides(OpOverrides):
         use_compute_types: bool = True,
     ) -> CSEVariable | str:
         if use_compute_types:
-            dtype = upcast_compute_type(dtype)
+            compute_dtype = upcast_compute_type(dtype)
+            if rounds_narrow_casts() and compute_dtype != dtype:
+                # Rounded to dtype, as eager's cast rounds, then computed in
+                # compute_dtype.
+                return f"{x}.to({dtype}).to({compute_dtype})"
+            dtype = compute_dtype
         if x.dtype == dtype:
             return x
         is_float = x.dtype is not None and x.dtype.is_floating_point
@@ -143,6 +168,13 @@ class HelionOverrides(OpOverrides):
     # pyrefly: ignore [bad-override]
     def rand(seed: CSEVariable, offset: CSEVariable) -> str:
         return cast("HelionKernel", V.kernel).rand(seed, offset)
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def randint64(
+        seed: CSEVariable, offset: CSEVariable, low: CSEVariable, high: CSEVariable
+    ) -> str:
+        return cast("HelionKernel", V.kernel).randint64(seed, offset, low, high)
 
     @staticmethod
     # pyrefly: ignore [bad-override]

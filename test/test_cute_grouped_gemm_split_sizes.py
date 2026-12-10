@@ -1100,8 +1100,13 @@ def test_grouped_device_split_sizes_runtime_edges_and_graph_replay(
         )
 
         if split_dtype is torch.int64:
-            # Values outside Int32 must be clipped before the scheduler's
-            # Int32 metadata conversion, not narrowed and wrapped.
+            # Values outside Int32 are read as the source's row indices read
+            # them. Under 32-bit row indices they are narrowed: the first
+            # size is negative there and the second start lies in front of
+            # row 0, so no row is stored. Under 64-bit row indices
+            # (``HELION_INDEX_DTYPE=int64``) they are the values they hold:
+            # the first group owns every row.
+            narrowed = bound.env.index_dtype != torch.int64
             huge_first = torch.iinfo(torch.int32).max + 17
             wide_split_sizes = (
                 huge_first,
@@ -1115,5 +1120,25 @@ def test_grouped_device_split_sizes_runtime_edges_and_graph_replay(
             )
             replay(wide_split_sizes)
 
-            expected = (args[0].float() @ args[1][0].float().T).to(captured.dtype)
-            torch.testing.assert_close(captured, expected, rtol=3e-2, atol=3e-2)
+            if narrowed:
+                torch.testing.assert_close(
+                    captured, torch.full_like(captured, -7.0), rtol=0, atol=0
+                )
+            else:
+                expected = (args[0].float() @ args[1][0].float().T).to(captured.dtype)
+                torch.testing.assert_close(captured, expected, rtol=3e-2, atol=3e-2)
+
+            # Under 32-bit row indices a size of 2**32 + 100 is 100 rows, and
+            # the start behind it is row 100; under 64-bit ones the first
+            # group owns every row again.
+            rows = args[0].size(0)
+            replay((2**32 + 100, rows - 100, 0, 0, 0, 0, 0, 0))
+
+            first = args[0].float() @ args[1][0].float().T
+            if narrowed:
+                first = torch.cat(
+                    [first[:100], args[0][100:].float() @ args[1][1].float().T]
+                )
+            torch.testing.assert_close(
+                captured, first.to(captured.dtype), rtol=3e-2, atol=3e-2
+            )

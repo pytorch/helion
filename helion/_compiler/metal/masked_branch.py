@@ -105,7 +105,7 @@ def _collective(name: str) -> bool:
     )
 
 
-def _lane_call(call: ast.Call) -> bool:
+def lane_call(call: ast.Call) -> bool:
     """Whether *call* computes per lane: a load, a store, a cast or helper of
     ``_LANE_CALLS``, or a function of a ``_LANE_NAMESPACES`` namespace that
     isn't a ``_collective`` one."""
@@ -307,7 +307,7 @@ class _Pass:
             ):
                 return None
             for node in ast.walk(stmt):
-                if isinstance(node, ast.Call) and not _lane_call(node):
+                if isinstance(node, ast.Call) and not lane_call(node):
                     return None
         reads = sum(
             isinstance(node, ast.Name) and node.id == mask

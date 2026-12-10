@@ -301,9 +301,12 @@ def _without_dim(
     return cast("torch.fx.Node", source)
 
 
-def _fold(graph: torch.fx.Graph, reduction: torch.fx.Node) -> int | None:
+def _fold(
+    graph: torch.fx.Graph, reduction: torch.fx.Node
+) -> tuple[int, torch.fx.Node] | None:
     """Fold ``reduction`` if it sums a one-hot row; the block id of the
-    reduction dim it summed over, ``None`` when it does not fold."""
+    reduction dim it summed over and the node that replaces it, ``None``
+    when it does not fold."""
     if (
         not is_call(reduction, _SUM)
         or len(reduction.args) not in (2, 3)
@@ -456,11 +459,14 @@ def _fold(graph: torch.fx.Graph, reduction: torch.fx.Node) -> int | None:
     graph.erase_node(reduction)
     block_id = env.get_block_id(summand_value.shape[dim])
     assert block_id is not None
-    return block_id
+    return block_id, folded
 
 
-def fold_one_hot_reductions(device_ir: DeviceIR) -> int:
-    """Fold every matching sum of every graph; the number folded.
+def fold_one_hot_reductions(
+    device_ir: DeviceIR,
+) -> dict[torch.fx.Node, torch.fx.Node]:
+    """Fold every matching sum of every graph; return each folded sum with
+    the node that replaces it.
 
     The dims they summed over become ``retirable_reduction_block_ids``: a sum
     that was its dim's only user leaves the dim unused, and the lowering
@@ -468,16 +474,17 @@ def fold_one_hot_reductions(device_ir: DeviceIR) -> int:
     no reduction knobs.  ``folded_one_hot_sums`` counts the folds for the
     seed heuristics."""
     block_ids = []
+    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     for graph_info in device_ir.graphs:
-        folded = [
-            block_id
-            for node in list(graph_info.graph.nodes)
-            if (block_id := _fold(graph_info.graph, node)) is not None
-        ]
+        folded = False
+        for node in list(graph_info.graph.nodes):
+            if (fold := _fold(graph_info.graph, node)) is not None:
+                block_ids.append(fold[0])
+                replaced[node] = fold[1]
+                folded = True
         if folded:
             # The summands may have fed nothing but the sums.
             graph_info.graph.eliminate_dead_code(is_impure_node=is_impure_node)
-        block_ids.extend(folded)
     device_ir.retirable_reduction_block_ids.update(block_ids)
     device_ir.folded_one_hot_sums += len(block_ids)
-    return len(block_ids)
+    return replaced

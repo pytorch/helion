@@ -26,12 +26,14 @@ from typing import cast
 import weakref
 
 import torch
+from torch._prims_common import compute_required_storage_length
 from torch._subclasses import FakeTensor
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.utils.weak import WeakIdKeyDictionary
 
 from ... import exc
 from ..._compiler.cute.device_state import Tcgen05GroupedSchedulerMode
+from ..._compiler.cute.dtypes import CUTLASS_DTYPE_NAME
 from ..._compiler.cute.dtypes import cutlass_pointer_dtype
 from ..._compiler.cute.grouped_balanced_workers import balanced_workers_index_domain
 from ..._compiler.cute.grouped_d_shift import bounded_d_shift_index_domain
@@ -70,15 +72,20 @@ from ..._compiler.cute.tcgen05_constants import (
     TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE,
 )
 from ..._compiler.cute.tcgen05_constants import Tcgen05GroupedRuntimeTileField
+from ..._compiler.cute.tensormap_fetch_window import fetch_window_elements
+from ..._compiler.host_tensor_placeholders import module_globals
+from ..._compiler.host_tensor_placeholders import raise_unloaded_host_tensor
 from ..triton.launcher import get_num_sm
 from .arg_signature import ArgSignature
 from .arg_signature import FastpathTensorGuard
 from .arg_signature import ScalarArgFact
+from .arg_signature import TensorArgFact
 from .arg_signature import _CuteLastScalarArgGuard
 from .arg_signature import _CuteLastTensorArgGuard
 from .arg_signature import kernel_param_is_constexpr as _cute_kernel_param_is_constexpr
 from .arg_signature import pointer_alignment as _cute_pointer_alignment
 from .arg_signature import scalar_annotation as _cute_scalar_annotation
+from .arg_signature import schema_bakes_layout as _cute_schema_bakes_layout
 from .arg_signature import schema_pointer_alignment as _cute_schema_pointer_alignment
 from .arg_signature import (
     schema_with_pointer_alignment as _cute_schema_with_pointer_alignment,
@@ -104,6 +111,7 @@ from .host_wrappers import HostWrapperContext
 from .host_wrappers import wrapped_grouped_descriptors
 from .host_wrappers.grouped_static import grouped_static_active_clusters
 from .host_wrappers.mma_dag import mma_dag_alias_guard as _mma_dag_alias_guard
+from .host_wrappers.mma_dag import tensor_byte_span
 from .host_wrappers.recurrences import build_chunk_prepare_tensor_maps
 from .host_wrappers.recurrences import build_chunk_recurrence_tensor_maps
 from .host_wrappers.recurrences import chunk_recurrence_tensor_map_specs
@@ -157,6 +165,7 @@ from .plan_facts import (
     tcgen05_grouped_scheduler_mode as _tcgen05_grouped_scheduler_mode,
 )
 from .plan_facts import tcgen05_plan_orientation as _tcgen05_plan_orientation
+from .strided_reads import read_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -178,11 +187,13 @@ def _append_cute_wrapper_plan(
     num_sm: int | None = None,
     schema_key: Sequence[tuple[object, ...]] | None = None,
     device: torch.device | None = None,
+    kernel_plans: Sequence[dict[str, object]] = (),
 ) -> None:
     """Append one wrapper plan's host setup to the ``@cute.jit`` wrapper body.
 
     Dispatches to the :class:`HostWrapperEmitter` registered for the plan's
-    kind (``helion.runtime.cute.host_wrappers``).
+    kind (``helion.runtime.cute.host_wrappers``).  ``kernel_plans`` are all
+    the wrapper plans of the kernel, ``plan`` among them.
     """
     context = HostWrapperContext(
         body=body,
@@ -192,6 +203,7 @@ def _append_cute_wrapper_plan(
         schema_key=schema_key,
         device=device,
         descriptors=wrapped_grouped_descriptors(plan),
+        kernel_plans=kernel_plans,
     )
     kind = plan["kind"]
     emitter = HOST_WRAPPER_EMITTERS.get(cast("str", kind))
@@ -406,6 +418,7 @@ def _create_cute_wrapper(
             num_sm=num_sm,
             schema_key=schema_key,
             device=device,
+            kernel_plans=wrapper_plans,
         )
     gathered_plans = [
         plan for plan in wrapper_plans if plan.get("kind") == "gathered_mma_tma"
@@ -428,7 +441,9 @@ def _create_cute_wrapper(
         if plan.get("kind") == "chunk_recurrence_warp_dv4"
     ]
     block_scaled_plans = [
-        plan for plan in wrapper_plans if plan.get("kind") == "block_scaled_mma"
+        plan
+        for plan in wrapper_plans
+        if plan.get("kind") in ("block_scaled_mma", "block_scaled_warp_mma_sm120")
     ]
     gdn_recurrence_plans = [
         plan for plan in wrapper_plans if plan.get("kind") == "gdn_recurrence_sm100"
@@ -912,28 +927,89 @@ def _aligned_copy(tensor: torch.Tensor) -> torch.Tensor:
     return copy.expand(tensor.size())
 
 
+def _copy_strided_reads(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy only elements in a read-only view, never a gap or racing spans."""
+    if src.numel() == 0:
+        return
+    # Collapse each densely covered inner interval before considering a
+    # split. Overlapping 16-byte windows at pitch 8 are one run of bytes,
+    # even if the outer rows are widely separated. An as_strided view uses
+    # the original storage offset and cannot cross an uncovered byte.
+    span, tail = read_prefix(zip(src.stride(), src.shape, strict=True))
+    shape = (span, *(size for step, size in tail))
+    strides = (1, *(step for step, size in tail))
+    src = src.as_strided(shape, strides)
+    dst = dst.as_strided(shape, strides)
+    split = None
+    smallest = None
+    for axis, (step, size) in enumerate(tail, 1):
+        candidate = (size, axis)
+        if smallest is None or candidate < smallest:
+            smallest = candidate
+        # A late axis may intersect the bounding interval of a much shorter
+        # earlier axis. Split the shorter contributor in that case.
+        if step < span and (split is None or smallest < split):
+            split = smallest
+        span += (size - 1) * step
+    if split is None:
+        dst.copy_(src)
+    else:
+        # Interlaced gapped views can have overlapping *bounds* even when
+        # their elements are disjoint. Copy the actual subviews on the same
+        # stream; any reused byte receives its identical source value.
+        size, axis = split
+        for i in range(size):
+            _copy_strided_reads(dst.select(axis, i), src.select(axis, i))
+
+
+def _aligned_strided_reads(tensor: torch.Tensor) -> torch.Tensor:
+    """Preserve physical pitches even through an under-aligned input view."""
+    copy = torch.empty_strided(
+        tensor.size(), tensor.stride(), dtype=tensor.dtype, device=tensor.device
+    )
+    _copy_strided_reads(copy, tensor)
+    return copy
+
+
 def _cute_stage_under_aligned_operands(
     cute_kernel: object, args: tuple[object, ...]
 ) -> tuple[tuple[object, ...], list[tuple[torch.Tensor, torch.Tensor]]] | None:
-    """Replace under-aligned staged operands by 16-byte-aligned copies.
+    """Replace under-aligned staged operands by aligned copies.
 
     Returns the launch arguments with each such operand replaced by
-    ``_aligned_copy`` and the (destination, copy) pairs to write back after
-    the launch, or None when every operand is aligned.
+    ``_aligned_copy`` (``_aligned_strided_reads`` for a physically indexed
+    read) and the (destination, copy) pairs to write back after the launch,
+    or None when every operand is aligned.
     """
     staged: list[object] | None = None
     copy_backs: list[tuple[torch.Tensor, torch.Tensor]] = []
     descriptor = cute_launch_descriptor(cute_kernel)
     for index, is_output in descriptor.staged_operands:
         tensor = args[index]
-        if (
-            not isinstance(tensor, torch.Tensor)
-            or tensor.data_ptr() % _CUTE_STAGED_OPERAND_ALIGNMENT == 0
-        ):
+        alignment = (
+            _CUTE_STAGED_OPERAND_ALIGNMENT
+            if is_output
+            else descriptor.staged_input_alignment
+        )
+        if not isinstance(tensor, torch.Tensor) or tensor.data_ptr() % alignment == 0:
             continue
+        if index in descriptor.launch_written_inputs:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a companion pipeline writes the row operand in the launch that "
+                f"reads it: the operand must be {alignment}-byte aligned",
+            )
         if staged is None:
+            # A new aligned allocation must never hide a forbidden alias
+            # between any original read and the caller's writable result.
+            guard = _mma_dag_alias_guard(cute_kernel, args)
+            if guard is not None:
+                guard.check(args)
             staged = list(args)
-        copy = _aligned_copy(tensor)
+        if index in descriptor.staged_strided_reads and not is_output:
+            copy = _aligned_strided_reads(tensor)
+        else:
+            copy = _aligned_copy(tensor)
         staged[index] = copy
         if is_output:
             copy_backs.append((tensor, copy))
@@ -1033,21 +1109,28 @@ def _tcgen05_split_k_workspace(
     tiles: int,
     splits: int,
     tile_elems: int,
+    persistent: bool = False,
 ) -> torch.Tensor:
     """The exchange workspace of a ``tcgen05_split_k`` GEMM: per output tile
+    (per CTA slot of a pair, for a persistent split: ``tiles`` counts both)
     the ``splits`` fp32 partial slabs of ``tile_elems`` elements, then one
-    u32 arrival counter per tile. The counters are zeroed once (the slabs
+    32-bit arrival counter per tile. The counters are zeroed once (the slabs
     are written before they are read) and the workspace is kept per
-    (device, geometry, stream, capture): the counters only ever grow (a
-    launch's CTAs derive their base from their ticket's period), so no
-    launch resets them, and the cached pointer stays valid for a captured
-    graph."""
+    (device, geometry, stream, capture): the flat split's counters only ever
+    grow (a launch's CTAs derive their base from their ticket's period), so
+    no launch resets them, and the cached pointer stays valid for a captured
+    graph.  A persistent split's reducer resets its tile's counter
+    instead (any split count), so the two kinds keep separate caches: a
+    flat launch would leave the persistent counters at a multiple of the
+    split rather than at zero."""
     partial_bytes = tiles * splits * tile_elems * 4
     counter_bytes = -(-tiles * 4 // 256) * 256
     stream_handle, capture_id = _cuda_stream_capture_context(device)
     return _cached_exchange_workspace(
         cute_kernel,
-        "_helion_tcgen05_split_k_workspace_cache",
+        "_helion_tcgen05_persistent_split_k_workspace_cache"
+        if persistent
+        else "_helion_tcgen05_split_k_workspace_cache",
         (
             device.type,
             device.index,
@@ -1396,8 +1479,21 @@ def _validate_tcgen05_grouped_device_split_sizes(
         raise exc.BackendUnsupported(
             "cute", "bounded output shift requires immutable pure device-worklist maps"
         )
-    if plan.get("balanced_workers") is True and not (
-        _tcgen05_plan_orientation(plan) == "mn"
+    retire_idle = plan.get("balanced_workers") == "retire_idle"
+    if (retire_idle or plan.get("balanced_workers") is True) and not (
+        (
+            (not retire_idle and _tcgen05_plan_orientation(plan) == "mn")
+            or (
+                retire_idle
+                and _tcgen05_plan_orientation(plan) == "nm"
+                and plan.get("borrowed_d_dtype") is not None
+                and not plan.get("immutable_ab_tensormaps")
+                and not plan.get("full_allocation_b")
+                and plan.get("device_layout_kind") == "offsets"
+                and plan.get("cluster_n", 1) == 1
+                and plan.get("l2_swizzle_size", 1) == 1
+            )
+        )
         and plan.get("cluster_m") == 2
         and plan.get("cluster_n", 1) in (1, 2)
         and (
@@ -1413,8 +1509,8 @@ def _validate_tcgen05_grouped_device_split_sizes(
         is Tcgen05GroupedSchedulerMode.DEVICE_GROUP_SEARCH
         and balanced_workers_index_domain(
             group_count,
-            m_size,
-            n_size,
+            n_size if retire_idle else m_size,
+            m_size if retire_idle else n_size,
             _plan_int_value(plan, "bm"),
             _plan_int_value(plan, "bn") * _plan_int_value(plan, "cluster_n"),
         )
@@ -1474,7 +1570,9 @@ def _tcgen05_grouped_device_split_total_clusters(
     """Return a value-independent bound for device split-size metadata.
 
     The kernel clips every raw group interval to the packed ``[0, M)`` extent,
-    so any one group can expose at most ``ceil(M / source_m_tile)`` row tiles,
+    and a worklist that places its rows, which keeps the rows of a group
+    behind that extent, takes the M rows of the source's row loop at most.
+    So any one group can expose at most ``ceil(M / source_m_tile)`` row tiles,
     regardless of split signs, sums, or overlaps.  Multiply that bound by G
     and by the output-column cluster count.  The wrapper caps the physical grid
     at the active-cluster limit, so this conservative logical bound does not
@@ -1732,17 +1830,32 @@ def _tcgen05_grouped_external_direct_cache_key(
     )
 
 
+def _tcgen05_d_tma_plans(cute_kernel: object) -> list[dict[str, object]]:
+    """The kernel's D TensorMap wrapper plans."""
+    return [
+        plan
+        for plan in cute_launch_descriptor(cute_kernel).plans
+        if plan.get("kind") == "tcgen05_d_tma"
+    ]
+
+
+def _tcgen05_ab_tma_plans(cute_kernel: object) -> list[dict[str, object]]:
+    """The kernel's A and B TensorMap wrapper plans."""
+    return [
+        plan
+        for plan in cute_launch_descriptor(cute_kernel).plans
+        if plan.get("kind") == "tcgen05_ab_tma"
+    ]
+
+
 def _tcgen05_grouped_direct_d_idx(
     cute_kernel: object,
     _plan: dict[str, object],
 ) -> int:
     d_plans = [
-        cast("dict[str, object]", candidate)
-        for candidate in getattr(
-            cast("Any", cute_kernel), "_helion_cute_wrapper_plans", ()
-        )
-        if cast("dict[str, object]", candidate).get("kind") == "tcgen05_d_tma"
-        and bool(cast("dict[str, object]", candidate).get("rank3_mnl_tensor"))
+        d_plan
+        for d_plan in _tcgen05_d_tma_plans(cute_kernel)
+        if bool(d_plan.get("rank3_mnl_tensor"))
     ]
     if len(d_plans) != 1:
         raise exc.BackendUnsupported(
@@ -1903,6 +2016,17 @@ class _Tcgen05GroupedWorklistCompatibilityClassifier:
 def _validate_tcgen05_grouped_direct_d_tensormap(
     tensor: torch.Tensor,
 ) -> None:
+    """Check the destination that the host builds direct pointer metadata
+    from.
+
+    The host takes each group's base and both strides of its table from
+    this tensor, and checks the groups' extents beside the tables
+    (``_build_tcgen05_grouped_static_metadata``). Tables that a caller
+    supplies (``external_direct_pointer_metadata``) are the caller's
+    contract: the device reads their pointers and strides, this tensor is
+    then a placeholder, and the launcher checks the tables' device, shapes,
+    dtypes and ranks, not their entries.
+    """
     if tensor.ndim != 2:
         raise exc.BackendUnsupported(
             "cute",
@@ -1916,6 +2040,13 @@ def _validate_tcgen05_grouped_direct_d_tensormap(
             "cute",
             "tcgen05 grouped direct pointer metadata requires non-negative "
             "int32 D strides",
+        )
+    # The device builds each group's map from the two strides of the table:
+    # columns that lie apart would be mapped as contiguous ones.
+    if int(tensor.stride(1)) != 1:
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped direct pointer metadata requires N-contiguous D",
         )
     alignment = 16
     if int(tensor.data_ptr()) % alignment != 0:
@@ -1931,13 +2062,1084 @@ def _validate_tcgen05_grouped_direct_d_tensormap(
         )
 
 
-def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+def _validate_tcgen05_grouped_placed_rows(
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    lhs: torch.Tensor,
+    dtype: object,
+) -> None:
+    """Refuse tensors a placed worklist would address outside their memory.
+
+    With or without the launch guard, the kernel reads ``routes[group, row]``
+    for every group and the rows below the compiled tag stride, and
+    ``owners[peer, slot]`` below the compiled slot count, and stores rows of
+    the compiled byte count at ``slot`` of either destination, as elements of
+    the compiled ``dtype``.
+    The launch tensors keep what the bind proved of the bound ones
+    (``match_row_placement``, and the worklist's output-store analysis for
+    the destinations' dtype and width): contiguous int32 tables, ``routes``
+    with a row for every group, and two contiguous destinations of one dtype
+    and shape.
+    """
+    routes = _tcgen05_grouped_dynamic_ab_tensor_arg(
+        plan, args, "route_index_idx", "routes"
+    )
+    owners = _tcgen05_grouped_dynamic_ab_tensor_arg(
+        plan, args, "inverse_owner_idx", "owners"
+    )
+    first = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "d_idx", "D")
+    other = _tcgen05_grouped_dynamic_ab_tensor_arg(
+        plan, args, "other_out_idx", "second D"
+    )
+    groups = _plan_int_value(plan, "group_count")
+    n = _plan_int_value(plan, "n_size")
+    slots = _plan_int_value(plan, "row_placement_slots")
+    tag_stride = _plan_int_value(plan, "row_placement_tag_stride")
+    if (
+        any(t.device != lhs.device for t in (routes, owners, first, other))
+        or any(t.dtype != torch.int32 for t in (routes, owners))
+        or routes.ndim != 2
+        or routes.shape[0] < groups
+        or routes.shape[1] != tag_stride
+        or owners.shape != (2, slots)
+        or any(str(t.dtype) != dtype or t.shape != (slots, n) for t in (first, other))
+        or not all(t.is_contiguous() for t in (routes, owners, first, other))
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "placed grouped rows need their bound route and owner tables "
+            "and two destinations of one dtype and layout",
+        )
+
+
+def _tcgen05_grouped_descriptor_plan(cute_kernel: object) -> dict[str, object] | None:
+    """The plan of the one output descriptor of a kernel with one matmul, or
+    ``None``: a kernel whose lanes store its values has no such descriptor,
+    one that names its output in several has no one plan (a static layout
+    with a tail in one direction alone names it in two), and in a kernel
+    with several matmuls a descriptor is not known to be this worklist's.
+
+    One matmul may have several operand plans, which name the same two
+    operands: a prefix-adaptive worklist holds a second set of operand
+    descriptors beside the first. A second matmul names others."""
+    plans = getattr(cast("Any", cute_kernel), "_helion_cute_wrapper_plans", ())
+    descriptors = [other for other in plans if other.get("kind") == "tcgen05_d_tma"]
+    operands = {
+        (other.get("lhs_idx"), other.get("rhs_idx"))
+        for other in plans
+        if other.get("kind") == "tcgen05_ab_tma"
+    }
+    if len(descriptors) != 1 or len(operands) != 1:
+        return None
+    return descriptors[0]
+
+
+def _tcgen05_grouped_descriptor_output(
+    cute_kernel: object, args: tuple[object, ...]
+) -> torch.Tensor | None:
+    """The tensor behind the output descriptor of a kernel with one matmul
+    (``_tcgen05_grouped_descriptor_plan``), or ``None``."""
+    descriptor = _tcgen05_grouped_descriptor_plan(cute_kernel)
+    index = None if descriptor is None else descriptor.get("d_idx")
+    if not isinstance(index, int) or index >= len(args):
+        return None
+    output = args[index]
+    return output if isinstance(output, torch.Tensor) else None
+
+
+def _tcgen05_grouped_row_span_fits_index_type(
+    cute_kernel: object, rows: int, row_stride: int
+) -> bool:
+    """Whether the kernel's index type holds the offset of the last of
+    ``rows`` rows that lie ``row_stride`` elements apart.
+
+    A grouped store reaches a group's rows at ``tensor.iterator + start *
+    tensor.layout.stride[0]``, a product in the type that the kernel
+    computes its indices in: the caller passes the rows up to the last row
+    at which a group may start. The bind chooses that type from the element
+    counts of its own tensors (32 bits unless one of them needs more, or
+    the kernel's ``index_dtype`` setting says otherwise), so a launch with
+    another tensor can pass it: a group that starts at row 128 of rows
+    2**25 elements apart wraps a 32-bit product to zero. The device adds
+    the product to the pointer as a signed number whatever the sign of the
+    type, so an unsigned index type holds the same offsets as the signed
+    type of its width: half its range. The generated module states the
+    width of the type on the kernel object (``_helion_cute_index_bits``,
+    ``host_metadata.post_kernel_metadata_statements``), for every kernel
+    with a plan whose D TensorMap the device builds or whose A and B maps
+    the device rewrites, and in every render: the module that the bound
+    kernel compiles, the text of ``to_code`` that a caller executes, and the
+    module that the Inductor lowering renders. A kernel without the record
+    is not judged.
+    """
+    bits = getattr(cast("Any", cute_kernel), "_helion_cute_index_bits", None)
+    if not isinstance(bits, int):
+        return True
+    return (rows - 1) * row_stride < 1 << (bits - 1)
+
+
+def _validate_tcgen05_grouped_dynamic_ab_base_offsets(
+    cute_kernel: object,
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    last_start: int,
+    last_group: int,
+) -> None:
+    """Hold the bases of the A and weight maps that the device builds to the
+    kernel's index type.
+
+    A kernel that rewrites its maps starts each group's A map at
+    ``A.iterator + start * A.layout.stride[0]`` and its weight map at
+    ``weights.iterator + group * weights.layout.stride[0]``: two products in
+    the type that the kernel computes its indices in, as the base of the
+    group's D map is (``_tcgen05_grouped_row_span_fits_index_type``, which
+    says how a launch passes that type). Rows of A that lie 2**26 elements
+    apart wrap a 32-bit product to zero for a group that starts at row 64,
+    and the kernel reads row 0; weights whose groups lie 2**31 elements
+    apart wrap the same way. ``last_start`` is the first row of the last
+    group that has rows and ``last_group`` the largest index of such a group
+    among the weights' groups, of a schedule that the host builds; a device
+    layout is not read here, its groups may start at any of the plan's rows
+    and be any of its groups, and the caller passes the last of each. A
+    ragged-K plan (``ragged_k_rows``) names no group here: its kernel forms
+    neither product, and the base of its maps is the same for every group
+    and lies in an operand's first row. Its launch passes the last row of
+    the left operand as ``last_start`` and the last row of the right
+    operand as ``last_group``. For an operand that is a matrix the product
+    asked about is then the start of that row, which the operands' own
+    check bounds more tightly (``_validate_tcgen05_ragged_k_operands``:
+    rows times the row stride below ``2**31``). A flat buffer has a
+    storage stride of one element: for it the product is the row's number,
+    and the buffer's pitch and elements are held by that check.
+
+    Not asked, because the device forms no product for them: tables of
+    direct pointers (each base is a 64-bit address that the host writes),
+    the immutable maps of the bounded output shift, and an operand of which
+    the plans say that it keeps the one descriptor that the host builds.
+    They say it of the device's first map where the weights are shared (the
+    grouped plan's ``shared_rhs``) or the map covers its allocation (the
+    A/B plan's ``full_allocation_a``), and of its second by the A/B plan's
+    ``full_allocation_b``; under the N,M orientation the first map is the
+    weights' and the second A's.
+
+    The plans do not say it of every map that is kept: an A/B plan records
+    ``full_allocation_b`` under the M,N orientation alone. So no N,M plan
+    says that A keeps its map, and some keep it: the one-CTA device
+    worklist and the two-CTA profiles that take its proof reach A through
+    one map of its allocation (``cute.domain_offset``), as a worklist with
+    a full-allocation A does, whose two maps both stay. A is asked for
+    these plans all the same, and the question refuses no launch that the
+    checks before this one admit. A keeps its map only under a proof that
+    takes maps of rank 2 over a device layout and bounds rows times K by
+    ``2**31 - 1`` (``_tcgen05_full_allocation_b_index_domain`` in
+    ``cute_mma.py``); a plan with maps of rank 2 launches on a compact A
+    alone and a device worklist on an A of the shape it was compiled for
+    (``_validate_tcgen05_grouped_dynamic_ab_tensormaps``), so the product
+    asked about is at most ``(rows - 1) * K``."""
+    if (
+        not bool(plan.get("dynamic_ab_tensormaps"))
+        or bool(plan.get("direct_pointer_metadata"))
+        or plan.get("bounded_output_shift") is True
+    ):
+        return
+    ab_plans = _tcgen05_ab_tma_plans(cute_kernel)
+    first_kept = bool(plan.get("shared_rhs")) or any(
+        bool(ab_plan.get("full_allocation_a")) for ab_plan in ab_plans
+    )
+    second_kept = any(bool(ab_plan.get("full_allocation_b")) for ab_plan in ab_plans)
+    weights_first = _tcgen05_plan_orientation(plan) == "nm"
+    lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
+    rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
+    a_kept, weights_kept = (
+        (second_kept, first_kept) if weights_first else (first_kept, second_kept)
+    )
+    if (
+        not a_kept
+        and not _tcgen05_grouped_row_span_fits_index_type(
+            cute_kernel, last_start + 1, int(lhs.stride(0))
+        )
+    ) or (
+        not weights_kept
+        and not _tcgen05_grouped_row_span_fits_index_type(
+            cute_kernel, last_group + 1, int(rhs.stride(0))
+        )
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic A/B TensorMaps require row and group "
+            "offsets that the kernel's index type holds",
+        )
+
+
+def _validate_tcgen05_grouped_dynamic_d_tensormap(
+    cute_kernel: object,
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    schedule: tuple[int, int, int] | None = None,
+) -> None:
+    """Hold the destination of a device-built D TensorMap to what the
+    compiled kernel addresses.
+
+    A grouped plan with ``dynamic_d_tensormap`` builds each group's D
+    TensorMap on the device, from the destination's pointer and the strides
+    of the layout that the launch passes. A TensorMap addresses a base on a
+    16-byte boundary, outer strides that are multiples of 16 bytes and an
+    innermost dimension that is contiguous, and the device builds the
+    descriptor without asking. The bind judges the destination it traced
+    by what it knows of it, and a bind that is not held keeps the worklist
+    configs that it had. So every launch is held to the requirements here,
+    the kernel's own destination and any other that its guards do not cover
+    (the launcher of a compiled config called with another destination, a
+    kernel that the Inductor lowering renders for a graph that keeps a
+    stride of the destination symbolic), beside the validation of A and the
+    weights (``_validate_tcgen05_grouped_dynamic_ab_tensormaps``):
+
+    - the columns are contiguous, and the row stride and the base are
+      multiples of 16 bytes. A D plan that stages the destination
+      column-major (``d_column_major``) is refused as not validated: each
+      group's map starts at a row of the destination, and rows one element
+      apart put it off a boundary;
+    - the destination has the rows and columns that the schedule reaches:
+      the device sizes each group's map by the schedule, not by the
+      destination. ``schedule`` is that reach where the host builds the
+      schedule (the largest ``start + size`` of its groups, its widest
+      group and the first row of its last group that has rows,
+      ``_build_tcgen05_grouped_static_metadata``). A device layout is not
+      read here: the plan's ``m_size`` and ``n_size`` stand for its reach;
+    - the kernel's index type holds the offset of the first row of every
+      group, the product that the device forms
+      (``_tcgen05_grouped_row_span_fits_index_type``): of the last start of
+      a schedule that the host builds, and of the last of the plan's rows
+      under a device layout, whose groups may start at any of them.
+
+    The refusal comes before the grouped kernel launches and before any
+    write to the destination (the tensors of a host-built schedule are made
+    first).
+
+    A plan with direct pointer metadata takes each group's base and strides
+    from tables. Tables that the host builds are checked where they are
+    built (``_validate_tcgen05_grouped_direct_d_tensormap``, the groups'
+    extents beside the tables); tables that the caller supplies
+    (``external_direct_pointer_metadata``) are the caller's contract, and
+    the launcher checks their device, shapes, dtypes and ranks, not their
+    entries. The D plans of one kernel may be several maps of one
+    destination (the full tiles' and the edge tiles'); D plans of more than
+    one destination do not say which of them the grouped plan stores
+    through, and are left as they are, as is a destination that is no
+    tensor argument.
+
+    A destination of another rank than two is refused. The device builds
+    the map from the first two dimensions of whatever tensor the launch
+    passes, their sizes and strides (``host_wrappers/tcgen05.py``), and
+    starts each group's map at the group's first row times the stride of
+    the first: launched with ``backing[:128].unsqueeze(-1)``, a kernel
+    compiled for 256 rows would store behind the view as it does for
+    ``backing[:128]``, and a ``[1, N, 1]`` tensor would be stored far past
+    its end.
+    """
+    if not bool(plan.get("dynamic_d_tensormap")) or bool(
+        plan.get("direct_pointer_metadata")
+    ):
+        return
+    d_plans = _tcgen05_d_tma_plans(cute_kernel)
+    indices = {d_plan.get("d_idx") for d_plan in d_plans}
+    if len(indices) != 1:
+        return
+    (d_idx,) = indices
+    if not isinstance(d_idx, int) or d_idx >= len(args):
+        return
+    output = args[d_idx]
+    if not isinstance(output, torch.Tensor):
+        return
+    if output.ndim != 2:
+        raise exc.BackendUnsupported(
+            "cute",
+            "a grouped kernel starts each group's descriptor at a row of its "
+            "output: it launches on an output of two dimensions",
+        )
+    if any(bool(d_plan.get("d_column_major")) for d_plan in d_plans):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap is not validated for a "
+            "column-major D plan",
+        )
+    if int(output.stride(1)) != 1:
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires N-contiguous D",
+        )
+    alignment = 16
+    if (
+        int(output.data_ptr()) % alignment != 0
+        or int(output.stride(0)) * output.element_size() % alignment != 0
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires a 16-byte-aligned D "
+            "base and row stride",
+        )
+    if schedule is None:
+        m_size, n_size = plan.get("m_size"), plan.get("n_size")
+        rows = m_size if isinstance(m_size, int) else None
+        columns = n_size if isinstance(n_size, int) else None
+        # (a group of a device layout may start at any of the rows)
+        last_start = (int(output.size(0)) if rows is None else rows) - 1
+        reach = "the kernel was compiled for"
+    else:
+        rows, columns, last_start = schedule
+        reach = "the schedule of this launch reaches"
+    if (rows is not None and int(output.size(0)) < rows) or (
+        columns is not None and int(output.size(1)) < columns
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires a D of at least the "
+            f"rows and columns that {reach}",
+        )
+    if not _tcgen05_grouped_row_span_fits_index_type(
+        cute_kernel, last_start + 1, int(output.stride(0))
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires row offsets that the "
+            "kernel's index type holds",
+        )
+
+
+def _validate_compiled_dtypes(cute_kernel: object, args: tuple[object, ...]) -> None:
+    """Compare a launch's tensors with the element types its kernel names.
+
+    A raw launch takes new tensors without a rebind, and the launcher builds
+    their pointers from their own element types. The MMA of a kernel, its
+    staged tiles and the boxes of its TensorMaps are of the compiled types
+    all the same, as are the copies and the shared memory of the raw warp
+    TF32 kernel, whatever the tensors of a launch hold, and the launcher's
+    other validations compare the operands' element types with each other at
+    most.
+
+    Every argument for which the kernel names a type is compared with it: a
+    type that a plan names, and one that a native module without a plan for
+    its tensors states (``_helion_cute_compiled_dtypes``). The kernel's
+    launch descriptor holds them, read once from the plans and the module
+    (``CuteLaunchDescriptor.compiled_dtypes``). Where two plans name one
+    argument in two types, a tensor of either is taken: it is the tensor of
+    one of them.
+
+    A tensor whose type neither a plan nor its module's
+    ``_helion_cute_compiled_dtypes`` names is not compared: among them an
+    output that a tcgen05 kernel stores without a descriptor, and the
+    tensors of the kernel families whose plans name no type for them.
+    ``KNOWN_GAPS.md`` lists them under
+    cute-launch-takes-another-element-type."""
+    for index, dtypes in cute_launch_descriptor(cute_kernel).compiled_dtypes:
+        if not 0 <= index < len(args):
+            continue
+        tensor = args[index]
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        launched = CUTLASS_DTYPE_NAME.get(tensor.dtype)
+        if launched not in dtypes:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a kernel launches on tensors of the element types it was "
+                f"compiled for: argument {index} is "
+                f"{launched or tensor.dtype}, and the kernel was compiled for "
+                f"{' or '.join(dtypes)}",
+            )
+
+
+def _validate_held_layouts(cute_kernel: object, args: tuple[object, ...]) -> None:
+    """Hold a launch to what its kernel's plans name of the layout of
+    integers that the kernel reads its groups from on the device.
+
+    A raw launch takes new tensors without a rebind, and the kernel reads
+    the layout as its bind compiled it: the prologue of a worklist loads
+    each entry by the width of the launch's type and converts it to the type
+    of the bind, and a row union loads the entries at the positions of the
+    bind's offsets. A plan that names what it compiled is held to it
+    (``CuteLaunchDescriptor``), by the tensor's metadata alone: no entry is
+    read, so the launch is judged the same whatever the tensor holds, under
+    CUDA graph capture as outside it.
+
+    - ``held_layouts``: a worklist whose plan names the element type of its
+      layout (``device_layout_dtype``). A layout of any other element type
+      is refused. A narrower signed one is refused with the rest: its
+      entries are read right, but the kernel computes them in the bind's
+      type, without the wrap that the source's arithmetic has in the
+      launch's, so such a worklist runs on the one type in which the
+      kernel's arithmetic is the source's.
+    - ``held_offsets``: a row union into an output that is proved fresh,
+      which no guard holds. Its plan names the sizes of the offsets, one
+      entry more than the groups, and, where the kernel compiled it (the
+      register-MMA row union), their stride.
+    - ``held_strides``: the tensors of a register-MMA GEMM, whose body
+      walks the tiles of its bind's extents and addresses its operands, its
+      outputs and the tensors of its epilogue by the strides of its bind.
+      A tensor that the body loads is refused with other sizes (one of
+      fewer rows would be read past its end; A stored in place with
+      more rows would keep rows that the source computes, and every
+      tensor that the body both loads and stores is held with it, an
+      epilogue input stored in place too). A tensor that it stores
+      into and does not load is refused with less of a dimension than the
+      bind's had, and launched with more: the body stores the bind's
+      extents alone, and an output with rows to spare holds them where
+      the kernel addresses them (``_check_compiled_layout`` of the alias
+      guard lets a stored tensor have more elements too). A tensor of
+      other strides is
+      refused: a transposed contiguous operand of the same sizes would be
+      read in the bind's order. A stride that addresses nothing is not
+      compared: that of a dimension of which the bind had fewer than two
+      elements (the alias guard has the same rule).
+
+    A plan that names neither is compared with nothing here, and the checks
+    that follow hold its layout as they did: a worklist's own check takes an
+    int32 or an int64 layout, whichever its bind had, and a worklist into a
+    guarded caller's output is held to the bound type of every read
+    (``borrowed_read_layouts``). (KNOWN_GAPS.md,
+    ``cute-grouped-launch-reads-offsets-of-another-integer-type``.)"""
+    descriptor = cute_launch_descriptor(cute_kernel)
+    for position, compiled in descriptor.held_layouts:
+        if (
+            position < len(args)
+            and isinstance(layout := args[position], torch.Tensor)
+            and str(layout.dtype) != compiled
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "the layout of this grouped launch has the element type "
+                f"{layout.dtype}, and its kernel was compiled for {compiled}, "
+                "the type of its bind: the kernel loads each entry by the "
+                f"launch's width and converts it to {compiled}, and this "
+                "worklist is launched on a layout of that type alone",
+            )
+    for position, sizes, strides in descriptor.held_offsets:
+        if position >= len(args) or not isinstance(args[position], torch.Tensor):
+            continue
+        offsets = cast("torch.Tensor", args[position])
+        if tuple(offsets.shape) != sizes:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a row union launches on offsets of the shape it was compiled "
+                f"for: argument {position} is {tuple(offsets.shape)}, and the "
+                f"kernel was compiled for {sizes}, one entry more than its "
+                "groups, which it loads whatever the tensor of a launch holds",
+            )
+        if strides is not None and offsets.stride() != strides:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a row union launches on offsets of the strides it was "
+                f"compiled for: argument {position} has {offsets.stride()}, "
+                f"and the kernel was compiled for {strides}, by which it "
+                "reaches each entry",
+            )
+    for position, sizes, strides, stored in descriptor.held_strides:
+        if position >= len(args) or not isinstance(args[position], torch.Tensor):
+            continue
+        tensor = cast("torch.Tensor", args[position])
+        if tensor.ndim != len(sizes) or any(
+            compiled is not None and (size < compiled if stored else size != compiled)
+            for size, compiled in zip(tensor.shape, sizes, strict=True)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "a register-MMA GEMM launches on tensors of the sizes it was "
+                f"compiled for: argument {position} is {tuple(tensor.shape)}, "
+                f"and the kernel was compiled for {sizes}, whose tiles it "
+                "walks whatever the tensor of a launch holds"
+                + (" (an output may hold more)" if stored else ""),
+            )
+        if any(
+            (size if compiled_size is None else compiled_size) > 1
+            and stride != compiled
+            for size, compiled_size, stride, compiled in zip(
+                tensor.shape, sizes, tensor.stride(), strides, strict=True
+            )
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "a register-MMA GEMM launches on tensors of the strides it "
+                f"was compiled for: argument {position} has {tensor.stride()}, "
+                f"and the kernel was compiled for {strides}, by which it "
+                "addresses each element",
+            )
+
+
+def _validate_index_reach(cute_kernel: object, args: tuple[object, ...]) -> None:
+    """Hold a launch to the reach that its kernel states
+    (``_helion_cute_index_reach``: the furthest offset of an element from
+    the first element of its tensor that the kernel's index type addresses,
+    and the positions of the kernel's tensors).
+
+    The generic lowering addresses an element by products of an index and a
+    stride in the type of its row indices, and a tensor whose last element
+    lies past that type's signed range is addressed outside its storage. A
+    kernel states the limit where its bind does not prove its tensors within
+    it and gave up a schedule whose launch checked them
+    (``cute_mma.launch_index_reach``): a launch with a tensor that lies
+    past the limit is refused, by its sizes and strides alone."""
+    stated = getattr(cast("Any", cute_kernel), "_helion_cute_index_reach", None)
+    if stated is None:
+        return
+    limit, positions = stated
+    for position in positions:
+        if position >= len(args) or not isinstance(args[position], torch.Tensor):
+            continue
+        tensor = cast("torch.Tensor", args[position])
+        span = compute_required_storage_length(tensor.shape, tensor.stride(), 0) - 1
+        if span > limit:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"argument {position} of this launch has its last element "
+                f"{span} elements from its first, and the kernel addresses "
+                f"at most {limit} with the index type of its bind: bind the "
+                "kernel with index_dtype=torch.int64 for such a tensor",
+            )
+
+
+def _tcgen05_grouped_b_staged_along_k(
+    plan: dict[str, object], kernel_plans: Sequence[dict[str, object]]
+) -> bool | None:
+    """Whether the kernel's wrapper stages the worklist's B along K; None
+    where no plan of ``kernel_plans`` builds A/B TensorMaps that take that
+    tensor for the MMA's A (an N,M worklist) or, with the worklist's A for
+    the MMA's A, for its B (an M,N one).
+
+    The N,M orientation computes ``C.T = B @ A.T``: the worklist's B (the
+    grouped ``(G, N, K)`` tensor, or the one shared ``(K, N)`` matrix) is the
+    MMA's A.  The bind takes it stored along K or along N, stages its tiles
+    along that axis and records the axis in the kernel's A/B plan
+    (``a_k_major``: K unless the plan says otherwise).  A tensor of the same
+    sizes stored along the other axis is another layout, which the wrapper
+    would stage along the plan's axis all the same.  Under the M,N
+    orientation the MMA's A is the worklist's A and its B the worklist's B,
+    whose axis the plan records the other way round (``b_k_major``: N
+    unless the plan says otherwise): the MMA's major mode, its stages of
+    the weights and the descriptors that a device worklist rewrites per
+    group are that layout's, so a launch with new weights keeps it.
+    """
+    for candidate in kernel_plans:
+        if candidate.get("kind") != "tcgen05_ab_tma":
+            continue
+        if candidate.get("lhs_idx") == plan.get("rhs_idx"):
+            return bool(candidate.get("a_k_major", True))
+        if (
+            _tcgen05_plan_orientation(plan) != "nm"
+            and candidate.get("lhs_idx") == plan.get("lhs_idx")
+            and candidate.get("rhs_idx") == plan.get("rhs_idx")
+        ):
+            return candidate.get("b_k_major") is True
+    return None
+
+
+def _validate_tcgen05_grouped_descriptor_output(
+    plan: dict[str, object], output: torch.Tensor | None
+) -> None:
+    """What a grouped launch asks of the output that the kernel stores
+    through its descriptors, beside the descriptors' own validation.
+    ``output`` is the tensor behind the one descriptor of a kernel with one
+    matmul (``_tcgen05_grouped_descriptor_output``), or ``None``. (A
+    worklist with placed rows has no descriptor of an output: its lanes
+    store, at two destinations that ``_validate_tcgen05_grouped_placed_rows``
+    holds to their shape.)
+
+    Where the device builds each group's descriptor
+    (``dynamic_d_tensormap`` without direct pointer metadata),
+    ``_validate_tcgen05_grouped_dynamic_d_tensormap`` has held the output to
+    what the kernel addresses: two dimensions, contiguous columns, a base
+    and a row stride on the 16-byte grid, the rows and columns that the
+    kernel reaches, and row offsets that its index type holds. One fact is
+    left to this check, which runs after it, so that the output it reads is
+    a matrix.
+
+    Rows that overlap (a row stride below the kernel's columns: an
+    expanded row, rows 16 bytes apart), of a device worklist: each would be
+    stored over the others. A kernel whose schedule the host builds is not
+    asked: it keeps the launches it had over such rows, as its bind keeps
+    its configs (``tcgen05_tma_store_destination_problems``).
+
+    A worklist with a bounded output shift stores through one fixed
+    descriptor over the whole output, which that validation is not for, so
+    the whole is asked here: the compiled shape, by whose rows the kernel
+    places the tiles of each group (``bounded_d_shift_index_domain``),
+    contiguous columns in rows that do not overlap, a 16-byte-aligned base
+    and a row stride that is a 16-byte multiple, which a TensorMap needs.
+
+    The bind judges the same layout of the tensor it sees where its layout
+    facts show it (``tcgen05_tma_store_destination_problems`` for the rows
+    each group's descriptor starts at, in either orientation, asked with
+    ``worklist_rows`` in a bind that is held), and the dispatch binds again
+    when the layout changes: there this is the check of a launch with new
+    tensors. A traced row stride of one element in a kernel without static
+    shapes may stand for a symbolic stride and is not judged, and a bind
+    that is not held keeps the configs it had: such a bind keeps its
+    worklist, and its launches meet this check on the output it was bound
+    for as on any other. (The output's element type is compared with the
+    compiled one where the operands' are, in
+    ``_validate_tcgen05_grouped_compiled_dtypes``.)"""
+    device_worklist = _tcgen05_grouped_device_split_sizes(plan)
+    shifted = plan.get("bounded_output_shift") is True
+    if output is None or not device_worklist:
+        return
+    m, n = _plan_int_value(plan, "m_size"), _plan_int_value(plan, "n_size")
+    if not shifted:
+        if m > 1 and output.stride(0) < n:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a device worklist stores each group at a row of its output: "
+                "rows that overlap would be stored over each other",
+            )
+        return
+    if output.shape != (m, n):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a device worklist with a bounded output shift launches on an "
+            "output of the shape it was compiled for",
+        )
+    if (
+        output.stride(1) != 1
+        or (m > 1 and output.stride(0) < n)
+        or int(output.data_ptr()) % 16
+        or int(output.stride(0)) * output.element_size() % 16
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a device worklist stores through its descriptor an output of "
+            "contiguous columns in rows that do not overlap, a 16-byte-aligned "
+            "base and a 16-byte row stride",
+        )
+
+
+def _tcgen05_grouped_program_tensor_span(tensor: torch.Tensor) -> int:
+    """The bytes from a tensor's first element to one past its last
+    (``tensor_byte_span``).  Of a compact tensor they are its own bytes,
+    read without a walk of its dimensions: the check that asks runs on every
+    launch of a program."""
+    return tensor.nbytes if tensor.is_contiguous() else tensor_byte_span(tensor)
+
+
+def _tcgen05_grouped_program_guard_is_kept(
+    plan: dict[str, object],
+    guard: dict[str, object] | None,
+    indices: list[object],
+    roles: list[object],
+) -> bool:
+    """Whether a launch keeps every tensor that the launch guard of a
+    worklist's program names: ``guard`` is the launch's alias plan (``None``
+    without one), ``indices`` and ``roles`` are the tensors its lanes
+    address (``_validate_tcgen05_grouped_program_tensors``).
+
+    The guard measures the bytes of the tensors a launch passes, and the
+    kernel addresses them from sizes it was compiled with: a span says what
+    the kernel touches only for a tensor whose layout the launch has
+    compared with the bound one.  A launch does that for the contraction's
+    operands and the worklist's layout, as for every device worklist, and
+    for the tensors the lanes address.  A guard that stores into a tensor
+    the lanes are not recorded to store, or that loads a tensor which is
+    none of these, would pass a launch on a span that nothing has checked."""
+    if guard is None:
+        return True
+    named = guard.get("tensor_idx")
+    stored = guard.get("stored")
+    if (
+        not isinstance(named, list)
+        or not isinstance(stored, list)
+        or len(named) != len(stored)
+    ):
+        return False
+    lanes = list(zip(indices, roles, strict=True))
+    operands = [plan.get(key) for key in ("lhs_idx", "rhs_idx", "layout_idx")]
+    return all(
+        (index, "store") in lanes
+        if is_store
+        else index in operands or (index, "load") in lanes
+        for index, is_store in zip(named, stored, strict=True)
+    )
+
+
+def _validate_tcgen05_grouped_program_tensors(
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    layout: torch.Tensor,
+    guard: dict[str, object] | None,
+) -> None:
+    """The tensors the lanes of a worklist's program address
+    (``program_tensor_idx``: the destinations they store and the fields of
+    its windows they load, ``tcgen05/worklist_program_store.py``).
+
+    No descriptor of the launch knows them.  The lanes store rows at the
+    sizes the code was compiled with: the rows and columns of a
+    destination, the elements a window is bounded by, the consecutive columns
+    a packet spans.  A launch with new tensors therefore keeps each one's
+    device (the ``layout``'s), element type, shape and strides, with the
+    launch guard or without it: a narrower destination would be stored past
+    its end.
+
+    The launch guard of such a worklist (``guard``: the launch's alias plan,
+    ``None`` without one) measures the tensors of the launch, and runs
+    behind this check.  A plan whose guard names a tensor that no check of
+    the launch keeps is refused
+    (``_tcgen05_grouped_program_guard_is_kept``).
+
+    The program was planned on proofs about the tensors the kernel was bound
+    with, which a launch with new ones keeps as well: a tensor the lanes
+    store shares no memory with another tensor they store or load, nor with
+    the worklist's ``layout``, which the prologue of every CTA loads between
+    the stores of the others (a store into it could give two work items of
+    one tile two readings of their group), nor with the contraction's two
+    operands (``lhs_idx`` and ``rhs_idx``: the packed rows and the weights),
+    which a work item loads between the stores of the others (a store into
+    them could have one work item of a tile contract what another has
+    stored).  Every grouped plan passes here on every launch that marshals
+    its arguments, whatever descriptors it makes; a launch that does not
+    marshal them has the tensors of one that did."""
+    indices = plan.get("program_tensor_idx")
+    if indices is None:
+        return
+    names = plan.get("program_tensor_names")
+    layouts = plan.get("program_tensor_layouts")
+    roles = plan.get("program_tensor_roles")
+    if (
+        not isinstance(indices, list)
+        or not isinstance(names, list)
+        or not isinstance(layouts, list)
+        or not isinstance(roles, list)
+        or not len(indices) == len(names) == len(layouts) == len(roles)
+        or not all(role in ("store", "load") for role in roles)
+        or not _tcgen05_grouped_program_guard_is_kept(plan, guard, indices, roles)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+    # (how a refusal names it, whether the lanes store it, its first byte,
+    # the byte behind its last) of every tensor.
+    spans: list[tuple[str, bool, int, int]] = []
+    for index, name, bound, role in zip(indices, names, layouts, roles, strict=True):
+        dtype, shape, strides = bound
+        tensor = args[index] if type(index) is int and 0 <= index < len(args) else None
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device != layout.device
+            or str(tensor.dtype) != dtype
+            or tuple(tensor.shape) != tuple(shape)
+            or tuple(tensor.stride()) != tuple(strides)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "a worklist's program launches on tensors of the device, element "
+                f"type, shape and strides it was compiled for; {name!r} is not one",
+            )
+        if size := _tcgen05_grouped_program_tensor_span(tensor):
+            first = int(tensor.data_ptr())
+            spans.append((repr(name), role == "store", first, first + size))
+    # The layout and the contraction's operands are tensors the worklist
+    # loads, though no lane does.
+    lhs, rhs = plan.get("lhs_idx"), plan.get("rhs_idx")
+    if (
+        type(lhs) is not int
+        or type(rhs) is not int
+        or not 0 <= min(lhs, rhs) <= max(lhs, rhs) < len(args)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+    for what, read in (
+        ("the worklist's layout", layout),
+        ("the contraction's packed rows", args[lhs]),
+        ("the contraction's weights", args[rhs]),
+    ):
+        if not isinstance(read, torch.Tensor):
+            raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+        if size := _tcgen05_grouped_program_tensor_span(read):
+            first = int(read.data_ptr())
+            spans.append((what, False, first, first + size))
+    for position, (name, is_store, first, behind) in enumerate(spans):
+        if not is_store:
+            continue
+        for other, _stored, other_first, other_behind in (
+            spans[:position] + spans[position + 1 :]
+        ):
+            if first < other_behind and other_first < behind:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a worklist's program stores into tensors that share no "
+                    f"memory with its other tensors; {name} overlaps {other}",
+                )
+
+
+def _tcgen05_grouped_program_stores_output(plan: dict[str, object]) -> bool:
+    """Whether the output of the worklist of ``plan`` (``d_idx``) is a
+    tensor that the lanes of its program store: False for a worklist without
+    a program.
+
+    A program's destination is one of the tensors its plan records with
+    their layouts, the ones with the role ``store``
+    (``_validate_tcgen05_grouped_program_tensors`` keeps them at every
+    launch).  The plan of a program whose output is not among them names no
+    layout for it and is refused."""
+    indices = plan.get("program_tensor_idx")
+    if indices is None:
+        return False
+    roles = plan.get("program_tensor_roles")
+    if (
+        not isinstance(indices, list)
+        or not isinstance(roles, list)
+        or len(indices) != len(roles)
+        or (plan.get("d_idx"), "store") not in zip(indices, roles, strict=True)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid worklist program plan")
+    return True
+
+
+def _tcgen05_ragged_k_window(
+    plan: dict[str, object], args: tuple[object, ...], key: str
+) -> tuple[torch.Tensor, int, int, int] | None:
+    """``(position tensor, index, pitch, elements)`` of an operand the plan
+    stores as rows of a flat buffer; ``None`` for a matrix operand.
+
+    The plan names the position vector's integer type: the kernel computes
+    the position in it, as the source does (a 32-bit product wraps, a
+    64-bit one does not), so a launch on a vector of the other width would
+    read other elements than the source.  The kernel loads the position at
+    the vector's own stride, so a view of every other element is taken as
+    it is."""
+    window = plan.get(key)
+    if window is None:
+        return None
+    if (
+        not isinstance(window, (list, tuple))
+        or len(window) != 5
+        or any(type(item) is not int for item in window[:4])
+        or window[4] not in ("torch.int32", "torch.int64")
+    ):
+        raise exc.BackendUnsupported("cute", f"invalid ragged-K window plan: {key}")
+    field_idx, index, pitch, elements, dtype = cast(
+        "tuple[int, int, int, int, str]", window
+    )
+    field = args[field_idx] if 0 <= field_idx < len(args) else None
+    if (
+        not isinstance(field, torch.Tensor)
+        or field.ndim != 1
+        or str(field.dtype) != dtype
+        or not 0 <= index < field.numel()
+        or pitch <= 0
+        or elements <= 0
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands in a flat buffer are positioned by a "
+            f"rank-1 {dtype.removeprefix('torch.')} vector, the type the "
+            "kernel was compiled to compute the position in",
+        )
+    return field, index, pitch, elements
+
+
+def _validate_tcgen05_ragged_k_operands(
     plan: dict[str, object],
     args: tuple[object, ...],
 ) -> None:
+    """The in-place operands of a ragged-K grouped GEMM (``ragged_k_rows`` on
+    the grouped plan: the rows each operand was bound with, left and right,
+    which are the rows of a matrix the kernel's descriptors cover): an
+    operand is a feature-contiguous ``[rows, features]`` matrix of rows at
+    least their features apart, as the bind admits it, whose rows the
+    per-group TensorMaps address as the K axis, or a contiguous rank-1
+    buffer holding such rows at a device-read position
+    (``ragged_k_{lhs,rhs}_window``: at least the elements the kernel was
+    compiled to stay inside, and a position vector of the integer type the
+    kernel computes the position in), and D is the dense ``[G * m, n]``
+    view of the output planes.  The three tensors have the element type the
+    kernel was compiled for (``ragged_k_dtype``): its MMA, staged tiles and
+    descriptors are of that type."""
+    lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
+    rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
+    output = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "ragged_k_d_idx", "D")
+    operand_rows = plan.get("ragged_k_rows")
+    if (
+        not isinstance(operand_rows, (list, tuple))
+        or len(operand_rows) != 2
+        or any(type(rows) is not int or rows < 1 for rows in operand_rows)
+    ):
+        raise exc.BackendUnsupported("cute", "invalid ragged-K row plan")
+    groups = _plan_int_value(plan, "group_count")
+    m_total = _plan_int_value(plan, "m_size")
+    n = _plan_int_value(plan, "n_size")
+    lhs_window = _tcgen05_ragged_k_window(plan, args, "ragged_k_lhs_window")
+    rhs_window = _tcgen05_ragged_k_window(plan, args, "ragged_k_rhs_window")
+    if (
+        _tcgen05_plan_orientation(plan) != "nm"
+        or not bool(plan.get("dynamic_ab_tensormaps"))
+        or not bool(plan.get("dynamic_d_tensormap"))
+        or _tcgen05_grouped_dynamic_ab_tensormap_rank(plan) != 2
+        or not _tcgen05_grouped_device_split_sizes(plan)
+        or groups <= 0
+        or m_total % groups
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands require the device N,M worklist with "
+            "rank-2 dynamic A/B and D TensorMaps",
+        )
+    pitches = []
+    fits = lhs.dtype in (torch.float16, torch.bfloat16) and str(lhs.dtype) == plan.get(
+        "ragged_k_dtype"
+    )
+    for tensor, features, window, rows in (
+        (lhs, m_total // groups, lhs_window, operand_rows[0]),
+        (rhs, n, rhs_window, operand_rows[1]),
+    ):
+        if window is None:
+            fits = (
+                fits
+                and tensor.ndim == 2
+                and tensor.size(1) == features
+                and tensor.size(0) >= rows
+                and tensor.stride(1) == 1
+                # Separate rows, as the bind admits them.
+                and int(tensor.stride(0)) >= features
+                # The elements in front of the last row the kernel reads,
+                # at the row stride, are counted in 32 bits (the bind's
+                # bound).
+                and rows * int(tensor.stride(0)) < 1 << 31
+            )
+            pitches.append(int(tensor.stride(0)) if tensor.ndim == 2 else 0)
+        else:
+            _field, _index, pitch, elements = window
+            fits = (
+                fits
+                and tensor.ndim == 1
+                and tensor.stride(0) == 1
+                and features <= pitch < 1 << 31
+                and tensor.numel() >= elements >= features
+            )
+            pitches.append(pitch)
+    if (
+        not fits
+        or rhs.dtype != lhs.dtype
+        or output.dtype != lhs.dtype
+        or output.shape != (m_total, n)
+        or output.stride() != (n, 1)
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands must be feature-contiguous [rows, m] and "
+            "[rows, n] matrices of separate rows (or flat buffers of such rows) "
+            "with 32-bit row starts and a dense [G * m, n] output, in the "
+            "FP16/BF16 element type the kernel was compiled for",
+        )
+    if any(
+        int(tensor.data_ptr()) % 16 or int(stride) * tensor.element_size() % 16
+        for tensor, stride in zip((lhs, rhs, output), (*pitches, n), strict=True)
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "ragged-K grouped operands require 16-byte-aligned bases and row strides",
+        )
+    # A matrix's descriptor is built for the tensor of this launch and starts
+    # at its first element for every group.  One built for rows that span the
+    # device's fetch window reads inside that window behind the matrix's
+    # first element (``tensormap_fetch_window``; the span decides, not the
+    # elements held): a matrix of rows that lie apart may span the window and
+    # end before the window does, and is refused, as the bind refuses it.  A
+    # flat buffer's descriptor is the plan's own.
+    window_bytes = fetch_window_elements(lhs.element_size()) * lhs.element_size()
+    for name, tensor, features, window in (
+        ("A", lhs, m_total // groups, lhs_window),
+        ("B", rhs, n, rhs_window),
+    ):
+        if window is not None:
+            continue
+        stride, itemsize = int(tensor.stride(0)), tensor.element_size()
+        ends = ((tensor.size(0) - 1) * stride + features) * itemsize
+        if tensor.size(0) * stride * itemsize >= window_bytes > ends:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"ragged-K grouped operand {name} spans the device's fetch window "
+                f"of {window_bytes} bytes by the distance of its rows and ends "
+                f"{ends} bytes behind its first element",
+            )
+
+
+def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    kernel_plans: Sequence[dict[str, object]] = (),
+) -> None:
+    """Hold a grouped worklist's A and B to the layouts its A/B TensorMaps
+    take.  ``kernel_plans`` are all the wrapper plans of the kernel, ``plan``
+    among them: the A/B plan says along which axis the wrapper stages B
+    (``_tcgen05_grouped_b_staged_along_k``).
+
+    A worklist that places its rows is held here to its two tables and its
+    two destinations as well (``_validate_tcgen05_grouped_placed_rows``),
+    behind the launch guard and without it. The output that the lanes of a
+    program store has no descriptor: the launch keeps the layout the plan
+    records for it, behind the guard as without it
+    (``_validate_tcgen05_grouped_program_tensors``)."""
+    if plan.get("ragged_k_rows") is not None:
+        _validate_tcgen05_ragged_k_operands(plan, args)
+        return
     lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
     rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
     rank = _tcgen05_grouped_dynamic_ab_tensormap_rank(plan)
+    if (dtype := plan.get("borrowed_d_dtype")) is not None:
+        # Raw launchers can receive new tensors without a DSL rebind. A span
+        # is meaningful only if it covers every address the compiled A/B/D
+        # descriptors and fixed group scheduler can issue.
+        layout = _tcgen05_grouped_static_layout_arg(plan, args)
+        output = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "d_idx", "D")
+        groups = _plan_int_value(plan, "group_count")
+        m = _plan_int_value(plan, "m_size")
+        n = _plan_int_value(plan, "n_size")
+        k = _plan_int_value(plan, "k_total_size")
+        length = groups + (_tcgen05_grouped_device_layout_kind(plan) == "offsets")
+        tensors = (lhs, rhs, layout)
+        bound = plan.get("borrowed_read_layouts")
+        actual = tuple((str(t.dtype), t.stride()) for t in tensors)
+        # A placed worklist stores rows of ``slots`` destination rows in two
+        # tensors, through two int32 tables; its lanes address the rows
+        # themselves, so the destinations need no TensorMap alignment, and
+        # the first one is contiguous as the bind asked of it
+        # (``_validate_tcgen05_grouped_placed_rows``), which a single row is
+        # under any row stride.
+        placed = plan.get("row_placement_slots") is not None
+        output_rows = _plan_int_value(plan, "row_placement_slots") if placed else m
+        # The lanes of a program store the output themselves as well, and it
+        # is not the contraction's [M, N]: a program's destination has
+        # columns and strides of its own (the gate of paired columns has
+        # half the contraction's), which the plan records and every launch
+        # keeps (``_validate_tcgen05_grouped_program_tensors``).  The guard
+        # keeps its device and element type, and what it keeps of the
+        # operands.
+        program = _tcgen05_grouped_program_stores_output(plan)
+        if (
+            actual != bound
+            or (lhs.shape, rhs.shape, layout.shape)
+            != ((m, k), (groups, n, k), (length,))
+            or any(t.device != lhs.device for t in (rhs, layout, output))
+            or str(output.dtype) != dtype
+            or (not program and output.shape != (output_rows, n))
+            or (not placed and not program and output.stride() != (n, 1))
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "grouped borrowed A/B/layout/D must match their bound device, dtype and layout",
+            )
+        if placed:
+            _validate_tcgen05_grouped_placed_rows(plan, args, lhs, dtype)
+        layout_alignment = _plan_int_value(plan, "borrowed_layout_alignment")
+        if (
+            layout_alignment not in (4, 8, 16)
+            or layout.data_ptr() % layout_alignment
+            or (not placed and not program and output.data_ptr() % 16)
+            or (not placed and not program and n * output.element_size() % 16)
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "grouped borrowed D needs a 16-byte-aligned base and row stride "
+                "and the layout must keep its proven alignment",
+            )
+    elif plan.get("row_placement_slots") is not None:
+        # A placed worklist without the guard addresses its tables and
+        # destinations with the same compiled sizes.
+        _validate_tcgen05_grouped_placed_rows(
+            plan, args, lhs, plan.get("row_placement_dtype")
+        )
     if lhs.ndim != 2:
         raise exc.BackendUnsupported(
             "cute",
@@ -1967,6 +3169,13 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             raise exc.BackendUnsupported(
                 "cute", "shared RHS worklist requires contiguous matrix storage"
             )
+        staged_along_k = _tcgen05_grouped_b_staged_along_k(plan, kernel_plans)
+        if staged_along_k is not None and rhs.stride(0 if staged_along_k else 1) != 1:
+            raise exc.BackendUnsupported(
+                "cute",
+                "shared RHS worklist requires the shared matrix stored along "
+                f"{'K' if staged_along_k else 'N'}, the axis its binding stages",
+            )
         rhs_outer_stride = rhs.stride(1) if rhs_k_contiguous else rhs.stride(0)
         if (
             int(lhs.data_ptr()) % 16
@@ -1984,6 +3193,21 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             "cute",
             "tcgen05 grouped dynamic A/B TensorMaps require rank-3 grouped B",
         )
+    if _tcgen05_grouped_device_split_sizes(plan):
+        k = _plan_int_value(plan, "k_total_size")
+        if (lhs.shape, rhs.shape) != (
+            (_plan_int_value(plan, "m_size"), k),
+            (
+                _plan_int_value(plan, "group_count"),
+                _plan_int_value(plan, "n_size"),
+                k,
+            ),
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "a device worklist launches on A and weights of the shapes it "
+                "was compiled for",
+            )
     if lhs.stride(1) != 1:
         raise exc.BackendUnsupported(
             "cute",
@@ -1995,16 +3219,79 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         and rhs.stride(2) == rhs.size(1)
         and rhs.stride(0) == rhs.size(1) * rhs.size(2)
     )
-    if rhs_mn_contiguous and _tcgen05_plan_orientation(plan) != "nm":
-        raise exc.BackendUnsupported(
-            "cute",
-            "MN-major grouped B is validated only for the N,M worklist path",
-        )
+    # Weights whose output dimension is the contiguous one (the transposed
+    # view of stored weights).  The N,M worklist reads them as its physical
+    # A; the M,N device worklist as its physical B, through the descriptors
+    # it rewrites per group, where it was compiled for them (the staged
+    # axis below; a kernel without an A/B plan of them was not).  No other
+    # M,N schedule has been run on that layout.
+    if (
+        rhs_mn_contiguous
+        and not rhs_k_contiguous
+        and _tcgen05_plan_orientation(plan) != "nm"
+    ):
+        if not _tcgen05_grouped_device_source_m_tile_supported(plan):
+            raise exc.BackendUnsupported(
+                "cute",
+                "MN-major grouped B is validated only for the N,M worklist path "
+                "and the M,N device worklist",
+            )
+        if _tcgen05_grouped_b_staged_along_k(plan, kernel_plans) is not False:
+            raise exc.BackendUnsupported(
+                "cute",
+                "MN-major grouped B at the launch of an M,N worklist that was "
+                "not compiled for it",
+            )
     if not (rhs_k_contiguous or rhs_mn_contiguous):
         raise exc.BackendUnsupported(
             "cute",
             "tcgen05 grouped dynamic A/B TensorMaps require contiguous K-major "
             "or MN-major grouped B",
+        )
+    # A kernel that rewrites its maps builds each group's maps with the
+    # extents of the schedule (of either rank), at the strides of the launch.
+    # A device worklist is held to its four sizes above: its layout is on the
+    # device, where the host does not read it, so that a launch on fewer rows
+    # of A under a layout that ends inside them, or on more rows or groups,
+    # which computed the right rows, is refused with the launches that read
+    # behind a view, from which the host cannot tell it. The fixed
+    # full-allocation maps hold their own. This holds the schedules the host
+    # builds. Where such a schedule gives every group the N or the K the
+    # kernel was compiled for (a caller's worklist, whose schedule takes no
+    # sizes a group; a static layout without ``n_sizes``), the launch is held
+    # to that N or K, in both directions: rows of a smaller K are read past
+    # their end and weights of fewer rows a group into the next group, the
+    # last of either past its operand; larger operands are read to the
+    # compiled N and K, the bind's part of them, which is not the product of
+    # the operands that were passed. Where the schedule sizes each group (a
+    # static layout's ``k_sizes``, and its ``n_sizes``), the kernel reads a
+    # group's own N and K: operands of another K or N that every group fits
+    # compute each group's product, and the launch is held to the schedule's
+    # largest K and N where the schedule is known
+    # (``_validate_tcgen05_grouped_static_layout_operands``; a table of
+    # direct pointers segment by segment, where it is built). An ordinary
+    # call binds anew for operands of other sizes: only a compiled function,
+    # or a binding made outside the kernel's cache, is handed them.
+    if bool(plan.get("dynamic_ab_tensormaps")):
+        k = _plan_int_value(plan, "k_total_size")
+        other_k = plan.get("k_sizes_idx") is None and (
+            int(lhs.size(1)) != k or int(rhs.size(2)) != k
+        )
+        other_n = plan.get("n_sizes_idx") is None and int(
+            rhs.size(1)
+        ) != _plan_int_value(plan, "n_size")
+        if other_k or other_n:
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05 grouped dynamic A/B TensorMaps require A[M,K] and "
+                "B[G,N,K] of the N and K the kernel was compiled for",
+            )
+    staged_along_k = _tcgen05_grouped_b_staged_along_k(plan, kernel_plans)
+    if staged_along_k is not None and rhs.stride(2 if staged_along_k else 1) != 1:
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic A/B TensorMaps require grouped B stored "
+            f"along {'K' if staged_along_k else 'N'}, the axis its binding stages",
         )
     if rank == 2:
         if lhs.stride(0) != lhs.size(1):
@@ -2067,7 +3354,9 @@ def _validate_tcgen05_grouped_fixed_tensormaps(
             "fixed full-allocation TensorMaps require a host N,M worklist with "
             "rank-2 immutable A/B/D descriptors",
         )
-    _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, args)
+    _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+        plan, args, cute_launch_descriptor(cute_kernel).plans
+    )
     lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
     rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
     n_size = _plan_int_value(plan, "n_size")
@@ -2092,12 +3381,9 @@ def _validate_tcgen05_grouped_fixed_tensormaps(
         )
 
     d_plans = [
-        cast("dict[str, object]", candidate)
-        for candidate in getattr(
-            cast("Any", cute_kernel), "_helion_cute_wrapper_plans", ()
-        )
-        if cast("dict[str, object]", candidate).get("kind") == "tcgen05_d_tma"
-        and bool(cast("dict[str, object]", candidate).get("fixed_tensormap"))
+        d_plan
+        for d_plan in _tcgen05_d_tma_plans(cute_kernel)
+        if bool(d_plan.get("fixed_tensormap"))
     ]
     if len(d_plans) != 1:
         raise exc.BackendUnsupported(
@@ -2157,6 +3443,57 @@ def _validate_tcgen05_grouped_worklist_nm(
             "cute",
             str(error),
         ) from None
+
+
+def _validate_tcgen05_grouped_static_layout_operands(
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    rows: int,
+    columns: int,
+    reduction: int,
+) -> None:
+    """Hold A and the weights of a launch to the reach of a static layout.
+
+    A kernel that builds each group's maps itself starts them at the
+    group's first row of A and at the group's weights, with the extents of
+    the schedule that the host builds from the layout and the sizes of the
+    launch: an A of fewer rows than that schedule reaches (``rows``, the
+    largest ``start + size`` of its groups) or of a smaller K than its
+    largest group's (``reduction``), or weights of fewer groups than the
+    layout names (the plan's count), of fewer rows a group than its widest
+    group (``columns``) or of a smaller K, would be read behind their view.
+    The schedule is cached by the layout tensors alone, so every launch is
+    asked, as its destination is
+    (``_validate_tcgen05_grouped_dynamic_d_tensormap``). More rows, groups,
+    columns or K than the schedule reaches are launched and not read: each
+    group's maps have the group's own extents, so the launch computes each
+    group's product whatever lies beyond them.
+
+    A caller's worklist is held row by row where its schedule is built
+    (``_build_tcgen05_grouped_static_metadata``) and cached with A's rows
+    and the weights' groups; a table of direct pointers is held segment by
+    segment there, and cached with the operands that it points into."""
+    if (
+        not bool(plan.get("dynamic_ab_tensormaps"))
+        or bool(plan.get("worklist_metadata"))
+        or bool(plan.get("direct_pointer_metadata"))
+    ):
+        return
+    lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
+    rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
+    if (
+        int(lhs.size(0)) < rows
+        or int(lhs.size(1)) < reduction
+        or int(rhs.size(0)) < _plan_int_value(plan, "group_count")
+        or int(rhs.size(1)) < columns
+        or int(rhs.size(2)) < reduction
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a static layout launches on an A of the rows and K, and on "
+            "weights of the groups, N and K, that the schedule of this "
+            "launch reaches",
+        )
 
 
 def _validate_tcgen05_grouped_runtime_direct_clc_grid(total_clusters: int) -> None:
@@ -2716,6 +4053,17 @@ def _build_tcgen05_grouped_static_metadata(
     problem_sizes = []
     total_clusters = 0
     has_n_tail = False
+    # The largest index, among the weights' groups, of the groups that have
+    # rows (the device multiplies it by the weights' group stride).
+    source_last_group = 0
+    # The rows and columns of D that the schedule reaches (the device sizes
+    # each group's D TensorMap by the group, not by the destination), and
+    # the last row at which a group starts (the device multiplies a group's
+    # first row by D's row stride).
+    destination_rows = destination_columns = destination_last_start = 0
+    # The largest K of those groups: with the widest group, what the
+    # schedule reaches of each row of A and of each group's weights.
+    source_k = 0
     for group_idx, actual_m in enumerate(sizes):
         group_n = n_size if n_sizes_values is None else n_sizes_values[group_idx]
         group_k = k_total_size if k_sizes_values is None else k_sizes_values[group_idx]
@@ -2760,6 +4108,15 @@ def _build_tcgen05_grouped_static_metadata(
                 "tcgen05 grouped scheduler requires each per-group K size to be "
                 "divisible by the CTA K tile",
             )
+        if actual_m > 0:
+            source_last_group = max(
+                source_last_group,
+                group_idx if real_groups is None else real_groups[group_idx],
+            )
+            destination_rows = max(destination_rows, starts[group_idx] + actual_m)
+            destination_columns = max(destination_columns, group_n)
+            destination_last_start = max(destination_last_start, starts[group_idx])
+            source_k = max(source_k, group_k)
         if worklist_nm:
             problem_sizes.append((group_n, actual_m, group_k, 1))
             total_clusters += ((group_n + scheduler_bm - 1) // scheduler_bm) * (
@@ -2859,7 +4216,9 @@ def _build_tcgen05_grouped_static_metadata(
                     if k_sizes_values is None
                     else k_sizes_values[metadata_idx]
                 )
-                if start + actual_m > int(direct_lhs.size(0)):
+                if start + actual_m > int(direct_lhs.size(0)) or group_k > int(
+                    direct_lhs.size(1)
+                ):
                     raise exc.BackendUnsupported(
                         "cute",
                         "tcgen05 grouped direct pointer metadata A segment exceeds "
@@ -2960,6 +4319,11 @@ def _build_tcgen05_grouped_static_metadata(
         runtime_tile_records=runtime_tile_records_tensor,
         direct_pointers=direct_pointers_tensor,
         direct_strides=direct_strides_tensor,
+        source_last_group=source_last_group,
+        destination_rows=destination_rows,
+        destination_columns=destination_columns,
+        destination_last_start=destination_last_start,
+        source_k=source_k,
     )
     entry = _Tcgen05GroupedStaticMetadataCacheEntry(
         layout_ref=weakref.ref(layout),
@@ -3163,9 +4527,20 @@ def _build_cute_schema_and_args(
     if signature is None:
         signature = _cute_arg_signature(cute_kernel, args)
     descriptor = cute_launch_descriptor(cute_kernel)
+    # Every launch that is marshalled, in front of the validations that this
+    # function makes of its plans: a kernel's MMA, its shared-memory tiles
+    # and its TensorMaps, and the raw warp TF32 kernel's copies, are of the
+    # element types they were compiled for, whatever the tensors of the
+    # launch hold. The layout of a grouped plan with a dynamic, non-immutable
+    # A/B TensorMap, a dynamic D TensorMap, or neither is validated earlier,
+    # where the launch's cache key is built. That of a plan with immutable
+    # A/B TensorMaps and no dynamic D TensorMap, such as the bounded output
+    # shift, is validated in this function, after the comparison.
+    _validate_compiled_dtypes(cute_kernel, args)
     # Universal MMA needs runtime tensor layouts for its SMEM-load guards.
-    # Full-tile tcgen05 wrapper schemas are specialized by problem shape and
-    # stride, while partial-tile paths still propagate runtime tensor layouts.
+    # Full-tile and TMA-clipped partial-tile tcgen05 wrapper schemas are
+    # specialized by problem shape and stride, while hybrid TMA+SIMT-fringe and
+    # other unbaked partial-tile paths keep runtime tensor layouts.
     if bake_tensor_shapes:
         if not _cute_bake_tensor_shapes_guard(cute_kernel):
             bake_tensor_shapes = False
@@ -3198,6 +4573,22 @@ def _build_cute_schema_and_args(
             _ndim, sizes_t, strides_t = fact.layout()
             launch_args.extend(sizes_t)
             launch_args.extend(strides_t)
+
+    # The static TensorMaps of the dense tcgen05 plans.  A key that bakes a
+    # tensor's layout is asked by the wrapper's emitter, once for the launches
+    # it serves; a wrapper whose key keeps the layout a runtime value serves
+    # every layout, so the live tensors are asked here: once for each set of
+    # tensors, since the launch-argument cache and the relaunch tiers reuse
+    # only what passed, under guards that hold every fact the rule reads.
+    # Here each stride reaches the wrapper as given, a dimension of one
+    # element's too, so every stride is asked, as the bind's proof asks it.
+    for tensor_map in descriptor.static_tensor_maps:
+        if not _cute_schema_bakes_layout(schema[tensor_map.index]):
+            fact = signature.entries[tensor_map.index]
+            assert isinstance(fact, TensorArgFact)
+            tensor_map.refuse_unless_described(
+                fact.alignment, fact.layout_facts(), baked=False
+            )
 
     owned_tensors: list[torch.Tensor] = []
     grouped_static_metadata: list[_Tcgen05GroupedStaticMetadataCacheEntry] = []
@@ -3257,19 +4648,31 @@ def _build_cute_schema_and_args(
     def append_grouped_tensormap_workspace(
         plan: dict[str, object],
         layout: torch.Tensor,
+        schedule: tuple[int, int, int] | None = None,
     ) -> None:
         workspace_name: str | None = None
         tensormap_count = 0
+        # The output behind the kernel's one descriptor: a device worklist is
+        # asked more of it than its descriptor's validation asks, behind the
+        # validations that were there, so that their refusals keep their texts.
+        descriptor_output = _tcgen05_grouped_descriptor_output(cute_kernel, args)
         if plan.get("bounded_output_shift") is True:
-            _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, args)
+            _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+                plan, args, descriptor.plans
+            )
+            _validate_tcgen05_grouped_descriptor_output(plan, descriptor_output)
             return
         if bool(plan.get("dynamic_ab_tensormaps")):
-            _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, args)
+            _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+                plan, args, descriptor.plans
+            )
             workspace_name = _plan_str_value(plan, "ab_tensormaps_arg")
             tensormap_count = 3 if bool(plan.get("dynamic_d_tensormap")) else 2
         elif bool(plan.get("dynamic_d_tensormap")):
             workspace_name = _plan_str_value(plan, "d_tensormaps_arg")
             tensormap_count = 1
+        _validate_tcgen05_grouped_dynamic_d_tensormap(cute_kernel, plan, args, schedule)
+        _validate_tcgen05_grouped_descriptor_output(plan, descriptor_output)
         if workspace_name is not None:
             workspace = _tcgen05_grouped_dynamic_tensormap_workspace(
                 cute_kernel,
@@ -3281,10 +4684,31 @@ def _build_cute_schema_and_args(
 
     for plan in _tcgen05_grouped_static_plans(cute_kernel):
         layout = _tcgen05_grouped_static_layout_arg(plan, args)
+        _validate_tcgen05_grouped_program_tensors(
+            plan, args, layout, descriptor.alias_plan
+        )
         if _tcgen05_grouped_device_split_sizes(plan):
             _validate_tcgen05_grouped_tensor_devices(layout, args)
             _validate_tcgen05_grouped_device_split_sizes(plan, layout)
             append_grouped_tensormap_workspace(plan, layout)
+            # (a group of a device layout may start at any of the plan's rows
+            # and be any of its groups; a ragged-K plan's are the packed
+            # template's, and the base of its kernel's maps, the same for
+            # every group, lies in an operand's first row, from where the
+            # kernel reaches the operand's last one: the rows the plan names
+            # for each operand, left and right)
+            ragged_k_rows = cast("tuple[int, int] | None", plan.get("ragged_k_rows"))
+            _validate_tcgen05_grouped_dynamic_ab_base_offsets(
+                cute_kernel,
+                plan,
+                args,
+                _plan_int_value(plan, "m_size") - 1
+                if ragged_k_rows is None
+                else ragged_k_rows[0] - 1,
+                _plan_int_value(plan, "group_count") - 1
+                if ragged_k_rows is None
+                else ragged_k_rows[1] - 1,
+            )
             total_name = _plan_str_value(plan, "total_clusters_arg")
             schema.append(("wrapper_host_scalar", total_name, "int"))
             launch_args.append(_tcgen05_grouped_device_split_total_clusters(plan))
@@ -3315,7 +4739,25 @@ def _build_cute_schema_and_args(
                 runtime_tile_records_tensor,
                 runtime_leading_extent=True,
             )
-        append_grouped_tensormap_workspace(plan, layout)
+        # The metadata is cached by the layout tensors, D is not part of its
+        # key: every launch's D is held to the rows and columns it reaches.
+        append_grouped_tensormap_workspace(
+            plan,
+            layout,
+            (
+                metadata_result.destination_rows,
+                metadata_result.destination_columns,
+                metadata_result.destination_last_start,
+            ),
+        )
+        # Nor are A and the weights of a static layout part of that key.
+        _validate_tcgen05_grouped_static_layout_operands(
+            plan,
+            args,
+            metadata_result.destination_rows,
+            metadata_result.destination_columns,
+            metadata_result.source_k,
+        )
         if direct_pointers_tensor is not None and direct_strides_tensor is not None:
             append_wrapper_tensor(
                 _plan_str_value(plan, "direct_pointers_arg"),
@@ -3325,6 +4767,13 @@ def _build_cute_schema_and_args(
                 _plan_str_value(plan, "direct_strides_arg"),
                 direct_strides_tensor,
             )
+        _validate_tcgen05_grouped_dynamic_ab_base_offsets(
+            cute_kernel,
+            plan,
+            args,
+            metadata_result.destination_last_start,
+            metadata_result.source_last_group,
+        )
         total_name = _plan_str_value(plan, "total_clusters_arg")
         schema.append(("wrapper_host_scalar", total_name, "int"))
         launch_args.append(total_clusters)
@@ -3338,15 +4787,17 @@ def _build_cute_schema_and_args(
         )
         param = _plan_str_value(plan, "param")
         tiles = int(cast("int", plan["tiles"]))
+        persistent = plan.get("persistent") is True
         tensor_args = [arg for arg in args if isinstance(arg, torch.Tensor)]
-        # The kernel baked the counter offset from its tile count: the grid
-        # must be exactly that many tiles times the split.
+        # The kernel baked the counter offset from its tile count: the flat
+        # grid must be exactly that many tiles times the split (a persistent
+        # grid walks the (tile, split) units through its scheduler).
         if (
             not tensor_args
             or splits <= 1
             or tile_elems <= 0
             or tiles <= 0
-            or grid[0] != tiles * splits
+            or (not persistent and grid[0] != tiles * splits)
         ):
             raise exc.BackendUnsupported("cute", "invalid tcgen05 split-K launch")
         workspace = _tcgen05_split_k_workspace(
@@ -3355,6 +4806,7 @@ def _build_cute_schema_and_args(
             tiles=tiles,
             splits=splits,
             tile_elems=tile_elems,
+            persistent=persistent,
         )
         schema.append(("wrapper_host_scalar", param, "int"))
         launch_args.append(int(workspace.data_ptr()))
@@ -3899,9 +5351,15 @@ def default_cute_launcher(
     if fastpath.__class__ is _CuteFastRelaunch:
         hit, result = fastpath.try_launch_raw(args, grid, kwargs)
     if not hit:
-        result = _default_cute_launcher_normalized(
-            cute_kernel, grid, args, kwargs, dict(kwargs)
-        )
+        try:
+            result = _default_cute_launcher_normalized(
+                cute_kernel, grid, args, kwargs, dict(kwargs)
+            )
+        except Exception as error:
+            # The CuTe DSL traces the kernel here: a use of an unloaded host
+            # tensor that it compiles fails on the placeholder naming it.
+            raise_unloaded_host_tensor(error, lambda: module_globals(cute_kernel))
+            raise
     if pending is not None:
         pending.finish()
     return result
@@ -4032,6 +5490,16 @@ def _launch_cute_marshalled(
             _cute_current_stream(),
         )
 
+    # A grouped schedule that reads its groups on the device is held to
+    # what its plans name of the layout: its element type, or the sizes and
+    # the stride of a row union's offsets. Asked of every launch that
+    # neither the fast relaunch nor the last launch serves: their guards
+    # compare each tensor's element type, sizes and strides, so a launch
+    # that they serve has the layout of one that passed here.
+    _validate_held_layouts(cute_kernel, args_tuple)
+    # A kernel that states the reach of its index type is held to it, on
+    # the same launches: the caches' guards compare sizes and strides.
+    _validate_index_reach(cute_kernel, args_tuple)
     signature = _cute_arg_signature(cute_kernel, args_tuple)
     launch = _build_cached_cute_schema_and_args(
         cute_kernel, args_tuple, grid_xyz, signature=signature

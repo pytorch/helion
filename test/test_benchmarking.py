@@ -24,6 +24,7 @@ import torch
 from helion._compiler.cute.autotune.flash_surface import enable_cute_flash_search
 from helion._testing import EXAMPLES_PACKAGE
 from helion._testing import import_example
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessCuteAvailable
 import helion.autotuner.benchmarking as benchmarking
 import helion.autotuner.metrics as autotune_metrics
@@ -4433,6 +4434,7 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
     ),
 )
 @skipUnlessCuteAvailable("binding a cute-backend kernel requires the CuTe DSL")
+@skipIfRefEager("reads the compiler's seeds, which ref mode does not compute")
 def test_attention_bound_varied_b200_compiler_seed_order_and_population(
     monkeypatch,
     kernel_name,
@@ -10987,11 +10989,13 @@ def test_cudagraph_replay_wraps_callable(monkeypatch):
 
     fake_cuda = _FakeCuda()
     monkeypatch.setattr(benchmarking, "torch", _fake_torch(fake_cuda))
-    monkeypatch.setattr(
-        helion_runtime,
-        "cute_cuda_graph",
-        lambda: _FakeCuteGraphContext(fake_cuda),
-    )
+    capture_streams = []
+
+    def cute_cuda_graph(*, stream):
+        capture_streams.append(stream)
+        return _FakeCuteGraphContext(fake_cuda)
+
+    monkeypatch.setattr(helion_runtime, "cute_cuda_graph", cute_cuda_graph)
     monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
     calls = []
 
@@ -11004,6 +11008,12 @@ def test_cudagraph_replay_wraps_callable(monkeypatch):
     assert replay() == 2
     assert calls == ["call", "call"]
     assert fake_cuda.graph_obj.replay_count == 1
+    # The capture names its own stream (not the process-wide default of
+    # ``torch.cuda.graph``), which waited for what the caller had queued,
+    # and the caller's stream waited for the warm-up call on it.
+    (stream,) = capture_streams
+    assert stream.waited_stream is fake_cuda.current_stream_obj
+    assert fake_cuda.current_stream_obj.waited_stream is stream
 
 
 def test_run_example_enables_cudagraph_only_for_final_benchmark(monkeypatch):

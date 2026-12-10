@@ -130,27 +130,29 @@ def test_bounds_keep_partial_outer_row_guards(width: int, dtype: torch.dtype) ->
 
 
 @pytest.mark.parametrize(
-    ("width", "dtype", "admitted"),
+    ("width", "dtype", "eligible"),
     [
         (32, torch.bfloat16, True),
         (16, torch.int32, False),
         (512, torch.bfloat16, False),
     ],
 )
-def test_bounds_admission_follows_the_short_row_seed_plan(
-    width: int, dtype: torch.dtype, admitted: bool
+def test_bounds_admission_follows_the_lone_row_structure(
+    width: int, dtype: torch.dtype, eligible: bool
 ) -> None:
-    # Reductions without a seed plan (too short for a vector group, or wider
-    # than one warp of packets) keep the knob out of their search space.
+    # The short rows' seed plan holds for a row of one warp of packets, not
+    # for one too short for a vector group or wider than a warp of packets;
+    # the knob opens on the lone lane-split row's structure
+    # (``CuteLaneSplitCtaRowHeuristic``) at every width and dtype.
     with mock_cuda_unavailable(), forbid_native_compile():
         bound = cpu_bind(_center_rows, (torch.empty(4096, width, dtype=dtype),))
         assert bound.host_function is not None
-        eligible = CutePersistentSubwarpRowsHeuristic.is_eligible(
+        short_rows = CutePersistentSubwarpRowsHeuristic.is_eligible(
             bound.env, bound.host_function.device_ir
         )
         enabled = bound.config_spec.cute_proven_bounds_enabled
-    assert eligible is admitted
-    assert enabled is admitted
+    assert short_rows is eligible
+    assert enabled
 
 
 @pytest.mark.parametrize(("width", "vector"), [(16, 8), (32, 16)])

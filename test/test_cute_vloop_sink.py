@@ -33,6 +33,7 @@ import torch
 
 import helion
 from helion._compiler.ast_read_writes import ReadWrites
+from helion._compiler.autotuner_heuristics import compiler_seed_specialization_facts
 from helion._compiler.cute import device_state
 from helion._compiler.cute import kernel_generators
 from helion._compiler.cute import sink_vector_loops
@@ -861,21 +862,26 @@ def test_a_lane_invariant_scalar_redefined_inside_the_segment_stays_per_lane(
     assert "v_3 = 0" in code
 
 
-def test_a_load_after_a_bound_atomic_rejects_the_config(cpu_only: None) -> None:
+def test_a_load_after_a_bound_atomic_waits_at_a_barrier(cpu_only: None) -> None:
     """``old = hl.atomic_add(count, [tile_n], 1); first = count[tile.id * B]``:
-    threads 1-3 read the element thread 0's atomic bumps, a race no barrier
-    can order in the body the reduction split rewrites, so the config is
-    refused."""
+    threads 1-3 read the element thread 0's atomic bumps, so a barrier
+    separates the atomic from the load.  The reduction's placeholder sits in
+    the row loop, whose own lane loop (``lane_0``) the reduction split
+    rewrites: the barrier in the tile's lane loop stays where it is placed
+    (the config was refused while any placeholder of the nest blocked every
+    barrier)."""
     x = torch.empty(1024, 1024, dtype=torch.bfloat16)
     count = torch.empty(1024, dtype=torch.float32)
-    with pytest.raises(
-        helion.exc.BackendUnsupported, match="a body a later pass rewrites"
-    ):
-        _cpu_code(
-            col_reduce_sum_atomic_then_load_static,
-            (x, count),
-            **_sink_config(block_sizes=[1024, 16], num_threads=[1, 4], vec=[1, 4]),
-        )
+    code = _cpu_code(
+        col_reduce_sum_atomic_then_load_static,
+        (x, count),
+        **_sink_config(block_sizes=[1024, 16], num_threads=[1, 4], vec=[1, 4]),
+    )
+    kernel = code[code.index("@cute.kernel") :]
+    atomic = kernel.index("cute.arch.atomic_add(")
+    barrier = kernel.index("cute.arch.sync_threads()", atomic)
+    load = kernel.index("count.layout.stride[0])).load()", atomic)
+    assert atomic < barrier < load
 
 
 def test_a_gathered_value_is_not_recomputed_after_the_atomic(cpu_only: None) -> None:
@@ -1165,6 +1171,77 @@ def test_trace_list_appends_outside_one_segment_are_unsupported() -> None:
     )
     # An append to a name that is no trace-time list is not judged here.
     assert check(body("for lane in range(8):", "    other.append(1)"), lists=("vals",))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _masked_column_sum(
+    mask: torch.Tensor, x: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    # better-benchmark sum_8a2f10cdd825: where(mask, 0, x) stored and summed
+    # over each split's 128 rows.
+    for tile_s, tile_c in hl.tile([mask.size(0), mask.size(2)]):
+        acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(mask.size(1)):
+            v = torch.where(
+                mask[tile_s, tile_r, tile_c],
+                0.0,
+                x[tile_s, tile_r, tile_c].to(torch.float32),
+            )
+            y[tile_s, tile_r, tile_c] = v.to(y.dtype)
+            acc = acc + torch.sum(v, -2)
+        out[tile_s, tile_c] = acc
+
+
+def _masked_column_sum_args(
+    device: str, columns: int = 512, rows: int = 128
+) -> tuple[torch.Tensor, ...]:
+    mask = torch.rand(8, rows, columns, device=device) < 0.3
+    x = torch.randn(8, rows, columns, device=device, dtype=torch.bfloat16)
+    return mask, x, torch.empty_like(x), torch.empty(8, columns, device=device)
+
+
+def _masked_sum_seed(vec: int) -> dict[str, object]:
+    # The column reduction's second seed (CuteColumnReductionHeuristic).
+    return {
+        "block_sizes": [1, 32, 128],
+        "num_threads": [1, 32 // vec, 32],
+        "cute_vector_widths": [1, vec, 1],
+        "cute_lane_layouts": ["blocked", "blocked", "strided"],
+        "cute_vloop_sink": True,
+        "cute_lane_unroll": 8,
+    }
+
+
+@pytest.mark.parametrize(("vec", "word"), [(8, "Uint64"), (4, "Uint32"), (2, "Uint16")])
+def test_sunk_bool_loads_read_byte_packets(cpu_only: None, vec: int, word: str) -> None:
+    # A bool load joins the sunk V-loop as one packed integer of its V bytes,
+    #     _vsink_vec_u0 = cute.arch.load(_vsink_ptr + ..., cutlass.Uint64)
+    #     tmp0 = cutlass.Uint8(_vsink_vec_u0 >> 8 * vec_lane_1 & 255) != cutlass.Uint8(0)
+    # where each lane loaded its own byte before.
+    code = _cpu_code(
+        _masked_column_sum, _masked_column_sum_args("cpu"), **_masked_sum_seed(vec)
+    )
+    assert re.search(rf"cute\.arch\.load\(_vsink_ptr[^\n]*cutlass\.{word}\)", code), (
+        code
+    )
+    assert re.search(r">> 8 \* vec_lane_\d+ & 255\) != cutlass\.Uint8\(0\)", code), code
+
+
+def test_masked_bool_loads_stay_scalar(cpu_only: None) -> None:
+    # An rdim of 100 that the 128-row tile does not fill: the bf16 input
+    # sinks into predicated packets, while the bool, whose packed integer has
+    # no predicated load here, keeps its per-lane loads.  (Refusing the
+    # segment for the bool kept the bf16 input scalar as well.)
+    code = _cpu_code(
+        _masked_column_sum,
+        _masked_column_sum_args("cpu", rows=100),
+        **_masked_sum_seed(8),
+    )
+    assert re.search(r"_vsink_vec\w* = _cute_load_v\w*_if\(", code), code
+    assert not re.search(
+        r"cute\.arch\.load\(_vsink_ptr[^\n]*cutlass\.Uint(64|32)\)", code
+    ), code
+    assert re.search(r"= \(mask\.iterator \+ [^\n]*\.load\(\)", code), code
 
 
 def test_knob_off_keeps_the_original_nest(cpu_only: None) -> None:
@@ -2486,6 +2563,36 @@ def test_strided_reduction_heuristic_skips_a_contiguous_row(cpu_only: None) -> N
     assert "cute_strided_reduction" not in bound.config_spec.autotuner_heuristics
 
 
+def test_strided_reduction_adds_half_packet_twin_when_maxed_narrow_underfills_sms(
+    cpu_only: None,
+) -> None:
+    """When the narrow 1-thread-per-column seed already hits 1024 reduction
+    threads and still launches fewer than num_sm // 2 CTAs (e.g. 116 bf16
+    columns at vec=4 -> 29 CTAs on 152 SMs), add a half-packet (vec=2) twin."""
+    with patch_target_facts(
+        capability=(10, 3), num_sm=152, smem_capacity_bytes=232448, is_hip=False
+    ):
+        long_spec = cpu_bind(
+            _column_sum, (torch.empty(25088, 116, dtype=torch.bfloat16),)
+        ).config_spec
+        long_seeds = _sunk_seeds(
+            long_spec, "block_sizes", "reduction_threads", "cute_vector_widths"
+        )
+        assert ([4], 1024, [1, 4]) in long_seeds or ([4], 1024, [4, 1]) in long_seeds
+        assert ([2], 1024, [1, 2]) in long_seeds or ([2], 1024, [2, 1]) in long_seeds
+
+        # Shorter reduction does not max out reduction_threads at 1024: no twin.
+        short_spec = cpu_bind(
+            _column_sum, (torch.empty(2048, 116, dtype=torch.bfloat16),)
+        ).config_spec
+        short_blocks = [
+            seed.config["block_sizes"]
+            for seed in short_spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+        assert [2] not in short_blocks
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _channel_affine_relu(
     x: torch.Tensor,
@@ -2921,11 +3028,23 @@ def _shift_rows_exp(
 def test_pointwise_heuristic_skips_the_hoist_where_no_rows_fit(
     cpu_only: None,
 ) -> None:
-    """Neither outer axis fits the seed's rows beside the other axis's
-    smallest tile: 16 images beside the spatial rows (and 8 spatial rows
-    under the images' 16), 16 query rows beside the heads (and no operand
-    along the columns that the query rows leave out).  A thread walking
-    those tiles would hold 1024 elements, so there is no seed."""
+    """When no outer axis fits the hoist (on gpt-oss's sink softmax normalize,
+    16 query rows beside 16 column lanes leave no thread for the heads, and on
+    ``outer[-1]`` both ``scores`` and ``mask[tile_q, tile_k]`` vary over
+    ``tile_q`` so no column operand is row-invariant), there is no seed."""
+    scores = torch.empty(64, 1000, 1000, dtype=torch.bfloat16)
+    mask = torch.empty(1000, 1000, dtype=torch.bfloat16)
+    row_max = torch.empty(64, 1000, dtype=torch.float32)
+    assert _hoist_seeds(cpu_bind(_shift_rows_exp, (scores, mask, row_max))) == []
+
+
+def test_pointwise_heuristic_falls_back_to_min_size_batch_for_3d_broadcast_hoist(
+    cpu_only: None,
+) -> None:
+    """On a 3-D tile where the search floor ``fragments[other].low`` leaves no
+    room for the rows (e.g. 16 images on a 512-image batch),
+    ``_broadcast_hoist_seeds`` retries the innermost outer axis ``outer[-1]``
+    with the batch axis at its true ``min_size`` (one image per CTA)."""
     grn = (
         torch.empty(512, 196, 256, dtype=torch.bfloat16),
         torch.empty(256),
@@ -2933,11 +3052,40 @@ def test_pointwise_heuristic_skips_the_hoist_where_no_rows_fit(
         torch.empty(512, 256),
         torch.empty(512),
     )
-    assert _hoist_seeds(cpu_bind(_grn_apply, grn)) == []
-    scores = torch.empty(64, 1000, 1000, dtype=torch.bfloat16)
-    mask = torch.empty(1000, 1000, dtype=torch.bfloat16)
-    row_max = torch.empty(64, 1000, dtype=torch.float32)
-    assert _hoist_seeds(cpu_bind(_shift_rows_exp, (scores, mask, row_max))) == []
+    grn_bound = cpu_bind(_grn_apply, grn)
+    (grn_seed,) = _hoist_seeds(grn_bound)
+    assert (
+        grn_seed["block_sizes"],
+        grn_seed["num_threads"],
+        grn_seed.get("cute_min_blocks_per_mp"),
+    ) == ([1, 64, 128], [1, 8, 16], 3)
+    grn_code = grn_bound.to_code(
+        grn_bound.config_spec.normalized_config(helion.Config(**grn_seed))
+    )
+    assert "_vsink_vec" in grn_code
+    grn_rows = ast.unparse(_loop(grn_code, "lane_1"))
+    for operand in ("gx", "beta", "gamma", "denom"):
+        assert f"{operand}.iterator" not in grn_rows
+
+    # Non-power-of-two channel count (``C=72``) on a 512-image batch also falls
+    # back to ``block_sizes[0] == 1`` with consecutive spatial rows.
+    grn72 = (
+        torch.empty(512, 784, 72, dtype=torch.bfloat16),
+        torch.empty(72),
+        torch.empty(72),
+        torch.empty(512, 72),
+        torch.empty(512),
+    )
+    grn72_bound = cpu_bind(_grn_apply, grn72)
+    (grn72_seed,) = _hoist_seeds(grn72_bound)
+    assert (grn72_seed["block_sizes"], grn72_seed["num_threads"]) == (
+        [1, 128, 64],
+        [1, 16, 8],
+    )
+    grn72_code = grn72_bound.to_code(
+        grn72_bound.config_spec.normalized_config(helion.Config(**grn72_seed))
+    )
+    assert "_vsink_vec" in grn72_code
 
 
 def test_pointwise_heuristic_skips_the_hoist_when_every_operand_varies_by_row(
@@ -3334,9 +3482,9 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
         == frozenset()
     )
     # The seed only enables sinking where the pass can fire: a zero-origin
-    # grid tile whose extent is a multiple of the vector width.
+    # grid tile whose extent is a multiple of an aligned vector width (>= 2).
     for kernel, shape in (
-        (col_reduce_sum_dynamic, (4000, 4002)),
+        (col_reduce_sum_dynamic, (4000, 4001)),
         (col_reduce_sum_from8_static, (1000, 1008)),
         (col_reduce_sum_from8_dynamic, (1000, 1008)),
     ):
@@ -3345,6 +3493,29 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
         assert not any(
             seed.config.get("cute_vloop_sink")
             for seed in declined.config_spec.compiler_seed_configs
+        )
+    # Even column extents that do not divide 8 take the widest aligned sub-16B
+    # vector width (2 for 4002, 4 for 4004), scale grid threads to keep 32-64B
+    # per row, and still sink.
+    for cols, expected_vec, expected_grid_threads in (
+        (4002, 2, 8),
+        (4004, 4, 4),
+    ):
+        sub_bound = cpu_bind(
+            col_reduce_sum_dynamic,
+            (torch.empty(4000, cols, dtype=torch.bfloat16),),
+        )
+        assert "cute_column_reduction" in sub_bound.config_spec.autotuner_heuristics
+        sub_seeds = [
+            seed
+            for seed in sub_bound.config_spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+        assert sub_seeds
+        assert sub_seeds[0].config["cute_vector_widths"] == [1, expected_vec]
+        assert sub_seeds[0].config["num_threads"][1] == expected_grid_threads
+        assert FRAGMENT_REDUCE in sub_bound.to_code(
+            sub_bound.config_spec.normalized_config(sub_seeds[0])
         )
     # What no metadata could change (a nonzero grid origin, a grid dim that
     # is not contiguous) registers no exact-metadata specialization, so such
@@ -3375,6 +3546,171 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
         ),
     )
     assert "cute_column_reduction" not in rows_bound.config_spec.autotuner_heuristics
+
+
+def test_column_reduction_heuristic_matches_transformed_nd_and_narrow_grids(
+    cpu_only: None,
+) -> None:
+
+    assert "device_num_sm" in compiler_seed_specialization_facts(
+        "cute", ["cute_column_reduction"]
+    )
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def sum_tree_3d(x: torch.Tensor) -> torch.Tensor:
+        s, r = x.size()
+        out = torch.empty([r], dtype=torch.float32, device=x.device)
+        q = s // 4
+        head = x[: q * 4].view(q, 4, r)
+        for tile_x in hl.tile(r):
+            acc = hl.zeros([tile_x], dtype=torch.float64)
+            for tile_r in hl.tile(q):
+                p0 = head[tile_r, 0, tile_x] + head[tile_r, 1, tile_x]
+                p1 = head[tile_r, 2, tile_x] + head[tile_r, 3, tile_x]
+                acc = acc + torch.sum((p0 + p1).to(torch.float64), 0)
+            out[tile_x] = acc.to(torch.float32)
+        return out
+
+    # Transformed 3-D view with stride-1 last dim matches and sinks. On a
+    # 114-SM GPU (512 // 8 = 64 < 114, 512 // 4 = 128 >= 114), only the
+    # 4-column seed joins (5 total); on 152 SMs, both 4- and 2-column seeds
+    # join (6 total), keying the binding on device_num_sm.
+    x_512 = torch.empty(4096, 512, dtype=torch.float32)
+    bound_114 = cpu_bind(sum_tree_3d, (x_512,), num_sm=114)
+    sunk_114 = [
+        seed
+        for seed in bound_114.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert len(sunk_114) == 5
+
+    bound_152 = cpu_bind(sum_tree_3d, (x_512,), num_sm=152)
+    assert "cute_column_reduction" in bound_152.config_spec.autotuner_heuristics
+    sunk_152 = [
+        seed
+        for seed in bound_152.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert len(sunk_152) == 6
+    narrow4 = [
+        seed
+        for seed in sunk_152
+        if seed.config["block_sizes"][0] == 4
+        and seed.config["num_threads"] == [2, 128]
+        and seed.config["cute_vector_widths"] == [2, 1]
+    ]
+    narrow2 = [
+        seed
+        for seed in sunk_152
+        if seed.config["block_sizes"][0] == 2
+        and seed.config["num_threads"] == [1, 256]
+        and seed.config["cute_vector_widths"] == [2, 1]
+    ]
+    assert len(narrow4) == 1
+    assert len(narrow2) == 1
+    for seed in (narrow4[0], narrow2[0]):
+        assert FRAGMENT_REDUCE in bound_152.to_code(
+            bound_152.config_spec.normalized_config(seed)
+        )
+
+    # Without a reported SM count, only the four base shapes are emitted.
+    with patch(
+        "helion._compiler.cute.autotune.heuristics.cute._device_num_sm",
+        return_value=None,
+    ):
+        no_sm = cpu_bind(sum_tree_3d, (x_512,))
+        no_sm_seeds = [
+            seed
+            for seed in no_sm.config_spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+        assert len(no_sm_seeds) == 4
+
+    # Wide column grids (4096 bf16 cols: 256 CTAs >= 152 SMs) keep only the
+    # four base shapes.
+    wide = cpu_bind(
+        col_reduce_sum_static,
+        (torch.empty(4096, 4096, dtype=torch.bfloat16),),
+        num_sm=152,
+    )
+    wide_seeds = [
+        seed
+        for seed in wide.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert len(wide_seeds) == 4
+
+    # Short reduced extents (rows < 32) clamp row_threads down so
+    # rows % row_threads == 0 and every emitted seed has >= 1 warp.
+    short = cpu_bind(
+        col_reduce_sum_static,
+        (torch.empty(12, 256, dtype=torch.float32),),
+        num_sm=152,
+    )
+    short_seeds = [
+        seed
+        for seed in short.config_spec.compiler_seed_configs
+        if seed.config.get("cute_vloop_sink")
+    ]
+    assert short_seeds
+    for seed in short_seeds:
+        assert seed.config["block_sizes"][0] % seed.config["num_threads"][0] == 0
+        assert seed.config["block_sizes"][1] % seed.config["num_threads"][1] == 0
+        assert seed.config["num_threads"][0] * seed.config["num_threads"][1] >= 32
+    assert short.to_code(short.config_spec.normalized_config(short_seeds[0]))
+
+    # An unaligned earlier load does not mask the reduction's own aligned
+    # direct 2-D source.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def copy_aux_and_sum(
+        aux: torch.Tensor, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, n = x.size()
+        out_aux = torch.empty([m, n], dtype=aux.dtype, device=aux.device)
+        out_sum = torch.empty([n], dtype=torch.float32, device=x.device)
+        for tile_x in hl.tile(n):
+            acc = hl.zeros([tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(m):
+                out_aux[tile_r, tile_x] = aux[tile_r, tile_x]
+                acc = acc + torch.sum(x[tile_r, tile_x].to(torch.float32), 0)
+            out_sum[tile_x] = acc
+        return out_aux, out_sum
+
+    aux_unaligned = torch.empty(4096, 513, dtype=torch.float32)[:, :512]
+    aux_bound = cpu_bind(copy_aux_and_sum, (aux_unaligned, x_512), num_sm=152)
+    assert "cute_column_reduction" in aux_bound.config_spec.autotuner_heuristics
+    assert any(
+        seed.config.get("cute_vloop_sink")
+        for seed in aux_bound.config_spec.compiler_seed_configs
+    )
+
+    # A 2-D column reduction over an elementwise product also matches.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def sum_prod_2d(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        m, n = a.size()
+        out = torch.empty([n], dtype=torch.float32, device=a.device)
+        for tile_x in hl.tile(n):
+            acc = hl.zeros([tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(m):
+                acc = acc + torch.sum(
+                    (a[tile_r, tile_x] * b[tile_r, tile_x]).to(torch.float32), 0
+                )
+            out[tile_x] = acc
+        return out
+
+    prod_bound = cpu_bind(
+        sum_prod_2d,
+        (
+            torch.empty(1024, 512, dtype=torch.bfloat16),
+            torch.empty(1024, 512, dtype=torch.bfloat16),
+        ),
+        num_sm=152,
+    )
+    assert "cute_column_reduction" in prod_bound.config_spec.autotuner_heuristics
+    assert any(
+        seed.config.get("cute_vloop_sink")
+        for seed in prod_bound.config_spec.compiler_seed_configs
+    )
 
 
 def _split_column_sum_fn(x: torch.Tensor, rows_per_split: hl.constexpr) -> torch.Tensor:
@@ -3541,9 +3877,10 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
     assert heuristic.register_facts(dynamic.env, dynamic.host_function.device_ir) == {
         "input_tensor_metadata"
     }
-    # A column dim that is not contiguous, or a column extent that is not a
-    # multiple of the vector width (60 of 64 contiguous columns), gets no
-    # seed; a one-axis grid is the column heuristic's.
+    # A column dim that is not contiguous, or an odd column extent (61 of 64
+    # contiguous columns), gets no seed; a one-axis grid is the column
+    # heuristic's.  Sub-16B aligned extents (60 -> vec=4, 58 -> vec=2) take
+    # scaled column threads and still sink.
     for kernel, args in (
         (
             split_column_sum_static,
@@ -3551,7 +3888,7 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
         ),
         (
             split_column_sum_static,
-            (torch.empty(4700, 64, dtype=torch.bfloat16)[:, :60], 600),
+            (torch.empty(4700, 64, dtype=torch.bfloat16)[:, :61], 600),
         ),
         (col_reduce_sum_static, (torch.empty(4096, 4096, dtype=torch.bfloat16),)),
     ):
@@ -3560,6 +3897,126 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
             "cute_split_column_reduction"
             not in declined.config_spec.autotuner_heuristics
         )
+    for cols, expected_vec, expected_shapes in (
+        (
+            60,
+            4,
+            [
+                ([1, 16, 128], [1, 4, 8]),
+                ([1, 32, 1024], [1, 8, 64]),
+                ([1, 32, 128], [1, 8, 4]),
+            ],
+        ),
+        (
+            58,
+            2,
+            [
+                ([1, 16, 128], [1, 8, 4]),
+                ([1, 32, 1024], [1, 16, 32]),
+                ([1, 32, 128], [1, 16, 2]),
+            ],
+        ),
+    ):
+        sub = cpu_bind(
+            split_column_sum_static,
+            (torch.empty(4700, cols, dtype=torch.bfloat16), 600),
+        )
+        sub_spec = sub.config_spec
+        assert "cute_split_column_reduction" in sub_spec.autotuner_heuristics
+        sub_seeds = [
+            s.config
+            for s in sub_spec.compiler_seed_configs
+            if s.config.get("cute_vloop_sink")
+        ]
+        assert [
+            (s["block_sizes"], s["num_threads"]) for s in sub_seeds
+        ] == expected_shapes
+        assert all(s["cute_vector_widths"] == [1, expected_vec, 1] for s in sub_seeds)
+        assert "_vsink_vec" in sub.to_code(
+            sub_spec.normalized_config(sub_spec.compiler_seed_configs[0])
+        )
+
+    # Stride-only alignment: 64 columns (16B-aligned extent) with row stride 66
+    # (4B-aligned) forces vec=2.
+    strided = cpu_bind(
+        split_column_sum_static,
+        (torch.empty(4700, 66, dtype=torch.bfloat16)[:, :64], 600),
+    )
+    assert "cute_split_column_reduction" in strided.config_spec.autotuner_heuristics
+    strided_seeds = [
+        s.config
+        for s in strided.config_spec.compiler_seed_configs
+        if s.config.get("cute_vloop_sink")
+    ]
+    assert strided_seeds and all(
+        s["cute_vector_widths"] == [1, 2, 1] for s in strided_seeds
+    )
+
+    # Sub-16B seeds decline heavy multi-accumulator carried loops (> 2
+    # loop-carried states, such as Welford var_mean), while 16B-aligned
+    # bindings keep their seeds.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def _three_acc_split(x: torch.Tensor) -> torch.Tensor:
+        split, rows, cols = x.size()
+        out = x.new_empty([split, cols], dtype=torch.float32)
+        for tile_s, tile_c in hl.tile([split, cols]):
+            a0 = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            a1 = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            a2 = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+            for tile_r in hl.tile(rows):
+                v = x[tile_s, tile_r, tile_c].to(torch.float32)
+                a0 = a0 + torch.sum(v, 1)
+                a1 = a1 + torch.sum(v * v, 1)
+                a2 = a2 + torch.sum(v * v * v, 1)
+            out[tile_s, tile_c] = a0 + a1 + a2
+        return out
+
+    heavy_sub = cpu_bind(
+        _three_acc_split, (torch.empty(8, 600, 60, dtype=torch.bfloat16),)
+    )
+    assert (
+        "cute_split_column_reduction" not in heavy_sub.config_spec.autotuner_heuristics
+    )
+    heavy_full = cpu_bind(
+        _three_acc_split, (torch.empty(8, 600, 64, dtype=torch.bfloat16),)
+    )
+    assert "cute_split_column_reduction" in heavy_full.config_spec.autotuner_heuristics
+
+
+def test_split_column_reduction_folds_threads_into_a_one_packet_column_tile(
+    cpu_only: None,
+) -> None:
+    """A column tile one packet wide, narrower than every main seed shape's
+    columns (8 bf16 or 4 fp32 columns, as GhostNet's channels-last BatchNorm
+    backward over 8 channels), takes those shapes with their column threads
+    folded into the row threads: one column thread over 32 row threads in
+    chunks of 128 rows, and over 128 row threads in whole splits; the
+    folded seeds render the sunk vector loop. A tile of two packets keeps
+    the shape that fits it, unfolded."""
+    for dtype, columns in ((torch.bfloat16, 8), (torch.float32, 4)):
+        x = torch.empty(4700, columns, dtype=dtype)
+        bound = cpu_bind(split_column_sum_static, (x, 600))
+        spec = bound.config_spec
+        seeds = [
+            s.config
+            for s in spec.compiler_seed_configs
+            if s.config.get("cute_vloop_sink")
+        ]
+        assert [(s["block_sizes"], s["num_threads"]) for s in seeds] == [
+            ([1, columns, 128], [1, 1, 32]),
+            ([1, columns, 1024], [1, 1, 128]),
+        ], (dtype, seeds)
+        for seed in seeds:
+            assert seed["cute_vector_widths"] == [1, columns, 1]
+        assert "_vsink_vec" in bound.to_code(spec.normalized_config(seeds[0]))
+    x = torch.empty(4700, 16, dtype=torch.bfloat16)
+    spec = cpu_bind(split_column_sum_static, (x, 600)).config_spec
+    seeds = [
+        s.config for s in spec.compiler_seed_configs if s.config.get("cute_vloop_sink")
+    ]
+    assert [(s["block_sizes"], s["num_threads"]) for s in seeds] == [
+        ([1, 16, 128], [1, 2, 16])
+    ]
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -3616,6 +4073,261 @@ def test_split_column_reduction_heuristic_takes_batched_and_broadcast_sums(
         ]
         assert len(sunk) == 3
         assert "_vsink_vec" in bound.to_code(spec.normalized_config(sunk[0]))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_column_store_sum(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """y = x + 1 stored and summed over the rows of each [z, s] split (a
+    fused producer, its store and Inductor's split channel sum)."""
+    zs, splits, rows, n = x.size()
+    out = torch.empty([zs, splits, n], dtype=torch.float32, device=x.device)
+    for tile_z, tile_s, tile_c in hl.tile([zs, splits, n]):
+        acc = hl.zeros([tile_z, tile_s, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            v = x[tile_z, tile_s, tile_r, tile_c].to(torch.float32) + 1
+            y[tile_z, tile_s, tile_r, tile_c] = v
+            acc = acc + torch.sum(v, dim=-2)
+        out[tile_z, tile_s, tile_c] = acc
+    return out
+
+
+def test_split_column_reduction_seeds_two_splits_per_thread(cpu_only: None) -> None:
+    """The split axis the loop nest tiles last (s, not z) takes a block of 2
+    as a vector of two in the fourth seed, over 4 column threads of fp32
+    packets and 16 row threads in chunks of 64 rows, when the grid keeps
+    1024 CTAs (64 x 4 x 5 here); it sinks the column vector, and the
+    accumulate-stores witness covers it.  A grid of fewer CTAs (8 x 4 x 5),
+    or a split axis of one element, gets no such seed."""
+    x = torch.empty(64, 8, 96, 80, dtype=torch.float32)
+    bound = cpu_bind(_split_column_store_sum, (x, torch.empty_like(x)))
+    spec = bound.config_spec
+    seed = spec.compiler_seed_configs[3].config
+    assert seed["block_sizes"] == [1, 2, 16, 64]
+    assert seed["num_threads"] == [1, 1, 4, 16]
+    assert seed["cute_vector_widths"] == [1, 2, 4, 1]
+    code = bound.to_code(spec.normalized_config(spec.compiler_seed_configs[3]))
+    assert "_vsink_vec" in code
+    (group,) = [
+        g for g in spec._compiler_coverage_groups if g.key == "cute_accumulate_stores"
+    ]
+    assert any('"block_sizes":[1,2,16,64]' in w._carrier_json for w in group.witnesses)
+    for shape in ((8, 8, 96, 80), (1024, 1, 96, 80)):
+        small = torch.empty(*shape, dtype=torch.float32)
+        declined = cpu_bind(_split_column_store_sum, (small, torch.empty_like(small)))
+        sunk = [
+            s.config["block_sizes"]
+            for s in declined.config_spec.compiler_seed_configs
+            if s.config.get("cute_vloop_sink")
+        ]
+        assert len(sunk) == 3, (shape, sunk)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_gelu_backward_erf(
+    x: torch.Tensor, g: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """The exact GELU backward stored and summed over the rows of each split:
+    the first kernel of Inductor's split of the gradient's column sum, the
+    pointwise producer fused into it."""
+    splits, rows, n = x.size()
+    out = torch.empty([splits, n], dtype=torch.float32, device=x.device)
+    for tile_s, tile_c in hl.tile([splits, n]):
+        acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            v = x[tile_s, tile_r, tile_c].to(torch.float32)
+            cdf = 0.5 * (1.0 + torch.erf(v * 0.7071067811865476))
+            pdf = torch.exp(v * v * -0.5) * 0.3989422804014327
+            d = g[tile_s, tile_r, tile_c].to(torch.float32) * (cdf + v * pdf)
+            y[tile_s, tile_r, tile_c] = d.to(y.dtype)
+            acc = acc + torch.sum(d, dim=-2)
+        out[tile_s, tile_c] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_gelu_backward_tanh(
+    x: torch.Tensor, g: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """The tanh-approximated GELU backward, stored and split-summed."""
+    splits, rows, n = x.size()
+    out = torch.empty([splits, n], dtype=torch.float32, device=x.device)
+    for tile_s, tile_c in hl.tile([splits, n]):
+        acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            v = x[tile_s, tile_r, tile_c].to(torch.float32)
+            t = torch.tanh(0.7978845608028654 * (v + 0.044715 * v * v * v))
+            inner = 0.7978845608028654 * (1.0 + 3.0 * 0.044715 * v * v)
+            dt = 0.5 * v * (1.0 - t * t) * inner
+            d = g[tile_s, tile_r, tile_c].to(torch.float32) * (0.5 * (1.0 + t) + dt)
+            y[tile_s, tile_r, tile_c] = d.to(y.dtype)
+            acc = acc + torch.sum(d, dim=-2)
+        out[tile_s, tile_c] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_gelu_tanh_forward(
+    x: torch.Tensor, g: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """``F.gelu(x, approximate="tanh") * g`` stored and split-summed: device
+    code sees one ``_gelu_tanh_approx`` node, not ``aten.tanh``."""
+    splits, rows, n = x.size()
+    out = torch.empty([splits, n], dtype=torch.float32, device=x.device)
+    for tile_s, tile_c in hl.tile([splits, n]):
+        acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            v = torch.nn.functional.gelu(
+                x[tile_s, tile_r, tile_c].to(torch.float32), approximate="tanh"
+            )
+            d = v * g[tile_s, tile_r, tile_c].to(torch.float32)
+            y[tile_s, tile_r, tile_c] = d.to(y.dtype)
+            acc = acc + torch.sum(d, dim=-2)
+        out[tile_s, tile_c] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_silu_backward(
+    x: torch.Tensor, g: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """The SiLU backward, stored and split-summed."""
+    splits, rows, n = x.size()
+    out = torch.empty([splits, n], dtype=torch.float32, device=x.device)
+    for tile_s, tile_c in hl.tile([splits, n]):
+        acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            v = x[tile_s, tile_r, tile_c].to(torch.float32)
+            s = torch.sigmoid(v)
+            d = g[tile_s, tile_r, tile_c].to(torch.float32) * s * (1.0 + v * (1.0 - s))
+            y[tile_s, tile_r, tile_c] = d.to(y.dtype)
+            acc = acc + torch.sum(d, dim=-2)
+        out[tile_s, tile_c] = acc
+    return out
+
+
+_POLYNOMIAL_SEED_KNOBS = {
+    "cute_pair_lane_math": True,
+    "cute_defer_tile_reduce": True,
+    "cute_accumulate_stores": True,
+}
+
+
+@pytest.mark.parametrize(
+    ("form", "dtype", "layout"),
+    [
+        # bf16 erf form over 128-row splits (the GELU backward of
+        # better-benchmark's sum_139a3020e8bf_58ff2bc5); 600 columns in
+        # 16-column tiles leave a partial one.
+        ("erf", torch.bfloat16, "contiguous"),
+        # The tanh form, fp32 (8-byte packets of two), over a split view of
+        # [rows, splits, n] storage (non-contiguous splits).
+        ("tanh", torch.float32, "permuted"),
+        # F.gelu's single-node tanh form, bf16.
+        ("gelu_fn", torch.bfloat16, "contiguous"),
+    ],
+)
+def test_erf_and_tanh_split_sums_get_the_half_width_seed(
+    cpu_only: None, form: str, dtype: torch.dtype, layout: str
+) -> None:
+    """A split column sum whose loop evaluates erf or tanh gets one more
+    seed: 8-byte packets on 4 column threads, 8 row threads over chunks of
+    64 rows, the column vector sunk, packed fp32 pairs, the tile sum combined
+    once and the stores in the accumulating pass."""
+    splits, rows, n = (64, 128, 600) if layout == "contiguous" else (16, 96, 256)
+    if layout == "contiguous":
+        x = torch.empty(splits, rows, n, dtype=dtype)
+    else:
+        x = torch.empty(rows, splits, n, dtype=dtype).permute(1, 0, 2)
+    kernel = {
+        "erf": _split_gelu_backward_erf,
+        "tanh": _split_gelu_backward_tanh,
+        "gelu_fn": _split_gelu_tanh_forward,
+    }[form]
+    bound = cpu_bind(kernel, (x, torch.empty_like(x), torch.empty_like(x)))
+    spec = bound.config_spec
+    half = 4 if dtype == torch.bfloat16 else 2
+    (seed,) = [
+        s
+        for s in spec.compiler_seed_configs
+        if s.config.get("cute_vector_widths") == [1, half, 1]
+    ]
+    assert seed.config["block_sizes"] == [1, 4 * half, 64]
+    assert seed.config["num_threads"] == [1, 4, 8]
+    normalized = spec.normalized_config(seed)
+    assert {k: normalized.get(k) for k in _POLYNOMIAL_SEED_KNOBS} == (
+        _POLYNOMIAL_SEED_KNOBS
+    )
+    assert "_vsink_vec" in bound.to_code(normalized)
+
+
+@pytest.mark.parametrize("case", ["sigmoid", "erf_fast_math"])
+def test_split_sums_without_polynomial_math_get_no_half_width_seed(
+    cpu_only: None, case: str
+) -> None:
+    """A SiLU backward's sigmoid is no polynomial of erf's or tanh's cost (it
+    loses with 8-byte packets), and under fast_math erf takes its
+    approximate form: those split sums keep the 16-byte seeds."""
+    x = torch.empty(64, 128, 384, dtype=torch.bfloat16)
+    kernel = (
+        _split_silu_backward
+        if case == "sigmoid"
+        else helion.kernel(
+            _split_gelu_backward_erf.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+            fast_math=True,
+        )
+    )
+    bound = cpu_bind(kernel, (x, torch.empty_like(x), torch.empty_like(x)))
+    assert "cute_split_column_reduction" in bound.config_spec.autotuner_heuristics
+    seeds = bound.config_spec.compiler_seed_configs
+    assert seeds
+    assert all(s.config.get("cute_vector_widths", [1, 8, 1])[1] == 8 for s in seeds), [
+        s.config.get("cute_vector_widths") for s in seeds
+    ]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _gated_col_sum_kernel(
+    x: torch.Tensor, g: torch.Tensor, gate: torch.Tensor
+) -> torch.Tensor:
+    n, r, c = x.size()
+    out = torch.empty([n, c], dtype=x.dtype, device=x.device)
+    for tile_y, tile_x in hl.tile([n, c]):
+        s = (
+            x[tile_y, :, tile_x].to(torch.float32)
+            * g[tile_y, :, tile_x].to(torch.float32)
+        ).sum(-2)
+        gv = gate[tile_y, tile_x].to(torch.float32)
+        out[tile_y, tile_x] = torch.where((gv > -3.0) & (gv < 3.0), s, 0.0).to(x.dtype)
+    return out
+
+
+_GATED_COL_SUM_CONFIG: dict[str, Any] = {
+    "block_sizes": [1, 128],
+    "num_threads": [1, 16, 8],
+    "reduction_loops": [64],
+    "cute_vector_widths": [1, 1, 8],
+    "cute_vloop_sink": True,
+}
+
+
+def test_operator_comparison_fragment_sinks_across_reduction(
+    cpu_only: None,
+) -> None:
+    """``operator.gt`` / ``operator.lt`` values live across a reduction loop
+    resolve to ``cutlass.Boolean`` fragments so ``cute_vloop_sink`` widens
+    the reduction loads instead of falling back to scalar loads."""
+    x = torch.empty(16, 64, 72, dtype=torch.bfloat16)
+    g = torch.empty_like(x)
+    gate = torch.empty(16, 72, dtype=torch.bfloat16)
+    bound = cpu_bind(_gated_col_sum_kernel, (x, g, gate))
+    cfg = helion.Config.from_dict(_GATED_COL_SUM_CONFIG)
+    code = bound.to_code(bound.config_spec.normalized_config(cfg))
+    assert "cute.make_rmem_tensor(8, cutlass.Boolean)" in code
+    assert "_cute_load_v16b_if(" in code
+    assert ".load()" not in code
 
 
 # GPU numerics for grid vector-loop sinking (``cute_vloop_sink``).
@@ -3711,6 +4423,27 @@ class TestCuteVloopSink(TestCase):
             with self.subTest(block_sizes=seed.config["block_sizes"]):
                 out = bound.compile_config(seed)(x, 600)
                 torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-3)
+
+    def test_half_width_seed_of_a_gelu_backward_split_sum(self) -> None:
+        """The erf form's half-width seed (8-byte packets, packed fp32 pairs,
+        the tile sum combined once, the stores in the accumulating pass)
+        stores and sums what eager computes, over 600 columns in 16-column
+        tiles (a partial last tile)."""
+        x = torch.randn(32, 128, 600, device=DEVICE, dtype=torch.bfloat16)
+        g = torch.randn_like(x)
+        y = torch.empty_like(x)
+        bound = _split_gelu_backward_erf.bind((x, g, y))
+        (seed,) = [
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("cute_vector_widths") == [1, 4, 1]
+        ]
+        out = bound.compile_config(seed)(x, g, y)
+        v = x.float()
+        cdf = 0.5 * (1.0 + torch.erf(v * 0.7071067811865476))
+        d = g.float() * (cdf + v * torch.exp(v * v * -0.5) * 0.3989422804014327)
+        torch.testing.assert_close(y, d.to(y.dtype), rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(out, d.sum(1), rtol=1e-4, atol=1e-3)
 
     def test_explicit_eviction_policies_load_the_unhinted_bits(self) -> None:
         """The spellings a predicated packet had no PTX form for (a KeyError
@@ -4213,6 +4946,58 @@ class TestCuteVloopSink(TestCase):
             sunk, expected.to(torch.bfloat16), atol=1e-2, rtol=1e-2
         )
 
+    def test_sunk_bool_packets_match_the_scalar_loads(self) -> None:
+        # The byte packets of a bool mask select the same elements as its
+        # per-lane loads: y bitwise, the sums within their rounding.
+        for vec in (8, 4):
+            args = _masked_column_sum_args(DEVICE)
+            mask, x, y, out = args
+            outputs = []
+            for sink in (True, False):
+                code, _ = code_and_output(
+                    _masked_column_sum,
+                    args,
+                    **(_masked_sum_seed(vec) | {"cute_vloop_sink": sink}),
+                )
+                packed = re.search(
+                    r"cute\.arch\.load\([^\n]*cutlass\.Uint(64|32)\)", code
+                )
+                self.assertEqual(packed is not None, sink)
+                outputs.append((y.clone(), out.clone()))
+            (y_sunk, out_sunk), (y_scalar, out_scalar) = outputs
+            expected = torch.where(mask, 0.0, x.float())
+            torch.testing.assert_close(y_sunk, y_scalar, atol=0, rtol=0)
+            torch.testing.assert_close(
+                y_sunk, expected.to(torch.bfloat16), atol=0, rtol=0
+            )
+            torch.testing.assert_close(out_sunk, expected.sum(1), atol=1e-3, rtol=1e-4)
+            torch.testing.assert_close(out_sunk, out_scalar, atol=1e-4, rtol=1e-5)
+
+    def test_guarded_bool_lanes_beside_sunk_packets_match_the_scalar_loads(
+        self,
+    ) -> None:
+        # An rdim of 100 that the 128-row tile does not fill: the bf16 input
+        # sinks as predicated packets while the guarded bool keeps its
+        # per-lane loads.  y bitwise and the sums as the unsunk kernel's.
+        args = _masked_column_sum_args(DEVICE, rows=100)
+        mask, x, y, out = args
+        outputs = []
+        for sink in (True, False):
+            code, _ = code_and_output(
+                _masked_column_sum,
+                args,
+                **(_masked_sum_seed(8) | {"cute_vloop_sink": sink}),
+            )
+            predicated = re.search(r"_vsink_vec\w* = _cute_load_v\w*_if\(", code)
+            self.assertEqual(predicated is not None, sink)
+            outputs.append((y.clone(), out.clone()))
+        (y_sunk, out_sunk), (y_scalar, out_scalar) = outputs
+        expected = torch.where(mask, 0.0, x.float())
+        torch.testing.assert_close(y_sunk, y_scalar, atol=0, rtol=0)
+        torch.testing.assert_close(y_sunk, expected.to(torch.bfloat16), atol=0, rtol=0)
+        torch.testing.assert_close(out_sunk, expected.sum(1), atol=1e-3, rtol=1e-4)
+        torch.testing.assert_close(out_sunk, out_scalar, atol=1e-4, rtol=1e-5)
+
     def _check_channel_affine(self, rows: int, config: dict[str, Any]) -> None:
         args = _channel_affine_args(DEVICE, rows=rows)
         x, mean, var, weight, bias = (t.float() for t in args)
@@ -4232,12 +5017,35 @@ class TestCuteVloopSink(TestCase):
     def test_grn_apply_hoist_seed(self) -> None:
         """The three-axis seeds match eager, and their output is bitwise the
         knob-off kernel's: on ragged spatial rows, with four images on
-        threads beside them (128 images), and with the rows moved to the
-        images (512 images of 64 rows)."""
-        for images, rows, channels in ((8, 196, 256), (128, 196, 256), (512, 64, 512)):
+        threads beside them (128 images), with the rows moved to the
+        images (512 images of 64 rows), and with the ``min_size`` fallback
+        putting one image per CTA (512 images of 196 rows)."""
+        for images, rows, channels in (
+            (8, 196, 256),
+            (128, 196, 256),
+            (512, 64, 512),
+            (512, 196, 256),
+        ):
             args = _grn_args(DEVICE, images=images, rows=rows, channels=channels)
             seed = _hoist_seeds(_grn_apply.bind(args))[0]
             x, beta, gamma, gx, denom = (t.float() for t in args)
             nx = (gx / denom[:, None])[:, None, :]
             expected = x + torch.addcmul(beta, gamma, x * nx)
             self._check_hoist(_grn_apply, args, seed, expected)
+
+    def test_operator_comparison_fragment_sink_gpu_numerics(self) -> None:
+        """GPU numerics for ``operator.*`` boolean fragment sinking across a
+        column reduction."""
+        x = torch.randn(16, 64, 72, dtype=torch.bfloat16, device=DEVICE)
+        g = torch.randn_like(x)
+        gate = torch.randn(16, 72, dtype=torch.bfloat16, device=DEVICE) * 4.0
+        bound = _gated_col_sum_kernel.bind((x, g, gate))
+        cfg = helion.Config.from_dict(_GATED_COL_SUM_CONFIG)
+        code = bound.to_code(bound.config_spec.normalized_config(cfg))
+        assert "cute.make_rmem_tensor(8, cutlass.Boolean)" in code
+        assert "_cute_load_v16b_if(" in code
+        out = bound.compile_config(cfg)(x, g, gate)
+        s_ref = (x.float() * g.float()).sum(dim=1)
+        gv = gate.float()
+        ref = torch.where((gv > -3.0) & (gv < 3.0), s_ref, 0.0).to(x.dtype)
+        torch.testing.assert_close(out, ref, atol=2e-1, rtol=2e-2)

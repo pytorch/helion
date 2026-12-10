@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import gc
 import logging
 import math
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 from unittest.mock import Mock
 
 import pytest
@@ -26,6 +29,7 @@ from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_worker import BenchmarkTimeout
 from helion.autotuner.benchmark_worker import BenchmarkWorker
 from helion.autotuner.benchmark_worker import BenchmarkWorkerUnkillable
+from helion.runtime.cute import launch_caches
 from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
@@ -145,6 +149,220 @@ def test_kernels_below_the_launch_floor_are_timed_as_batched_flushed_graphs(
     assert replays == {"kernel": 50, "flush": 23}
 
 
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+def test_a_searchs_batch_is_captured_and_timed_on_the_device(monkeypatch) -> None:
+    """With ``replay_batch_us`` a call whose single replay is estimated far
+    above the launch floor (200 us of kernel time, pinned) is timed as a
+    batched flushed graph as well: ceil(1024 / 200) = 6 calls against the
+    graph of their flushes, the timer of a search that reads its candidates
+    from replays in its own process. A call longer than the batch (pinned at
+    2 ms) is a batch of one call against the graph of its flush. Without the
+    argument such a call is one replay per sample, and neither argument nor
+    environment leaves CUDA events."""
+    # what a single replay adds to a kernel, read on the device ...
+    floor = benchmarking._replay_launch_floor_us(
+        benchmarking._no_cache_clear, torch.cuda
+    )
+    assert 0.0 < floor < 64.0
+    # ... and pinned with the estimate from here on
+    monkeypatch.setattr(
+        benchmarking, "_single_replay_estimate_us", lambda *args, **kwargs: 210.0
+    )
+    monkeypatch.setattr(benchmarking, "_replay_launch_floor_us", lambda *args: 10.0)
+    make_batched = benchmarking._make_batched_cudagraph_replay
+    batches: list[int] = []
+    replays = {"kernel": 0, "flush": 0}
+
+    def counted_batched(
+        fn: Callable[[], object] | None,
+        clear_cache: Callable[[], None],
+        calls: int,
+        keep_outputs: bool = False,
+    ) -> Callable[[], None]:
+        replay = make_batched(fn, clear_cache, calls, keep_outputs=keep_outputs)
+        kind = "flush" if fn is None else "kernel"
+        if fn is not None:
+            batches.append(calls)
+
+        def counting_replay() -> None:
+            replays[kind] += 1
+            replay()
+
+        return counting_replay
+
+    monkeypatch.setattr(benchmarking, "_make_batched_cudagraph_replay", counted_batched)
+    small = torch.randn(1 << 14, device=DEVICE)
+    outs = [torch.empty_like(small), torch.empty_like(small)]
+
+    def first() -> None:
+        torch.add(small, 1.0, out=outs[0])
+
+    def second() -> None:
+        torch.add(small, 2.0, out=outs[1])
+
+    search = {
+        "default_cudagraph": True,
+        "replay_batch_us": benchmarking.SEARCH_REPLAY_BATCH_US,
+    }
+    reading = benchmarking.do_bench(
+        first, fixed_repetitions=8, return_mode="median", **search
+    )
+    assert batches == [6]
+    # eight samples, the flush graph next to every fourth
+    assert replays == {"kernel": 8, "flush": 2}
+    # (A reading is the difference of two graphs' times: positive, and
+    # infinite where other work on the device swamps the difference in every
+    # sample, ``_positive_median``. The test device is shared with the other
+    # workers of the run.)
+    assert isinstance(reading, float) and reading > 0
+    readings = benchmarking.interleaved_bench([first, second], repeat=40, **search)
+    assert batches == [6, 6, 6]
+    assert replays == {"kernel": 8 + 2 * 20, "flush": 2 + 20}
+    assert all(value > 0 for value in readings)
+    # one replay per sample without the search's batch ...
+    benchmarking.do_bench(
+        first, fixed_repetitions=8, return_mode="median", default_cudagraph=True
+    )
+    # ... and CUDA events without a replay
+    benchmarking.do_bench(first, fixed_repetitions=8, return_mode="median")
+    assert batches == [6, 6, 6]
+    # A call longer than the batch: one [flush, call] against that flush.
+    # (Eight adds over 64 MB: a call that takes longer than its flush.)
+    monkeypatch.setattr(
+        benchmarking, "_single_replay_estimate_us", lambda *args, **kwargs: 2010.0
+    )
+    large = torch.randn(1 << 24, device=DEVICE)
+    large_out = torch.empty_like(large)
+
+    def long_call() -> None:
+        for _ in range(8):
+            torch.add(large, 1.0, out=large_out)
+
+    replays.update(kernel=0, flush=0)
+    reading = benchmarking.do_bench(
+        long_call, fixed_repetitions=8, return_mode="median", **search
+    )
+    assert batches == [6, 6, 6, 1]
+    assert replays == {"kernel": 8, "flush": 2}
+    assert isinstance(reading, float) and reading > 0
+
+
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+def test_a_capture_warms_up_behind_what_the_caller_queued() -> None:
+    """A capture runs its call once on a stream of its own before it
+    captures it. That stream waits for the caller's: what the caller queued
+    (a search clones the arguments its kernel writes into, then probes the
+    capture) is written before the call reads it. Here the value the call
+    reads is written behind a queue of matrix products."""
+    benchmarking.steady_graph_dispatch()  # (its first call synchronizes)
+    busy = torch.randn(2048, 2048, device=DEVICE)
+    product = torch.empty_like(busy)
+    value = torch.zeros(1, device=DEVICE)
+
+    def queue_the_write(written: float) -> None:
+        torch.cuda.synchronize()
+        for _ in range(64):
+            torch.mm(busy, busy, out=product)
+        value.fill_(written)
+
+    seen: list[torch.Tensor] = []
+
+    def call() -> None:
+        seen.append(value.clone())
+
+    queue_the_write(7.0)
+    benchmarking._make_cudagraph_replay(call)
+    queue_the_write(9.0)
+    benchmarking._make_batched_cudagraph_replay(call, benchmarking._no_cache_clear, 2)
+    # the first call of each capture is its warm-up
+    assert seen[0].item() == 7.0
+    assert seen[2].item() == 9.0
+
+
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_a_capture_names_a_stream_of_the_current_device() -> None:
+    """``torch.cuda.graph`` captures on one default stream for the process,
+    a stream of the device that was current at the process's first capture.
+    A capture on it of a call on another device records none of the call's
+    launches, and its replays run nothing: timed, such a replay reads next
+    to nothing for every config. The timers' captures name a stream of the
+    current device."""
+    first, second = torch.device("cuda", 0), torch.device("cuda", 1)
+    with torch.cuda.device(first):
+        count = torch.zeros(4, device=first)
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            count.add_(1)
+    with torch.cuda.device(second):
+        source = torch.ones(4, device=second)
+        copy = torch.zeros(4, device=second)
+
+        def call() -> None:
+            copy.copy_(source)
+
+        for capture in (
+            benchmarking._make_cudagraph_replay,
+            lambda fn: benchmarking._make_batched_cudagraph_replay(
+                fn, benchmarking._no_cache_clear, 2
+            ),
+        ):
+            source.fill_(1.0)
+            replay = capture(call)
+            source.fill_(5.0)
+            replay()
+            torch.cuda.synchronize()
+            assert copy.tolist() == [5.0] * 4
+
+
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+def test_a_window_of_replays_starts_without_the_lines_earlier_windows_pinned(
+    released_pins,
+) -> None:
+    """A search that times its candidates through batched graph replays in
+    its own process runs every window on the same arguments, as one that
+    reads them from the trace does: such a window displaces the L2 lines
+    earlier windows pinned once, before its estimate and its timed replays,
+    in each regime that flushes. Every other window keeps L2 as it is, as
+    before: one that does not flush, a replay window that is not a search's
+    batch, and one timed with CUDA events."""
+    small = torch.randn(1 << 14, device=DEVICE)
+    out = torch.empty_like(small)
+
+    def call() -> None:
+        torch.add(small, 1.0, out=out)
+
+    def window(*, subtracts_flush: bool, **kwargs: object) -> None:
+        reading = benchmarking.do_bench(
+            call,
+            fixed_repetitions=8,
+            return_mode="median",
+            **kwargs,  # pyrefly: ignore[bad-argument-type]
+        )
+        assert isinstance(reading, float) and reading > 0
+        # (infinite only where the reading is a batch less its flushes:
+        # other work on the shared test device can swamp that subtraction
+        # in every sample, ``_positive_median``)
+        assert subtracts_flush or math.isfinite(reading)
+
+    search = {
+        "default_cudagraph": True,
+        "replay_batch_us": benchmarking.SEARCH_REPLAY_BATCH_US,
+    }
+    for windows in range(1, 3):
+        window(subtracts_flush=True, **search)
+        # the 256 MB flush buffer, swept once before each window
+        assert [buffer.numel() for buffer in released_pins] == [1 << 26] * windows
+    window(subtracts_flush=False, **search, l2_flush_mode="replay")
+    assert len(released_pins) == 3
+    window(subtracts_flush=False, **search, l2_flush_mode="off")
+    window(subtracts_flush=True, default_cudagraph=True)
+    window(subtracts_flush=False)
+    assert len(released_pins) == 3
+
+
 @onlyOn(["cuda", "rocm", "xpu"])
 def test_resident_batches_are_sized_from_back_to_back_calls(monkeypatch) -> None:
     """A one-call graph replay of a 2.8 us kernel reads ~11 us (graph launch
@@ -261,8 +479,9 @@ def _fake_builder_parts(monkeypatch, *, per_call_us: float, fail_above: int | No
         events.append(("probe", calls))
         return 256 if mode == "replay" else 16
 
-    def fake_memory(fns, calls):
-        events.append(("memory", calls))
+    def fake_memory(fns, calls, process_group_name=None):
+        # the guard agrees its cap itself (the smallest of the ranks')
+        events.append(("memory", (calls, process_group_name)))
         return calls
 
     def fake_batched(fns, clear_cache, calls, keep_outputs=False):
@@ -299,20 +518,20 @@ def test_batch_sizes_are_agreed_before_anything_runs_on_them(monkeypatch) -> Non
     )
     assert calls == 256 and replays == [("batch", 256)] and flush is None
     kinds = [kind for kind, _ in events]
-    # estimate -> agree(6) -> probe(6) -> agree(256) -> memory(256) -> agree -> capture
+    # estimate -> agree(6) -> probe(6) -> agree(256) -> memory(256, agreed in
+    # the guard among the group's ranks) -> capture
     assert kinds == [
         "estimate",
         "agree",
         "probe",
         "agree",
         "memory",
-        "agree",
         "capture",
     ]
     assert events[1] == ("agree", 6)  # ceil(64 / 11) single-replay sizing
     assert events[2] == ("probe", 6)
-    assert events[4] == ("memory", 256)
-    assert events[6][1] == (256, True, benchmarking._no_cache_clear)
+    assert events[4] == ("memory", (256, "pg"))
+    assert events[5][1] == (256, True, benchmarking._no_cache_clear)
 
 
 def test_call_regime_keeps_its_batches_light(monkeypatch) -> None:
@@ -340,6 +559,748 @@ def test_call_regime_keeps_its_batches_light(monkeypatch) -> None:
     assert [kind for kind, _ in events].count("memory") == 1
     # a resident batch keeps its outputs and never flushes inside
     assert events[-1] == ("capture", (16, True, benchmarking._no_cache_clear))
+
+
+@pytest.mark.cpu_only
+def test_a_searchs_batch_holds_the_kernel_time_it_asks_for(monkeypatch) -> None:
+    """A search that ranks the configs of one short kernel by graph replays
+    in its own process asks for batches of ``SEARCH_REPLAY_BATCH_US`` of
+    kernel time (``replay_batch_us``). The launch-floor rule folds two calls
+    of a 35 us kernel, whose samples read in steps of 6% of it, and none of
+    a kernel above the floor; the search's batch holds 30 and 6 calls there,
+    read in steps under half a percent, and a kernel longer than the batch
+    is a batch of one call beside its flush graph (no graph launch in its
+    reading, as in the longer batches). The calls are counted from the
+    kernel's time: a
+    single replay's estimate (45 us) less what a single replay adds (10 us),
+    so the batch is the one the search's tie rule takes its step from
+    (``replay_batch_tick``). Without the argument the batches are as
+    before."""
+    assert benchmarking._fine_batch_calls(35.0, 1024.0) == 30
+    assert benchmarking._fine_batch_calls(600.0, 1024.0) == 2
+    assert benchmarking._fine_batch_calls(1024.0, 1024.0) == 1
+    assert benchmarking._fine_batch_calls(5000.0, 1024.0) == 1
+    assert (
+        benchmarking._fine_batch_calls(2.0, 1024.0)
+        == benchmarking._FINE_BATCH_MAX_CALLS
+    )
+    assert benchmarking._fine_batch_calls(math.inf, 1024.0) == 1
+    assert benchmarking._fine_batch_calls(0.0, 1024.0) == 1
+    # a sample is two event readings over the kernel time of its batch
+    tick = benchmarking.CUDA_EVENT_TICK_US
+    assert benchmarking.replay_batch_tick(0.035) == pytest.approx(
+        2 * tick / (30 * 35.0)
+    )
+    assert benchmarking.replay_batch_tick(0.035) < 0.004
+    assert 2 * tick / (2 * 35.0) > 0.05  # the two-call batch
+    assert benchmarking.replay_batch_tick(math.inf) == 0.0
+    assert benchmarking.replay_batch_tick(0.0) == 0.0
+
+    estimate = [45.0]  # one flushed replay of a 35 us kernel, graph launch included
+    monkeypatch.setattr(
+        benchmarking,
+        "_single_replay_estimate_us",
+        lambda replay, clear_cache, di, samples=3: estimate[0],
+    )
+    floors: list[object] = []
+
+    def floor(clear_cache: object, di: object) -> float:
+        floors.append(clear_cache)
+        return 10.0
+
+    monkeypatch.setattr(benchmarking, "_replay_launch_floor_us", floor)
+    monkeypatch.setattr(
+        benchmarking,
+        "_batched_flushed_replays",
+        lambda fns, clear_cache, calls, keep_outputs=False: (
+            [("batch", calls)] * len(fns),
+            ("flush", calls),
+        ),
+    )
+    fn = object()
+
+    def clear() -> None:
+        pass
+
+    def calls(mode: str = "call", **kwargs: object) -> int:
+        batch, replays, flush = benchmarking._build_batched_replays(
+            [fn], [fn], clear, None, mode=mode, process_group_name=None, **kwargs
+        )
+        # a search's batch in the per-call regime is captured at any count
+        batched = batch > 1 or (bool(kwargs) and mode == "call")
+        assert replays == ([("batch", batch)] if batched else [fn])
+        assert flush == (("flush", batch) if batched and mode == "call" else None)
+        return batch
+
+    search = {"replay_batch_us": benchmarking.SEARCH_REPLAY_BATCH_US}
+    assert (calls(), calls(**search)) == (2, 30)
+    # (the batch the tie rule assumes for a 35 us kernel)
+    assert benchmarking._fine_batch_calls(35.0, 1024.0) == 30
+    estimate[0] = 200.0
+    assert (calls(), calls(**search)) == (1, 6)
+    estimate[0] = 2000.0
+    assert (calls(), calls(**search)) == (1, 1)
+    # (without a per-call flush the single replay is the batch of one call)
+    assert calls("off", **search) == 1
+    # the launch-floor rule still sizes a kernel far below the floor, and a
+    # kernel that a single replay cannot tell from its launch gets the
+    # largest batch
+    estimate[0] = 0.5
+    assert calls() == benchmarking._BATCHED_REPLAY_MAX_CALLS
+    assert calls(**search) == benchmarking._FINE_BATCH_MAX_CALLS
+    estimate[0] = 10.0
+    assert calls(**search) == benchmarking._FINE_BATCH_MAX_CALLS
+    # only a search's batch reads the floor, behind the timer's own flush
+    assert floors == [clear] * 6
+
+
+@pytest.mark.cpu_only
+def test_timers_hand_the_searchs_batch_to_their_graph_replays(monkeypatch) -> None:
+    """``do_bench`` and ``interleaved_bench`` pass ``replay_batch_us`` to the
+    builder of their batched replays; a call timed with CUDA events builds
+    none."""
+    runtime = pytest.importorskip("triton.runtime")
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            assert enable_timing
+
+        def record(self) -> None:
+            pass
+
+        def elapsed_time(self, other: Event) -> float:
+            return 2.0
+
+    interface = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    driver = SimpleNamespace(
+        get_device_interface=lambda: interface,
+        get_empty_cache_for_benchmark=lambda: "buffer",
+        clear_cache=lambda buffer: None,
+    )
+    monkeypatch.setattr(runtime.driver, "_active", driver)
+    released: list[object] = []
+    monkeypatch.setattr(benchmarking, "_release_l2_pins", released.append)
+    asked: list[float | None] = []
+
+    def build(
+        fns, benchmark_functions, clear_cache, di, *, mode, process_group_name, **kwargs
+    ):
+        asked.append(kwargs["replay_batch_us"])
+        return 1, list(benchmark_functions), None
+
+    monkeypatch.setattr(benchmarking, "_build_batched_replays", build)
+    monkeypatch.setattr(
+        benchmarking,
+        "_maybe_cudagraph_replay",
+        lambda fn, default_enabled=False, replay_launches=False: (
+            (lambda: fn()) if default_enabled else fn
+        ),
+    )
+
+    def bench(**kwargs: object) -> None:
+        benchmarking.do_bench(
+            lambda: None,
+            fixed_repetitions=2,
+            pre_warmed=True,
+            return_mode="median",
+            **kwargs,
+        )
+
+    bench(default_cudagraph=True, replay_batch_us=1024.0)
+    # (the search's batch starts on arguments no earlier window left pinned)
+    assert released == ["buffer"]
+    bench(default_cudagraph=True)
+    assert asked == [1024.0, None]
+    bench(replay_batch_us=1024.0)  # timed with events: no replays to batch
+    assert asked == [1024.0, None]
+    assert released == ["buffer"]
+    asked.clear()
+    fns = [lambda: None, lambda: None]
+    benchmarking.interleaved_bench(
+        fns, repeat=3, default_cudagraph=True, replay_batch_us=1024.0
+    )
+    benchmarking.interleaved_bench(fns, repeat=3, default_cudagraph=True)
+    benchmarking.interleaved_bench(fns, repeat=3, replay_batch_us=1024.0)
+    assert asked == [1024.0, None]
+
+
+@pytest.mark.cpu_only
+def test_an_interleaved_pass_keeps_its_budget_in_batches_of_flushed_calls(
+    monkeypatch,
+) -> None:
+    """``max_total_ms`` is a pass's budget, measured in sweeps of one flushed
+    call per function. Where a sample is a batch of flushed calls (the
+    per-call regime of a timer that reads graph replays), the twenty samples
+    the timer keeps for its median are twenty batches of flushed calls per
+    function: 6.3 s against a budget of 1 s for five functions whose flushed
+    call takes 2 ms. The batches that fit the budget are timed.
+    Timed on a device that is not there: a clock that every flush and every
+    call moves forward, with a flush of 2 ms (a GB300's takes 0.04 ms; a
+    search's sweep is that slow by the slow configs of its population)."""
+    runtime = pytest.importorskip("triton.runtime")
+    clock = [0.0]  # milliseconds
+    count = {"batch": 0, "flush_graph": 0}
+    flush_ms, call_ms, calls = 2.0, 0.04, 26
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            self.at = math.nan
+
+        def record(self) -> None:
+            self.at = clock[0]
+
+        def elapsed_time(self, other: Event) -> float:
+            return other.at - self.at
+
+    def flush(buffer: object) -> None:
+        clock[0] += flush_ms
+
+    def call() -> None:
+        clock[0] += call_ms
+
+    def batch() -> None:
+        count["batch"] += 1
+        clock[0] += calls * (flush_ms + call_ms)
+
+    def flush_graph() -> None:
+        count["flush_graph"] += 1
+        clock[0] += calls * flush_ms
+
+    interface = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    driver = SimpleNamespace(
+        get_device_interface=lambda: interface,
+        get_empty_cache_for_benchmark=lambda: "buffer",
+        clear_cache=flush,
+    )
+    monkeypatch.setattr(runtime.driver, "_active", driver)
+    # (the budget is measured with the host's clock)
+    monkeypatch.setattr(
+        benchmarking, "time", SimpleNamespace(perf_counter=lambda: clock[0] / 1000.0)
+    )
+    monkeypatch.setattr(benchmarking, "synchronize_device", lambda: None)
+    monkeypatch.setattr(
+        benchmarking,
+        "_maybe_cudagraph_replay",
+        lambda fn, default_enabled=False, replay_launches=False: lambda: fn(),
+    )
+    built_at = [0.0]
+
+    def build(fns, replays, clear_cache, di, *, mode, **kwargs):
+        built_at[0] = clock[0]
+        # (only the per-call regime flushes inside its batches)
+        return calls, [batch] * len(fns), flush_graph if mode == "call" else None
+
+    monkeypatch.setattr(benchmarking, "_build_batched_replays", build)
+    fns = [call] * 5
+
+    def timed(regime: str, **kwargs: float) -> tuple[list[float], int, int, float]:
+        count.update(batch=0, flush_graph=0)
+        readings = benchmarking.interleaved_bench(
+            fns,
+            repeat=2500,
+            default_cudagraph=True,
+            l2_flush_mode=regime,
+            replay_batch_us=1024.0,
+            **kwargs,
+        )
+        return readings, count["batch"], count["flush_graph"], clock[0] - built_at[0]
+
+    # A budget of 200 ms per function is 98 flushed calls each (a sweep is
+    # five flushes and five calls, 10.2 ms). One iteration is five batches
+    # and the flush-only graph, 156 flushes: three of them fit.
+    readings, batches, flush_graphs, took_ms = timed("call", max_total_ms=1000.0)
+    assert readings == pytest.approx([call_ms] * 5)
+    assert (batches, flush_graphs) == (3 * 5, 3)
+    assert took_ms <= 1000.0
+    # A budget smaller than one batch still times one.
+    readings, batches, flush_graphs, took_ms = timed("call", max_total_ms=100.0)
+    assert readings == pytest.approx([call_ms] * 5)
+    assert (batches, flush_graphs) == (5, 1)
+    # Without a budget the samples are as before: as many calls as asked for.
+    _, batches, flush_graphs, _ = timed("call")
+    assert (batches, flush_graphs) == (97 * 5, 97)
+    # A batch that holds no flush costs no more than its calls: as before.
+    _, batches, flush_graphs, _ = timed("off", max_total_ms=1000.0)
+    assert (batches, flush_graphs) == (97 * 5, 0)
+    # A batch of one call (a kernel longer than the batch) has its flush
+    # graph as well, which the sweep that sized the budget did not hold: a
+    # single function whose call takes what a flush takes would run half as
+    # long again as its budget. A budget of 1 s is 250 flushed calls of 4 ms;
+    # one iteration is the batch and the flush graph, and 125 of them fit.
+    calls, call_ms, fns = 1, 2.0, [call]
+    readings, batches, flush_graphs, took_ms = timed("call", max_total_ms=1000.0)
+    assert readings == pytest.approx([call_ms])
+    assert (batches, flush_graphs) == (125, 125)
+    assert took_ms <= 1000.0
+    # (without a budget: as many calls as asked for)
+    _, batches, flush_graphs, _ = timed("call")
+    assert (batches, flush_graphs) == (2500, 2500)
+    # A budget short of three sweeps: a pass of single calls takes three
+    # samples under any budget, and the batches are not sized from those.
+    # Two functions of 2 ms under a budget of 10 ms: a sweep is 8 ms, and
+    # one iteration (two batches and the flush graph, 10 ms) is what fits.
+    # Sized from three sweeps, two iterations ran: 20 ms.
+    fns = [call] * 2
+    readings, batches, flush_graphs, took_ms = timed("call", max_total_ms=10.0)
+    assert readings == pytest.approx([call_ms] * 2)
+    assert (batches, flush_graphs) == (2, 1)
+    assert took_ms <= 10.0
+
+
+@pytest.mark.cpu_only
+def test_a_searchs_re_timing_reads_batched_replays_or_nothing(
+    monkeypatch, caplog
+) -> None:
+    """A search that reads its candidates from batched graph replays compares
+    a re-timing's readings with them (``replay_batch_us``). A function whose
+    launch cannot be captured is left out of the pass, which batches the
+    others, and has no reading there (``inf``); so has every function when
+    the batch cannot be captured. Before, one such function put all of them
+    on single calls: replays with their graph launch, and CUDA events for
+    the one. Without the argument a pass is as before."""
+    runtime = pytest.importorskip("triton.runtime")
+    clock = [0.0]
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            self.at = math.nan
+
+        def record(self) -> None:
+            self.at = clock[0]
+
+        def elapsed_time(self, other: Event) -> float:
+            return other.at - self.at
+
+    def flush(buffer: object) -> None:
+        clock[0] += 2.0
+
+    interface = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    driver = SimpleNamespace(
+        get_device_interface=lambda: interface,
+        get_empty_cache_for_benchmark=lambda: "buffer",
+        clear_cache=flush,
+    )
+    monkeypatch.setattr(runtime.driver, "_active", driver)
+    calls = 4
+
+    def kernel(ms: float) -> Callable[[], None]:
+        def call() -> None:
+            clock[0] += ms
+
+        return call
+
+    fns = [kernel(0.03), kernel(0.05), kernel(0.07)]
+    captured = {id(fns[0]), id(fns[2])}
+    replays = {id(fn): (lambda fn=fn: fn()) for fn in fns}
+    monkeypatch.setattr(
+        benchmarking,
+        "_maybe_cudagraph_replay",
+        lambda fn, default_enabled=False, replay_launches=False: (
+            replays[id(fn)] if id(fn) in captured else fn
+        ),
+    )
+    built: list[list[object]] = []
+    fail = [False]
+
+    def build(batched_fns, singles, clear_cache, di, *, mode, **kwargs):
+        built.append(list(batched_fns))
+        assert singles == [replays[id(fn)] for fn in batched_fns]
+        if fail[0]:
+            raise benchmarking.BatchedReplayUnavailable(calls)
+
+        def batch_of(fn: Callable[[], None]) -> Callable[[], None]:
+            def batch() -> None:
+                for _ in range(calls):
+                    flush("buffer")
+                    fn()
+
+            return batch
+
+        def flush_graph() -> None:
+            for _ in range(calls):
+                flush("buffer")
+
+        return calls, [batch_of(fn) for fn in batched_fns], flush_graph
+
+    monkeypatch.setattr(benchmarking, "_build_batched_replays", build)
+    search = {"default_cudagraph": True, "replay_batch_us": 1024.0}
+    readings = benchmarking.interleaved_bench(fns, repeat=3, **search)
+    assert built == [[fns[0], fns[2]]]
+    assert readings == [pytest.approx(0.03), math.inf, pytest.approx(0.07)]
+    # the batch cannot be captured: no function has a reading of this pass
+    fail[0] = True
+    with caplog.at_level(logging.WARNING, logger=benchmarking._log.name):
+        readings = benchmarking.interleaved_bench(fns, repeat=3, **search)
+    assert readings == [math.inf] * 3
+    assert "No reading of the 2 functions of this pass" in caplog.text
+    # no launch can be captured: nothing is built, nothing is read
+    fail[0] = False
+    built.clear()
+    captured.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=benchmarking._log.name):
+        readings = benchmarking.interleaved_bench(fns, repeat=3, **search)
+    assert readings == [math.inf] * 3
+    assert built == []
+    assert "none of them is read from a CUDA graph replay" in caplog.text
+    # Without the search's argument one function without a replay keeps the
+    # pass on single calls, each timed behind a flush, as before.
+    captured.update({id(fns[0]), id(fns[2])})
+    readings = benchmarking.interleaved_bench(fns, repeat=3, default_cudagraph=True)
+    assert built == []
+    assert readings == pytest.approx([0.03, 0.05, 0.07])
+
+
+@pytest.mark.cpu_only
+def test_a_window_reads_a_batched_replay_or_nothing_when_asked(
+    monkeypatch, caplog
+) -> None:
+    """A window of ``do_bench`` whose reading a search compares with others
+    taken from its batches (a re-timing, a final-selection window) asks for
+    such a batch or no reading (``replay_batch_only``): ``inf`` where the
+    launch is not captured, and where the batch is not. A batch of one call
+    (a kernel longer than the batch) is read like one of several, less its
+    flush graph. Without the argument the window is read as a candidate's
+    first reading is: with CUDA events, or from single flushed replays, each
+    with its graph launch."""
+    runtime = pytest.importorskip("triton.runtime")
+    clock = [0.0]
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            self.at = math.nan
+
+        def record(self) -> None:
+            self.at = clock[0]
+
+        def elapsed_time(self, other: Event) -> float:
+            return other.at - self.at
+
+    def flush(buffer: object) -> None:
+        clock[0] += 2.0
+
+    interface = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    driver = SimpleNamespace(
+        get_device_interface=lambda: interface,
+        get_empty_cache_for_benchmark=lambda: "buffer",
+        clear_cache=flush,
+    )
+    monkeypatch.setattr(runtime.driver, "_active", driver)
+    monkeypatch.setattr(benchmarking, "_release_l2_pins", lambda buffer: None)
+    kernel_ms, graph_launch_ms, calls = 0.03, 0.005, [4]
+    timed = [0]
+
+    def call() -> None:
+        timed[0] += 1
+        clock[0] += kernel_ms
+
+    def replay() -> None:
+        clock[0] += graph_launch_ms
+        call()
+
+    captured = [True]
+    monkeypatch.setattr(
+        benchmarking,
+        "_maybe_cudagraph_replay",
+        lambda fn, default_enabled=False, replay_launches=False: (
+            replay if captured[0] and default_enabled else fn
+        ),
+    )
+    fail = [False]
+
+    def build(fns, singles, clear_cache, di, *, mode, **kwargs):
+        assert singles == [replay]
+        count = calls[0]
+        if fail[0]:
+            raise benchmarking.BatchedReplayUnavailable(count)
+
+        def batch() -> None:
+            clock[0] += graph_launch_ms
+            for _ in range(count):
+                flush("buffer")
+                call()
+
+        def flush_graph() -> None:
+            clock[0] += graph_launch_ms
+            for _ in range(count):
+                flush("buffer")
+
+        return count, [batch], flush_graph
+
+    monkeypatch.setattr(benchmarking, "_build_batched_replays", build)
+
+    def window(**kwargs: object) -> float:
+        reading = benchmarking.do_bench(
+            call,
+            fixed_repetitions=4,
+            pre_warmed=True,
+            return_mode="median",
+            default_cudagraph=True,
+            replay_batch_us=1024.0,
+            **kwargs,  # pyrefly: ignore[bad-argument-type]
+        )
+        assert isinstance(reading, float)
+        return reading
+
+    # the batch: the kernel alone, with or without the argument
+    assert window() == pytest.approx(kernel_ms)
+    assert window(replay_batch_only=True) == pytest.approx(kernel_ms)
+    # A batch of one call and its flush graph: the kernel alone as well,
+    # where a single replay would read it with its graph launch.
+    calls[0] = 1
+    assert window(replay_batch_only=True) == pytest.approx(kernel_ms)
+    calls[0] = 4
+    # The batch cannot be captured: single replays read the kernel with a
+    # graph launch, and a caller that compares the reading takes none.
+    fail[0] = True
+    with caplog.at_level(logging.WARNING, logger=benchmarking._log.name):
+        assert window() == pytest.approx(kernel_ms + graph_launch_ms)
+    assert "Timing single flushed replays instead" in caplog.text
+    assert window(replay_batch_only=True) == math.inf
+    # The launch cannot be captured: CUDA events time the call itself (on a
+    # device, with its launch's time on the host); no reading when asked,
+    # and nothing is timed for it.
+    fail[0] = False
+    captured[0] = False
+    assert window() == pytest.approx(kernel_ms)
+    before = timed[0]
+    assert window(replay_batch_only=True) == math.inf
+    assert timed[0] == before
+    # (the argument belongs to a search's batch: without one it asks nothing)
+    assert benchmarking.do_bench(
+        call,
+        fixed_repetitions=4,
+        pre_warmed=True,
+        return_mode="median",
+        replay_batch_only=True,
+    ) == pytest.approx(kernel_ms)
+    # A first flushed replay that outlasts the windows (the long-kernel
+    # probe of a candidate's timer) is the reading of a candidate, with its
+    # flush and its graph launch. A caller that compares the reading gets the
+    # batch of that one call instead: the kernel alone.
+    captured[0] = True
+    kernel_ms, calls[0] = 80.0, 1
+
+    def probed(**kwargs: object) -> float:
+        reading = benchmarking.do_bench(
+            call,
+            warmup=1,
+            rep=50,
+            probe_long_kernel=True,
+            pre_warmed=True,
+            return_mode="median",
+            default_cudagraph=True,
+            replay_batch_us=1024.0,
+            **kwargs,  # pyrefly: ignore[bad-argument-type]
+        )
+        assert isinstance(reading, float)
+        return reading
+
+    assert probed() == pytest.approx(2.0 + graph_launch_ms + kernel_ms)
+    assert probed(replay_batch_only=True) == pytest.approx(kernel_ms)
+
+
+@pytest.mark.cpu_only
+def test_an_interleaved_pass_agrees_its_budget_across_ranks(monkeypatch) -> None:
+    """Each rank of a process group measures the sweep that sizes a budgeted
+    pass on its own clock. The ranks take rank 0's count before anything
+    runs that many times, so they launch alike: the repeats of a pass of
+    single calls, and the batches that fit the budget where a sample is a
+    batch of flushed calls."""
+    runtime = pytest.importorskip("triton.runtime")
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            pass
+
+        def record(self) -> None:
+            pass
+
+        def elapsed_time(self, other: Event) -> float:
+            return 2.0
+
+    interface = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    driver = SimpleNamespace(
+        get_device_interface=lambda: interface,
+        get_empty_cache_for_benchmark=lambda: "buffer",
+        clear_cache=lambda buffer: None,
+    )
+    monkeypatch.setattr(runtime.driver, "_active", driver)
+    # this rank's sweep fits 48.5 times, rank 0's 36.25 times
+    monkeypatch.setattr(
+        benchmarking, "_interleaved_budget_sweeps", lambda fns, clear_cache, ms: 48.5
+    )
+    synced: list[tuple[object, str | None]] = []
+
+    def rank_zero(obj: object, process_group_name: str | None = None) -> object:
+        synced.append((obj, process_group_name))
+        return 36.25 if obj == 48.5 else obj
+
+    monkeypatch.setattr(benchmarking, "sync_object", rank_zero)
+    ran = {"call": 0, "batch": 0}
+
+    def call() -> None:
+        ran["call"] += 1
+
+    def batch() -> None:
+        ran["batch"] += 1
+
+    def build(fns, singles, clear_cache, di, *, mode, process_group_name, **kwargs):
+        assert process_group_name == "pg"
+        return 8, [batch] * len(fns), lambda: None
+
+    monkeypatch.setattr(benchmarking, "_build_batched_replays", build)
+    monkeypatch.setattr(
+        benchmarking,
+        "_maybe_cudagraph_replay",
+        lambda fn, default_enabled=False, replay_launches=False: (
+            (lambda: fn()) if default_enabled else fn
+        ),
+    )
+
+    def timed(**kwargs: object) -> None:
+        ran.update(call=0, batch=0)
+        benchmarking.interleaved_bench(
+            [call],
+            repeat=1000,
+            max_total_ms=500.0,
+            process_group_name="pg",
+            **kwargs,  # pyrefly: ignore[bad-argument-type]
+        )
+
+    # single calls: the warm-up call and rank 0's 36 repeats
+    timed()
+    assert synced == [(48.5, "pg")]
+    assert ran == {"call": 1 + 36, "batch": 0}
+    # Batches of eight flushed calls: two of them and their flush graphs
+    # fit rank 0's 36.25 sweeps (this rank's 48.5 would fit three).
+    timed(default_cudagraph=True)
+    assert ran["batch"] == 2
+    # without a budget nothing is measured and nothing agreed
+    synced.clear()
+    ran.update(call=0, batch=0)
+    benchmarking.interleaved_bench([call], repeat=7, process_group_name="pg")
+    assert synced == []
+    assert ran == {"call": 1 + 7, "batch": 0}
+
+
+@pytest.mark.cpu_only
+def test_a_launch_floor_that_cannot_be_captured_is_no_floor(monkeypatch) -> None:
+    """The floor that a search's batch takes off its estimate is read from a
+    graph of one trivial launch, captured once per device. Where that
+    capture fails (here: out of memory) the batch is counted from the
+    estimate as it is, 23 calls of a kernel that a single replay reads at
+    45 us where the floor of 10 us gives 30, and nothing is raised into the
+    pass that asked: the failure is the calibration's."""
+    estimate = 45.0
+    monkeypatch.setattr(
+        benchmarking,
+        "_single_replay_estimate_us",
+        lambda replay, clear_cache, di, samples=3: (
+            10.0 if replay == "floor" else estimate
+        ),
+    )
+    monkeypatch.setattr(
+        benchmarking,
+        "_batched_flushed_replays",
+        lambda fns, clear_cache, calls, keep_outputs=False: (
+            [("batch", calls)] * len(fns),
+            ("flush", calls),
+        ),
+    )
+    monkeypatch.setattr(benchmarking, "_launch_floor_replays", {})
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch, "ones", lambda *args, **kwargs: torch.zeros(8))
+    captures: list[object] = []
+
+    def capture(fn: object) -> object:
+        captures.append(fn)
+        if len(captures) == 1:
+            raise torch.OutOfMemoryError("no room for another graph")
+        return "floor"
+
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", capture)
+    fn = object()
+
+    def calls() -> int:
+        batch, _replays, _flush = benchmarking._build_batched_replays(
+            [fn],
+            [fn],
+            lambda: None,
+            None,
+            mode="call",
+            process_group_name=None,
+            replay_batch_us=benchmarking.SEARCH_REPLAY_BATCH_US,
+        )
+        return batch
+
+    assert calls() == 23
+    assert benchmarking._launch_floor_replays == {}
+    # the next batch asks again, and a capture that works is kept
+    assert calls() == 30
+    assert benchmarking._launch_floor_replays == {0: "floor"}
+    assert calls() == 30
+    assert len(captures) == 2
+
+
+@pytest.mark.cpu_only
+def test_a_launch_floor_whose_capture_fails_leaves_the_callers_stream_current(
+    monkeypatch,
+) -> None:
+    """The floor's capture puts no stream back itself: its warm-up runs
+    under ``torch.cuda.stream`` and its graph under ``cute_cuda_graph``,
+    which leaves the caller's stream current when the capture raises. Read
+    through the real capture over a CPU shell of the streams: a capture
+    whose begin fails, with the capture stream entered as torch enters it,
+    is no floor, and the stream that is current afterwards is the
+    caller's."""
+
+    class Stream:
+        def wait_stream(self, other: object) -> None:
+            pass
+
+    class Graph:
+        pass
+
+    callers, capturing = Stream(), Stream()
+    current = [callers]
+
+    @contextlib.contextmanager
+    def entered(stream: Stream) -> Iterator[None]:
+        current.append(stream)
+        try:
+            yield
+        finally:
+            current.pop()
+
+    class TorchGraph:
+        def __init__(self, graph: object, *, stream: Stream, **options: object) -> None:
+            self.stream = stream
+
+        def __enter__(self) -> None:
+            # torch enters the capture stream ahead of the capture's begin
+            # and skips the stream's exit when the begin raises
+            current.append(self.stream)
+            raise torch.OutOfMemoryError("no room for another graph")
+
+        def __exit__(self, *exc_info: object) -> None:
+            current.pop()
+
+    monkeypatch.setattr(benchmarking, "_launch_floor_replays", {})
+    monkeypatch.setattr(benchmarking, "steady_graph_dispatch", lambda: None)
+    monkeypatch.setattr(benchmarking, "_capture_stream", lambda: capturing)
+    monkeypatch.setattr(launch_caches, "CuteCUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current[-1])
+    monkeypatch.setattr(torch.cuda, "set_stream", current.append)
+    monkeypatch.setattr(torch.cuda, "stream", entered)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "graph", TorchGraph)
+    monkeypatch.setattr(torch, "ones", lambda *args, **kwargs: torch.zeros(8))
+    assert benchmarking._replay_launch_floor_us(lambda: None, None) == 0.0
+    assert current[-1] is callers
+    assert capturing in current
+    assert benchmarking._launch_floor_replays == {}
 
 
 def test_failed_batch_captures_halve_loudly_then_fall_back(monkeypatch, caplog) -> None:
@@ -376,6 +1337,29 @@ def test_failed_batch_captures_halve_loudly_then_fall_back(monkeypatch, caplog) 
         )
     assert (calls, replays, flush) == (1, [single], None)
     assert "timing single flushed replays instead" in caplog.records[-1].getMessage()
+    # A search's batch is not halved: its readings step by what that batch
+    # resolves, so the caller is told that there is none.
+    caplog.clear()
+    events = _fake_builder_parts(monkeypatch, per_call_us=3.0, fail_above=1)
+    monkeypatch.setattr(benchmarking, "_replay_launch_floor_us", lambda *args: 8.0)
+    with (
+        caplog.at_level(logging.WARNING, logger=benchmarking._log.name),
+        pytest.raises(benchmarking.BatchedReplayUnavailable),
+    ):
+        benchmarking._build_batched_replays(
+            [fn],
+            [single],
+            benchmarking._no_cache_clear,
+            None,
+            mode="call",
+            process_group_name=None,
+            replay_batch_us=1024.0,
+        )
+    # (the fake probe sizes the batch at 16 calls)
+    assert [payload[0] for kind, payload in events if kind == "capture"] == [16]
+    assert [r.getMessage() for r in caplog.records] == [
+        "Batched CUDA graph capture of 16 calls failed"
+    ]
 
 
 def test_batched_repetitions_follow_the_batch_time() -> None:
@@ -437,6 +1421,81 @@ def test_batch_memory_guard_counts_what_a_call_keeps(monkeypatch) -> None:
     assert benchmarking._batch_memory_calls([allocating] * 4, 256) == 4
     # a call that keeps nothing is not capped
     assert benchmarking._batch_memory_calls([in_place], 256) == 256
+
+
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+def test_batch_memory_guard_reads_a_collected_call_by_what_it_allocated(
+    monkeypatch,
+) -> None:
+    """A garbage collection between a call's readings does not read as the
+    call keeping less: 32 MB of cyclic garbage, freed by a collection in a
+    call that keeps 16 MB, would read as -16 MB and leave the batch
+    uncapped. A call whose readings a collection falls between reads as all
+    that it allocated, a temporary included, so its cap can only be smaller
+    than the one of what it keeps; a call that no collection meets reads as
+    what it keeps. Under ``cudaMallocAsync``, which keeps no count of all
+    that was allocated, the guard reads as before."""
+    native = torch.cuda.get_allocator_backend() == "native"
+
+    def leave_cyclic_garbage() -> None:
+        cycle = SimpleNamespace()
+        cycle.me = cycle
+        cycle.tensor = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+
+    def collecting() -> torch.Tensor:
+        gc.collect()  # the guard counts it as it counts an automatic one
+        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)
+
+    def with_a_temporary() -> torch.Tensor:
+        temporary = torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)
+        del temporary
+        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)
+
+    def collecting_with_a_temporary() -> torch.Tensor:
+        gc.collect()
+        return with_a_temporary()
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 30, 1 << 31))
+    was_enabled = gc.isenabled()
+    gc.disable()  # only the calls' own collections free the garbage
+    try:
+        leave_cyclic_garbage()
+        # a quarter of 1 GB holds sixteen 16 MB outputs; read live, the call
+        # keeps -16 MB and the batch is uncapped: under cudaMallocAsync the
+        # case that remains, as on origin/main, not the answer meant
+        assert benchmarking._batch_memory_calls([collecting], 256) == (
+            16 if native else 256
+        )
+        # 32 MB allocated in all against 16 MB kept
+        assert benchmarking._batch_memory_calls([collecting_with_a_temporary], 256) == (
+            8 if native else 16
+        )
+        # without a collection the reading is the live one
+        assert benchmarking._batch_memory_calls([with_a_temporary], 256) == 16
+    finally:
+        gc.collect()  # no garbage of this test is left for a later one
+        if was_enabled:
+            gc.enable()
+
+
+@skipIfRocm("CUDA graph benchmarking is NVIDIA-only")
+@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+def test_batch_memory_guard_caps_every_rank_alike(monkeypatch) -> None:
+    """Every rank answers the smallest of the ranks' caps: a rank with room for
+    16 calls and one with room for 4 both answer 4."""
+
+    def allocating() -> torch.Tensor:
+        return torch.empty(16 << 20, dtype=torch.uint8, device=DEVICE)  # 16 MB
+
+    # this rank fits sixteen 16 MB outputs in a quarter of 1 GB, the other 4
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 30, 1 << 31))
+    monkeypatch.setattr(benchmarking, "all_gather_object", lambda obj, group: [obj, 4])
+    assert benchmarking._batch_memory_calls([allocating], 256, "ranks") == 4
+    # this rank fits 4 in a quarter of 256 MB, the other 16
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (1 << 28, 1 << 31))
+    monkeypatch.setattr(benchmarking, "all_gather_object", lambda obj, group: [16, obj])
+    assert benchmarking._batch_memory_calls([allocating], 256, "ranks") == 4
 
 
 @pytest.mark.cpu_only
@@ -511,19 +1570,54 @@ def test_backend_default_replaces_only_the_default_search_regime(
     assert benchmarking.final_selection_second_regime("replay", "kernel") == "kernel"
 
 
+class _TraceSplit(NamedTuple):
+    """One trace split of the kernel timer: the window's kernel events, its
+    call count, the flush's kernels per call and the samples the timer made
+    of them (``None`` where the events did not split)."""
+
+    events: list[benchmarking._TraceEvent]
+    count: int
+    per_flush: int
+    samples: list[tuple[int, float]] | None
+
+
+class _TracedWindows(list[int]):
+    """The call counts of the trace splits of a test, with each split as
+    the timer made it in ``splits``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.splits: list[_TraceSplit] = []
+
+    def clear(self) -> None:
+        """Forget the splits so far, in both views."""
+        super().clear()
+        self.splits.clear()
+
+
 @pytest.fixture
-def traced_windows(monkeypatch) -> list[int]:
-    """The call counts of the trace windows split during a test: the kernel
+def traced_windows(monkeypatch) -> _TracedWindows:
+    """The call counts of the traces split during a test: the kernel
     timer's tests assert that the trace path ran, not the CUDA-event
-    fallback."""
-    windows: list[int] = []
+    fallback. ``splits`` holds each split's events, call count, flush
+    kernels per call and samples. (A long-kernel probe traces one call of
+    its own. The timer splits that trace, and it is counted here, where
+    the call outlasts the windows and is the sample; a probe's trace that
+    is not split is not counted.)"""
+    windows = _TracedWindows()
     split = benchmarking._kernel_trace_samples
 
     def recorded(
-        events: list[benchmarking._TraceEvent], count: int, per_flush: int
+        events: list[benchmarking._TraceEvent],
+        count: int,
+        per_flush: int,
+        work_events: int = 0,
+        alone_runs: int = 0,
     ) -> list[tuple[int, float]] | None:
         windows.append(count)
-        return split(events, count, per_flush)
+        samples = split(events, count, per_flush, work_events, alone_runs)
+        windows.splits.append(_TraceSplit(list(events), count, per_flush, samples))
+        return samples
 
     monkeypatch.setattr(benchmarking, "_kernel_trace_samples", recorded)
     return windows
@@ -533,9 +1627,9 @@ def traced_windows(monkeypatch) -> list[int]:
 def test_kernel_timer_reads_each_calls_trace_durations(traced_windows) -> None:
     """``kernel`` samples are per-call spans of the call's kernels (graph
     replayed, as the final selection times them); a call that launches the
-    flush's own memset still splits at the markers."""
-    from triton import runtime
-
+    flush's own memset still splits at the markers. The samples are checked
+    against the kernels of the window's own trace, not against durations
+    read at another moment: other work on the device stretches a kernel."""
     a = torch.randn(512, 512, device=DEVICE)
     out = torch.empty_like(a)
     # int32, like Triton's flush buffer: the call's memset is the flush's own
@@ -556,23 +1650,32 @@ def test_kernel_timer_reads_each_calls_trace_durations(traced_windows) -> None:
     assert len(samples) == 7
     assert traced_windows == [7]
 
-    def durations_ms(run: Callable[[], object]) -> list[float]:
-        def synchronized() -> None:
-            run()
-            torch.cuda.synchronize()
-
-        return [
-            (event.end - event.start) / 1e6
-            for event in benchmarking._cuda_kernel_events(synchronized)
-        ]
-
-    cache = runtime.driver.active.get_empty_cache_for_benchmark()  # type: ignore[attr-defined]
-    flush_ms = min(
-        durations_ms(lambda: runtime.driver.active.clear_cache(cache))  # type: ignore[attr-defined]
-    )
-    mm_ms = min(durations_ms(lambda: torch.mm(a, a, out=out)))
-    # each sample holds the call's memset and mm, never the flush
-    assert all(mm_ms <= sample < flush_ms for sample in samples)
+    ((events, _count, per_flush, _samples),) = traced_windows.splits
+    # the window is seven times [flush, marker, call] and nothing else. What
+    # one call launches (its memset and its mm, at the least) is read from
+    # the window, which replays a captured graph of the call: an eager call
+    # counted beside it need not launch the same kernels
+    assert per_flush >= 1
+    per_call, rest = divmod(len(events), 7)
+    assert rest == 0
+    launched = per_call - per_flush - 1
+    assert launched >= 2
+    markers = [
+        index
+        for index, event in enumerate(events)
+        if event.name == benchmarking._TRACE_MARKER
+    ]
+    assert markers == [
+        per_flush + index * (per_flush + 1 + launched) for index in range(7)
+    ]
+    # each sample is the span of the kernels behind its marker: the call's
+    # memset and mm, never the flush in front of the marker
+    spans = []
+    for marker in markers:
+        kernels = events[marker + 1 : marker + 1 + launched]
+        assert kernels[0].start >= events[marker].end
+        spans.append((max(event.end for event in kernels) - kernels[0].start) / 1e6)
+    assert samples == pytest.approx(spans)
 
 
 @trace_test
@@ -645,9 +1748,13 @@ def test_kernel_timer_resets_gradients_before_every_call(traced_windows) -> None
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("first_flush_ns", "next_flush_ns", "expected_ms"),
-    [(8_000, 8_000, 0.007), (65_000, 12_000, math.inf)],
-    ids=["stable-period", "faster-second-window"],
+    ("first_flush_ns", "next_flush_ns", "expected_windows", "expected_ms"),
+    [
+        (8_000, 8_000, [20, 301], 0.007),
+        (24_000, 8_000, [20, 146], 0.007),
+        (65_000, 12_000, [20, 63, 238], 0.007),
+    ],
+    ids=["stable-period", "few-settle-second-window", "faster-second-window"],
 )
 def test_kernel_timer_resizes_a_window_whose_estimate_ran_long(
     monkeypatch,
@@ -655,10 +1762,15 @@ def test_kernel_timer_resizes_a_window_whose_estimate_ran_long(
     caplog,
     first_flush_ns: int,
     next_flush_ns: int,
+    expected_windows: list[int],
     expected_ms: float,
 ) -> None:
-    """Resize from the first trace's period. Even the longer second window
-    can end before warmup if its calls arrive much faster."""
+    """Resize from the first trace's period. A second window that settles
+    some calls, even fewer than half (few-settle-second-window: 12 of 64),
+    is read as before and is the last. Even the longer second window can
+    end before warmup if its calls arrive much faster; only then, with
+    neither session having settled a call (where the timer read inf), does
+    a third session, sized by the second's period, run."""
     trace = stand_in_trace(monkeypatch)
     # The estimate times five calls at 1 ms total; both first traces are
     # faster. No fixed retry size fits both cases: at 15 us/call it takes
@@ -682,10 +1794,172 @@ def test_kernel_timer_resizes_a_window_whose_estimate_ran_long(
             return_mode="median",
             fixed_repetitions=None,
         )
-    assert len(traced_windows) == 2
-    assert traced_windows[1] > traced_windows[0]
+    # The estimate (0.2 ms per call) sizes the first window: 10 warmup and
+    # 10 timed calls, all inside the 2 ms warmup. The first window's traced
+    # period sizes the second: 15 us per call gives ceil(1.25 * 2 / 0.015) + 1
+    # = 168 warmup and int(2 / 0.015) = 133 timed calls, 72 us gives 36 and 27,
+    # which end inside the warmup at 19 us each; 19 us sizes the third at 133
+    # and 105.
+    assert traced_windows == expected_windows
     assert reading == pytest.approx(expected_ms)
     assert ("traced no settled call" in caplog.text) == math.isinf(expected_ms)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("held_call", "expected_windows", "expected_ms"),
+    [(15, [20], 0.007), (16, [20, 27], 0.007)],
+    ids=["five-settle", "four-settle"],
+)
+def test_kernel_timer_keeps_a_window_once_half_its_timed_calls_settle(
+    monkeypatch,
+    traced_windows,
+    caplog,
+    held_call: int,
+    expected_windows: list[int],
+    expected_ms: float,
+) -> None:
+    """The stable-period case above, with its first session held up once:
+    the session's ``held_call``-th call runs 3 ms, holding up the calls after
+    it as a host stall would on a device. Held before its last five calls,
+    half of its 10 timed calls settle past the warmup, enough for the one
+    window to time them. Held before its last four, too few settle: the
+    second session, sized by a traced period the hold stretched to 0.17 ms
+    per call (16 warmup and 11 timed calls, of 15 us each), ends inside the
+    warmup and settles none, and the first session's four settled calls are
+    the window's reading (no third session: the first one settled calls)."""
+    trace = stand_in_trace(monkeypatch)
+    calls = [0]
+
+    def candidate() -> None:
+        calls[0] += 1
+        # the estimate's calls, then the first session's
+        held = calls[0] == benchmarking._KERNEL_TIMER_ESTIMATE_CALLS + held_call
+        trace.launch("candidate", 3_000_000 if held else 7_000)()
+
+    with caplog.at_level(logging.WARNING, logger=benchmarking.__name__):
+        reading = benchmarking._do_bench_kernel_durations(
+            candidate,
+            trace.launch("flush", 8_000),
+            trace.device,
+            warmup=2,
+            rep=2,
+            quantiles=None,
+            return_mode="median",
+            fixed_repetitions=None,
+        )
+    assert traced_windows == expected_windows
+    assert reading == pytest.approx(expected_ms)
+    assert ("traced no settled call" in caplog.text) == math.isinf(expected_ms)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("quantiles", "expected"),
+    [([0.5], math.inf), ([0.2, 0.8], [math.inf, math.inf]), ([1.1], ValueError)],
+    ids=["one", "two", "out-of-range"],
+)
+def test_an_unreadable_window_reads_inf_at_every_quantile(
+    monkeypatch, quantiles: list[float], expected: object
+) -> None:
+    """A window whose trace does not split into its calls reads inf at every
+    quantile it is asked for (Triton's interpolated quantile of the lone inf
+    sample would be nan), in the shape ``_summarize_statistics`` returns, and
+    an out-of-range quantile still raises as for a readable window."""
+    trace = stand_in_trace(monkeypatch)
+    monkeypatch.setattr(benchmarking, "_kernel_trace_samples", lambda *args: None)
+
+    def read() -> object:
+        return benchmarking._do_bench_kernel_durations(
+            trace.launch("candidate", 7_000),
+            trace.launch("flush", 8_000),
+            trace.device,
+            warmup=2,
+            rep=2,
+            quantiles=quantiles,
+            return_mode="median",
+            fixed_repetitions=None,
+        )
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="Quantiles"):
+            read()
+    else:
+        assert read() == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("times", "quantiles", "return_mode", "expected"),
+    [
+        ([1.0, 9.0], [0.0], "mean", 1.0),
+        ([1.0, 9.0], None, "all", [1.0, 9.0]),
+        ([4.0, 1.0, 3.0, 2.0], [0.5], "median", 2.5),
+        ([1.0, 9.0], [0.25, 0.75], "min", [3.0, 7.0]),
+        ([3.0, 1.0, 2.0], None, "mean", 2.0),
+        ([3.0, 1.0, 4.0, 2.0], None, "median", 2.5),
+        ([3.0, 1.0, 2.0], None, "max", 3.0),
+    ],
+)
+def test_the_fallback_summary_is_tritons(
+    times: list[float],
+    quantiles: list[float] | None,
+    return_mode: str,
+    expected: object,
+) -> None:
+    """The timers that do not import Triton summarize their samples as
+    ``triton.testing._summarize_statistics`` does: quantiles win over the
+    mode and interpolate, and ``"all"`` returns the samples (the expected
+    values are Triton's, written out so the check runs without Triton)."""
+    reading = benchmarking._summarize_statistics_fallback(
+        list(times), quantiles, return_mode
+    )
+    if isinstance(expected, list):
+        assert list(reading) == pytest.approx(expected)
+    else:
+        assert reading == pytest.approx(expected)
+    with pytest.raises(ValueError, match="Quantiles"):
+        benchmarking._summarize_statistics_fallback(list(times), [1.5], return_mode)
+
+
+@pytest.mark.cpu_only
+def test_the_fallback_reads_an_unreadable_window_as_inf_at_a_quantile() -> None:
+    # do_bench_generic summarizes an unreadable window as the lone sample inf:
+    # at a quantile it reads inf (Triton's interpolation would read nan).
+    fallback = benchmarking._summarize_statistics_fallback
+    assert fallback([math.inf], [0.5], "median") == math.inf
+    assert list(fallback([math.inf], [0.2, 0.8], "mean")) == [math.inf, math.inf]
+
+
+@trace_test
+def test_kernel_timer_never_times_the_calls_of_its_estimate(
+    traced_windows, caplog
+) -> None:
+    """On a device: the estimate's calls sleep, so the windows are sized by
+    an estimate that ran long. How many windows follow, and whether the last
+    one settles a call, depends on when the host launches the calls (the
+    stand-in tests above pin each outcome), so this pins what holds either
+    way: no sleeping call is timed, and a window that settles none reads
+    infinite and says so."""
+    a = torch.randn(64, 64, device=DEVICE)
+    calls = [0]
+
+    def call() -> None:
+        calls[0] += 1
+        # the setup call and the estimate
+        if calls[0] <= 1 + benchmarking._KERNEL_TIMER_ESTIMATE_CALLS:
+            torch.cuda._sleep(5_000_000)
+        torch.mm(a, a)
+
+    with caplog.at_level(logging.WARNING, logger=benchmarking.__name__):
+        reading = benchmarking.do_bench(call, warmup=20, rep=20, l2_flush_mode="kernel")
+    assert len(traced_windows) in (1, 2, 3)
+    if reading == math.inf:
+        # only a window whose three sessions all settled none reads inf
+        assert len(traced_windows) == 3
+        assert "traced no settled call" in caplog.text
+    else:
+        assert reading < 1.0  # milliseconds: no sleeping call is timed
 
 
 @trace_test
@@ -805,7 +2079,9 @@ def test_an_unreadable_trace_window_reads_infinite_or_raises(
         monkeypatch.setattr(
             benchmarking,
             "_kernel_trace_samples",
-            lambda events, count, per_flush: [(0, 0.001)] * count,
+            lambda events, count, per_flush, work_events=0, alone_runs=0: (
+                [(0, 0.001)] * count
+            ),
         )
     event = SimpleNamespace(record=lambda: None, elapsed_time=lambda end: 1.0)
     device = SimpleNamespace(
@@ -834,24 +2110,6 @@ def test_an_unreadable_trace_window_reads_infinite_or_raises(
         window(False)
 
 
-def _event_reading_us(call: Callable[[], object]) -> float:
-    """The smallest of five CUDA event readings of one flushed launch of
-    ``call``, in microseconds: what ``do_bench`` reads of it without the
-    trace."""
-    clear_cache = benchmarking._make_l2_cache_clearer()
-    readings = []
-    for _ in range(5):
-        clear_cache()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        call()
-        end.record()
-        torch.cuda.synchronize()
-        readings.append(start.elapsed_time(end) * 1000.0)
-    return min(readings)
-
-
 @pytest.fixture
 def released_pins(monkeypatch) -> list[torch.Tensor]:
     """The flush buffers ``_release_l2_pins`` swept during a test."""
@@ -869,7 +2127,7 @@ def released_pins(monkeypatch) -> list[torch.Tensor]:
 @trace_test
 @pytest.mark.parametrize("probe_long_kernel", [False, True])
 def test_search_timer_traces_every_window_it_is_asked_to(
-    traced_windows, released_pins, probe_long_kernel: bool
+    monkeypatch, traced_windows, released_pins, probe_long_kernel: bool
 ) -> None:
     """With ``trace_kernel_durations`` (a candidate of a search that settled
     on the trace timer, whose estimate also probes for long kernels; the
@@ -878,10 +2136,17 @@ def test_search_timer_traces_every_window_it_is_asked_to(
     work pinned were displaced. The search chose the timer, not the launch:
     a short and a long launch are both traced, in every call, so one config
     never reads on two scales. Without it every launch keeps the event timer
-    and L2 as it is."""
+    and L2 as it is.
+
+    Each window is counted where it starts (``_traced_candidate_window``),
+    and its reading must be one it split from the trace. How many profiling
+    sessions that took is the host's doing: a stall of a few milliseconds
+    inside the window's estimate resizes the window into a second session.
+    The test below pins one session a window where no stall stretches the
+    estimate. A traced reading is checked against its window's own, and the
+    long launch's against four times the short one's; the event readings
+    are only required to be positive."""
     small = torch.randn(64, device=DEVICE)
-    # (a few hundred microseconds on a B200: well clear of the short
-    # launch's event reading, which is mostly launch latency)
     large = torch.randn(2048, 2048, device=DEVICE)
 
     def short_call() -> None:
@@ -893,8 +2158,14 @@ def test_search_timer_traces_every_window_it_is_asked_to(
     short_call()
     long_call()
     torch.cuda.synchronize()
-    short_us, long_us = _event_reading_us(short_call), _event_reading_us(long_call)
-    assert long_us > 4 * short_us
+    windows: list[object] = []
+    window = benchmarking._traced_candidate_window
+
+    def counted(*args: object, **kwargs: object) -> object:
+        windows.append(window(*args, **kwargs))  # type: ignore[arg-type]
+        return windows[-1]
+
+    monkeypatch.setattr(benchmarking, "_traced_candidate_window", counted)
 
     def reading_us(call: Callable[[], object], trace: bool) -> float:
         return 1000.0 * benchmarking.do_bench(  # pyrefly: ignore[unsupported-operation]
@@ -907,20 +2178,112 @@ def test_search_timer_traces_every_window_it_is_asked_to(
             trace_kernel_durations=trace,
         )
 
-    for window in range(1, 4):
-        traced = reading_us(short_call, True)
-        assert len(traced_windows) == window
+    def traced_us(call: Callable[[], object]) -> float:
+        sessions = len(traced_windows)
+        reading = reading_us(call, True)
+        # the window's own reading, split from the trace (None: the window
+        # fell back to the event timer)
+        window_ms = windows[-1]
+        assert isinstance(window_ms, float) and len(traced_windows) > sessions
+        assert reading == 1000.0 * window_ms
+        return reading
+
+    for count in range(1, 4):
+        traced = traced_us(short_call)
+        assert len(windows) == count
         # the 256 MB flush buffer, swept once before each window
-        assert [buffer.numel() for buffer in released_pins] == [1 << 26] * window
-        # the kernel's own duration: an event pair also holds the launch latency
-        assert 0.0 < traced < short_us
-    assert 0.0 < reading_us(long_call, True) < math.inf
-    assert len(traced_windows) == 4
+        assert [buffer.numel() for buffer in released_pins] == [1 << 26] * count
+        assert traced > 0.0
+    # (a few hundred microseconds on a B200: far longer than the short launch)
+    assert 4 * traced < traced_us(long_call) < math.inf
+    assert len(windows) == 4
     assert len(released_pins) == 4
-    assert reading_us(short_call, False) >= traced
+    sessions = len(traced_windows)
+    assert reading_us(short_call, False) > 0.0
     assert reading_us(long_call, False) > 0.0
-    assert len(traced_windows) == 4
+    assert len(windows) == 4
+    assert len(traced_windows) == sessions
     assert len(released_pins) == 4
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("probe_long_kernel", [False, True])
+def test_search_timer_traces_each_window_once_where_its_estimate_holds(
+    monkeypatch, traced_windows, probe_long_kernel: bool
+) -> None:
+    """The windows of the test above on stand-in timestamps, where no stall
+    stretches the estimate: each window asked to be traced is one profiling
+    session, sized by its own launch, after one release of the flush's
+    buffer, and reads the call's own kernel; a window not asked keeps the
+    event timer, traces nothing and releases nothing."""
+    trace = stand_in_trace(monkeypatch)
+    # The stand-in device's clock: every launch takes its time and 10 ns, and
+    # an event pair reads the launches between its two records.
+    clock = [0]
+
+    def launch(name: str, nanoseconds: int) -> Callable[[], None]:
+        traced = trace.launch(name, nanoseconds)
+
+        def run() -> None:
+            clock[0] += nanoseconds + 10
+            traced()
+
+        return run
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            self.at = 0
+
+        def record(self) -> None:
+            self.at = clock[0]
+
+        def elapsed_time(self, end: Event) -> float:
+            return (end.at - self.at) / 1e6
+
+    device = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    flush = launch("flush", 50_000)
+    runtime = pytest.importorskip("triton.runtime")
+    monkeypatch.setattr(
+        runtime.driver,
+        "_active",
+        SimpleNamespace(
+            get_device_interface=lambda: device,
+            get_empty_cache_for_benchmark=lambda: "buffer",
+            clear_cache=lambda buffer: flush(),
+        ),
+    )
+    released: list[object] = []
+    monkeypatch.setattr(benchmarking, "_release_l2_pins", released.append)
+    for name in ("HELION_AUTOTUNE_L2_FLUSH", "HELION_BENCHMARK_CUDAGRAPH"):
+        monkeypatch.delenv(name, raising=False)
+
+    def reading_ms(call: Callable[[], None], trace_window: bool) -> object:
+        return benchmarking.do_bench(
+            call,
+            return_mode="median",
+            warmup=1,
+            rep=20,
+            probe_long_kernel=probe_long_kernel,
+            pre_warmed=True,
+            trace_kernel_durations=trace_window,
+        )
+
+    short_call, long_call = launch("short", 2_000), launch("long", 300_000)
+    # A flushed short call reads 0.052 ms between events: its window traces
+    # ceil(1 / 0.052) = 20 warmup and int(20 / 0.052) = 384 timed calls, and
+    # every call from the 20th on settles. The long call's 0.35 ms: 3 and 57.
+    for window in range(1, 4):
+        assert reading_ms(short_call, True) == pytest.approx(0.002)
+        assert traced_windows == [404] * window
+        assert released == ["buffer"] * window
+    assert reading_ms(long_call, True) == pytest.approx(0.3)
+    assert traced_windows == [404, 404, 404, 60]
+    assert released == ["buffer"] * 4
+    # (an event pair here holds no launch latency: the call and its 10 ns)
+    assert reading_ms(short_call, False) == pytest.approx(0.00201)
+    assert reading_ms(long_call, False) == pytest.approx(0.30001)
+    assert traced_windows == [404, 404, 404, 60]
+    assert released == ["buffer"] * 4
 
 
 @trace_test
@@ -1017,7 +2380,7 @@ def test_a_traced_window_runs_no_event_estimate_first(
         # Windows of no length: the first launch is longer than both, so
         # the probe is the sample, one traced call.
         calls.clear()
-        del traced_windows[:]
+        traced_windows.clear()
         assert 0.0 < reading_us(0, 0) < math.inf
         assert traced_windows == [1]
         assert len(calls) == 1
