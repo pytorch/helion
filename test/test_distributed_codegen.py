@@ -96,6 +96,67 @@ def inband_view_kernel(
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
+def inband_lanes_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """An inband exchange of 16 x 16 tiles whose store or peer loads take their
+    tile's elements lane by lane in another order: columns rotated by one, or
+    a tile transposed (its value's last axis runs down the rows)."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(symm)
+    for tm, tn in hl.tile([symm.size(0), symm.size(1)], block_size=[16, 16]):
+        if form == "rotated":
+            cols = tn.begin + (hl.arange(16) + 1) % 16
+            symm[tm, cols] = x[tm, cols]
+        elif form == "transposed":
+            rows, columns = tn.index[None, :], tm.index[:, None]
+            symm[rows, columns] = x[rows, columns]
+        else:
+            symm[tm, tn] = x[tm, tn]
+    for tm, tn in hl.tile([symm.size(0), symm.size(1)], block_size=[16, 16]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for r in hl.static_range(len(peers)):
+            if form == "rotated_load":
+                cols = tn.begin + (hl.arange(16) + 1) % 16
+                acc = acc + peers[r][tm, cols].to(torch.float32)
+            else:
+                acc = acc + peers[r][tm, tn].to(torch.float32)
+        out[tm, tn] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
+def scatter_beside_point_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    rows: torch.Tensor,
+    count: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    """A row scatter whose other index is one element at a block size's
+    expression, the same in every task."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty(symm.size(), dtype=torch.float32, device=symm.device)
+    bs = hl.register_block_size(1, 2)
+    for tile_t in hl.tile(x.size(0), block_size=1):
+        if tile_t.begin < count[0]:
+            row = rows[tile_t.begin, :]
+            live = (row >= 0)[:, None]
+            hl.store(
+                symm, [row, bs - 1, slice(None)], x[tile_t.begin, :, :], extra_mask=live
+            )
+    for tile_m, tile_k in hl.tile([symm.size(0), symm.size(1)], block_size=[8, 1]):
+        acc = hl.zeros([tile_m, tile_k, symm.size(2)], dtype=torch.float32)
+        for peer in peers:
+            acc = acc + peer[tile_m, tile_k, :].to(torch.float32)
+        out[tile_m, tile_k, :] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
 def inband_partial_polls_kernel(
     symm: torch.Tensor,
     b: torch.Tensor,
@@ -518,6 +579,46 @@ class TestInbandCodegen(TestCase):
             digests.append(digest[1])
         self.assertNotEqual(*waits)
         self.assertNotEqual(*digests)
+
+    @parametrize("form", ("plain", "rotated", "transposed", "rotated_load"))
+    def test_words_pack_only_lanes_in_order(self, form: str) -> None:
+        """A word packs lanes that take consecutive elements of the last
+        dimension; a store whose lanes take its tile in another order pushes a
+        word an element, and such a peer load polls each lane's word."""
+        group = fake_world(2, inband_lanes_kernel)
+        symm, x = torch.zeros(2, 64, 64, dtype=torch.bfloat16)
+        with cuda_metadata_trace():
+            with self.assertLogs(tile_dependency.log, "INFO") as logs:
+                bound = cpu_bind(inband_lanes_kernel, (symm, x, group, form))
+            code = bound.to_triton_code()
+        self.assertIn("on peers/symm use inband", logs.output[0])
+        pairs = code.count("st.relaxed.sys.global.v2.u64")
+        words = code.count("st.relaxed.sys.global.u64")
+        if form in ("rotated", "transposed"):
+            self.assertEqual((pairs, words), (0, 2))
+        else:
+            self.assertEqual((pairs, words), (2, 0))
+        if form == "rotated_load":
+            # Each lane's element of its word: no poll of whole words.
+            self.assertIn("% 2, tl.uint64) * 16", code)
+
+    def test_a_scatter_beside_a_point_of_a_block_size(self) -> None:
+        """A row scatter whose other index is one element at ``bs - 1`` keys
+        one element of that dimension a task."""
+        group = fake_world(4, scatter_beside_point_kernel)
+        args = (
+            torch.zeros(32, 2, 64, dtype=torch.bfloat16),
+            torch.zeros(4, 8, 64, dtype=torch.bfloat16),
+            torch.zeros(4, 8, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+            group,
+        )
+        with cuda_metadata_trace():
+            with self.assertLogs(tile_dependency.log, "INFO") as logs:
+                bound = cpu_bind(scatter_beside_point_kernel, args)
+            code = bound.to_triton_code()
+        self.assertIn("use inband", logs.output[0])
+        self.assertIn("_scatter_cover(", code)
 
     def test_inband_store_through_another_view(self) -> None:
         """Pushes and polls address words by storage offset, so the store's

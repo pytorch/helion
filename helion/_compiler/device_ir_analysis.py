@@ -1833,6 +1833,7 @@ class DeviceIRAnalysis:
         from .tile_dependency import Span
         from .tile_dependency import TileAccess
         from .tile_dependency import kernel_evaluator
+        from .tile_dependency import memory_op_lanes
         from .tile_dependency import memory_op_spans
         from .tile_dependency import owner_roots_by_graph_id
 
@@ -2017,6 +2018,8 @@ class DeviceIRAnalysis:
                 storage_offset: sympy.Expr = sympy.Integer(0)
                 spans: tuple[Span | None, ...] = ()
                 data_dims: frozenset[int] = frozenset()
+                lane_axes: tuple[int | None, ...] = ()
+                point_dims: frozenset[int] = frozenset()
                 layout_is_symbolically_exact = False
                 layout_is_injective = False
 
@@ -2079,6 +2082,7 @@ class DeviceIRAnalysis:
                         spans, data_dims = memory_op_spans(
                             evaluator, node, [_to_sympy(size) for size in fake.size()]
                         )
+                    lane_axes, point_dims = memory_op_lanes(node, fake.ndim)
 
                 if allocation_id < 0 and env.process_group_name is not None:
                     # A barrier cannot order an unknown access against other ranks.
@@ -2125,6 +2129,8 @@ class DeviceIRAnalysis:
                             mask_is_uniform=mask_is_uniform,
                             spans=spans,
                             data_dims=data_dims,
+                            lane_axes=lane_axes,
+                            point_dims=point_dims,
                             is_atomic=is_atomic,
                             layout_is_symbolically_exact=layout_is_symbolically_exact,
                             layout_is_injective=layout_is_injective,

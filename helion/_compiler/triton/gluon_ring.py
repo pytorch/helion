@@ -1240,14 +1240,14 @@ class RingLowering:
         assert peer is not None
         mirror = peer.mirrors[access.allocation_id]
         lanes = mirror.lanes
-        strides = tagged_tile(state, tensor, access, lanes)
+        box = concrete_extents(indexing.block_shape)
+        strides = tagged_tile(state, tensor, access, lanes, box)
         descriptor = self._descriptor(tensor, indexing, swizzle)
         if descriptor.permutation is not None or not swizzle:
             raise TaggedPeerFallback(
                 f"T6: {access.tensor_name}: a ring operand not in an unpermuted, "
                 "swizzled slot"
             )
-        box = concrete_extents(indexing.block_shape)
         last = tensor.ndim - 1
         rows = [dim for dim in range(last) if box[dim] != 1]
         presence, chunk, chunks = -1, 1, 1

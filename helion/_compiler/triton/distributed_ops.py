@@ -8,6 +8,7 @@ from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import cast
 
+import sympy
 import torch
 from torch.fx.experimental.symbolic_shapes import guard_int
 
@@ -44,6 +45,7 @@ from .spin_loops import pin_num_stages_one
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ..cross_loop_codegen import PeerState
     from ..cross_loop_codegen import Scatter
@@ -1222,16 +1224,19 @@ def tagged_tile(
     fake_tensor: torch.Tensor,
     access: TileAccess,
     lanes: int,
+    box: Sequence[int],
 ) -> list[int]:
     """Check a consumer load's tile of a tagged allocation (rule T6): at most one
     non-unit dimension besides a contiguous last one, at least two (an even
     count of) mirror words wide, every dimension tiling the tensor exactly from
-    whole words (the ring producer polls the whole box, unmasked: a box past the
-    tensor would poll words nobody pushes). Returns the tensor's strides; raises
-    TaggedPeerFallback otherwise."""
+    whole words (the ring producer polls the whole ``box``, unmasked: a box past
+    the tensor would poll words nobody pushes). Returns the tensor's strides;
+    raises TaggedPeerFallback otherwise."""
     fallback = TaggedPeerFallback
-    env = CompileEnvironment.current()
-    if access.has_explicit_mask or len(access.spans) != fake_tensor.ndim:
+    assert state.fx_node is not None
+    # Each task's run along each dimension, at the config's block sizes.
+    ranges = state.device_function.memory_op_ranges(state.fx_node)
+    if access.has_explicit_mask or len(ranges) != fake_tensor.ndim:
         raise fallback(f"{access.tensor_name}: an unmasked load indexing every dim")
     # T2 made the shape and strides concrete.
     shape = [
@@ -1242,33 +1247,34 @@ def tagged_tile(
         _concrete_integer(stride, description="tagged stride")
         for stride in access.tensor_strides
     ]
-
-    def block_size(block_id: int) -> int:
-        return env.block_sizes[block_id].from_config_int(state.config)
-
     extents: list[int] = []
     aligned: list[bool] = []
-    for span, size, stride in zip(access.spans, shape, strides, strict=True):
-        extent = None if span is None else span.elements(block_size)
-        if span is None or extent is None:
+    for item, size, stride in zip(ranges, shape, strides, strict=True):
+        # pyrefly: ignore [unsupported-operation]
+        width = None if item is None else sympy.expand(item.hi - item.lo)
+        if (
+            item is None
+            or item.kind != "exact"
+            or item.step != 1
+            or width is None
+            or not width.is_Integer
+        ):
             raise fallback(f"{access.tensor_name}: an index whose start is unknown")
-        if span.whole(size):
+        extent = int(width)
+        if item.lo == 0 and extent == size:
             # The whole dimension, as a (power-of-two) ring box.
             if size & (size - 1):
                 raise fallback(f"{access.tensor_name}: a partial or padded slice")
         elif extent != 1 and (
-            size % extent
-            or not _coefficient_multiple(span.offset, extent)
-            # A run of tiles steps through the dimension from 0 in tiles.
-            or (span.axis is not None and span.scale() != 1)
+            size % extent or not _coefficient_multiple(item.lo, extent)
         ):
             raise fallback(f"{access.tensor_name}: a run not tiling its dim")
-        # Each task's run starts at a multiple of ``lanes``.
-        multiple = _coefficient_multiple(span.offset, lanes) and (
-            span.axis is None or extent % lanes == 0
-        )
         extents.append(extent)
-        aligned.append(multiple or stride % lanes == 0)
+        # Each task's run starts at a multiple of ``lanes``.
+        aligned.append(_coefficient_multiple(item.lo, lanes) or stride % lanes == 0)
+    if extents != list(box):
+        # A tile past a dimension (its mask keeps it in) polls past the tensor.
+        raise fallback(f"{access.tensor_name}: a box of the tile's runs")
     big = [dim for dim, extent in enumerate(extents) if extent != 1]
     last = fake_tensor.ndim - 1
     words = extents[last] // lanes

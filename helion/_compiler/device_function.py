@@ -43,6 +43,7 @@ from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import dead_lane_loop_elimination
 from .backend_registry import all_reserved_launch_param_names
 from .compile_environment import CompileEnvironment
+from .compile_environment import _to_sympy
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .lane_loop_context import LaneLoopContext
@@ -2203,6 +2204,41 @@ class DeviceFunction:
         with each tunable block size and config value at the config's; None
         for a value the rules do not model (a loaded one, say)."""
         from .tile_dependency import Unsupported
+
+        try:
+            item = self._config_evaluator().value(value)
+        except Unsupported:
+            return None
+        if item.kind == "data" or item.wraps:
+            return None
+        return item.xreplace(self._index_values)
+
+    def memory_op_ranges(self, node: torch.fx.Node) -> tuple[Range | None, ...]:
+        """Per dimension of the tensor of the memory op ``node`` (of the
+        codegen graphs), the indices one task takes along it under this
+        config (``tile_dependency.memory_op_ranges``); None where the
+        evaluator has none, or a broadcast index tensor moves the dimension
+        with another."""
+        from .tile_dependency import _coupled
+        from .tile_dependency import memory_op_ranges
+
+        fake = node.args[0].meta["val"]
+        assert isinstance(fake, torch.Tensor)
+        index, ranges = memory_op_ranges(
+            self._config_evaluator(), node, [_to_sympy(size) for size in fake.size()]
+        )
+        coupled = _coupled(index, ranges)
+        return tuple(
+            None
+            if item is None or dim in coupled
+            else item.xreplace(self._index_values)
+            for dim, item in enumerate(ranges)
+        )
+
+    def _config_evaluator(self) -> _Evaluator:
+        """The kernel's index evaluator (``tile_dependency.kernel_evaluator``)
+        over the codegen graphs with each tunable block size at the config's,
+        and the config's values of its config value symbols."""
         from .tile_dependency import kernel_evaluator
 
         env = CompileEnvironment.current()
@@ -2218,13 +2254,7 @@ class DeviceFunction:
             for symbol in env.config_value_expressions:
                 if (size := env.config_value(symbol, self.config)) is not None:
                     self._index_values[symbol] = sympy.Integer(size)
-        try:
-            item = self._index_evaluator.value(value)
-        except Unsupported:
-            return None
-        if item.kind == "data" or item.wraps:
-            return None
-        return item.xreplace(self._index_values)
+        return self._index_evaluator
 
     def _check_marshaled_grid_bounds(self) -> None:
         """Check the grid values the native ABI actually receives, after DCE."""

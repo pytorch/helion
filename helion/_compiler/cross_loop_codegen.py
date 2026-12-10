@@ -2350,6 +2350,8 @@ def _presence_layout(
         and rows & (rows - 1) == 0
         and (span := store.spans[-2]) is not None
         and span.whole(rows)
+        # Presence bits name the rows of the value's second-to-last axis.
+        and store.lane_axes[-2:] == (-2, -1)
         and all(
             graph.inband_extent(store, dim, block_size) == 1
             for dim in range(len(shape) - 2)
