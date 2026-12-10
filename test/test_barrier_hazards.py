@@ -30,6 +30,7 @@ from helion._compiler.loop_dependency_checker import _Access
 from helion._compiler.loop_dependency_checker import _Pending
 from helion._compiler.loop_dependency_checker import _Proofs
 from helion._compiler.loop_dependency_checker import emit_intra_loop_raw_barrier
+from helion._compiler.loop_dependency_checker import graph_accesses
 from helion._compiler.loop_dependency_checker import mark_intra_loop_raw_barriers
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
@@ -1535,6 +1536,24 @@ def test_a_coordinate_waits_where_its_ops_codegen_places_barriers(
         if node.meta.get(INTRA_LOOP_RAW_BARRIER_META)
     ]
     assert marked == ([("store", "table")] if reads else [("load", "i")])
+
+
+def test_the_walk_runs_outside_a_compile() -> None:
+    # A seed heuristic walks the device IR with no host function (packed
+    # MXFP8's ``without_cross_thread_sync``): a rank-zero subscript entry
+    # counts as a coordinate there too, and nothing else needs the host.
+    bound = _bind(
+        _stores_its_coordinate,
+        (torch.randn(256), torch.randn(8, 256), torch.tensor(1)),
+    )
+    device_ir = bound.host_function.device_ir
+    root = device_ir.root_ids[0]
+    with bound.env, bound.host_function:
+        inside = list(graph_accesses(device_ir.graphs, root).accesses)
+    with bound.env:
+        outside = list(graph_accesses(device_ir.graphs, root).accesses)
+    assert outside == inside
+    assert any(access.reach == "coordinate" for access in inside)
 
 
 def test_the_walk_meets_pending_accesses_in_issue_order() -> None:
