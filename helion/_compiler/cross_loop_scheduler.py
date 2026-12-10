@@ -1800,6 +1800,21 @@ def _whole_axis_lowerings(
     return result
 
 
+def _kept_axes(
+    domain: CoordinateDomain, kept: tuple[int, ...], identity: int | None
+) -> tuple[CoordinateDomain, KeyPartition]:
+    """The event domain of ``domain``'s ``kept`` axes under ``identity``, and
+    the projection onto it (a subdomain of the same counts always has one)."""
+    counts = domain.axis_count_expressions
+    coarse = CoordinateDomain(
+        kept,
+        tuple((axis, counts[axis]) for axis in kept),
+        kind="event",
+        identity=identity,
+    )
+    return coarse, cast("KeyPartition", KeyPartition.projection(domain, coarse))
+
+
 def _coarsen_for_whole_axis_consumers(
     event: ReadinessEvent,
     lowering_relations: tuple[
@@ -1822,16 +1837,7 @@ def _coarsen_for_whole_axis_consumers(
     kept = tuple(axis for axis in domain.axis_order if axis not in spanned)
     if not spanned or not kept:
         return None
-    counts = dict(domain.axis_counts_items)
-    coarse_domain = CoordinateDomain(
-        axis_order=kept,
-        axis_counts_items=tuple((axis, counts[axis]) for axis in kept),
-        kind="event",
-        identity=event.event_id,
-    )
-    partition = KeyPartition.projection(domain, coarse_domain)
-    if partition is None:
-        return None
+    coarse_domain, partition = _kept_axes(domain, kept, event.event_id)
     # A consumer needs only its key per task, not a per-key consumer count, so a
     # consumer whose incidence does not coarsen uniformly takes its projected keys.
     known_consumers: dict[int, Incidence] = {}
@@ -1868,17 +1874,7 @@ def _keyed_canonically(
         endpoint.incidence for endpoint in (*plan.producers, *plan.consumers)
     ]
     if kept != domain.axis_order:
-        partition = KeyPartition.projection(
-            domain,
-            CoordinateDomain(
-                kept,
-                tuple((axis, counts[axis]) for axis in kept),
-                kind="event",
-                identity=domain.identity,
-            ),
-        )
-        if partition is None:
-            return None
+        _coarse, partition = _kept_axes(domain, kept, domain.identity)
         incidences = [
             None if incidence is None else incidence.coarsen(partition)
             for incidence in incidences
