@@ -30,6 +30,7 @@ from ..emitter_protocols import KernelTransforms
 from ..emitter_protocols import RetryPolicy
 from ..emitter_protocols import TransformPolicy
 from . import target_facts
+from .autotune.config_keys import COMPACT_ROWS_KEY
 from .execution_plans import VloopSinkLayoutRefused
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
@@ -39,6 +40,8 @@ from .ring_mma_dot import ring_mma_off_config
 from .sink_vector_loops import VloopSinkNotApplied
 from .sink_vector_loops import vloop_sink_off_config
 from .state import cute_env_state
+from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from .tcgen05_flat_grouped_config import CONFIG_KEYS as GROUPED_CONFIG_KEYS
 from .tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
 from .tcgen05_flat_grouped_config import K_STAGES
@@ -192,15 +195,27 @@ def _generate_materialized_fission(
     )
 
 
+def _independent_gemm_roots(func: HostFunction) -> bool:
+    """Independent roots whose GEMMs were planned per launch
+    (``enable_phase_mma_search``): they lower as ordered launches."""
+    from .ordered_phases import independent_roots
+
+    state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+    return independent_roots(func.device_ir) and bool(
+        state.materialized_matmul_region_indices
+    )
+
+
 def _generate_ordered_phases(
     func: HostFunction,
     config: Config,
     emit_repro_caller: bool,
     transforms: KernelTransforms,
 ) -> ast.Module:
+    from .merged_roots import merge_stage_launches
     from .ordered_phases import generate_ordered_phases
 
-    return generate_ordered_phases(
+    module = generate_ordered_phases(
         func,
         config,
         emit_repro_caller,
@@ -208,6 +223,19 @@ def _generate_ordered_phases(
         load_transform=transforms.load_transform,
         extra_params=transforms.extra_params,
     )
+    if config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is True and _independent_gemm_roots(
+        func
+    ):
+        # One persistent launch over the tiles of every root instead of one
+        # launch per root (``merged_roots``).
+        splits = config.get(TCGEN05_REGION_SPLIT_K_CONFIG_KEY)
+        module, plans = merge_stage_launches(
+            module,
+            func,
+            splits=cast("list[int]", splits) if isinstance(splits, list) else None,
+        )
+        cute_env_state(CompileEnvironment.current()).resolved_wrapper_plans = plans
+    return module
 
 
 KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
@@ -309,6 +337,26 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
         ),
     ),
     KernelGenerator(
+        "ragged_k_gemm",
+        applies=lambda func, config, transforms: bool(
+            config.get("cute_ragged_k_gemm", False)
+        ),
+        generate=_plain_generator("ragged_k_gemm_codegen", "generate_ragged_k_gemm"),
+        transform_policy=_complete_kernel_only(
+            "ragged-K grouped GEMM requires complete ordinary codegen"
+        ),
+    ),
+    KernelGenerator(
+        "companion_pipeline",
+        applies=lambda func, config, transforms: (
+            config.get("cross_loop_pipeline") == "companion"
+        ),
+        generate=_plain_generator("companion_codegen", "generate_companion_pipeline"),
+        transform_policy=_complete_kernel_only(
+            "the companion pipeline joins complete kernels"
+        ),
+    ),
+    KernelGenerator(
         "split_k_workspace",
         applies=lambda func, config, transforms: bool(
             config.get("cute_split_k_workspace", False)
@@ -333,9 +381,18 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
     KernelGenerator(
         "ordered_phases",
         applies=lambda func, config, transforms: (
-            len(func.device_ir.phases) > 1 and config.pid_type == "flat"
+            (len(func.device_ir.phases) > 1 or _independent_gemm_roots(func))
+            and config.pid_type == "flat"
         ),
         generate=_generate_ordered_phases,
+    ),
+    KernelGenerator(
+        "compact_carry_rows",
+        applies=lambda func, config, transforms: bool(config.get(COMPACT_ROWS_KEY)),
+        generate=_plain_generator("row_carry_stripes", "generate_striped_rows"),
+        transform_policy=_complete_kernel_only(
+            "compact carry rows require an entire shared launch"
+        ),
     ),
 )
 

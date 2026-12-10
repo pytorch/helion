@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 import random
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -13,8 +14,6 @@ from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
 
 from .cute_population_contracts import _target
 from .cute_population_contracts import checked_initial_population
-from .test_cute_grouped_fp32_output import _grouped_fp32_output
-from .test_cute_grouped_large_device_seeds import _kernel
 import helion
 from helion._compiler.cute import cute_mma
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
@@ -22,15 +21,32 @@ from helion._compiler.cute.tcgen05_config import facts
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_d_shift_gate import d_shift_proposals
+from helion._testing.cute_grouped_configs import prefix_recipe_args as _args
+from helion._testing.cute_grouped_configs import prefix_recipes as _recipes
+from helion._testing.cute_grouped_gemm import _grouped_fp32_output
+from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 from helion.exc import InvalidConfig
 import helion.language as hl
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 pytestmark = pytest.mark.cpu_only
 
 KEY = "tcgen05_grouped_prefix_adaptive_n"
 BALANCED = "tcgen05_grouped_balanced_workers"
+
+
+@pytest.fixture(autouse=True)
+def _d_shift_proposed() -> Iterator[None]:
+    # The paired prefix recipes store through the bounded D shift,
+    # which a search proposes only behind its gate
+    # (test_cute_grouped_d_shift_gate.py).
+    with d_shift_proposals():
+        yield
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -64,34 +80,6 @@ def _not_pure_fresh(
             out, [row_index, columns], acc.to(out.dtype), extra_mask=valid[:, None]
         )
     return out
-
-
-def _args(
-    *,
-    groups: int = 16,
-    m: int = 2048,
-    n: int = 1536,
-    k: int = 2048,
-    dtype: torch.dtype = torch.bfloat16,
-    offset_dtype: torch.dtype = torch.int32,
-) -> tuple[torch.Tensor, ...]:
-    return (
-        torch.empty((m, k), dtype=dtype),
-        torch.empty((groups, n, k), dtype=dtype),
-        torch.arange(groups + 1, dtype=offset_dtype) * (m // groups),
-    )
-
-
-def _recipes(spec, source_m_tile: int | None = 128) -> list[helion.Config]:
-    return [
-        seed
-        for seed in spec.compiler_seed_configs
-        if seed.get(KEY) is True
-        and (
-            source_m_tile is None
-            or seed.get("tcgen05_grouped_worklist_source_m_tile") == source_m_tile
-        )
-    ]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -178,6 +166,31 @@ def test_incompatible_explicit_recipes_fail_instead_of_measuring_a_default(
         recipe.config.update(change)
         with pytest.raises(InvalidConfig):
             spec.normalized_config(recipe)
+
+
+def test_sparse_recipe_keeps_its_schedule_and_registers_in_the_transfer() -> None:
+    """A recipe that omits the consumer registers compiles with the grouped
+    default (240), and its flat transfer names that budget. The validator
+    reads the omitted key as codegen does: the transferred recipe keeps the
+    prefix-adaptive schedule and renders the sparse recipe's kernel. (The
+    compiler's own recipes name the dense 256; any other budget is refused,
+    ``test_incompatible_explicit_recipes_fail_instead_of_measuring_a_default``.)
+    """
+    registers = "tcgen05_consumer_regs"
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_kernel(index_dtype=torch.int32), _args())
+        spec = bound.config_spec
+        generation = spec.create_config_generation()
+        recipe = _recipes(spec)[0]
+        assert recipe[registers] == 256
+        sparse = deepcopy(recipe)
+        sparse.config.pop(registers)
+        assert spec.normalized_config(sparse)[KEY] is True
+        transferred = generation.unflatten(generation.flatten(sparse))
+        assert transferred[KEY] is True and transferred[registers] == 240
+        _flat, effective = generation.strict_config_pair(sparse)
+        assert effective == transferred
+        assert bound.to_code(transferred) == bound.to_code(sparse)
 
 
 @pytest.mark.parametrize("value", [None, 0, 1, "true"])

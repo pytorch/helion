@@ -22,6 +22,8 @@ from .. import exc
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from .._compiler.inductor_lowering import CodegenState
     from .._compiler.type_info import TypeInfo
@@ -129,6 +131,9 @@ class APIFunc(Protocol):
     Attributes:
         __qualname__: The qualified name of the function.
         _helion_api: A literal True marker indicating this is a Helion API function.
+        _helion_api_function: The function itself. ``functools.wraps`` copies these
+            attributes to a wrapper, where this one still names the API function
+            (``is_api_func_itself``).
         _is_device_loop: Whether this API function can transition between host and device code.
             When True, the function can contain both host and device code sections.
         _is_device_only: Whether this API function is intended for device code only.
@@ -152,6 +157,7 @@ class APIFunc(Protocol):
     __name__: str
     __qualname__: str
     _helion_api: Literal[True]
+    _helion_api_function: APIFunc
     # a device loop can transition between host and device code
     _is_device_loop: bool
     _is_device_only: bool
@@ -177,6 +183,16 @@ def _no_call(*args: object, **kwargs: object) -> Never:
 
 def is_api_func(fn: object) -> TypeGuard[APIFunc]:
     return getattr(fn, "_helion_api", False)
+
+
+def is_api_func_itself(fn: object) -> TypeGuard[APIFunc]:
+    """Whether ``fn`` is a function that ``api`` made. ``is_api_func`` is
+    also true of a user's function that carries one's attributes, which
+    ``functools.wraps`` copies with the rest of ``__dict__``: such a wrapper
+    has a body and closure cells of its own. The mark read here is the
+    function itself, and a copy of it names the function it was copied
+    from."""
+    return fn is not None and getattr(fn, "_helion_api_function", None) is fn
 
 
 def args_to_proxies(
@@ -210,6 +226,20 @@ def tiles_as_sizes_prepare_args(*args: object) -> tuple[object, ...]:
 
 def no_op_prepare_args(*args: object) -> tuple[object, ...]:
     return args
+
+
+def bind_compiler_api_call(
+    fn: APIFunc, args: Sequence[object], kwargs: Mapping[str, object]
+) -> inspect.BoundArguments:
+    """Bind a user call before passing internal metadata to the type function."""
+    if "origin" in kwargs:
+        raise exc.TypeInferenceError(
+            f"hl.{fn.__name__}() got an unexpected keyword argument 'origin'"
+        )
+    try:
+        return fn._signature.bind(*args, **kwargs)
+    except TypeError as error:
+        raise exc.TypeInferenceError(f"hl.{fn.__name__}(): {error}") from None
 
 
 def api(
@@ -274,6 +304,7 @@ def api(
 
         api: APIFunc = cast("APIFunc", wrapper)
         api._helion_api = True
+        api._helion_api_function = api
         api._is_device_loop = is_device_loop
         api._is_device_only = is_device_only
         api._tiles_as_sizes = tiles_as_sizes

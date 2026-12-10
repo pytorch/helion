@@ -17,6 +17,10 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import stage_sources
 import helion.language as hl
 
+# Most tests here only inspect generated code on a CPU target (the
+# ``cpu_only`` fixture); the native test is marked ``cuda`` for the GPU lane.
+pytestmark = pytest.mark.cpu_only
+
 
 @helion.kernel(backend="cute", static_shapes=True)
 def _view_phases(x: torch.Tensor) -> torch.Tensor:
@@ -192,6 +196,7 @@ def test_ordered_dynamic_contiguous_view(shape):
     assert code.count("PyCodeCache.load(") == 2
 
 
+@pytest.mark.cuda
 @skipUnlessCuteAvailable("requires CuTe DSL")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("write_input", [False, True])

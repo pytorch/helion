@@ -17,8 +17,9 @@ methods spell the three byte-pinned forms:
   :class:`_CuteLastScalarArgGuard`.
 
 ``test/test_cute_launcher_arg_signature.py`` pins all three against the
-values the launcher produced before the tiers shared this module.  Leaf
-module: imports torch and ``helion.exc`` only; ``cutlass`` lazily.
+values the launcher produced before the tiers shared this module (the cache
+value of a NaN apart, which has been its bits since: ``scalar_cache_value``).
+Leaf module: imports torch and ``helion.exc`` only; ``cutlass`` lazily.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass
 import inspect
+import struct
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -36,6 +38,7 @@ from ... import exc
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
 
 
 def normalize_scalar(arg: object) -> tuple[str, object]:
@@ -62,8 +65,27 @@ def scalar_annotation(kind: str) -> str:
 
 
 def scalar_cache_value(scalar_kind: str, scalar_value: object) -> object:
-    """A hashable, NaN- and sign-exact form of a scalar (floats by ``hex``)."""
-    return cast("float", scalar_value).hex() if scalar_kind == "float" else scalar_value
+    """A hashable, sign- and NaN-exact form of a scalar: a float by ``hex``,
+    and a NaN, for which ``hex`` gives "nan" whatever its sign and payload,
+    by its bits ("nan:7ff8000000000000").  A launch passes a runtime float
+    by value, so two NaNs of different bits are two arguments: the launch
+    that was packed for one of them must not be taken for the other."""
+    if scalar_kind != "float":
+        return scalar_value
+    value = cast("float", scalar_value)
+    if value != value:
+        return "nan:" + struct.pack("!d", value).hex()
+    return value.hex()
+
+
+def scalar_of_cache_value(scalar_kind: str, cache_value: object) -> object:
+    """The scalar whose ``scalar_cache_value`` is ``cache_value``."""
+    if scalar_kind != "float":
+        return cache_value
+    text = cast("str", cache_value)
+    if text.startswith("nan:"):
+        return struct.unpack("!d", bytes.fromhex(text[4:]))[0]
+    return float.fromhex(text)
 
 
 def kernel_param_is_constexpr(cute_kernel: object) -> tuple[bool, ...]:
@@ -148,6 +170,58 @@ def schema_pointer_alignment(entry: tuple[object, ...]) -> int:
     """Read a tensor/wrapper tensor entry's optional alignment specialization."""
     has_alignment = len(entry) in (4, 6) if entry[0] == "tensor" else len(entry) == 7
     return cast("int", entry[-1]) if has_alignment else 16
+
+
+def schema_bakes_layout(entry: tuple[object, ...]) -> bool:
+    """Whether a tensor entry bakes its sizes and strides; one that does not
+    keeps the layout a runtime value (``TensorArgFact.schema_entry``)."""
+    return entry[0] == "tensor" and len(entry) >= 5
+
+
+def launch_layout_facts(
+    sizes: Iterable[int], strides: Iterable[int], element_bytes: int
+) -> tuple[tuple[int, bool, int], ...]:
+    """``(size, stride == 1, stride in bytes)`` per dimension of a launch's
+    tensor."""
+    return tuple(
+        (size, stride == 1, stride * element_bytes)
+        for size, stride in zip(sizes, strides, strict=True)
+    )
+
+
+def schema_layout_facts(
+    entry: tuple[object, ...],
+) -> tuple[tuple[int, bool, int], ...] | None:
+    """Read :func:`launch_layout_facts` from a tensor entry that bakes its
+    layout; None for one that does not.  The entry names its dtype
+    (``str(dtype)``); one that holds the dtype itself reads the same."""
+    if not schema_bakes_layout(entry):
+        return None
+    element_bytes = getattr(torch, str(entry[1]).removeprefix("torch.")).itemsize
+    return launch_layout_facts(
+        cast("tuple[int, ...]", entry[3]),
+        cast("tuple[int, ...]", entry[4]),
+        element_bytes,
+    )
+
+
+def tensor_map_describes(base: int, strides: Iterable[tuple[bool, int]]) -> bool:
+    """Whether a TensorMap can describe a tensor at ``base`` whose dimensions
+    have these ``(stride == 1, stride in bytes)``.
+
+    ``cuTensorMapEncodeTiled`` takes a 16-byte-aligned base and, for every
+    dimension but the innermost, a stride that is a multiple of 16 bytes; the
+    innermost dimension has no stride, its elements are adjacent.  So the base
+    and all strides but one are whole 16-byte multiples (zero, a repeated row,
+    is one) and exactly one stride is one element.  A residue of the base or
+    of a stride modulo a multiple of 16 bytes answers as the value does.
+    """
+    facts = tuple(strides)
+    return (
+        base % 16 == 0
+        and sum(unit for unit, _stride_bytes in facts) == 1
+        and all(unit or stride_bytes % 16 == 0 for unit, stride_bytes in facts)
+    )
 
 
 @dataclass(frozen=True)
@@ -245,6 +319,12 @@ class TensorArgFact:
         if self.ndim == 0:
             return 1, (1,), (1,)
         return self.ndim, self.shape, self.stride
+
+    def layout_facts(self) -> tuple[tuple[int, bool, int], ...]:
+        """:func:`launch_layout_facts` of the layout: what
+        :func:`schema_layout_facts` reads from an entry that bakes it."""
+        _ndim, sizes, strides = self.layout()
+        return launch_layout_facts(sizes, strides, self.dtype.itemsize)
 
     def bakes(self) -> bool:
         """Whether the layout can be baked into the schema: ``cute.make_layout``

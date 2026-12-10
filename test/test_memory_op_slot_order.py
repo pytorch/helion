@@ -26,10 +26,12 @@ from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import GraphInfo
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
+from helion._testing import onlyOn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.triton_codegen import descriptor_coordinates
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -527,8 +529,10 @@ def test_a_subtiled_store_reads_its_own_descriptor_slot() -> None:
                 indexing=["pointer", "pointer", "tensor_descriptor"],
             )
         )
-    columns = re.findall(r"out_desc\.store\(\[offset_1, offset_0, (\d+)\]", code)
-    assert columns == ["0", "16"], code
+    assert descriptor_coordinates(code, "store", descriptor="out_desc") == [
+        ("offset_1", "offset_0", "0"),
+        ("offset_1", "offset_0", "16"),
+    ], code
 
 
 def _softmax_rows_then_double(x: torch.Tensor) -> torch.Tensor:
@@ -637,7 +641,7 @@ def test_a_rolled_config_keys_on_its_descriptor_layouts() -> None:
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @skipUnlessBackends(["triton"])
 @skipUnlessTensorDescriptor("Tensor descriptor support is required")
 def test_a_rolled_config_keys_on_its_descriptor_alignment() -> None:
@@ -654,3 +658,178 @@ def test_a_rolled_config_keys_on_its_descriptor_alignment() -> None:
         torch.testing.assert_close(
             kernel(value, scale), torch.softmax(value * scale[:, None], -1)
         )
+
+
+# Helion API functions that the kernels below take out of a module's dict
+_FROM_A_DICT = {
+    "add": hl.atomic_add,
+    "store": hl.store,
+    "load": hl.load,
+    "prefetch": hl.prefetch,
+}
+
+
+def _dict_prefetch_then_prefetch(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile(x.size()):
+        _FROM_A_DICT["prefetch"](y, [tile_m, tile_n])
+        hl.prefetch(x, [tile_m, tile_n])
+        out[tile_m, tile_n] = x[tile_m, tile_n] + y[tile_m, tile_n]
+    return out
+
+
+def _dict_atomic_then_atomic(
+    a: torch.Tensor, b: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        _FROM_A_DICT["add"](a, [tile], x[tile])
+        hl.atomic_add(b, [tile], x[tile])
+    return b
+
+
+def _dict_store_then_store(
+    a: torch.Tensor, b: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        _FROM_A_DICT["store"](a, [tile], x[tile])
+        b[tile] = x[tile] + 1
+    return b
+
+
+def _dict_load(out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        out[tile] = _FROM_A_DICT["load"](x, [tile]) + 1
+    return out
+
+
+def _dict_atomic_with_its_result(total: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    old = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        old[tile] = _FROM_A_DICT["add"](total, [tile], x[tile])
+    return old
+
+
+def _api_targets(bound: BoundKernel) -> list[object]:
+    return [
+        node.target
+        for info in bound.host_function.device_ir.graphs
+        for node in info.graph.nodes
+        if node.op == "call_function"
+    ]
+
+
+@skipUnlessBackends(["triton", "cute"])
+@helion._testing.skipIfRefEager("inspects config slots and code; ref mode has neither")
+def test_an_api_function_from_a_container_takes_its_slots() -> None:
+    # The value a kernel takes out of a module's dict is the function
+    # ``helion.language`` exports, so the slot count sees its node.  As a
+    # lifted copy, a call whose result was not used left the device graph,
+    # and one that stayed had no slot: ``hl.load`` from a dict failed its
+    # default config on Triton ("Load/Store operation 1 exceeds indexing
+    # config length 1").
+    ints = torch.zeros(128, dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(_dict_atomic_then_atomic, static_shapes=True),
+            (ints, ints.clone(), ints.clone()),
+        )
+        targets = _api_targets(bound)
+        assert sum(target is hl.atomic_add for target in targets) == 2
+        assert bound.config_spec.atomic_indexing.length == 2
+        assert bound.config_spec.indexing.length == 2
+        bound.to_code(bound.config_spec.default_config())
+
+        bound = cpu_bind(
+            helion.kernel(_dict_atomic_with_its_result, static_shapes=True),
+            (ints, ints.clone()),
+        )
+        assert any(target is hl.atomic_add for target in _api_targets(bound))
+        assert bound.config_spec.atomic_indexing.length == 1
+
+        bound = cpu_bind(
+            helion.kernel(_dict_load, static_shapes=True), (ints, ints.clone())
+        )
+        assert any(target is hl.load for target in _api_targets(bound))
+        assert _slots(bound.config_spec.memory_op_facts) == ["load x", "store out"]
+        bound.to_code(bound.config_spec.default_config())
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfRefEager("inspects config slots and code; ref mode has neither")
+def test_a_list_saved_without_a_dropped_call_is_too_short() -> None:
+    # A config saved for a kernel whose call out of a container an older
+    # compiler dropped has, in a per-operation list, an entry for each
+    # operation that kernel kept: one too few for the kernel that keeps the
+    # call.  The lists are read as they were: the lowering asks for the
+    # missing entry.  A list with an entry for the call and one string for
+    # every operation are applied.
+    ints = torch.zeros(128, dtype=torch.int32)
+    args = (ints, ints.clone(), ints.clone())
+    with cpu_render_target():
+        for body, saved, missing in (
+            (
+                _dict_atomic_then_atomic,
+                {"atomic_indexing": ["pointer"]},
+                "Atomic operation 1 exceeds atomic_indexing config length 1",
+            ),
+            (
+                _dict_atomic_then_atomic,
+                {"indexing": ["pointer"]},
+                "Load/Store operation 1 exceeds indexing config length 1",
+            ),
+            (
+                _dict_store_then_store,
+                {"indexing": ["pointer", "pointer"]},
+                "Load/Store operation 2 exceeds indexing config length 2",
+            ),
+        ):
+            bound = cpu_bind(helion.kernel(body, static_shapes=True), args)
+            with pytest.raises(helion.exc.InductorLoweringError, match=missing):
+                bound.to_code(helion.Config(block_sizes=[64], **saved))
+            (key,) = saved
+            length = getattr(bound.config_spec, key).length
+            for applied in (["pointer"] * length, "pointer", "tensor_descriptor"):
+                bound.to_code(helion.Config(block_sizes=[64], **{key: applied}))
+
+
+@pytest.mark.cuda
+# CUDA only: written and run on CUDA, not tried on XPU; onlyOn needs an XPU run first.
+@skipIfNotCUDA()
+@skipUnlessBackends(["triton"])
+def test_configs_for_every_operation_run_with_the_kept_call() -> None:
+    # One string for every operation, as a config saved before the call was
+    # kept can have it, and a list with an entry for the call: the kernels
+    # compile and compute what their text says.
+    x = torch.arange(1, 129, dtype=torch.int32, device=DEVICE)
+    for body, config, second in (
+        (_dict_atomic_then_atomic, {"atomic_indexing": "pointer"}, x),
+        (_dict_atomic_then_atomic, {"atomic_indexing": "tensor_descriptor"}, x),
+        (_dict_atomic_then_atomic, {"indexing": "tensor_descriptor"}, x),
+        (
+            _dict_atomic_then_atomic,
+            {"atomic_indexing": ["pointer", "tensor_descriptor"]},
+            x,
+        ),
+        (_dict_store_then_store, {"indexing": "tensor_descriptor"}, x + 1),
+        (
+            _dict_store_then_store,
+            {"indexing": ["pointer", "tensor_descriptor"] * 2},
+            x + 1,
+        ),
+    ):
+        a, b = torch.zeros_like(x), torch.zeros_like(x)
+        kernel = helion.kernel(
+            body, static_shapes=True, config=helion.Config(block_sizes=[64], **config)
+        )
+        kernel(a, b, x)
+        torch.testing.assert_close(a, x)
+        torch.testing.assert_close(b, second)
+
+    wide = torch.randn(112, 1000, device=DEVICE)
+    for saved in ("pointer", "tensor_descriptor", ["pointer", "tensor_descriptor"]):
+        kernel = helion.kernel(
+            _dict_prefetch_then_prefetch,
+            static_shapes=True,
+            config=helion.Config(block_sizes=[16, 64], prefetch_indexing=saved),
+        )
+        torch.testing.assert_close(kernel(wide, wide + 3), wide + wide + 3)

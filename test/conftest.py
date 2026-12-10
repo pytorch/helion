@@ -137,9 +137,11 @@ def _free_device_memory_gib() -> float | None:
         ]
     ]
     # The torch wheel's local version names its GPU stack (cu130, rocm7.1,
-    # xpu); skip the fallback for the cpu wheel, macOS, and source builds.
+    # xpu), and a source build's its commit (git1a2b3c4) or nothing: such a
+    # build may have any of them.  Skip the fallback for the cpu wheel and
+    # for macOS, which has neither ROCm nor XPU.
     torch_build = importlib.metadata.version("torch").partition("+")[2]
-    if torch_build.startswith(("cu", "rocm", "xpu")):
+    if sys.platform != "darwin" and not torch_build.startswith("cpu"):
         commands.append([sys.executable, "-c", _ACCELERATOR_FREE_MIB])
     for command in commands:
         try:
@@ -476,6 +478,19 @@ def pytest_configure(config: pytest.Config) -> None:
     # every render; users get a warning on a disagreement, the suites fail
     # the render so the fact is asserted on every kernel they build.
     os.environ.setdefault("HELION_CUTE_LAUNCH_SHAPE_CHECK", "1")
+
+    # With ``CUDA_VISIBLE_DEVICES`` empty (the lanes scripts/run_tests.py runs
+    # without a GPU, and local runs that hide the devices) no device can tell
+    # the CuTe SDK its architecture, but the SDK asks the CUDA driver on
+    # first use all the same and settles on sm_100a when none answers: after
+    # a fraction of a second on a quiet host, after minutes on one whose
+    # driver is busy, which is longer than the test timeout that ends a
+    # lane's worker.  The SDK reads ``CUTE_DSL_ARCH`` once, at its import, so
+    # name that architecture here, before a test imports it; an architecture
+    # the caller named stays.  CI's CPU lane leaves ``CUDA_VISIBLE_DEVICES``
+    # unset (its container is given no GPU), so nothing is named there.
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+        os.environ.setdefault("CUTE_DSL_ARCH", "sm_100a")
 
     # The device-us re-rank needs the TPU profiler plane; under interpret
     # (CPU) it burns ~100 traced calls per candidate just to return inf.

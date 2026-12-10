@@ -92,7 +92,7 @@ def test_original_singleton_cancellation_distinguishes_the_two_fp32_trees(
 
 
 def _forbidden(*args: object, **kwargs: object) -> None:
-    raise AssertionError("singleton fallback must precede compatibility and launch")
+    raise AssertionError("singleton fallback must precede the launch")
 
 
 @pytest.mark.parametrize("layout", ("mapped", "narrow"))
@@ -107,7 +107,9 @@ def test_paired_singleton_falls_back_before_allocation_or_compilation(
     monkeypatch.setattr(
         torch.Tensor, "device", property(lambda self: torch.device("cuda"))
     )
-    monkeypatch.setattr(paired_sum, "_compatible_aten_sum", _forbidden)
+    # The helper asks the library build first: admit it, so the missing plan
+    # is what declines.
+    monkeypatch.setattr(paired_sum, "_compatible_aten_sum", lambda: True)
     assert (
         try_paired_sum_cast(
             left,

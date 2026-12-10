@@ -36,11 +36,13 @@ import torch.distributed as dist
 import torch.nn.functional
 from torch.utils._pytree import tree_map
 
+from .._compat import GLUON_REQUIREMENT
 from .._compat import get_mtia_tunable_fragments
 from .._compat import get_tensor_descriptor_fn_name
 from .._compat import requires_torch_version
 from .._compat import supports_amd_cdna_tunables
 from .._compat import supports_block_ptr
+from .._compat import supports_gluon
 from .._compat import supports_host_tensor_descriptor
 from .._compat import supports_tensor_descriptor
 from .._compat import target_device_capability
@@ -66,6 +68,7 @@ import typing
 from ..runtime.config import Config
 from ..runtime.ref_mode import is_ref_mode_enabled
 from ..runtime.settings import RefMode
+from ..runtime.settings import _get_ref_mode
 
 if TYPE_CHECKING:
     import types
@@ -238,6 +241,11 @@ def is_cuda() -> bool:
     return _get_triton_backend() == "cuda" and torch.cuda.is_available()
 
 
+def is_rocm() -> bool:
+    """Return True if running on an AMD GPU through ROCm."""
+    return torch.version.hip is not None and torch.cuda.is_available()
+
+
 def is_xpu() -> bool:
     """Return True if running on Intel XPU."""
     return _get_triton_backend() == "xpu" and torch.xpu.is_available()
@@ -319,14 +327,34 @@ def get_nvidia_gpu_model() -> str:
     return ""
 
 
+def in_ref_eager_mode() -> bool:
+    """Whether ``HELION_INTERPRET`` selects ref eager mode.
+
+    Asked of the reader that gives ``Settings.ref_mode`` its default, so that
+    the tests and the kernels they run agree on the mode: ``1``, ``true``,
+    ``yes`` and ``on`` select it, in any letter case. What that reader
+    refuses is refused here too: a value that is no boolean (``ValueError``)
+    and ``TRITON_INTERPRET=1`` beside a value that selects ref eager mode
+    (``IncompatibleInterpretModes``)."""
+    return _get_ref_mode() is RefMode.EAGER
+
+
 def skipIfRefEager(reason: str) -> Callable[[Callable], Callable]:
-    """Skip test if running in ref eager mode (HELION_INTERPRET=1)."""
-    return unittest.skipIf(os.environ.get("HELION_INTERPRET") == "1", reason)
+    """Skip test if running in ref eager mode (:func:`in_ref_eager_mode`)."""
+    return unittest.skipIf(in_ref_eager_mode(), reason)
+
+
+def skipIfRefEagerMark(reason: str) -> pytest.MarkDecorator:
+    """Return a pytest mark that skips in ref eager mode (:func:`in_ref_eager_mode`).
+
+    For a module's ``pytestmark``, which takes pytest marks rather than the
+    unittest decorator :func:`skipIfRefEager` returns."""
+    return pytest.mark.skipif(in_ref_eager_mode(), reason=reason)
 
 
 def skipIfNormalMode(reason: str) -> Callable[[Callable], Callable]:
-    """Skip test if running in normal mode (i.e. if HELION_INTERPRET=1 is not set)."""
-    return unittest.skipIf(os.environ.get("HELION_INTERPRET") != "1", reason)
+    """Skip test if running in normal mode (not :func:`in_ref_eager_mode`)."""
+    return unittest.skipIf(not in_ref_eager_mode(), reason)
 
 
 def skipIfRocm(reason: str) -> Callable[[Callable], Callable]:
@@ -352,10 +380,41 @@ def skipIfFbTriton(reason: str) -> Callable[[Callable], Callable]:
     return skipIfFn(lambda: _get_backend() == "triton" and _has_fbtriton(), reason)
 
 
+@functools.cache
+def _has_package_metadata() -> bool:
+    # helion's distribution metadata holds the torch_dynamo_backends entry point
+    # that torch.compile(backend="helion") finds the name through; helion's
+    # sources on the path without it have none.
+    try:
+        importlib.metadata.distribution("helion")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
+
+
+def skipUnlessPackageMetadata(reason: str) -> Callable[[Callable], Callable]:
+    """Skip test unless helion's package metadata, with its entry points, is
+    installed."""
+    return unittest.skipUnless(_has_package_metadata(), reason)
+
+
 def skipIfTileIR(reason: str) -> Callable[[Callable], Callable]:
     """Skip test if running with tileir"""
     # Defers check to test execution time to avoid CUDA init during pytest-xdist collection.
     return skipIfFn(lambda: _get_backend() == "tileir", reason)
+
+
+def skipUnlessTritonBarriers(test: Callable) -> Callable:
+    """Skip a test of the barriers Triton code generation emits unless the
+    backend is Triton: TileIR does not legalize ``tl.debug_barrier``, and
+    ref-eager mode generates no code."""
+    for skip in (
+        skipUnlessBackends(["triton"]),
+        skipIfTileIR("TileIR does not legalize tl.debug_barrier"),
+        skipIfRefEager("ref-eager mode generates no code"),
+    ):
+        test = skip(test)
+    return test
 
 
 def skipIfMetal(reason: str) -> Callable[[Callable], Callable]:
@@ -561,13 +620,22 @@ def default_cute_mma_support(
     warp_f16bf16: bool = True,
     tcgen05_f16bf16: bool = True,
     tcgen05_f8: bool = True,
+    tcgen05_tf32: bool = False,
 ) -> SimpleNamespace:
-    """Return a ``get_cute_mma_support()`` mock with tcgen05-on defaults."""
+    """Return a ``get_cute_mma_support()`` mock with tcgen05-on defaults.
+
+    ``tcgen05_tf32`` defaults off, as the field of ``CuteMmaSupport`` does
+    (the probed record sets it where the DSL builds the tf32 atom): with it,
+    an fp32 dot under ``dot_precision="tf32"`` binds the tcgen05 TF32 MMA
+    (the CTA-pair search and its seeds); without it, the same bind keeps the
+    flat SIMT / warp lowerings.
+    """
     return SimpleNamespace(
         supported_impls=supported_impls,
         warp_f16bf16=warp_f16bf16,
         tcgen05_f16bf16=tcgen05_f16bf16,
         tcgen05_f8=tcgen05_f8,
+        tcgen05_tf32=tcgen05_tf32,
     )
 
 
@@ -646,10 +714,11 @@ def patch_target_facts(
     dotted path fixtures patched by hand before this helper existed, so the
     values a fixture pins are unchanged:
 
-    * ``capability`` -> ``helion._compat.target_device_capability`` and its
-      by-name bindings ``helion.runtime.kernel.target_device_capability`` and
-      ``helion._compiler.compile_environment.target_device_capability``
-    * ``num_sm`` -> ``helion.runtime.get_num_sm``
+    * ``capability`` -> ``helion._compat.target_device_capability``, which the
+      CuTe search surface reads through its module, and the two bindings
+      imported by the kernel runtime and compile environment
+    * ``num_sm`` -> ``helion.runtime.get_num_sm`` and the direct constructor
+      probe ``helion.autotuner.config_spec.device_num_sm``
     * ``matmul_num_sm`` -> ``helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero``
     * ``smem_capacity_bytes`` / ``smem_budget_bytes`` ->
       ``helion._compiler.cute.target_facts.per_cta_smem_capacity_bytes`` /
@@ -704,7 +773,10 @@ def patch_target_facts(
             "helion.runtime.kernel.target_device_capability",
             "helion._compiler.compile_environment.target_device_capability",
         ),
-        "num_sm": ("helion.runtime.get_num_sm",),
+        "num_sm": (
+            "helion.autotuner.config_spec.device_num_sm",
+            "helion.runtime.get_num_sm",
+        ),
         "matmul_num_sm": (
             "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         ),
@@ -995,12 +1067,43 @@ def skipIfA10G(reason: str) -> Callable[[Callable], Callable]:
     return skipIfFn(lambda: "A10G" in get_nvidia_gpu_model(), reason=reason)
 
 
+def skipUnlessGluon(
+    reason: str = f"the gluon backend needs {GLUON_REQUIREMENT}",
+) -> Callable[[Callable], Callable]:
+    """Skip unless the gluon backend can run here (``supports_gluon``)."""
+    return skipIfFn(lambda: not supports_gluon(), reason)
+
+
 def skipIfNotCUDA() -> Callable[[Callable], Callable]:
     """Skip test if not running on CUDA (NVIDIA GPU)."""
     # Defers check to test execution time to avoid CUDA init during pytest-xdist collection.
     return skipIfFn(
         lambda: not is_cuda(),
         reason="Test skipped: CUDA (NVIDIA GPU) is not available.",
+    )
+
+
+Device = typing.Literal["cuda", "rocm", "xpu", "mtia"]
+
+_DEVICE_CHECKS: dict[Device, Callable[[], bool]] = {
+    "cuda": is_cuda,
+    "rocm": is_rocm,
+    "xpu": is_xpu,
+    "mtia": is_mtia,
+}
+
+
+def onlyOn(devices: Device | Sequence[Device]) -> Callable[[Callable], Callable]:
+    """Run the test only on ``devices``, like PyTorch's ``onlyOn``.
+
+    ``"cuda"`` means an NVIDIA GPU; ROCm is ``"rocm"``.
+    """
+    if isinstance(devices, str):
+        devices = [devices]
+    # Defers check to test execution time to avoid CUDA init during pytest-xdist collection.
+    return skipIfFn(
+        lambda: not any(_DEVICE_CHECKS[d]() for d in devices),
+        reason=f"Only runs on {', '.join(devices)}",
     )
 
 
@@ -1228,7 +1331,7 @@ class RefEagerTestBase:
         super().setUp()  # type: ignore[misc]
 
         # Check if HELION_INTERPRET is already set
-        self._in_ref_eager_mode = os.environ.get("HELION_INTERPRET") == "1"
+        self._in_ref_eager_mode = in_ref_eager_mode()
 
         # If not in ref eager mode, skip the setup
         if not self._in_ref_eager_mode:
@@ -1427,6 +1530,24 @@ class RefEagerTestBase:
         if not self._in_ref_eager_mode:
             super().assertNotIn(member, container, msg)  # type: ignore[misc]
 
+    def assertRegex(
+        self,
+        text: str,
+        expected_regex: str | re.Pattern[str],
+        msg: str | None = None,
+    ) -> None:
+        if not self._in_ref_eager_mode:
+            super().assertRegex(text, expected_regex, msg)  # type: ignore[misc]
+
+    def assertNotRegex(
+        self,
+        text: str,
+        unexpected_regex: str | re.Pattern[str],
+        msg: str | None = None,
+    ) -> None:
+        if not self._in_ref_eager_mode:
+            super().assertNotRegex(text, unexpected_regex, msg)  # type: ignore[misc]
+
     def assertIs(self, expr1: object, expr2: object, msg: str | None = None) -> None:
         if not self._in_ref_eager_mode:
             super().assertIs(expr1, expr2, msg)  # type: ignore[misc]
@@ -1474,12 +1595,18 @@ def import_example(name: str) -> types.ModuleType:
 
 
 def import_path(filename: Path) -> types.ModuleType:
+    # Compare the unresolved paths as well: a build can link the examples into
+    # a tree of symlinks (fbcode's pars), where the resolved file lies outside
+    # the resolved EXAMPLES_DIR.
+    for path, examples_dir in (
+        (Path(os.path.abspath(filename)), Path(os.path.abspath(EXAMPLES_DIR))),
+        (filename.resolve(), EXAMPLES_DIR.resolve()),
+    ):
+        if path.is_relative_to(examples_dir):
+            # One module per example everywhere; see ``import_example``.
+            relative = path.relative_to(examples_dir).with_suffix("")
+            return import_example(".".join(relative.parts))
     filename = filename.resolve()
-    examples_dir = EXAMPLES_DIR.resolve()
-    if filename.is_relative_to(examples_dir):
-        # One module per example everywhere; see ``import_example``.
-        relative = filename.relative_to(examples_dir).with_suffix("")
-        return import_example(".".join(relative.parts))
     module_name = f"{__name__}.{filename.stem}"
     if module_name not in sys.modules:
         # pyrefly: ignore [implicit-import]
@@ -2221,7 +2348,7 @@ class RefEagerTestDisabled:
 
     def setUp(self) -> None:
         """Skip test if ref eager mode is enabled."""
-        if os.environ.get("HELION_INTERPRET") == "1":
+        if in_ref_eager_mode():
             self.skipTest("Test class disabled in ref eager mode")  # type: ignore[attr-defined]
         super().setUp()  # type: ignore[misc]
 

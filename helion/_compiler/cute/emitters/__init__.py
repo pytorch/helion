@@ -146,6 +146,7 @@ class AttentionFlashRootEmitter(RootEmitter):
 
 
 _FRAGMENT_SCHEDULE = "computed_fragment"
+_ASSERTION_SCHEDULE = "scalar_fragment_assertion"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -167,12 +168,17 @@ class ComputedFragmentRootEmitter(RootEmitter):
 
 @dataclasses.dataclass(frozen=True)
 class RequiredComputedFragmentRootEmitter(RootEmitter):
-    """An unmerged full vote cannot fall back to scalar lane code generation."""
+    """An unmerged full vote or scalar assertion needs a complete CTA owner."""
 
     name: str = "required_computed_fragment"
 
     def plan(self, codegen: GenerateAST) -> object | None:
-        if requires_full_reduction_owner(codegen.host_function.device_ir.graphs):
+        from ..scalar_fragment_assertion import requires_assertion_owner
+
+        assertion = requires_assertion_owner()
+        if assertion or requires_full_reduction_owner(
+            codegen.host_function.device_ir.graphs
+        ):
             if (
                 any(
                     isinstance(emitter, PlannedRootEmitter)
@@ -181,10 +187,14 @@ class RequiredComputedFragmentRootEmitter(RootEmitter):
                 )
                 or ATTENTION_FLASH_ROOT.plan(codegen) is not None
             ):
+                if assertion:
+                    raise exc.InvalidConfig(
+                        "torch._assert_async cannot override a planned root"
+                    )
                 raise exc.InvalidConfig(
                     "an unmerged full reduction cannot override a planned root"
                 )
-            return _FRAGMENT_SCHEDULE
+            return _ASSERTION_SCHEDULE if assertion else _FRAGMENT_SCHEDULE
         return None
 
     def emit(self, codegen: GenerateAST, plan: object) -> bool:
@@ -193,6 +203,11 @@ class RequiredComputedFragmentRootEmitter(RootEmitter):
         return _entry("computed_fragment", "codegen_computed_fragment_root")(codegen)
 
     def decline(self, codegen: GenerateAST, plan: object) -> None:
+        if plan == _ASSERTION_SCHEDULE:
+            raise exc.BackendUnsupported(
+                "cute",
+                "torch._assert_async requires a supported complete fragment root",
+            )
         raise exc.InvalidConfig(
             "unmerged full reductions require a supported complete fragment root"
         )
@@ -256,6 +271,22 @@ BLOCK_SCALED_ROOT = PlannedRootEmitter(
     module="block_scaled_mma",
     entry="codegen_block_scaled",
     failure=_late_validation("block scaling"),
+    clears_slot=False,
+)
+NVFP4_ATTENTION_ROOT = PlannedRootEmitter(
+    "nvfp4_attention_sm120",
+    slot="nvfp4_attention_plan",
+    module="nvfp4_attention_sm120",
+    entry="codegen_nvfp4_attention",
+    failure=_late_validation("NVFP4-KV attention"),
+    clears_slot=False,
+)
+BF16_KV_ATTENTION_ROOT = PlannedRootEmitter(
+    "bf16_kv_attention_sm120",
+    slot="bf16_kv_attention_plan",
+    module="bf16_kv_attention_sm120",
+    entry="codegen_bf16_kv_attention",
+    failure=_late_validation("BF16-KV attention"),
     clears_slot=False,
 )
 TOPK_ROOT = PlannedRootEmitter(
@@ -342,6 +373,8 @@ ROOT_EMITTERS: tuple[RootEmitter, ...] = (
     GatedRootEmitter(
         "requested_computed_fragment", COMPUTED_FRAGMENT_ROOT, _requests_fragments
     ),
+    NVFP4_ATTENTION_ROOT,
+    BF16_KV_ATTENTION_ROOT,
     BLOCK_SCALED_ROOT,
     TOPK_ROOT,
     REGISTER_REGION_ROOT,

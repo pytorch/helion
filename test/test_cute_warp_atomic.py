@@ -21,6 +21,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -102,6 +103,29 @@ def test_warp_atomic_preserves_strong_and_nonboolean_operations() -> None:
                 for node in calls
             )
             == 3
+        )
+
+
+def test_atomic_only_seed_round_trips_through_search_and_renders() -> None:
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(
+            _mixed_atomic_orders,
+            (
+                torch.empty((135,), dtype=torch.int32),
+                torch.empty((4,), dtype=torch.int32),
+                torch.empty((4,), dtype=torch.float32),
+            ),
+        )
+        with bound.env:
+            generation = ConfigGeneration(bound.config_spec)
+            seed = next(
+                cfg
+                for _, cfg in generation.seed_flat_config_pairs()
+                if cfg.config.get("cute_warp_aggregated_atomics")
+            )
+            assert generation.unflatten(generation.flatten(seed)) == seed
+        assert _CUTE_WARP_FETCH_ADD_HELPER in bound.to_code(
+            seed, output_origin_lines=False
         )
 
 

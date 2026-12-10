@@ -113,6 +113,7 @@ from .reduction_lanes import looped_reduction_lanes
 from .reduction_lanes import masked_row_lanes
 from .reduction_lanes import requested_lane_unroll
 from .reduction_lanes import tiled_row_threads
+from .reduction_lanes import unrolled_masked_row_lanes
 from .reduction_lanes import whole_vector_lanes
 from .register_tile_admission import RegisterTileUnsupported
 from .resident_reductions import ResidentReductionLayout
@@ -125,6 +126,7 @@ from .synthetic_axes import record_strategy_axis_branch_path
 from .thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .tile_packing import packed_grid_block
+from .unpadded_rows import resident_row_layout
 from .unpadded_rows import unpadded_row_layout
 
 if TYPE_CHECKING:
@@ -451,6 +453,27 @@ def _block_is_scanned(fn: DeviceFunction, block_index: int) -> bool:
         block_id is None or env.canonical_block_id(block_id) == canonical
         for block_id in map(_scanned_block_id, _kernel_calls(fn, (_associative_scan,)))
     )
+
+
+def _block_loads_under_a_mask(fn: DeviceFunction, block_index: int) -> bool:
+    """Whether a load whose value spans ``block_index`` carries an
+    ``extra_mask``: a part of a cat loaded under its channel range."""
+    env = CompileEnvironment.current()
+    canonical = env.canonical_block_id(block_index)
+    for node in _kernel_calls(fn, (memory_ops.load,)):
+        extra_mask = (
+            node.args[2] if len(node.args) > 2 else node.kwargs.get("extra_mask")
+        )
+        value = node.meta.get("val")
+        if extra_mask is None or not isinstance(value, torch.Tensor):
+            continue
+        for size in value.shape:
+            # A power-of-two rdim is a plain int (``padded_extent_dim``),
+            # which ``resolve_block_id`` matches to its reduction block.
+            block_id = None if env.known_equal(size, 1) else env.resolve_block_id(size)
+            if block_id is not None and env.canonical_block_id(block_id) == canonical:
+                return True
+    return False
 
 
 class CuteReductionEmitter(ReductionEmitter[S]):
@@ -1117,11 +1140,21 @@ class CutePersistentReductionEmitter(
         # multi-warp vector row ``plan_synthetic_lanes`` keeps.  A row an
         # ``hl.reduce`` reduces keeps its padded slots, which fold the user's
         # ``other`` (``cute_user_reduce_block_ids``).
+        #
+        # A resident row holds ``threads x lanes`` elements in registers and
+        # needs no knob: it runs unpadded whenever the requested threads tile
+        # it in whole lanes (``resident_row_layout``).  The lowering proves
+        # the rest of its layout, and refuses the config where it cannot.
         if (
-            fn.config.config.get("cute_unpadded_rows") is not True
-            or block_index
+            block_index
             in CompileEnvironment.current().config_spec.cute_user_reduce_block_ids
         ):
+            return False
+        if supports_resident_threads(fn, block_index):
+            return resident_row_layout(
+                _configured_block_entry(fn, "num_threads", block_index, 0), numel
+            )
+        if fn.config.config.get("cute_unpadded_rows") is not True:
             return False
         return unpadded_row_layout(
             _configured_block_entry(fn, "num_threads", block_index, 0),
@@ -1216,6 +1249,16 @@ class CutePersistentReductionEmitter(
             lane_extent = self._unpadded_lanes(size_hint, shared_axis)
         if (
             lane_extent is not None
+            and mask_var is not None
+            and not shared_axis
+            and not merged_tiled_extent
+            and self._plan_unrolled_masked_row(numel)
+        ):
+            # The mask covers the padded slots of its chunks, which need not
+            # tile a power of two (``tiled_row_threads``).
+            return
+        if (
+            lane_extent is not None
             and not shared_axis
             and not strategy._unpadded_extent
         ):
@@ -1290,6 +1333,45 @@ class CutePersistentReductionEmitter(
             strategy._cute_register_tile_predicted
             and strategy._thread_count % _CUTE_WARP_REDUCTION_THREADS == 0
         )
+        # A row of several whole vectors per thread (``whole_vector_lanes``:
+        # the chunked rows below, ``threads * V`` elements apart) keeps its
+        # whole warps too where one warp would not hold it as whole
+        # vectors: its finalize is the vector row's, the per-thread folds
+        # of all its chunks combined by the cross-warp two-stage shared
+        # reduce.  Capped to one warp, 256 threads of two 16-wide chunks
+        # over a bf16 rdim of 8192 became 32 threads of 256 cyclic scalar
+        # lanes (46 us where the requested layout runs 4 us).  A row that
+        # one warp holds as whole vectors (at most ``32 *
+        # MAX_VECTOR_ROW_LANES`` elements) keeps the cap: that warp's
+        # chunks fold with shuffles alone, with no shared round trip, and
+        # ran a bf16 LayerNorm of 25088 x 512 in 14.3 us where its two
+        # warps of chunks ran 17.0.  A padded row's chunks are
+        # ``_plan_unrolled_masked_row``'s.
+        multiwarp_chunked_row = (
+            not vector_row
+            and mask_var is None
+            and not shared_axis
+            and requested_vec > 1
+            and strategy._thread_count % _CUTE_WARP_REDUCTION_THREADS == 0
+            and not strategy._unpadded_extent
+            and not strategy._cute_resident_reduction
+            and not strategy._cute_register_tile_predicted
+            and whole_vector_lanes(lane_extent, requested_vec)
+            and not whole_vector_lanes(
+                env.backend.create_synthetic_reduction_lanes(
+                    _CUTE_WARP_REDUCTION_THREADS, size_hint
+                ),
+                requested_vec,
+            )
+            and fits_row_packets(
+                env.config_spec.cute_row_itemsizes.get(
+                    env.canonical_block_id(block_index)
+                ),
+                requested_vec,
+                env.config_spec.target_device_capability,
+            )
+            and not _block_is_scanned(fn, block_index)
+        )
         if (
             lane_extent is not None
             and not shared_axis
@@ -1297,6 +1379,7 @@ class CutePersistentReductionEmitter(
             and not strategy._cute_resident_reduction
             and not multiwarp_vector_row
             and not multiwarp_register_tile
+            and not multiwarp_chunked_row
         ):
             strategy._thread_count = _CUTE_WARP_REDUCTION_THREADS
             lane_extent = env.backend.create_synthetic_reduction_lanes(
@@ -1367,26 +1450,119 @@ class CutePersistentReductionEmitter(
                 # elements per warp instruction instead of the whole row.
                 strategy._cute_reduction_vec_width = requested_vec
                 strategy._cute_reduction_vec_chunks = lane_extent // requested_vec
-        if strategy._unpadded_extent and strategy._cute_reduction_vec_width <= 1:
+            if (
+                strategy._cute_reduction_vec_width > 1
+                and mask_var is None
+                and _block_loads_under_a_mask(fn, block_index)
+            ):
+                # A row of packets that pads nothing and loads a part of a
+                # cat under its channel range: its flat accesses take the
+                # packets of an unrolled masked row's chunks, its guarded
+                # packets predicated (``memory_ops._masked_vector_row``).
+                fn.cute_state.lanes.vector_row_lanes[
+                    strategy._synthetic_cute_lane_var
+                ] = strategy.index_var(block_index)
+        if (
+            strategy._unpadded_extent
+            # A resident row's lanes are its registers' (``_unpadded_lanes``).
+            and not strategy._cute_resident_reduction
+            and strategy._cute_reduction_vec_width <= 1
+        ):
             raise exc.BackendUnsupported(
                 "cute",
                 "cute_unpadded_rows: the row did not become one vector per thread",
             )
 
+    def _plan_unrolled_masked_row(self, numel: sympy.Expr) -> bool:
+        """Plan a masked row that keeps its threads past one warp
+        (``unrolled_masked_row_lanes``), or return False to leave the row to
+        the rules below.
+
+        A padded row of more than a warp's threads used to fold them to a
+        warp and walk the rest in a runtime loop of scalar lanes (3136
+        elements: 98 lanes on 32 threads, whatever ``num_threads`` said),
+        reloading the row in every sweep.  Here the requested threads stay
+        whole and each holds its lanes in one constexpr loop: chunks of
+        ``cute_vector_widths`` elements ``threads * V`` apart, which the
+        memory ops load and store as predicated packets
+        (``_persistent_branch_vec_load_marker``), or at V = 1 the cyclic
+        scalar lanes.  The values stay in registers across the sweeps
+        (``fuse_two_pass_loads``), each thread folds its lanes and the
+        threads combine with the cross-warp two-stage shared reduce
+        (``_sibling_axis_group_params``), as the one-vector-per-thread row
+        does.  The row is one the kernel reduces, its threads are the
+        config's request kept whole (an explicit ``num_threads`` entry that
+        neither the thread budget nor ``tiled_row_threads`` lowered) and its
+        static extent takes the layout; a resident, unpadded or scanned row,
+        an argmin/argmax, a row an ``hl.reduce`` reduces, a row of a kernel
+        of several root loops (which share one launch) and a row whose
+        config names ``cute_lane_unroll`` (the lane-unrolled row it meant)
+        keep theirs, as ``cute_config_forms_unrolled_masked_row`` predicts."""
+        strategy = self.strategy
+        fn = strategy.fn
+        env = CompileEnvironment.current()
+        block_index = strategy.block_index
+        threads = strategy._thread_count
+        if (
+            not isinstance(numel, (int, sympy.Integer))
+            or threads != strategy._cute_requested_threads
+            or strategy._cute_resident_reduction
+            or strategy._unpadded_extent
+            or len(HostFunction.current().device_ir.grid_block_ids) != 1
+            or requested_lane_unroll(fn.config.config) > 1
+            or block_index not in reduced_block_ids(fn.codegen)
+            or _block_has_user_reduce(fn, block_index)
+            or _block_has_indexed_reduction(fn, block_index)
+            or _block_is_scanned(fn, block_index)
+        ):
+            return False
+        width = _configured_block_entry(fn, "cute_vector_widths", block_index, 1)
+        lanes = unrolled_masked_row_lanes(int(numel), threads, width)
+        if lanes is None or (
+            width > 1
+            and not fits_row_packets(
+                env.config_spec.cute_row_itemsizes.get(
+                    env.canonical_block_id(block_index)
+                ),
+                width,
+                env.config_spec.target_device_capability,
+            )
+        ):
+            return False
+        strategy._synthetic_cute_lane_var = fn.new_var(
+            f"synthetic_lane_{block_index}", dce=False
+        )
+        strategy._synthetic_cute_lane_extent = lanes
+        strategy._cute_unrolled_masked_row = True
+        fn.cute_state.lanes.unrolled_masked_row_lanes[
+            strategy._synthetic_cute_lane_var
+        ] = strategy.index_var(block_index)
+        if width > 1:
+            strategy._cute_reduction_vec_width = width
+            strategy._cute_reduction_vec_chunks = lanes // width
+        else:
+            strategy._cute_constexpr_lanes = True
+        return True
+
     def _unpadded_lanes(self, size_hint: int, shared_axis: bool) -> int:
-        """The lanes of an unpadded row: the config's vector width, when its
-        threads survived the thread budget whole."""
+        """The lanes of an unpadded row, when its threads survived the thread
+        budget whole: the config's vector width, or the whole lanes of a
+        resident row's threads."""
         strategy = self.strategy
         threads = strategy._thread_count
         if shared_axis:
             refusal = f"the {size_hint}-wide row runs on another block's threads"
-        elif strategy._cute_resident_reduction:
-            refusal = f"the {size_hint}-wide row is resident in registers"
         elif threads != strategy._cute_requested_threads:
             refusal = f"{threads} threads do not cover the {size_hint}-wide row exactly"
         else:
             return size_hint // threads
-        raise exc.BackendUnsupported("cute", f"cute_unpadded_rows: {refusal}")
+        # A resident row is unpadded without the knob (``plan_unpadded_extent``).
+        layout = (
+            "resident reduction row"
+            if strategy._cute_resident_reduction
+            else "cute_unpadded_rows"
+        )
+        raise exc.BackendUnsupported("cute", f"{layout}: {refusal}")
 
     def check_shared_thread_extent(self, extent: int) -> None:
         strategy = self.strategy
@@ -1743,6 +1919,10 @@ class CutePersistentReductionEmitter(
                         "the grid does not provide one-vector tile "
                         "wrappers for the reduction lane"
                     )
+                if strategy._cute_constexpr_lanes:
+                    # An unrolled masked row unrolls its scalar lanes
+                    # (``_plan_unrolled_masked_row``).
+                    current_grid.constexpr_lane_vars.add(synthetic_lane_var)
                 current_grid.add_lane_loop(
                     block_idx,
                     synthetic_lane_var,
@@ -1777,9 +1957,19 @@ class CutePersistentReductionEmitter(
             statement_from_string(f"{index_var} = {index_expr}")
         )
         if mask_var is not None:
+            masked_index = index_var
+            if strategy._cute_unrolled_masked_row and vec_width > 1:
+                # Each chunk lies wholly inside the row or past it
+                # (``unrolled_masked_row_lanes``): its first index decides
+                # every lane, one compare per chunk.
+                masked_index = (
+                    f"{strategy.lane_context.base_index_var} + cutlass.Int32("
+                    f"{synthetic_lane_var} // {vec_width}"
+                    f" * {strategy._thread_count * vec_width})"
+                )
             current_grid.lane_setup_statements.append(
                 statement_from_string(
-                    f"{mask_var} = {index_var} < {strategy.fn.sympy_expr(numel)}"
+                    f"{mask_var} = {masked_index} < {strategy.fn.sympy_expr(numel)}"
                 )
             )
 
@@ -2205,7 +2395,9 @@ class CutePersistentReductionEmitter(
                 self._sibling_axis_group_params(state) if group_params is None else None
             )
 
-            def marker(value: str, combine: str, identity: str) -> str:
+            def marker(
+                value: str, combine: str, identity: str, index_candidates: bool = False
+            ) -> str:
                 if group_params is not None:
                     group_pre, group_span, group_lane_expr = group_params
                     return _lane_reduce_marker_expr(
@@ -2218,6 +2410,7 @@ class CutePersistentReductionEmitter(
                         group_lane_expr=group_lane_expr,
                         owner_lane=owner_lane,
                         broadcast_owner=broadcast_owner,
+                        index_candidates=index_candidates,
                     )
                 if sibling_params is not None:
                     (
@@ -2239,6 +2432,7 @@ class CutePersistentReductionEmitter(
                         owner_lane=owner_lane,
                         broadcast_owner=broadcast_owner,
                         shared_lane_expr=shared_lane_expr,
+                        index_candidates=index_candidates,
                     )
                 return _lane_reduce_marker_expr(
                     value,
@@ -2247,6 +2441,7 @@ class CutePersistentReductionEmitter(
                     threads,
                     owner_lane=owner_lane,
                     broadcast_owner=broadcast_owner,
+                    index_candidates=index_candidates,
                 )
 
             if not backend.is_indexed_reduction(reduction_type):
@@ -2279,7 +2474,7 @@ class CutePersistentReductionEmitter(
                     + argreduce_candidate_expr(index, input_expr, value_var, max_index)
                 )
                 expr = backend.cast_expr(
-                    marker(candidate_var, "min", max_index),
+                    marker(candidate_var, "min", max_index, index_candidates=True),
                     backend.dtype_str(fake_output.dtype),
                 )
             return expr_from_string(
@@ -4023,6 +4218,7 @@ class CuteBlockReductionEmitter(
         threads: int,
         *,
         strided_restore: bool = False,
+        index_candidates: bool = False,
     ) -> str:
         """Emit the two-pass lane-reduction marker for a lane-looped block.
 
@@ -4074,6 +4270,7 @@ class CuteBlockReductionEmitter(
                 threads,
                 owner_lane=owner_lane,
                 strided_restore=strided_restore,
+                index_candidates=index_candidates,
             )
         group_pre, group_span, group_count, group_lane_expr = group_params
         return _lane_reduce_marker_expr(
@@ -4088,6 +4285,7 @@ class CuteBlockReductionEmitter(
             group_cluster_n=cluster_n,
             owner_lane=owner_lane,
             strided_restore=strided_restore,
+            index_candidates=index_candidates,
         )
 
     def emit_device_lane_loop_marker(
@@ -4216,6 +4414,7 @@ class CuteBlockReductionEmitter(
                 max_index,
                 threads,
                 strided_restore=strided_restore,
+                index_candidates=True,
             ),
             backend.dtype_str(torch.int64),
         )

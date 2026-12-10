@@ -13,6 +13,7 @@ import helion
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.roll_reduction import ReductionRoller
 from helion._testing import DEVICE
+from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
@@ -24,6 +25,22 @@ from helion.runtime.settings import _get_backend
 pytestmark = pytest.mark.skipif(
     not triton_is_available(), reason="Triton is required for source generation"
 )
+
+
+@skipUnlessBackends(["triton"])
+def test_topk_uses_the_physical_stack_width_at_a_partial_tile() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def first(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.numel(), block_size=8):
+            value = x[tile]
+            stacked = torch.stack((value, value, value), dim=-1)
+            values, indices = torch.topk(stacked, 1)
+            out[tile] = values.squeeze(-1)
+        return out
+
+    x = torch.arange(13, device=DEVICE, dtype=torch.int64) + 1
+    torch.testing.assert_close(first(x), x, rtol=0, atol=0)
 
 
 @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
@@ -81,7 +98,7 @@ def _assert_topk(x, k, largest, values, indices):
     assert torch.equal(values.view(bits), x.view(bits).gather(-1, indices))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@onlyOn(["cuda", "rocm"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("largest", [False, True])
@@ -104,7 +121,7 @@ def test_float_topk_preserves_values_and_valid_indices(case, largest, dtype):
     assert torch.equal(x.view(torch.uint8), before)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@onlyOn(["cuda", "rocm"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("largest", [False, True])
 @skipIfRefEager("uses an explicitly compiled dynamic-shape configuration")
@@ -126,7 +143,7 @@ def test_float_topk_dynamic_tails(largest):
         _assert_topk(x, 4, largest, values, indices)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@onlyOn(["cuda", "rocm"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("largest", [False, True])
@@ -152,7 +169,7 @@ def test_float_topk_selection_paths_preserve_payloads(
     _assert_topk(x, k, largest, values, indices)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@onlyOn(["cuda", "rocm"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("largest", [False, True])
 @pytest.mark.parametrize(
@@ -238,7 +255,10 @@ def test_selection_guard_checks_the_consumed_dimension(operation, dim):
     node = graph.call_function(
         target, (source, 3, dim) if operation == "topk" else (source, dim)
     )
-    env = SimpleNamespace(get_block_id=lambda size: {5: 0, 9: 1}.get(size))
+    env = SimpleNamespace(
+        get_block_id=lambda size: {5: 0, 9: 1}.get(size),
+        backend=SimpleNamespace(rolls_topk=lambda: False),
+    )
     roller = ReductionRoller(None, SimpleNamespace(block_id=dim % 2), {})
     with (
         patch.object(CompileEnvironment, "current", return_value=env),

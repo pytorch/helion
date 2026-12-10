@@ -129,6 +129,38 @@ def _try(left: torch.Tensor, right: torch.Tensor) -> object:
     )
 
 
+@pytest.fixture
+def audited_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admit the library build, which the helper asks first, so that an
+    unaudited build is not what declines the test's calls."""
+    monkeypatch.setattr(paired_sum, "_compatible_aten_sum", lambda: True)
+
+
+def test_unaudited_build_declines_before_every_other_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The proofs cost host time on every call of the kernel; on a build that
+    # admits no call they must not run. Neither the dispatch state nor an
+    # argument is read: the arguments here are no tensors.
+    monkeypatch.setattr(paired_sum, "_compatible_aten_sum", lambda: False)
+    monkeypatch.setattr(torch._C, "_is_torch_function_mode_enabled", _forbidden)
+    monkeypatch.setattr(paired_sum, "_get_current_dispatch_mode_stack", _forbidden)
+    monkeypatch.setattr(paired_sum, "_ordinary_tensor", _forbidden)
+    monkeypatch.setattr(paired_sum, "plan_for_pair", _forbidden)
+    assert (
+        try_paired_sum_cast(
+            object(),
+            object(),
+            object(),
+            dtype_is_tensor=True,
+            layout="mapped",
+            _launcher=_forbidden,
+        )
+        is None
+    )
+
+
+@pytest.mark.usefixtures("audited_build")
 def test_cpu_fallback_and_autograd_remain_original_operations() -> None:
     left = torch.randn(17, 20, requires_grad=True)
     right = torch.randn(17, 20, requires_grad=True)
@@ -153,6 +185,7 @@ def test_forward_ad_negative_view_and_subclass_decline() -> None:
     assert not paired_sum._ordinary_tensor(torch._to_functional_tensor(tensor))
 
 
+@pytest.mark.usefixtures("audited_build")
 def test_unknown_dispatch_modes_decline_before_any_tensor_operation() -> None:
     tensor = torch.ones(3, 8)
 

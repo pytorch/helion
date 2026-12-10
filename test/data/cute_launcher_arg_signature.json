@@ -961,7 +961,7 @@
     "tuple",
     "scalar",
     "float",
-    "nan"
+    "nan:7ff8000000000000"
    ],
    [
     "tuple",
@@ -1039,7 +1039,7 @@
      "index": 5,
      "is_constexpr": false,
      "scalar_kind": "float",
-     "scalar_value": "nan"
+     "scalar_value": "nan:7ff8000000000000"
     },
     {
      "__class__": "_CuteLastScalarArgGuard",
@@ -1227,7 +1227,7 @@
     "tuple",
     "scalar_constexpr",
     "float",
-    "nan"
+    "nan:7ff8000000000000"
    ],
    [
     "tuple",
@@ -1305,7 +1305,7 @@
      "index": 5,
      "is_constexpr": true,
      "scalar_kind": "float",
-     "scalar_value": "nan"
+     "scalar_value": "nan:7ff8000000000000"
     },
     {
      "__class__": "_CuteLastScalarArgGuard",
@@ -1417,7 +1417,7 @@
     "tuple",
     "scalar_constexpr",
     "float",
-    "nan",
+    "nan:7ff8000000000000",
     [
      "float",
      "nan"
@@ -1497,7 +1497,7 @@
     "tuple",
     "scalar_constexpr",
     "float",
-    "nan"
+    "nan:7ff8000000000000"
    ],
    [
     "tuple",
@@ -1575,7 +1575,7 @@
      "index": 5,
      "is_constexpr": true,
      "scalar_kind": "float",
-     "scalar_value": "nan"
+     "scalar_value": "nan:7ff8000000000000"
     },
     {
      "__class__": "_CuteLastScalarArgGuard",
@@ -1680,7 +1680,7 @@
     "tuple",
     "scalar_constexpr",
     "float",
-    "nan",
+    "nan:7ff8000000000000",
     [
      "float",
      "nan"

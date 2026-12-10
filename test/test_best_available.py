@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import operator
 import os
 from pathlib import Path
 import tempfile
@@ -11,16 +12,20 @@ import unittest
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from helion._compiler.triton.backend import TileIRBackend
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
+from helion.autotuner import base_search
+from helion.autotuner import benchmark_provider
 from helion.autotuner.base_cache import LooseAutotuneCacheKey
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import _normalize_spec_key_str
 from helion.autotuner.config_fragment import Category
 from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_fragment import ListOf
 from helion.autotuner.config_fragment import NumThreadsFragment
 from helion.autotuner.config_generation import ConfigGeneration
@@ -31,6 +36,9 @@ from helion.autotuner.config_spec import LoopOrderSpec
 from helion.autotuner.config_spec import NumThreadsSpec
 from helion.autotuner.config_spec import RangeUnrollFactorSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
+from helion.autotuner.external import UserConfigSpec
+from helion.autotuner.external import autotune
+from helion.autotuner.llm_search import LLMGuidedSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import SavedBestConfig
 from helion.autotuner.local_cache import iter_cache_entries
@@ -38,6 +46,7 @@ from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.pattern_search import PatternSearch
 from helion.exc import InvalidConfig
 from helion.runtime.config import Config
+from helion.runtime.config_cache import ConfigSet
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_initial_population_strategy
 
@@ -1757,6 +1766,66 @@ class TestGenerateBestAvailablePopulation(unittest.TestCase):
         self.assertEqual(population, [default_flat, default_flat, default_flat])
         self.assertEqual(random_flat.call_count, 2)
 
+    @pytest.mark.cpu_only
+    def test_random_pads_leave_out_the_draws_a_backend_declines(self):
+        """Every pad of an iterative search's starting points asks
+        ``ConfigGenerationExtension.admits_random_initial_flat``; a declined
+        draw is not replaced."""
+        config_gen = self._make_config_gen()
+        default_flat = config_gen.default_flat()
+        kept = config_gen.flatten(
+            Config(block_sizes=[32, 64], num_warps=8, num_stages=2)
+        )
+        declined = config_gen.flatten(
+            Config(block_sizes=[128, 256], num_warps=2, num_stages=4)
+        )
+        draws = (declined, kept, declined, declined)
+        mock_search = self._make_mock_search(config_gen, cached_configs=[])
+
+        def padded(target, **kwargs):
+            with (
+                patch.object(
+                    config_gen.extension,
+                    "admits_random_initial_flat",
+                    side_effect=lambda flat: flat is not declined,
+                ),
+                patch.object(config_gen, "random_flat", side_effect=draws) as draw,
+            ):
+                population = (
+                    PopulationBasedSearch._pad_initial_population_with_unique_random(
+                        mock_search, [default_flat], target, **kwargs
+                    )
+                )
+            return [config_gen.unflatten(flat) for flat in population], draw
+
+        # Four slots to fill: the three declined draws leave theirs empty.
+        population, draw = padded(5)
+        self.assertEqual(
+            population, [config_gen.unflatten(flat) for flat in (default_flat, kept)]
+        )
+        self.assertEqual(draw.call_count, 4)
+        self.assertIn(
+            "Left 3 initial population slots empty: the backend declines those "
+            "random draws.",
+            [call.args[0] for call in mock_search.log.call_args_list],
+        )
+        # The fallback for a population whose seeds all failed keeps them.
+        population, draw = padded(3, keep_every_draw=True)
+        self.assertEqual(
+            population,
+            [config_gen.unflatten(flat) for flat in (default_flat, declined, kept)],
+        )
+        # The best-available pads of pattern search and differential evolution.
+        with (
+            patch.object(
+                config_gen.extension,
+                "admits_random_initial_flat",
+                side_effect=lambda flat: flat is not declined,
+            ),
+            patch.object(config_gen, "random_flat", side_effect=draws),
+        ):
+            self.assertEqual(config_gen.random_initial_flats(4), [kept])
+
     def test_default_only_when_no_cached(self):
         """Population contains only default config when no cached configs found."""
         config_gen = self._make_config_gen()
@@ -1826,6 +1895,93 @@ class TestGenerateBestAvailablePopulation(unittest.TestCase):
         self.assertEqual(config_gen.unflatten(result[0]), normalized_seed)
         self.assertEqual(result[1], config_gen.default_flat())
 
+    def test_best_available_seed_that_does_not_transfer_is_skipped(self):
+        """A caller-provided seed whose transfer raises InvalidConfig is
+        logged and skipped, as a compiler or user seed is; the seed beside
+        it and the default stay."""
+        config_gen = self._make_config_gen()
+        rejected = Config(block_sizes=[16, 32], num_warps=4, num_stages=3)
+        seed = Config(block_sizes=[32, 64], num_warps=8, num_stages=2)
+        mock_search = self._make_mock_search(config_gen, cached_configs=[])
+        mock_search._best_available_seed_configs = [rejected, seed]
+        mock_search.untimed_best_available_seeds = []
+        # The seed flattens; it is the flat config's way back that raises.
+        rejected_flat = config_gen.flatten(rejected)
+        unflatten = config_gen.unflatten
+
+        def unflatten_or_reject(flat: list[object]) -> Config:
+            if flat == rejected_flat:
+                raise InvalidConfig("num_stages must be in [1, 2], got 3")
+            return unflatten(flat)
+
+        with patch.object(config_gen, "unflatten", side_effect=unflatten_or_reject):
+            result = PopulationBasedSearch._generate_best_available_population_flat(
+                mock_search
+            )
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual(
+            config_gen.unflatten(result[0]),
+            config_gen.unflatten(config_gen.flatten(seed)),
+        )
+        self.assertEqual(result[1], config_gen.default_flat())
+        # The search says which seed it did not time: the one it started
+        # without, and not the one that transferred as it is.
+        self.assertEqual(len(mock_search.untimed_best_available_seeds), 1)
+        self.assertIs(mock_search.untimed_best_available_seeds[0], rejected)
+        mock_search.log.assert_any_call(
+            "Failed to transfer explicit seed config: "
+            "num_stages must be in [1, 2], got 3"
+        )
+
+    def test_best_available_seed_that_transfers_changed_is_recorded(self):
+        """A seed counts as timed only where the transferred config has every
+        option the seed names, with the same value by the identity configs
+        are told apart by: a bool is no int, the sign of a zero counts, and
+        an option named as None is not an option left out."""
+        config_gen = self._make_config_gen()
+        base: dict[str, object] = {
+            "block_sizes": [32, 64],
+            "num_warps": 8,
+            "num_stages": 2,
+        }
+        cases: list[tuple[dict[str, object], dict[str, object], bool]] = [
+            ({"flag": True}, {"flag": True}, False),
+            ({"flag": True}, {"flag": 1}, True),
+            ({"scale": -0.0}, {"scale": 0.0}, True),
+            ({"choice": None}, {}, True),
+        ]
+        seeds = [Config(**base, **named) for named, _, _ in cases]
+        transferred = [Config(**base, **back) for _, back, _ in cases]
+        mock_search = self._make_mock_search(config_gen, cached_configs=[])
+        mock_search._best_available_seed_configs = seeds
+        mock_search.untimed_best_available_seeds = []
+        flatten = config_gen.flatten
+        unflatten = config_gen.unflatten
+
+        def flatten_seed(config: Config) -> list[object]:
+            for index, seed in enumerate(seeds):
+                if config is seed:
+                    return [f"seed {index}"]
+            return flatten(config)
+
+        def unflatten_seed(flat: list[object]) -> Config:
+            if len(flat) == 1 and isinstance(flat[0], str):
+                return transferred[int(flat[0].removeprefix("seed "))]
+            return unflatten(flat)
+
+        with (
+            patch.object(config_gen, "flatten", side_effect=flatten_seed),
+            patch.object(config_gen, "unflatten", side_effect=unflatten_seed),
+        ):
+            PopulationBasedSearch._generate_best_available_population_flat(mock_search)
+
+        untimed = mock_search.untimed_best_available_seeds
+        self.assertEqual(
+            [any(config is seed for config in untimed) for seed in seeds],
+            [recorded for _, _, recorded in cases],
+        )
+
     def test_duplicate_configs_deduplicated(self):
         """Duplicate cached configs are discarded."""
         config_gen = self._make_config_gen()
@@ -1880,6 +2036,410 @@ class TestGenerateBestAvailablePopulation(unittest.TestCase):
         )
 
         self.assertEqual(len(result), 2)  # 1 default + 1 good cached
+
+
+class TestDefaultTheOverridesRuleOut(unittest.TestCase):
+    """``autotune_config_overrides`` are written into every config a
+    generation decodes, the fragment default included, and the fields around
+    them stay as they are: an override can name a value the default's other
+    fields do not go with. The default is then no candidate, and a search
+    starts from the seeds and samples the spec accepts."""
+
+    REFUSAL = "rows=True needs pool='pooled'"
+
+    def _make_config_gen(self, *, override: bool = True) -> ConfigGeneration:
+        """A generation under an override of ``rows`` over a spec that
+        accepts it only beside ``pool="pooled"``, as a backend refuses a
+        knob without the one it needs. The fragment default has
+        ``pool="plain"``; the compiler's seed has the pool. Without the
+        override (``override=False``) the default leaves ``rows`` off and is
+        valid."""
+        config_spec = ConfigSpec(backend=TritonBackend())
+        config_spec.block_sizes.append(
+            BlockSizeSpec(block_id=0, size_hint=64, min_size=16, max_size=256)
+        )
+        config_spec.user_defined_tunables["rows"] = EnumFragment((False, True))
+        config_spec.user_defined_tunables["pool"] = EnumFragment(("plain", "pooled"))
+        config_spec.compiler_seed_configs = [Config(block_sizes=[32], pool="pooled")]
+        normalize = config_spec.normalize
+
+        def checked(config, **kwargs):
+            normalize(config, **kwargs)
+            values = config if isinstance(config, dict) else config.config
+            if values.get("rows") and values.get("pool") != "pooled":
+                raise InvalidConfig(self.REFUSAL)
+
+        patcher = patch.object(config_spec, "normalize", side_effect=checked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return ConfigGeneration(
+            config_spec, overrides={"rows": True} if override else None
+        )
+
+    def _start_with_handed_seeds(
+        self, config_gen: ConfigGeneration, handed: list[Config], *, multi_shape: bool
+    ) -> MagicMock:
+        """A search at its best-available start that its caller handed
+        ``handed``, as the hybrid hands its second stage the first stage's
+        config: over one shape, or with the carrier of a multi-shape
+        search for its arguments."""
+        search = MagicMock()
+        search.config_gen = config_gen
+        search.settings = Settings()
+        search.args = (
+            benchmark_provider._MultiShapeAutotuneArgs(
+                cases=((MagicMock(), ()),),
+                aggregation="geomean",
+                relative_to=None,
+                cache_tag=None,
+                workload_key=(),
+            )
+            if multi_shape
+            else ()
+        )
+        search._autotune_seed_configs = MagicMock(return_value=[])
+        search._best_available_seed_configs = handed
+        search._find_similar_cached_configs = MagicMock(return_value=[])
+        search._pinned_finalist_configs = ConfigSet()
+        return search
+
+    @pytest.mark.cpu_only
+    def test_the_generation_has_no_default_pair(self):
+        config_gen = self._make_config_gen()
+        with self.assertRaisesRegex(InvalidConfig, self.REFUSAL):
+            config_gen.unflatten(config_gen.default_flat())
+        lines: list[str] = []
+
+        self.assertIsNone(config_gen.default_flat_config_pair(lines.append))
+
+        self.assertEqual(
+            lines,
+            [f"Leaving out the default config, which is not valid: {self.REFUSAL}"],
+        )
+        # without the override the default is the first candidate, as before
+        plain = ConfigGeneration(config_gen.config_spec)
+        pair = plain.default_flat_config_pair(lines.append)
+        assert pair is not None
+        self.assertEqual(pair[0], plain.default_flat())
+        self.assertEqual(pair[1], plain.unflatten(plain.default_flat()))
+        self.assertEqual(len(lines), 1)
+
+    @pytest.mark.cpu_only
+    def test_best_available_population_starts_from_the_seeds(self):
+        config_gen = self._make_config_gen()
+        search = MagicMock()
+        search.config_gen = config_gen
+        search.settings = Settings()
+        search._autotune_seed_configs = MagicMock(return_value=[])
+        search._best_available_seed_configs = []
+        search._find_similar_cached_configs = MagicMock(return_value=[])
+        search._pinned_finalist_configs = ConfigSet()
+        search._explicit_finalist_configs = ConfigSet()
+
+        population = PopulationBasedSearch._generate_best_available_population_flat(
+            search
+        )
+
+        (seed,) = [config for _flat, config in config_gen.seed_flat_config_pairs()]
+        self.assertEqual((seed["rows"], seed["pool"]), (True, "pooled"))
+        self.assertEqual([config_gen.unflatten(flat) for flat in population], [seed])
+        self.assertEqual(list(search._pinned_finalist_configs), [seed])
+        self.assertEqual(list(search._explicit_finalist_configs), [])
+        self.assertEqual(
+            [call.args[0] for call in search.log.call_args_list],
+            [
+                f"Leaving out the default config, which is not valid: {self.REFUSAL}",
+                "Starting with seed/default configs",
+                "Seed/default/cache population: 1 total",
+            ],
+        )
+
+    @pytest.mark.cpu_only
+    def test_a_start_with_handed_seeds_leaves_a_refused_default_out(self):
+        # A start that its caller handed seeds (the second stage of the
+        # LLM-seeded hybrid, handed the first stage's config) skips a handed
+        # seed that does not transfer and leaves a refused default out behind
+        # the seeds, over one shape as over several.
+        for multi_shape in (False, True):
+            with self.subTest(multi_shape=multi_shape):
+                config_gen = self._make_config_gen()
+                (seed,) = [
+                    config for _flat, config in config_gen.seed_flat_config_pairs()
+                ]
+                refused = Config(block_sizes=[64], pool="plain")
+                valid = Config(block_sizes=[128], pool="pooled")
+                search = self._start_with_handed_seeds(
+                    config_gen, [refused, valid], multi_shape=multi_shape
+                )
+
+                population = (
+                    PopulationBasedSearch._generate_best_available_population_flat(
+                        search
+                    )
+                )
+
+                handed = config_gen.unflatten(config_gen.flatten(valid))
+                self.assertEqual((handed["rows"], handed["pool"]), (True, "pooled"))
+                self.assertEqual(
+                    [config_gen.unflatten(flat) for flat in population],
+                    [seed, handed],
+                )
+                self.assertEqual(list(search._pinned_finalist_configs), [seed, handed])
+                self.assertEqual(
+                    [call.args[0] for call in search.log.call_args_list],
+                    [
+                        f"Failed to transfer explicit seed config: {self.REFUSAL}",
+                        (
+                            "Leaving out the default config, which is not valid: "
+                            f"{self.REFUSAL}"
+                        ),
+                        "Starting with seed/default configs",
+                        "Seed/default/cache population: 2 total",
+                    ],
+                )
+
+    @pytest.mark.cpu_only
+    def test_llm_first_round_past_a_refused_default(self):
+        # The LLM search's first round is the spec's reference config under
+        # the overrides and ``initial_random_configs`` configs of the
+        # generation's population, whose leading default gives way to the
+        # reference config. A default the spec refuses has no place in that
+        # population: the round asks for its own configs alone then, and
+        # keeps every one it gets.
+        config_gen = self._make_config_gen()
+        search = LLMGuidedSearch.__new__(LLMGuidedSearch)
+        search.config_spec = config_gen.config_spec
+        search.initial_random_configs = 3
+        search.log = MagicMock()
+        search._dropped_under_overrides = []
+        reference = config_gen.config_spec.autotune_reference_config()
+
+        def first_round(
+            generation: ConfigGeneration, leading: list, asked: int
+        ) -> list[Config]:
+            """The round over a population of ``asked`` rows: ``leading``,
+            then four configs."""
+            configs = [
+                Config(block_sizes=[size], rows=True, pool="pooled")
+                for size in (32, 16, 128, 256)
+            ]
+            flats = [*leading, *(generation.flatten(config) for config in configs)]
+            search.config_gen = generation
+            with patch.object(
+                generation, "random_population_flat", return_value=flats[:asked]
+            ) as population:
+                seeds = search._build_seed_configs()
+            population.assert_called_once_with(asked)
+            return seeds
+
+        # The overrides are not legal on the reference config either, so it
+        # is dropped, and the round is the three configs it asks for.
+        self.assertEqual(
+            [seed["block_sizes"] for seed in first_round(config_gen, [], 3)],
+            [[32], [16], [128]],
+        )
+        # an override the default goes with: the reference config leads the
+        # round under it, and the population leads with the default, which
+        # gives way, as before
+        accepted = ConfigGeneration(
+            config_gen.config_spec, overrides={"pool": "pooled"}
+        )
+        round_configs = first_round(accepted, [accepted.default_flat()], 4)
+        self.assertEqual(round_configs[0], accepted.layer_overrides(reference))
+        self.assertEqual(
+            [seed["block_sizes"] for seed in round_configs[1:]],
+            [[32], [16], [128]],
+        )
+        # A population that the backend designs (a flash search's) never led
+        # with the default: it loses its first row, as before, whether or not
+        # the spec refuses the default.
+        with patch.object(config_gen.config_spec, "cute_flash_search_enabled", True):
+            self.assertEqual(
+                [seed["block_sizes"] for seed in first_round(config_gen, [], 4)],
+                [[16], [128], [256]],
+            )
+        # The round's own population (not patched, here) leaves the refused
+        # default out without counting it among the configs the search
+        # explored: the reference config stood in its place, as before.
+        search.config_gen = config_gen
+        counted = config_gen.invalid_config_count
+        (seed,) = [config for _flat, config in config_gen.seed_flat_config_pairs()]
+        self.assertEqual(search._build_seed_configs()[0], seed)
+        self.assertEqual(config_gen.invalid_config_count, counted)
+        # A backend may decline the draws that pad the seeds, and a declined
+        # draw is not replaced: a round of one config is then the seed, as
+        # it was when the population led with the default and lost that row
+        # alone. (A round that asked for one row more and dropped the last
+        # one lost the seed.)
+        search.initial_random_configs = 1
+        with patch.object(
+            config_gen.extension, "admits_random_initial_flat", return_value=False
+        ):
+            self.assertEqual(search._build_seed_configs(), [seed])
+            search.initial_random_configs = 3
+            self.assertEqual(search._build_seed_configs(), [seed])
+        self.assertEqual(config_gen.invalid_config_count, counted)
+
+    @pytest.mark.cpu_only
+    def test_pattern_search_population_starts_from_the_seeds(self):
+        config_gen = self._make_config_gen()
+        search = PatternSearch.__new__(PatternSearch)
+        search.config_gen = config_gen
+        search.config_spec = config_gen.config_spec
+        search.settings = Settings()
+        search.initial_population_strategy = InitialPopulationStrategy.FROM_RANDOM
+        search.best_available_pad_random = False
+        search.initial_population = 4
+        search.log = MagicMock()
+        search._pinned_finalist_configs = ConfigSet()
+        search._explicit_finalist_configs = ConfigSet()
+
+        population = search._generate_initial_population_flat()
+
+        # the refused default takes none of the population's places: the
+        # seed leads it (a sample may still repeat the default's raw values,
+        # and is dropped where its member is made)
+        self.assertEqual(len(population), 4)
+        (seed_flat,) = [flat for flat, _config in config_gen.seed_flat_config_pairs()]
+        self.assertEqual(population[0], seed_flat)
+        members = [search.make_unbenchmarked(flat) for flat in population]
+        configs = [member.config for member in members if member is not None]
+        self.assertTrue(configs)
+        self.assertTrue(
+            all(
+                (config["rows"], config["pool"]) == (True, "pooled")
+                for config in configs
+            )
+        )
+        (seed,) = [config for _flat, config in config_gen.seed_flat_config_pairs()]
+        self.assertIn(seed, configs)
+        self.assertEqual(list(search._pinned_finalist_configs), [seed])
+        self.assertEqual(list(search._explicit_finalist_configs), [])
+        self.assertEqual(
+            [call.args[0] for call in search.log.call_args_list],
+            [f"Leaving out the default config, which is not valid: {self.REFUSAL}"],
+        )
+        self.assertEqual(search._search_config_roles(), {seed: "compiler seed"})
+        # a population of one is the seed, where the default took the one
+        # place and left the search without a member
+        self.assertEqual(config_gen.random_population_flat(1), [seed_flat])
+        plain = ConfigGeneration(config_gen.config_spec)
+        self.assertEqual(plain.random_population_flat(1), [plain.default_flat()])
+
+    @pytest.mark.cpu_only
+    def test_a_refused_default_is_counted_once_as_explored(self):
+        # The search-space report counts the configs a generation refused
+        # (``invalid_config_count``, reported as explored and invalid). The
+        # default that a random population leaves out is one of them,
+        # counted where the population is built, as it was counted when the
+        # population held it and the config or member made of it was
+        # dropped. Asking for the default alone (its role, its pin, the
+        # best available start) counts nothing.
+        config_gen = self._make_config_gen()
+        (seed_flat,) = [flat for flat, _config in config_gen.seed_flat_config_pairs()]
+        with patch.object(config_gen, "random_flat", return_value=seed_flat):
+            self.assertEqual(config_gen.random_population_flat(3), [seed_flat] * 3)
+            self.assertEqual(config_gen.invalid_config_count, 1)
+            self.assertIsNone(config_gen.default_flat_config_pair())
+            self.assertEqual(config_gen.invalid_config_count, 1)
+            # (the random search's population of configs)
+            self.assertEqual(len(config_gen.random_population(3)), 3)
+            self.assertEqual(config_gen.invalid_config_count, 2)
+        plain = ConfigGeneration(config_gen.config_spec)
+        plain.random_population_flat(3)
+        self.assertEqual(plain.invalid_config_count, 0)
+        # A population of no size is the default alone, and nothing where
+        # the spec refuses it: the search hears why, as for any other size.
+        lines: list[str] = []
+        self.assertEqual(
+            config_gen.random_population_flat(0, log_func=lines.append), []
+        )
+        self.assertEqual(
+            lines,
+            [f"Leaving out the default config, which is not valid: {self.REFUSAL}"],
+        )
+        self.assertEqual(config_gen.invalid_config_count, 3)
+        self.assertEqual(plain.random_population_flat(0), [plain.default_flat()])
+
+    @pytest.mark.cpu_only
+    def test_a_search_past_such_a_default_returns_a_config_the_spec_accepts(self):
+        """The whole search from either start, here the external autotuner's
+        pattern search over a callable with its timers patched: it leaves
+        the default out with one line of its log and returns a config the
+        spec accepts, where it ended in ``InvalidConfig`` before its first
+        candidate."""
+
+        def refuse(spec, config, **kwargs):
+            values = config if isinstance(config, dict) else config.config
+            if values.get("rows") and values.get("pool") != "pooled":
+                raise InvalidConfig(self.REFUSAL)
+
+        a = torch.zeros(4)
+        # (the best available configs with and without the random padding of
+        # the default effort: without it the start is empty here, as the
+        # callable has no seed and no cached config, and the search goes on
+        # from its random fallback)
+        starts = [
+            (InitialPopulationStrategy.FROM_RANDOM, True),
+            (InitialPopulationStrategy.FROM_BEST_AVAILABLE, True),
+            (InitialPopulationStrategy.FROM_BEST_AVAILABLE, False),
+        ]
+        self.assertEqual(
+            {strategy for strategy, _pad in starts}, set(InitialPopulationStrategy)
+        )
+        for strategy, pad_random in starts:
+            with self.subTest(strategy=strategy.name, pad_random=pad_random):
+                with (
+                    tempfile.TemporaryDirectory() as tmp,
+                    patch.object(UserConfigSpec, "normalize", refuse),
+                    patch.object(benchmark_provider, "synchronize_device"),
+                    patch.object(benchmark_provider, "poison_cached_device_memory"),
+                    patch.object(benchmark_provider, "do_bench", return_value=1.25),
+                    patch.object(
+                        base_search,
+                        "interleaved_bench",
+                        side_effect=lambda fns, **kwargs: [1.25] * len(fns),
+                    ),
+                ):
+                    best = autotune(
+                        tunables={
+                            "rows": EnumFragment((False, True)),
+                            "pool": EnumFragment(("plain", "pooled")),
+                            "unroll": IntegerFragment(1, 4, 1),
+                        },
+                        compile_fn=lambda config: operator.add,
+                        baseline_fn=operator.add,
+                        args=(a, a),
+                        algorithm="PatternSearch",
+                        initial_population_strategy=strategy,
+                        best_available_pad_random=pad_random,
+                        max_generations=2,
+                        # (a sample is refused one time in two; the seed
+                        # fixes which of the nine are)
+                        initial_population=9,
+                        autotune_random_seed=20261128,
+                        device=torch.device("cpu"),
+                        autotune_config_overrides={"rows": True},
+                        autotune_log=os.path.join(tmp, "search"),
+                        autotune_progress_bar=False,
+                    )
+                    log = Path(tmp, "search.log").read_text()
+                self.assertEqual((best["rows"], best["pool"]), (True, "pooled"))
+                self.assertEqual(
+                    log.count(
+                        "Leaving out the default config, which is not valid: "
+                        f"{self.REFUSAL}"
+                    ),
+                    1,
+                )
+                # an empty start says so, where it claimed that none of its 0
+                # configs had compiled or run
+                self.assertEqual(
+                    "The start holds no seed, default or cached config" in log,
+                    strategy is InitialPopulationStrategy.FROM_BEST_AVAILABLE
+                    and not pad_random,
+                )
+                self.assertNotIn("None of the 0 seed/default/cache configs", log)
 
 
 if __name__ == "__main__":

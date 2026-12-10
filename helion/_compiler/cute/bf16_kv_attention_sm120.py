@@ -1,0 +1,594 @@
+"""SM120 prefill attention over a BF16 KV pool: proof of the Helion source and the whole-root plan.
+
+Proves the GQA-packed prefill attention of one sequence over a KV pool in the batched-sequence layout of ExecuTorch's
+off-graph KV cache, the kernel ``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention`` (one program owns one
+kv head and a tile of query positions for all ``G = H_q / H_kv`` q heads).  Its segment comes at run time from the
+first row ``(0, q_len, col, kv_end)`` of the int32 device table ``seq_info``, so one compiled kernel serves every
+chunk of a prefill:
+
+    row(key)  = slot * C + col;  slot = key % LK on a sliding layer's ring, key on a global layer's flat history
+    K, V      = k[row, h, :], v[row, h, :]  (bf16 as stored: the storage [LK, C, H_kv, D] viewed [LK * C, H_kv, D])
+    S         = (q @ K^T) * F      F: a float scalar of the call or a float constant of the source (log2(e)
+                                    folded in by the source)
+    qpos      = kv_end - q_len + r;  visible = key <= qpos & key < kv_len & r < q_len [& key > qpos - window]
+    kv_len    = kv_end, clamped to LK on a global layer
+    online exp2 softmax over the visible keys (m, l, acc recurrences), P rounded to bf16 for the PV product,
+    out = bf16(acc * (l > 0 ? 1/l : 0))
+
+These are the semantics of ExecuTorch's ``triton::sdpa_varlen`` on BF16 storage for a step of one segment (causal,
+the per-query window, every storage row backed), whose math is the same: bf16 operands, fp32 scores and softmax, bf16
+probabilities.  The plan computes each query row over exactly its visible keys: for finite K and V that is the
+source's value, while for a non-finite V value the source, whose PV dot spans its query tile's key range with p = 0
+for the keys a row does not see, may give NaN in a row that does not see that key.
+
+The proof is ``kv_attention_proof.KvAttentionProof``'s structural FX matcher with this format's steps: plain BF16
+loads of the K and V rows of the pool (the row ``slot * C + col`` with ``col`` a load of ``seq_info``, ``C`` the
+storage's columns, an integer constant of the source), the scores scaled by one float (the call's scalar, or a finite
+float constant of the source: the tensor-only form, whose launch then passes the constant's value), the positions as
+loads of ``seq_info`` and the rows of the segment (``r < q_len``) in the mask.  The root grid must cover
+exactly ``[H_kv, Lq]`` from 0 with one kv head per program, and the output must be a fresh allocation (the source's
+``torch.empty_like(q)``) or a kernel argument, its storage disjoint from the inputs'.  The plan then replaces the root
+with one launch of the standalone CuTe-DSL kernel (``sm120_bf16_kv_attention_runtime``): mma.sync bf16 with the 16 q
+heads of a kv head as the M rows, one query position per warp, the K and V rows of a CTA's positions' key blocks
+staged through shared memory, each row computed over exactly its visible keys.
+
+Limits of the runtime, checked by the matcher: ``G = H_q / H_kv = 16``, head dim 128, ``LK * C`` below 2^31 (the
+source's int32 pool row ``slot * C + col`` does not overflow; the runtime's byte offsets are 64-bit), and:
+
+- with ``static_shapes=True`` (a launch per query length), ``Lq`` a multiple of 8, ``(Lq / 4 + 3 * min(64, Lq / 4)) *
+  H_kv`` below 2^31 (the most CTAs of the launch's one-dimensional grid at any knob setting: 4 warps and the largest
+  tail split; head and byte offsets are 64-bit) and every tensor contiguous, the binding's exact input metadata held;
+- with ``static_shapes=False`` (one launch that takes ``Lq`` at run time, any length of at least 1, also a fixed
+  one, which takes the static plan instead when these do not hold), int32 indexing (every input under 2^31
+  elements, which bounds ``Lq`` and the grid the launch computes from it), the pool's, ``seq_info``'s and the
+  query's head-dim layouts the source's specializations, a fresh output, and the query and the output with a unit
+  head-dim stride and a kv-head stride 16 times their q-head stride; the launch takes ``Lq`` and their q-head and row
+  strides as arguments (``_dynamic_layout_keyed``).
+
+The caller keeps the positions below 2^30, ``col`` in ``[0, C)`` and ``q_len`` at most ``Lq`` (``sdpa_varlen``'s
+contract: the runtime writes such a ``seq_info``).
+Other shapes, and other spellings of the source, are not proved (the generic lowering does not compile this kernel).
+
+Autotuner knobs (``BF16_KV_ATTENTION_CHOICES``): ``cute_bf16_kv_attn_bn`` (keys per block), ``cute_bf16_kv_attn_rev``
+(newest keys first), ``cute_bf16_kv_attn_warps`` (query positions per CTA), ``cute_bf16_kv_attn_ctas`` (the CTAs
+per SM the launch declares to ptxas, which caps the registers per thread) and ``cute_bf16_kv_attn_tail`` (the last
+position groups of each kv head that split their keys across a CTA's warps).
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import logging
+from typing import TYPE_CHECKING
+from typing import cast
+
+import sympy
+import torch
+from torch.multiprocessing.reductions import StorageWeakRef
+
+from ...language import matmul_ops
+from ...language import memory_ops
+from ...language import tile_ops
+from ..compile_environment import CompileEnvironment
+from ..device_function import DeviceFunction
+from ..device_ir import RootGraphInfo
+from .analysis.match_common import MatchFailure
+from .bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
+from .bf16_kv_attention_config import bf16_kv_attention_knobs
+from .block_scaled_mma import _metadata_resolver
+from .fx_matcher import node_calling
+from .fx_matcher import operand
+from .fx_matcher import require_same
+from .fx_matcher import through
+from .kv_attention_proof import ALL
+from .kv_attention_proof import KvAttentionProof
+from .kv_attention_proof import canonical_kv_grid
+from .kv_attention_proof import commuted
+from .kv_attention_proof import contiguous
+from .kv_attention_proof import kv_attention_candidate
+from .kv_attention_proof import private_outputs
+from .state import cute_codegen_state
+from .state import cute_env_state
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
+
+    from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
+    from ..generate_ast import GenerateAST
+
+log = logging.getLogger(__name__)
+_aten = torch.ops.aten
+
+BF16_KV_ATTENTION_KIND = "bf16_kv_attention_sm120"
+_ROLES = ("k", "v", "q", "info", "out")
+# The roles the runtime writes (``_private_outputs``).
+_OUTPUT_ROLES = ("out",)
+_HEAD_DIM = 128
+_GROUPS = 16
+# The source computes the pool row ``slot * C + col`` in int32 (the runtime's byte offsets are 64-bit).
+_MAX_POOL_ROWS = 1 << 31
+# The runtime launches a one-dimensional grid of (Lq / warps + 3 * min(tail, Lq / warps)) * H_kv CTAs (tail-split
+# units take 4 CTAs each); CUDA caps grid X at 2^31 - 1. The matcher bounds it for every knob setting: 4 warps, the
+# largest tail.
+_MAX_GRID_X = (1 << 31) - 1
+_INT32_MAX = (1 << 31) - 1
+_MAX_TAIL = max(
+    cast("int", t) for t in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_tail"]
+)
+
+
+class _Proof(KvAttentionProof):
+    """The structural proof of the BF16-KV pool attention source (``_prove_source``): ``KvAttentionProof``'s form
+    with the queries as loaded, bf16 probabilities, the K and V rows of the pool, the scores scaled by the call's
+    scalar or a float constant of the source, the positions of ``seq_info``'s first row and the segment's rows in the
+    mask."""
+
+    LOOP_ARGS = ("start", "end", "col", "q", "qpos", "live", "m", "l", "acc")
+    PROBABILITY_DTYPE = torch.bfloat16
+    MASKS_ROWS = True
+    CONSTANT_SCALE = True
+
+    def __init__(self, device_ir: DeviceIR) -> None:
+        super().__init__(device_ir)
+        # set by ``scores``: the pool row index of the KV loop's keys, and its kv head
+        self.row: object = None
+        self.head = cast("torch.fx.Node", None)
+
+    def pool_row(self, index: object, what: str) -> tuple[object, torch.fx.Node]:
+        """``(row, head)`` of the K/V load index ``[row, kvh, :]``: ``row = slot * C + col`` (``C`` the storage's
+        columns, ``col`` the carried column), ``slot`` the key, modulo ``LK`` on a ring, ``kvh`` the root's
+        ``tile_h.begin`` (a capture of its value)."""
+        if not (isinstance(index, list) and len(index) == 3 and index[2] == ALL):
+            raise MatchFailure(what)
+        head = self.kv_head_of(index[1], "the kv head")
+        for scaled, col in commuted(index[0], _aten.add.Tensor, what):
+            try:
+                self.carried(col, "col", what)
+                for slot, columns in commuted(scaled, _aten.mul.Tensor, what):
+                    try:
+                        self.constant(columns, "C", what)
+                        self.key_slot(through(slot))
+                        break
+                    except MatchFailure:
+                        continue
+                else:
+                    raise MatchFailure(what)
+                return through(index[0]), head
+            except MatchFailure:
+                continue
+        raise MatchFailure(what)
+
+    def scores(self, value: object, what: str) -> None:
+        """``value = hl.dot(q, k.T, out_dtype=torch.float32) * F``, ``k = k_pool[row, kvh, :]``."""
+        for dot_node, factor in commuted(value, _aten.mul.Tensor, what):
+            try:
+                q, kt, acc, out_dtype = node_calling(
+                    dot_node, matmul_ops.dot, 4, what
+                ).args
+                if acc is not None or out_dtype != torch.float32:
+                    raise MatchFailure(what)
+                self.carried(q, "q", what)
+                k = node_calling(
+                    operand(kt, _aten.permute.default, what, [1, 0]),
+                    memory_ops.load,
+                    4,
+                    "the K tile",
+                )
+                self.row, self.head = self.pool_row(k.args[1], "the K tile")
+                self.load(k, "k", [self.row, self.head, ALL], "the K tile")
+                self.score_scale(factor, what)
+                return
+            except MatchFailure:
+                continue
+        raise MatchFailure(what)
+
+    def value_tile(self, value: object, what: str) -> None:
+        """``value = v_pool[row, kvh, :]``, the K tile's row."""
+        self.load(value, "v", [self.row, self.head, ALL], what)
+
+    def kv_end(self, value: object, what: str) -> None:
+        """``kv_len = seq_info[0, 3]``."""
+        self.load(value, "info", [0, 3], what)
+
+    def query_offset(self, value: object, what: str) -> None:
+        """``q_offset = kv_len - q_len`` with ``q_len = seq_info[0, 1]``."""
+        kv_end, q_len = node_calling(value, _aten.sub.Tensor, 2, what).args
+        self.kv_end(kv_end, what)
+        self.load(q_len, "info", [0, 1], what)
+
+    def loop_args(
+        self, args: Mapping[str, object], query: torch.fx.Node, what: str
+    ) -> None:
+        """``col = seq_info[0, 2]`` and ``live = tile_m.index < q_len``."""
+        self.load(args["col"], "info", [0, 2], what)
+        index, q_len = node_calling(args["live"], _aten.lt.Tensor, 2, what).args
+        require_same(
+            node_calling(index, tile_ops.tile_index, 1, what).args[0], query, what
+        )
+        self.load(q_len, "info", [0, 1], what)
+
+
+def _prove_source(device_ir: DeviceIR) -> tuple[_Proof, bool]:
+    """``(proof, sliding)`` when ``device_ir`` is the device IR of ``bf16_kv_prefill_attention``, op for op as it
+    spells it, for either layer kind; else raises ``MatchFailure`` naming the value that differs
+    (``KvAttentionProof.prove``: aliases, masking and the operand order of commutative ops are allowed; the
+    kernel's only side effect is its output store)."""
+    proof = _Proof(device_ir)
+    return proof, proof.prove(device_ir)
+
+
+@dataclasses.dataclass(frozen=True)
+class Bf16KvAttentionMatch:
+    q: torch.Tensor  # [Hkv, G, Lq, D] bf16 view of q [Hq, Lq, D]
+    k: torch.Tensor  # [LK * C, Hkv, D] bf16 view of the K storage [LK, C, Hkv, D]
+    v: torch.Tensor  # the same view of the V storage
+    info: torch.Tensor  # int32 [S, 4]: the step's segments, of which the kernel serves the first (read at run time)
+    out: torch.Tensor  # [Hkv, G, Lq, D] bf16 view of the output
+    # the score scale F (log2(e) included): a scalar argument of the launch, or a float constant of the source
+    scale: torch.SymFloat | float
+    window: int  # 0: global layer (flat history)
+    lk: int  # storage rows: the ring's slots on a sliding layer, the flat history's positions on a global one
+    columns: int  # storage columns (C)
+    hkv: int
+    # the query positions; None for a runtime length (``static_shapes=False``): the launch reads the length and the
+    # query's and the output's head and row strides at run time (``_dynamic_layout_keyed``)
+    lq: int | None
+
+    def tensors(self) -> dict[str, torch.Tensor]:
+        """The match's tensors by role."""
+        return {
+            field.name: value
+            for field in dataclasses.fields(self)
+            if isinstance(value := getattr(self, field.name), torch.Tensor)
+        }
+
+
+def match_bf16_kv_attention_sm120(
+    device_ir: DeviceIR,
+) -> Bf16KvAttentionMatch | None:
+    env = CompileEnvironment.current()
+    if not kv_attention_candidate(device_ir):
+        return None
+    try:
+        proof, sliding = _prove_source(device_ir)
+    except MatchFailure as error:
+        log.debug("not the BF16-KV attention source: %s", error)
+        return None
+    assert set(proof.tensors) == set(_ROLES) and proof.scale is not None
+    scale = proof.scale if isinstance(proof.scale, float) else proof.scale.meta["val"]
+    t = {role: cast("torch.Tensor", proof.tensors[role].meta["val"]) for role in _ROLES}
+    resolve = _metadata_resolver(env)
+
+    def shape(x: torch.Tensor) -> tuple[int | None, ...]:
+        return tuple(resolve(s) for s in x.shape)
+
+    lq_dim: int | torch.SymInt = t["q"].shape[2]
+    # With dynamic shapes the launch takes the query's length at run time, also a fixed length of at least 1 (size 1
+    # binds as a constant, and a caller may specialize the length), which then need not be a multiple of 8.  A fixed
+    # length whose runtime-length conditions fail takes the static plan's.
+    dynamic = False
+    if not env.settings.static_shapes and (
+        isinstance(lq_dim, torch.SymInt) or (isinstance(lq_dim, int) and lq_dim >= 1)
+    ):
+        dynamic = _runtime_length_holds(env, t, resolve, lq_dim)
+        if not dynamic and isinstance(lq_dim, torch.SymInt):
+            return None
+    if dynamic:
+        qs = tuple(None if i == 2 else resolve(s) for i, s in enumerate(t["q"].shape))
+    else:
+        qs = shape(t["q"])
+        if None in qs or shape(t["out"]) != qs:
+            return None
+    if len(qs) != 4 or qs[1] != _GROUPS or qs[3] != _HEAD_DIM:
+        return None
+    hkv, groups, _, d = cast("tuple[int, int, int | None, int]", qs)
+    lq = None if dynamic else cast("int", qs[2])
+    if lq is not None:
+        if lq <= 0 or lq % 8:
+            return None
+        if (lq // 4 + 3 * min(_MAX_TAIL, lq // 4)) * hkv > _MAX_GRID_X:
+            log.debug(
+                "%d kv heads of %d query rows exceed the launch's grid X", hkv, lq
+            )
+            return None
+    lk, columns = proof.constants["LK"], proof.constants["C"]
+    if lk <= 0 or columns <= 0 or lk * columns >= _MAX_POOL_ROWS:
+        return None
+    segments = resolve(t["info"].shape[0]) if t["info"].dim() == 2 else None
+    if (
+        shape(t["k"]) != (lk * columns, hkv, d)
+        or shape(t["v"]) != (lk * columns, hkv, d)
+        or segments is None
+        or segments < 1
+        or shape(t["info"]) != (segments, 4)
+    ):
+        log.debug("tensor shapes differ from the pool's")
+        return None
+    dtypes = {"k": torch.bfloat16, "v": torch.bfloat16, "q": torch.bfloat16, "out": torch.bfloat16,
+              "info": torch.int32}  # fmt: skip
+    if any(t[r].dtype != dtypes[r] for r in _ROLES):
+        log.debug("tensor dtypes differ")
+        return None
+    if lq is not None and not all(contiguous(x, resolve) for x in t.values()):
+        log.debug("non-contiguous tensor")
+        return None
+    if not canonical_kv_grid(device_ir, hkv, lq_dim if lq is None else lq, resolve):
+        log.debug("root grid is not [Hkv, Lq] with one kv head per program")
+        return None
+    window = proof.constants.get("W", 0)
+    if sliding != (window > 0):
+        return None
+    return Bf16KvAttentionMatch(t["q"], t["k"], t["v"], t["info"], t["out"], scale, window, lk, columns, hkv,
+                                lq)  # fmt: skip
+
+
+def _keyed(env: CompileEnvironment, value: object) -> bool:
+    """``value``, a traced size or stride, is the same in every call the binding serves: a literal, or an expression
+    in specialized symbols only (``hl.specialize``)."""
+    if type(value) is int:
+        return True
+    if isinstance(value, torch.SymInt):
+        expr = env.shape_env.replace(value._sympy_())
+        return expr.free_symbols <= env.specialized_vars
+    return False
+
+
+def _same_value(env: CompileEnvironment, a: object, b: object) -> bool:
+    """Two traced sizes or strides (ints or SymInts) are equal in every call: their difference simplifies to 0."""
+
+    def expr(value: object) -> sympy.Expr | None:
+        if isinstance(value, torch.SymInt):
+            return env.shape_env.replace(value._sympy_())
+        if type(value) is int:
+            return sympy.Integer(value)
+        return None
+
+    ea, eb = expr(a), expr(b)
+    return (
+        ea is not None
+        and eb is not None
+        and sympy.expand(sympy.Add(ea, sympy.Mul(-1, eb))) == 0
+    )
+
+
+def _storage_owners(env: CompileEnvironment, x: torch.Tensor) -> list[torch.Tensor]:
+    """The kernel inputs whose storage ``x`` (an input, a host view of one, or a host allocation: none) uses."""
+    ref = StorageWeakRef(x.untyped_storage())
+    return [t for t in env.input_sources if StorageWeakRef(t.untyped_storage()) == ref]
+
+
+def _input_of(env: CompileEnvironment, x: torch.Tensor) -> torch.Tensor | None:
+    """The one kernel input whose storage ``x`` (an input or a host view of one) uses, or None; also None when host
+    code changed the storage's layout at run time (``tensor_has_runtime_layout``)."""
+    if env.tensor_has_runtime_layout(x):
+        return None
+    owners = _storage_owners(env, x)
+    return owners[0] if len(owners) == 1 else None
+
+
+def _runtime_length_holds(
+    env: CompileEnvironment,
+    t: Mapping[str, torch.Tensor],
+    resolve: Callable[[object], int | None],
+    lq_dim: int | torch.SymInt,
+) -> bool:
+    """The runtime-length launch serves the binding: the query's and the output's dims but the length keyed and
+    equal, the output's length the query's, int32 indexing, and the layouts the launch bakes in keyed
+    (``_dynamic_layout_keyed``)."""
+    q_shape, out_shape = t["q"].shape, t["out"].shape
+    if (
+        len(q_shape) != 4
+        or len(out_shape) != 4
+        or not all(_keyed(env, s) for i, s in enumerate(q_shape) if i != 2)
+        or not all(_keyed(env, s) for i, s in enumerate(out_shape) if i != 2)
+        or any(resolve(a) != resolve(b) for i, (a, b) in enumerate(zip(q_shape, out_shape, strict=True)) if i != 2)
+        or not _same_value(env, out_shape[2], lq_dim)
+    ):  # fmt: skip
+        return False
+    hkv = resolve(q_shape[0])
+    if hkv is None or hkv < 1:
+        return False
+    # Every input of an int32-indexed binding holds at most 2^31 - 1 elements (a wider one binds with int64 indexing,
+    # ``_resolve_index_widths``), so the query's length is at most most_lq and the launch's grid X, computed at
+    # launch from it, within its bound.
+    most_lq = _INT32_MAX // (_GROUPS * hkv * _HEAD_DIM)
+    if (
+        env.index_dtype != torch.int32
+        or ((most_lq + 3) // 4 + 3 * _MAX_TAIL) * hkv > _MAX_GRID_X
+    ):
+        log.debug(
+            "a runtime query length needs int32 indexing within the launch's grid X"
+        )
+        return False
+    return _dynamic_layout_keyed(env, t, resolve)
+
+
+def _dynamic_layout_keyed(
+    env: CompileEnvironment,
+    t: Mapping[str, torch.Tensor],
+    resolve: Callable[[object], int | None],
+) -> bool:
+    """A runtime-length binding's layouts: what the launch bakes in holds in every call the binding serves.
+
+    The K and V storage and ``seq_info`` are inputs whose sizes are specialized and whose strides are keyed
+    (``CompileEnvironment.known_stride``), their views dense row-major; the query is an input whose head count and
+    head dim are specialized and whose head dim is contiguous in every call (a known stride of 1).  The launch reads
+    the query's length and the query's and the output's q-head and row strides at run time, and addresses q head
+    ``16 * kvh + g`` of the ``[H_kv, 16, Lq, D]`` views at the q-head stride: so both views must have a kv-head
+    stride 16 times their q-head stride, and a head-dim stride of 1, in every call (the source's
+    ``q.view(hkv, groups, lq, d)`` of a query with a contiguous head dim, and the same view of its
+    ``torch.empty_like(q)``).  The output must be a host allocation, whose layout the host code computes from the
+    keyed sizes in every call: a caller's output tensor of the same sizes could come with other strides, which no
+    key fixes."""
+    for role in ("k", "v", "info"):
+        base = _input_of(env, t[role])
+        if (
+            base is None
+            or not all(_keyed(env, s) for s in base.shape)
+            or any(env.known_stride(base, i) is None for i in range(base.dim()))
+            or not all(_keyed(env, s) for s in (*t[role].shape, *t[role].stride()))
+            or not contiguous(t[role], resolve)
+        ):
+            log.debug("the %s layout is not keyed in every call", role)
+            return False
+    q = _input_of(env, t["q"])
+    if (
+        q is None
+        or q.dim() != 3
+        or not (_keyed(env, q.shape[0]) and _keyed(env, q.shape[2]))
+        or env.known_stride(q, 2) != 1
+    ):
+        log.debug("the query's head dim is not contiguous in every call")
+        return False
+    if _storage_owners(env, t["out"]):
+        log.debug("a runtime-length launch needs a fresh output")
+        return False
+    for role in ("q", "out"):
+        view = t[role]
+        if not (
+            _same_value(env, view.stride(3), 1)
+            and _same_value(env, view.stride(0), 16 * view.stride(1))
+        ):
+            log.debug(
+                "the %s view's heads are not where the launch addresses them", role
+            )
+            return False
+    # These are the source's specializations, constants of the generated code, so they hold without the binding's
+    # dispatch guards: a caller that renders the code without them, and checks each call's sizes and strides itself
+    # (ExecuTorch's dynamic CuTe launch does), gets the plan too.  An input whose strides such a caller declares
+    # symbolic is refused when the plan renders (``_layouts_fixed_at_render``).
+    return not env._binds_outer_trace_inputs
+
+
+def _layouts_fixed_at_render(
+    env: CompileEnvironment, match: Bf16KvAttentionMatch
+) -> bool:
+    """A runtime-length launch bakes the K, V and seq_info layouts and the query's head-dim stride, so none of
+    their inputs may be one whose strides the code being rendered takes at run time
+    (``CompileEnvironment.without_dispatch_guards``' ``symbolic_strides``)."""
+    symbolic = env.symbolic_stride_sources
+    if not symbolic:
+        return True
+    for x in (match.q, match.k, match.v, match.info):
+        base = _input_of(env, x)
+        if base is None or env.input_sources.get(base) in symbolic:
+            return False
+    return True
+
+
+def _private_outputs(match: Bf16KvAttentionMatch, *, bound: bool) -> bool:
+    """The output is a fresh host allocation (the source's ``torch.empty_like(q)``) or a kernel argument, with
+    storage proven disjoint from every input (``kv_attention_proof.private_outputs``)."""
+    return private_outputs(match.tensors(), _OUTPUT_ROLES, bound=bound)
+
+
+def expose_bf16_kv_attention_sm120(device_ir: DeviceIR) -> bool:
+    env = CompileEnvironment.current()
+    match = match_bf16_kv_attention_sm120(device_ir)
+    if match is not None and not _private_outputs(match, bound=False):
+        log.debug(
+            "the output is not a fresh allocation or argument disjoint from the inputs"
+        )
+        match = None
+    cute_env_state(env).bf16_kv_attention_match = match
+    if match is None:
+        return False
+    env.config_spec.cute_bf16_kv_attention_available = True
+    return True
+
+
+@dataclasses.dataclass(frozen=True)
+class Bf16KvAttentionPlan:
+    root_graph_id: int
+    match: Bf16KvAttentionMatch
+    bn: int
+    rev: bool
+    warps: int
+    # the CTAs per SM the launch declares to ptxas (``min_blocks_per_mp``)
+    ctas: int
+    # the last position groups of each kv head that run as tail-split CTAs
+    tail: int
+    # ``Settings.fast_math``: exp2 may flush results below the normal fp32 range (``ex2.approx.ftz``)
+    fast_math: bool
+
+
+def plan_bf16_kv_attention_sm120(
+    graphs: Sequence[GraphInfo],
+) -> Bf16KvAttentionPlan | None:
+    """The whole-root plan of a proved attention, when the binding's exact input sizes and strides hold in every
+    call (``env.exact_input_metadata_holds()``: the proof read them), or, for a runtime query length, when every
+    layout the launch bakes in does (``_dynamic_layout_keyed``, checked by the match, and none of those inputs' strides
+    declared symbolic where the code renders: ``_layouts_fixed_at_render``); else None.  The generic
+    lowering cannot compile the kernel, so a proved kernel bound without them does not compile.  The launcher stages
+    an operand whose base is not 16-byte aligned (``STAGED_PLAN_OPERANDS``) for the runtime's vector accesses; a
+    runtime-length launch reads the query and writes the output in 16-bit units, so only K and V are staged."""
+    env, df = CompileEnvironment.current(), DeviceFunction.current()
+    match = cute_env_state(env).bf16_kv_attention_match
+    if (
+        match is None
+        or (match.lq is not None and not env.exact_input_metadata_holds())
+        or (match.lq is None and not _layouts_fixed_at_render(env, match))
+        or not _private_outputs(match, bound=True)
+    ):
+        return None
+    roots = [g for g in graphs if isinstance(g, RootGraphInfo)]
+    if len(roots) != 1:
+        return None
+    # the config's knobs, and those it omits as normalization fills them (it drops the ones it did not receive)
+    knobs = bf16_kv_attention_knobs(df.config)
+    return Bf16KvAttentionPlan(
+        roots[0].graph_id,
+        match,
+        cast("int", knobs["cute_bf16_kv_attn_bn"]),
+        cast("bool", knobs["cute_bf16_kv_attn_rev"]),
+        cast("int", knobs["cute_bf16_kv_attn_warps"]),
+        cast("int", knobs["cute_bf16_kv_attn_ctas"]),
+        cast("int", knobs["cute_bf16_kv_attn_tail"]),
+        env.settings.fast_math,
+    )
+
+
+def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
+    df = cg.device_function
+    plan = df.cute_state.root_plans.bf16_kv_attention_plan
+    if (
+        plan is None
+        or cg.current_root_graph_info is None
+        or cg.current_root_graph_info.graph_id != plan.root_graph_id
+    ):
+        return False
+    m = plan.match
+    wrapper: dict[str, object] = {"kind": BF16_KV_ATTENTION_KIND}
+    tensors = {"q": m.q, "k": m.k, "v": m.v, "info": m.info, "out": m.out}
+    for role, tensor in tensors.items():
+        wrapper[f"attn_{role}_name"] = df.tensor_arg(tensor).name
+    names = [f"attn_{role}_name" for role in tensors]
+    if isinstance(m.scale, float):
+        # a constant of the source: the host call passes its value
+        wrapper["scale"] = m.scale
+    else:
+        # F is a symbol (``KvAttentionProof.score_scale``), so its expression is the launch argument's name
+        wrapper["attn_scale_name"] = df.literal_expr(m.scale)
+        names.append("attn_scale_name")
+    wrapper.update(window=m.window, lk=m.lk, columns=m.columns, hkv=m.hkv, lq=m.lq, bn=plan.bn, rev=plan.rev,
+                   warps=plan.warps, ctas=plan.ctas, tail=plan.tail, fast_math=plan.fast_math)  # fmt: skip
+    codegen_state = cute_codegen_state(cg)
+    codegen_state.wrapper_plans.append(wrapper)
+    df.placeholder_args.update(cast("str", wrapper[name]) for name in names)
+    df.preamble = []
+    df.body = [ast.Pass()]
+    codegen_state.declare_matmul()
+    return True
+
+
+__all__ = [
+    "BF16_KV_ATTENTION_CHOICES",
+    "codegen_bf16_kv_attention",
+    "expose_bf16_kv_attention_sm120",
+    "match_bf16_kv_attention_sm120",
+    "plan_bf16_kv_attention_sm120",
+]

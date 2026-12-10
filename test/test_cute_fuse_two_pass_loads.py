@@ -46,6 +46,9 @@ from helion._testing.cute_sweep_kernels import scaled_workspace_config
 from helion._testing.cute_sweep_kernels import scaled_workspace_reload
 from helion._testing.cute_sweep_kernels import workspace_chunk_config
 from helion._testing.cute_sweep_kernels import workspace_reload
+from helion._testing.gather_kernels import gathered_softmax
+from helion._testing.gather_kernels import gathered_softmax_args
+from helion._testing.gather_kernels import gathered_softmax_config
 
 cutlass = pytest.importorskip("cutlass")
 cute = pytest.importorskip("cutlass.cute")
@@ -565,6 +568,24 @@ for synthetic_lane_7 in range(8):
 """
     )
     assert "c = (x.iterator + idx).load()" in code
+
+
+@onlyBackends(["cute"])
+def test_a_rolled_softmax_gathered_once_matches_its_reloads() -> None:
+    # The gather cached in the first sweep gives the outputs the reloading
+    # sweeps give, bit for bit, and eager's.
+    args = gathered_softmax_args(DEVICE)
+    outs = []
+    for reloads in ("register", "gmem"):
+        bound = gathered_softmax.bind(args)
+        bound.set_config(gathered_softmax_config(reloads))
+        args[3].fill_(float("nan"))
+        bound(*args)
+        outs.append(args[3].clone())
+    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+    x, idx, table, _ = args
+    expected = torch.softmax(x.float() + table.float()[idx], -1).to(torch.bfloat16)
+    torch.testing.assert_close(outs[0], expected, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.cpu_only

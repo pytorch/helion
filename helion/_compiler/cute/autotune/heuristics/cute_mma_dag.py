@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from typing import TYPE_CHECKING
+from typing import ClassVar
 
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ....compile_environment import CompileEnvironment
@@ -12,6 +13,7 @@ from ...cute_mma_dag_seeds import SEED_TILES
 from ...cute_mma_dag_seeds import MmaDagSeedPlanner
 from ...cute_mma_dag_seeds import streaming_regions
 from ...cute_mma_dag_seeds import wide_epilogue_rows
+from ...pdl_release import capture_policy_available
 from ...phase_load_policies import scatter_load_policies
 from ..mma_dag_surface import enable_cute_mma_dag_search
 from .cute_launch_bounds import MIN_BLOCKS_KEY
@@ -23,6 +25,13 @@ if TYPE_CHECKING:
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....device_ir import DeviceIR
     from ...cute_mma_dag import CuteMmaDagFacts
+
+
+def _has_runtime_extent(env: CompileEnvironment) -> bool:
+    """Whether the matched program has a root axis of runtime extent
+    (``Axis.dynamic``: a dynamic-shape kernel's M)."""
+    facts = env.config_spec.cute_mma_dag_facts
+    return facts is not None and any(axis.dynamic for axis in facts.axes)
 
 
 class CuteMmaDagHeuristic(AutotunerHeuristic):
@@ -50,7 +59,23 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
     priority = 5
     promote_seed_to_default = True
     PROMOTE_TARGETS = (("cuda", "sm100"), ("cuda", "sm103"))
+    # A program of int8 dots otherwise runs the generic lowering (the warp
+    # INT8 atom one 16x8x32 instruction per tile step, or the scalar int32
+    # sum): its register-MMA seed is the default on the targets with TMA
+    # (the seeds' loads) that the lowering was validated on.
+    INT8_PROMOTE_TARGETS = (
+        ("cuda", "sm90"),
+        ("cuda", "sm100"),
+        ("cuda", "sm103"),
+        ("cuda", "sm120"),
+    )
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
+    # A paged-attention kernel's facts also read the SM count
+    # (``ConfigSpec.num_sm``): the partitions a persistent launch can run and
+    # what follows from them, such as the width of its plan.
+    ATTENTION_SPECIALIZATION_FACTS: ClassVar[
+        frozenset[CompilerHeuristicSpecializationFact]
+    ] = frozenset({"input_tensor_metadata", "config_num_sm"})
     SEED_TILES = SEED_TILES
     SEED_TCGEN05 = SEED_TCGEN05
 
@@ -113,6 +138,24 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
                     and facts.attention is not None
                     and facts.attention.paired_items
                 )
+                # A bank cycle times the kernel's calls back to back inside
+                # one captured graph: the only benchmark that sees a call
+                # overlap its predecessor (``pdl_fields``).
+                env.config_spec.cute_pdl_capture_overlap_searched = (
+                    capture_policy_available(env.config_spec)
+                    and env.settings.autotune_benchmark_input_banks > 1
+                )
+                # The same benchmark resolves the balanced partition's range
+                # skew, a few tenths of a percent of a full-attention call.
+                env.config_spec.cute_mma_dag_partition_skew_searched = (
+                    env.settings.autotune_benchmark_input_banks > 1
+                )
+                # And only that benchmark shows a boundary prefetch at all:
+                # its calls rotate over few inputs, so a call can find the
+                # pages an earlier call requested still in L2.
+                env.config_spec.cute_mma_dag_boundary_prefetch_searched = (
+                    env.settings.autotune_benchmark_input_banks > 1
+                )
                 if phase_index is not None:
                     from .....language import memory_ops
                     from ....device_ir_analysis import _load_needs_eviction_tunable
@@ -153,6 +196,27 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
         if facts is None:
             return frozenset()
         enable_cute_mma_dag_search(env.config_spec, facts)
+        if facts.attention is not None:
+            return cls.ATTENTION_SPECIALIZATION_FACTS
+        if _has_runtime_extent(env):
+            # Matched at any runtime extent (the matcher reads no size but
+            # the extent's hint, which no rendered program reads).
+            return frozenset()
+        return cls.CACHE_SPECIALIZATION_FACTS
+
+    @classmethod
+    def seed_specialization_facts(
+        cls, env: CompileEnvironment
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        if _has_runtime_extent(env):
+            # A runtime extent (a dynamic-shape kernel's M): the seeds rank
+            # tiles at the first binding's size hint, and every config renders
+            # the extent as the runtime size, so one binding serves every size
+            # (exact input metadata would compile a kernel per size).  The
+            # program bakes in only strides every call has (the matcher
+            # declines others: ``_Matcher.match``), and the inputs' alignment
+            # is keyed apart.
+            return cls.CACHE_SPECIALIZATION_FACTS - {"input_tensor_metadata"}
         return cls.CACHE_SPECIALIZATION_FACTS
 
     @classmethod
@@ -170,7 +234,50 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
             or env.config_spec.cute_flash_search_enabled
         ):
             return False
+        facts = env.config_spec.cute_mma_dag_facts
+        if facts is not None and facts.int8_dots:
+            from ....autotuner_heuristics.common import matches_hardware
+
+            return matches_hardware(
+                env, cls.INT8_PROMOTE_TARGETS
+            ) and cls._first_seed_runs(env, facts)
         return super().should_promote(env)
+
+    @classmethod
+    def _first_seed_runs(cls, env: CompileEnvironment, facts: CuteMmaDagFacts) -> bool:
+        """Whether the seed that would become the default passes
+        ``mma_dag_config_reason``: an int8 program whose seeds the mode cannot
+        run (a partial K trip no operand pass masks) keeps the generic
+        lowering as its default."""
+        from ...cute_mma_dag import mma_dag_config_reason
+
+        planner = MmaDagSeedPlanner(
+            facts, env.config_spec, occupancy_key=MIN_BLOCKS_KEY
+        )
+        ranked = planner.ranked()
+        if not ranked:
+            return False
+        seed = ranked[0]
+        knobs: dict[str, str] = {}
+        if seed.epilogue is not None:
+            knobs["epilogue"] = seed.epilogue
+        if seed.lookahead is not None:
+            knobs["lookahead"] = seed.lookahead
+        return (
+            mma_dag_config_reason(
+                facts,
+                seed.sizes,
+                seed.warps,
+                seed.stages,
+                seed.mode,
+                derived=seed.derived,
+                aux=seed.aux,
+                persistent=bool(seed.persistent),
+                pass_warps=seed.pass_warps,
+                **knobs,
+            )
+            is None
+        )
 
     @classmethod
     def get_seed_configs(

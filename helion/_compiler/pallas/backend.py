@@ -36,10 +36,12 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ...runtime.kernel import OutputCodeOptions
     from ...runtime.settings import DotPrecision
     from ..aten_lowering import Lowering
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..device_function import Argument
+    from ..device_function import DeviceBodyContext
     from ..device_ir import GraphInfo
     from ..host_function import HostFunction
     from ..tile_dispatch import TileStrategyDispatch
@@ -93,6 +95,7 @@ def _config_not_viable_due_to_grid_size(
                 / block_size_by_id[block_id]
             )
             for block_id in root.block_ids
+            if block_id in block_size_by_id
         )
         if programs > max_programs_per_root_grid:
             return True
@@ -126,7 +129,7 @@ def _inner_loop_steps_exceed(
     """Whether any candidate device loop exceeds ``limit`` grouped steps."""
     grid_block_ids = set(config_spec.grid_block_ids)
     for spec in config_spec.block_sizes:
-        if spec.block_id in grid_block_ids:
+        if spec.block_id in grid_block_ids or spec.data_dependent:
             continue
         extent = spec.size_hint
         if spec.bounded_by_block_id is not None:
@@ -175,10 +178,29 @@ def _embedded_helper_source(body: str) -> str:
                 "_helion_divide_filter_topk = divide_filter_topk",
             ]
         )
-    if "flatten_worklist" in body:
+    if "flatten_worklist" in body or "fill_owner_tiles" in body:
         from ...runtime.pallas import compact_worklist
 
         blocks.append(_embed_source(inspect.getsource(compact_worklist)))
+    # The truth helpers that ``body`` READS, each alone: a kernel may be named
+    # like one of them, or ``or_`` (its device function is ``_helion_or_``),
+    # and every top-level name embedded here is a name the kernel of a
+    # dependency-free module cannot have (see the note in truth_ops.py).
+    read = {
+        node.id
+        for node in ast.walk(ast.parse(body))
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    truth = [
+        name for name in ("_helion_or", "_helion_and", "_helion_not") if name in read
+    ]
+    if truth:
+        from . import truth_ops
+
+        blocks.append("import jax.numpy as jnp")
+        blocks.extend(
+            inspect.getsource(getattr(truth_ops, name)).rstrip() for name in truth
+        )
     return "\n\n\n".join(blocks)
 
 
@@ -416,6 +438,12 @@ class PallasBackend(Backend):
             runtime_helper_names=(),
         )
 
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        # The JAX launch path is this backend's own, in both dependency modes
+        # (capture_jax_launch_metadata, build_jax_fn_code).
+        if not options.jax_fn:
+            super().check_export(bound, options)
+
     def capture_jax_launch_metadata(
         self, bound: BoundKernel[Any], config: Config | dict[str, object]
     ) -> JaxLaunchMeta:
@@ -460,20 +488,52 @@ class PallasBackend(Backend):
             # dependency-free path drops these imports and embeds the source instead
             # (see ``embedded_helper_source`` / ``build_dependency_free_code``).
             "_helion_divide_filter_topk": "from helion._compiler.pallas.topk_impl import divide_filter_topk as _helion_divide_filter_topk",
+            "_helion_and": "from helion._compiler.pallas.truth_ops import _helion_and",
+            "_helion_or": "from helion._compiler.pallas.truth_ops import _helion_or",
+            "_helion_not": "from helion._compiler.pallas.truth_ops import _helion_not",
             "flatten_worklist": "from helion.runtime.pallas.compact_worklist import flatten_worklist",
+            "fill_owner_tiles": "from helion.runtime.pallas.compact_worklist import fill_owner_tiles",
         }
 
     def embedded_helper_source(self, body: str) -> str:
         """Inline the in-kernel Pallas helpers referenced by ``body``.
 
-        ``divide_filter_topk`` (aten.topk lowering) and ``flatten_worklist``
-        (compact-worklist builder) are pure-``jax`` helpers the generated kernel
+        ``divide_filter_topk`` (aten.topk lowering), ``flatten_worklist``
+        (compact-worklist builder) and ``_helion_and`` / ``_helion_or`` /
+        ``_helion_not`` (a symbolic ``and`` / ``or`` / ``not``, ``truth_ops``)
+        are pure-``jax`` helpers the generated kernel
         calls. Regular output imports them from helion (see ``library_imports``);
         this embeds their source instead, so a dependency-free / jax standalone is
         self-contained. Called only by the standalone builders (never for regular
         ``to_code``), which drop the corresponding helion imports.
         """
         return _embedded_helper_source(body)
+
+    def finalize_kernel_def(
+        self,
+        fn_def: ast.FunctionDef,
+        prefix: list[ast.stmt],
+        ctx: DeviceBodyContext,
+    ) -> list[ast.stmt]:
+        # The code of a kernel's ``and`` / ``or`` / ``not`` calls
+        # ``_helion_and`` / ``_helion_or`` / ``_helion_not`` (truth_ops.py).
+        # A kernel that has such a name itself takes it in the generated
+        # module: its host function stands below the helper's import, so the
+        # call would reach the kernel.  Refused where the kernel uses that
+        # very operator; any other kernel may have the name.
+        operators = {"_helion_and": "and", "_helion_or": "or", "_helion_not": "not"}
+        kernel_name = fn_def.name.removeprefix("_helion_")
+        if kernel_name in operators and any(
+            isinstance(node, ast.Name) and node.id == kernel_name
+            for node in ast.walk(fn_def)
+        ):
+            raise exc.BackendUnsupported(
+                self.name,
+                f"`{operators[kernel_name]}` in a kernel named `{kernel_name}`: "
+                "the generated code calls a helper of that name (give the "
+                "kernel another name)",
+            )
+        return super().finalize_kernel_def(fn_def, prefix, ctx)
 
     # Config keys that Pallas actually uses.  Everything else
     # (pid_type, num_warps, num_stages, maxnreg, indexing, etc.)
@@ -484,11 +544,13 @@ class PallasBackend(Backend):
             "loop_orders",
             "flatten_loops",
             "pallas_worklist_grouping",
+            "pallas_worklist_bucket_rows",
             "pallas_loop_type",
             "pallas_emit_pipeline_group_size",
             "pallas_use_low_level_scheduler",
             "pallas_fold_dot_lhs_cast",
             "pallas_load_buffer_count",
+            "pallas_worklist_buffer_count",
             "pallas_indirect_access_mode",
             "pallas_pre_broadcast",
             "pallas_internal_scratch",
@@ -1201,10 +1263,10 @@ class PallasBackend(Backend):
         sorted_args: list[Argument] | None,
         config: Config,
     ) -> list[tuple[int, int, int, int]] | None:
-        """Identify pl.ds() dims that may need padding and their block sizes.
+        """Identify tensor dimensions that may need padding and their block sizes.
 
-        Uses ``pallas_pad_info`` recorded during codegen to identify which
-        tensor dimensions use ``pl.ds()`` slicing, plus the one dummy row an
+        Uses ``pallas_pad_info`` recorded during codegen for root BlockSpecs
+        and explicit ``pl.ds()`` slices, plus the one dummy row an
         empty resident operand needs (see :meth:`_zero_row_resident_pad_info`).
 
         Returns ``[(arg_index, tensor_dim, block_size, extra_pad), ...]``
@@ -1897,6 +1959,9 @@ class PallasBackend(Backend):
             and sorted_args is not None
         ):
             launcher_args.extend(self._compact_worklist_launcher_args(sorted_args))
+            buffer_counts = self._compact_buffer_counts(sorted_args, config)
+            if buffer_counts:
+                launcher_args.append(f"_compact_buffer_counts={buffer_counts!r}")
 
         return launcher_args
 
@@ -1904,11 +1969,13 @@ class PallasBackend(Backend):
         """Emit the compact-worklist-specific launcher kwargs.
 
         ``_build_worklist`` is the module-level jnp builder (emitted in
-        generate_ast); the offset arg indices map its params to host-call arg
-        positions; the metadata fields + owner-ref position drive scalar-prefetch
-        selection and the owner-indexed BlockSpec index_maps.
+        generate_ast), or ``_fill_worklist`` the in-kernel one for a plan with
+        static inner loops; the offset arg indices map its params to host-call
+        arg positions; the metadata fields + owner-ref position drive
+        scalar-prefetch selection and the owner-indexed BlockSpec index_maps.
         """
         from ..compile_environment import CompileEnvironment
+        from ..device_function import DeviceFunction
         from ..device_function import TensorArg
         from .compact_worklist import metadata_field_names
 
@@ -1994,8 +2061,7 @@ class PallasBackend(Backend):
                     "compact_worklist resident caching: active range metadata or "
                     "offset args are missing from the kernel argument list."
                 )
-        return [
-            "_compact_build_worklist=_build_worklist",
+        args = [
             f"_compact_offset_arg_indices={offset_indices!r}",
             f"_compact_metadata_fields={fields!r}",
             "_compact_owner_ref_pos=0",
@@ -2009,6 +2075,44 @@ class PallasBackend(Backend):
             f"_compact_active_mask_arg_index={active_mask_arg_index}",
             f"_compact_ordered_window={ordered_window}",
         ]
+        if plan.static_inner_loops:
+            sublane = DeviceFunction.current().aligned_tiles.get(
+                plan.compact_axis.block_id, 0
+            )
+            assert sublane == env.compact_worklist_sublane, sublane
+            args = [
+                "_compact_fill_worklist=_fill_worklist",
+                f"_compact_upper={env.compact_worklist_upper}",
+                f"_compact_sublane={sublane}",
+                *args,
+            ]
+        else:
+            args.insert(0, "_compact_build_worklist=_build_worklist")
+        return args
+
+    def _compact_buffer_counts(
+        self, sorted_args: list[Argument], config: Config
+    ) -> dict[int, int]:
+        """Launcher arg index -> non-default buffer count for compact-worklist inputs."""
+        from ..device_function import TensorArg
+        from ..device_ir import LiftGraphArgs
+        from ..host_function import HostFunction
+
+        counts = cast("list[int]", config.get("pallas_worklist_buffer_count") or [])
+        # Slots of pallas_worklist_buffer_count: the kernel's tensor arguments,
+        # as counted in device_ir.
+        params = dict(HostFunction.current().params.arguments)
+        graph_args = LiftGraphArgs(params).get_graph_args()
+        inputs = [arg for arg in graph_args if isinstance(arg, torch.Tensor)]
+        slot_of = {id(tensor): slot for slot, tensor in enumerate(inputs)}
+        result: dict[int, int] = {}
+        for i, arg in enumerate(sorted_args):
+            if not isinstance(arg, TensorArg):
+                continue
+            slot = slot_of.get(id(arg.fake_value))
+            if slot is not None and slot < len(counts) and counts[slot] != 2:
+                result[i] = counts[slot]
+        return result
 
     def build_launcher_name(self, config: Config) -> str:
         """Return the single Pallas launcher name.
@@ -2094,6 +2198,8 @@ class PallasBackend(Backend):
         env.compact_worklist_upper = 1
         env.compact_worklist_block = 1
         env.compact_worklist_ordered_block = 1
+        env.compact_worklist_sublane = 1
+        env.compact_worklist_bucket_rows = 0
         env.compact_worklist_offset_params = []
 
         if grouping in (1, 2):
@@ -2144,6 +2250,14 @@ class PallasBackend(Backend):
             # env.compact_worklist_plan = None so downstream lowering paths
             # gated on `plan is not None` skip cleanly.
             return
+        if detected.static_inner_loops and (
+            config.get("pallas_loop_type", "unroll") != "unroll"
+            or config.get("pallas_worklist_grouping", 1) != 1
+        ):
+            # Static inner loops run over the blocks of one work item
+            # (``pallas_loop_type='unroll'``), one compact block per item.
+            # Other loop types and groupings keep the per-owner lowering.
+            return
         plan = dataclasses.replace(
             detected,
             grouping=cast("int", config.get("pallas_worklist_grouping", 1)),
@@ -2158,19 +2272,31 @@ class PallasBackend(Backend):
 
         # Compact-axis tile block size (NOT max(block_sizes): a distinct larger
         # ordered block would undersize the worklist metadata).
-        compact_block = env.block_sizes[plan.compact_axis.block_id].from_config(config)
-        assert compact_block is not None, "compact tile has no block size"
-        env.compact_worklist_block = int(compact_block)
+        env.compact_worklist_block = env.block_sizes[
+            plan.compact_axis.block_id
+        ].from_config_int(config)
         # Ordered (reduction) tile block -- resident caching uses this compile-side to
         # choose a block-aligned physical window (it can differ from the compact
         # block, e.g. compact_block != ordered_block).
         env.compact_worklist_ordered_block = 1
         if plan.ordered_axis is not None:
-            ordered_block = env.block_sizes[plan.ordered_axis.block_id].from_config(
-                config
+            ordered = env.block_sizes[plan.ordered_axis.block_id]
+            if ordered.from_config(config) is not None:
+                env.compact_worklist_ordered_block = ordered.from_config_int(config)
+        if plan.static_inner_loops:
+            from .ordered_carry import aligned_window_sublane
+
+            env.compact_worklist_sublane = aligned_window_sublane(env) or 1
+            if env.compact_worklist_block % env.compact_worklist_sublane:
+                raise exc.InvalidConfig(
+                    f"compact_worklist: block {env.compact_worklist_block} is not "
+                    f"a multiple of the sublane {env.compact_worklist_sublane}."
+                )
+            env.compact_worklist_bucket_rows = self._compact_worklist_bucket_rows(
+                cast("int", config.get("pallas_worklist_bucket_rows", 0)),
+                env.compact_worklist_block,
+                env.compact_worklist_sublane,
             )
-            if ordered_block is not None:
-                env.compact_worklist_ordered_block = int(ordered_block)
         env.compact_worklist_upper = self._compact_worklist_upper(plan, config, host_fn)
 
         if config.get("pallas_loop_type", "unroll") == "unroll" and (
@@ -2197,6 +2323,31 @@ class PallasBackend(Backend):
             env.compact_worklist_resident_prep_hoists = admission.prep_hoists
             env.compact_worklist_resident_cache_decision = admission.decision
 
+    _MAX_COMPACT_ROW_BUCKETS = 16
+
+    @classmethod
+    def _compact_worklist_bucket_rows(
+        cls, bucket: int, block: int, sublane: int
+    ) -> int:
+        """Validated ``pallas_worklist_bucket_rows``; 0 when it buckets nothing.
+
+        Each branch slices whole sublane tiles of the work item's window, so
+        the bucket must be a multiple of the sublane and divide the block.
+        """
+        if bucket == 0 or bucket >= block:
+            return 0
+        if bucket % sublane or block % bucket:
+            raise exc.InvalidConfig(
+                f"compact_worklist: bucket rows {bucket} must be a multiple of the "
+                f"sublane {sublane} and divide the block {block}."
+            )
+        if block // bucket > cls._MAX_COMPACT_ROW_BUCKETS:
+            raise exc.InvalidConfig(
+                f"compact_worklist: bucket rows {bucket} split block {block} into "
+                f"more than {cls._MAX_COMPACT_ROW_BUCKETS} row buckets."
+            )
+        return bucket
+
     def _compact_worklist_upper(
         self, plan: CompactWorklistPlan, config: Config, host_fn: HostFunction
     ) -> int:
@@ -2210,8 +2361,11 @@ class PallasBackend(Backend):
         safety), so owner ranges are contiguous/non-overlapping. The compact
         input shape is at least their packed total (and may include padding), so
         ``cdiv(total, BLOCK * grouping) + num_owners - 1`` provably holds. All
-        terms are concrete ints under ``static_shapes=True``.
+        terms are concrete ints under ``static_shapes=True``. The in-kernel
+        worklist of a plan with static inner loops starts each owner's tiles at
+        its sublane-aligned base, which ``aligned_upper_bound`` accounts for.
         """
+        from ...runtime.pallas.compact_worklist import aligned_upper_bound
         from ...runtime.pallas.compact_worklist import packed_upper_bound
         from ..compile_environment import CompileEnvironment
 
@@ -2233,7 +2387,12 @@ class PallasBackend(Backend):
             p.arg_name for p in plan.tensor_policies if p.kind == "compact_aligned_load"
         )
         total = int(params[compact_arg].shape[0])
-        block = CompileEnvironment.current().compact_worklist_block * plan.grouping
+        env = CompileEnvironment.current()
+        block = env.compact_worklist_block * plan.grouping
+        if plan.static_inner_loops:
+            return aligned_upper_bound(
+                total, num_owners, block, env.compact_worklist_sublane
+            )
         # Single source of the tight megablocks bound (also unit-tested).
         return packed_upper_bound(total, num_owners, block)
 
@@ -2242,6 +2401,7 @@ class PallasBackend(Backend):
 # module doesn't emit yet (compact-worklist, matmul dot_general).
 _JAX_UNSUPPORTED_KWARGS = (
     "_compact_build_worklist",
+    "_compact_fill_worklist",
     "_matmul_dot_general",
 )
 
@@ -2875,7 +3035,8 @@ def build_jax_fn_ast(
         launcher_imports, launcher_nodes = _launcher_jax_slice()
         new_imports = dedupe_preserve_order([*jax_header, *gen, *launcher_imports])
         referenced = _code_name_refs(ast.Module(body=device_nodes, type_ignores=[]))
-        embedded = _embedded_helper_source(" ".join(sorted(referenced)))
+        # One name per line: code that reads each of them.
+        embedded = _embedded_helper_source("\n".join(sorted(referenced)))
         helper_nodes = ast.parse(embedded).body if embedded else []
         preamble = [*launcher_nodes, *helper_nodes]
     else:

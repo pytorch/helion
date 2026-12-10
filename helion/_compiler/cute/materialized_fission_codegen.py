@@ -138,6 +138,13 @@ def _tma_role_waits_before_dependent_loads(device: ast.FunctionDef, atom: str) -
     return not _dependent_load_before_wait(role.body, atom)
 
 
+def project_flat_stage_pid(config: Config) -> None:
+    """Project a validated resident launch onto ConfigSpec's flat PID policy."""
+    config.config["pid_type"] = "flat"
+    config.config.pop("num_sm_multiplier", None)
+    config.config.pop("maxnreg", None)
+
+
 def _stage_config(
     config: Config,
     plan: MaterializedFissionPlan,
@@ -172,7 +179,11 @@ def _stage_config(
     project_ffi = pointwise and config.get(TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY) is True
     has_region_stages = any(
         key in config.config
-        for key in ("tcgen05_region_ab_stages", "tcgen05_region_c_stages")
+        for key in (
+            "tcgen05_region_ab_stages",
+            "tcgen05_region_c_stages",
+            "tcgen05_region_split_k",
+        )
     )
     fanout = config.get("tcgen05_epilogue_fanout") == "shared"
     # The stage that releases its dependents at entry (the materialized-PDL
@@ -215,11 +226,12 @@ def _stage_config(
         result.config.pop("cute_pdl")
     if region_pid_types is not None:
         # An ordered barrier chain: normalization admitted the knob only with
-        # the complete two-CTA region schedule.  A persistent GEMM launch runs
-        # the static persistent clustered pipeline under its entry; every
-        # other launch (the SIMT phases, a GEMM left ``inherit``) stays the
-        # flat one-CTA launch the chain's ``pid_type`` names and sheds the
-        # cluster coordinates, which only the clustered launches own.
+        # a complete region schedule, two-CTA or one-CTA.  A persistent GEMM
+        # launch runs that schedule's static persistent pipeline under its
+        # entry (clustered on the CTA pair); every other launch (the SIMT
+        # phases, a GEMM left ``inherit``) stays the flat one-CTA launch the
+        # chain's ``pid_type`` names and sheds the cluster coordinates, which
+        # only the clustered launches own.
         assert config.pid_type == "flat", config.pid_type
         assert isinstance(region_pid_types, list) and len(region_pid_types) == len(
             positions
@@ -262,6 +274,7 @@ def _stage_config(
         for kind in ("ab", "c"):
             # Launches without an entry keep the shared knobs.
             result.config.pop(f"tcgen05_region_{kind}_stages", None)
+        result.config.pop("tcgen05_region_split_k", None)
         if fanout and not owns_pair:
             result.config.pop("tcgen05_epilogue_fanout")
             result.config.pop("tcgen05_aux_load_placement", None)
@@ -271,10 +284,7 @@ def _stage_config(
     # particular, the native consumer keeps its original scheduling config.
     pid_type = result.config.pop("cute_pointwise_pid_type", "inherit")
     if pointwise and pid_type == "flat":
-        result.config["pid_type"] = "flat"
-        # Match ConfigSpec's non-persistent PID policy for these two options.
-        result.config.pop("num_sm_multiplier", None)
-        result.config.pop("maxnreg", None)
+        project_flat_stage_pid(result)
     if project_ffi:
         result.config[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY] = False
     return result
@@ -445,6 +455,8 @@ def generate_materialized_fission(
     if not config.get("tcgen05_materialized_pdl", False):
         pdl_roots = None
 
+    tcgen05_state = env.config_spec._cute_tcgen05_config
+
     def generate_stage(
         stage: HostFunction,
         stage_config: Config,
@@ -452,23 +464,33 @@ def generate_materialized_fission(
         *,
         releases_dependents_at_entry: bool,
     ) -> ast.Module:
-        return generate_ast(
-            stage,
-            _stage_config(
-                stage_config,
-                plan,
-                stage_index,
-                stage,
-                releases_dependents_at_entry=releases_dependents_at_entry,
-            ),
-            False,
-            store_transform=store_transform,
-            load_transform=load_transform,
-            extra_params=extra_params,
-            _codegen_graphs=stage.device_ir.graphs,
-            _memory_counters=memory_counters,
-            _host_prefix=prefix if stage_index == 0 else None,
+        # A GEMM launch's codegen reads that launch's facts where it asks for
+        # "the" GEMM's (``CuteTcgen05Config.render_region``).
+        positions = tcgen05_state.materialized_matmul_region_indices
+        previous = tcgen05_state.render_region
+        tcgen05_state.render_region = (
+            positions.index(stage_index) if stage_index in positions else None
         )
+        try:
+            return generate_ast(
+                stage,
+                _stage_config(
+                    stage_config,
+                    plan,
+                    stage_index,
+                    stage,
+                    releases_dependents_at_entry=releases_dependents_at_entry,
+                ),
+                False,
+                store_transform=store_transform,
+                load_transform=load_transform,
+                extra_params=extra_params,
+                _codegen_graphs=stage.device_ir.graphs,
+                _memory_counters=memory_counters,
+                _host_prefix=prefix if stage_index == 0 else None,
+            )
+        finally:
+            tcgen05_state.render_region = previous
 
     for stage_index, root in enumerate(roots):
         assert isinstance(root, ast.For)
@@ -697,6 +719,19 @@ def generate_materialized_fission(
         ],
         value=ast.Tuple(elts=kernels, ctx=ast.Load()),
     )
+    # Every stage launches its kernel on every call (the benchmark timers read
+    # the count: ``benchmarking._launches_several_kernels``). A generator that
+    # merges the stage launches into one drops it (``drop_launch_count``).
+    launches = ast.Assign(
+        targets=[
+            ast.Attribute(
+                value=ast.Name(id=func.name, ctx=ast.Load()),
+                attr="_helion_cute_launches",
+                ctx=ast.Store(),
+            )
+        ],
+        value=ast.Constant(value=len(kernels)),
+    )
     result = ast.Module(
         body=[
             *func.codegen_imports(),
@@ -704,6 +739,7 @@ def generate_materialized_fission(
             *module_loads,
             host_def,
             metadata,
+            launches,
             *(
                 [func.codegen_call_function(), emit_main_def()]
                 if emit_repro_caller
@@ -714,6 +750,25 @@ def generate_materialized_fission(
     )
     prepend_missing_imports(result)
     return result
+
+
+def drop_launch_count(module: ast.Module, host_name: str) -> None:
+    """Drop the ``_helion_cute_launches`` assignment that
+    ``generate_materialized_fission`` gives the host function ``host_name``,
+    for a generator that replaces the stage launches of ``module`` with one
+    launch: a host without the count makes one launch per call."""
+    module.body = [
+        stmt
+        for stmt in module.body
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Attribute)
+            and isinstance(stmt.targets[0].value, ast.Name)
+            and stmt.targets[0].value.id == host_name
+            and stmt.targets[0].attr == "_helion_cute_launches"
+        )
+    ]
 
 
 def prepend_missing_imports(module: ast.Module) -> None:

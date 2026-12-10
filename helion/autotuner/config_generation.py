@@ -115,7 +115,7 @@ class ConfigGeneration:
             if config_spec.cute_flash_search_enabled
             else None
         )
-        self._override_values = dict(overrides or {})
+        self._override_values = config_spec.effective_overrides(overrides or {})
         # The backend's hooks into this generation (``search_surface.py``).
         self.extension: ConfigGenerationExtension = (
             config_spec.search_surface.config_generation_extension(self)
@@ -164,6 +164,15 @@ class ConfigGeneration:
         # silently retry; exposing the count lets the search-space logger report
         # explored-invalid alongside explored-valid.
         self.invalid_config_count: int = 0
+        # Whether the user of the search that owns this generation filters
+        # its candidates (``Settings.autotune_config_filter``); set by such
+        # a search (``PopulationBasedSearch``). Which seeds start that
+        # search is the filter's answer when they are benchmarked, and the
+        # filter may keep state, so it is not asked earlier: a backend that
+        # leaves random draws out of the initial population behind its seeds
+        # (``ConfigGenerationExtension.admits_random_initial_flat``) keeps
+        # every draw there.
+        self.search_filters_configs: bool = False
 
     @functools.cached_property
     def overridden_flat_indices(self) -> set[int]:
@@ -216,7 +225,7 @@ class ConfigGeneration:
         if not self.config_spec.compiler_coverage_groups:
             return self
         self.config_spec.validate_compiler_coverage_groups()
-        return ConfigGeneration(
+        view = ConfigGeneration(
             self.config_spec,
             overrides=_copy_config_structure(self._override_values),
             _flash_pipeline_family_override=self._flash_pipeline_family_override,
@@ -226,6 +235,9 @@ class ConfigGeneration:
             _field_view=MappingProxyType(self._copy_field_view(self._flat_fields())),
             _initial_sampling=True,
         )
+        # The view draws the starting points of the same search.
+        view.search_filters_configs = self.search_filters_configs
+        return view
 
     @functools.cached_property
     def _compiler_coverage_sampler(self) -> ConfigGeneration | None:
@@ -335,6 +347,27 @@ class ConfigGeneration:
         )
         self.config_spec.normalize(config.config)
         return config
+
+    def layer_overrides(self, config: Config) -> Config:
+        """``config``, which a search built outside its flat fields, under
+        this generation's overrides.
+
+        Every config this generation decodes carries the overrides
+        (``unflatten``). A config that reaches a search another way, such as
+        one an LLM proposes, gets them here by the same rule: the overridden
+        values are layered over a copy of it and the result is normalized
+        strictly, so ``InvalidConfig`` rejects a config on which the
+        overrides are not legal. Without overrides ``config`` itself is
+        returned."""
+        if not self._override_values:
+            return config
+        layered = self._apply_overrides(
+            Config.from_dict(_copy_config_structure(config.config))
+        )
+        # As in ``_unflatten``: overrides may reintroduce pointer stores that
+        # break subtiled outputs.
+        self.config_spec.fix_epilogue_subtile_store_indexing(layered.config)
+        return layered
 
     @staticmethod
     def _largest_power_of_two_at_most(value: int) -> int:
@@ -816,6 +849,53 @@ class ConfigGeneration:
         """
         return self._fragment_default_flat()
 
+    def transfer_seed(
+        self,
+        config: Config,
+        *,
+        log_func: Callable[[str], None] | None = None,
+        label: str = "seed config",
+    ) -> tuple[FlatConfig, Config] | None:
+        """``config`` as this generation searches it: the flat row a search
+        starts from and the normalized config that row decodes to, under the
+        fixed overrides; ``None`` for a seed the generation cannot transfer,
+        which ``log_func`` is told about as ``label``.
+
+        The compiler's seeds, the user's seeds, the seeds a caller gives a
+        search as its best available ones and a promoted default that
+        defends its title in the final selection
+        (``PopulationBasedSearch._resolve_defending_default``) share this
+        transfer, so that default resolves to the config of the seed it is.
+        """
+        try:
+            return self.canonicalize_flat(self.flatten(config))
+        except (InvalidConfig, ValueError, TypeError, KeyError, AssertionError) as e:
+            if log_func is not None:
+                log_func(f"Failed to transfer {label}: {e}")
+            return None
+
+    def default_flat_config_pair(
+        self,
+        log_func: Callable[[str], None] | None = None,
+    ) -> tuple[FlatConfig, Config] | None:
+        """The fragment default as a flat config and the config it decodes
+        to, or None when the spec refuses that config.
+
+        ``autotune_config_overrides`` are written into every decoded config,
+        and past what the backend fits to them
+        (``prepare_override_normalization``) the fields around them stay as
+        they are, so an override can name a value the default's other fields
+        do not go with.  The default is then no candidate: a search starts
+        from its seeds and samples, as it does past any other config the
+        spec refuses, and ``log_func`` is told why."""
+        try:
+            flat = self.default_flat()
+            return flat, self.unflatten(flat)
+        except InvalidConfig as e:
+            if log_func is not None:
+                log_func(f"Leaving out the default config, which is not valid: {e}")
+            return None
+
     def seed_flat_config_pairs(
         self,
         log_func: Callable[[str], None] | None = None,
@@ -829,18 +909,12 @@ class ConfigGeneration:
         result: list[tuple[FlatConfig, Config]] = []
         seen: MutableSet[Config] = ConfigSet()
         for i, config in enumerate(self.config_spec.compiler_seed_configs):
-            try:
-                flat, normalized = self.canonicalize_flat(self.flatten(config))
-            except (
-                InvalidConfig,
-                ValueError,
-                TypeError,
-                KeyError,
-                AssertionError,
-            ) as e:
-                if log_func is not None:
-                    log_func(f"Failed to transfer compiler seed config {i + 1}: {e}")
+            pair = self.transfer_seed(
+                config, log_func=log_func, label=f"compiler seed config {i + 1}"
+            )
+            if pair is None:
                 continue
+            flat, normalized = pair
             if normalized in seen:
                 continue
             seen.add(normalized)
@@ -856,18 +930,12 @@ class ConfigGeneration:
         result: list[tuple[FlatConfig, Config]] = []
         seen: MutableSet[Config] = ConfigSet()
         for i, config in enumerate(user_seed_configs):
-            try:
-                flat, normalized = self.canonicalize_flat(self.flatten(config))
-            except (
-                InvalidConfig,
-                ValueError,
-                TypeError,
-                KeyError,
-                AssertionError,
-            ) as e:
-                if log_func is not None:
-                    log_func(f"Failed to transfer autotune seed config {i + 1}: {e}")
+            pair = self.transfer_seed(
+                config, log_func=log_func, label=f"autotune seed config {i + 1}"
+            )
+            if pair is None:
                 continue
+            flat, normalized = pair
             if normalized in seen:
                 continue
             seen.add(normalized)
@@ -972,15 +1040,44 @@ class ConfigGeneration:
         *,
         user_seed_configs: Sequence[Config] = (),
         log_func: Callable[[str], None] | None = None,
+        keep_every_draw: bool = False,
     ) -> list[FlatConfig]:
+        """The starting points of a search: the default, the seeds, then
+        random draws up to ``n`` configs.
+
+        A backend may decline draws for the starting points of an iterative
+        search (``ConfigGenerationExtension.admits_random_initial_flat``),
+        and the result is then shorter than ``n``. ``keep_every_draw`` pads
+        with every draw instead: for a caller whose draws are the candidates
+        it asked for, not padding beside the seeds (``random_population``).
+
+        A default that the spec refuses (``default_flat_config_pair``) is no
+        starting point: it takes none of the ``n`` places.
+        """
+        # (a default the spec refuses takes none of the ``n`` places: the
+        # members made of this population would lose it, one config short;
+        # ``log_func`` hears of it once, whichever population follows)
+        default = self.default_flat_config_pair(log_func)
+        if n > 0:
+            structural = self.extension.initial_population_flats(
+                n, user_seed_configs=user_seed_configs, log_func=log_func
+            )
+            if structural is not None:
+                return structural
+        if default is None:
+            # The generic population explored the default and the spec
+            # refused it: counted here, once, as it was counted where the
+            # config or the member made of it was dropped (the search-space
+            # report's explored-invalid configs). Asking for the default
+            # alone (``default_flat_config_pair``: its role, its pin, the
+            # best available start) counts nothing.
+            self.invalid_config_count += 1
+            result = []
+        else:
+            result = [default[0]]
         if n <= 0:
-            return [self.default_flat()]
-        structural = self.extension.initial_population_flats(
-            n, user_seed_configs=user_seed_configs, log_func=log_func
-        )
-        if structural is not None:
-            return structural
-        result = [self.default_flat()]
+            # (a population of no size is the default alone)
+            return result
         for flat, _config in self.user_seed_flat_config_pairs(
             user_seed_configs, log_func
         ):
@@ -997,12 +1094,26 @@ class ConfigGeneration:
                 return result[:n]
         priors_present = bool(self._config_value_priors)
         for j in range(n - len(result)):
-            result.append(
+            flat = (
                 self.biased_random_flat()
                 if priors_present and j % 2 == 0
                 else self.random_flat()
             )
+            # A backend may decline draws its seeds leave no chance
+            # (``ConfigGenerationExtension.admits_random_initial_flat``).
+            if keep_every_draw or self.extension.admits_random_initial_flat(flat):
+                result.append(flat)
         return result
+
+    def random_initial_flats(self, n: int) -> list[FlatConfig]:
+        """``n`` random draws to pad the starting points of an iterative
+        search, less the draws the backend declines
+        (``ConfigGenerationExtension.admits_random_initial_flat``). As in
+        ``random_population_flat``, a declined draw is not replaced."""
+        draws = (self.random_flat() for _ in range(n))
+        return [
+            flat for flat in draws if self.extension.admits_random_initial_flat(flat)
+        ]
 
     def random_population(
         self,
@@ -1011,16 +1122,31 @@ class ConfigGeneration:
         user_seed_configs: Sequence[Config] = (),
         log_func: Callable[[str], None] | None = None,
     ) -> list[Config]:
+        """``n`` candidates for a search that times this population and
+        nothing else (``RandomSearch``): the default, the seeds and random
+        draws.
+
+        The draws are what such a search asked for, so none is declined the
+        way the starting points of an iterative search are trimmed
+        (``random_population_flat``): a request for 1,000 candidates gets
+        1,000, short only of the draws that do not normalize after 64
+        retries."""
         result: list[Config] = []
         attempts = 0
         if not self.config_spec.cute_flash_search_enabled:
             flat_population = self.random_population_flat(
-                n, user_seed_configs=user_seed_configs, log_func=log_func
+                n,
+                user_seed_configs=user_seed_configs,
+                log_func=log_func,
+                keep_every_draw=True,
             )
         else:
             try:
                 flat_population = self.random_population_flat(
-                    n, user_seed_configs=user_seed_configs, log_func=log_func
+                    n,
+                    user_seed_configs=user_seed_configs,
+                    log_func=log_func,
+                    keep_every_draw=True,
                 )
             except InvalidConfig:
                 flat_population = []

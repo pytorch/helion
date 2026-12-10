@@ -128,6 +128,11 @@ class FinalSelectionConfig:
     memory allows, so an L2-resident input of one candidate cannot speed up
     its rivals.
 
+    The shortlist is the search's best configs plus every pinned seed,
+    whatever the search read for it; a backend whose heuristics plant many
+    seeds leaves the compiler seeds read beyond a factor of the search's
+    best out of it (``Backend.final_selection_seed_spread``; CuTe: 1.25x).
+
     Under ``HELION_AUTOTUNE_BUDGET_SECONDS`` the search phase keeps
     :meth:`estimated_seconds` back for the phase (at most a quarter of the
     budget, shared with the allowance for the search's generation in
@@ -199,11 +204,18 @@ class FinalSelectionConfig:
     # eviction hint of the state load; the pick among them was arbitrary).
     # An explicit HELION_AUTOTUNE_TARGET_REGIME times every finalist in the
     # named regime for ``tiebreak_rounds`` rounds instead and selects by that
-    # column outright (see ``final_selection_second_regime``). Two rounds
-    # keep the alternating order (the differences the column resolves are
-    # tens of percent); 0 disables the second column. The estimate counts
-    # the column for every finalist, its upper bound; the search sizes the
-    # phase without it where the regimes call for no column
+    # column outright (see ``final_selection_second_regime``), except that in
+    # rotating-bank searches (`autotune_benchmark_input_banks > 1`) run with
+    # `l2_flush_mode == "off"` and no second L2 regime (`TARGET_REGIME=0`),
+    # ``tie_tolerance`` and ``tiebreak_rounds`` also govern an alternating
+    # rested burst tie-break over finalists tied at sustained clocks whose
+    # settled search readings diverge by more than ``tie_tolerance``. Two
+    # rounds keep the alternating order (the differences the column resolves
+    # are tens of percent for L2 cold starts and several percent for boost vs
+    # power-capped clocks); 0 disables the second column (including rested
+    # burst tie-breaking). The estimate counts the column for every finalist,
+    # its upper bound; the search sizes the phase without it where neither a
+    # second L2 regime nor rested burst tie-breaking applies
     # (``PopulationBasedSearch._final_selection_sizing_policy``).
     tie_tolerance: float = 0.01
     tiebreak_rounds: int = 2
@@ -241,22 +253,42 @@ class FinalSelectionConfig:
         """
         return self.screen_rep_ms > 0 and shortlist > self.top_k + 1
 
-    def finalists(self, shortlist: int) -> int:
+    def finalists(self, shortlist: int, defending: int = 0, *, twins: int = 0) -> int:
         """Most finalists the rounds can time: the ``top_k`` best ranked plus
-        the best pinned seed plus the search's incumbent plus the
-        ``family_finalists`` family representatives.
+        the best pinned seed plus the search's incumbent plus ``twins``
+        releasing twins (a followed kernel's, 0 or 1,
+        ``PopulationBasedSearch._releasing_twins``) plus the
+        ``family_finalists`` family representatives plus ``defending``
+        finalists that run the rounds whatever their rank.
 
-        The seed and the incumbent survive even when they rank outside the
-        ``top_k`` (the incumbent does when a later phase re-timed it above
-        the shortlist's search numbers), as do the family representatives,
-        so a shortlist of ``top_k + 2 + family_finalists`` can reach the
-        rounds whole; the estimate counts that upper bound.
+        The seed, the incumbent and a twin survive even when they rank
+        outside the ``top_k`` (the incumbent does when a later phase re-timed
+        it above the shortlist's search numbers), as do the family
+        representatives and the ``defending`` finalists, so a shortlist of
+        ``top_k + 2 + twins + family_finalists + defending`` can reach the
+        rounds whole; the estimate counts that upper bound. ``defending``
+        counts a promoted default the backend has defend its title
+        (``Backend.default_defends_final_selection``).
         """
-        return min(shortlist, self.top_k + 2 + self.family_finalists)
+        return min(
+            shortlist, self.top_k + 2 + twins + self.family_finalists + defending
+        )
 
-    def estimated_seconds(self, shortlist: int) -> float:
-        """Wall-clock estimate for a shortlist of ``shortlist`` configs.
+    def estimated_seconds(
+        self,
+        shortlist: int,
+        defending: int = 0,
+        *,
+        twins: int = 0,
+        tiebreak_window_s: float | None = None,
+    ) -> float:
+        """Wall-clock estimate for a shortlist of ``shortlist`` configs, of
+        which ``defending`` run the rounds whatever their rank and ``twins``
+        are protected releasing twins (:meth:`finalists`).
 
+        ``tiebreak_window_s`` overrides the per-window duration (including
+        overhead and any idle rest) of the ``tiebreak_rounds`` column when that
+        column uses shorter rested burst windows instead of full steady windows.
         The reserve the search phase keeps for the phase under a budget.
         """
         window_s = (self.warmup_ms + self.rep_ms) / 1000.0 + self.WINDOW_OVERHEAD_S
@@ -264,9 +296,12 @@ class FinalSelectionConfig:
         if self.screens(shortlist):
             screen_window_s = (self.screen_warmup_ms + self.screen_rep_ms) / 1000.0
             screen_s = shortlist * (screen_window_s + self.WINDOW_OVERHEAD_S)
-        rounds_s = self.finalists(shortlist) * self.rounds * window_s
-        # the second column, when the regimes call for one, for every finalist
-        tiebreak_s = self.finalists(shortlist) * self.tiebreak_rounds * window_s
+        finalists = self.finalists(shortlist, defending, twins=twins)
+        rounds_s = finalists * self.rounds * window_s
+        # the second column, when the regimes or burst tie-break call for one,
+        # for every finalist
+        tb_window_s = window_s if tiebreak_window_s is None else tiebreak_window_s
+        tiebreak_s = finalists * self.tiebreak_rounds * tb_window_s
         # 1.25x covers the timer sizing its repetitions from an estimate pass
         # (a window runs up to a quarter longer than requested); the 5 s
         # covers one worker spawn with wrapper and argument loads.
@@ -276,17 +311,31 @@ class FinalSelectionConfig:
         )
 
     def fit_to_seconds(
-        self, seconds: float, shortlist: int
+        self,
+        seconds: float,
+        shortlist: int,
+        defending: int = 0,
+        *,
+        twins: int = 0,
+        tiebreak_window_s: float | None = None,
     ) -> FinalSelectionConfig | None:
         """The most complete plan whose estimate fits in ``seconds``.
 
-        Sheds cost in the order: the screen, the second regime's column,
+        Sheds cost in the order: the screen, the second column,
         the family quota, rounds (two at a time, keeping the count even,
         down to two), survivors (down to two), then the thermal warmup.
         Returns None when even the minimum plan does not fit.
         """
         for policy in self.budget_ladder():
-            if policy.estimated_seconds(shortlist) <= seconds:
+            if (
+                policy.estimated_seconds(
+                    shortlist,
+                    defending,
+                    twins=twins,
+                    tiebreak_window_s=tiebreak_window_s,
+                )
+                <= seconds
+            ):
                 return policy
         return None
 

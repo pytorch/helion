@@ -13,12 +13,14 @@ import random
 import re
 import subprocess
 import sys
+import types
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 from unittest.mock import patch
 
 import pytest
+import sympy
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -33,6 +35,10 @@ from helion._compiler.cute.autotune.config_keys import CUTE_GDN_RECURRENCE_STAGE
 from helion._compiler.cute.autotune.config_keys import (
     CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY,
 )
+from helion._compiler.cute.cute_mma_dag import AXIS_LOOP
+from helion._compiler.cute.cute_mma_dag import Axis
+from helion._compiler.cute.cute_mma_dag import _fold_tile_loop_bounds
+from helion._compiler.cute.cute_mma_dag import _NotMine
 from helion._compiler.cute.gdn_recurrence_geometry import GDN_ADMITTED_BLOCK_V
 from helion._compiler.cute.gdn_recurrence_geometry import GDN_MMA_M
 from helion._compiler.cute.gdn_recurrence_geometry import gdn_acc_load_cols
@@ -54,48 +60,31 @@ from helion._compiler.cute.gdn_recurrence_geometry import gdn_token_group_choice
 from helion._compiler.cute.gdn_recurrence_geometry import gdn_token_splits
 from helion._compiler.cute.gdn_recurrence_geometry import gdn_tokens_per_split
 from helion._compiler.cute.gdn_recurrence_geometry import gdn_update_tile_bytes
-from helion._testing import DEVICE
-from helion._testing import EXAMPLES_DIR
 from helion._testing import code_and_output
-from helion._testing import import_path
+from helion._testing.cute_recurrence_host import GDN_CAPABILITY as _CAPABILITY
+from helion._testing.cute_recurrence_host import GDN_PLAN_KIND as _PLAN_KIND
+from helion._testing.cute_recurrence_host import gdn_bind as _bind
+from helion._testing.cute_recurrence_host import gdn_code as _code
+from helion._testing.cute_recurrence_host import gdn_config as _config
+from helion._testing.cute_recurrence_host import gdn_example_module as _example_module
+from helion._testing.cute_recurrence_host import gdn_fake_inputs as _fake_inputs
+from helion._testing.cute_recurrence_host import (
+    gdn_sm100_environment as _sm100_environment,
+)
 from helion._testing.cute_recurrence_host import gdn_test_wrapper as _gdn_test_wrapper
 from helion._testing.cute_recurrence_host import gdn_wrapper_plan as _wrapper_plan
+from helion._testing.cute_sass import skip_unless_nvdisasm_runs
 from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from collections.abc import Iterator
     from contextlib import AbstractContextManager
 
-_CAPABILITY = (10, 0)
 # The launcher argument checks require CUDA tensors; fake tensors on this
 # device exercise them without a GPU.
 _FAKE_CUDA = torch.device("cuda")
-_PLAN_KIND = "'kind': 'gdn_recurrence_sm100'"
 _SIMT_FALLBACK = "_cute_grouped_reduce_shared_two_stage"
-
-
-def _example_module() -> object:
-    return import_path(EXAMPLES_DIR / "gdn_fwd_h.py")
-
-
-def _fake_inputs(
-    *,
-    batch: int = 2,
-    heads: int = 8,
-    seqlen: int = 1024,
-    dhead: int = 64,
-    dstate: int = 128,
-    dtype: torch.dtype = torch.bfloat16,
-    gate_dtype: torch.dtype = torch.float32,
-) -> tuple[torch.Tensor, ...]:
-    with FakeTensorMode():
-        k = torch.empty(batch, seqlen, heads, dhead, dtype=dtype, device=DEVICE)
-        w = torch.empty(batch, seqlen, heads, dhead, dtype=dtype, device=DEVICE)
-        u = torch.empty(batch, seqlen, heads, dstate, dtype=dtype, device=DEVICE)
-        g = torch.empty(batch, seqlen, heads, dtype=gate_dtype, device=DEVICE)
-    return k, w, u, g
 
 
 @helion.kernel()
@@ -291,94 +280,6 @@ def test_gdn_runtime_float_capture(live: bool, root_live: bool) -> None:
             assert observed[-1] == ([value] if live or root_live else [])
         assert len(observed) == 3
         assert bound.to_code(config) == source
-
-
-@contextlib.contextmanager
-def _sm100_environment(
-    capability: tuple[int, int] = _CAPABILITY, num_sm: int = 148
-) -> Iterator[None]:
-    with (
-        patch(
-            "helion.runtime.kernel.target_device_capability",
-            return_value=capability,
-        ),
-        patch(
-            "helion._compiler.compile_environment.target_device_capability",
-            return_value=capability,
-        ),
-        patch("helion.language.loops.use_tileir_tunables", return_value=False),
-        patch(
-            "helion.language.loops._supports_warp_specialize",
-            return_value=capability >= (10, 0),
-        ),
-        patch(
-            "helion._compat._supports_tensor_descriptor",
-            return_value=capability >= (9, 0),
-        ),
-        patch("helion._compat._min_dot_size", return_value=(16, 16, 16)),
-        patch("helion._compat._is_hip", return_value=False),
-        patch("helion.runtime.get_num_sm", return_value=num_sm),
-    ):
-        yield
-
-
-def _bind(
-    *,
-    chunk: int = 128,
-    shape: dict[str, int] | None = None,
-    capability: tuple[int, int] = _CAPABILITY,
-    mutate: Callable[[object], None] | None = None,
-    kernel: object | None = None,
-    inputs: tuple[torch.Tensor, ...] | None = None,
-) -> object:
-    if kernel is None:
-        kernel = cast("object", _example_module()).helion_gdn_fwd_h  # type: ignore[attr-defined]
-    if inputs is None:
-        inputs = _fake_inputs(**cast("dict[str, Any]", shape or {}))
-    bound = kernel._bind_isolated((*inputs, chunk))  # type: ignore[attr-defined]
-    if mutate is not None:
-        mutate(bound.host_function.device_ir)
-    bound.config_spec.target_device_capability = capability
-    return bound
-
-
-def _config(bound: object, block_v: int, **overrides: object) -> helion.Config:
-    config = bound.config_spec.default_config()  # type: ignore[attr-defined]
-    config.config["block_sizes"] = [block_v]
-    # These renders are the schedule's and the ordinary lowering's unless a
-    # test selects the register-MMA dataflow owner itself: on an SM100 the
-    # dag heuristic promotes its seed to the default where the schedule
-    # declines, and that seed's knobs are sized for its own tile, not for
-    # the ``block_v`` pinned here.
-    if "cute_mma_dag" in config.config and "cute_mma_dag" not in overrides:
-        config.config["cute_mma_dag"] = "off"
-    config.config.update(overrides)
-    return config
-
-
-def _code(
-    *,
-    chunk: int = 128,
-    block_v: int = 128,
-    shape: dict[str, int] | None = None,
-    capability: tuple[int, int] = _CAPABILITY,
-    mutate: Callable[[object], None] | None = None,
-    overrides: dict[str, object] | None = None,
-    kernel: object | None = None,
-    inputs: tuple[torch.Tensor, ...] | None = None,
-) -> str:
-    with _sm100_environment(capability):
-        bound = _bind(
-            chunk=chunk,
-            shape=shape,
-            capability=capability,
-            mutate=mutate,
-            kernel=kernel,
-            inputs=inputs,
-        )
-        return bound.to_code(  # type: ignore[attr-defined]
-            _config(bound, block_v, **(overrides or {}))
-        )
 
 
 def _captured_plan(
@@ -2230,6 +2131,7 @@ def test_gdn_recurrence_wide_token_slices_do_not_spill_cuda(
     spills (``LDL``/``STL``) in the SASS."""
 
     _require_sm100_runtime()
+    skip_unless_nvdisasm_runs()
     result = subprocess.run(
         [
             sys.executable,
@@ -2471,6 +2373,30 @@ def test_mma_dag_declines_a_ragged_chunk_loop() -> None:
         bound = cast("Any", _bind(chunk=64, shape={**_SMALL_SHAPE, "seqlen": 200}))
         assert bound.config_spec.cute_mma_dag is None
         assert bound.config_spec.cute_gdn_recurrence_stages is not None
+
+
+@pytest.mark.cpu_only
+def test_mma_dag_tile_bound_fold_counts_a_ragged_last_trip() -> None:
+    """``min(tile.begin + 64, 200)`` over a 64-wide loop on 200 positions:
+    the last trip (index 3, begin 192) takes the extent, so no branch wins
+    and the fold declines; at 256 the first branch wins every trip."""
+    index = sympy.Symbol("tile_id", integer=True, nonnegative=True)
+    expr = sympy.Min(64 * index + 64, sympy.Symbol("n"))
+
+    def fold(extent: int) -> sympy.Expr:
+        axis = Axis(index=0, block_id=0, kind=AXIS_LOOP, extent=extent, loop=0, size=64)
+        matcher = cast(
+            "Any", types.SimpleNamespace(loop_symbols={0: index}, axis_list=[axis])
+        )
+        return _fold_tile_loop_bounds(
+            cast("sympy.Expr", expr.xreplace({sympy.Symbol("n"): extent})),
+            matcher,
+            [0],
+        )
+
+    assert fold(256) == 64 * index + 64
+    with pytest.raises(_NotMine):
+        fold(200)
 
 
 def test_mma_dag_declines_a_non_affine_min_over_the_chunk_index() -> None:

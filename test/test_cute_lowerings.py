@@ -123,6 +123,7 @@ from helion._compiler.cute.reduction_emitter import CutePersistentReductionEmitt
 from helion._compiler.cute.reduction_emitter import CutePersistentReductionStrategy
 from helion._compiler.cute.repeated_block_ids import _is_matmul_operand_load
 from helion._compiler.cute.state import CuteCodegenState
+from helion._compiler.cute.state import CuteEnvState
 from helion._compiler.cute.strategies import ROLE_LOCAL_MONOLITHIC_DEFAULT_WARP_SPEC
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from helion._compiler.cute.strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -214,6 +215,9 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_TWO_CTA_EDGE_K_TAIL_SCHEDULER_L2_SWIZZLE_SIZE,
 )
+from helion._compiler.cute.tcgen05_constants import (
+    TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES,
+)
 from helion._compiler.cute.view_subtile import _feeds_split
 from helion._compiler.cute.view_subtile import _propagated_coord_meta
 from helion._compiler.cute.view_subtile import _split_minor_coord_meta
@@ -244,6 +248,11 @@ from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipUnlessTcgen05RuntimeNPtx
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import make_bias_residual_gelu_kernel
+from helion._testing.cute_dense_tcgen05 import (
+    make_tcgen05_persistent_config as _make_tcgen05_persistent_config,
+)
 from helion._testing.cute_repeated_axes import full_slice_tiled_dot
 from helion._testing.shared_block_kernels import root_beside_a_device_loop
 from helion._testing.shared_block_kernels import shared_block_softmax
@@ -265,25 +274,6 @@ CPU_DEVICE = "cpu"
 # ``TCGEN05_DIRECT_ENTRY_STAGE_TUPLES_BY_BK``.
 TCGEN05_TARGET1_TVM_FFI_AB_STAGES = 6
 TCGEN05_TARGET1_TVM_FFI_C_STAGES = 4
-
-
-def _make_tcgen05_persistent_config(**overrides: object) -> helion.Config:
-    """Build a ``helion.Config`` for the tcgen05 + TMA pipeline path."""
-    defaults: dict[str, object] = {
-        "block_sizes": [128, 256, 16],
-        "l2_groupings": [1],
-        "loop_orders": [[0, 1]],
-        "num_stages": 2,
-        "num_warps": 8,
-        "pid_type": "flat",
-        "tcgen05_cluster_m": 1,
-        "tcgen05_ab_stages": 2,
-        "tcgen05_acc_stages": 2,
-        "tcgen05_c_stages": 2,
-        "tcgen05_num_epi_warps": 4,
-    }
-    defaults.update(overrides)
-    return helion.Config(**defaults)  # type: ignore[arg-type]
 
 
 def _make_tcgen05_cluster_m2_cta_group_one_bridge_config(
@@ -855,12 +845,18 @@ class _FakeDeviceFunction:
 
 
 class _FakeGenerateAST:
+    # These lowerings use the production raw-register lookup on their test
+    # compiler even when all input values keep their original types.
+    type_witness = GenerateAST.type_witness
+    record_type_witness = GenerateAST.record_type_witness
+
     def __init__(
         self,
         active_block_ids: set[int],
         current_grid_state: object | None = None,
     ) -> None:
         self.device_function = _FakeDeviceFunction()
+        self._type_witnesses: dict[str | ast.AST, ast.AST] = {}
         self.active_device_loops = {
             block_id: [
                 SimpleNamespace(
@@ -985,6 +981,7 @@ def _fake_env(
     )
     return SimpleNamespace(
         backend=backend,
+        backend_state=CuteEnvState(),
         block_sizes=block_sizes,
         canonical_block_id=lambda block_id: block_id,
         get_block_id=lambda size: block_ids_by_size.get(int(size)),
@@ -1655,9 +1652,9 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertLess(r2s_source_store_pos, first_barrier_pos, code)
         self.assertLess(first_barrier_pos, c_buffer_pos, code)
         self.assertLess(c_buffer_pos, r2s_pos, code)
-        self.assertLess(r2s_pos, shared_fence_pos, code)
-        self.assertLess(shared_fence_pos, second_barrier_pos, code)
-        self.assertLess(second_barrier_pos, tma_pos, code)
+        self.assertLess(r2s_pos, second_barrier_pos, code)
+        self.assertLess(second_barrier_pos, shared_fence_pos, code)
+        self.assertLess(shared_fence_pos, tma_pos, code)
         self.assertLess(tma_pos, commit_pos, code)
         self.assertLess(commit_pos, acc_advance_pos, code)
         self.assertLess(acc_advance_pos, tail_pos, code)
@@ -1850,7 +1847,7 @@ class TestCuteLowerings(unittest.TestCase):
             patch(
                 "helion._compiler.host_function.HostFunction.current",
                 return_value=SimpleNamespace(
-                    device_ir=SimpleNamespace(grid_block_ids=[[0, 1]])
+                    device_ir=SimpleNamespace(root_ids=[0], grid_block_ids=[[0, 1]])
                 ),
             ),
             patch(
@@ -1861,6 +1858,7 @@ class TestCuteLowerings(unittest.TestCase):
                     requires_scalar_fallback=False,
                     operands=SimpleNamespace(
                         output_block_ids=(0, 1),
+                        grid_block_ids=(0, 1),
                         k_block_id=2,
                     ),
                 ),
@@ -1896,7 +1894,7 @@ class TestCuteLowerings(unittest.TestCase):
             patch(
                 "helion._compiler.host_function.HostFunction.current",
                 return_value=SimpleNamespace(
-                    device_ir=SimpleNamespace(grid_block_ids=[[0, 1]])
+                    device_ir=SimpleNamespace(root_ids=[0], grid_block_ids=[[0, 1]])
                 ),
             ),
             patch(
@@ -4919,25 +4917,19 @@ class TestCuteLowerings(unittest.TestCase):
             bound.env.config_spec.normalize(dual_config)
 
     def test_tcgen05_clc_persistent_codegen(self) -> None:
-        """G2-H CLC scheduler-warp body codegen pin (cute_plan.md).
+        """Direct Tile-0 hardware multicast CLC scheduler-warp codegen pin.
 
         Under ``Tcgen05PersistenceModel.CLC_PERSISTENT +
-        ROLE_LOCAL_WITH_SCHEDULER``, the scheduler-warp role must
-        emit ``nvvm.clusterlaunchcontrol_try_cancel`` (via the
-        ``_cute_issue_clc_query_nomulticast`` wrapper from
-        ``helion._compiler.cute.clc_helpers``) exactly once on the
-        scheduler-warp path. ``StaticPersistentTileScheduler.create``
-        is *also* present in the CLC scheduler-warp body — we reuse
-        its ``_get_current_work_for_linear_idx`` decoder for both
-        the initial ``block_idx`` and each subsequent CLC ``bidz``
-        response so tile-coord arithmetic stays identical to the
-        static path. The CLC SMEM response buffer + mbarrier are
-        allocated alongside the existing ``sched_pipeline`` mbars.
-
-        cluster_m=2 keeps the leader-CTA-only gating (Quack pattern)
-        plus the cluster-broadcast publish via
-        ``_cute_store_shared_remote_x4`` so non-leader CTAs receive
-        the work-tile via cross-CTA SMEM stores.
+        ROLE_LOCAL_WITH_SCHEDULER`` on unpadded ``CtaGroup.TWO`` pairs, the
+        leader CTA's scheduler warp issues hardware multicast
+        ``cute.arch.issue_clc_query(..., multicast=True)`` once per iteration
+        on a 2-stage ``PipelineClcFetchAsync`` pipeline backed by 16-byte-
+        aligned ``Uint128`` response slots (no ``_cute_store_shared_remote_x4``
+        mailbox broadcast and no ``_cute_issue_clc_query_nomulticast``).
+        Consumer roles start Tile 0 directly via
+        ``StaticPersistentTileScheduler.create``, decode Tile 1+ from their
+        local multicast response slots, and release via ``elect_one()``
+        (12 consumer arrivals across the 2-CTA pair).
         """
 
         @helion.kernel(backend="cute")
@@ -5010,100 +5002,44 @@ class TestCuteLowerings(unittest.TestCase):
         )
         self.assertLess(
             code.index("tcgen05_clc_throttle_barrier.arrive_and_wait()"),
-            code.index("_cute_issue_clc_query_nomulticast(tcgen05_clc_mbar_smem_ptr"),
+            code.index("cute.arch.issue_clc_query("),
         )
         self.assertNotIn("tcgen05_clc_throttle_barrier", eager_code)
-        self.assertEqual(eager_code.count("_cute_issue_clc_query_nomulticast"), 2)
+        self.assertEqual(eager_code.count("cute.arch.issue_clc_query("), 1)
 
-        # CLC issuance helper: appears exactly twice in the generated
-        # module (one import line at the top + one call inside the
-        # scheduler-warp body). A second call site would suggest the
-        # scheduler warp issued CLC twice per iteration, which would
-        # double-cancel pending clusters and corrupt scheduling.
-        self.assertEqual(
-            code.count("_cute_issue_clc_query_nomulticast"),
-            2,
-            msg=(
-                "expected 1 import + 1 kernel-body call of "
-                "_cute_issue_clc_query_nomulticast; "
-                f"actual occurrences = {code.count('_cute_issue_clc_query_nomulticast')}"
-            ),
-        )
-        # ``StaticPersistentTileScheduler.create`` IS present in the
-        # CLC scheduler-warp body: we reuse the static scheduler's
-        # ``_get_current_work_for_linear_idx`` to decode both the
-        # initial ``block_idx`` and each subsequent CLC ``bidz``
-        # response back to per-CTA tile coordinates. The decode
-        # arithmetic stays identical to the static path so the
-        # consumer's ``virtual_pid = work_tile_smem[0] // cluster_m``
-        # collapse formula doesn't need to fork. The CLC-specific
-        # markers below (``_cute_issue_clc_query_nomulticast``,
-        # ``cute.arch.clc_response``, ``cute.arch.mbarrier_init``)
-        # pin the actual CLC emission so a regression to a pure
-        # static path would still fail the test loudly.
+        # Direct Tile-0 hardware multicast CLC on CtaGroup.TWO: issues
+        # `cute.arch.issue_clc_query(..., multicast=True)` once on CTA 0's
+        # scheduler warp over a `PipelineClcFetchAsync` pipeline (2 stages,
+        # Uint128 16-byte-aligned response slots, `elect_one()` consumer
+        # releases -> 12 arrivals across the 2-CTA pair) with no
+        # `_cute_store_shared_remote_x4` mailbox broadcast.
+        self.assertEqual(code.count("cute.arch.issue_clc_query("), 1)
+        self.assertIn("multicast=True)", code)
+        self.assertNotIn("_cute_issue_clc_query_nomulticast", code)
+        self.assertNotIn("_cute_store_shared_remote_x4", code)
         self.assertIn("StaticPersistentTileScheduler.create", code)
-        # CLC SMEM allocations (response buffer + mbarrier).
         self.assertIn("tcgen05_clc_response_smem_ptr", code)
-        self.assertIn("tcgen05_clc_mbar_smem_ptr", code)
-        # cute.arch.clc_response decoder reads the response buffer.
+        self.assertIn("cutlass.Uint128, cutlass.Int32(2), alignment=16", code)
         self.assertIn("cute.arch.clc_response", code)
-        # mbarrier_init for the CLC mbar (arrival count 1, only
-        # the CLC issuer arrives).
-        self.assertIn("cute.arch.mbarrier_init(tcgen05_clc_mbar_smem_ptr, 1)", code)
-        # cluster_m=2: leader-CTA-only gate on the scheduler body
-        # plus the cluster-broadcast publish via _cute_store_shared_remote_x4.
         self.assertIn("cute.arch.block_idx_in_cluster()) == cutlass.Int32(0)", code)
-        self.assertIn("_cute_store_shared_remote_x4", code)
-        # The broadcast branch already restricts peer_rank < cluster_m, so the
-        # CLC hot path should not spend predicate/math work recomputing
-        # peer_m with a modulo or materializing unused cta-in-cluster locals.
-        self.assertIn(
-            "tcgen05_clc_sched_peer_m = tcgen05_clc_sched_peer_rank",
-            code,
-        )
-        self.assertNotIn("tcgen05_clc_sched_peer_rank %", code)
-        self.assertNotIn("tcgen05_clc_cta_in_cluster_m", code)
-        self.assertNotIn("tcgen05_clc_cta_in_cluster_n", code)
         sched_tail = (
             "tcgen05_sched_pipeline.producer_tail("
             "tcgen05_sched_pipeline_producer_state)"
         )
         self.assertEqual(code.count(sched_tail), 1, code)
         self.assertLess(
-            code.rindex("_cute_store_shared_remote_x4"), code.index(sched_tail)
+            code.index("cute.arch.issue_clc_query("), code.index(sched_tail)
         )
-        self.assertIn(
-            "tcgen05_clc_sched_barrier_ptr = "
-            "tcgen05_sched_pipeline.producer_get_barrier("
-            "tcgen05_sched_pipeline_consumer_state)",
-            code,
-        )
-        self.assertNotIn(
-            "tcgen05_clc_sched_barrier_ptr = "
-            "tcgen05_sched_pipeline.producer_get_barrier("
-            "tcgen05_sched_pipeline_producer_state)",
-            code,
-        )
-        # CLC sched_pipeline uses cluster-routed empty mbar
-        # (consumer_mask=Int32(0)) for cluster_m>1, mirroring Quack's
-        # make_sched_pipeline pattern. Anchor on the
-        # ``PipelineAsync.create(...)`` call structure: we look for
-        # the open-paren after ``tcgen05_sched_pipeline = ...`` and
-        # match balanced parens to capture the full call. A naive
-        # ``find("\n\n")`` reliance silently degrades to
-        # ``code[idx:-1]`` if the formatter reflows the call; this
-        # explicit balanced-paren scan is robust to that.
         sched_create_match = re.search(
             r"tcgen05_sched_pipeline = "
-            r"cutlass\.pipeline\.PipelineAsync\.create\(",
+            r"cutlass\.pipeline\.PipelineClcFetchAsync\.create\(",
             code,
         )
         self.assertIsNotNone(
             sched_create_match,
-            msg="CLC kernel did not emit a sched_pipeline.create call",
+            msg="CLC kernel did not emit a PipelineClcFetchAsync.create call",
         )
-        # Walk forward from the open paren matching nested parens
-        # so the captured slice ends at the call's closing paren.
+        assert sched_create_match is not None
         open_idx = sched_create_match.end() - 1
         depth = 0
         close_idx = None
@@ -5119,11 +5055,22 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIsNotNone(
             close_idx, msg="unbalanced parens in sched_pipeline.create call"
         )
+        assert close_idx is not None
         sched_create_call = code[sched_create_match.start() : close_idx + 1]
-        self.assertIn("consumer_mask=cutlass.Int32(0)", sched_create_call)
+        self.assertIn("num_stages=2", sched_create_call)
+        self.assertIn("tx_count=16", sched_create_call)
+        self.assertIn("cta_layout_vmnk=tcgen05_cluster_layout_vmnk", sched_create_call)
+        self.assertIn("defer_sync=True", sched_create_call)
+        self.assertIn(
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(12))",
+            code,
+        )
 
     def test_tcgen05_clc_persistent_sched_stage_count_two_codegen(self) -> None:
-        """Diagnostic CLC sched stage=2 uses a staged work-tile mailbox."""
+        """Diagnostic CLC sched stage=2 uses PipelineClcFetchAsync under
+        default normal wait mode and the staged work-tile mailbox under
+        warp_leader wait mode."""
 
         @helion.kernel(backend="cute")
         def cute_matmul_clc_sched2(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -5141,7 +5088,7 @@ class TestCuteLowerings(unittest.TestCase):
             torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([4096, 4096], device=DEVICE, dtype=torch.bfloat16),
         )
-        config = helion.Config(
+        base_kw = dict(
             block_sizes=[256, 256, 128],
             l2_groupings=[1],
             num_warps=4,
@@ -5165,8 +5112,17 @@ class TestCuteLowerings(unittest.TestCase):
         with patch_cute_mma_support():
             bound = cute_matmul_clc_sched2.bind(args)
             bound.env.config_spec.tcgen05.search_enabled = True
-            code = bound.to_code(config)
+            mcast_code = bound.to_code(helion.Config(**base_kw))
+            code = bound.to_code(
+                helion.Config(**base_kw, tcgen05_sched_consumer_wait_mode="warp_leader")
+            )
 
+        self.assertIn(
+            "tcgen05_sched_pipeline = cutlass.pipeline.PipelineClcFetchAsync.create("
+            "num_stages=2,",
+            mcast_code,
+        )
+        self.assertIn("cutlass.Uint128, cutlass.Int32(2), alignment=16", mcast_code)
         self.assertIn(
             "tcgen05_work_tile_smem_ptr = cute.arch.alloc_smem("
             "cutlass.Int32, cutlass.Int32(8), alignment=16)",
@@ -5201,9 +5157,16 @@ class TestCuteLowerings(unittest.TestCase):
             "tcgen05_sched_pipeline_producer_state.index].iterator",
             code,
         )
+        # Under warp_leader wait mode, lane 0 reads its stage of the mailbox
+        # via volatile shared loads and broadcasts via shuffle_sync.
         self.assertIn(
-            "tcgen05_work_tile_smem[cutlass.Int32(3), "
-            "tcgen05_sched_pipeline_consumer_state.index] != cutlass.Int32(0)",
+            "tcgen05_work_tile_smem[None, "
+            "tcgen05_sched_pipeline_consumer_state.index].iterator",
+            code,
+        )
+        self.assertIn(
+            "tcgen05_role_local_0_valid = tcgen05_role_local_0_mailbox_valid "
+            "!= cutlass.Int32(0)",
             code,
         )
 
@@ -5919,9 +5882,9 @@ class TestCuteLowerings(unittest.TestCase):
         tail_region_pos = role_src.find("if True:", r2s_source_store_pos)
         first_barrier_pos = role_src.find(first_barrier, tail_region_pos)
         r2s_copy_pos = role_src.find(r2s_copy, first_barrier_pos)
-        shared_fence_pos = role_src.find(shared_fence, r2s_copy_pos)
-        second_barrier_pos = role_src.find(first_barrier, shared_fence_pos)
-        tma_store_copy_pos = role_src.find(tma_store_copy, second_barrier_pos)
+        second_barrier_pos = role_src.find(first_barrier, r2s_copy_pos)
+        shared_fence_pos = role_src.find(shared_fence, second_barrier_pos)
+        tma_store_copy_pos = role_src.find(tma_store_copy, shared_fence_pos)
         c_commit_pos = role_src.find(c_commit, tma_store_copy_pos)
 
         for needle, pos in (
@@ -5956,9 +5919,9 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertLess(r2s_source_store_pos, tail_region_pos, role_src)
         self.assertLess(tail_region_pos, first_barrier_pos, role_src)
         self.assertLess(first_barrier_pos, r2s_copy_pos, role_src)
-        self.assertLess(r2s_copy_pos, shared_fence_pos, role_src)
-        self.assertLess(shared_fence_pos, second_barrier_pos, role_src)
-        self.assertLess(second_barrier_pos, tma_store_copy_pos, role_src)
+        self.assertLess(r2s_copy_pos, second_barrier_pos, role_src)
+        self.assertLess(second_barrier_pos, shared_fence_pos, role_src)
+        self.assertLess(shared_fence_pos, tma_store_copy_pos, role_src)
         self.assertLess(tma_store_copy_pos, c_commit_pos, role_src)
         self.assertEqual(role_src.count("if True:"), 4, role_src)
         self.assertNotIn("_tcgen05_split_subtile", role_src)
@@ -7987,25 +7950,14 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertGreater(first_step, first_load)
         self.assertGreater(first_vec, first_step)
 
-    def test_tcgen05_fused_chain_rejects_alpha_kwarg(self) -> None:
-        """G3.1.1 must reject ``aten.add.Tensor(carrier, scalar, alpha=k)``
-        and similar kwarg-bearing scalar binary ops, falling back to
-        the G3.1.0 ``BackendUnsupported`` raise.
-
-        Silently rendering ``carrier + scalar`` when the FX node is
-        ``add(carrier, scalar, alpha=2.0)`` would emit incorrect
-        arithmetic — ``alpha`` scales the second argument, so the
-        correct rendering is ``carrier + 2.0 * scalar``. The
-        conservative response is to bail; an explicit residual-add
-        with alpha is rare enough that requiring the user to express
-        it as ``carrier + alpha_times_scalar`` (a constant fold the
-        user is expected to do at lambda-build time) is acceptable.
+    def test_tcgen05_fused_chain_fuses_alpha_kwarg(self) -> None:
+        """``aten.add.Tensor(carrier, scalar, alpha=k)`` fuses via Inductor's
+        general :class:`PointwiseLowering` and applies the ``alpha`` scaling.
 
         Also assert the FX node the analyzer actually sees has
-        ``kwargs == {'alpha': 2.0}`` so this test exercises the
-        kwarg-reject branch (and not a constant-folded version
-        upstream decomp might produce, which would silently leave the
-        analyzer believing the test passed for the wrong reason).
+        ``kwargs == {'alpha': 2.0}`` so this test exercises the general
+        kwarg-bearing ``PointwiseLowering`` path rather than an upstream
+        constant-folded form.
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -8057,27 +8009,26 @@ class TestCuteLowerings(unittest.TestCase):
         x = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         y = torch.randn(128, 128, dtype=torch.bfloat16, device=DEVICE)
         with (
-            self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
             patch.object(cute_epilogue, "analyze_tcgen05_unary_epilogue_chain", spy),
             patch.object(memory_ops, "analyze_tcgen05_unary_epilogue_chain", spy),
         ):
-            cute_matmul_add_alpha.bind((x, y)).set_config(
+            bound = cute_matmul_add_alpha.bind((x, y))
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
                 )
             )
-            cute_matmul_add_alpha(x, y)
-        self.assertIn("tcgen05 MMA path", str(cm.exception))
-        # The analyzer must have seen at least one `aten.add.Tensor`
-        # node carrying the `alpha` kwarg — otherwise the test is
-        # passing because of some other unrelated rejection (e.g.,
-        # the residual was constant-folded), not because the
-        # kwarg-reject path fired.
+            out = cute_matmul_add_alpha(x, y)
+        # The analyzer must have seen `aten.add.Tensor` carrying `alpha=2.0`,
+        # and general PointwiseLowering fusion must apply the alpha scaling
+        # (`acc + 2.0`, not `acc + 1.0`).
         self.assertTrue(seen_fx_kwargs, "analyzer never saw aten.add.Tensor")
         self.assertIn("alpha", seen_fx_kwargs[0])
         self.assertEqual(seen_fx_kwargs[0]["alpha"], 2.0)
+        expected = torch.add(x.float() @ y.float(), 1.0, alpha=2.0).to(x.dtype)
+        torch.testing.assert_close(out, expected, atol=5e-2, rtol=2e-2)
 
     def test_tcgen05_fused_chain_preserves_intermediate_cast_dtype_mismatch(
         self,
@@ -8422,8 +8373,8 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertNotIn("fastmath", call)
 
     def test_tcgen05_fused_gelu_fast_math_uses_approximate_erf(self) -> None:
-        """``fast_math`` routes the fused GELU through the DSL's approximate erf,
-        as the pointwise lowering of ``erf`` does under the same setting."""
+        """``fast_math`` routes fused GELU through ``gelu_erf_exact_f32x2`` with
+        ``fastmath=True`` (packed single-MUFU ``tanh.approx.f32`` minimax)."""
         code = self._gelu_erf_epilogue_code(fast_math=True)
         (call,) = [
             line for line in code.splitlines() if "_cute_gelu_erf_exact_f32x2(" in line
@@ -8490,7 +8441,7 @@ class TestCuteLowerings(unittest.TestCase):
             return bound.to_code(cfg)
 
     def test_tcgen05_fused_gelu_fast_math_runtime_correctness(self) -> None:
-        """The approximate-erf GELU epilogue stays within half-precision tolerance."""
+        """The fast-math minimax GELU epilogue stays within half-precision tolerance."""
         from helion._compiler.cute.mma_support import get_cute_mma_support
 
         if not get_cute_mma_support().tcgen05_f16bf16:
@@ -8521,6 +8472,108 @@ class TestCuteLowerings(unittest.TestCase):
         out = bound(x, y)
         expected = torch.nn.functional.gelu((x @ y).float()).to(x.dtype)
         torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
+
+    def test_tcgen05_single_group_one_c_stage_fp32_out_gpu(self) -> None:
+        """Single-group tcgen05_c_stages=1 normal-TMA store runs accurately on SM10x."""
+        from helion._compiler.cute.mma_support import get_cute_mma_support
+
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        @helion.kernel(
+            backend="cute",
+            static_shapes=True,
+            config=helion.Config(
+                block_sizes=[256, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=1,
+                tcgen05_ab_stages=4,
+                tcgen05_acc_stages=2,
+                tcgen05_c_stages=1,
+                tcgen05_epi_warp_groups=1,
+                tcgen05_persistence_model="static_persistent",
+            ),
+        )
+        def bf16_mm_fp32_c1(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            _, n = b.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                out[tile_m, tile_n] = acc
+            return out
+
+        torch.manual_seed(0)
+        a = torch.randn((512, 256), dtype=torch.bfloat16, device=DEVICE) * 0.1
+        b = torch.randn((256, 256), dtype=torch.bfloat16, device=DEVICE) * 0.1
+        out = bf16_mm_fp32_c1(a, b)
+        expected = a.float() @ b.float()
+        torch.testing.assert_close(out, expected, atol=5e-2, rtol=1e-2)
+
+    def test_gelu_erf_fast_math_minimax_accuracy_and_edges(self) -> None:
+        """Fast-math GELU (erf form) uses the clamped 3-term tanh.approx
+        minimax polynomial: <= 5e-5 max FP32 error on finite inputs and exact
+        edge/sign preservation at -0.0, +-inf, NaN, and large |x|."""
+        from helion._compiler.cute.mma_support import get_cute_mma_support
+
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        @helion.kernel(backend="cute", fast_math=True, autotune_effort="none")
+        def cute_gelu_fast_fp32(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                out[tile_m, tile_n] = torch.nn.functional.gelu(x[tile_m, tile_n])
+            return out
+
+        grid = torch.linspace(-12.0, 12.0, 4096, dtype=torch.float32, device=DEVICE)
+        edges = torch.tensor(
+            [
+                float("-inf"),
+                -1e20,
+                -100.0,
+                -20.0,
+                -0.0,
+                0.0,
+                20.0,
+                100.0,
+                1e20,
+                float("inf"),
+                float("nan"),
+            ],
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        pad = torch.zeros(64 - len(edges), dtype=torch.float32, device=DEVICE)
+        inp = torch.cat([grid, edges, pad]).view(-1, 64)
+        bound = cute_gelu_fast_fp32.bind((inp,))
+        cfg = helion.Config(block_sizes=[16, 16])
+        bound.set_config(cfg)
+        out = bound(inp).view(-1)
+
+        ref_grid = torch.nn.functional.gelu(grid.double()).float()
+        max_err = (out[:4096] - ref_grid).abs().max().item()
+        self.assertLessEqual(max_err, 5e-5)
+
+        edge_out = out[4096 : 4096 + len(edges)].tolist()
+        # 0.5 * (-inf) * (1 + (-1)) = -inf * 0 = NaN, matching the formula used
+        # by exact GELU and tanh-approximate GELU.
+        self.assertTrue(math.isnan(edge_out[0]))
+        self.assertEqual(edge_out[1], 0.0)  # -1e20 -> 0 (no sign flip)
+        self.assertEqual(edge_out[2], 0.0)  # -100 -> 0 (no sign flip)
+        self.assertEqual(edge_out[3], 0.0)  # -20 -> 0
+        self.assertEqual(edge_out[4], 0.0)
+        self.assertEqual(math.copysign(1.0, edge_out[4]), -1.0)  # -0.0 preserved
+        self.assertEqual(edge_out[5], 0.0)
+        self.assertAlmostEqual(edge_out[6], 20.0, delta=1e-4)
+        self.assertAlmostEqual(edge_out[7], 100.0, delta=1e-3)
+        self.assertEqual(edge_out[8], float(edges[8].item()))
+        self.assertTrue(math.isinf(edge_out[9]) and edge_out[9] > 0)
+        self.assertTrue(math.isnan(edge_out[10]))
 
     def test_gelu_exact_cute_pointwise_tensor_ssa_numeric_runtime_correctness(
         self,
@@ -8600,17 +8653,9 @@ class TestCuteLowerings(unittest.TestCase):
         torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
 
     def test_tcgen05_fused_gelu_tanh_approx_codegen_marker(self) -> None:
-        """The spliced ``F.gelu(approximate="tanh")`` chain step renders
-        the polynomial inline with the canonical tanh-approx constants
-        without adding a redundant carrier alias.
-
-        Pins that the renderer reuses the already-bound chain carrier
-        rather than creating a no-op ``tcgen05_chain_step_in`` vector
-        alias before the GELU polynomial. Also pins that the constants
-        are baked in as Python literals (``0.7978845608028654 =
-        sqrt(2/pi)`` and the cubic coefficient ``0.044715``) so a future
-        refactor that re-derives them from a different source cannot
-        silently drift the rounded values.
+        """The spliced ``F.gelu(approximate="tanh")`` chain step routes through
+        the packed f32x2 helper ``_cute_gelu_tanh_exact_f32x2`` without adding
+        a redundant carrier alias.
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -8646,14 +8691,16 @@ class TestCuteLowerings(unittest.TestCase):
             bound.set_config(cfg)
             code = bound.to_code(cfg)
         # The chain analyzer must accept the decomp-mapped
-        # ``_gelu_tanh_approx`` op and the splice site must emit the
-        # polynomial without a redundant carrier alias. The
-        # constants must appear verbatim in the rendered source.
-        self.assertIn("cute.math.tanh", code)
+        # ``_gelu_tanh_approx`` op and route it through the packed f32x2
+        # helper without adding a redundant carrier alias.
+        self.assertIn(
+            "from helion._compiler.cute.epilogue_helpers import "
+            "gelu_tanh_exact_f32x2 as _cute_gelu_tanh_exact_f32x2",
+            code,
+        )
+        self.assertIn("_cute_gelu_tanh_exact_f32x2(", code)
         self.assertIn("tcgen05_acc_loaded", code)
         self.assertIn("tcgen05_chain_step", code)
-        self.assertIn("0.7978845608028654", code)
-        self.assertIn("0.044715", code)
         self.assertNotIn("tcgen05_chain_step_in", code)
 
     def test_tcgen05_fused_gelu_tanh_approx_eager_polynomial(
@@ -8705,7 +8752,7 @@ class TestCuteLowerings(unittest.TestCase):
             code = bound.to_triton_code(cfg)
             out = bound(x, y)
         self.assertIn("tcgen05_acc_loaded", code)
-        self.assertIn("cute.math.tanh", code)
+        self.assertIn("_cute_tanh_exact_f32x2(", code)
         acc = x.float() @ y.float()
         expected = (
             0.5
@@ -9077,8 +9124,9 @@ class TestCuteLowerings(unittest.TestCase):
 
         ``acc = x @ I`` is exactly ``x``, and the fp32 outputs keep every
         rounding visible.  At ``x = -88`` the sigmoid is denormal: the
-        sigmoid contract flushes it (``-0``) where a reciprocal of the exact
-        ``exp`` kept it (about ``-5.3e-37``, which survives a bf16 cast).
+        sigmoid form keeps it (about ``-5.3e-37``, which survives a bf16
+        cast), and the ``fast_math`` quotient flushes it (``-0``), as the
+        pointwise ``div.approx.ftz`` does.
         The renderings are compared on CPU in
         ``test_cute_native_sigmoid.py``.
         """
@@ -9290,9 +9338,9 @@ class TestCuteLowerings(unittest.TestCase):
         # be a bare sigmoid step and a free-standing outer mul.
         self.assertRegex(
             code,
-            r"tcgen05_chain_step_\d+ = (tcgen05_acc_loaded_\d+) \* cute\.math\.rcp\("
-            r"1\.0 \+ cute\.math\.exp2\(\1 \* -1\.4426950408889634, fastmath=True\), "
-            r"approx=True, ftz=True\)",
+            r"tcgen05_chain_step_\d+ = (tcgen05_acc_loaded_\d+) \* \(cute\.math\.rcp\("
+            r"cute\.math\.exp2\(\1 \* -1\.4426950408889634, fastmath=True\) \* 0\.25 "
+            r"\+ 0\.25, approx=True, ftz=True\) \* 0\.25\)",
         )
         out = bound(x, y)
         ref = x @ y
@@ -9627,7 +9675,8 @@ class TestCuteLowerings(unittest.TestCase):
             )
 
     def test_tcgen05_sched_stage_count_config_validation(self) -> None:
-        """Two-stage sched mailbox is restricted to clustered CLC scheduling."""
+        """A staged sched mailbox is restricted to role-local CLC scheduling
+        of one CTA or of a 256-row CTA pair."""
 
         config_spec = ConfigSpec(backend=CuteBackend())
         with self.assertRaisesRegex(
@@ -9928,7 +9977,7 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertIn(
                 "tcgen05_acc_pipeline = "
                 "_helion_tc_pro.make_umma_async_pipeline("
-                "num_stages=2, "
+                "num_stages=1, "
                 "producer_group=tcgen05_acc_pipeline_producer_group, "
                 "consumer_group=tcgen05_acc_pipeline_consumer_group, "
                 "barrier_storage=tcgen05_acc_pipeline_barriers, "
@@ -10316,10 +10365,12 @@ class TestCuteLowerings(unittest.TestCase):
 
         torch.manual_seed(0)
         # Use a problem big enough that both M and N divide by
-        # cluster_m * bm = 512 and cluster_n * bn = 512 respectively.
+        # cluster_m * bm = 512 and cluster_n * bn = 512 respectively, with
+        # more CTAs than SMs (8 x 16 pair tiles, 256 CTAs): a grid of one tile
+        # per CTA runs no scheduler loop and launches every cluster instead.
         args = (
-            torch.randn(1024, 128, device=DEVICE, dtype=torch.bfloat16),
-            torch.randn(128, 1024, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(2048, 128, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(128, 4096, device=DEVICE, dtype=torch.bfloat16),
         )
         with patch_cute_mma_support():
             bound = cute_matmul_cluster_n2.bind(args)
@@ -10388,8 +10439,8 @@ class TestCuteLowerings(unittest.TestCase):
             code,
         )
         self.assertIn(
-            "(2, 2, min(((1024 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1)"
-            " // 2 * (((1024 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1 + 2 - 1) // 2)"
+            "(2, 2, min(((2048 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1)"
+            " // 2 * (((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1 + 2 - 1) // 2)"
             " * 1, _MAX_ACTIVE_CLUSTERS))",
             code,
         )
@@ -10658,12 +10709,14 @@ class TestCuteLowerings(unittest.TestCase):
                 bound.to_code(cfg)
 
     def test_tcgen05_clc_cluster_n2_codegen_broadcast_markers(self) -> None:
-        """CLC 4-CTA broadcast codegen pins.
+        """CLC 4-CTA hardware multicast codegen pins.
 
-        The scheduler-warp publish must fan out to all four peers
-        (``lane < 4``) and derive each peer's (M, N) offsets from the
-        x-fastest cluster rank. The cluster_n=1 emission stays on the
-        two-peer M-only form.
+        Under ``cluster_m=2, cluster_n=2``, direct multicast CLC builds a
+        ``PipelineClcFetchAsync`` over the ``(2, 2, 1)`` cluster layout,
+        broadcasts responses via ``issue_clc_query(..., multicast=True)``
+        (with no ``_cute_store_shared_remote_x4`` mailbox broadcast), and
+        sizes the consumer group for 24 ``elect_one()`` warp releases
+        (6 consumer warps x 4 CTAs).
         """
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
@@ -10706,11 +10759,15 @@ class TestCuteLowerings(unittest.TestCase):
                 tcgen05_warp_spec_scheduler_warps=1,
             )
             code = bound.to_code(cfg)
-        self.assertIn("tcgen05_clc_sched_peer_n", code)
-        peer_rank_var = "tcgen05_clc_sched_peer_rank"
-        self.assertIn(f"{peer_rank_var} < cutlass.Int32(4)", code)
-        self.assertIn("% cutlass.Int32(2)", code)
-        self.assertIn("// cutlass.Int32(2)", code)
+        self.assertIn("cutlass.pipeline.PipelineClcFetchAsync.create(", code)
+        self.assertIn("multicast=True)", code)
+        self.assertIn("cute.make_layout((2, 2, 1))", code)
+        self.assertIn(
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(24))",
+            code,
+        )
+        self.assertNotIn("_cute_store_shared_remote_x4", code)
 
     def test_tcgen05_persistent_cluster_n2_two_cta_runtime_correctness(
         self,
@@ -11254,7 +11311,26 @@ class TestCuteLowerings(unittest.TestCase):
     def test_tcgen05_persistent_cluster_m2_two_cta_k_cap_runtime_correctness(
         self,
     ) -> None:
-        """CtaGroup.TWO codegen runs correctly at the validated K cap."""
+        """CtaGroup.TWO codegen runs correctly over 4 to 256 K tiles
+        (``TCGEN05_TWO_CTA_MAX_K_TILES``, still the cap over operands other
+        than 16-bit ones)."""
+        self._check_two_cta_role_local_k_loops((64, 256, 4096))
+
+    def test_tcgen05_persistent_cluster_m2_two_cta_16bit_k_cap_runtime_correctness(
+        self,
+    ) -> None:
+        """A 16-bit CtaGroup.TWO pair runs correctly past 256 K tiles, up to its
+        own cap (``TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES``): 257 and 4096 K
+        tiles at bk = 16, which used to hit the host guard."""
+        self._check_two_cta_role_local_k_loops(
+            (16 * 257, 16 * TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES)
+        )
+
+    def _check_two_cta_role_local_k_loops(self, k_sizes: tuple[int, ...]) -> None:
+        """Run one 256x256 bf16 output tile on one role-local CtaGroup.TWO
+        cluster over K loops of ``k_sizes`` (bk = 16) and check each against
+        an FP32 product rounded to bf16 (cuBLAS may reduce a deep bf16 K
+        split in bf16)."""
 
         from helion._compiler.cute.mma_support import get_cute_mma_support
 
@@ -11279,7 +11355,7 @@ class TestCuteLowerings(unittest.TestCase):
             Tcgen05PersistentProgramIDs,
         )
 
-        for k_size in (64, 256, 4096):
+        for k_size in k_sizes:
             with self.subTest(k_size=k_size):
                 torch.manual_seed(0)
                 args = (
@@ -11319,7 +11395,7 @@ class TestCuteLowerings(unittest.TestCase):
                         code,
                     )
                     out = bound(*args)
-                expected = args[0] @ args[1]
+                expected = (args[0].float() @ args[1].float()).to(args[0].dtype)
                 torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
 
     def test_tcgen05_persistent_cluster_m2_two_cta_k_tail_runtime_correctness(
@@ -11764,7 +11840,9 @@ class TestCuteLowerings(unittest.TestCase):
     def test_tcgen05_persistent_cluster_m2_two_cta_k_tile_limit_guard(
         self,
     ) -> None:
-        """CtaGroup.TWO shapes above the validated K-tile cap stay guarded."""
+        """CtaGroup.TWO shapes above the validated K-tile cap stay guarded: a
+        16-bit pair's 4096 tiles (``TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES``),
+        4097 here at bk = 16."""
 
         @helion.kernel(backend="cute")
         def cute_matmul_cluster_m2_two_cta_k_tile_limit(
@@ -11780,9 +11858,10 @@ class TestCuteLowerings(unittest.TestCase):
                 out[tile_m, tile_n] = acc.to(x.dtype)
             return out
 
+        k = 16 * (TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES + 1)
         args = (
-            torch.randn(256, 4112, device=DEVICE, dtype=torch.bfloat16),
-            torch.randn(4112, 256, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(256, k, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(k, 256, device=DEVICE, dtype=torch.bfloat16),
         )
         from helion._compiler.cute.tcgen05.scheduler_pids import (
             Tcgen05PersistentProgramIDs,
@@ -11803,10 +11882,16 @@ class TestCuteLowerings(unittest.TestCase):
                 f"if {Tcgen05PersistentProgramIDs._MULTI_TILE_GUARD_TOTAL_VAR} > 0:",
                 code,
             )
+            # (the message names the 16-bit pair's cap)
+            cap = (
+                f"at most {TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES} K tiles over "
+                "16-bit operands"
+            )
+            self.assertIn(cap, code)
             self.assertIn("above the validated K-tile limit", code)
             with self.assertRaisesRegex(
                 RuntimeError,
-                "above the validated K-tile limit",
+                f"{cap}.*above the validated K-tile limit",
             ):
                 bound(*args)
 
@@ -13577,7 +13662,7 @@ class TestCuteLowerings(unittest.TestCase):
         with patch(
             "helion._compiler.host_function.HostFunction.current",
             return_value=SimpleNamespace(
-                device_ir=SimpleNamespace(grid_block_ids=[[0, 1]])
+                device_ir=SimpleNamespace(root_ids=[0], grid_block_ids=[[0, 1]])
             ),
         ):
             self.assertTrue(_loop_contains_matmul(fn, [0, 1]))
@@ -13619,7 +13704,7 @@ class TestCuteLowerings(unittest.TestCase):
             patch(
                 "helion._compiler.host_function.HostFunction.current",
                 return_value=SimpleNamespace(
-                    device_ir=SimpleNamespace(grid_block_ids=[[0, 1]])
+                    device_ir=SimpleNamespace(root_ids=[0], grid_block_ids=[[0, 1]])
                 ),
             ),
             patch(
@@ -13818,6 +13903,7 @@ class TestCuteLowerings(unittest.TestCase):
             "out = load(x)",
         )
 
+    @pytest.mark.cpu_only
     def test_create_loop_strategy_preserves_auto_threads_for_mma_candidate(
         self,
     ) -> None:
@@ -13841,17 +13927,7 @@ class TestCuteLowerings(unittest.TestCase):
                 _FakeBlockSize(8, block_id=1),
                 _FakeBlockSize(16, block_id=2, reduction=True),
             ],
-            config_spec=SimpleNamespace(
-                cute_attention_generic_fallback_enabled=False,
-                cute_flash_bwd_search_enabled=False,
-                cute_flash_gated_search_enabled=False,
-                num_threads=SimpleNamespace(config_get=lambda *args: 0),
-                loop_orders=SimpleNamespace(
-                    config_get=lambda *args: None,
-                    config_get_for_tile=lambda *args: None,
-                ),
-                l2_groupings=SimpleNamespace(config_get=lambda *args: 1),
-            ),
+            config_spec=ConfigSpec(backend=backend, target_device_capability=(10, 0)),
         )
         # The planner reads the matmul family key through ``Config.get``
         # (``warp_mma`` takes its own detector); the fake config carries no
@@ -14073,6 +14149,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("tl.reshape", emitted)
         self.assertIn("[4, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_supports_dim_none_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
@@ -14096,6 +14173,7 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("axis=0", emitted)
         self.assertIn("jnp.full([1, 1]", emitted)
 
+    @pytest.mark.cpu_only
     def test_pallas_argreduce_preserves_keepdim(self) -> None:
         graph = Graph()
         inp = graph.placeholder("inp")
@@ -14354,6 +14432,7 @@ class TestCuteLowerings(unittest.TestCase):
             _synthetic_cute_lane_extent=4,
             _cute_reduction_vec_width=1,
             _cute_reduction_vec_chunks=1,
+            _cute_constexpr_lanes=False,
             _cute_resident_reduction=False,
             # ``__init__`` predicts the register tile; this lane stays rolled.
             _cute_register_tile_predicted=False,
@@ -14433,12 +14512,7 @@ class TestCuteLowerings(unittest.TestCase):
             codegen=codegen,
             device_function=SimpleNamespace(
                 tensor_arg=lambda tensor: SimpleNamespace(name="A"),
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                ),
+                cute_state=CuteDeviceFunctionState(),
             ),
         )
 
@@ -15613,6 +15687,8 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("cutlass.Int32(6)", per_cta_emitted)
         self.assertEqual(len(per_cta_stmts), 6)
 
+    # Codegen only, bound on CPU (``cpu_target``): the CPU lane runs it.
+    @pytest.mark.cpu_only
     def test_tcgen05_codegen_emits_cluster_and_role_split_knobs(self) -> None:
         @helion.kernel(backend="cute")
         def cute_matmul_mma_codegen_only(
@@ -15628,9 +15704,14 @@ class TestCuteLowerings(unittest.TestCase):
                 out[tile_m, tile_n] = acc.to(x.dtype)
             return out
 
+        # A K past the 16-bit pair's 4096 tiles at bk = 16
+        # (``TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES``). Codegen only, bound on
+        # CPU for the B200 model (``cpu_target``): the 8192 x 65552 operands
+        # (2 GiB) are never allocated on the GPU.
+        k = 16 * (TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES + 1)
         args = (
-            torch.randn(8192, 8192, device=DEVICE, dtype=torch.float16),
-            torch.randn(8192, 8192, device=DEVICE, dtype=torch.float16),
+            torch.empty(8192, k, dtype=torch.float16),
+            torch.empty(k, 8192, dtype=torch.float16),
         )
         config = helion.Config(
             block_sizes=[256, 256, 16],
@@ -15640,10 +15721,11 @@ class TestCuteLowerings(unittest.TestCase):
         )
 
         with (
+            cpu_target(),
             patch.dict("os.environ", {"HELION_CUTE_MMA_IMPL": "tcgen05"}, clear=False),
             patch_cute_mma_support(),
         ):
-            bound = cute_matmul_mma_codegen_only.bind(args)
+            bound = cute_matmul_mma_codegen_only._bind_isolated(args)
             # matmul_ops narrows tcgen05_cluster_m to (1,) when binding the
             # bf16/fp16 matmul until the cluster=2 path is benchmarked. This
             # K-over-cap codegen-only test still exercises the guarded
@@ -15663,6 +15745,12 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("cute.nvgpu.tcgen05.CtaGroup.TWO", code)
         self.assertIn("_helion_tcgen05_persistent_total_tiles", code)
         self.assertIn("above the validated K-tile limit", code)
+        # (the guard's message names the 16-bit pair's cap)
+        self.assertIn(
+            f"at most {TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES} K tiles over "
+            "16-bit operands",
+            code,
+        )
         self.assertIn(
             "PersistentTileSchedulerParams(((8192 + _BLOCK_SIZE_0 - 1) // "
             "_BLOCK_SIZE_0 * 2",
@@ -15759,14 +15847,7 @@ class TestCuteLowerings(unittest.TestCase):
                 ),
             ),
             sympy_expr=lambda expr: str(expr),
-            device_function=SimpleNamespace(
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                )
-            ),
+            device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         )
         env = SimpleNamespace(
             get_block_id=lambda size: 1 if int(size) == 8 else None,
@@ -15800,14 +15881,7 @@ class TestCuteLowerings(unittest.TestCase):
     def test_cute_combined_mask_skips_none_axes(self) -> None:
         state = SimpleNamespace(
             codegen=_FakeMaskCodegen(_FakeMaskedLoopStrategy([1]), {1}),
-            device_function=SimpleNamespace(
-                cute_state=SimpleNamespace(
-                    tcgen05=SimpleNamespace(
-                        matmul_operand_block_remap={},
-                        matmul_operand_index_override={},
-                    )
-                )
-            ),
+            device_function=SimpleNamespace(cute_state=CuteDeviceFunctionState()),
         )
         env = SimpleNamespace(
             get_block_id=lambda size: 1 if int(size) == 8 else None,
@@ -15872,9 +15946,17 @@ class TestCuteLowerings(unittest.TestCase):
         expression = _mod(_floordiv(numerator, 2), 7)
         evaluate = expression.compile()
 
-        rendered = expression.render({"row": "row", "pair": "pair"})
+        names = {"row": "row", "pair": "pair"}
+        rendered = expression.render(names)
         self.assertIn("//", rendered)
-        self.assertIn("%", rendered)
+        # The dividend is negative for some rows and CuTe's integer ``%``
+        # truncates, so the remainder is rendered as Python's. A dividend
+        # that is proved non-negative keeps ``%``.
+        self.assertIn("_cute_python_mod(", rendered)
+        self.assertNotIn("%", rendered)
+        positive = _mod(_floordiv(_add(_mul(row, 3), _mul(pair, 5)), 2), 7)
+        self.assertIn("%", positive.render(names))
+        self.assertNotIn("_cute_python_mod(", positive.render(names))
         for row_value in range(4):
             for pair_value in range(5):
                 variables = {"row": row_value, "pair": pair_value}
@@ -15954,6 +16036,7 @@ class TestCuteLowerings(unittest.TestCase):
             "Any",
             SimpleNamespace(
                 requires_fragment_epilogue=True,
+                output_store_analysis=None,
                 operands=SimpleNamespace(
                     output_block_ids=(),
                     lhs=SimpleNamespace(
@@ -16197,7 +16280,10 @@ class TestCuteLowerings(unittest.TestCase):
                     code = bound.to_code(config)
                     self.assertIn("for tcgen05_epi_position", code)
                     self.assertIn("tcgen05_compact_gD_epi", code)
-                    self.assertIn("_cute_sigmoid_approx_ftz_f32(", code)
+                    # The pointwise sigmoid, under fast_math too: the
+                    # scaled reciprocal, not the flushing helper.
+                    self.assertIn("* 0.25 + 0.25, approx=True, ftz=True) * 0.25", code)
+                    self.assertNotIn("_cute_sigmoid_approx_ftz_f32", code)
                     self.assertIn(
                         f"'kind': 'tcgen05_d_tma', 'bm': 128, 'bn': {source_bn // 2}",
                         code,
@@ -16231,8 +16317,8 @@ class TestCuteLowerings(unittest.TestCase):
         self.assertIn("for tcgen05_epi_position", code)
         # The default sigmoid lowering is the triton-parity RCP.APPROX +
         # EX2.APPROX sequence (same accuracy class as the IEEE-div form it
-        # replaced); strict math means the fragment-level ftz HELPER —
-        # which skips the epilogue pipeline entirely — stays fastmath-only.
+        # replaced); the fragment renderer takes it with and without
+        # fast_math, never the flushing helper.
         self.assertIn("cute.math.rcp", code)
         self.assertNotIn("_cute_sigmoid_approx_ftz_f32", code)
         acc = torch.einsum("mk,hkd->hmd", args[0].float(), args[1].float())
@@ -16897,10 +16983,13 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
 
     def test_register_plan_accepts_two_matmuls_with_different_aux(self) -> None:
         """End-to-end pin for the per-anchor descriptor design:
-        a kernel with two matmuls that share collective parameters
-        but reference different aux tensors must register both
-        plans without tripping the "mixed tcgen05 matmul collective
-        plans" guard in ``cute_state.register_tcgen05_matmul_plan``.
+        a flat kernel (no role-local persistent body) with two
+        matmuls in two K loops that share collective parameters but
+        reference different aux tensors must register both plans
+        without tripping the "mixed tcgen05 matmul collective plans"
+        guard in ``cute_state.register_tcgen05_matmul_plan``. (A
+        role-local persistent kernel runs the products of one K loop
+        only, and the same guard refuses a second loop's.)
 
         Hits the registration site directly with two real
         ``CuteTcgen05MatmulPlan`` instances rather than a
@@ -16921,17 +17010,21 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         # Real CuTe state registration site. The two plans below share every
         # collective parameter and differ only in their aux descriptors; the
         # guard must accept the second plan as compatible.
+        # The one-CTA geometry that the flat render of two products in two
+        # K loops registers (test_cute_role_local_renders.py); a cluster
+        # of two CTAs is refused for a pid type that is not persistent
+        # before any plan is registered.
         cute_state = CuteDeviceFunctionState()
         base_kwargs = {
-            "bm": 256,
-            "bn": 256,
-            "bk": 128,
+            "bm": 128,
+            "bn": 128,
+            "bk": 64,
             "k_tile_count": 16,
-            "cluster_m": 2,
-            "is_two_cta": True,
-            "uses_role_local_persistent_body": True,
+            "cluster_m": 1,
+            "is_two_cta": False,
+            "uses_role_local_persistent_body": False,
             "cta_thread_count": 256,
-            "physical_m_threads": 128,
+            "physical_m_threads": 32,
             "acc_stage_count": 2,
             "ab_stage_count": 2,
             "c_stage_count": 2,
@@ -16964,10 +17057,11 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         plan_b = _CuteTcgen05MatmulPlan(
             **base_kwargs, aux_tensor_descriptors=(descriptor_b,)
         )
-        cute_state.register_tcgen05_matmul_plan(plan_a)
+        cute_state.register_tcgen05_matmul_plan(plan_a, graph=torch.fx.Graph())
         # Must not raise: the second matmul's distinct aux tensor
-        # is per-anchor data, not a collective-plan difference.
-        cute_state.register_tcgen05_matmul_plan(plan_b)
+        # is per-anchor data, not a collective-plan difference, and a
+        # flat kernel's second K loop is its own graph.
+        cute_state.register_tcgen05_matmul_plan(plan_b, graph=torch.fx.Graph())
         # The registered plan is the first one (the guard is
         # idempotent on equal plans), confirming the field is
         # excluded from equality.
@@ -17070,29 +17164,6 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
             ],
         )
 
-    def _bias_residual_gelu_kernel(self):  # type: ignore[no-untyped-def]
-        @helion.kernel(backend="cute")
-        def cute_matmul_bias_residual_gelu(
-            x: torch.Tensor,
-            y: torch.Tensor,
-            bias: torch.Tensor,
-            residual: torch.Tensor,
-        ) -> torch.Tensor:
-            m, k = x.size()
-            _, n = y.size()
-            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-            for tile_m, tile_n in hl.tile([m, n]):
-                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-                for tile_k in hl.tile(k):
-                    acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
-                out[tile_m, tile_n] = torch.nn.functional.gelu(
-                    1.25 * acc + 0.5 * residual[tile_m, tile_n] + bias[tile_n],
-                    approximate="tanh",
-                ).to(x.dtype)
-            return out
-
-        return cute_matmul_bias_residual_gelu
-
     def _bias_residual_gelu_into_kernel(self):  # type: ignore[no-untyped-def]
         """``_bias_residual_gelu_kernel`` writing into an output argument."""
 
@@ -17183,7 +17254,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         (predicated element loads on fringe tiles), the bias row stages
         through a predicated copy, and no tile takes the SIMT store."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
@@ -17210,9 +17281,13 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
 
         self.assertIn("'kind': 'tcgen05_d_tma'", code)
         self.assertIn("cutlass.pipeline.PipelineTmaStore.create", code)
+        # The store ring exists before the epilogue first uses it.  (The
+        # TMA-load role, hoisted ahead of the prefix's cluster join by
+        # ``tcgen05_hoist_persistent_tma_role``, may open its role-local loop
+        # earlier: it never touches the store ring.)
         self.assertLess(
             code.index("cutlass.pipeline.PipelineTmaStore.create"),
-            code.index("while tcgen05_role_local_"),
+            code.index("tcgen05_c_pipeline.producer_"),
         )
         # the full-tile guard covers the residual load only
         self.assertEqual(code.count("tcgen05_full_tile = "), 1, code)
@@ -17243,7 +17318,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
     def test_aux_edge_target_shape_c_input_stages_residual_only(self) -> None:
         """Target8 scheduler split stages residual only on full tiles."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
@@ -17409,7 +17484,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
     def test_aux_tma_store_chain_uses_r2s_epilogue_layout(self) -> None:
         """TMA-store aux chains use the same R2S visitor layout as Quack."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([4864, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 4864], device=DEVICE, dtype=torch.bfloat16),
@@ -17514,7 +17589,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
             1.25 * (x @ y).float() + 0.5 * residual.float() + bias.float(),
             approximate="tanh",
         ).to(x.dtype)
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         bound = kernel.bind((x, y, bias, residual))
         bound.env.config_spec.tcgen05.search_enabled = True
         config = helion.Config(
@@ -17541,7 +17616,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
     def test_aux_edge_target_shape_tma_load_stages_residual_only(self) -> None:
         """Opt-in aux TMA load stages the exact-shape residual on edge tiles."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
@@ -17666,7 +17741,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
     def test_aux_tma_load_allows_partial_tiles_with_tma_store(self) -> None:
         """Bulk aux TMA can stage partial output tiles for TMA-store epilogues."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
@@ -17814,7 +17889,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         # epilogue: it fails loudly instead of storing through an illegal
         # TensorMap.
         with patch_cute_mma_support():
-            fresh_bound = self._bias_residual_gelu_kernel().bind(args[:4])
+            fresh_bound = make_bias_residual_gelu_kernel().bind(args[:4])
             with self.assertRaises(exc.BackendUnsupported) as cm:
                 fresh_bound.to_code(make_config(fresh_bound))
         self.assertIn("partial output tiles", str(cm.exception))
@@ -17832,21 +17907,46 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         self.assertIsNone(_tcgen05_rowvec_aux_stage_copy_elems(8, 8, 480))
         self.assertIsNone(_tcgen05_rowvec_aux_stage_copy_elems(256, 256, 512))
 
-    def test_aux_tma_load_rejects_partial_tiles_without_tma_store_routing(
+    def test_aux_tma_load_stages_single_edge_k_tail_for_partial_tma_store(
         self,
     ) -> None:
-        """Bulk aux TMA still rejects partial tiles with no routed edge store."""
+        """Bulk aux TMA stages an M edge with a K tail for the partial TMA store.
 
-        kernel = self._bias_residual_gelu_kernel()
-        args = (
-            torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
-            torch.empty([5000, 512], device=DEVICE, dtype=torch.bfloat16),
-            torch.empty([512], device=DEVICE, dtype=torch.bfloat16),
-            torch.empty([5000, 512], device=DEVICE, dtype=torch.bfloat16),
-        )
+        5000 x 512 x 5000 on 256x256x128 pairs has an M edge (5000 = 19 x 256
+        + 136), whole N tiles and a K tail (5000 = 39 x 128 + 8). Its pairs
+        once had no role-local family, so this config had no routed edge store
+        and refused bulk aux TMA ("... with partial output tiles requires
+        either a partial-output TMA-store epilogue or the full-tile/edge
+        fallback split ..."). The M-edge family takes a K tail since the
+        producer issues the partial last K tile, so the C-input warp stages the
+        residual through TMA and the partial-output TMA store clips the M edge,
+        as for the double edge (test_aux_tma_load_allows_partial_tiles_with_tma_store):
+
+            cute.copy(tcgen05_aux_tma_atom_0, tcgen05_aux_tma_gmem_part_0[None, cutlass.Int32(_tcgen05_aux_subtile)], tcgen05_aux_tma_smem_part_0[None, tcgen05_aux_pipeline_producer_state.index], tma_bar_ptr=tcgen05_aux_tma_barrier)
+            ...
+            cute.copy(tcgen05_tma_store_atom, tcgen05_bSG_sD[None, tcgen05_c_buffer], tcgen05_bSG_gD[None, cutlass.Int32(_tcgen05_subtile)])
+
+        The output starts as NaN, so a tile the clipped store leaves unwritten
+        fails. The refusal stays where no TMA store runs
+        (test_aux_tma_partial_store_keeps_guard_for_unaligned_rowvec_tail).
+        """
+
+        from helion._compiler.cute.mma_support import get_cute_mma_support
+
+        if not get_cute_mma_support().tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+        torch.manual_seed(0)
+        x = torch.randn([5000, 5000], device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn([5000, 512], device=DEVICE, dtype=torch.bfloat16)
+        bias = torch.randn([512], device=DEVICE, dtype=torch.bfloat16)
+        residual = torch.randn([5000, 512], device=DEVICE, dtype=torch.bfloat16)
+        out = torch.full([5000, 512], float("nan"), device=DEVICE, dtype=torch.bfloat16)
 
         with patch_cute_mma_support():
-            bound = kernel.bind(args)
+            bound = self._bias_residual_gelu_into_kernel().bind(
+                (x, y, bias, residual, out)
+            )
             cfg = _make_tcgen05_persistent_config(
                 block_sizes=[256, 256, 128],
                 l2_groupings=[1],
@@ -17862,12 +17962,20 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
                 **{TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_TMA},
                 indexing=["tensor_descriptor"] * bound.env.config_spec.indexing.length,
             )
-            with self.assertRaises(exc.BackendUnsupported) as cm:
-                bound.to_code(cfg)
-        msg = str(cm.exception)
-        self.assertIn(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, msg)
-        self.assertIn("partial output tiles", msg)
-        self.assertIn("partial-output TMA-store epilogue", msg)
+            code = bound.to_code(cfg)
+            bound.set_config(cfg)
+            bound(x, y, bias, residual, out)
+        self.assertIn("'kind': 'tcgen05_aux_tma'", code)
+        self.assertIn("cute.copy(tcgen05_aux_tma_atom_0", code)
+        self.assertIn("cute.copy(tcgen05_tma_store_atom", code)
+        self._assert_partial_tma_rowvec_bias_staged(code)
+        self.assertNotIn("tcgen05_aux_full_tile", code)
+        self.assertNotIn("_helion_tcgen05_persistent_total_tiles", code)
+        expected = torch.nn.functional.gelu(
+            1.25 * (x.float() @ y.float()) + 0.5 * residual.float() + bias.float(),
+            approximate="tanh",
+        ).to(x.dtype)
+        torch.testing.assert_close(out, expected, atol=3e-1, rtol=2e-2)
 
     def test_aux_tma_load_rejects_no_producer_warp(self) -> None:
         """Explicit aux TMA must not silently no-op when the producer gate is shut.
@@ -17952,7 +18060,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         if not get_cute_mma_support().tcgen05_f16bf16:
             self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         torch.manual_seed(0)
         args = (
             torch.randn(512, 128, device=DEVICE, dtype=torch.bfloat16),
@@ -17992,7 +18100,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
     def test_aux_edge_target_shape_clc_keeps_single_scheduler_stream(self) -> None:
         """CLC scheduler path keeps hybrid stores on the unsplit stream."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
@@ -18039,7 +18147,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
     def test_aux_edge_target_shape_clc_aux_tma_uses_partial_tma_store(self) -> None:
         """CLC aux-TMA path keeps edge tiles on one TMA-store stream."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
@@ -18096,7 +18204,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         if not get_cute_mma_support().tcgen05_f16bf16:
             self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         torch.manual_seed(0)
         args = (
             torch.randn(640, 128, device=DEVICE, dtype=torch.bfloat16),
@@ -18229,7 +18337,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
     def test_aux_edge_target_shape_ab3_keeps_simt_store_to_fit_smem(self) -> None:
         """5000x5000x5000 ab=3 avoids the over-budget TMA-store SMEM tile."""
 
-        kernel = self._bias_residual_gelu_kernel()
+        kernel = make_bias_residual_gelu_kernel()
         args = (
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
             torch.empty([5000, 5000], device=DEVICE, dtype=torch.bfloat16),
@@ -20180,7 +20288,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
 
 @onlyBackends(["cute"])
 class TestCuteDslCompat(unittest.TestCase):
-    """The cute backend hard-requires the 4.7 CuTe DSL API (enforced up front
+    """The cute backend hard-requires the 4.8.1 CuTe DSL API (enforced up front
     by ``CuteBackend.validate_environment``), so the pipeline emitters render
     the native CuTe calls directly with no per-build workarounds."""
 
@@ -20209,2108 +20317,6 @@ class TestCuteDslCompat(unittest.TestCase):
             ),
             "    ab_pipeline.producer_tail(ab_state)",
         )
-
-
-@onlyBackends(["cute"])
-class TestPersistentLoopSplitter(unittest.TestCase):
-    """Unit tests for the per-tile / post-loop splitters and the
-    role-block partitioner on ``Tcgen05PersistentProgramIDs``.
-
-    Codegen tags every statement that depends on per-tile coordinates via
-    ``cute_state.register_tcgen05_per_tile_stmts``. The splitter then hoists the
-    rest. Statements that read or write a per-tile name (transitively
-    seeded from ``virtual_pid_var``) are also kept in the wrapped body, so
-    the PID decomposition emitted by ``_decompose_virtual_pid`` doesn't
-    have to plumb tagging through every callsite.
-
-    Statements registered via role-specific tcgen05 registration methods
-    are routed through ``_collect_tcgen05_role_blocks`` into role blocks;
-    everything else stays in shared blocks. The consumer
-    ``_emit_role_block_stmts`` wraps non-shared blocks in
-    ``if {role_predicate}: ...``.
-    """
-
-    def _make_helper(self) -> tuple[object, object]:
-        """Construct a real splitter and a minimal device-function stand-in.
-
-        The splitter only needs ``device_function.cute_state``.
-        ``Tcgen05PersistentProgramIDs`` is a concrete subclass of
-        ``ProgramIDs`` with the splitter; instantiate it without ``__init__``
-        to skip the device-function plumbing."""
-
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        class _MinimalDeviceFunction:
-            def __init__(self) -> None:
-                self.cute_state = CuteDeviceFunctionState()
-
-        splitter = Tcgen05PersistentProgramIDs.__new__(Tcgen05PersistentProgramIDs)
-        # The splitter walks ASTs looking for references to the
-        # virtual_pid var. Tests use simple statements that don't mention
-        # any pid, so an unused sentinel name is fine.
-        splitter.virtual_pid_var = "__test_virtual_pid__"  # type: ignore[attr-defined]
-        # ``_collect_tcgen05_role_blocks`` calls
-        # ``_tcgen05_tma_load_role_predicate`` which would normally hit
-        # ``DeviceFunction.current().cute_state.matmul_plan``. Replace
-        # with a sentinel string the tests can match against, so this
-        # unit suite stays decoupled from the real DeviceFunction stack.
-        splitter._tcgen05_tma_load_role_predicate = (  # type: ignore[attr-defined]
-            lambda: "__test_tma_load_warp__"
-        )
-        splitter._tcgen05_mma_exec_role_predicate = (  # type: ignore[attr-defined]
-            lambda: "__test_mma_exec_warp__"
-        )
-        splitter._tcgen05_epi_role_predicate = (  # type: ignore[attr-defined]
-            lambda: "__test_epi_warp__"
-        )
-        return splitter, _MinimalDeviceFunction()
-
-    def _stmt(self, text: str) -> ast.stmt:
-        return ast.parse(text).body[0]
-
-    def test_stmt_name_uses_augassign_reads_and_writes_target(self) -> None:
-        from helion._compiler.program_id import _stmt_name_uses
-
-        reads, writes = _stmt_name_uses(self._stmt("value += increment"))
-
-        self.assertEqual(reads, {"value", "increment"})
-        self.assertEqual(writes, {"value"})
-
-    def test_prune_dead_generated_assignments_tracks_transitive_reads(self) -> None:
-        from helion._compiler.program_id import (
-            _prune_dead_side_effect_free_generated_assignments,
-        )
-
-        statements = [
-            self._stmt("tile_start = cta_m * 128"),
-            self._stmt("valid_m = min(128, problem_m - tile_start)"),
-            self._stmt("store_m = min(128, problem_m - tile_start)"),
-            self._stmt("pid_0 = cta_m"),
-            self._stmt("pid_1 = cta_n"),
-        ]
-
-        kept, live_in = _prune_dead_side_effect_free_generated_assignments(
-            statements, {"valid_m", "pid_1"}
-        )
-
-        self.assertEqual(
-            [ast.unparse(stmt) for stmt in kept],
-            [
-                "tile_start = cta_m * 128",
-                "valid_m = min(128, problem_m - tile_start)",
-                "pid_1 = cta_n",
-            ],
-        )
-        self.assertEqual(live_in, {"cta_m", "cta_n", "min", "problem_m"})
-
-    def test_literal_mailbox_access_fields_handles_staged_accesses(self) -> None:
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            _literal_mailbox_access_fields,
-        )
-
-        tree = ast.parse(
-            """
-first = mailbox[cutlass.Int32(3)]
-second = mailbox[cutlass.Int32(7), consumer_state.index]
-mailbox[cutlass.Int32(3), producer_state.index] = first
-"""
-        )
-
-        reads, writes = _literal_mailbox_access_fields(tree, "mailbox")
-
-        self.assertEqual(reads, {3, 7})
-        self.assertEqual(writes, {3})
-        with self.assertRaisesRegex(AssertionError, "literal Int32 field"):
-            _literal_mailbox_access_fields(
-                ast.parse("value = mailbox[field]"), "mailbox"
-            )
-        for source in (
-            "consume(mailbox)",
-            "alias = mailbox",
-            "value = mailbox.iterator",
-        ):
-            with (
-                self.subTest(source=source),
-                self.assertRaisesRegex(AssertionError, "direct literal field access"),
-            ):
-                _literal_mailbox_access_fields(ast.parse(source), "mailbox")
-
-    def test_omit_shared_loop_rejects_post_loop_dependency(self) -> None:
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        splitter, _ = self._make_helper()
-        partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-            role_blocks_inline=[],
-            role_blocks_extracted=[],
-            shared_body_extracted=[self._stmt("final_state = current_state")],
-        )
-
-        self.assertFalse(
-            splitter._tcgen05_shared_loop_has_meaningful_work(partition, [])
-        )
-        splitter._assert_tcgen05_omit_shared_loop_safe(partition, [])
-        self.assertTrue(
-            splitter._tcgen05_shared_loop_has_meaningful_work(
-                partition, [self._stmt("cleanup_state = final_state")]
-            )
-        )
-        with self.assertRaisesRegex(AssertionError, "used by post-loop cleanup"):
-            splitter._assert_tcgen05_omit_shared_loop_safe(
-                partition, [self._stmt("cleanup_state = final_state")]
-            )
-        with self.assertRaisesRegex(AssertionError, "used by post-loop cleanup"):
-            splitter._assert_tcgen05_omit_shared_loop_safe(
-                partition, [self._stmt("final_state += 1")]
-            )
-
-        scalar_load_partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-            role_blocks_inline=[],
-            role_blocks_extracted=[],
-            shared_body_extracted=[self._stmt("value = tensor.iterator.load()")],
-        )
-        self.assertFalse(
-            splitter._tcgen05_shared_loop_has_meaningful_work(scalar_load_partition, [])
-        )
-        self.assertTrue(
-            splitter._tcgen05_shared_loop_has_meaningful_work(
-                scalar_load_partition, [self._stmt("cleanup(value)")]
-            )
-        )
-        stateful_load_partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-            role_blocks_inline=[],
-            role_blocks_extracted=[],
-            shared_body_extracted=[self._stmt("value = state.load()")],
-        )
-        self.assertTrue(
-            splitter._tcgen05_shared_loop_has_meaningful_work(
-                stateful_load_partition, []
-            )
-        )
-
-    def test_role_local_one_shot_scheduler_omits_tile_loop(self) -> None:
-        from helion._compiler.cute.device_state import CuteTcgen05MatmulPlan
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=2)
-        plan = CuteTcgen05MatmulPlan(
-            bm=64,
-            bn=64,
-            bk=128,
-            k_tile_count=16,
-            cluster_m=1,
-            is_two_cta=False,
-            uses_role_local_persistent_body=True,
-            cta_thread_count=192,
-            physical_m_threads=32,
-            acc_stage_count=2,
-            ab_stage_count=2,
-            c_stage_count=2,
-            epi_warp_count=4,
-            one_shot_role_scheduler=True,
-        )
-        splitter._tcgen05_plan = lambda: plan  # type: ignore[method-assign]
-        role_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="__test_tma_load_warp__",
-            stmts=[self._stmt("tma_pipeline.producer_acquire(state)")],
-        )
-
-        emitted = splitter._build_role_local_while(
-            stub_df,
-            self._make_minimal_layout(),
-            role_block,
-            scheduler_var_prefix="one_shot_test",
-        )
-        emitted_src = ast.unparse(emitted)
-
-        self.assertFalse(any(isinstance(node, ast.While) for node in ast.walk(emitted)))
-        self.assertIn("producer_acquire(state)", emitted_src)
-        self.assertNotIn("advance_to_next_work", emitted_src)
-        self.assertNotIn("get_current_work", emitted_src)
-
-    def _make_role_local_stubs(self, *, num_pid_dims: int = 2) -> tuple[object, object]:
-        """Build a richer device-function stub plus per-pid stubs that
-        the role-local-while builders need (``new_var`` for variable
-        allocation, ``num_pids_expr`` for scheduler tile counts, and
-        the per-tile / TMA-load state registrations used by
-        ``_partition_tcgen05_role_blocks``).
-
-        Returns ``(stub_device_function, splitter)``. The splitter is
-        the same one this class's ``_make_helper`` returns, but with
-        ``pid_info`` bound to ``num_pid_dims`` stand-in PIDs."""
-
-        class _StubDeviceFunction:
-            def __init__(self) -> None:
-                self._counter = 0
-                self.cute_state = CuteDeviceFunctionState()
-                # The mailbox snapshot reads the scheduler wait-mode knob.
-                self.config: dict[str, object] = {}
-
-            def new_var(self, name: str) -> str:
-                self._counter += 1
-                return f"{name}__{self._counter}"
-
-        class _PidStub:
-            def num_pids_expr(self, *, is_device: bool) -> str:
-                return "16"
-
-        splitter, _ = self._make_helper()
-        splitter.pid_info = [_PidStub() for _ in range(num_pid_dims)]  # type: ignore[attr-defined]
-        return _StubDeviceFunction(), splitter
-
-    def _make_minimal_layout(self, *, cluster_m: int = 1) -> object:
-        """Build a fake ``_Tcgen05PersistentLayout`` with the minimum
-        fields used by the shared-while tile body builder and the
-        role-local while builder. The default ``cluster_m=1`` keeps
-        the cluster-only branches inert; tests that exercise cluster
-        behavior can override."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        return Tcgen05PersistentProgramIDs._Tcgen05PersistentLayout(
-            cluster_m=cluster_m,
-            scheduler_owner_warp="owner_warp",
-            cluster_scheduler_leader="cluster_leader",
-            consumer_leader_var="consumer_leader",
-            scheduler_leader_predicate="leader_pred",
-            tile_sched_params_var="tile_sched_params",
-            tile_sched_var="tile_sched",
-            work_tile_var="work_tile",
-            work_tile_smem_ptr="work_tile_smem_ptr",
-            work_tile_smem="work_tile_smem",
-            work_tile_smem_tensor="work_tile_smem_t",
-            work_tile_coord_vars=["c_0"],
-            work_tile_valid_var="work_tile_valid",
-            linear_pid_expr="c_0",
-            sched_pipeline_mbars="sm",
-            sched_pipeline="sp",
-            sched_pipeline_producer_group="pg",
-            sched_pipeline_consumer_group="cg",
-            sched_producer_state="ps",
-            sched_consumer_state="cs",
-            sched_barrier_ptr="bp",
-            sched_peer_rank="pr",
-            sched_peer_m="pm",
-            refresh_work_tile_stmts=[self._stmt("c_0 = work_tile_smem[0]")],
-            work_tile_publish_stmts=[
-                self._stmt("work_tile_smem[0] = work_tile.tile_idx[0]")
-            ],
-            work_tile_consume_stmts=[],
-            work_tile_release_stmts=[],
-        )
-
-    def test_clustered_pid_mailbox_rendezvous_precedes_first_acquire(self) -> None:
-        """Peer mailbox mbarriers must be initialized cluster-wide first."""
-        _stub_df, splitter = self._make_role_local_stubs(num_pid_dims=2)
-        splitter._tcgen05_l2_swizzle_size = lambda: 1  # type: ignore[attr-defined]
-        layout = self._make_minimal_layout(cluster_m=2)
-        layout.work_tile_publish_stmts = [self._stmt("sp.producer_acquire(ps)")]
-
-        emitted = splitter._build_tcgen05_persistent_prelude(layout)
-        source = "\n".join(ast.unparse(stmt) for stmt in emitted)
-        create = source.index("sp = cutlass.pipeline.PipelineAsync.create(")
-        arrive = source.index("cutlass.pipeline.pipeline_init_arrive(")
-        wait = source.index("cutlass.pipeline.pipeline_init_wait(")
-        acquire = source.index("sp.producer_acquire(ps)")
-
-        self.assertLess(create, arrive)
-        self.assertLess(arrive, wait)
-        self.assertLess(wait, acquire)
-        self.assertIn("cute.make_layout((2, 1, 1))", source)
-
-    def _make_shared_mailbox_bridge(
-        self, *, cluster_m: int = 2, cluster_n: int = 1, two_cta: bool = False
-    ) -> tuple[Any, Any]:
-        """Exercise the real layout and shared-loop builders with CPU metadata."""
-        from helion._compiler.cute.device_state import CuteTcgen05MatmulPlan
-
-        df, splitter = self._make_role_local_stubs()
-        plan = CuteTcgen05MatmulPlan(
-            bm=256 if two_cta else 128,
-            bn=128,
-            bk=128,
-            k_tile_count=1,
-            cluster_m=cluster_m,
-            cluster_n=cluster_n,
-            is_two_cta=two_cta,
-            uses_role_local_persistent_body=True,
-            cta_thread_count=192,
-            physical_m_threads=32,
-            acc_stage_count=2,
-            ab_stage_count=2,
-            c_stage_count=2,
-            epi_warp_count=4,
-        )
-        splitter._tcgen05_plan = lambda: plan
-        return splitter, splitter._build_tcgen05_persistent_layout(df)
-
-    def _assert_shared_mailbox_reader_order(
-        self, statements: list[ast.stmt], layout: Any
-    ) -> None:
-        """All CTA readers must finish before the elected release, even on exit."""
-
-        def call_indices(name: str) -> list[int]:
-            return [
-                index
-                for index, statement in enumerate(statements)
-                for node in ast.walk(statement)
-                if isinstance(node, ast.Call) and ast.unparse(node.func) == name
-            ]
-
-        waits = call_indices(f"{layout.sched_pipeline}.consumer_wait")
-        releases = call_indices(f"{layout.sched_pipeline}.consumer_release")
-        barriers = call_indices("cute.arch.sync_threads")
-        fences = call_indices("cute.arch.fence_view_async_shared")
-        self.assertEqual(len(waits), 1)
-        self.assertEqual(len(releases), 1)
-        self.assertEqual(len(barriers), 2)
-        self.assertEqual(len(fences), 1)
-        self.assertEqual(call_indices("cute.arch.sync_warp"), [])
-        wait, release = statements[waits[0]], statements[releases[0]]
-        self.assertIsInstance(wait, ast.If)
-        self.assertIsInstance(release, ast.If)
-        self.assertEqual(ast.unparse(wait.test), layout.consumer_leader_var)
-        self.assertEqual(ast.unparse(release.test), layout.consumer_leader_var)
-        self.assertEqual(len(wait.body), 1)
-        self.assertEqual(
-            [ast.unparse(stmt) for stmt in release.body],
-            [
-                f"{layout.sched_pipeline}.consumer_release({layout.sched_consumer_state})",
-                f"{layout.sched_consumer_state}.advance()",
-            ],
-        )
-        self.assertEqual(wait.orelse, [])
-        self.assertEqual(release.orelse, [])
-        # The rendezvous and proxy fence must be top-level, not inside the
-        # elected-lane, role or valid-tile branches.
-        for index in [*barriers, *fences]:
-            self.assertIsInstance(statements[index], ast.Expr)
-        reads = [
-            index
-            for index, statement in enumerate(statements)
-            if any(
-                isinstance(node, ast.Subscript)
-                and isinstance(node.value, ast.Name)
-                and node.value.id == layout.work_tile_smem
-                and isinstance(node.ctx, ast.Load)
-                for node in ast.walk(statement)
-            )
-        ]
-        self.assertEqual(len(reads), 4)
-        for index, target in zip(
-            reads,
-            [*layout.work_tile_coord_vars, layout.work_tile_valid_var],
-            strict=True,
-        ):
-            statement = statements[index]
-            self.assertIsInstance(statement, ast.Assign)
-            self.assertEqual([ast.unparse(t) for t in statement.targets], [target])
-        self.assertLess(waits[0], barriers[0])
-        self.assertLess(barriers[0], fences[0])
-        self.assertLess(fences[0], reads[0])
-        self.assertLess(reads[-1], barriers[1])
-        self.assertLess(barriers[1], releases[0])
-        # Reading an invalid first/next tile cannot bypass the balancing
-        # release. The only release predicate is the elected CTA leader.
-        self.assertNotIn(layout.work_tile_valid_var, ast.unparse(release.test))
-
-    def test_shared_mailbox_bridge_initial_and_next_tile_reader_order(self) -> None:
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        for cluster_n in (1, 2):
-            for two_cta in (False, True):
-                with self.subTest(cluster_n=cluster_n, two_cta=two_cta):
-                    splitter, layout = self._make_shared_mailbox_bridge(
-                        cluster_n=cluster_n, two_cta=two_cta
-                    )
-                    prelude = splitter._build_tcgen05_persistent_prelude(layout)
-                    shared = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-                        role_predicate=None,
-                        stmts=[self._stmt("consume_residual_tile()")],
-                    )
-                    body = splitter._build_tcgen05_persistent_tile_body(
-                        layout, [shared]
-                    )
-                    self._assert_shared_mailbox_reader_order(prelude, layout)
-                    self._assert_shared_mailbox_reader_order(body, layout)
-                    self.assertEqual(ast.unparse(body[1]), "consume_residual_tile()")
-
-    def test_shared_mailbox_bridge_retains_single_arrival_and_stage(self) -> None:
-        splitter, layout = self._make_shared_mailbox_bridge()
-        prelude = splitter._build_tcgen05_persistent_prelude(layout)
-        source = "\n".join(ast.unparse(stmt) for stmt in prelude)
-        self.assertIn(
-            "cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, 2)",
-            source,
-        )
-        pipeline_create = next(
-            node
-            for statement in prelude
-            for node in ast.walk(statement)
-            if isinstance(node, ast.Call)
-            and ast.unparse(node.func) == "cutlass.pipeline.PipelineAsync.create"
-        )
-        options = {
-            item.arg: ast.unparse(item.value) for item in pipeline_create.keywords
-        }
-        self.assertEqual(options["num_stages"], "1")
-        self.assertEqual(options["consumer_mask"], "cutlass.Int32(0)")
-        self.assertEqual(options["defer_sync"], "True")
-        self.assertEqual(source.count(".consumer_release("), 1)
-        self.assertEqual(source.count(f"{layout.sched_consumer_state}.advance()"), 1)
-        self.assertEqual(source.count("_cute_store_shared_remote_x4("), 1)
-        self.assertLess(
-            source.index("pipeline_init_wait("), source.index(".producer_acquire(")
-        )
-
-    def test_shared_mailbox_bridge_requires_all_cta_readers(self) -> None:
-        from helion import exc
-
-        splitter, layout = self._make_shared_mailbox_bridge()
-        with self.assertRaisesRegex(
-            exc.InvalidConfig, "requires CTA-wide synchronization"
-        ):
-            splitter._build_tcgen05_persistent_tile_body(
-                layout, [], emit_block_wide_sync=False
-            )
-
-    def test_unclustered_shared_mailbox_keeps_existing_synchronization(self) -> None:
-        splitter, layout = self._make_shared_mailbox_bridge(cluster_m=1)
-        self.assertEqual(layout.work_tile_consume_stmts, [])
-        self.assertEqual(layout.work_tile_release_stmts, [])
-        prelude = splitter._build_tcgen05_persistent_prelude(layout)
-        for emit_sync in (False, True):
-            with self.subTest(emit_sync=emit_sync):
-                body = splitter._build_tcgen05_persistent_tile_body(
-                    layout, [], emit_block_wide_sync=emit_sync
-                )
-                source = "\n".join(ast.unparse(stmt) for stmt in body)
-                self.assertEqual(
-                    source.count("cute.arch.sync_threads()"), int(emit_sync)
-                )
-                self.assertNotIn("fence_view_async_shared", source)
-                self.assertNotIn("consumer_release", source)
-                self.assertNotIn("consumer_wait", source)
-        source = "\n".join(ast.unparse(stmt) for stmt in prelude)
-        self.assertEqual(source.count("cute.arch.sync_threads()"), 1)
-        self.assertNotIn("fence_view_async_shared", source)
-
-    def _make_mailbox_release_stubs(
-        self, *, staged: bool = False, two_cta: bool = False
-    ) -> tuple[Any, Any, Any, Any]:
-        """Use the real AST builders and role predicates without a kernel binding."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        df, splitter = self._make_role_local_stubs()
-        plan = SimpleNamespace(
-            has_scheduler_warp=True,
-            has_c_input_warp=True,
-            has_store_warp=True,
-            tma_warp_id=5,
-            exec_warp_id=4,
-            epi_warp_count=4,
-            store_warp_id=7,
-            c_input_warp_id=7,
-            is_two_cta=two_cta,
-            sched_stage_count=2 if staged else 1,
-            grouped=None,
-            row_union=None,
-            source_tile_m=128,
-            source_tile_n=128,
-            bn=128,
-            bm=256 if two_cta else 128,
-            accumulator_view="nm",
-            output_offsets=("tile_offset_0", "tile_offset_1"),
-            tma_store_full_tiles_only=True,
-        )
-        splitter._tcgen05_plan = lambda: plan
-        splitter._tcgen05_sched_pipeline_plan = lambda: SimpleNamespace(
-            pipeline="sched_pipeline", consumer_state="sched_state"
-        )
-        splitter._tcgen05_is_two_cta = lambda: two_cta
-        splitter._tcgen05_cluster_m = lambda: 2 if two_cta else 1
-        # Undo this class's partitioner-only predicate stubs. These tests check
-        # the actual full-warp gates that enclose the new full-mask rendezvous.
-        for name in (
-            "_tcgen05_tma_load_role_predicate",
-            "_tcgen05_mma_exec_role_predicate",
-            "_tcgen05_epi_role_predicate",
-        ):
-            setattr(
-                splitter,
-                name,
-                getattr(Tcgen05PersistentProgramIDs, name).__get__(splitter),
-            )
-        layout = self._make_minimal_layout(cluster_m=2 if two_cta else 1)
-        return df, splitter, layout, plan
-
-    def _assert_mailbox_release_sequences(self, root: ast.AST, count: int) -> None:
-        """Check state convergence after every emitted per-thread arrival.
-
-        Every consumer thread releases after its own mailbox reads, so no
-        warp barrier precedes the release; the arrival count covers all lanes.
-        """
-        found = 0
-        for node in ast.walk(root):
-            for _field, value in ast.iter_fields(node):
-                if not isinstance(value, list):
-                    continue
-                for index, stmt in enumerate(value):
-                    if not isinstance(stmt, ast.Expr):
-                        continue
-                    if ast.unparse(stmt) != (
-                        "sched_pipeline.consumer_release(sched_state)"
-                    ):
-                        continue
-                    found += 1
-                    self.assertEqual(
-                        [ast.unparse(item) for item in value[index + 1 : index + 3]],
-                        ["sched_state.advance()", "cute.arch.sync_warp()"],
-                    )
-        self.assertEqual(found, count)
-
-    def _assert_mailbox_tile_and_terminal(self, root: ast.If) -> ast.While:
-        self.assertNotIn("lane_idx", ast.unparse(root.test))
-        self.assertIn(
-            "cute.arch.make_warp_uniform(cute.arch.warp_idx())", ast.unparse(root.test)
-        )
-        loops = [stmt for stmt in root.body if isinstance(stmt, ast.While)]
-        self.assertEqual(len(loops), 1)
-        loop = loops[0]
-        self._assert_mailbox_release_sequences(loop, 1)
-        terminal = ast.Module(
-            body=root.body[root.body.index(loop) + 1 :], type_ignores=[]
-        )
-        self._assert_mailbox_release_sequences(terminal, 1)
-        self._assert_mailbox_release_sequences(root, 2)
-        # This terminal sequence executes even when the initial valid flag is
-        # false, so an empty worklist still balances its single sentinel stage.
-        self.assertIsInstance(loop.test, ast.Name)
-        self.assertEqual(loop.orelse, [])
-        return loop
-
-    def test_mailbox_release_waits_for_all_readers_before_arrival(self) -> None:
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            _build_sched_pipeline_consumer_release_block,
-        )
-
-        blocks = [
-            _build_sched_pipeline_consumer_release_block(
-                sched_pipeline="sched_pipeline", sched_consumer_state="sched_state"
-            )
-            for _ in range(2)
-        ]
-        for block in blocks:
-            self.assertEqual(len(block), 3)
-            self._assert_mailbox_release_sequences(
-                ast.Module(body=block, type_ignores=[]), 1
-            )
-        self.assertTrue(
-            {
-                id(node)
-                for stmt in blocks[0]
-                for node in ast.walk(stmt)
-                if isinstance(node, ast.stmt)
-            }.isdisjoint(
-                {
-                    id(node)
-                    for stmt in blocks[1]
-                    for node in ast.walk(stmt)
-                    if isinstance(node, ast.stmt)
-                }
-            )
-        )
-
-    def test_mailbox_release_scheduler_roles_and_terminal(self) -> None:
-        from helion._compiler.device_function import DeviceFunction
-
-        for staged in (False, True):
-            for two_cta in (False, True):
-                for warp_leader in (False, True):
-                    df, splitter, layout, _plan = self._make_mailbox_release_stubs(
-                        staged=staged, two_cta=two_cta
-                    )
-                    config = (
-                        {
-                            TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY: TCGEN05_SCHED_CONSUMER_WAIT_MODE_WARP_LEADER
-                        }
-                        if warp_leader
-                        else {}
-                    )
-                    # The mailbox snapshot reads the wait mode from the device
-                    # function while the wait block reads the current one.
-                    df.config = config
-                    for predicate in (
-                        splitter._tcgen05_tma_load_role_predicate(),
-                        splitter._tcgen05_mma_exec_role_predicate(),
-                        splitter._tcgen05_epi_role_predicate(),
-                    ):
-                        with self.subTest(
-                            staged=staged,
-                            two_cta=two_cta,
-                            warp_leader=warp_leader,
-                            role=predicate,
-                        ):
-                            role = splitter._PersistentRoleBlock(
-                                role_predicate=predicate,
-                                stmts=[self._stmt("role_math(__test_virtual_pid__)")],
-                            )
-                            with patch.object(
-                                DeviceFunction,
-                                "current",
-                                return_value=SimpleNamespace(config=config),
-                            ):
-                                emitted = (
-                                    splitter._build_role_local_while_with_scheduler(
-                                        df,
-                                        layout,
-                                        role,
-                                        scheduler_var_prefix="test",
-                                        dependency_stmts=[
-                                            self._stmt(
-                                                "dependent = __test_virtual_pid__"
-                                            )
-                                        ],
-                                    )
-                                )
-                            loop = self._assert_mailbox_tile_and_terminal(emitted)
-                            lines = [ast.unparse(stmt) for stmt in loop.body]
-                            if warp_leader:
-                                # Only the acquiring lane reads the mailbox; the
-                                # body consumes its broadcast register snapshot.
-                                self.assertIn("test_mailbox_", lines[0])
-                                self.assertNotIn("work_tile_smem[", lines[0])
-                            else:
-                                self.assertIn(
-                                    "work_tile_smem[cutlass.Int32(0), sched_state.index]"
-                                    if staged
-                                    else "work_tile_smem[cutlass.Int32(0)]",
-                                    lines[0],
-                                )
-                            self.assertIn("consumer_release", lines[1])
-                            self.assertLess(
-                                1,
-                                next(
-                                    i
-                                    for i, text in enumerate(lines)
-                                    if text.startswith("dependent =")
-                                ),
-                            )
-                            self.assertEqual(
-                                ast.unparse(emitted).count(
-                                    "sched_pipeline.consumer_wait"
-                                ),
-                                2,
-                            )
-
-    def test_mailbox_release_grouped_modes_and_terminal(self) -> None:
-        from helion._compiler.cute.grouped_full_coverage import (
-            Tcgen05GroupedFullCoveragePlan,
-        )
-        from helion._compiler.cute.tcgen05.scheduler_family import SchedulerFamily
-
-        for mode in ("off", "dense", "dense_local", "runtime_clc", "runtime_direct"):
-            for staged in (False, True):
-                for two_cta in (False, True):
-                    if mode == "dense_local" and two_cta:
-                        continue
-                    df, splitter, layout, plan = self._make_mailbox_release_stubs(
-                        staged=staged, two_cta=two_cta
-                    )
-                    runtime_table = mode in ("runtime_clc", "runtime_direct")
-                    uses_pipeline = mode != "runtime_direct"
-                    fields = (
-                        "cta_tile_idx_m",
-                        "cta_tile_idx_n",
-                        "metadata_idx",
-                        "group_idx",
-                        "problem_m",
-                        "problem_n",
-                        "problem_k",
-                        "global_m_start",
-                        "valid_m",
-                        "store_m",
-                    )
-                    grouped = SimpleNamespace(
-                        **{name: f"grouped_{name}" for name in fields}
-                    )
-                    grouped.full_coverage = (
-                        Tcgen05GroupedFullCoveragePlan(
-                            predicate="full_coverage",
-                            groups=4,
-                            m=1024,
-                            n=256,
-                            k=256,
-                            tile_m=128,
-                            tile_n=128,
-                            tile_k=128 if two_cta else 64,
-                            consumer_local=mode == "dense_local",
-                        )
-                        if mode in ("dense", "dense_local")
-                        else None
-                    )
-                    grouped.runtime_tile_records = (
-                        "tile_records" if runtime_table else None
-                    )
-                    grouped.runtime_total_clusters = (
-                        "total_clusters" if runtime_table else None
-                    )
-                    grouped.device_split_sizes = True
-                    grouped.layout = "problem_sizes"
-                    plan.grouped = grouped
-                    plan.uses_role_local_persistent_body = True
-                    family = {
-                        "runtime_clc": SchedulerFamily.GROUPED_RUNTIME_CLC,
-                        "runtime_direct": SchedulerFamily.GROUPED_RUNTIME_DIRECT,
-                    }.get(mode, SchedulerFamily.GROUPED_MAILBOX)
-                    splitter._scheduler_family = lambda family=family: family
-                    for predicate in (
-                        splitter._tcgen05_tma_load_role_predicate(),
-                        splitter._tcgen05_mma_exec_role_predicate(),
-                        splitter._tcgen05_epi_role_predicate(),
-                    ):
-                        with self.subTest(
-                            mode=mode, staged=staged, two_cta=two_cta, role=predicate
-                        ):
-                            role = splitter._PersistentRoleBlock(
-                                role_predicate=predicate,
-                                stmts=[
-                                    self._stmt(
-                                        "role_math(pid_0, pid_1, grouped_problem_m, grouped_problem_k, grouped_global_m_start)"
-                                    )
-                                ],
-                            )
-                            emitted = (
-                                splitter._build_grouped_worklist_nm_role_local_while(
-                                    df,
-                                    role,
-                                    layout=layout if uses_pipeline else None,
-                                    scheduler_var_prefix="test",
-                                    dependency_stmts=None,
-                                    role_prelude_stmts=None,
-                                    initialize_tile_counter=True,
-                                    emit_pdl_wait=True,
-                                )
-                            )
-                            if not uses_pipeline:
-                                self._assert_mailbox_release_sequences(emitted, 0)
-                                self.assertNotIn("sched_pipeline", ast.unparse(emitted))
-                                continue
-                            loop = self._assert_mailbox_tile_and_terminal(emitted)
-                            lines = [ast.unparse(stmt) for stmt in loop.body]
-                            release_index = next(
-                                i
-                                for i, text in enumerate(lines)
-                                if "consumer_release" in text
-                            )
-                            self.assertLess(
-                                release_index,
-                                next(
-                                    i
-                                    for i, text in enumerate(lines)
-                                    if text.startswith("role_math(")
-                                ),
-                            )
-                            # Reads of the reusable mailbox must all precede
-                            # the arrival. Immutable runtime-record loads may
-                            # follow it after the record index is materialized.
-                            next_wait_index = next(
-                                i
-                                for i, text in enumerate(lines)
-                                if "sched_pipeline.consumer_wait" in text
-                            )
-                            self.assertFalse(
-                                any(
-                                    "work_tile_smem[" in text
-                                    for text in lines[
-                                        release_index + 1 : next_wait_index
-                                    ]
-                                )
-                            )
-                            if mode == "dense_local":
-                                release_gate = loop.body[release_index]
-                                self.assertIsInstance(release_gate, ast.If)
-                                self.assertEqual(
-                                    ast.unparse(release_gate.test), "not full_coverage"
-                                )
-                                terminal = emitted.body[-1]
-                                self.assertIsInstance(terminal, ast.If)
-                                self.assertEqual(
-                                    ast.unparse(terminal.test), "not full_coverage"
-                                )
-
-    def _emit_mailbox_aux_role(
-        self,
-        *,
-        staged: bool,
-        two_cta: bool,
-        phase: str,
-        post_l2: bool,
-        tma: bool,
-        inline: bool = False,
-    ) -> tuple[Any, Any, Any, ast.stmt | list[ast.stmt]]:
-        df, splitter, layout, plan = self._make_mailbox_release_stubs(
-            staged=staged, two_cta=two_cta
-        )
-        tensor = SimpleNamespace(shape=(1024, 1024), dtype=torch.bfloat16)
-        plan.c_input_aux_tensor_descriptors = [
-            SimpleNamespace(host_tensor_val=tensor, broadcast_axis=None)
-        ]
-        df.tensor_arg = lambda value: SimpleNamespace(name="aux_tensor")
-        df.cute_state.tcgen05.aux_pipeline_plan = SimpleNamespace(
-            pipeline="aux_pipeline",
-            producer_state="aux_state",
-            epi_tile_var="epi_tile",
-            use_tma_load=tma,
-            rings=[
-                SimpleNamespace(
-                    smem="aux_smem",
-                    tma_atom="tma_atom" if tma else None,
-                    tma_tensor="tma_tensor" if tma else None,
-                )
-            ],
-        )
-        dependencies = (
-            [
-                self._stmt("tile_offset_0 = __test_virtual_pid__ * 128"),
-                self._stmt("tile_offset_1 = __test_virtual_pid__ * 64"),
-            ]
-            if post_l2
-            else None
-        )
-        backend = SimpleNamespace(dtype_str=lambda dtype: "cutlass.BFloat16")
-        with patch.object(
-            CompileEnvironment, "current", return_value=SimpleNamespace(backend=backend)
-        ):
-            emitted = splitter._build_c_input_warp_role_local_while(
-                df,
-                layout,
-                shared_body_extracted=dependencies,
-                tile_phase=phase,
-                inline_aux_only=inline,
-            )
-        return df, splitter, layout, emitted
-
-    def test_mailbox_release_aux_edge_and_terminal(self) -> None:
-        for staged in (False, True):
-            for two_cta in (False, True):
-                with self.subTest(staged=staged, two_cta=two_cta):
-                    _df, _splitter, _layout, emitted = self._emit_mailbox_aux_role(
-                        staged=staged,
-                        two_cta=two_cta,
-                        phase="edge",
-                        post_l2=False,
-                        tma=False,
-                    )
-                    self.assertIsInstance(emitted, ast.If)
-                    loop = self._assert_mailbox_tile_and_terminal(emitted)
-                    self.assertIn("consumer_release", ast.unparse(loop.body[0]))
-                    self.assertNotIn("aux_pipeline", ast.unparse(emitted))
-
-    def test_mailbox_release_aux_early_late_and_terminal(self) -> None:
-        for staged in (False, True):
-            for two_cta in (False, True):
-                for post_l2 in (False, True):
-                    for tma in (False, True):
-                        for phase in ("all", "full"):
-                            with self.subTest(
-                                staged=staged,
-                                two_cta=two_cta,
-                                post_l2=post_l2,
-                                tma=tma,
-                                phase=phase,
-                            ):
-                                _df, _splitter, _layout, emitted = (
-                                    self._emit_mailbox_aux_role(
-                                        staged=staged,
-                                        two_cta=two_cta,
-                                        phase=phase,
-                                        post_l2=post_l2,
-                                        tma=tma,
-                                    )
-                                )
-                                self.assertIsInstance(emitted, ast.If)
-                                loop = self._assert_mailbox_tile_and_terminal(emitted)
-                                source = ast.unparse(loop)
-                                release = source.index(
-                                    "sched_pipeline.consumer_release"
-                                )
-                                copy = source.index("cute.copy(")
-                                if post_l2:
-                                    self.assertLess(
-                                        source.index("tile_offset_1 ="), release
-                                    )
-                                    self.assertLess(release, copy)
-                                else:
-                                    self.assertLess(copy, release)
-                                tail = ast.unparse(emitted).count(
-                                    "aux_pipeline.producer_tail(aux_state)"
-                                )
-                                self.assertEqual(tail, int(tma))
-
-    def test_mailbox_release_inline_aux_has_only_parent_handshake(self) -> None:
-        for tma in (False, True):
-            with self.subTest(tma=tma):
-                df, splitter, layout, inline = self._emit_mailbox_aux_role(
-                    staged=True,
-                    two_cta=False,
-                    phase="all",
-                    post_l2=True,
-                    tma=tma,
-                    inline=True,
-                )
-                self.assertIsInstance(inline, list)
-                inline_module = ast.Module(body=inline, type_ignores=[])
-                self._assert_mailbox_release_sequences(inline_module, 0)
-                self.assertNotIn("sched_pipeline", ast.unparse(inline_module))
-                self.assertNotIn("producer_tail", ast.unparse(inline_module))
-                role = splitter._PersistentRoleBlock(
-                    role_predicate=splitter._tcgen05_epi_role_predicate(),
-                    stmts=[self._stmt("epilogue_and_store()")],
-                )
-                emitted = splitter._build_role_local_while_with_scheduler(
-                    df,
-                    layout,
-                    role,
-                    scheduler_var_prefix="inline",
-                    dependency_stmts=None,
-                    store_aux_per_tile_stmts=inline,
-                    store_aux_predicate="cute.arch.make_warp_uniform(cute.arch.warp_idx()) == cutlass.Int32(7)",
-                )
-                loop = self._assert_mailbox_tile_and_terminal(emitted)
-                source = ast.unparse(loop)
-                self.assertLess(
-                    source.index("sched_pipeline.consumer_release"),
-                    source.index("cute.copy("),
-                )
-
-    def test_tcgen05_persistent_foreach_multi_root_keeps_host_guard(self) -> None:
-        """Multi-root tcgen05 role-local codegen is guarded as unvalidated.
-
-        ``ForEachProgramID.codegen_grid()`` delegates to the first case's
-        grid today. Until tcgen05 grows a scheduler/grid that spans all root
-        cases, the validated guard-lift path must exclude multi-root kernels
-        and the host guard must count the combined case space.
-        """
-
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-        from helion._compiler.program_id import ForEachProgramID
-
-        class _Case:
-            def __init__(self, expr: str) -> None:
-                self.expr = expr
-
-            def total_pids_expr(self, *, is_device: bool) -> str:
-                return self.expr
-
-        fake_pid = ForEachProgramID("pid_shared")
-        fake_pid.cases = [_Case("2"), _Case("3")]  # type: ignore[list-item]
-        self_stmt = self._stmt("shared_work = 1")
-
-        class _DeviceFunction:
-            def __init__(self) -> None:
-                self.body = [self_stmt]
-                self.pid = fake_pid
-                self.codegen = SimpleNamespace(host_statements=[])
-                self.cute_state = SimpleNamespace(
-                    tcgen05=SimpleNamespace(tma_role_hoist_anchor=None)
-                )
-
-        splitter, _ = self._make_helper()
-        splitter.virtual_pid_var = "virtual_pid"  # type: ignore[attr-defined]
-        layout = self._make_minimal_layout(cluster_m=1)
-        role_stmt = self._stmt("role_work = 1")
-        role_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="role_warp", stmts=[role_stmt]
-        )
-        partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-            role_blocks_inline=[role_block],
-            role_blocks_extracted=[role_block],
-            shared_body_extracted=[],
-        )
-        retargeted: list[object] = []
-        device_function = _DeviceFunction()
-
-        splitter._extract_tcgen05_post_loop_stmts = (  # type: ignore[attr-defined]
-            lambda device, body: (body, [])
-        )
-        splitter._split_tcgen05_invariant_setup = (  # type: ignore[attr-defined]
-            lambda device, body: ([], [], body)
-        )
-        splitter._build_tcgen05_persistent_layout = (  # type: ignore[attr-defined]
-            lambda device: layout
-        )
-        splitter._partition_tcgen05_role_blocks = (  # type: ignore[attr-defined]
-            lambda device, body: partition
-        )
-        splitter._retarget_tcgen05_shared_scheduler_to_exec = (  # type: ignore[attr-defined]
-            lambda layout_arg: retargeted.append(layout_arg)
-        )
-        splitter._build_tcgen05_persistent_prelude = (  # type: ignore[attr-defined]
-            lambda layout_arg: []
-        )
-        splitter._build_tcgen05_persistent_tile_body_role_local = (  # type: ignore[attr-defined]
-            lambda device, layout_arg, partition_arg, **kwargs: ([], [])
-        )
-
-        splitter._setup_tcgen05_persistent_kernel(device_function)
-
-        self.assertEqual(retargeted, [layout])
-        total_var = Tcgen05PersistentProgramIDs._MULTI_TILE_GUARD_TOTAL_VAR
-        host_src = "\n".join(
-            ast.unparse(stmt) for stmt in device_function.codegen.host_statements
-        )
-        self.assertIn(f"{total_var} = 5\n", host_src)
-        self.assertIn(f"if {total_var} > 0", host_src)
-        self.assertIn("supports runtime execution only", host_src)
-
-    def test_staged_sched_mailbox_rejects_multi_root_shared_loop(self) -> None:
-        """Multi-root staged sched mailboxes reject before prelude allocation."""
-
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-        from helion._compiler.program_id import ForEachProgramID
-
-        class _Case:
-            def __init__(self, expr: str) -> None:
-                self.expr = expr
-
-            def total_pids_expr(self, *, is_device: bool) -> str:
-                return self.expr
-
-        fake_pid = ForEachProgramID("pid_shared")
-        fake_pid.cases = [_Case("0"), _Case("1")]  # type: ignore[list-item]
-        role_blocks = [
-            Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-                role_predicate="__test_tma_load_warp__",
-                stmts=[self._stmt("tma_value = 1")],
-            ),
-            Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-                role_predicate="__test_mma_exec_warp__",
-                stmts=[self._stmt("mma_value = 1")],
-            ),
-            Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-                role_predicate="__test_epi_warp__",
-                stmts=[self._stmt("epi_value = 1")],
-            ),
-        ]
-        partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-            role_blocks_inline=[],
-            role_blocks_extracted=role_blocks,
-            shared_body_extracted=[],
-        )
-        shared_stmt = self._stmt("shared_work = 1")
-
-        class _DeviceFunction:
-            def __init__(self) -> None:
-                self.body = [shared_stmt]
-                self.pid = fake_pid
-                self.codegen = SimpleNamespace(host_statements=[])
-                self.cute_state = SimpleNamespace(
-                    tcgen05=SimpleNamespace(tma_role_hoist_anchor=None)
-                )
-
-        splitter, _ = self._make_helper()
-        splitter.virtual_pid_var = "virtual_pid"  # type: ignore[attr-defined]
-        layout = self._make_minimal_layout(cluster_m=2)
-        device_function = _DeviceFunction()
-
-        splitter._extract_tcgen05_post_loop_stmts = (  # type: ignore[attr-defined]
-            lambda device, body: (body, [])
-        )
-        splitter._split_tcgen05_invariant_setup = (  # type: ignore[attr-defined]
-            lambda device, body: ([], [], body)
-        )
-        splitter._build_tcgen05_persistent_layout = (  # type: ignore[attr-defined]
-            lambda device: layout
-        )
-        splitter._partition_tcgen05_role_blocks = (  # type: ignore[attr-defined]
-            lambda device, body: partition
-        )
-        splitter._tcgen05_uses_staged_work_tile_mailbox = (  # type: ignore[attr-defined]
-            lambda: True
-        )
-
-        with self.assertRaisesRegex(exc.InvalidConfig, "omitted shared-loop"):
-            splitter._setup_tcgen05_persistent_kernel(device_function)
-
-    def test_unmarked_statements_are_hoisted(self) -> None:
-        splitter, df = self._make_helper()
-        invariant_a = self._stmt("tma_atom_a = make_atom()")
-        invariant_b = self._stmt("ab_pipeline = PipelineTmaUmma.create()")
-        per_tile_a = self._stmt("gA = cute.local_tile(tA, (128, 16), (m // 128, None))")
-        per_tile_b = self._stmt("acc_pipeline.producer_acquire(state)")
-        body = [invariant_a, invariant_b, per_tile_a, per_tile_b]
-        df.cute_state.register_tcgen05_per_tile_stmts([per_tile_a, per_tile_b])
-        hoisted, epi_prelude, wrapped = splitter._split_tcgen05_invariant_setup(
-            df, body
-        )
-        self.assertEqual(hoisted, [invariant_a, invariant_b])
-        self.assertEqual(epi_prelude, [])
-        self.assertEqual(wrapped, [per_tile_a, per_tile_b])
-
-    def test_relative_order_is_preserved_in_each_slice(self) -> None:
-        """The splitter walks ``body`` in order, so hoisted and wrapped
-        slices each preserve the input ordering. This is required:
-        pipeline ``.create(...)`` must run before the per-tile
-        producer_acquire, and consumer_state must be initialized before
-        any tile body uses it."""
-        splitter, df = self._make_helper()
-        a = self._stmt("a = 1")
-        per_tile = self._stmt("g = local_tile(t, (128, 16), (m, None))")
-        b = self._stmt("b = 2")
-        df.cute_state.register_tcgen05_per_tile_stmts([per_tile])
-        hoisted, epi_prelude, wrapped = splitter._split_tcgen05_invariant_setup(
-            df, [a, per_tile, b]
-        )
-        self.assertEqual(hoisted, [a, b])
-        self.assertEqual(epi_prelude, [])
-        self.assertEqual(wrapped, [per_tile])
-
-    def test_no_split_when_no_per_tile_marks(self) -> None:
-        """With no per-tile registration, the splitter returns the body
-        unchanged (no hoisting). The persistent setup will then wrap the
-        whole body each iteration. This is the safe default for kernels
-        that do not opt into the per-tile splitter."""
-        splitter, df = self._make_helper()
-        a = self._stmt("a = 1")
-        b = self._stmt("b = 2")
-        body = [a, b]
-        hoisted, epi_prelude, wrapped = splitter._split_tcgen05_invariant_setup(
-            df, body
-        )
-        self.assertEqual(hoisted, [])
-        self.assertEqual(epi_prelude, [])
-        self.assertEqual(wrapped, body)
-
-    def test_post_loop_extraction_removes_marked_stmts(self) -> None:
-        """``_extract_tcgen05_post_loop_stmts`` must move post-loop tagged
-        statements out of the body so the splitter never sees them. The
-        relative order of the remaining body and the extracted post-loop
-        statements is preserved independently."""
-        splitter, df = self._make_helper()
-        per_tile = self._stmt("g = local_tile(t, (128, 16), (m, None))")
-        post_a = self._stmt("acc_pipeline.producer_tail(state)")
-        post_b = self._stmt("tmem_alloc.free(ptr)")
-        df.cute_state.register_tcgen05_per_tile_stmts([per_tile])
-        df.cute_state.register_tcgen05_post_loop_stmts([post_a, post_b])
-        body = [per_tile, post_a, post_b]
-        remaining, post_loop = splitter._extract_tcgen05_post_loop_stmts(df, body)
-        self.assertEqual(remaining, [per_tile])
-        self.assertEqual(post_loop, [post_a, post_b])
-
-    def test_post_loop_extraction_passthrough_when_unmarked(self) -> None:
-        """With no post-loop marks, extraction is a no-op so the splitter
-        just sees the original body. Important: this is the non-persistent
-        kernel path, where moving statements is incorrect."""
-        splitter, df = self._make_helper()
-        a = self._stmt("a = 1")
-        b = self._stmt("b = 2")
-        body = [a, b]
-        remaining, post_loop = splitter._extract_tcgen05_post_loop_stmts(df, body)
-        self.assertEqual(remaining, body)
-        self.assertEqual(post_loop, [])
-
-    def test_post_loop_extraction_preserves_relative_order(self) -> None:
-        """Both the remaining body and the extracted post-loop list keep
-        the input ordering. The splitter never reorders within either
-        slice, which lets codegen rely on emit order."""
-        splitter, df = self._make_helper()
-        a = self._stmt("a = 1")
-        post_a = self._stmt("acc_pipeline.producer_tail(state)")
-        b = self._stmt("b = 2")
-        post_b = self._stmt("tmem_alloc.free(ptr)")
-        c = self._stmt("c = 3")
-        df.cute_state.register_tcgen05_post_loop_stmts([post_a, post_b])
-        body = [a, post_a, b, post_b, c]
-        remaining, post_loop = splitter._extract_tcgen05_post_loop_stmts(df, body)
-        self.assertEqual(remaining, [a, b, c])
-        self.assertEqual(post_loop, [post_a, post_b])
-
-    def test_role_blocks_single_block_when_no_tma_load_marks(self) -> None:
-        """``_collect_tcgen05_role_blocks`` returns a single shared block
-        carrying the full body when no TMA-load tags are present. This is
-        the safe default for non-tcgen05 / universal-MMA paths and any
-        kernel that never registers TMA-load role tags. The downstream
-        consumer ``_build_tcgen05_persistent_tile_body`` handles the
-        single-block case identically to the pre-split implementation."""
-        splitter, df = self._make_helper()
-        a = self._stmt("a = 1")
-        b = self._stmt("b = 2")
-        body = [a, b]
-        blocks = splitter._collect_tcgen05_role_blocks(df, body)
-        self.assertEqual(len(blocks), 1)
-        self.assertIsNone(blocks[0].role_predicate)
-        self.assertEqual(blocks[0].stmts, body)
-
-    def test_role_blocks_partition_tagged_runs(self) -> None:
-        """Each maximal run of consecutive TMA-load-tagged statements
-        becomes its own role block; surrounding shared statements stay
-        in shared blocks. Block ordering preserves the input emit order
-        of the per-tile body."""
-        splitter, df = self._make_helper()
-        shared_a = self._stmt("a = 1")
-        tma_load_x = self._stmt("tma_pipeline.producer_acquire(s)")
-        tma_load_y = self._stmt("cute.copy(t, s)")
-        shared_b = self._stmt("b = 2")
-        tma_load_z = self._stmt("tma_pipeline.producer_commit(s)")
-        df.cute_state.register_tcgen05_per_tile_stmts(
-            [tma_load_x, tma_load_y, tma_load_z]
-        )
-        df.cute_state.register_tcgen05_tma_load_role_stmts(
-            [tma_load_x, tma_load_y, tma_load_z]
-        )
-        body = [shared_a, tma_load_x, tma_load_y, shared_b, tma_load_z]
-        blocks = splitter._collect_tcgen05_role_blocks(df, body)
-        self.assertEqual(len(blocks), 4)
-        # First block: shared_a (before any tma_load run)
-        self.assertIsNone(blocks[0].role_predicate)
-        self.assertEqual(blocks[0].stmts, [shared_a])
-        # Second block: tma_load_x + tma_load_y (consecutive)
-        self.assertEqual(blocks[1].role_predicate, "__test_tma_load_warp__")
-        self.assertEqual(blocks[1].stmts, [tma_load_x, tma_load_y])
-        # Third block: shared_b
-        self.assertIsNone(blocks[2].role_predicate)
-        self.assertEqual(blocks[2].stmts, [shared_b])
-        # Fourth block: tma_load_z (singleton run)
-        self.assertEqual(blocks[3].role_predicate, "__test_tma_load_warp__")
-        self.assertEqual(blocks[3].stmts, [tma_load_z])
-
-    def test_role_blocks_partition_distinguishes_warp_roles(self) -> None:
-        splitter, df = self._make_helper()
-        shared = self._stmt("tile = pid")
-        tma_load = self._stmt("tma_pipeline.producer_acquire(s)")
-        mma_exec = self._stmt("acc_pipeline.producer_acquire(s)")
-        epi = self._stmt("acc_pipeline.consumer_wait(s)")
-        df.cute_state.register_tcgen05_per_tile_stmts([tma_load, mma_exec, epi])
-        df.cute_state.register_tcgen05_tma_load_role_stmts([tma_load])
-        df.cute_state.register_tcgen05_mma_exec_role_stmts([mma_exec])
-        df.cute_state.register_tcgen05_epi_role_stmts([epi])
-
-        blocks = splitter._collect_tcgen05_role_blocks(
-            df, [shared, tma_load, mma_exec, epi]
-        )
-
-        self.assertEqual(
-            [block.role_predicate for block in blocks],
-            [
-                None,
-                "__test_tma_load_warp__",
-                "__test_mma_exec_warp__",
-                "__test_epi_warp__",
-            ],
-        )
-        self.assertEqual(blocks[1].stmts, [tma_load])
-        self.assertEqual(blocks[2].stmts, [mma_exec])
-        self.assertEqual(blocks[3].stmts, [epi])
-
-    def test_role_blocks_preserve_relative_order_in_emit(self) -> None:
-        """Tagged statements stay in their original positions relative
-        to surrounding shared statements. This matters because the
-        ``tma_initial_full_tile`` boolean is set in a shared statement
-        BEFORE the TMA-load-tagged prefetch IF reads it; reordering
-        would dangle a free reference and CuTe DSL would error with
-        'cannot access free variable ...'."""
-        splitter, df = self._make_helper()
-        define_bool = self._stmt("ready = True")
-        prefetch = self._stmt("if ready and tma_warp:\n    tma_pipeline.acquire()")
-        df.cute_state.register_tcgen05_per_tile_stmts([prefetch])
-        df.cute_state.register_tcgen05_tma_load_role_stmts([prefetch])
-        body = [define_bool, prefetch]
-        blocks = splitter._collect_tcgen05_role_blocks(df, body)
-        # define_bool must appear in the FIRST emitted block; prefetch in
-        # the SECOND. Reversing the order would put `prefetch` ahead of
-        # `define_bool` and `ready` would be undefined when prefetch reads it.
-        self.assertEqual(len(blocks), 2)
-        self.assertIsNone(blocks[0].role_predicate)
-        self.assertEqual(blocks[0].stmts, [define_bool])
-        self.assertEqual(blocks[1].role_predicate, "__test_tma_load_warp__")
-        self.assertEqual(blocks[1].stmts, [prefetch])
-
-    def test_role_blocks_emit_consumer_wraps_tma_load_in_role_if(self) -> None:
-        """The consumer ``_emit_role_block_stmts`` wraps non-shared
-        blocks in ``if {role_predicate}: ...`` and emits shared blocks
-        as naked statements. An empty block is a no-op (no degenerate
-        ``if {}:`` is emitted)."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        splitter, _df = self._make_helper()
-        s = self._stmt("a = 1")
-
-        shared = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate=None, stmts=[s]
-        )
-        out = splitter._emit_role_block_stmts(shared)
-        self.assertEqual(out, [s])
-
-        gated = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="my_warp", stmts=[s]
-        )
-        out = splitter._emit_role_block_stmts(gated)
-        self.assertEqual(len(out), 1)
-        self.assertIsInstance(out[0], ast.If)
-        self.assertEqual(ast.unparse(out[0].test), "my_warp")
-        self.assertEqual(out[0].body, [s])
-
-        empty_gated = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="my_warp", stmts=[]
-        )
-        self.assertEqual(splitter._emit_role_block_stmts(empty_gated), [])
-
-    def test_role_blocks_recurse_into_top_level_for_loop(self) -> None:
-        """The role partitioner recurses one level into top-level
-        ``for`` / ``while`` loop bodies and wraps tagged children in
-        ``if {role_predicate}: <child>`` in place. The containing loop
-        stays in the shared block. This is structural prep for the
-        TMA-load role's role-local-while lift in ``cute_plan.md`` step
-        3b: today the per-K-iter producer ``if`` block lives inside
-        the K-loop body and gets wrapped by the recursion; step 3b
-        lifts it out as a separate top-level statement.
-        """
-        splitter, df = self._make_helper()
-        producer = self._stmt(
-            "if tma_full_tile and tma_warp:\n    tma_pipeline.producer_acquire(state)"
-        )
-        consumer = self._stmt(
-            "if tma_full_tile:\n"
-            "    if exec_active:\n"
-            "        tma_pipeline.consumer_wait(state)"
-        )
-        kloop = ast.parse("for k in range(K):\n    pass").body[0]
-        # Replace the dummy ``pass`` body with the real two child
-        # statements so we can tag the producer.
-        kloop.body = [producer, consumer]
-        # Tag only the producer; the consumer stays shared inside the
-        # loop body. The K-loop itself is not tagged -- it's a shared
-        # statement that contains a tagged child.
-        df.cute_state.register_tcgen05_tma_load_role_stmts([producer])
-        body = [kloop]
-        blocks = splitter._collect_tcgen05_role_blocks(df, body)
-        # Single shared block carrying the (mutated) K-loop.
-        self.assertEqual(len(blocks), 1)
-        self.assertIsNone(blocks[0].role_predicate)
-        self.assertIs(blocks[0].stmts[0], kloop)
-        # Producer is now wrapped with the role predicate; consumer
-        # stays naked.
-        self.assertEqual(len(kloop.body), 2)
-        wrapped = kloop.body[0]
-        self.assertIsInstance(wrapped, ast.If)
-        self.assertEqual(ast.unparse(wrapped.test), "__test_tma_load_warp__")
-        self.assertEqual(wrapped.body, [producer])
-        self.assertIs(kloop.body[1], consumer)
-
-    def test_role_blocks_recurse_into_top_level_while_loop(self) -> None:
-        """Same recursion behavior for ``while`` as for ``for``. This
-        future-proofs the partitioner in case codegen places tagged
-        statements inside a top-level ``while`` (e.g. a producer
-        loop driven by pipeline state rather than a static range)."""
-        splitter, df = self._make_helper()
-        producer = self._stmt("tma_pipeline.producer_acquire(state)")
-        wloop = ast.parse("while True:\n    pass").body[0]
-        wloop.body = [producer]
-        df.cute_state.register_tcgen05_tma_load_role_stmts([producer])
-        body = [wloop]
-        blocks = splitter._collect_tcgen05_role_blocks(df, body)
-        self.assertEqual(len(blocks), 1)
-        self.assertIsNone(blocks[0].role_predicate)
-        self.assertIs(blocks[0].stmts[0], wloop)
-        self.assertEqual(len(wloop.body), 1)
-        wrapped = wloop.body[0]
-        self.assertIsInstance(wrapped, ast.If)
-        self.assertEqual(ast.unparse(wrapped.test), "__test_tma_load_warp__")
-        self.assertEqual(wrapped.body, [producer])
-
-    def test_role_blocks_no_recurse_into_non_loop_top_level(self) -> None:
-        """Recursion is one level deep AND only into ``for`` / ``while``
-        statements -- NOT into ``if`` / function bodies / etc. The
-        partitioner asserts that every registered tag is consumed, so
-        registering a tag inside a non-loop container fails loudly
-        instead of silently dropping the role gate. This keeps the
-        contract narrow (only for/while are recursed into) and surfaces
-        bad registrations at compile time."""
-        splitter, df = self._make_helper()
-        inner = self._stmt("tma_pipeline.producer_acquire(state)")
-        outer_if = self._stmt("if some_predicate:\n    pass")
-        outer_if.body = [inner]
-        df.cute_state.register_tcgen05_tma_load_role_stmts([inner])
-        body = [outer_if]
-        with self.assertRaises(AssertionError):
-            splitter._collect_tcgen05_role_blocks(df, body)
-
-    def test_virtual_pid_dependencies_are_traced_transitively(self) -> None:
-        """The splitter walks each statement's name uses / defines and
-        propagates the per-tile property: anything that reads or writes a
-        per-tile name is itself per-tile, and anything it assigns is also
-        per-tile. Seeded with ``virtual_pid_var``, this captures the PID
-        decomposition + downstream offset chain emitted by
-        ``_decompose_virtual_pid`` without requiring those sites to
-        register themselves."""
-        splitter, df = self._make_helper()
-        # Pretend cute_mma marked just one statement explicitly per-tile.
-        marked = self._stmt("g = cute.local_tile(t, (128, 16), (m, None))")
-        df.cute_state.register_tcgen05_per_tile_stmts([marked])
-
-        # Statements that use virtual_pid_var should fall on the
-        # wrapped side; downstream statements that consume their
-        # writes (pid_0, pid_1 here) should follow.
-        invariant_a = self._stmt("smem_a = cute.arch.alloc_smem(F32, 256)")
-        decompose_pid = self._stmt("pid_0 = __test_virtual_pid__ % blocks_0")
-        decompose_pid_2 = self._stmt("pid_1 = __test_virtual_pid__ // blocks_0")
-        derive_m = self._stmt("m_offset = pid_0 * BLOCK_M")
-        derive_n = self._stmt("n_offset = pid_1 * BLOCK_N")
-        invariant_b = self._stmt("ab_pipeline = PipelineTmaUmma.create()")
-
-        body = [
-            invariant_a,
-            decompose_pid,
-            decompose_pid_2,
-            derive_m,
-            derive_n,
-            marked,
-            invariant_b,
-        ]
-        hoisted, epi_prelude, wrapped = splitter._split_tcgen05_invariant_setup(
-            df, body
-        )
-        # invariant_a and invariant_b have no per-tile dep — hoisted.
-        # decompose_pid uses virtual_pid → wrapped, defines pid_0.
-        # decompose_pid_2 uses virtual_pid → wrapped, defines pid_1.
-        # derive_m uses pid_0 → wrapped, defines m_offset.
-        # derive_n uses pid_1 → wrapped, defines n_offset.
-        # marked is explicitly per-tile.
-        self.assertEqual(hoisted, [invariant_a, invariant_b])
-        self.assertEqual(epi_prelude, [])
-        self.assertEqual(
-            wrapped,
-            [decompose_pid, decompose_pid_2, derive_m, derive_n, marked],
-        )
-
-    def test_partition_returns_three_views(self) -> None:
-        """``_partition_tcgen05_role_blocks`` returns a structured
-        ``_PartitionedRoleBody`` with three independent views of the
-        same input body:
-
-        - ``role_blocks_inline`` keeps the role-tagged statements in
-          their original positions inside the linear block sequence,
-          so the legacy inline-weave consumer
-          (``_build_tcgen05_persistent_tile_body``) preserves the
-          original emit order.
-        - ``role_blocks_extracted`` carries each non-shared role
-          block as a standalone unit, ready to be lifted into a
-          role-local ``while``.
-        - ``shared_body_extracted`` is the input body with every
-          top-level tagged statement removed (the extract-and-remove
-          view), so the role-local-while consumer can wire it
-          directly into the shared ``while``.
-
-        Both extracted views are independent of the inline view, so
-        mutating one does not affect the other.
-        """
-        splitter, df = self._make_helper()
-        shared_a = self._stmt("a = 1")
-        tma_load_x = self._stmt("tma_pipeline.producer_acquire(s)")
-        shared_b = self._stmt("b = 2")
-        tma_load_y = self._stmt("cute.copy(t, s)")
-        shared_c = self._stmt("c = 3")
-        df.cute_state.register_tcgen05_per_tile_stmts([tma_load_x, tma_load_y])
-        df.cute_state.register_tcgen05_tma_load_role_stmts([tma_load_x, tma_load_y])
-        body = [shared_a, tma_load_x, shared_b, tma_load_y, shared_c]
-        partition = splitter._partition_tcgen05_role_blocks(df, body)
-        # Inline view: shared_a / tma_load_x / shared_b / tma_load_y /
-        # shared_c interleaved -- 5 blocks with predicate alternating.
-        self.assertEqual(len(partition.role_blocks_inline), 5)
-        self.assertIsNone(partition.role_blocks_inline[0].role_predicate)
-        self.assertEqual(partition.role_blocks_inline[0].stmts, [shared_a])
-        self.assertEqual(
-            partition.role_blocks_inline[1].role_predicate, "__test_tma_load_warp__"
-        )
-        self.assertEqual(partition.role_blocks_inline[1].stmts, [tma_load_x])
-        self.assertIsNone(partition.role_blocks_inline[2].role_predicate)
-        self.assertEqual(partition.role_blocks_inline[2].stmts, [shared_b])
-        self.assertEqual(
-            partition.role_blocks_inline[3].role_predicate, "__test_tma_load_warp__"
-        )
-        self.assertEqual(partition.role_blocks_inline[3].stmts, [tma_load_y])
-        self.assertIsNone(partition.role_blocks_inline[4].role_predicate)
-        self.assertEqual(partition.role_blocks_inline[4].stmts, [shared_c])
-        # Extracted view: only the non-shared blocks, decoupled from
-        # the surrounding shared statements -- two role blocks since
-        # the runs are non-adjacent.
-        self.assertEqual(len(partition.role_blocks_extracted), 2)
-        self.assertEqual(
-            partition.role_blocks_extracted[0].role_predicate, "__test_tma_load_warp__"
-        )
-        self.assertEqual(partition.role_blocks_extracted[0].stmts, [tma_load_x])
-        self.assertEqual(
-            partition.role_blocks_extracted[1].role_predicate, "__test_tma_load_warp__"
-        )
-        self.assertEqual(partition.role_blocks_extracted[1].stmts, [tma_load_y])
-        # Shared body: tagged statements have been removed; only the
-        # surrounding shared statements remain in their original order.
-        self.assertEqual(
-            partition.shared_body_extracted, [shared_a, shared_b, shared_c]
-        )
-
-    def test_partition_extracted_views_are_independent_lists(self) -> None:
-        """Mutating ``role_blocks_extracted`` or
-        ``shared_body_extracted`` must not affect the inline view.
-        This isolation is required because the role-local-while
-        consumer rewrites the extracted view (e.g. wraps statements in
-        an ``ast.If``); the inline view must remain usable for the
-        legacy inline-weave consumer in the same kernel."""
-        splitter, df = self._make_helper()
-        tma_load_x = self._stmt("tma_pipeline.producer_acquire(s)")
-        shared_a = self._stmt("a = 1")
-        df.cute_state.register_tcgen05_per_tile_stmts([tma_load_x])
-        df.cute_state.register_tcgen05_tma_load_role_stmts([tma_load_x])
-        body = [tma_load_x, shared_a]
-        partition = splitter._partition_tcgen05_role_blocks(df, body)
-        # Mutate the extracted view's stmts list and confirm the
-        # inline view's stmts list is unchanged.
-        partition.role_blocks_extracted[0].stmts.append(shared_a)
-        self.assertEqual(partition.role_blocks_inline[0].stmts, [tma_load_x])
-        # Mutate shared_body_extracted and confirm the inline view's
-        # shared block (which carries the same stmt) is unchanged.
-        partition.shared_body_extracted.append(tma_load_x)
-        self.assertEqual(partition.role_blocks_inline[1].stmts, [shared_a])
-
-    def test_partition_no_marks_returns_full_body_unchanged(self) -> None:
-        """Without TMA-load marks, the partition is a degenerate one
-        with the full body in a single shared block in the inline
-        view, no extracted role blocks, and the full body in
-        ``shared_body_extracted``. The role-local-while consumer can
-        still call this safely; it just gets zero role-local whiles
-        and the full body in the shared while."""
-        splitter, df = self._make_helper()
-        a = self._stmt("a = 1")
-        b = self._stmt("b = 2")
-        body = [a, b]
-        partition = splitter._partition_tcgen05_role_blocks(df, body)
-        self.assertEqual(len(partition.role_blocks_inline), 1)
-        self.assertIsNone(partition.role_blocks_inline[0].role_predicate)
-        self.assertEqual(partition.role_blocks_inline[0].stmts, body)
-        self.assertEqual(partition.role_blocks_extracted, [])
-        self.assertEqual(partition.shared_body_extracted, body)
-
-    def test_partition_recursion_only_mutates_inline_view(self) -> None:
-        """When tagged statements live inside top-level ``for`` /
-        ``while`` loop bodies, the partitioner mutates the loop body
-        in place (wrapping tagged children in
-        ``if {role_predicate}:``). This shape applies ONLY to the
-        legacy inline-weave consumer; the extracted view must still
-        return zero extracted role blocks for the role-local-while
-        consumer because the tagged statements are nested inside a
-        per-tile container, not at the top level. The role-local
-        producer K-loop lift (``cute_plan.md`` step 3b proper) is
-        expected to move the tagged producer block to a top-level
-        sibling K-loop so it lands in ``role_blocks_extracted``."""
-        splitter, df = self._make_helper()
-        producer = self._stmt(
-            "if tma_full_tile and tma_warp:\n    tma_pipeline.producer_acquire(state)"
-        )
-        kloop = ast.parse("for k in range(K):\n    pass").body[0]
-        kloop.body = [producer]
-        df.cute_state.register_tcgen05_tma_load_role_stmts([producer])
-        body = [kloop]
-        partition = splitter._partition_tcgen05_role_blocks(df, body)
-        # No top-level tagged stmts -> no extracted role blocks.
-        self.assertEqual(partition.role_blocks_extracted, [])
-        # Shared body holds the K-loop unchanged in identity.
-        self.assertEqual(partition.shared_body_extracted, [kloop])
-        # Inline view's single shared block carries the K-loop, and
-        # the K-loop body has been mutated to wrap producer in an If.
-        self.assertEqual(len(partition.role_blocks_inline), 1)
-        self.assertEqual(partition.role_blocks_inline[0].stmts, [kloop])
-        self.assertEqual(len(kloop.body), 1)
-        wrapped = kloop.body[0]
-        self.assertIsInstance(wrapped, ast.If)
-        self.assertEqual(ast.unparse(wrapped.test), "__test_tma_load_warp__")
-
-    def test_role_local_while_emits_scheduler_and_loop(self) -> None:
-        """``_build_role_local_while`` emits a single top-level
-        statement: an ``if {role_predicate}:`` whose body contains
-        the role-local scheduler init + a ``while`` loop iterating
-        the role's work tiles.
-
-        The structure mirrors Quack's per-role persistent loop in
-        ``gemm_sm100.py``: allocate a
-        ``StaticPersistentTileScheduler``, peek at the first work
-        tile, run the loop body once per tile, then advance and
-        refresh. Cross-warp synchronization in the parent kernel is
-        through pipeline barriers, not through ``sync_threads`` --
-        intentional, because the role-local while runs on a disjoint
-        warp set from the shared while."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=2)
-        layout = self._make_minimal_layout()
-
-        # Pre-bound role block: a single statement representing the
-        # initial-prefetch IF that today lives in the TMA-load role.
-        prefetch = self._stmt(
-            "if tma_initial_full_tile and tma_warp:\n"
-            "    tma_pipeline.producer_acquire(state)\n"
-            "    cute.copy(atom, gA, sA)"
-        )
-        role_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="__test_tma_load_warp__", stmts=[prefetch]
-        )
-        emitted = splitter._build_role_local_while(
-            stub_df, layout, role_block, scheduler_var_prefix="rl_test"
-        )
-
-        # Outer ``if {role_predicate}: ...`` wraps the whole role-
-        # local while -- only the predicated warps enter.
-        self.assertIsInstance(emitted, ast.If)
-        self.assertEqual(ast.unparse(emitted.test), "__test_tma_load_warp__")
-        # Inside the ``if``: scheduler params, scheduler create,
-        # initial work tile, and the while loop. Anything else is
-        # premature scaffolding and would surface as a test failure.
-        self.assertGreaterEqual(len(emitted.body), 4)
-        params_stmt = emitted.body[0]
-        sched_stmt = emitted.body[1]
-        init_tile_stmt = emitted.body[2]
-        while_stmt = emitted.body[-1]
-        self.assertIn("PersistentTileSchedulerParams", ast.unparse(params_stmt))
-        self.assertIn("StaticPersistentTileScheduler.create", ast.unparse(sched_stmt))
-        self.assertIn("initial_work_tile_info", ast.unparse(init_tile_stmt))
-        self.assertIsInstance(while_stmt, ast.While)
-        # While guard: ``{work_tile_var}.is_valid_tile``.
-        self.assertIn("is_valid_tile", ast.unparse(while_stmt.test))
-        # Body must include the role block's statement and a
-        # scheduler advance + work-tile refresh.
-        body_src = "\n".join(ast.unparse(s) for s in while_stmt.body)
-        self.assertIn("producer_acquire(state)", body_src)
-        self.assertIn("advance_to_next_work", body_src)
-        self.assertIn("get_current_work", body_src)
-
-    def test_role_local_while_assigns_virtual_pid_var(self) -> None:
-        """The role-local ``while`` body MUST bind
-        ``self.virtual_pid_var`` from the role-local work-tile
-        coordinates before running the role block, because the role
-        block's statements may reference ``virtual_pid_var``
-        transitively (e.g. through PID decomposition). Without this
-        binding, the role-local while would dereference a name that
-        only the shared ``while`` defines -- a compile-time error
-        in the cute-DSL frontend."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=2)
-        layout = self._make_minimal_layout()
-        prefetch = self._stmt("tma_pipeline.producer_acquire(state)")
-        role_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="__test_tma_load_warp__", stmts=[prefetch]
-        )
-        emitted = splitter._build_role_local_while(
-            stub_df, layout, role_block, scheduler_var_prefix="rl_pid_test"
-        )
-        # Role-local while body's first statement must bind
-        # virtual_pid_var so the role block's downstream references
-        # see it.
-        while_stmt = emitted.body[-1]
-        first_in_loop = while_stmt.body[0]
-        first_src = ast.unparse(first_in_loop)
-        self.assertIn(splitter.virtual_pid_var, first_src)
-
-    def test_role_local_while_rejects_shared_role_block(self) -> None:
-        """A shared role block has no predicate, so a role-local
-        ``while`` would have nothing to gate on. The helper asserts
-        this rather than emitting a ``while`` that runs on every
-        warp -- which would be incorrect because the shared body
-        runs in the shared ``while``, not in any role-local one."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=1)
-        layout = self._make_minimal_layout()
-        shared_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate=None, stmts=[self._stmt("a = 1")]
-        )
-        with self.assertRaises(AssertionError):
-            splitter._build_role_local_while(
-                stub_df, layout, shared_block, scheduler_var_prefix="rl_shared_test"
-            )
-
-    def test_role_local_dependency_stmts_pull_pid_offset_chain(self) -> None:
-        """Extracted role blocks still need tile-local names that were
-        computed by the shared PID-decomposition prefix. The dependency
-        helper pulls the nearest shared definitions transitively so the
-        role-local loop can compute ``offset_0`` before issuing TMA
-        partitions that read it."""
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=2)
-        layout = self._make_minimal_layout()
-        pid_0 = self._stmt("pid_0 = __test_virtual_pid__ % num_blocks_0")
-        pid_1 = self._stmt("pid_1 = __test_virtual_pid__ // num_blocks_0")
-        offset_0 = self._stmt("offset_0 = pid_0 * 128")
-        offset_1 = self._stmt("offset_1 = pid_1 * 256")
-        unrelated = self._stmt("acc = 0.0")
-        tma_load = self._stmt(
-            "gA = cute.local_tile(tensor_a, (128, 16), (offset_0, None))"
-        )
-        body = [pid_0, pid_1, offset_0, offset_1, unrelated, tma_load]
-        stub_df.cute_state.register_tcgen05_per_tile_stmts([tma_load])
-        stub_df.cute_state.register_tcgen05_tma_load_role_stmts([tma_load])
-        partition = splitter._partition_tcgen05_role_blocks(stub_df, body)
-
-        role_local_whiles, _ = splitter._build_tcgen05_persistent_tile_body_role_local(
-            stub_df, layout, partition
-        )
-
-        self.assertEqual(len(role_local_whiles), 1)
-        while_stmt = role_local_whiles[0].body[-1]
-        loop_src = "\n".join(ast.unparse(s) for s in while_stmt.body)
-        self.assertIn("pid_0 = __test_virtual_pid__ % num_blocks_0", loop_src)
-        self.assertIn("offset_0 = pid_0 * 128", loop_src)
-        self.assertNotIn("offset_1 = pid_1 * 256", loop_src)
-        self.assertNotIn("acc = 0.0", loop_src)
-        self.assertLess(loop_src.find("offset_0 ="), loop_src.find("cute.local_tile"))
-
-    def test_role_local_dependency_stmts_ignore_role_internal_defs(self) -> None:
-        """Role-local dependencies should include only free reads.
-
-        The producer K-loop defines and then reads per-iteration names such as
-        ``tcgen05_tma_full_tile``. Those reads are local to the extracted role
-        body and must not cause the dependency scanner to pull the shared
-        consumer K-loop that happens to write the same names.
-        """
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=2)
-        layout = self._make_minimal_layout()
-        pid_0 = self._stmt("pid_0 = __test_virtual_pid__ % num_blocks_0")
-        offset_0 = self._stmt("offset_0 = pid_0 * 128")
-        shared_kloop = self._stmt(
-            "for offset_2 in range(K):\n"
-            "    tcgen05_tma_full_tile = offset_2 + 16 <= K\n"
-            "    tcgen05_tma_next_full_tile = offset_2 + 32 <= K\n"
-            "    tcgen05_ab_producer_try_token = shared_try_token\n"
-            "    tcgen05_ab_pipeline.consumer_wait(tcgen05_ab_consumer_state)"
-        )
-        producer_kloop = self._stmt(
-            "for offset_2 in range(K):\n"
-            "    tcgen05_tma_k_tile = offset_2 // 16\n"
-            "    tcgen05_tma_full_tile = offset_2 + 16 <= K\n"
-            "    tcgen05_tma_next_full_tile = offset_2 + 32 <= K\n"
-            "    tcgen05_ab_producer_try_token = "
-            "tcgen05_ab_pipeline.producer_try_acquire(tcgen05_ab_producer_state)\n"
-            "    if tcgen05_tma_full_tile and tcgen05_tma_next_full_tile "
-            "and tcgen05_ab_producer_try_token:\n"
-            "        tma_tile = offset_0"
-        )
-        body = [pid_0, offset_0, shared_kloop, producer_kloop]
-        stub_df.cute_state.register_tcgen05_per_tile_stmts([producer_kloop])
-        stub_df.cute_state.register_tcgen05_tma_load_role_stmts([producer_kloop])
-        partition = splitter._partition_tcgen05_role_blocks(stub_df, body)
-
-        role_local_whiles, _ = splitter._build_tcgen05_persistent_tile_body_role_local(
-            stub_df, layout, partition
-        )
-
-        self.assertEqual(len(role_local_whiles), 1)
-        while_stmt = role_local_whiles[0].body[-1]
-        loop_src = "\n".join(ast.unparse(s) for s in while_stmt.body)
-        self.assertEqual(loop_src.count("for offset_2 in range(K):"), 1)
-        self.assertIn("offset_0 = pid_0 * 128", loop_src)
-        self.assertLess(loop_src.find("offset_0 ="), loop_src.find("for offset_2"))
-        self.assertNotIn("consumer_wait", loop_src)
-
-    def test_omit_shared_loop_rejects_observable_shared_stmt(self) -> None:
-        """Fully role-local CtaGroup.TWO codegen omits the residual shared
-        loop. If the tagged-removed shared view ever contains an observable
-        operation, the omission must fail loudly instead of dropping it."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        splitter, _ = self._make_helper()
-        unsafe_stmts = [
-            "cute.copy(src, dst)",
-            "tmp = cute.copy(src, dst)",
-            "tmp = some_pipeline_call(src)",
-            "tmp = min(num_pid_m, 4, key=some_callable)",
-            "if side_effecting_call():\n    tmp = 1",
-            "for idx in side_effecting_call():\n    tmp = idx",
-        ]
-        for stmt_src in unsafe_stmts:
-            with self.subTest(stmt_src=stmt_src):
-                partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-                    role_blocks_inline=[],
-                    role_blocks_extracted=[],
-                    shared_body_extracted=[self._stmt(stmt_src)],
-                )
-
-                with self.assertRaisesRegex(
-                    AssertionError, "discard observable shared statement"
-                ):
-                    splitter._assert_tcgen05_omit_shared_loop_safe(partition)
-
-    def test_role_local_tile_body_can_skip_shared_body_build(self) -> None:
-        """When the caller omits the residual shared loop, the role-local
-        builder should not construct and discard that body. Dependency-only
-        scalar setup is still allowed because role-local loops clone it."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=1)
-        layout = self._make_minimal_layout(cluster_m=2)
-        shared_stmt = self._stmt("pid_0 = __test_virtual_pid__")
-        role_stmt = self._stmt("role_value = pid_0")
-        role_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="__test_tma_load_warp__", stmts=[role_stmt]
-        )
-        partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-            role_blocks_inline=[],
-            role_blocks_extracted=[role_block],
-            shared_body_extracted=[shared_stmt],
-        )
-
-        def fail_shared_builder(layout_arg: object, role_blocks_arg: object) -> None:
-            self.fail("omitted shared loop should not build shared_tile_body")
-
-        splitter._build_tcgen05_persistent_tile_body = fail_shared_builder  # type: ignore[method-assign]
-
-        role_local_whiles, shared_tile_body = (
-            splitter._build_tcgen05_persistent_tile_body_role_local(
-                stub_df,
-                layout,
-                partition,
-                build_shared_tile_body=False,
-                post_loop_stmts=[],
-            )
-        )
-
-        self.assertEqual(shared_tile_body, [])
-        self.assertEqual(len(role_local_whiles), 1)
-        while_stmt = role_local_whiles[0].body[-1]
-        loop_src = "\n".join(ast.unparse(s) for s in while_stmt.body)
-        self.assertIn("pid_0 = __test_virtual_pid__", loop_src)
-        self.assertIn("role_value = pid_0", loop_src)
-
-    def test_omit_shared_loop_allows_grouped_pid_scalar_setup(self) -> None:
-        """Grouped PID decomposition and scalar fallback remnants are pure.
-
-        Explicit guarded CtaGroup.TWO configs can still use grouped PID
-        decomposition before the host guard raises. The omit-shared-loop
-        safety check must allow these dependency-only expressions while
-        still rejecting observable calls.
-        """
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        splitter, _ = self._make_helper()
-        partition = Tcgen05PersistentProgramIDs._PartitionedRoleBody(
-            role_blocks_inline=[],
-            role_blocks_extracted=[],
-            shared_body_extracted=[
-                self._stmt("group_size_m = min(num_pid_m - first_pid_m, 4)"),
-                self._stmt(
-                    "for offset_2 in range(cutlass.Int32(0), "
-                    "cutlass.Int32(16), cutlass.Int32(_BLOCK_SIZE_2)):\n"
-                    "    indices_2 = offset_2\n"
-                    "    mask_2 = indices_2 < 16\n"
-                    "    load = cutlass.BFloat16(0)"
-                ),
-            ],
-        )
-
-        splitter._assert_tcgen05_omit_shared_loop_safe(partition)
-
-    def test_role_local_tile_body_builder_returns_two_lists(self) -> None:
-        """``_build_tcgen05_persistent_tile_body_role_local`` returns
-        ``(role_local_whiles, shared_tile_body)``. The role-local
-        whiles list has one entry per unique role predicate in the
-        partition; the shared tile body is the per-tile body for the
-        shared ``while`` (without the extracted role blocks). The
-        persistent-kernel setup wires this consumer when top-level role
-        blocks are extracted."""
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=1)
-        layout = self._make_minimal_layout()
-
-        shared_a = self._stmt("a = 1")
-        shared_sync = self._stmt("if needs_barrier:\n    cute.arch.sync_threads()")
-        tma_load_x = self._stmt("tma_pipeline.producer_acquire(s)")
-        shared_b = self._stmt("b = 2")
-        body = [shared_a, shared_sync, tma_load_x, shared_b]
-        stub_df.cute_state.register_tcgen05_per_tile_stmts([tma_load_x])
-        stub_df.cute_state.register_tcgen05_tma_load_role_stmts([tma_load_x])
-        partition = splitter._partition_tcgen05_role_blocks(stub_df, body)
-        role_local_whiles, shared_tile_body = (
-            splitter._build_tcgen05_persistent_tile_body_role_local(
-                stub_df, layout, partition
-            )
-        )
-        # One role-local while per unique predicate (just one here).
-        self.assertEqual(len(role_local_whiles), 1)
-        rl_while = role_local_whiles[0]
-        self.assertIsInstance(rl_while, ast.If)
-        self.assertEqual(ast.unparse(rl_while.test), "__test_tma_load_warp__")
-        # The shared tile body must NOT contain the extracted
-        # tagged statement.
-        shared_src = "\n".join(ast.unparse(s) for s in shared_tile_body)
-        self.assertNotIn("producer_acquire(s)", shared_src)
-        # The role-local intermediate keeps every warp in the shared while
-        # after role-local mainloop work, so existing CTA-wide barriers must
-        # be preserved rather than stripped recursively.
-        self.assertIn("if needs_barrier:\n    cute.arch.sync_threads()", shared_src)
-        self.assertIn("cute.arch.sync_threads()", shared_src)
-        # The role-local while body should hold the tagged stmt.
-        rl_src = "\n".join(ast.unparse(s) for s in rl_while.body)
-        self.assertIn("producer_acquire(s)", rl_src)
-
-    def test_role_local_tile_body_merges_extracted_blocks_by_predicate(
-        self,
-    ) -> None:
-        """Multiple top-level TMA-load-tagged runs separated by shared
-        statements partition into multiple ``role_blocks_extracted``
-        entries with the same role predicate. The role-local consumer
-        MUST merge them into a single role-local ``while`` so per-tile
-        ordering of the role's statements is preserved -- emitting one
-        loop per extracted block would run all tiles' first chunk
-        before the second chunk and break AB-pipeline ordering."""
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=1)
-        layout = self._make_minimal_layout()
-        shared_a = self._stmt("a = 1")
-        tma_load_x = self._stmt("tma_pipeline.producer_acquire(s_x)")
-        shared_b = self._stmt("b = 2")
-        tma_load_y = self._stmt("tma_pipeline.producer_acquire(s_y)")
-        shared_c = self._stmt("c = 3")
-        body = [shared_a, tma_load_x, shared_b, tma_load_y, shared_c]
-        stub_df.cute_state.register_tcgen05_per_tile_stmts([tma_load_x, tma_load_y])
-        stub_df.cute_state.register_tcgen05_tma_load_role_stmts(
-            [tma_load_x, tma_load_y]
-        )
-        partition = splitter._partition_tcgen05_role_blocks(stub_df, body)
-        # Sanity: partitioner produced two extracted blocks.
-        self.assertEqual(len(partition.role_blocks_extracted), 2)
-        role_local_whiles, _ = splitter._build_tcgen05_persistent_tile_body_role_local(
-            stub_df, layout, partition
-        )
-        # Consumer merges them into one loop per unique predicate.
-        self.assertEqual(len(role_local_whiles), 1)
-        rl_while = role_local_whiles[0]
-        loop_body_src = "\n".join(ast.unparse(s) for s in rl_while.body[-1].body)
-        # Both tagged stmts must appear in the same loop body, in
-        # source order (x before y).
-        x_pos = loop_body_src.find("producer_acquire(s_x)")
-        y_pos = loop_body_src.find("producer_acquire(s_y)")
-        self.assertNotEqual(x_pos, -1)
-        self.assertNotEqual(y_pos, -1)
-        self.assertLess(x_pos, y_pos)
-
-    def test_role_local_tile_body_orders_tma_before_exec_before_epi(self) -> None:
-        """The exec role may be tagged earlier in source order because
-        acc-fragment setup is emitted before TMA partition setup. The
-        epi role may be tagged even later from the store path. The role-local
-        consumer still emits TMA-load before MMA-exec before epi so producer
-        work reaches the AB pipeline first and accumulator stages are published
-        before epilogue warps consume them."""
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=1)
-        layout = self._make_minimal_layout()
-        mma_exec = self._stmt("acc_pipeline.producer_acquire(s_exec)")
-        tma_load = self._stmt("tma_pipeline.producer_acquire(s_tma)")
-        epi = self._stmt("acc_pipeline.consumer_wait(s_epi)")
-        body = [epi, mma_exec, tma_load]
-        stub_df.cute_state.register_tcgen05_per_tile_stmts([epi, mma_exec, tma_load])
-        stub_df.cute_state.register_tcgen05_epi_role_stmts([epi])
-        stub_df.cute_state.register_tcgen05_mma_exec_role_stmts([mma_exec])
-        stub_df.cute_state.register_tcgen05_tma_load_role_stmts([tma_load])
-        partition = splitter._partition_tcgen05_role_blocks(stub_df, body)
-
-        role_local_whiles, _ = splitter._build_tcgen05_persistent_tile_body_role_local(
-            stub_df, layout, partition
-        )
-
-        self.assertEqual(len(role_local_whiles), 3)
-        self.assertEqual(
-            ast.unparse(role_local_whiles[0].test), "__test_tma_load_warp__"
-        )
-        self.assertEqual(
-            ast.unparse(role_local_whiles[1].test), "__test_mma_exec_warp__"
-        )
-        self.assertEqual(ast.unparse(role_local_whiles[2].test), "__test_epi_warp__")
-
-    def test_role_local_while_uses_layout_cluster_m(self) -> None:
-        """The role-local scheduler MUST use the same cluster shape as
-        the shared scheduler so it visits tiles in the same order. The
-        shared scheduler in ``_build_tcgen05_persistent_prelude`` uses
-        ``(layout.cluster_m, 1, 1)``; if ``_build_role_local_while``
-        hardcoded ``(1, 1, 1)`` instead, role-local and shared would
-        diverge for ``cluster_m > 1`` and break AB-pipeline ordering
-        between TMA-load and consumer warps."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=1)
-        layout = self._make_minimal_layout(cluster_m=2)
-        prefetch = self._stmt("tma_pipeline.producer_acquire(state)")
-        role_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="__test_tma_load_warp__", stmts=[prefetch]
-        )
-        emitted = splitter._build_role_local_while(
-            stub_df, layout, role_block, scheduler_var_prefix="rl_cluster_test"
-        )
-        # The PersistentTileSchedulerParams call site must reference
-        # cluster_m=2 in the cluster shape tuple.
-        body_srcs = [ast.unparse(stmt) for stmt in emitted.body]
-        params_srcs = [
-            src for src in body_srcs if "PersistentTileSchedulerParams" in src
-        ]
-        self.assertEqual(len(params_srcs), 1)
-        self.assertIn("(2, 1, 1)", params_srcs[0])
-
-    def test_role_local_while_skips_pdl_wait_without_two_cta(self) -> None:
-        """The Quack PDL wait is paired with the two-CTA launch-dependents."""
-        from helion._compiler.cute.tcgen05.scheduler_pids import (
-            Tcgen05PersistentProgramIDs,
-        )
-
-        stub_df, splitter = self._make_role_local_stubs(num_pid_dims=1)
-        layout = self._make_minimal_layout(cluster_m=2)
-        prefetch = self._stmt("tma_pipeline.producer_acquire(state)")
-        role_block = Tcgen05PersistentProgramIDs._PersistentRoleBlock(
-            role_predicate="__test_tma_load_warp__", stmts=[prefetch]
-        )
-        with (
-            patch.object(
-                Tcgen05PersistentProgramIDs,
-                "_tcgen05_is_two_cta",
-                return_value=False,
-            ),
-            patch.object(
-                Tcgen05PersistentProgramIDs,
-                "_tcgen05_tma_load_role_predicate",
-                return_value="__test_tma_load_warp__",
-            ),
-        ):
-            emitted = splitter._build_role_local_while(
-                stub_df,
-                layout,
-                role_block,
-                scheduler_var_prefix="rl_non_two_cta_pdl",
-            )
-
-        self.assertNotIn("cute.arch.griddepcontrol_wait()", ast.unparse(emitted))
 
 
 @onlyBackends(["cute"])
@@ -22749,7 +20755,7 @@ class TestPerKiterTmaBuilders(unittest.TestCase):
             ),
             self.assertRaisesRegex(
                 exc.BackendUnsupported,
-                "requires exactly nvidia-cutlass-dsl==4.7.0",
+                "requires exactly nvidia-cutlass-dsl==4.8.1",
             ),
         ):
             build("cutlass.BFloat16")
@@ -24689,36 +22695,6 @@ def _cute_tuple_reduce_transposed(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def _cute_dot_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = hl.dot(a[tm, tk], b[tk, tn], acc=acc)
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
-def _cute_addmm_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
 def _cute_slice_store_of_transposed_slice(x: torch.Tensor) -> torch.Tensor:
     """``out[tile_m, :] = x[:, tile_m]``: the slot's slice is addressed by the
     load's reduction block, so both dims of the value re-bind."""
@@ -25412,25 +23388,6 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
         )
         torch.testing.assert_close(rows, expected_rows, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(columns, expected_columns, rtol=1e-4, atol=1e-4)
-
-    def test_matmul_transposed_accumulator_rejected(self) -> None:
-        # Tracing admits ``acc=t.T`` with equal block sizes; Triton adds the
-        # blockwise t.T to the product, the SIMT fallback adds each thread's
-        # own element, so the accumulator is checked positionally and refused.
-        a = torch.randn(64, 32, device=DEVICE)
-        b = torch.randn(32, 64, device=DEVICE)
-        t = torch.randn(64, 64, device=DEVICE)
-        for kernel in (
-            _cute_dot_transposed_accumulator,
-            _cute_addmm_transposed_accumulator,
-        ):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    exc.BackendUnsupported, "at the position of another block's lane"
-                ),
-            ):
-                code_and_output(kernel, (a, b, t), block_sizes=[16, 16, 32])
 
     def test_consistent_join_stays_exact(self) -> None:
         torch.manual_seed(0)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
@@ -17,15 +16,15 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import output_only
 from helion._testing import padded_range_kernels
 from helion._testing import skipIfCute
 from helion._testing import skipIfMetal
-from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
@@ -1264,6 +1263,119 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(low, (x + 1).amin(-1), equal_nan=True)
         torch.testing.assert_close(high, (x + 1).amax(-1), equal_nan=True)
 
+    @onlyBackends(["triton"])
+    def test_stack_quotient_materializes_its_masked_lanes(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def row_sums(x, y, shift: hl.constexpr, denom: hl.constexpr):
+            out = torch.empty((2,), dtype=torch.float32, device=x.device)
+            for tile in hl.tile(x.numel(), block_size=8):
+                quotient = (x[tile] + shift) / (y[tile] + denom)
+                stacked = torch.stack((quotient, quotient)).float()
+                out[:] = (stacked - shift / denom).sum(1)
+            return out
+
+        # The eighth lane overflows in fp16 and rounds at a finite value in bf16.
+        for dtype, shift, denom in (
+            (torch.float16, 65504.0, 0.5),
+            (torch.bfloat16, 256.0, 3.0),
+        ):
+            with self.subTest(dtype=dtype):
+                x = torch.full((7,), -shift, dtype=dtype, device=DEVICE)
+                y = torch.full_like(x, denom)
+                quotient = (x + shift) / (y + denom)
+                expected = (
+                    torch.stack((quotient, quotient)).float() - shift / denom
+                ).sum(1)
+                _, result = code_and_output(row_sums, (x, y, shift, denom))
+                torch.testing.assert_close(result, expected)
+
+    @onlyBackends(["triton"])
+    def test_stack_preserves_a_rounded_half_intermediate(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def row_sums(x, y):
+            out = torch.empty(2, dtype=torch.float32, device=x.device)
+            for tile in hl.tile(x.numel(), block_size=8):
+                q = ((x[tile] + 2048.0) + 1.0) / (y[tile] + 3.0)
+                stacked = torch.stack((q, q)).float()
+                out[:] = torch.floor(stacked - 682.625).sum(1)
+            return out
+
+        x = torch.full((7,), 4, dtype=torch.float16, device=DEVICE)
+        y = torch.zeros_like(x)
+        q = ((x + 2048.0) + 1.0) / (y + 3.0)
+        expected = torch.floor(torch.stack((q, q)).float() - 682.625).sum(1)
+        _, actual = code_and_output(row_sums, (x, y))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @onlyBackends(["triton"])
+    def test_masked_comparison_keeps_wrapped_inputs_out_of_the_sum(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def count(x):
+            out = torch.empty(1, dtype=torch.int64, device=x.device)
+            for tile in hl.tile(x.numel(), block_size=8):
+                v = (x[tile] + (1 << 62)) * 4 + 1
+                out[0] = (v <= 1).sum()
+            return out
+
+        x = torch.ones(7, dtype=torch.int64, device=DEVICE)
+        _, actual = code_and_output(count, (x,))
+        torch.testing.assert_close(actual, torch.zeros_like(actual))
+
+    @onlyBackends(["triton"])
+    def test_custom_range_reduction_keeps_wide_integer_elements(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def products(x):
+            out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+            for row in hl.grid(x.size(0)):
+                values = hl.load(x, [row, hl.arange(200)])
+                out[row] = hl.reduce(torch.mul, values, dim=0, other=1.0)
+            return out
+
+        x = torch.ones((2, 200), dtype=torch.int64, device=DEVICE)
+        x[:, 0] = 16777217
+        _, actual = code_and_output(products, (x,))
+        torch.testing.assert_close(actual, x.prod(1), rtol=0, atol=0)
+
+    @onlyBackends(["triton"])
+    def test_padded_stack_retains_the_real_product_identity(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def product(x, custom: hl.constexpr):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.numel(), block_size=8):
+                v = x[tile] + 1
+                stacked = torch.stack((v, v, v))
+                if custom:
+                    out[tile] = hl.reduce(torch.mul, stacked, dim=0, other=1.0)
+                else:
+                    out[tile] = stacked.prod(0)
+            return out
+
+        x = torch.tensor(
+            [1, 2, 3, 4, 2**20, 2**20 + 1, 0, -2, 5, -1, -3, 7, 11],
+            device=DEVICE,
+            dtype=torch.int64,
+        )
+        expected = (x + 1) ** 3
+        for custom in (False, True):
+            with self.subTest(custom=custom):
+                _, actual = code_and_output(product, (x, custom))
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @onlyBackends(["triton"])
+    def test_unknown_boolean_stack_uses_a_boolean_mask_range(self):
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def compare(x):
+            out = torch.empty_like(x, dtype=torch.int64)
+            for tile in hl.tile(x.numel(), block_size=8):
+                v = hl.full([tile], True, torch.bool)
+                s = torch.stack((v, v, v))
+                out[tile] = (s < True).long().sum(0)
+            return out
+
+        x = torch.zeros(8, device=DEVICE, dtype=torch.int64)
+        _, result = code_and_output(compare, (x,))
+        torch.testing.assert_close(result, torch.zeros_like(x))
+
     def test_sum_of_product_with_infinite_padded_lanes(self):
         """Zero times inf is NaN, not 0: ``x * (1.0 / z)`` with ``z`` loaded as
         0 in the padded lane (N=3 pads to 4) has NaN there, which the sum must
@@ -2128,7 +2240,6 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(hi, torch.argmax(x[:, 1::2], dim=-1))
         torch.testing.assert_close(lo, x[:, 8:32].amin(dim=-1))
 
-    @skipIfRocm("ROCm Triton worker crashes while compiling this reduction kernel")
     def test_reduction_loops_integer_values(self):
         """Test that reduction_loops with integer values works (issue #345 fix)."""
 
@@ -3292,10 +3403,7 @@ class TestReductions(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton", "cute"])
     @xfailIfFn(
-        lambda: (
-            _get_backend() in ("triton", "tileir")
-            and os.environ.get("HELION_INTERPRET") != "1"
-        ),
+        lambda: _get_backend() in ("triton", "tileir") and not in_ref_eager_mode(),
         "Triton lowers the view as a tl.reshape of the range's 8 padded lanes "
         "to its length, 5, which does not compile",
     )
@@ -3395,7 +3503,7 @@ class TestReductions(RefEagerTestBase, TestCase):
             }
         self.assertEqual(chunks, {64: 64, 128: 32})
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager(
         "promoted-seed reduction_loops is only materialized in compiled mode"
     )
@@ -3652,10 +3760,19 @@ def _integer_loop_model(source, x, *, return_scratch=False):
         events.append(op)
         return np.full(threads, v, dtype=a.dtype)
 
+    def wrapping(dtype):
+        # The DSL's integer constructors wrap; numpy's refuse a Python int
+        # outside the dtype, such as the sign bit a keyed extremum flips.
+        return lambda value: np.asarray(value).astype(dtype)[()]
+
     ns = {
         "np": np,
         "operator": operator,
-        "cutlass": SimpleNamespace(Int32=np.int32, Int64=np.int64),
+        # Uint32 is the key dtype of an Int32 extremum that the loop carries
+        # (``math_templates.nan_extremum_expr``).
+        "cutlass": SimpleNamespace(
+            Int32=wrapping(np.int32), Int64=np.int64, Uint32=wrapping(np.uint32)
+        ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
                 thread_idx=lambda: (np.arange(threads, dtype=np.int32), 0, 0),

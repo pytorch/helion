@@ -52,6 +52,7 @@ V-loop (a packet's lanes, one fragment slot per lane) that happens in
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from collections import OrderedDict
 from dataclasses import dataclass
 import functools
@@ -133,6 +134,73 @@ FUSE_CARRY_SOURCE_ATTR = "_helion_fuse_carry_source"
 FUSE_CARRY_TWIN_ATTR = "_helion_fuse_carry_twin"
 
 _PERSISTENT_BRANCH_VEC_LOAD = "_helion_persistent_branch_vec_load"
+
+
+def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
+    """This pass's register caches in ``body`` that the body proves private,
+    each with its slot reads and writes (``ast.dump`` of each subscript,
+    without attributes): memory of the thread alone, which no tensor access
+    can alias.
+
+    A cache counts where its name, of ``FUSE_CACHE_PREFIX``, is bound once,
+    by ``cute.make_rmem_tensor`` (a shared-memory cache is no register
+    fragment), and every other use of the name subscripts it at an index of
+    names, constants and arithmetic, so the fragment never escapes into a
+    call, an alias or an attribute.  ``vectorize_affine_tile_lanes`` then
+    loads and stores a sweep's elements as packets beside the cache's
+    slots."""
+    allocations: Counter[str] = Counter()
+    escaped: set[str] = set()
+    accesses: dict[str, set[str]] = {}
+
+    def plain_index(index: ast.expr) -> bool:
+        return all(
+            isinstance(
+                part,
+                (
+                    ast.Name,
+                    ast.Constant,
+                    ast.BinOp,
+                    ast.UnaryOp,
+                    ast.operator,
+                    ast.unaryop,
+                    ast.expr_context,
+                ),
+            )
+            for part in ast.walk(index)
+        )
+
+    def visit(node: ast.AST, parent: ast.AST | None) -> None:
+        if isinstance(node, ast.Name) and node.id.startswith(FUSE_CACHE_PREFIX):
+            if (
+                isinstance(parent, ast.Subscript)
+                and parent.value is node
+                and isinstance(parent.ctx, (ast.Load, ast.Store))
+                and plain_index(parent.slice)
+            ):
+                accesses.setdefault(node.id, set()).add(
+                    ast.dump(parent, include_attributes=False)
+                )
+            elif (
+                isinstance(parent, ast.Assign)
+                and len(parent.targets) == 1
+                and parent.targets[0] is node
+                and isinstance(parent.value, ast.Call)
+                and call_path_str(parent.value.func) == "cute.make_rmem_tensor"
+            ):
+                allocations[node.id] += 1
+            else:
+                escaped.add(node.id)
+        for child in ast.iter_child_nodes(node):
+            visit(child, node)
+
+    for statement in body:
+        visit(statement, None)
+    return {
+        name: frozenset(slots)
+        for name, slots in accesses.items()
+        if allocations[name] == 1 and name not in escaped
+    }
 
 
 def _pure_scalar_definition(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
@@ -707,6 +775,54 @@ def _unmasked_load_tensor_dtype(
         ):
             return tensor_dtypes.get(sub.value.id)
     return None
+
+
+_LOAD_TOKEN = "__fused_load__"
+
+
+def _load_token(key: str) -> ast.expr:
+    """The value of a tracked load in another load's key: a gather
+    ``in2[4 * tmp9 + h]`` through ``tmp9 = in1[...]`` keys alike in every
+    sweep that loads the same index element, whatever name each sweep binds
+    the index to.  The token reads the names the load's key reads, so that
+    what a key's names decide (which lanes read one element, which names
+    the sweeps keep stable) holds for the gather as for its index."""
+    names = ", ".join(sorted(_key_names(key)))
+    return ast.parse(
+        f"{_LOAD_TOKEN}({key!r}{', ' if names else ''}{names})", mode="eval"
+    ).body
+
+
+def _token_keys(key: str) -> list[str]:
+    """The keys of the tracked loads whose tokens (``_load_token``: the key,
+    then the names it reads) the load key ``key`` reads.  A token's own key
+    reads the tokens of the loads it gathers through, whose roots its
+    tracked roots already include."""
+    return [
+        node.args[0].value
+        for node in ast.walk(ast.parse(key, mode="eval"))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == _LOAD_TOKEN
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ]
+
+
+def _bound_once(
+    statements: list[ast.stmt], canonical: Callable[[str], str]
+) -> set[str]:
+    """The names the statements bind exactly once, anywhere in them, by
+    their ``canonical`` name: two names a later rename merges bind it
+    twice."""
+    counts: Counter[str] = Counter(
+        canonical(node.id)
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+    return {name for name, count in counts.items() if count == 1}
 
 
 def _contains_arch_attribute(node: ast.AST) -> bool:
@@ -1301,6 +1417,7 @@ class _CuteFuseTwoPassLoads:
         rename_groups: dict[str, str] | None = None,
         forwardable_tensors: Collection[str] = (),
         carry_vector_values: bool = True,
+        cache_gathers: bool = False,
     ) -> None:
         super().__init__()
         self._counter = 0
@@ -1319,6 +1436,9 @@ class _CuteFuseTwoPassLoads:
         # own maximum and rewrites the write sweep's before the cut, so a
         # carried value would skip the pair's rescale.
         self._carry_vector_values = carry_vector_values
+        # Whether a later sweep's gather through a cached index reads the
+        # first sweep's gather from the cache (``cute_cached_gathers``).
+        self._cache_gathers = cache_gathers
         self._constexpr_values = constexpr_values or {}
         # Names the final rename merges: the checks and liveness compare
         # canonical names.
@@ -2867,6 +2987,17 @@ class _CuteFuseTwoPassLoads:
             # first V-loop's (``_forwardable_packet_store``).
             forwarded_packets: dict[int, tuple[str, _PacketStore]] = {}
             packets_by_key: dict[str, _PacketStore] = {}
+            # The tracked loads' names, each read in a later load's key as the
+            # load's token (``_load_token``): a gather through a loaded index
+            # keys alike in every sweep that loads the index element.  Only
+            # under ``cute_cached_gathers``: holding the gathered values across
+            # the sweeps costs registers that can cost occupancy.
+            first_bound_once = (
+                _bound_once(first_container, self._canonical)
+                if self._cache_gathers
+                else set()
+            )
+            first_token_keys: dict[str, str] = {}
             for j, s in enumerate(first_container):
                 packet = (
                     None
@@ -2947,6 +3078,10 @@ class _CuteFuseTwoPassLoads:
                     # wrote, which is what a later sweep reads.
                     for load_id in [i for i, k in first_keys.items() if k == key]:
                         del first_keys[load_id]
+                    # So a gather through that load's value, which its token
+                    # spells, gathers through what was there.
+                    for name in [n for n, k in first_token_keys.items() if k == key]:
+                        del first_token_keys[name]
                     tracked_tensor_roots[key] = frozenset({root})
                     stored_keys.add(key)
                     continue
@@ -2970,7 +3105,13 @@ class _CuteFuseTwoPassLoads:
                     key = _canonical_load_text(
                         s.value,
                         {},
-                        first_definitions,
+                        {
+                            **first_definitions,
+                            **{
+                                name: _load_token(token_key)
+                                for name, token_key in first_token_keys.items()
+                            },
+                        },
                         tensor_dtypes=self._tensor_dtypes,
                     )
                     tracked[key] = (
@@ -2982,9 +3123,21 @@ class _CuteFuseTwoPassLoads:
                     )
                     tracked_statements[key] = s
                     first_keys[id(s)] = key
-                    tracked_tensor_roots[key] = _tensor_arg_roots(
-                        s.value, set(self._tensor_dtypes)
-                    )
+                    roots = _tensor_arg_roots(s.value, set(self._tensor_dtypes))
+                    # A gather also reads the tensors its index loads read.
+                    for token_key in _token_keys(key):
+                        token_roots = tracked_tensor_roots.get(token_key)
+                        roots = (
+                            None
+                            if roots is None or token_roots is None
+                            else roots | token_roots
+                        )
+                    tracked_tensor_roots[key] = roots
+                    if (
+                        kind != "vec"
+                        and self._canonical(s.targets[0].id) in first_bound_once
+                    ):
+                        first_token_keys[s.targets[0].id] = key
             # Later reduction sweeps may also read the first sweep's expensive
             # pure values: its pure inline asm (the Philox chain of a word0
             # ``hl.rand`` draw) whenever the policy fuses into registers, and
@@ -3090,6 +3243,13 @@ class _CuteFuseTwoPassLoads:
                 stores_elements = _stores_elements(
                     *new_body[first_loop_index : body_idx + 1]
                 )
+                # The matched loads' names, read in later keys as their tokens.
+                later_bound_once = (
+                    _bound_once(container_k, self._canonical)
+                    if self._cache_gathers
+                    else set()
+                )
+                later_tokens: dict[str, ast.expr] = {}
                 for j, s in enumerate(container_k):
                     if (
                         isinstance(s, ast.Assign)
@@ -3117,7 +3277,7 @@ class _CuteFuseTwoPassLoads:
                         key = _canonical_load_text(
                             s.value,
                             alias_k,
-                            definitions_at_load,
+                            {**definitions_at_load, **later_tokens},
                             tensor_dtypes=self._tensor_dtypes,
                         )
                         if self._key_reads(key) & unstable:
@@ -3175,6 +3335,11 @@ class _CuteFuseTwoPassLoads:
                         ):
                             matches.append((j, s.targets[0].id, key))
                             matched_keys.add(key)
+                            if (
+                                kind != "vec"
+                                and self._canonical(s.targets[0].id) in later_bound_once
+                            ):
+                                later_tokens[s.targets[0].id] = _load_token(key)
                 per_sweep_matches.append(matches)
                 # The per-lane loads of a forwarded packet's elements, under
                 # the conditions a forwarded scalar store's loads meet.
@@ -3953,6 +4118,7 @@ def fuse_two_pass_loads(
     rename_groups: dict[str, str] | None = None,
     forwardable_tensors: Collection[str] = (),
     carry_vector_values: bool = True,
+    cache_gathers: bool = False,
 ) -> list[ast.stmt]:
     """Apply two-pass load fusion to a list of statements (the device kernel
     body). Returns the (possibly modified) body.
@@ -4002,6 +4168,12 @@ def fuse_two_pass_loads(
     plain sweep, and under ``cute_cluster_warp_online`` the rolled
     online-softmax pair moves the first sweep's values into another frame.
 
+    ``cache_gathers`` (``cute_cached_gathers``) lets a later sweep's gather
+    through an index it loads as the first sweep does read the first sweep's
+    gather from the cache: a tracked load's name reads, in a later load's key,
+    as the load's token.  Off, such a gather reloads in every sweep, as the
+    cache's register cost then stays what it was.
+
     ``forwardable_tensors`` names kernel-local scratch tensors
     (``scratch_tensors.kernel_local_scratch``).  A later sweep's load of what
     a first sweep stored into one reads the stored value from the cache, as
@@ -4027,5 +4199,6 @@ def fuse_two_pass_loads(
         rename_groups=rename_groups,
         forwardable_tensors=forwardable_tensors,
         carry_vector_values=carry_vector_values,
+        cache_gathers=cache_gathers,
     )
     return transformer.transform(body)

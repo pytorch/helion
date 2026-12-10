@@ -12,14 +12,48 @@ import ast
 from typing import TYPE_CHECKING
 
 from .tcgen05_grouped_descriptors import WRAP_EXTENT
+from .tensormap_fetch_window import fetch_window_rows
+from .tensormap_fetch_window import row_shift_expr
+from .tensormap_fetch_window import window_overrun_expr
 
 if TYPE_CHECKING:
     from .tcgen05_flat_grouped_plan import FlatGroupedRnaSchedule
 
+# The template's operands are Float32 (``FlatRowLayout``).
+_FLOAT32_BYTES = 4
+
+# The warp that owns the operand maps' templates: the template's
+# ``init_tensormap_from_atom`` and ``update_tensormap`` calls name it.
+_OPERAND_MAP_WARP = 5
+
 # The scheduler may overwrite a work record as soon as all warp leaders
 # release it. Broadcast each leader's shared loads before acknowledging reuse.
+#
+# The B and D templates are encoded for the whole row-packed operand and
+# rewritten to one group's rows: they take the small allocation class
+# (``tensormap_alloc_class``), the B template unless the row operand holds
+# the large class's fetch window, which its maps then keep (the comment at
+# ``row_window_rows``). A B template that kept its class is cleared later,
+# by one elected lane with a barrier of its own
+# (``select_small_alloc_class``), ahead of the first map the window would
+# not fit behind. At a template's copy every lane of the owning warp clears
+# the selector. The lanes' stores are ordered ahead of the template's first
+# rewrite, in which one lane replaces fields of the template
+# (``update_tensormap``): a store of the encoded quadword that landed
+# behind that lane's would put back whatever the rewrite changed in it.
+# The output template is rewritten behind the block's ``sync_threads``;
+# the operand template is rewritten by its own warp right away, so that warp
+# synchronizes behind the clear, once per CTA. The A template is one group's
+# dense block and is only ever rewritten to another block of that extent, so
+# the class the driver encoded for it is valid for every group.
 _KERNEL = """
 from helion._compiler.cute._flash_runtime import ld_volatile_shared_u32
+if __native_wrapped_descriptors:
+    pass
+else:
+    if __native_row_fetch_window:
+        from helion._compiler.cute.tensormap_alloc_class import select_small_alloc_class
+    from helion._compiler.cute.tensormap_alloc_class import select_small_alloc_class_every_lane
 
 @cute.jit
 def _helion_warp_work_field(work_tile, index):
@@ -137,6 +171,7 @@ def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_
         tcgen05_grouped_d_tensormap_desc_ptr = tcgen05_grouped_d_tensormap_manager.get_tensormap_ptr(tcgen05_grouped_d_tensormap_ptr, cute.AddressSpace.generic)
         tcgen05_grouped_d_tensormap_smem_ptr = cute.recast_ptr(tcgen05_storage_pool + __native_rna_offset_d_descriptor, dtype=cutlass.Int64)
         tcgen05_grouped_d_tensormap_manager.init_tensormap_from_atom(tcgen05_tma_store_atom, tcgen05_grouped_d_tensormap_smem_ptr, 0)
+        select_small_alloc_class_every_lane(tcgen05_grouped_d_tensormap_smem_ptr, 0)
         tcgen05_grouped_d_tensormap_manager.fence_tensormap_initialization()
         tcgen05_grouped_d_tensormap_last_group = cutlass.Int32(-1)
     tcgen05_kernel_desc = type('Tcgen05KernelDesc', (), {'cta_tile_shape_mnk': (128, 128, __native_rna_block_k), 'c_layout': cutlass.utils.layout.LayoutEnum.COL_MAJOR, 'c_dtype': cutlass.Float32, 'acc_dtype': cutlass.Float32, 'epilog_sync_bar_id': cutlass.Int32(2), 'epilogue_warp_id': (cutlass.Int32(0), cutlass.Int32(1), cutlass.Int32(2), cutlass.Int32(3)), 'num_c_stage': cutlass.Int32(2), 'use_2cta_instrs': False})()
@@ -189,21 +224,37 @@ def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_
                 tcgen05_grouped_b_tma = cute.domain_offset((cutlass.Int32(__native_rna_wrap_extent) - tcgen05_grouped_problem_m, None), tma_tensor_b[None, None, cutlass.Int32(__native_rna_wrap_extent), tcgen05_grouped_a_row_base + cutlass.Int64(tcgen05_grouped_problem_m)])
                 gB_tma = cute.local_tile(tcgen05_grouped_b_tma, (128, __native_rna_block_k), (tcgen05_grouped_cta_tile_idx_m, None))
             else:
+                if __native_row_fetch_window:
+                    tcgen05_grouped_tensormap_row_shift = __native_row_shift
                 tcgen05_grouped_tensormap_group_changed = tcgen05_grouped_metadata_idx != tcgen05_grouped_tensormap_last_group
                 if tcgen05_grouped_tensormap_group_changed:
                     if not tcgen05_grouped_tensormap_init_done:
                         tcgen05_grouped_tensormap_manager.init_tensormap_from_atom(tma_atom_a, tcgen05_grouped_tensormap_a_smem_ptr, 5)
                         tcgen05_grouped_tensormap_manager.init_tensormap_from_atom(tma_atom_b, tcgen05_grouped_tensormap_b_smem_ptr, 5)
+                        if __native_row_fetch_window:
+                            pass
+                        else:
+                            select_small_alloc_class_every_lane(tcgen05_grouped_tensormap_b_smem_ptr, 5)
+                            cute.arch.sync_warp()
                         tcgen05_grouped_tensormap_manager.fence_tensormap_initialization()
                         tcgen05_grouped_tensormap_init_done = cutlass.Boolean(True)
                     tcgen05_grouped_tensormap_a_base = b_grouped.iterator + cutlass.Int32(tcgen05_grouped_group_idx) * cutlass.Int32(b_grouped.layout.stride[0])
                     tcgen05_grouped_tensormap_real_a = cute.make_tensor(tcgen05_grouped_tensormap_a_base, cute.make_layout((tcgen05_grouped_problem_n, tcgen05_grouped_problem_k), stride=(b_grouped.layout.stride[1], b_grouped.layout.stride[2])))
-                    tcgen05_grouped_tensormap_b_base = a_packed.iterator + cutlass.Int32(tcgen05_grouped_a_element_base)
-                    tcgen05_grouped_tensormap_real_b = cute.make_tensor(tcgen05_grouped_tensormap_b_base, cute.make_layout((tcgen05_grouped_problem_m, tcgen05_grouped_problem_k), stride=(a_packed.layout.stride[0], a_packed.layout.stride[1])))
+                    if __native_row_fetch_window:
+                        tcgen05_grouped_tensormap_b_base = a_packed.iterator + (cutlass.Int32(tcgen05_grouped_a_element_base) - tcgen05_grouped_tensormap_row_shift * cutlass.Int32(a_packed.layout.stride[0]))
+                        tcgen05_grouped_tensormap_real_b = cute.make_tensor(tcgen05_grouped_tensormap_b_base, cute.make_layout((tcgen05_grouped_problem_m + tcgen05_grouped_tensormap_row_shift, tcgen05_grouped_problem_k), stride=(a_packed.layout.stride[0], a_packed.layout.stride[1])))
+                        if __native_row_window_overrun:
+                            __native_drop_row_fetch_window
+                    else:
+                        tcgen05_grouped_tensormap_b_base = a_packed.iterator + cutlass.Int32(tcgen05_grouped_a_element_base)
+                        tcgen05_grouped_tensormap_real_b = cute.make_tensor(tcgen05_grouped_tensormap_b_base, cute.make_layout((tcgen05_grouped_problem_m, tcgen05_grouped_problem_k), stride=(a_packed.layout.stride[0], a_packed.layout.stride[1])))
                     tcgen05_grouped_tensormap_manager.update_tensormap((tcgen05_grouped_tensormap_real_a, tcgen05_grouped_tensormap_real_b), (tma_atom_a, tma_atom_b), (tcgen05_grouped_tensormap_a_ptr, tcgen05_grouped_tensormap_b_ptr), 5, (tcgen05_grouped_tensormap_a_smem_ptr, tcgen05_grouped_tensormap_b_smem_ptr))
                     tcgen05_grouped_tensormap_last_group = tcgen05_grouped_metadata_idx
                 gA_tma = cute.local_tile(tma_tensor_a, (128, __native_rna_block_k), (tcgen05_grouped_cta_tile_idx_n, None))
-                gB_tma = cute.local_tile(tma_tensor_b, (128, __native_rna_block_k), (tcgen05_grouped_cta_tile_idx_m, None))
+                if __native_row_fetch_window:
+                    gB_tma = cute.local_tile(cute.domain_offset((tcgen05_grouped_tensormap_row_shift, None), tma_tensor_b), (128, __native_rna_block_k), (tcgen05_grouped_cta_tile_idx_m, None))
+                else:
+                    gB_tma = cute.local_tile(tma_tensor_b, (128, __native_rna_block_k), (tcgen05_grouped_cta_tile_idx_m, None))
             gA_tma_part = tma_thr_mma.partition_A(gA_tma)
             gB_tma_part = tma_thr_mma.partition_B(gB_tma)
             tma_sA, tma_gA = cute.nvgpu.cpasync.tma_partition(tma_atom_a, 0, tma_cta_layout, cute.group_modes(sA, 0, cute.rank(sA) - 1), cute.group_modes(gA_tma_part, 0, cute.rank(gA_tma_part) - 1))
@@ -398,9 +449,9 @@ def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_
                     tcgen05_epilog_sync_barrier.arrive_and_wait()
                     tcgen05_c_buffer = (tcgen05_tma_store_role_tile * cutlass.Int32(tcgen05_subtile_count) + cutlass.Int32(_tcgen05_subtile)) % cutlass.Int32(2)
                     cute.copy(tcgen05_tiled_copy_r2s, tcgen05_tRS_rD, tcgen05_tRS_sD[None, None, None, tcgen05_c_buffer])
-                    cute.arch.fence_view_async_shared()
                     tcgen05_epilog_sync_barrier.arrive_and_wait()
                     if tcgen05_warp_idx == cutlass.Int32(0):
+                        cute.arch.fence_view_async_shared()
                         cute.copy(tcgen05_tma_store_atom, tcgen05_bSG_sD[None, tcgen05_c_buffer], tcgen05_bSG_gD[None, cutlass.Int32(_tcgen05_subtile)], tma_desc_ptr=tcgen05_grouped_d_tensormap_desc_ptr)
                         tcgen05_c_pipeline.producer_commit()
                 if tcgen05_epi_active:
@@ -511,10 +562,60 @@ def render_flat_grouped_rna_kernel(schedule: FlatGroupedRnaSchedule) -> str:
         "__native_rna_offset_d": offsets["tcgen05_sD_ptr"],
         "__native_rna_offset_prefix": offsets["tcgen05_prefix_ptr"],
     }
+    # The dynamic policy rewrites both operand maps for every group. A
+    # group's last row tile sticks out of the row operand's map, and such a
+    # box costs time in the small allocation class, so the row template keeps
+    # the large class and its fetch window (``tensormap_fetch_window``) where
+    # the operand holds the window: the map of a shorter group starts
+    # ``row_shift`` rows in front of the group. The shift counts whole rows,
+    # and a group's base need not lie on one (``project_flat_interval``: a
+    # wrap in the offsets' width may put a valid base inside a row). The
+    # window then need not fit between the map's base and the operand's end,
+    # so before such a group's map is published the row template takes the
+    # small class, for the rest of the CTA's groups
+    # (``tensormap_alloc_class.select_small_alloc_class``). An operand below
+    # the window takes it at the template's initialization.
+    # The weights' map only moves from group to group:
+    # every group's has the extents the host built the map for (one group's
+    # matrix), and its rows (the K rows; the columns are its contiguous
+    # dimension) are whole ``block_k`` tiles, so no box row lies outside it.
+    row_layout = schedule.provider.a
+    row_window_rows = fetch_window_rows(
+        _FLOAT32_BYTES, row_layout.row_stride, row_layout.elements
+    )
+    expressions = (
+        {
+            "__native_row_shift": row_shift_expr(
+                row_window_rows,
+                "tcgen05_grouped_problem_m",
+                f"tcgen05_grouped_a_element_base // {row_layout.row_stride}",
+            ),
+            "__native_row_window_overrun": window_overrun_expr(
+                _FLOAT32_BYTES,
+                "tcgen05_grouped_a_element_base - tcgen05_grouped_tensormap_row_shift"
+                f" * {row_layout.row_stride}",
+                row_layout.elements,
+            ),
+        }
+        if row_window_rows is not None
+        else {}
+    )
 
     permit_sites = {"allocate": 0, "relinquish_alloc_permit": 0}
 
     class Substitute(ast.NodeTransformer):
+        def branch(self, statements: list[ast.stmt]) -> list[ast.stmt]:
+            """The statements of a selected template branch; a selection
+            inside it contributes its own statements."""
+            selected: list[ast.stmt] = []
+            for statement in statements:
+                visited = self.visit(statement)
+                if isinstance(visited, list):
+                    selected.extend(visited)
+                elif visited is not None:
+                    selected.append(visited)
+            return selected
+
         def visit_Assign(self, node: ast.Assign) -> ast.AST | None:
             if (
                 schedule.tma_rn
@@ -535,10 +636,9 @@ def render_flat_grouped_rna_kernel(schedule: FlatGroupedRnaSchedule) -> str:
                 isinstance(node.test, ast.Name)
                 and node.test.id == "__native_block_prefix"
             ):
-                selected = (
+                return self.branch(
                     node.body if schedule.block_prefix is not None else node.orelse
                 )
-                return [self.visit(statement) for statement in selected]
             if (
                 schedule.resident_ctas == 2
                 and isinstance(node.test, ast.Name)
@@ -588,11 +688,36 @@ def render_flat_grouped_rna_kernel(schedule: FlatGroupedRnaSchedule) -> str:
                 selected = (
                     node.body if schedule.descriptors is not None else node.orelse
                 )
-                return [
-                    self.visit(statement)
-                    for statement in selected
-                    if not isinstance(statement, ast.Pass)
-                ]
+                return self.branch(
+                    [
+                        statement
+                        for statement in selected
+                        if not isinstance(statement, ast.Pass)
+                    ]
+                )
+            if (
+                isinstance(node.test, ast.Name)
+                and node.test.id == "__native_row_fetch_window"
+            ):
+                selected = node.body if row_window_rows is not None else node.orelse
+                return self.branch(
+                    [
+                        statement
+                        for statement in selected
+                        if not isinstance(statement, ast.Pass)
+                    ]
+                )
+            return self.generic_visit(node)
+
+        def visit_Expr(self, node: ast.Expr) -> ast.AST | list[ast.stmt]:
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "__native_drop_row_fetch_window"
+            ):
+                return ast.parse(
+                    "select_small_alloc_class("
+                    f"tcgen05_grouped_tensormap_b_smem_ptr, {_OPERAND_MAP_WARP})"
+                ).body
             return self.generic_visit(node)
 
         def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -616,6 +741,8 @@ def render_flat_grouped_rna_kernel(schedule: FlatGroupedRnaSchedule) -> str:
                 )
             if node.id in values:
                 return ast.Constant(value=values[node.id])
+            if node.id in expressions:
+                return ast.parse(expressions[node.id], mode="eval").body
             return node
 
     tree = Substitute().visit(ast.parse(_KERNEL))

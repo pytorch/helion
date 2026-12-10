@@ -223,33 +223,98 @@ def _add_on_every_rank(  # noqa: ANN202
 
 
 @triton.jit
-def _store_on_every_rank(  # noqa: ANN202
-    buffer_ptrs,  # noqa: ANN001
-    offset,  # noqa: ANN001
-    value,  # noqa: ANN001
-    world_size: tl.constexpr,
-    lanes: tl.constexpr,
+def _claim(counter, claims, first, end):  # noqa: ANN001, ANN202
+    """A root's next claimed task index after the ``first`` static ones, or
+    ``end`` (the root's static task count, which stops a reader of the ticket)
+    once none of the ``claims`` live tasks is left; the launch's last claim
+    resets the counter."""
+    ticket = tl.atomic_add(counter, 1, sem="relaxed", scope="gpu")
+    if ticket == claims - 1:
+        tl.atomic_xchg(counter, 0, sem="relaxed", scope="gpu")
+    task = (ticket + first).to(tl.int32)
+    return tl.where(task < claims, task, end).to(tl.uint64)  # a task-channel ticket
+
+
+@triton.jit
+def _group_total(live, key_tasks: tl.constexpr):  # noqa: ANN001, ANN202
+    """A claim group's tickets: each root's whole keys of live tasks."""
+    total = live[0] * 0
+    for i in tl.static_range(len(live)):
+        total += live[i] // key_tasks[i] * key_tasks[i]
+    return total
+
+
+@triton.jit
+def _group_tickets_before(  # noqa: ANN202
+    r,  # noqa: ANN001
+    live,  # noqa: ANN001
+    key_tasks: tl.constexpr,
+    rounds,  # noqa: ANN001
 ):
-    """Store one tagged uint64 word, relaxed at system scope, on every rank."""
-    ranks = tl.arange(0, lanes)
-    bases = tl.load(
-        buffer_ptrs.to(tl.pointer_type(tl.uint64)) + ranks,
-        mask=ranks < world_size,
-        other=0,
-    )
-    tl.inline_asm_elementwise(
-        "{ .reg .pred p; setp.ne.b32 p, $3, 0; "
-        "@p st.relaxed.sys.global.u64 [$1], $2; mov.u32 $0, 0; }",
-        "=r,l,l,r",
-        [
-            bases.to(tl.pointer_type(tl.uint64)) + offset,
-            tl.cast(value, tl.uint64) + tl.zeros([lanes], tl.uint64),
-            (ranks < world_size).to(tl.int32),
-        ],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
+    """The tickets of a claim group's rounds before round ``r`` (``_group_ticket``)."""
+    tickets = r * 0
+    for i in tl.static_range(len(live)):
+        tickets += key_tasks[i] * tl.minimum(
+            tl.maximum(r - rounds[i], 0), live[i] // key_tasks[i]
+        )
+    return tickets
+
+
+@triton.jit
+def _group_ticket(  # noqa: ANN202
+    ticket,  # noqa: ANN001
+    live,  # noqa: ANN001
+    key_tasks: tl.constexpr,
+    rounds,  # noqa: ANN001
+    end: tl.constexpr,
+):
+    """A claim group's ticket as ``root << 32 | task`` (``end`` past its last).
+
+    Root ``i`` of the group has ``live[i]`` live tasks, ``key_tasks[i]`` a key
+    (its slowest task axis); round ``r`` holds root ``i``'s tasks of key
+    ``r - rounds[i]``, the roots in order, so a consumer's key comes
+    ``rounds[i]`` rounds after its producers' (``rounds[i]`` may follow the
+    live keys)."""
+    t = ticket.to(tl.int32)
+    # The round of the ticket: the last one starting at or before it.
+    lo = t * 0
+    hi = t * 0
+    for i in tl.static_range(len(live)):
+        hi = tl.maximum(hi, rounds[i] + live[i] // key_tasks[i])
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        below = _group_tickets_before(mid, live, key_tasks, rounds) <= t
+        lo = tl.where(below, mid, lo)
+        hi = tl.where(below, hi, mid)
+    u = t - _group_tickets_before(lo, live, key_tasks, rounds)
+    root = t * 0 + len(live)
+    task = t * 0
+    for i in tl.static_range(len(live)):
+        j = lo - rounds[i]
+        on = (j >= 0) & (j < live[i] // key_tasks[i])
+        hit = on & (u < key_tasks[i]) & (root == len(live))
+        task = tl.where(hit, j * key_tasks[i] + u, task)
+        root = tl.where(hit, i, root)
+        u = tl.where(on & (root == len(live)), u - key_tasks[i], u)
+    coded = (root.to(tl.uint64) << 32) | task.to(tl.uint64)
+    return tl.where(t < _group_total(live, key_tasks), coded, tl.cast(end, tl.uint64))
+
+
+@triton.jit
+def _group_claim(  # noqa: ANN202
+    counter,  # noqa: ANN001
+    first,  # noqa: ANN001
+    live,  # noqa: ANN001
+    key_tasks: tl.constexpr,
+    rounds,  # noqa: ANN001
+    end: tl.constexpr,
+):
+    """A claim group's next claimed ticket (``_group_ticket``) after the
+    ``first`` static ones; the launch's last claim resets the counter."""
+    ticket = tl.atomic_add(counter, 1, sem="relaxed", scope="gpu")
+    if ticket == _group_total(live, key_tasks) - 1:
+        tl.atomic_xchg(counter, 0, sem="relaxed", scope="gpu")
+    return _group_ticket(ticket + first, live, key_tasks, rounds, end)
 
 
 @triton.jit
@@ -319,15 +384,16 @@ def _scatter_cover(  # noqa: ANN202
     done,  # noqa: ANN001
     cover,  # noqa: ANN001
     votes,  # noqa: ANN001
-    tasks: tl.constexpr,
-    lanes: tl.constexpr,
-    keys: tl.constexpr,
+    tasks,  # noqa: ANN001
+    lanes,  # noqa: ANN001
+    keys,  # noqa: ANN001
     world_size: tl.constexpr,
     threads: tl.constexpr,
 ):
     """Mark the keys ``source``'s scatter tasks wrote this launch in the local
     cover table. 1 on every thread once each task recorded its rows or was
-    skipped, so an unmarked key is one no task wrote."""
+    skipped, so an unmarked key is one no task wrote. The layout arguments may
+    be runtime values: a reader loops over its sources with one copy of this."""
     parity = tl.cast(epoch & 1, tl.int64)
     tag = tl.cast(epoch, tl.uint32)
     remote = tl.load(ptrs.to(tl.pointer_type(tl.uint64)) + source)

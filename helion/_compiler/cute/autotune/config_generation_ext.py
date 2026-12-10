@@ -5,7 +5,9 @@
 (``generation.extension``). It owns these CuTe-specific parts of config
 generation:
 
-* the conditional neighbor prerequisites of paired PDL policies;
+* the conditional neighbor prerequisites of paired PDL policies, and the
+  default dependent-launch policy of a proved paired kernel in every search
+  whose benchmark cannot observe it (``repair_flat_config``);
 * the SIMT launch-thread repairs (``repair_flat_config``): ``num_threads``
   slots follow their block sizes, the collective warp MMA's ownership rule,
   flattened loop groups and simultaneous launch axes stay under 1024 threads,
@@ -37,11 +39,13 @@ from typing import NamedTuple
 from typing import cast
 
 from ...._utils import next_power_of_2
+from ....autotuner.benchmark_prelude import active_prelude
 from ....autotuner.config_fragment import EnumFragment
 from ....autotuner.config_spec import fit_thread_count
 from ....autotuner.search_surface import ConfigGenerationExtension
 from ....exc import AutotuneError
 from ....exc import InvalidConfig
+from ....runtime.config import _copy_config_structure
 from ....runtime.config_cache import ConfigSet
 from ...per_thread_planning import cap_auto_thread_axes
 from ...per_thread_planning import demote_auto_thread_axes
@@ -53,23 +57,62 @@ from ..cute_flash import FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS
 from ..cute_flash import FLASH_PERSISTENT_KEY
 from ..cute_flash import FLASH_PIPELINE_FAMILY_KEY
 from ..cute_flash import FLASH_ROW_SUM_SCHEDULE_KEY
+from ..cute_flash import FLASH_S_STAGE_KEY
 from ..cute_flash import FLASH_SOFTMAX_DISC_KEY
 from ..cute_flash import FLASH_SOFTMAX_LOWERING_KEY
 from ..cute_flash import _flash_resident_softmax_overrides
 from ..cute_flash import flash_exp2_packet_is_compound
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
 from ..cute_mma_dag import MMA_DAG_KEY
 from ..cute_mma_dag import MMA_DAG_OFF
+from ..cute_mma_dag import MMA_DAG_PARTITION_BALANCED
+from ..cute_mma_dag import MMA_DAG_PARTITION_ITEM
+from ..cute_mma_dag import MMA_DAG_PARTITION_KEY
+from ..cute_mma_dag import MMA_DAG_PARTITION_SKEW_KEY
 from ..cute_mma_dag import MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
 from ..cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
-from ..cute_mma_dag import MMA_DAG_TCGEN05
+from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
+from ..cute_mma_dag import paged_attention_release_lead_renders
 from ..flash_knobs import FLASH_COVERAGE_CHILD_PARENTS
+from ..flash_knobs import FLASH_SMALL_BIASED_KEY
+from ..packet_store_policy import store_policy_reaches_a_packet
+from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT
+from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_REVERSED
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_SOURCE
+from ..paged_attention_release import MMA_DAG_RELEASE_LEAD_DEFAULT
+from ..paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_GROUP
+from ..paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_KEY
+from ..paged_attention_shared_memory import MMA_DAG_VALUE_RING_KEY
+from ..paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_KEY
+from ..paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
 from ..pdl_release import CUTE_PDL_CAPTURE_RELEASE_CHOICES
 from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from ..pdl_release import CUTE_PDL_SPREAD_KEY
+from ..pdl_release import capture_policy_available
+from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import fit_reduction_threads
+from ..reduction_lanes import sequence_tile_holds_warp_lanes
+from ..search_surface import RegisterRunThreadsSpec
 from ..thread_budget import MAX_THREADS_PER_BLOCK
 from ..thread_budget import tile_level_axes
 from ..tile_packing import packed_grid_block
+from .mma_dag_surface import CAPTURE_POLICY
+from .mma_dag_surface import CAPTURE_POLICY_REQUIREMENTS
+from .mma_dag_surface import PAIRED_CAPTURE_SCHEDULE
+from .mma_dag_surface import PARTITION_TRANSPORT
+from .mma_dag_surface import SEARCHED_VALUE_RING_PARTITION
+from .mma_dag_surface import boundary_prefetch_ahead_needs
+from .mma_dag_surface import boundary_prefetch_cold_needs
+from .mma_dag_surface import boundary_prefetch_needs
+from .mma_dag_surface import kept_capture_policy
+from .mma_dag_surface import page_order_needs
+from .mma_dag_surface import partition_look_needs
+from .mma_dag_surface import value_ring_needs
+from .mma_dag_surface import value_ring_tiles_needs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -80,12 +123,35 @@ if TYPE_CHECKING:
     from ....autotuner.config_fragment import ConfigSpecFragment
     from ....autotuner.config_generation import ConfigGeneration
     from ....autotuner.config_generation import FlatConfig
+    from ....autotuner.config_spec import ConfigSpec
     from ....runtime.config import Config
     from ...backend import Backend
     from ..cute_flash import FlashStructuralLeaf
     from ..loop_nesting import TileLoopPath
     from ..thread_budget import TileAxis
     from .flash_search import FlashCoverageDesign
+
+
+# Random draws that can only render the generic lowering are left out of an
+# attention kernel's initial population when the seeds a search starts from
+# on an attention schedule number at least this many
+# (``CuteConfigGenerationExtension.admits_random_initial_flat``): enough to
+# start every copy of a pattern search and to fill a differential evolution's
+# first generation's choice of parents.
+MIN_SEEDS_WITHOUT_RANDOM_DRAWS = 16
+
+
+def launch_release_measured(config_spec: ConfigSpec) -> bool:
+    """Whether the search running now can rank ``cute_pdl_release="launch"``:
+    the kernel's searches sample it, which the bind decides from its
+    cycle-regime setting (``ConfigSpec.timed_in_sequence_cycles``,
+    ``search_surface.launch_release_observed``), and this one times its
+    candidates behind an active benchmark prelude, in back-to-back cycles
+    of the prelude's work and the candidate.  Read for each candidate a
+    search makes or admits (``CuteConfigGenerationExtension.
+    repair_flat_config``, ``search_surface._hold_proposed_launch_release``),
+    never into the search space, whose fingerprints the bind records."""
+    return config_spec.timed_in_sequence_cycles and active_prelude() is not None
 
 
 def cute_generation_extension(
@@ -478,8 +544,473 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
     def __init__(self, generation: ConfigGeneration) -> None:
         super().__init__(generation)
         self._flash_coverage_design_cache: FlashCoverageDesign | None = None
+        # Set while a row is decoded to read the partition it decodes to
+        # (``_decoded_partition``): the repairs that ask stand aside.
+        self._decoding_partition = False
 
     def conditional_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> Mapping[int, object]:
+        """Activate a paired schedule's coupled options together with their
+        prerequisites: a work partition and its range skew
+        (``_partition_neighbor_updates``), the dependent-launch policies
+        (``_pdl_neighbor_updates``), a boundary prefetch
+        (``_prefetch_neighbor_updates``) or the range-ahead prefetch
+        (``_prefetch_ahead_neighbor_updates``), a lead of the tail release
+        (``_release_lead_neighbor_updates``), a depth of the raw V ring
+        (``_value_ring_neighbor_updates``) or its count in tiles
+        (``_value_ring_tiles_neighbor_updates``), and a page order or the
+        reversed order's lead of its clipped page
+        (``_page_order_neighbor_updates``), and the spare warp's look for
+        a unit's lowest part (``_partition_look_neighbor_updates``)."""
+        return {
+            **self._partition_neighbor_updates(base, requested),
+            **self._pdl_neighbor_updates(base, requested),
+            **self._prefetch_neighbor_updates(base, requested),
+            **self._prefetch_ahead_neighbor_updates(base, requested),
+            **self._release_lead_neighbor_updates(base, requested),
+            **self._value_ring_neighbor_updates(base, requested),
+            **self._value_ring_tiles_neighbor_updates(base, requested),
+            **self._page_order_neighbor_updates(base, requested),
+            **self._partition_look_neighbor_updates(base, requested),
+        }
+
+    def _steps_onto_paired_knob(
+        self, base: FlatConfig, requested: FlatConfig, key: str, default: object
+    ) -> bool:
+        """Whether ``requested`` steps from ``base`` onto a value of the
+        paired option ``key`` other than ``default``, between two rows on
+        the paired schedule that hold one partition.
+
+        The steps of a page order, a lead of the clipped page, a ring depth
+        and a boundary prefetch share this: each takes what the value needs
+        of the row (``_slots``), and a step that also moves the partition is
+        the partition's."""
+        layout = self.generation._key_to_flat_indices
+        if key not in layout:
+            return False
+        schedule = layout[MMA_DAG_PASS_WARPS_KEY][0][0]
+        if any(
+            values[schedule] != MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+            for values in (base, requested)
+        ):
+            return False
+        slot = layout[key][0][0]
+        if requested[slot] == default or requested[slot] == base[slot]:
+            return False
+        if MMA_DAG_PARTITION_KEY in layout:
+            partition = layout[MMA_DAG_PARTITION_KEY][0][0]
+            if requested[partition] != base[partition]:
+                return False
+        return True
+
+    def _slots(self, needed: Mapping[str, object]) -> dict[int, object]:
+        """``needed`` by flat slot, for the options the search has."""
+        layout = self.generation._key_to_flat_indices
+        return {
+            layout[key][0][0]: value for key, value in needed.items() if key in layout
+        }
+
+    def _page_order_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto a page order other than the source's with what it
+        needs, and onto a lead of the clipped page with the reversed walk it
+        belongs to.
+
+        The warp that sorts a unit's pages into bucketed order is the
+        control warp of a one-unit CTA that the value-metadata transport
+        and a persistent partition use, and the reversed walk runs without
+        that transport, on one unit per CTA and, where the grid holds more
+        units than SMs, on the persistent partitions as well: there a step
+        onto the walk keeps its row's partition
+        (``mma_dag_surface.page_order_needs``). Normalization repairs an order
+        without them to the source's (``paged_attention_page_order_reason``)
+        and never changes another knob, so from such a config the step
+        alone would be an alias of where it started. A lead names a place
+        in the reversed walk and nothing beside another order, where
+        normalization drops it: a step onto one takes that order too, as a
+        step onto a range skew takes the balanced partition. A step that
+        also moves the partition is the partition's.
+        """
+        generation = self.generation
+        layout = generation._key_to_flat_indices
+        if MMA_DAG_PAGE_ORDER_KEY not in layout:
+            return {}
+        updates: dict[int, object] = {}
+        order = layout[MMA_DAG_PAGE_ORDER_KEY][0][0]
+        named = requested[order]
+        if self._steps_onto_paired_knob(
+            base,
+            requested,
+            MMA_DAG_CLIPPED_PAGE_LEAD_KEY,
+            MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT,
+        ):
+            named = updates[order] = MMA_DAG_PAGE_ORDER_REVERSED
+        elif not self._steps_onto_paired_knob(
+            base, requested, MMA_DAG_PAGE_ORDER_KEY, MMA_DAG_PAGE_ORDER_SOURCE
+        ):
+            return {}
+        facts = generation.config_spec.cute_mma_dag_facts
+        assert facts is not None
+        updates.update(self._slots(page_order_needs(facts.attention, named)))
+        return updates
+
+    def _value_ring_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto a depth of the raw V ring with what it needs, on one
+        unit per CTA.
+
+        A deeper ring has no value-metadata actor, and its CTA must hold it
+        in the device's shared memory, which a persistent partition's query
+        stages can leave no room for. Normalization repairs a depth without
+        those to the default's (``paged_attention_value_ring_reason``) and
+        never changes another knob, so from such a config the step alone
+        would be an alias of where it started. A search samples a depth
+        with one unit per CTA alone
+        (``mma_dag_surface.SEARCHED_VALUE_RING_PARTITION``), so the step
+        takes that partition from a persistent one that has room as well.
+        A step that also moves the partition is the partition's: its row
+        holds the default depth (``_repair_value_ring``).
+        """
+        if not self._steps_onto_paired_knob(
+            base, requested, MMA_DAG_VALUE_RING_KEY, PAIRED_DEFAULT_VALUE_RING
+        ):
+            return {}
+        generation = self.generation
+        layout = generation._key_to_flat_indices
+        ring = layout[MMA_DAG_VALUE_RING_KEY][0][0]
+        partition: object = MMA_DAG_PARTITION_ITEM
+        if MMA_DAG_PARTITION_KEY in layout:
+            partition = requested[layout[MMA_DAG_PARTITION_KEY][0][0]]
+        facts = generation.config_spec.cute_mma_dag_facts
+        assert facts is not None and facts.attention is not None
+        return self._slots(
+            {
+                **value_ring_needs(facts.attention, requested[ring], partition),
+                **SEARCHED_VALUE_RING_PARTITION,
+            }
+        )
+
+    def _value_ring_tiles_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto a raw V ring counted in tiles with what it needs.
+
+        That ring is a persistent CTA's, beside the default depth in pages
+        and without the value-metadata transport. Normalization repairs a
+        count without them to the ring in pages
+        (``paged_attention_value_ring_tiles_reason``) and never changes
+        another knob, so from a config with one unit per CTA the step alone
+        would be an alias of where it started: it takes the balanced
+        partition (or whole units where only those have room) with that
+        partition's transport, and a config already on a partition with
+        room keeps it (``mma_dag_surface.value_ring_tiles_needs``). A step
+        that also moves the partition is the partition's.
+        """
+        if not self._steps_onto_paired_knob(
+            base, requested, MMA_DAG_VALUE_RING_TILES_KEY, 0
+        ):
+            return {}
+        generation = self.generation
+        layout = generation._key_to_flat_indices
+        tiles = layout[MMA_DAG_VALUE_RING_TILES_KEY][0][0]
+        partition: object = MMA_DAG_PARTITION_ITEM
+        if MMA_DAG_PARTITION_KEY in layout:
+            partition = requested[layout[MMA_DAG_PARTITION_KEY][0][0]]
+        facts = generation.config_spec.cute_mma_dag_facts
+        assert facts is not None and facts.attention is not None
+        return self._slots(
+            value_ring_tiles_needs(facts.attention, requested[tiles], partition)
+        )
+
+    def _partition_look_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto the spare warp's look for a unit's lowest part with
+        what it needs.
+
+        That look is the balanced partition's. Normalization repairs it on
+        any other partition to the compute group's
+        (``paged_attention_partition_look_reason``) and never changes
+        another knob, so from such a config the step alone would be an
+        alias of where it started: it takes the balanced partition with
+        that partition's transport (``mma_dag_surface.partition_look_needs``).
+        A step that also moves the partition is the partition's.
+        """
+        if not self._steps_onto_paired_knob(
+            base, requested, MMA_DAG_PARTITION_LOOK_KEY, MMA_DAG_PARTITION_LOOK_GROUP
+        ):
+            return {}
+        return self._slots(partition_look_needs())
+
+    def _repair_value_ring(self, flat_config: FlatConfig) -> None:
+        """Keep the raw V ring at its default depth in a row on a
+        persistent partition.
+
+        A search samples a deeper ring with one unit per CTA alone
+        (``mma_dag_surface.SEARCHED_VALUE_RING_PARTITION``): a step onto a
+        depth takes that partition (``_value_ring_neighbor_updates``), and
+        every other row that names a depth beside a persistent partition (a
+        draw, a step onto the partition, a seed or a cached config) is the
+        row of that partition at the default depth. The config contract
+        still admits a depth a persistent CTA holds: a config outside a
+        search keeps it, and so does a search under a fixed override of the
+        depth.
+        """
+        generation = self.generation
+        layout = generation._key_to_flat_indices
+        if (
+            self._decoding_partition
+            or MMA_DAG_VALUE_RING_KEY not in layout
+            or MMA_DAG_VALUE_RING_KEY in generation._override_values
+        ):
+            return
+        ring = layout[MMA_DAG_VALUE_RING_KEY][0][0]
+        if flat_config[ring] == PAIRED_DEFAULT_VALUE_RING:
+            return
+        if (
+            MMA_DAG_PARTITION_KEY not in generation._override_values
+            and MMA_DAG_PARTITION_SKEW_KEY not in generation._override_values
+            and MMA_DAG_PARTITION_KEY in layout
+            and flat_config[layout[MMA_DAG_PARTITION_KEY][0][0]]
+            == MMA_DAG_PARTITION_ITEM
+        ):
+            # Normalization moves no row off one unit per CTA, so without
+            # fixed overrides the slot is the row's partition. An override
+            # layered over the decoded row can move it: a range skew other
+            # than zero takes the balanced partition for every paired row
+            # (``mma_dag_surface.take_overridden_partition_transport``).
+            return
+        if self._decoded_partition(flat_config) != MMA_DAG_PARTITION_ITEM:
+            flat_config[ring] = PAIRED_DEFAULT_VALUE_RING
+
+    def _release_lead_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto a lead of the tail release with the release it belongs
+        to.
+
+        The lead is that of the paired loader's tail release, which a config
+        has with the guarded capture policy alone. Normalization repairs a
+        lead without it to the release's own four pages
+        (``search_surface.release_lead_policy_reason``) and never changes
+        another knob, so from a config on another policy the step alone
+        would be an alias of where it started.
+
+        Where the requested config's tail release is not the loader's own
+        (one unit per CTA on a grid past one wave), a lead renders nothing
+        and the step takes nothing: the config it asks for is the kernel it
+        started from, and stays an alias of it (``_repair_release_lead``).
+        """
+        layout = self.generation._key_to_flat_indices
+        if MMA_DAG_RELEASE_LEAD_KEY not in layout:
+            return {}
+        # The step's own test, not ``_steps_onto_paired_knob``. What a lead
+        # takes is the capture policy, so both rows are held to the schedule
+        # that policy needs, as ``_pdl_neighbor_updates`` holds them. And a
+        # step that moves the partition as well still takes the policy: no
+        # partition excludes it, and whether the lead renders is asked of
+        # the partition the requested row decodes to.
+        if any(
+            values[layout[key][0][0]] != value
+            for values in (base, requested)
+            for key, value in PAIRED_CAPTURE_SCHEDULE.items()
+        ):
+            return {}
+        lead = layout[MMA_DAG_RELEASE_LEAD_KEY][0][0]
+        if (
+            requested[lead] == MMA_DAG_RELEASE_LEAD_DEFAULT
+            or requested[lead] == base[lead]
+        ):
+            return {}
+        if not self._release_lead_renders(requested):
+            return {}
+        return {
+            layout[key][0][0]: value
+            for key, value in CAPTURE_POLICY.items()
+            if key in layout
+        }
+
+    def _decoded_partition(self, flat_config: FlatConfig) -> object:
+        """The work partition of the config ``flat_config`` decodes to.
+
+        The row's own slot does not say: normalization repairs a persistent
+        partition that the row's transport cannot run to one unit per CTA,
+        and a fixed override is layered over the decoded row whatever the
+        slot holds. So the row is decoded, a copy of it and without the
+        repairs that ask (they change no option the partition depends on).
+        A row that does not decode is no candidate; it counts as one unit
+        per CTA.
+        """
+        generation = self.generation
+        if (
+            MMA_DAG_PARTITION_KEY not in generation._key_to_flat_indices
+            and MMA_DAG_PARTITION_KEY not in generation._override_values
+        ):
+            return MMA_DAG_PARTITION_ITEM
+        assert not self._decoding_partition
+        self._decoding_partition = True
+        try:
+            config = generation.unflatten(copy.deepcopy(flat_config))
+        except InvalidConfig:
+            return MMA_DAG_PARTITION_ITEM
+        finally:
+            self._decoding_partition = False
+        return config.get(MMA_DAG_PARTITION_KEY, MMA_DAG_PARTITION_ITEM)
+
+    def _release_lead_renders(self, flat_config: FlatConfig) -> bool:
+        """Whether a lead of the tail release can render for the paired
+        config ``flat_config`` decodes to
+        (``paged_attention_release_lead_renders`` of its partition)."""
+        facts = self.generation.config_spec.cute_mma_dag_facts
+        if facts is None or facts.attention is None:
+            return False
+        if not facts.attention.past_one_wave_units:
+            # Every partition of the kernel is one wave: no row to decode.
+            return paged_attention_release_lead_renders(
+                facts.attention, MMA_DAG_PARTITION_ITEM
+            )
+        return paged_attention_release_lead_renders(
+            facts.attention, self._decoded_partition(flat_config)
+        )
+
+    def _repair_release_lead(self, flat_config: FlatConfig) -> None:
+        """Keep the lead of the tail release at the release's own where it
+        renders nothing: one unit per CTA on a grid past one wave, whose
+        ``loader_tail`` config renders the automatic release.
+
+        The config contract keeps such a lead, as it keeps the release's
+        name, and every value of it is one kernel. A search that drew them
+        would compile each to find the code it already timed; here the rows
+        are one row, so a draw or a step onto such a lead is an alias of a
+        config the search has and takes no slot. Like the other repairs
+        this runs wherever a flat config is made or decoded, so a seed or a
+        cached config that names such a lead starts the search without it.
+        A fixed override keeps what it names.
+        """
+        generation = self.generation
+        layout = generation._key_to_flat_indices
+        if (
+            self._decoding_partition
+            or MMA_DAG_RELEASE_LEAD_KEY not in layout
+            or MMA_DAG_RELEASE_LEAD_KEY in generation._override_values
+        ):
+            return
+        lead = layout[MMA_DAG_RELEASE_LEAD_KEY][0][0]
+        if flat_config[lead] == MMA_DAG_RELEASE_LEAD_DEFAULT:
+            return
+        if not self._release_lead_renders(flat_config):
+            flat_config[lead] = MMA_DAG_RELEASE_LEAD_DEFAULT
+
+    def _prefetch_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto a boundary prefetch with what its role needs.
+
+        The role is the control warp of a one-unit CTA that the
+        value-metadata transport and a balanced partition's merge helper
+        use, and on a grid of fewer units than SMs it serves the units that
+        wait for the previous launch's SMs, which takes the capture contract
+        with the release from the loader's tail. Normalization repairs a
+        prefetch without them to none
+        (``paged_attention_boundary_prefetch_reason``,
+        ``search_surface.boundary_prefetch_policy_reason``) and never
+        changes another knob, so from most configs the step alone would be
+        an alias of where it started. A step that also moves the partition
+        is the partition's.
+
+        A step onto a depth of the sibling form in a cold launch takes what
+        the pages need and the pages: those the step itself names or the
+        row already has, else the first count the option has
+        (``boundary_prefetch_cold_needs``). Normalization repairs a depth
+        without pages to none.
+        """
+        facts = self.generation.config_spec.cute_mma_dag_facts
+        updates: dict[int, object] = {}
+        if self._steps_onto_paired_knob(
+            base, requested, MMA_DAG_BOUNDARY_PREFETCH_KEY, 0
+        ):
+            assert facts is not None and facts.attention is not None
+            updates.update(
+                self._slots(
+                    boundary_prefetch_needs(facts.attention.boundary_prefetch_form)
+                )
+            )
+        if self._steps_onto_paired_knob(
+            base, requested, MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY, 0
+        ):
+            assert facts is not None and facts.attention is not None
+            layout = self.generation._key_to_flat_indices
+            pages = requested[layout[MMA_DAG_BOUNDARY_PREFETCH_KEY][0][0]]
+            updates.update(
+                self._slots(
+                    boundary_prefetch_cold_needs(
+                        facts.attention.boundary_prefetch_form, pages
+                    )
+                )
+            )
+        return updates
+
+    def _prefetch_ahead_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto a distance of the range-ahead prefetch with what it
+        needs: the balanced partition and that partition's transport
+        (``mma_dag_surface.boundary_prefetch_ahead_needs``).
+
+        Normalization repairs a distance off that partition to none
+        (``paged_attention_boundary_prefetch_ahead_reason``) and never
+        changes another knob, so from a config with one unit per CTA the
+        step alone would be an alias of where it started. A step that also
+        moves the partition is the partition's.
+        """
+        if not self._steps_onto_paired_knob(
+            base, requested, MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY, 0
+        ):
+            return {}
+        return self._slots(boundary_prefetch_ahead_needs())
+
+    def _partition_neighbor_updates(
+        self, base: FlatConfig, requested: FlatConfig
+    ) -> dict[int, object]:
+        """Step onto a persistent work partition with the transport it needs.
+
+        A CTA that runs several units requests each unit's queries by TMA and
+        has no value-metadata actor, and normalization repairs a partition
+        without them back to one unit per CTA
+        (``paged_attention_partition_reason``): from most configs the step
+        alone would be an alias of where it started. A range skew belongs to
+        the balanced partition, so a step onto one takes that partition too.
+        """
+        layout = self.generation._key_to_flat_indices
+        if MMA_DAG_PARTITION_KEY not in layout:
+            return {}
+        # Every other body pins the partition, whatever the step asks for.
+        schedule = layout[MMA_DAG_PASS_WARPS_KEY][0][0]
+        if any(
+            values[schedule] != MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+            for values in (base, requested)
+        ):
+            return {}
+        partition = layout[MMA_DAG_PARTITION_KEY][0][0]
+        updates: dict[int, object] = {}
+        if MMA_DAG_PARTITION_SKEW_KEY in layout:
+            skew = layout[MMA_DAG_PARTITION_SKEW_KEY][0][0]
+            if requested[skew] != 0 and requested[skew] != base[skew]:
+                updates[partition] = MMA_DAG_PARTITION_BALANCED
+        target = updates.get(partition, requested[partition])
+        if target == MMA_DAG_PARTITION_ITEM or (
+            not updates and target == base[partition]
+        ):
+            return {}
+        for key, value in PARTITION_TRANSPORT.items():
+            if key in layout:
+                updates[layout[key][0][0]] = value
+        return updates
+
+    def _pdl_neighbor_updates(
         self, base: FlatConfig, requested: FlatConfig
     ) -> Mapping[int, object]:
         """Activate paired PDL policies together with their prerequisites.
@@ -491,25 +1022,17 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         """
         generation = self.generation
         spec = generation.config_spec
-        if not spec.cute_pdl_capture_overlap_available or spec.has_explicit_pdl:
+        if not capture_policy_available(spec):
             return {}
         layout = generation._key_to_flat_indices
-        keys = (
-            MMA_DAG_KEY,
-            MMA_DAG_PASS_WARPS_KEY,
-            "cute_pdl",
-            "cute_pdl_capture_overlap",
-            "cute_pdl_release",
-            CUTE_PDL_SPREAD_KEY,
-        )
+        keys = tuple(CAPTURE_POLICY_REQUIREMENTS)
         if any(key not in layout for key in keys):
             return {}
         slots = {key: layout[key][0][0] for key in keys}
         for values in (base, requested):
-            if (
-                values[slots[MMA_DAG_KEY]] != MMA_DAG_TCGEN05
-                or values[slots[MMA_DAG_PASS_WARPS_KEY]]
-                != MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+            if any(
+                values[slots[key]] != value
+                for key, value in PAIRED_CAPTURE_SCHEDULE.items()
             ):
                 return {}
         pdl = slots["cute_pdl"]
@@ -531,6 +1054,143 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         ):
             updates[release] = CUTE_PDL_RELEASE_DEFAULT
         return updates
+
+    @functools.cached_property
+    def _kept_capture_policy(
+        self,
+    ) -> tuple[tuple[tuple[int, object], ...], tuple[tuple[int, object], ...]] | None:
+        """What keeps a flat config of the proved paired schedule on the
+        default dependent-launch policy (``kept_capture_policy``): the flat
+        slots that select the schedule and the policy slots of a config on
+        it, each with its value; ``None`` where nothing is kept.
+
+        The repair runs wherever a flat config is made or decoded
+        (``flatten``, ``unflatten``), so it also replaces what a user seed
+        or a cached config names: a seed's ``cute_pdl=False`` does not opt
+        such a search out. Only a fixed override does."""
+        generation = self.generation
+        layout = generation._key_to_flat_indices
+        overrides = generation._override_values
+        policy = kept_capture_policy(generation.config_spec, overrides)
+        schedule = PAIRED_CAPTURE_SCHEDULE
+        if policy is None or any(key not in layout for key in (*schedule, *policy)):
+            return None
+        # The overridden policy slots are written as well: a flat config is
+        # repaired and decoded before the overrides are layered over it, so
+        # a slot that contradicts the kept options there (a mutation's
+        # ``cute_pdl=False`` under an override of that option) would drop
+        # them first.
+        return (
+            tuple((layout[key][0][0], value) for key, value in schedule.items()),
+            tuple((layout[key][0][0], value) for key, value in policy.items()),
+        )
+
+    @functools.cached_property
+    def _release_slot(self) -> int | None:
+        """The flat slot of ``cute_pdl_release``; None where the search has
+        none."""
+        layout = self.generation._key_to_flat_indices
+        if "cute_pdl_release" not in layout:
+            return None
+        return layout["cute_pdl_release"][0][0]
+
+    def _keep_launch_release_behind_a_prelude(self, flat_config: FlatConfig) -> None:
+        """Read ``cute_pdl_release="launch"`` as ``auto`` in a flat config of
+        a search that does not time its candidates in back-to-back cycles
+        behind a benchmark prelude (``launch_release_measured``).
+
+        Only such a search sees what that release changes, the launch of
+        the kernel the sequence runs next (``search_surface.pdl_fields``).
+        A kernel with the cycle-regime setting that its harness tunes alone
+        (no prelude could be built, or the provider refused it) samples it
+        all the same, and a seed or a cached config can name it in any
+        search; an isolated timing cannot rank it against the release after
+        the wait, so the search keeps the latter, which cannot cascade.  A
+        fixed override still pins ``launch``: overrides are layered over the
+        repaired config."""
+        slot = self._release_slot
+        if (
+            slot is not None
+            and flat_config[slot] == "launch"
+            and not launch_release_measured(self.generation.config_spec)
+        ):
+            flat_config[slot] = CUTE_PDL_RELEASE_DEFAULT
+
+    def _keep_capture_policy(self, flat_config: FlatConfig) -> None:
+        """Give a flat config of the proved paired schedule the default
+        dependent-launch policy (``_kept_capture_policy``)."""
+        kept = self._kept_capture_policy
+        if kept is None:
+            return
+        schedule, policy = kept
+        if all(flat_config[slot] == value for slot, value in schedule):
+            for slot, value in policy:
+                flat_config[slot] = value
+
+    @functools.cached_property
+    def _attention_seeds_stand_in(self) -> bool:
+        """Whether the paged attention schedules are this kernel's only
+        lowering besides the generic one, and the seeds this generation
+        starts from a population of them.
+
+        Folded storage (``mapped_io``) admits no other owner of the matched
+        dataflow, and the attention schedule needs a dozen knobs at exact
+        values, so a random draw almost never names one and otherwise
+        renders the generic lowering, which the seeds outrun by orders of
+        magnitude. The seeds stand in for the population
+        only when enough of them start this search on an attention schedule:
+        the seeds are counted as the generation transfers them, under its
+        fixed overrides. An override that excludes the schedules
+        (``cute_mma_dag="off"``, a ``cute_min_blocks_per_mp`` they cannot
+        run with) or narrows them to a few seeds leaves the generic lowering
+        as the surface to search, and its random starting points stay.
+
+        They stay as well in a search whose user filters its candidates
+        (``ConfigGeneration.search_filters_configs``). A seed that
+        ``autotune_config_filter`` drops or rewrites starts no search, and
+        draws declined behind such seeds would leave the search without a
+        candidate. Which seeds those are is the filter's answer when the
+        population is benchmarked, and the filter may keep state, so the
+        seeds are not shown to it here: a filter that passes each config
+        once would then drop them when they are benchmarked."""
+        generation = self.generation
+        spec = generation.config_spec
+        facts = spec.cute_mma_dag_facts
+        if not (
+            facts is not None
+            and facts.attention is not None
+            and facts.mapped_io
+            and list(spec.autotuner_heuristics) == ["cute_mma_dag"]
+        ):
+            return False
+        if generation.search_filters_configs:
+            return False
+        scheduled = sum(
+            config.get(MMA_DAG_KEY) != MMA_DAG_OFF
+            for _flat, config in generation.seed_flat_config_pairs()
+        )
+        return scheduled >= MIN_SEEDS_WITHOUT_RANDOM_DRAWS
+
+    def admits_random_initial_flat(self, flat_config: FlatConfig) -> bool:
+        """Decline the random draws that render the generic lowering where
+        the attention schedules are the kernel's only other lowering and
+        their seeds a population (``_attention_seeds_stand_in``). The
+        fragment default, the seeds and the compiler-coverage witnesses are
+        not draws and stay; so does every candidate of a ``RandomSearch``
+        and of the fallback for a search whose seeds all failed, which are
+        not asked."""
+        if not self._attention_seeds_stand_in:
+            return True
+        # Decoding repairs a flat config in place, so the draw is decoded
+        # from a copy and stays as it was drawn. The copy is of the config
+        # containers alone, as in ``ConfigGeneration.canonicalize_flat``: a
+        # choice of a user's tunable is opaque, and its copy hooks are not
+        # run.
+        try:
+            config = self.generation.unflatten(_copy_config_structure(flat_config))
+        except InvalidConfig:
+            return True
+        return config.get(MMA_DAG_KEY) != MMA_DAG_OFF
 
     # -- SIMT launch threads ---------------------------------------------------
 
@@ -560,10 +1220,15 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
             for i, spec in enumerate(config_spec.block_sizes)
             if i < len(block_indices)
         }
+        # A register run axis's slot (``RegisterRunThreadsSpec``) holds 0, a
+        # thread per run, or 1, one thread for every run: no count the repairs
+        # and the shrink may halve or cut.  They take the axis as the
+        # fixed-size axis it is, a thread per run, as before it had the slot.
         num_thread_index_by_id = {
             spec.block_id: num_thread_indices[i]
             for i, spec in enumerate(config_spec.num_threads)
             if i < len(num_thread_indices)
+            and not isinstance(spec, RegisterRunThreadsSpec)
         }
         num_thread_block_pairs = [
             (num_thread_indices[i], block_index_by_id[spec.block_id])
@@ -726,7 +1391,9 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         lane-loop axis's too (the per-thread planner counts them), and
         normalization halves a tile that leaves a persistent reduction fewer
         than two threads.  An axis asks for its ``num_threads`` (``0``, auto,
-        a thread per element); a fixed-size axis has no slot and is auto.
+        a thread per element); a fixed-size axis has no count and is auto (a
+        register run axis's slot, ``RegisterRunThreadsSpec``, holds 0 or 1,
+        no count, and counts as a thread per run).
         Once halving stops, a launch axis whose threads pass what it takes
         (64 on CUDA's z), which code generation refuses, gets its widest
         count cut to fit (``_cut_to_axis_limits``), and the tile is counted
@@ -824,7 +1491,8 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         (the draw's, or one the repair makes explicit), the auto count of a
         tile that two reductions' axes push onto z and a flattened tile's
         threads there can all pass it.  A fixed-size axis has no count to
-        cut."""
+        cut, a register run axis neither: its slot holds 0 or 1
+        (``RegisterRunThreadsSpec``), which a cut would leave invalid."""
         if count.lane_loop:
             return False
         slots = self._threads
@@ -1119,6 +1787,23 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         if flat_config[schedule[0][0]] != "pipelined":
             flat_config[depth[0][0]] = 2
 
+    def _repair_reduction_sequence(self, flat_config: FlatConfig) -> None:
+        """Run a threaded reduction sequence ``scalar`` where no tile of
+        the config can hold its lanes, as normalization does
+        (``sequence_tile_holds_warp_lanes``): a shrink halves the block
+        sizes of a canonical row."""
+        sequence = self.generation._key_to_flat_indices.get("cute_reduction_sequence")
+        if sequence is None or flat_config[sequence[0][0]] not in THREADED_SEQUENCES:
+            return
+        block_index_by_id = self._threads.block_index_by_id
+        if not sequence_tile_holds_warp_lanes(
+            flat_config[block_index_by_id[block_id]]
+            if block_id in block_index_by_id
+            else None
+            for block_id in self.generation.config_spec.cute_sequence_reduction_blocks
+        ):
+            flat_config[sequence[0][0]] = "scalar"
+
     def _repair_collective_thread_layouts(self, flat_config: FlatConfig) -> None:
         """Give an enabled collective MMA the thread layout its lowering admits."""
         slots = self._threads
@@ -1141,7 +1826,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         # The tiles the collective lowering admits (``collective_matmul``'s
         # ``m_choices`` / ``n_choices``); outside them the collective declines
         # whatever the thread layout says, so the lane loops keep the layout
-        # ``repair_flat_config`` gave them.
+        # ``_repair_thread_layouts`` gave them.
         m_choices = (16, 32, 64, 128) if register_chain else (32, 64, 128)
         n_choices = (16, 32, 64) if register_chain else (32, 64)
         for (
@@ -1166,10 +1851,44 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         for width_index in slots.collective_vector_width_indices:
             flat_config[width_index] = 1
 
+    def _repair_store_policy(self, flat_config: FlatConfig) -> None:
+        """Keep the default store policy where no store takes another
+        (``store_policy_reaches_a_packet``, as config normalization does)."""
+        layout = self.generation._key_to_flat_indices
+        policy = layout.get("cute_store_policy")
+        widths = layout.get("cute_vector_widths")
+        if policy is None or flat_config[policy[0][0]] == "default":
+            return
+        if not store_policy_reaches_a_packet(
+            self.generation.config_spec,
+            [flat_config[index] for index in widths[0]] if widths else [],
+        ):
+            flat_config[policy[0][0]] = "default"
+
     def repair_flat_config(self, flat_config: FlatConfig) -> None:
-        """Keep CuTe launch-thread choices compatible with tuned block sizes."""
+        """Make a random or mutated flat config one the normalization keeps:
+        a proved paired kernel's dependent-launch policy at its default where
+        the search does not own it, the packet prefetch, the reduction
+        pipeline and sequence, the thread layouts and the store policy.
+
+        Two repairs are a search's aliasing rules instead: a row the config
+        contract can keep becomes the row at the option's default, for a
+        lead of the tail release where it renders nothing
+        (``_repair_release_lead``) and for a deeper raw V ring on a
+        persistent partition (``_repair_value_ring``)."""
+        self._keep_capture_policy(flat_config)
+        self._keep_launch_release_behind_a_prelude(flat_config)
+        self._repair_release_lead(flat_config)
         self._repair_packet_prefetch(flat_config)
         self._repair_reduction_pipeline_depth(flat_config)
+        self._repair_value_ring(flat_config)
+        self._repair_reduction_sequence(flat_config)
+        self._repair_thread_layouts(flat_config)
+        # Last: it reads the vector widths the other repairs leave.
+        self._repair_store_policy(flat_config)
+
+    def _repair_thread_layouts(self, flat_config: FlatConfig) -> None:
+        """Keep CuTe launch-thread choices compatible with tuned block sizes."""
         slots = self._threads
         if not slots.num_thread_block_pairs:
             return
@@ -1322,7 +2041,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                     if position == len(axes):
                         axes.append({})
                     # A fixed-size axis has no thread count to repair (a
-                    # negative key, no flat slot).
+                    # negative key; a register run axis's slot is no count).
                     index = thread_index_by_id.get(axis.block_id, -1 - axis.block_id)
                     axes[position][index] = axis.extent
             return axes
@@ -1538,10 +2257,18 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         """Whether ``goal`` is a conditional child whose parent value the
         overrides pin away (``FLASH_COVERAGE_CHILD_PARENTS``): unreachable by
         the design's construction, so uncovered telemetry rather than a
-        defect (like a family the overrides make unreachable)."""
+        defect (like a family the overrides make unreachable). A pin of
+        ``cute_flash_small_biased`` selects a body only on a small biased
+        plan's surface: elsewhere the resolver ignores it, and it excuses
+        nothing."""
+        overrides = self.generation._override_values
         return any(
-            key in self.generation._override_values
-            and self.generation._override_values[key] != value
+            key in overrides
+            and overrides[key] != value
+            and (
+                key != FLASH_SMALL_BIASED_KEY
+                or self.generation.config_spec._cute_flash_small_biased_candidate
+            )
             for key, value in FLASH_COVERAGE_CHILD_PARENTS.get(goal, ())
         )
 
@@ -1721,6 +2448,10 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         structural_override_keys = {
             FLASH_PIPELINE_FAMILY_KEY,
             FLASH_PERSISTENT_KEY,
+            # The score-stage count picks the single-tile family's body (one
+            # warpgroup or two); each body has knobs the other does not
+            # render.
+            FLASH_S_STAGE_KEY,
             *FLASH_LEGACY_STRUCTURAL_CONFIG_KEYS,
             *FLASH_DERIVED_CONFIG_KEYS,
         }

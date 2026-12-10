@@ -11,18 +11,62 @@ as the last wave starts and never hold slots the earlier waves need; a grid
 that fits in one wave releases at plain entry), and ``auto`` (the default)
 picks ``entry`` while the launch grid is known to fit in one wave of
 resident CTAs and ``last_wave`` past it or when the host sizes the grid at
-runtime (``passes.pdl._implicit_pdl_release``).  The placement follows
-the grid, so the search leaves it at ``auto``; the explicit values serve
-pins, seeds and users. Proved paired capture overlap can explicitly request
-``loader_tail``: the audited loader releases four logical pages before its
-end, with an unconditional release after the loop for short/empty ranges.
-Ordinary search keeps release at ``auto`` and capture overlap disabled.
-Its dependency waits and capture-storage proof are unchanged.
+runtime (``passes.pdl._implicit_pdl_release``); a paired attention launch
+of one unit per CTA on a static grid keeps ``entry`` past one wave, where
+each CTA holds an SM for its whole life and the last wave's guard would
+only wait for the first CTAs in particular
+(``passes.pdl._entry_release_past_one_wave``).  ``launch`` releases
+right ahead of the kernel's own wait, so the dependents launch once this
+grid's CTAs are all resident, even while its own primary still runs: a
+small kernel between two large ones then lets the next large kernel's
+launch and prologue overlap the first one's last wave, which ``entry``
+holds back until that kernel completes.  On a chain of small kernels that
+all release that way the dependents' dependents launch too, a cascade of
+parked CTAs (32 back-to-back row-max folds of 64 CTAs on a GB300: 3.13 us a
+call against 2.37 with ``entry``), so no default takes it.  It is a
+generic-path placement (``passes.pdl._pdl_release_placement``; the paged
+attention schedule takes ``entry`` for it, the tcgen05 entry-wait path
+too).  The placement follows the grid, so the search leaves it at
+``auto`` (the proved paired kernel aside, below) except where its
+benchmark sees what ``launch`` changes, the next kernel's launch: a search
+timed in back-to-back cycles behind the kernel its sequence runs before
+it samples ``launch`` too (``search_surface.pdl_fields``); the explicit
+values serve pins, seeds and users. Proved paired capture overlap can request
+``loader_tail``: while the launch is known to fit in one wave the audited
+loader releases four logical pages before its end, with an unconditional
+release after the loop for short/empty ranges
+(``cute_mma_dag_release_lead`` names another lead than four pages, which a
+search samples where it samples this policy); past one wave, or when the
+host sizes the grid at runtime, a tail release would only hold the
+dependents back until the last wave's loaders finish, and the placement is
+the automatic one: the entry of every CTA for that kernel's one unit per
+CTA on a static grid, the last wave's guard on a grid the host sizes at
+runtime (``passes.pdl.loader_tail_release_applies``).
+Its dependency waits and capture-storage proof are unchanged. A proved
+single-root paired kernel whose config names none of the dependent-launch
+options gets that guarded overlap with the ``loader_tail`` release
+(``CUTE_PDL_CAPTURE_DEFAULT``), and the compiler's paired seeds carry it
+too. An ``autotune_config_overrides`` entry that contradicts the policy
+declines it for a seed as for a config, and an entry for one of the policy's
+own options likewise for a config the kernel selects without a search (a
+cached result, the default of a kernel that does not autotune).
+A search that times eager launches cannot observe the overlap and samples
+neither it nor a non-``auto`` release.
+A search whose benchmark times back-to-back captured launches (rotating
+input banks, ``search_surface.pdl_fields``) samples the overlap and both
+releases. In every other search each paired config carries the default
+policy, whatever a user seed or a cached config names.
 The tcgen05 GEMM kernels, whose lowering waits in
 its warp roles and releases after the MMA warp's last MMA, take the same
 placements: ``entry`` and ``last_wave`` add the (guarded) release right
 after each of those waits, ``exit`` and ``none`` keep the late release
-alone (``passes.pdl._tcgen05_early_pdl_release``).  The choices live
+alone, and ``launch`` adds the release as ``entry`` does
+(``passes.pdl._tcgen05_early_pdl_release``); on direct-multicast CLC
+kernels (``clc_direct_multicast``), ``auto`` instead places one release
+right after the TMA-load ``while`` loop exits (once ``try_cancel`` has
+drained pending clusters) beside the MMA exit release so the dependent
+grid does not race CLC cancellation at entry, while explicit ``entry``,
+``exit``, and ``none`` keep their usual meanings.  The choices live
 here, a leaf module, because both the config spec (the fragment and
 normalization) and the device-function codegen read them.
 
@@ -51,8 +95,15 @@ slack each CTA keeps covers small ones.
 from __future__ import annotations
 
 import ast
+from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+from ..zero_fill_kernels import ZERO_FILL_KERNEL_PREFIX
+from ..zero_fill_kernels import helper_kernel_names
 from .target_facts import DEFAULT_MAX_SMEM_PER_BLOCK
+
+if TYPE_CHECKING:
+    from ...autotuner.config_spec import ConfigSpec
 
 CUTE_PDL_RELEASE_CHOICES: tuple[str, ...] = (
     "auto",
@@ -61,13 +112,53 @@ CUTE_PDL_RELEASE_CHOICES: tuple[str, ...] = (
     "exit",
     "last_wave",
     "loader_tail",
+    "launch",
 )
 CUTE_PDL_RELEASE_DEFAULT = CUTE_PDL_RELEASE_CHOICES[0]
+# The releases a launch with the capture contract can use.  ``last_wave`` is
+# among them as the explicit name of the last wave's guard.  Past one wave
+# ``auto`` and the ``loader_tail`` fallback resolve to ``entry`` for the
+# paired schedule's one unit per CTA on a static grid, so only a config
+# that names ``last_wave`` gets the guard there, and nothing samples it.
 CUTE_PDL_CAPTURE_RELEASE_CHOICES: tuple[str, ...] = (
     CUTE_PDL_RELEASE_DEFAULT,
     "entry",
     "loader_tail",
+    "last_wave",
 )
+CUTE_PDL_CAPTURE_OVERLAP_KEY = "cute_pdl_capture_overlap"
+# The dependent-launch policy of a proved single-root paired attention kernel
+# whose config names none of ``cute_pdl``, capture overlap, the release and
+# spread padding: launched as a dependent, reading inputs ahead of a
+# predecessor the capture guard proved harmless (an unproved or eager launch
+# keeps the entry wait), and releasing its own dependents when its loader has
+# the release's lead in pages left (four, or the config's
+# ``cute_mma_dag_release_lead``) on a one-wave launch, from every CTA's entry
+# past it.
+CUTE_PDL_CAPTURE_DEFAULT = MappingProxyType(
+    {
+        "cute_pdl": True,
+        CUTE_PDL_CAPTURE_OVERLAP_KEY: True,
+        "cute_pdl_release": "loader_tail",
+    }
+)
+
+
+def capture_policy_available(config_spec: ConfigSpec) -> bool:
+    """Whether the kernel's paired schedule takes that policy: the kernel has
+    the capture-time dependency proof (a single native paired-attention
+    root) and no explicit dependent-launch markers, which would own the
+    wait and the release.
+
+    The one statement of that condition: every rule about the policy asks
+    it, so normalization, the paired seeds and the search cannot drift
+    apart."""
+    return (
+        config_spec.cute_pdl_capture_overlap_available
+        and not config_spec.has_explicit_pdl
+    )
+
+
 # The hardware limits every target with ``griddepcontrol`` (sm_90 and up)
 # shares: resident CTAs per SM and, when the device cannot be queried, the
 # resident threads per SM (H100, B200).
@@ -210,20 +301,139 @@ def _is_release(node: ast.AST) -> bool:
     return _is_bare_call(node, "cute.arch.griddepcontrol_launch_dependents")
 
 
-# The fill kernels a ``cute_pdl`` kernel's host zero fills launch as
-# (``host_zero_fill_launches``) always wait and release at entry; the
-# release check below reads the kernel proper, not them.
-ZERO_FILL_KERNEL_PREFIX = "_helion_zero_fill_"
+def device_kernels(module: ast.Module) -> list[ast.FunctionDef]:
+    """The kernels proper among the ``cute.kernel`` functions of a generated
+    module: all but the helper kernels -- the fill kernels that host zero
+    fills launch as and the staging copies of unaligned operands -- which
+    always wait and release at entry and say nothing about the release of
+    the kernel they run for.
+
+    A function ``<name>`` of the module has the kernel proper
+    ``_helion_<name>``, and its helper kernels are the ones the code
+    generator's own rule names for it (``helper_kernel_names``). A kernel
+    named ``zero_fill_demo`` therefore keeps its kernel proper, whose name
+    begins with the fill kernels' prefix, beside its fill kernels. The
+    split-K workspace names the fill kernel of its atomic epilogue itself,
+    under the same prefix, in a module whose producer is a kernel of another
+    module (``split_k_workspace_codegen``): a kernel under the prefix that
+    is no function's kernel proper is a fill kernel as well."""
+    kernels = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef)
+        and any(ast.unparse(d) == "cute.kernel" for d in node.decorator_list)
+    ]
+    names = dict.fromkeys(kernel.name for kernel in kernels)
+    functions = [
+        node.name
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name not in names
+    ]
+    proper = {f"_helion_{function}" for function in functions}
+    helpers = {
+        name for function in functions for name in helper_kernel_names(names, function)
+    }
+    return [
+        kernel
+        for kernel in kernels
+        if kernel.name not in helpers
+        and (
+            kernel.name in proper or not kernel.name.startswith(ZERO_FILL_KERNEL_PREFIX)
+        )
+    ]
+
+
+def _capture_wait_params(module: ast.Module) -> dict[str, str] | None:
+    """The wait-mode parameter of every kernel of ``module`` whose wrapper
+    plan carries the audited paired capture contract, by kernel name; ``None``
+    when a plan launches with ``use_pdl`` (a family that owns its dependent
+    launch)."""
+    capture_waits: dict[str, str] = {}
+    for node in module.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Attribute)
+            and node.targets[0].attr == "_helion_cute_wrapper_plans"
+        ):
+            if "'use_pdl': True" in ast.unparse(node.value):
+                return None
+            if not isinstance(node.targets[0].value, ast.Name):
+                continue
+            try:
+                plans = ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(plans, list):
+                continue
+            for plan in plans:
+                if (
+                    isinstance(plan, dict)
+                    and plan.get("kind") == "helion_paged_attention"
+                    and plan.get("capture_pdl_contract") == "paired-output-stores-v1"
+                    and isinstance(mode := plan.get("capture_pdl_mode_param"), str)
+                ):
+                    capture_waits[node.targets[0].value.id] = mode
+    return capture_waits
+
+
+def loader_tail_release_rendered(source: str) -> bool:
+    """Whether the generated module ``source`` renders the paired attention
+    body's own early release (``cute_pdl_release: loader_tail`` on a launch
+    known to fit one wave): the audited capture kernel, whose entry wait is
+    the contract's conditional one, calls its body with
+    ``capture_release_tail=True`` and the contract's wait-mode parameter.
+
+    That body releases the kernel's dependents when its loader has the
+    release's lead in pages left (``cute_mma_dag_release_lead``, one of
+    ``cute_mma_dag.MMA_DAG_RELEASE_LEAD_CHOICES``), later than the generic
+    entry release and well before the grid completes; like the generic
+    release it is invisible to the kernel's isolated eager timing
+    (``CuteBackend.finalist_preference``).
+    Past one wave the same config renders the generic release instead
+    (``generic_release_rendered``): at the entry of every CTA for this
+    kernel's one unit per CTA on a static grid, under the last wave's guard
+    on a grid the host sizes at runtime
+    (``passes.pdl._implicit_pdl_release``)."""
+    try:
+        module = ast.parse(source)
+    except SyntaxError:
+        return False
+    capture_waits = _capture_wait_params(module)
+    if not capture_waits:
+        return False
+    for kernel in device_kernels(module):
+        mode = capture_waits.get(kernel.name)
+        if mode is None or not any(
+            _is_capture_wait(statement, mode) for statement in kernel.body
+        ):
+            continue
+        for node in ast.walk(kernel):
+            if not isinstance(node, ast.Call):
+                continue
+            keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+            tail = keywords.get("capture_release_tail")
+            wait_mode = keywords.get("capture_pdl_wait_mode")
+            if (
+                isinstance(tail, ast.Constant)
+                and tail.value is True
+                and isinstance(wait_mode, ast.Name)
+                and wait_mode.id == mode
+            ):
+                return True
+    return False
 
 
 def generic_release_rendered(source: str) -> bool:
     """Whether the generated module ``source`` renders the generic early
-    release of ``cute_pdl_release`` (``entry``, or ``last_wave``'s guard).
+    release of ``cute_pdl_release`` (``entry``, ``last_wave``'s guard, or
+    ``launch``).
 
     The generic path places its release as a top-level statement of the
     kernel body right after the top-level ``griddepcontrol_wait`` (``entry``;
     ``last_wave`` puts the CTA index assignment and the guard whose only
-    statement is the release there).  The families that own their dependent
+    statement is the release there), or right before it (``launch``, below
+    any allocation the passes hoist above both).  The families that own their dependent
     launch (tcgen05, warp-MMA, collective, block-scaled) release under their
     own role predicates or after their last MMA, and a kernel on the generic
     path with ``none`` or ``exit`` releases nowhere early.  A tcgen05 kernel
@@ -241,40 +451,10 @@ def generic_release_rendered(source: str) -> bool:
         module = ast.parse(source)
     except SyntaxError:
         return False
-    capture_waits: dict[str, str] = {}
-    for node in module.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Attribute)
-            and node.targets[0].attr == "_helion_cute_wrapper_plans"
-        ):
-            if "'use_pdl': True" in ast.unparse(node.value):
-                return False
-            if not isinstance(node.targets[0].value, ast.Name):
-                continue
-            try:
-                plans = ast.literal_eval(node.value)
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(plans, list):
-                continue
-            for plan in plans:
-                if (
-                    isinstance(plan, dict)
-                    and plan.get("kind") == "helion_paged_attention"
-                    and plan.get("capture_pdl_contract") == "paired-output-stores-v1"
-                    and isinstance(mode := plan.get("capture_pdl_mode_param"), str)
-                ):
-                    capture_waits[node.targets[0].value.id] = mode
-    kernels = [
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef)
-        and any(ast.unparse(d) == "cute.kernel" for d in node.decorator_list)
-        and not node.name.startswith(ZERO_FILL_KERNEL_PREFIX)
-    ]
-    for kernel in kernels:
+    capture_waits = _capture_wait_params(module)
+    if capture_waits is None:
+        return False
+    for kernel in device_kernels(module):
         waits = [
             i
             for i, statement in enumerate(kernel.body)
@@ -285,11 +465,12 @@ def generic_release_rendered(source: str) -> bool:
             continue
         index = waits[0]
         if index > 0:
-            # The late wait behind this kernel's fill kernels: the entry
-            # release (plain, or ``last_wave``'s CTA index and guard) leads
-            # the body, the wait precedes the first touch of a filled tensor.
+            # ``launch``'s release right ahead of the wait, or the late wait
+            # behind this kernel's fill kernels: the entry release (plain, or
+            # ``last_wave``'s CTA index and guard) leads the body, the wait
+            # precedes the first touch of a filled tensor.
             leading = kernel.body[:2]
-            if _is_release(kernel.body[0]):
+            if _is_release(kernel.body[0]) or _is_release(kernel.body[index - 1]):
                 return True
             if (
                 len(leading) == 2

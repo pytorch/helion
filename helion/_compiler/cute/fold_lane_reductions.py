@@ -110,6 +110,8 @@ from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import reparse_expr
 from .reduce_call import LANE_FOLD_REDUCES
+from .reduce_call import extremum_identity
+from .reduce_call import is_extremum_carrier
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -153,20 +155,23 @@ def _reduce_helper(call: ast.Call) -> str | None:
 
 
 def _canonical_identity(node: ast.expr) -> ast.expr:
-    """``cutlass.Int64(cutlass.Int64(0))`` -> ``cutlass.Int64(0)``: the
-    outermost dtype wrapper around the innermost literal.
+    """``cutlass.Float32(cutlass.Float8E5M2(float('-inf')))`` ->
+    ``cutlass.Float8E5M2(float('-inf'))``: the innermost dtype wrapper around
+    the literal, which is the identity as its emitter wrote and recorded it.
 
-    ``hoist_warp_reduce`` re-wraps a grouped helper's identity when it
-    rewrites the input; the key must survive that.
+    ``hoist_warp_reduce`` wraps a grouped helper's identity when it folds the
+    input in another dtype than the identity's (fp32 for a narrower float);
+    the key must survive that.  An identity it leaves alone is its own
+    canonical form.
     """
-    if not (
+    # ``_unwrap_casts`` returns another node exactly for a conversion.
+    while (
         isinstance(node, ast.Call)
-        and len(node.args) == 1
-        and not node.keywords
-        and ast.unparse(node.func).startswith("cutlass.")
+        and _unwrap_casts(node) is not node
+        and _unwrap_casts(node.args[0]) is not node.args[0]
     ):
-        return node
-    return ast.Call(func=node.func, args=[_unwrap_casts(node.args[0])], keywords=[])
+        node = node.args[0]
+    return node
 
 
 def fold_site_key(call: ast.Call | str) -> str:
@@ -174,9 +179,10 @@ def fold_site_key(call: ast.Call | str) -> str:
 
     ``hoist_warp_reduce`` rewrites the input of the call after it is
     emitted (the per-lane value becomes the ``_helion_vfold_acc_*``
-    accumulator, a grouped helper's identity is re-wrapped in the
-    accumulator dtype), so the key leaves the first argument out and keeps
-    one dtype wrapper on the identity.
+    accumulator or its conversion, a grouped helper's identity is wrapped in
+    the dtype the fold reduces in where that is another), so the key leaves
+    the first argument out and keeps the identity's own dtype wrapper, the
+    innermost one.
     """
     node = ast.parse(call if isinstance(call, str) else ast.unparse(call), mode="eval")
     expression = node.body
@@ -231,6 +237,13 @@ def _identity_init(stmt: ast.stmt, accumulator: str) -> tuple[str, str] | None:
     ):
         return None
     literal = stmt.value.args[0]
+    if (
+        isinstance(literal, ast.UnaryOp)
+        and isinstance(literal.op, ast.USub)
+        and isinstance(literal.operand, ast.Constant)
+    ):
+        # A negative number: the identity of an integer ``max``.
+        literal = literal.operand
     if not (
         isinstance(literal, ast.Constant)
         or (
@@ -241,7 +254,32 @@ def _identity_init(stmt: ast.stmt, accumulator: str) -> tuple[str, str] | None:
         )
     ):
         return None
-    return ast.unparse(stmt.value.func), ast.unparse(literal)
+    return ast.unparse(stmt.value.func), ast.unparse(stmt.value.args[0])
+
+
+def _reduced_dtype(op: str, dtype: str, reduce_input: ast.expr) -> str:
+    """The dtype the reduce of an accumulator of ``dtype`` combines in:
+    ``dtype``, or the integer dtype ``reduce_input`` converts the accumulator
+    to when ``dtype`` is that integer's extremum carrier
+    (``reduce_call.is_extremum_carrier``: ``hoist_warp_reduce`` holds the
+    maximum or minimum of an integer of at most 32 bits in a float)."""
+    if op != "sum" and isinstance(reduce_input, ast.Call):
+        converted = ast.unparse(reduce_input.func)
+        if is_extremum_carrier(dtype, converted):
+            return converted
+    return dtype
+
+
+def _is_identity(op: str, dtype: str, literal: str) -> bool:
+    """Whether ``literal`` is the identity a fold of ``op`` in ``dtype``
+    starts from: an integer extremum starts from the dtype's lowest or
+    highest value (``reduce_call.extremum_identity``, as ``hoist_warp_reduce``
+    writes it), anything else from ``_IDENTITY_LITERALS``."""
+    if op != "sum":
+        identity = extremum_identity(dtype, op == "max")
+        if identity is not None:
+            return literal == identity
+    return literal in _IDENTITY_LITERALS[op]
 
 
 def _constexpr_extent(loop: ast.For) -> int | None:
@@ -265,9 +303,148 @@ def _unwrap_casts(node: ast.expr) -> ast.expr:
     return node
 
 
+def _literal_int(node: ast.expr) -> int | None:
+    """``node``'s value where it is a literal ``int`` or its negation
+    (``bool`` excluded)."""
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        sign, node = -1, node.operand
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return sign * node.value
+    return None
+
+
+def _ends_early(loop: ast.For | ast.While) -> bool:
+    """Whether a ``break`` or ``continue`` of ``loop`` itself (not of a loop
+    nested in it) may skip the rest of its body."""
+    stack: list[ast.AST] = list(loop.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Break, ast.Continue)):
+            return True
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            stack.extend(node.orelse)
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _runs_at_least_once(loop: ast.For) -> bool:
+    """Whether ``loop`` runs its whole body at least once: a ``range`` or
+    ``cutlass.range_constexpr`` of literal ints that is not empty (the
+    V-loops, and loops of a constant extent), with no ``break`` or
+    ``continue`` of its own."""
+    call = loop.iter
+    if (
+        not isinstance(call, ast.Call)
+        or call.keywords
+        or not 1 <= len(call.args) <= 3
+        or ast.unparse(call.func) not in _LOOP_ITERATORS
+    ):
+        return False
+    bounds = [bound for arg in call.args if (bound := _literal_int(arg)) is not None]
+    if len(bounds) != len(call.args):
+        return False
+    start, stop, step = (0, bounds[0], 1) if len(bounds) == 1 else (*bounds, 1)[:3]
+    if step == 0:
+        return False
+    return len(range(start, stop, step)) >= 1 and not _ends_early(loop)
+
+
+def _read_write_facts(node: ast.AST) -> tuple[set[str], set[str]]:
+    """The names ``node`` reads and writes, as ``ReadWrites`` counts them (a
+    subscript store reads and writes its base)."""
+    rw = ReadWrites.from_ast(node)
+    return set(rw.reads), set(rw.writes)
+
+
+def _value_facts(node: ast.AST) -> tuple[set[str], set[str]]:
+    """The names whose value ``node`` reads and the names it binds.  A
+    subscript store reads its base's elements no more than it binds the
+    base: it writes one element of a tensor (``_stored_bases``).  An
+    augmented assignment reads its target (``x[i] += v`` reads the
+    element)."""
+    store_bases = {
+        id(node.value)
+        for node in ast.walk(node)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+    reads: set[str] = set()
+    binds: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            if isinstance(child.ctx, ast.Store):
+                binds.add(child.id)
+            elif isinstance(child.ctx, ast.Load) and id(child) not in store_bases:
+                reads.add(child.id)
+        elif isinstance(child, ast.AugAssign):
+            target = child.target
+            base = target.value if isinstance(target, ast.Subscript) else target
+            if isinstance(base, ast.Name):
+                reads.add(base.id)
+    return reads, binds
+
+
+def _visit_definitions(
+    statements: list[ast.stmt],
+    defined: set[str],
+    exposed: set[str],
+    facts: Callable[[ast.AST], tuple[set[str], set[str]]] = _read_write_facts,
+) -> None:
+    """Walk ``statements`` in program order: add to ``exposed`` the names a
+    statement reads that ``defined`` does not hold, and to ``defined`` the
+    names assigned on every path (``facts`` gives a leaf's reads and
+    writes).  Each block of an ``if`` starts from the names defined before
+    the ``if``, so a name one block assigns does not hide the other block's
+    read of its earlier value, and after the ``if`` a name counts as
+    defined only where both blocks define it.  A ``for`` loop defines what
+    its body defines only where it runs at least once
+    (``_runs_at_least_once``); the body and ``else`` of any other loop
+    define nothing after it (the body may run no time)."""
+    for node in statements:
+        if isinstance(node, ast.For):
+            exposed.update(facts(node.iter)[0] - defined)
+            runs = _runs_at_least_once(node)
+            inner = defined if runs else set(defined)
+            if isinstance(node.target, ast.Name):
+                inner.add(node.target.id)
+            _visit_definitions(node.body, inner, exposed, facts)
+            _visit_definitions(
+                node.orelse, inner if runs else set(defined), exposed, facts
+            )
+        elif isinstance(node, ast.If):
+            exposed.update(facts(node.test)[0] - defined)
+            body, orelse = set(defined), set(defined)
+            _visit_definitions(node.body, body, exposed, facts)
+            _visit_definitions(node.orelse, orelse, exposed, facts)
+            defined |= body & orelse
+        elif isinstance(node, ast.While):
+            exposed.update(facts(node.test)[0] - defined)
+            _visit_definitions(node.body, set(defined), exposed, facts)
+            _visit_definitions(node.orelse, set(defined), exposed, facts)
+        else:
+            reads, writes = facts(node)
+            exposed.update(reads - defined)
+            defined.update(writes)
+
+
 def _exposed_reads(stmt: ast.AST) -> set[str]:
     """Names ``stmt`` reads before defining them (its own loop targets and
-    earlier assignments do not count)."""
+    earlier assignments do not count; ``_visit_definitions`` gives the rules
+    for blocks and loops)."""
+    exposed: set[str] = set()
+    _visit_definitions([stmt], set(), exposed)  # type: ignore[list-item]
+    return exposed
+
+
+def _plain_exposed_reads(stmt: ast.AST) -> set[str]:
+    """The exposed reads this pass has always taken for a lane body without
+    an ``if`` of its own (``_LaneFolder.fold_loop``): names ``stmt`` reads
+    before an earlier part of it assigns them, where a loop's target and its
+    body's assignments, and both blocks of an ``if`` in turn, count as
+    assigned once visited (``_exposed_reads`` keeps what a block or a loop
+    may not define)."""
     defined: set[str] = set()
     exposed: set[str] = set()
 
@@ -292,6 +469,161 @@ def _exposed_reads(stmt: ast.AST) -> set[str]:
     return exposed
 
 
+def _definite_writes(statements: list[ast.stmt]) -> set[str]:
+    """Names ``statements`` assign on every path through them
+    (``_visit_definitions``)."""
+    defined: set[str] = set()
+    _visit_definitions(statements, defined, set())
+    return defined
+
+
+def _maybe_writes(statement: ast.stmt) -> set[str]:
+    """Names ``statement`` assigns on some paths only: in one block of an
+    ``if``, or in a loop that may not run its whole body
+    (``_visit_definitions``)."""
+    return _stored_names([statement]) - _definite_writes([statement])
+
+
+def _loop_targets(statement: ast.stmt) -> set[str]:
+    """Names the ``for`` loops in ``statement`` bind as targets, which
+    ``ReadWrites`` leaves out of a statement's writes."""
+    return {
+        name.id
+        for node in ast.walk(statement)
+        if isinstance(node, ast.For)
+        for name in ast.walk(node.target)
+        if isinstance(name, ast.Name)
+    }
+
+
+def _stored_names(nodes: list[ast.stmt]) -> set[str]:
+    """The names ``nodes`` assign anywhere (subscript stores excluded)."""
+    return {
+        node.id
+        for statement in nodes
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+
+
+def _stored_bases(nodes: list[ast.stmt]) -> set[str]:
+    """The names of the tensors ``nodes`` store an element of anywhere
+    (``x[i] = v``, ``x[i] += v``)."""
+    return {
+        node.value.id
+        for statement in nodes
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, ast.Store)
+        and isinstance(node.value, ast.Name)
+    }
+
+
+def _lane_carries(
+    body: list[ast.stmt], dependent: list[bool], outside_reads: set[str]
+) -> set[str]:
+    """Names of the lane ``body`` whose value a lane may take from an earlier
+    lane, which the fold's split lane loops (one per reduction) would not
+    hand it.  ``body`` is a lane body ``_lane_body_problem`` accepts.
+
+    A value a statement the fold keeps per lane (``dependent``) binds, or a
+    tensor one stores an element of, read where the lane may not have
+    assigned it yet: no earlier kept statement, nor the reading statement's
+    own code before the read, binds it on every path (``_visit_definitions``
+    in program order, both blocks of an ``if``).  Such a read takes the
+    value an earlier lane left, or one from before the loop.  A store into
+    an element binds nothing: a tensor the lane did not make holds the
+    elements earlier lanes stored (``_value_facts``).  And a name the code
+    after the lane loop reads that one block of an ``if`` binds and the
+    other does not: the split loops need not leave the value the last lane
+    did.  (No statement the fold leaves out of the lane loops touches a name
+    a kept statement binds as ``fold_loop`` says, so it holds no such read
+    either.)"""
+    conditional: set[str] = set()
+    for statement in body:
+        if isinstance(statement, ast.If):
+            # Straight-line blocks: a block binds every name it stores.
+            conditional |= _stored_names(statement.body) ^ _stored_names(
+                statement.orelse
+            )
+    kept_statements = [
+        statement for statement, kept in zip(body, dependent, strict=True) if kept
+    ]
+    per_lane_writes = _stored_names(kept_statements) | _stored_bases(kept_statements)
+    carried = conditional & outside_reads
+    defined: set[str] = set()
+    for statement, kept in zip(body, dependent, strict=True):
+        exposed: set[str] = set()
+        after = set(defined)
+        _visit_definitions([statement], after, exposed, _value_facts)
+        carried |= per_lane_writes & exposed
+        if kept:
+            defined = after
+    return carried
+
+
+# The statements a lane body's straight-line code may hold; each runs once
+# per lane, or once per trip of a loop of literal extent (``For``, checked
+# by ``_straight_line_problem``).
+_STRAIGHT_LINE = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Expr, ast.Pass, ast.For)
+_REFUSED_NAMES: dict[type[ast.AST], str] = {
+    ast.If: "an if inside a loop or another if",
+    ast.While: "a while loop",
+    ast.Break: "a break",
+    ast.Continue: "a continue",
+    ast.Return: "a return",
+    ast.Raise: "a raise",
+    ast.Try: "a try",
+    ast.With: "a with",
+}
+
+
+def _straight_line_problem(nodes: list[ast.stmt] | list[ast.expr]) -> str | None:
+    """What in ``nodes`` may run other than once, or once per trip of a loop
+    that runs every trip of a literal ``range`` or
+    ``cutlass.range_constexpr`` of at least one trip (a V-loop, with a name
+    target and no ``else``): a statement other than an assignment, an
+    expression, ``pass`` or such a loop, or an assignment expression, a
+    ``yield`` or an ``await``; None when nothing does."""
+    for statement in nodes:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.stmt) and not isinstance(node, _STRAIGHT_LINE):
+                return _REFUSED_NAMES.get(
+                    type(node), f"a {type(node).__name__.lower()} statement"
+                )
+            if isinstance(node, ast.NamedExpr):
+                return "an assignment expression"
+            if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
+                return "a yield or await"
+            if isinstance(node, ast.For) and (
+                node.orelse
+                or not isinstance(node.target, ast.Name)
+                or not _runs_at_least_once(node)
+            ):
+                return "a loop that may not run its whole range"
+    return None
+
+
+def _lane_body_problem(body: list[ast.stmt]) -> str | None:
+    """What keeps the fold from analyzing the lane ``body``, or None: its
+    statements are straight-line (``_straight_line_problem``), apart from
+    ``if`` statements of the body itself whose test and blocks are.  The
+    guarded packets of a lane are such an ``if``.  The fold's analysis then
+    sees every statement run once per lane, or one block of an ``if``."""
+    for statement in body:
+        if isinstance(statement, ast.If):
+            problem = (
+                _straight_line_problem([statement.test])
+                or _straight_line_problem(statement.body)
+                or _straight_line_problem(statement.orelse)
+            )
+        else:
+            problem = _straight_line_problem([statement])
+        if problem is not None:
+            return problem
+    return None
+
+
 def _reject(reason: str) -> exc.BackendUnsupported:
     return exc.BackendUnsupported("cute", f"cross-lane reduction fold: {reason}")
 
@@ -312,6 +644,111 @@ _PURE_CALLS = frozenset(
     }
 )
 _LOOP_ITERATORS = frozenset({"range", "cutlass.range_constexpr"})
+
+
+def _element_index(index: ast.expr, int_names: frozenset[str] | None = None) -> bool:
+    """An index that names one element: int literals and names joined by
+    ``+``, ``-``, ``*``, ``//`` and ``%``, negated, or in an int cast; with
+    ``int_names``, only those names (``_range_targets``)."""
+    if isinstance(index, ast.Constant):
+        return type(index.value) is int
+    if isinstance(index, ast.Name):
+        return int_names is None or index.id in int_names
+    if isinstance(index, ast.UnaryOp):
+        return isinstance(index.op, ast.USub) and _element_index(
+            index.operand, int_names
+        )
+    if isinstance(index, ast.BinOp):
+        return (
+            isinstance(index.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod))
+            and _element_index(index.left, int_names)
+            and _element_index(index.right, int_names)
+        )
+    if isinstance(index, ast.Call):
+        return (
+            ast.unparse(index.func) in ("cutlass.Int32", "cutlass.Int64")
+            and len(index.args) == 1
+            and not index.keywords
+            and _element_index(index.args[0], int_names)
+        )
+    return False
+
+
+def _range_targets(statements: list[ast.stmt]) -> frozenset[str]:
+    """Names that ``statements`` bind only as the targets of loops over a
+    ``range`` or ``cutlass.range_constexpr`` call: they hold ints."""
+    targets: set[str] = set()
+    for statement in statements:
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.For)
+                and isinstance(node.target, ast.Name)
+                and isinstance(node.iter, ast.Call)
+                and ast.unparse(node.iter.func) in _LOOP_ITERATORS
+            ):
+                targets.add(node.target.id)
+    range_targets = {
+        id(node.target)
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and isinstance(node.iter, ast.Call)
+        and ast.unparse(node.iter.func) in _LOOP_ITERATORS
+    }
+    bound_otherwise = {
+        node.id
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+        and id(node) not in range_targets
+    }
+    return frozenset(targets - bound_otherwise)
+
+
+def _unlisted_caches(
+    statements: list[ast.stmt], caches: frozenset[str]
+) -> frozenset[str]:
+    """The register caches in ``caches`` that ``statements`` use other than
+    as codegen does: bound once, to ``cute.make_rmem_tensor(...)``, and
+    otherwise only read or stored one element at a time (``cache[i]``, an
+    ``_element_index`` of int literals and ``_range_targets``).  Another use
+    (a second binding, a view such as ``cache[None]`` or ``cache[coord]``
+    with another name, the bare name in a call or an assignment) may let
+    another name hold the same registers."""
+    int_names = _range_targets(statements)
+    allocations: dict[str, int] = {}
+    listed: set[int] = set()
+    for statement in statements:
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in caches
+                and isinstance(node.value, ast.Call)
+                and ast.unparse(node.value.func) == "cute.make_rmem_tensor"
+            ):
+                allocations[node.targets[0].id] = (
+                    allocations.get(node.targets[0].id, 0) + 1
+                )
+                listed.add(id(node.targets[0]))
+            elif (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in caches
+                and _element_index(node.slice, int_names)
+            ):
+                listed.add(id(node.value))
+    unlisted = {name for name, count in allocations.items() if count != 1}
+    unlisted.update(
+        node.id
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and node.id in caches and id(node) not in listed
+    )
+    return frozenset(unlisted)
 
 
 def _register_caches(statements: list[ast.stmt]) -> frozenset[str]:
@@ -343,12 +780,24 @@ def _pure_target(target: ast.expr, caches: frozenset[str]) -> bool:
     )
 
 
+def _exits_lane(node: ast.AST) -> bool:
+    """Whether a ``break`` or ``continue`` in ``node`` leaves the lane loop
+    that holds it (not only a loop nested in ``node``)."""
+    if isinstance(node, (ast.Break, ast.Continue)):
+        return True
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        return any(_exits_lane(child) for child in node.orelse)
+    return any(_exits_lane(child) for child in ast.iter_child_nodes(node))
+
+
 def _is_pure(stmt: ast.AST, caches: frozenset[str] = frozenset()) -> bool:
     """Register arithmetic, casts, packet reads and loads only, stored to
     names or to the register caches in ``caches``."""
     from ._ast_pass_utils import _is_proven_relocatable_call
 
-    if not isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.For)):
+    if not isinstance(
+        stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.For, ast.If)
+    ):
         return False
     iterators = {
         id(node.iter)
@@ -370,9 +819,16 @@ def _is_pure(stmt: ast.AST, caches: frozenset[str] = frozenset()) -> bool:
         elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.For)):
             if not _pure_target(node.target, caches):
                 return False
-        elif isinstance(node, (ast.Yield, ast.YieldFrom, ast.Await, ast.Delete)):
+        elif isinstance(
+            node,
+            (ast.Yield, ast.YieldFrom, ast.Await, ast.Delete, ast.Return, ast.Raise),
+        ):
             return False
-    return True
+    # An ``if`` may hold an early exit of the lane loop, which the fold's split
+    # lane loops cannot repeat per lane; one inside a loop nested in the
+    # statement (a V-loop) ends only that loop, unless it sits in that loop's
+    # ``else``.
+    return not _exits_lane(stmt)
 
 
 def _combine(op: str, dtype: str, a: str, b: str) -> str:
@@ -686,6 +1142,7 @@ class _LaneFolder:
         sites_by_lane: Mapping[str, frozenset[str]],
         new_var: Callable[[str], str],
         caches: frozenset[str],
+        unlisted: frozenset[str] = frozenset(),
     ) -> None:
         self.sites_by_lane = sites_by_lane
         self.new_var = new_var
@@ -694,6 +1151,9 @@ class _LaneFolder:
         # kernel's row cache for its second device loop is allocated outside
         # the lane body).
         self.caches = caches
+        # Those of them the kernel uses other than codegen does
+        # (``_unlisted_caches``).
+        self.unlisted = unlisted
 
     def visit_block(
         self, statements: list[ast.stmt], outer_reads: frozenset[str] = frozenset()
@@ -769,12 +1229,55 @@ class _LaneFolder:
             sites[index] = calls[0]
         if not sites:
             return [loop]
+        # A lane body with an ``if`` of its own (a lane's guarded packets)
+        # takes the analysis written for that form: the forms
+        # ``_lane_body_problem`` allows, the fixpoint and the carries
+        # ``_lane_carries`` refuses below.  Every other lane body takes the
+        # analysis this pass had before that form, which folds what it folded
+        # then, less five forms it folded wrong (``refuse_plain_carries``).
+        guarded = any(isinstance(stmt, ast.If) for stmt in body)
+        if guarded:
+            problem = _lane_body_problem(body)
+            if problem is not None:
+                raise _reject(
+                    f"{lane} holds {problem}; the fold analyzes straight-line "
+                    "lane bodies and their top-level ifs of straight-line blocks"
+                )
+            unlisted = sorted(
+                {
+                    node.id
+                    for stmt in body
+                    for node in ast.walk(stmt)
+                    if isinstance(node, ast.Name) and node.id in self.unlisted
+                }
+            )
+            if unlisted:
+                raise _reject(
+                    f"{lane} uses the register cache {unlisted[0]}, which the "
+                    "kernel binds again or uses other than one element at a "
+                    "time: another name may hold its registers"
+                )
 
         # Lane dependence, in program order.  A statement's reads are its
         # exposed reads: a V-loop defines and reads its own temporaries, and
         # two V-loops of one body reuse those names.
         rw = [ReadWrites.from_ast(stmt) for stmt in body]
-        reads = [_exposed_reads(stmt) for stmt in body]
+        if guarded:
+            # What a statement writes, its loops' targets included: a loop's
+            # target keeps its last value after the loop.
+            writes = [
+                set(facts.writes) | _loop_targets(stmt)
+                for facts, stmt in zip(rw, body, strict=True)
+            ]
+            reads = [_exposed_reads(stmt) for stmt in body]
+        else:
+            writes = [set(facts.writes) for facts in rw]
+            reads = [_plain_exposed_reads(stmt) for stmt in body]
+        # The refusals below take a statement's reads from ``_exposed_reads``
+        # in every lane body: a read in one block of an ``if`` that the other
+        # block's assignment hides from ``_plain_exposed_reads`` is still a
+        # read.  (They only refuse, so this changes no fold made right.)
+        check_reads = reads if guarded else [_exposed_reads(stmt) for stmt in body]
         lane_dependent: set[str] = {lane}
         dependent = [False] * len(body)
         for index in range(len(body)):
@@ -782,7 +1285,7 @@ class _LaneFolder:
                 continue
             if reads[index] & lane_dependent:
                 dependent[index] = True
-                lane_dependent |= set(rw[index].writes)
+                lane_dependent |= writes[index]
         # An accumulator initialization a lane-dependent statement overwrites
         # before the next reduction re-initializes per lane.
         next_site = len(body)
@@ -792,18 +1295,63 @@ class _LaneFolder:
                 continue
             if dependent[index]:
                 continue
-            writes = set(rw[index].writes)
-            if writes and any(
-                dependent[later] and writes & set(rw[later].writes)
+            if writes[index] and any(
+                dependent[later] and writes[index] & writes[later]
                 for later in range(index + 1, next_site)
             ):
                 dependent[index] = True
-                lane_dependent |= writes
+                lane_dependent |= writes[index]
+        # A statement the fold does not keep per lane runs once, out of the
+        # lane loops.  One that reads (before assigning it) a name a statement
+        # kept per lane writes, or writes such a name that a later statement
+        # or the code after the lane loop reads, would take or leave another
+        # value there than in the lane body's order: keep it per lane too,
+        # until no statement left out touches such a name.
+        read_later: list[set[str]] = [set() for _ in body]
+        reads_after = set(outside_reads)
+        for index in range(len(body) - 1, -1, -1):
+            read_later[index] = set(reads_after)
+            reads_after |= reads[index]
+        changed = guarded
+        while changed:
+            changed = False
+            kept_writes = {
+                name
+                for index in range(len(body))
+                if dependent[index]
+                for name in writes[index]
+            }
+            for index in range(len(body)):
+                if index in sites or dependent[index]:
+                    continue
+                touched = reads[index] | (writes[index] & read_later[index])
+                if touched & kept_writes:
+                    dependent[index] = True
+                    lane_dependent |= writes[index]
+                    changed = True
+
+        def refuse_reads_ahead(members: list[int], ahead: list[int]) -> None:
+            # A statement the fold leaves out of the lane loops and emits ahead
+            # of the lane loop that holds ``members``: one that assigns a name a
+            # member before it reads would hand that member its new value on
+            # every lane, where the lane body's order gives the earlier one.
+            for member in members:
+                for other in ahead:
+                    late = (
+                        writes[other] & check_reads[member] if other > member else set()
+                    )
+                    if late:
+                        raise _reject(
+                            f"{ast.unparse(body[member]).splitlines()[0]} depends on "
+                            f"{lane} and reads {min(late)} before "
+                            f"{ast.unparse(body[other]).splitlines()[0]}, which the "
+                            "fold runs once, ahead of that read"
+                        )
 
         def backward_slice(end: int, needs: set[str]) -> list[int]:
             chosen: list[int] = []
             for index in range(end - 1, -1, -1):
-                if dependent[index] and set(rw[index].writes) & needs:
+                if dependent[index] and writes[index] & needs:
                     chosen.append(index)
                     needs |= reads[index]
             chosen.reverse()
@@ -844,16 +1392,19 @@ class _LaneFolder:
                     "not initialized to the identity once per lane"
                 )
             dtype, literal = inits[0]
-            if literal not in _IDENTITY_LITERALS[op]:
+            # An accumulator held in a carrier starts from the identity of
+            # the dtype it is converted to for the reduce.
+            reduced = _reduced_dtype(op, dtype, call.args[0])
+            if not _is_identity(op, reduced, literal):
                 raise _reject(
                     f"{accumulator} starts from {literal}, not the identity of {op!r}"
                 )
             if identity is not None and (
                 not isinstance(identity, ast.Call)
-                or ast.unparse(identity.func) != dtype
+                or ast.unparse(identity.func) != reduced
             ):
                 raise _reject(
-                    f"the identity of the reduction in {lane} is not a {dtype}"
+                    f"the identity of the reduction in {lane} is not a {reduced}"
                 )
             if (
                 any(
@@ -869,6 +1420,175 @@ class _LaneFolder:
             accumulators[index] = accumulator
             operations[index] = (op, dtype)
             slices[index] = member
+
+        ordered_sites = sorted(sites)
+        pair = (
+            _online_pair_plan(
+                body,
+                ordered_sites,
+                accumulators,
+                operations,
+                dependent,
+                reads,
+                rw,
+                backward_slice,
+            )
+            if len(ordered_sites) == 2
+            else None
+        )
+        # What a lane value no reduction folds needs, recomputed per lane in a
+        # trailing lane loop (below).
+        all_reads: set[str] = set(outside_reads)
+        for index in range(len(body)):
+            all_reads |= reads[index]
+        in_slices = {index for member in slices.values() for index in member}
+        tail: set[int] = set()
+        for index in range(len(body)):
+            if (
+                dependent[index]
+                and index not in in_slices
+                and writes[index] & all_reads
+            ):
+                tail.update(backward_slice(index + 1, set(writes[index])))
+        # The lane loops the fold emits, in order: one per reduction (one for
+        # the online pair), then the trailing one.
+        lane_loops = (
+            [sorted(set(slices[ordered_sites[0]]) | set(slices[ordered_sites[1]]))]
+            if pair is not None
+            else [slices[site] for site in ordered_sites]
+        ) + [sorted(tail)]
+
+        def line(index: int) -> str:
+            return ast.unparse(body[index]).splitlines()[0]
+
+        def assigned_by(index: int) -> set[str]:
+            # The names a statement binds and the tensors it stores into.
+            return _stored_names([body[index]]) | _stored_bases([body[index]])
+
+        def refuse_plain_carries() -> None:
+            # The five forms the analysis of a plain lane body folded wrong;
+            # each takes or leaves another value than the lane body's order.
+            first_loop: dict[int, int] = {}
+            for position, members in enumerate(lane_loops):
+                for member in members:
+                    first_loop.setdefault(member, position)
+            kept = [index for index in range(len(body)) if dependent[index]]
+            for index in range(len(body)):
+                if index in sites or dependent[index]:
+                    continue
+                for earlier in kept:
+                    if earlier > index:
+                        break
+                    # A statement run once, ahead of the lane loop where an
+                    # earlier per-lane statement assigns a name it reads (an
+                    # initialization promoted per lane, a loop's target): it
+                    # reads the value from before that statement on every
+                    # lane.
+                    late = check_reads[index] & (
+                        writes[earlier] | _loop_targets(body[earlier])
+                    )
+                    if late and (
+                        earlier in tail
+                        or any(
+                            earlier in slices[site]
+                            for site in ordered_sites
+                            if site > index
+                        )
+                    ):
+                        raise _reject(
+                            f"{line(index)} runs once, ahead of the lane loop in "
+                            f"which {line(earlier)} assigns {min(late)}, and reads it"
+                        )
+                    # A statement run once that reassigns a name an earlier
+                    # per-lane statement assigns, which a later per-lane
+                    # statement reads: the lane loop of that read repeats the
+                    # per-lane assignment after it.
+                    for name in writes[index] & writes[earlier]:
+                        for reader in kept:
+                            if (
+                                reader <= index
+                                or reader not in first_loop
+                                or name not in check_reads[reader]
+                            ):
+                                continue
+                            if any(
+                                name in _definite_writes([body[between]])
+                                for between in kept
+                                if index < between < reader
+                            ):
+                                continue
+                            raise _reject(
+                                f"{line(index)} runs once and reassigns {name} "
+                                f"between {line(earlier)}, which assigns it per "
+                                f"lane, and {line(reader)}, which reads it"
+                            )
+            # A name a per-lane statement assigns on some paths only (in one
+            # block of an ``if``, in a loop that may not run), read in a lane
+            # loop after one that ran a statement assigning it, before that
+            # loop assigns it on every path: the loop's first lane reads the
+            # value the earlier loop's last lane left.
+            for position, members in enumerate(lane_loops):
+                defined: set[str] = set()
+                for reader in members:
+                    for name in sorted(check_reads[reader] - defined):
+                        maybe = [
+                            writer
+                            for writer in members
+                            if writer < reader and name in _maybe_writes(body[writer])
+                        ]
+                        earlier_loop = any(
+                            name in writes[writer]
+                            for earlier_members in lane_loops[:position]
+                            for writer in earlier_members
+                        )
+                        if maybe and earlier_loop:
+                            raise _reject(
+                                f"{line(reader)} reads {name}, which "
+                                f"{line(maybe[0])} assigns on some paths only, in a "
+                                "lane loop after one that assigned it"
+                            )
+                    defined |= _definite_writes([body[reader]])
+
+            # A per-lane read of a name that only later per-lane statements of
+            # the body assign, none before it: each lane reads the value the
+            # previous lane left, which the fold hands it only where the last
+            # of those statements runs in the reader's lane loop and no earlier
+            # lane loop ran one.
+            for position, members in enumerate(lane_loops):
+                earlier_members = [
+                    writer for previous in lane_loops[:position] for writer in previous
+                ]
+                for reader in members:
+                    values = _value_facts(body[reader])[0]
+                    for name in sorted(check_reads[reader] & values):
+                        writers = [
+                            index
+                            for index in kept
+                            if name in _stored_names([body[index]])
+                        ]
+                        if not writers or min(writers) < reader:
+                            continue
+                        if max(writers) not in members or any(
+                            name in _stored_names([body[writer]])
+                            for writer in earlier_members
+                        ):
+                            raise _reject(
+                                f"{line(reader)} reads {name}, which only "
+                                f"{line(max(writers))} after it assigns per lane: "
+                                "each lane reads the value the previous lane left"
+                            )
+
+        if guarded:
+            # A name a lane may take from an earlier lane (``_lane_carries``).
+            carried = _lane_carries(body, dependent, outside_reads)
+            if carried:
+                raise _reject(
+                    f"{lane} may read an earlier lane's value of "
+                    f"{', '.join(sorted(carried))}: a read before every per-lane "
+                    "assignment of it, or of an assignment on some paths only"
+                )
+        else:
+            refuse_plain_carries()
 
         # Every lane-dependent statement is pure and feeds a reduction.
         caches = self.caches
@@ -929,27 +1649,15 @@ class _LaneFolder:
 
         covered: set[int] = set()
         result: list[ast.stmt] = []
-        ordered_sites = sorted(sites)
-        pair = (
-            _online_pair_plan(
-                body,
-                ordered_sites,
-                accumulators,
-                operations,
-                dependent,
-                reads,
-                rw,
-                backward_slice,
-            )
-            if len(ordered_sites) == 2
-            else None
-        )
         if pair is not None:
             first, second = ordered_sites
             acc_a, acc_b = accumulators[first], accumulators[second]
             slice_a, slice_b = slices[first], slices[second]
             covered.update(slice_a)
             covered.update(slice_b)
+            ahead = [index for index in range(first) if not dependent[index]]
+            ahead.extend(pair.independent)
+            refuse_reads_ahead([*slice_a, *slice_b], ahead)
             for index in range(first):
                 if not dependent[index]:
                     result.append(body[index])
@@ -1039,6 +1747,31 @@ class _LaneFolder:
                     if not dependent[index]:
                         result.append(body[index])
                 member = slices[site_index]
+                if (
+                    len(ordered_sites) == 1
+                    and all(dependent[index] for index in range(site_index))
+                    and not any(
+                        dependent[index] for index in range(site_index + 1, len(body))
+                    )
+                    and any(
+                        assigned_by(late) & check_reads[early]
+                        for late in tail
+                        for early in member
+                        if early < late
+                    )
+                ):
+                    # One reduction, every statement before it per lane and none
+                    # after it: where a statement of the trailing loop assigns
+                    # what a member before it reads, the reduction's lane loop
+                    # runs every statement before the reduction, in the lane
+                    # body's order (the lane body as written), so each lane
+                    # reads what the previous lane left.
+                    member = list(range(site_index))
+                    tail = set()
+                refuse_reads_ahead(
+                    member,
+                    [index for index in range(site_index) if not dependent[index]],
+                )
                 covered.update(member)
                 parts = self.new_var(_PARTS_PREFIX)
                 result.extend(
@@ -1068,24 +1801,11 @@ class _LaneFolder:
         # inputs are all defined by then, provided none of them is redefined
         # by a later statement of the body (the per-lane form read the
         # earlier value).
-        all_reads: set[str] = set(outside_reads)
-        for index in range(len(body)):
-            all_reads |= reads[index]
-        tail: set[int] = set()
-        for index in range(len(body)):
-            if (
-                dependent[index]
-                and index not in covered
-                and set(rw[index].writes) & all_reads
-            ):
-                tail.update(backward_slice(index + 1, set(rw[index].writes)))
         if tail:
             for index in sorted(tail):
                 for later in range(index + 1, len(body)):
                     redefined = (
-                        set(rw[later].writes) & reads[index]
-                        if not dependent[later]
-                        else set()
+                        writes[later] & reads[index] if not dependent[later] else set()
                     )
                     if redefined:
                         raise _reject(
@@ -1338,9 +2058,11 @@ def fold_lane_reductions(
     trace-time lane loops; see the module docstring."""
     if not sites:
         return body
+    caches = _register_caches(body)
     folder = _LaneFolder(
         {lane: frozenset(keys) for lane, keys in sites.items()},
         new_var,
-        _register_caches(body),
+        caches,
+        _unlisted_caches(body, caches),
     )
     return folder.visit_block(body)

@@ -14,16 +14,18 @@ Sources:
 - an iota widening a tile, ``iota(c * u, start=c * tile_begin(u))``
   (:func:`factored_iota`), CuTe's ``match_cute_affine_range_iota`` form;
 - a load at such an iota, one load per part (:func:`factored_load`);
-- ``stack(ts, dim=d + 1)`` merged by a view into dim ``d`` of block ``u``
-  (:func:`stacked`, :func:`merged_stack`), CuTe's
+- ``stack(ts, dim=d + 1)`` merged by a view into dim ``d`` of block ``u``,
+  a tile's or a ``:`` dim's (:func:`stacked`, :func:`merged_stack`), CuTe's
   ``match_cute_stack_reshape_rhs`` form.
 
 The consumers are a store at a factored iota over the same block and
-factor, one store per part (:func:`factored_store`), and a matmul the MPP
+factor, one store per part (:func:`factored_store`); a matmul: one the MPP
 planner lowers (``mpp_matmul``), which reads a widened slice as a device
-view or stages the parts.  Every producer rejects any other consumer; any
-other matmul gets its own message, since lowering one over parts belongs to
-the MPP lowering.
+view or stages the parts, over K or over a dim it takes whole, or the
+scalar contraction (``matmul_ops``), which sums each thread's parts'
+products over K; and a matmul operand's tile masks (``_mask_to``), which
+mask each part and hand the parts on to the masked value's own consumers.
+Every producer rejects any other consumer.
 """
 
 from __future__ import annotations
@@ -46,12 +48,15 @@ from ...language.tile_ops import tile_begin
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _has_unbacked
+from ..compile_environment import _to_sympy
 from ..generate_ast import GenerateAST
 from ..indexing_strategy import SubscriptIndexing
+from ..tile_strategy import LoopDimInfo
 from .free_arange import MATMUL_LHS
 from .free_arange import check_lane_carries
 from .free_arange import live_graphs
-from .positional_rebind import canonical_block
+from .positional_rebind import same_axis_layout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -61,11 +66,6 @@ if TYPE_CHECKING:
     from ..inductor_lowering import CodegenState
 
 _VIEW_TARGETS = (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
-
-_MATMUL_OVER_PARTS = (
-    "a matmul over a dim held as per-thread parts (a widened hl.arange() slice "
-    "or a merged torch.stack) that the cooperative MPP lowering doesn't admit"
-)
 
 
 def _unsupported(message: str) -> exc.BackendUnsupported:
@@ -114,8 +114,9 @@ def factored_size(size: object) -> tuple[int, int] | None:
 
 
 def _check_value_users(node: Node, what: str) -> None:
-    """Only a store that takes *node* as its value, or a matmul the MPP
-    planner lowers, may consume parts."""
+    """Only a store that takes *node* as its value, a matmul, or a matmul
+    operand's tile masks (``_mask_to``) whose own users pass this check, may
+    consume parts."""
     from .mpp_matmul import planned
 
     for user in node.users:
@@ -126,18 +127,20 @@ def _check_value_users(node: Node, what: str) -> None:
             and node not in _flat(user.args[1])
         ):
             continue
-        if planned(user):
+        if planned(user) or user.target in MATMUL_LHS:
+            # A matmul the planner doesn't take sums the parts' products on
+            # the scalar contraction (``matmul_ops.scalar_contraction``).
+            continue
+        if user.target is _tracing_ops._mask_to and user.args[0] is node:
+            # A matmul operand's tile masks, the same for every part: its
+            # lowering masks each part, and its users are checked in turn.
+            _check_value_users(user, "the masked value")
             continue
         shape = list(node.meta["val"].shape)
-        if user.target in MATMUL_LHS:
-            raise _unsupported(
-                f"{_MATMUL_OVER_PARTS}; {what} {node.name} of shape {shape} feeds "
-                f"{user.name}"
-            )
         raise _unsupported(
             f"{what} {node.name} of shape {shape}, which Metal holds as per-thread "
             f"parts, feeds {user.name}; only a store at a widened hl.arange() "
-            "index can consume it"
+            "index or a matmul can consume it"
         )
 
 
@@ -288,16 +291,28 @@ def _check_extent(
 ) -> None:
     """Eager clips a widened slice at the tensor's end, while the parts cover
     ``[c * begin, c * end)`` masked by the loop's mask; they agree only when
-    the indexed dim is ``c * end``."""
+    the indexed dim is ``c * end``.  Input sizes equal only at this
+    binding's values key the bound kernel on their equality, as a tile
+    loop's end does (``LoopDimInfo.is_end_matching_keyed``, whose end is
+    here ``c * end``)."""
     env = CompileEnvironment.current()
     assert index.end is not None
     tensor_dim = sum(1 for k in subscript[:pos] if k is not None)
     size = tensor.size(tensor_dim)
-    if env.known_equal(size, index.factor * index.end):
+    widened_end = index.factor * index.end
+    if env.known_equal(size, widened_end):
         return
+    end_expr = _to_sympy(widened_end)
+    if LoopDimInfo(end_expr=end_expr).is_end_matching_keyed(size):
+        return
+    # Input sizes that differ at this binding differ whatever the user
+    # specializes; an end from an int argument (unbacked) has no such value.
+    differ = not _has_unbacked(end_expr) and env.size_hint(size) != env.size_hint(
+        widened_end
+    )
     hint = (
         ""
-        if isinstance(size, int) and isinstance(index.end, int)
+        if (isinstance(size, int) and isinstance(index.end, int)) or differ
         else (
             ", and can't prove it of symbolic sizes; pass static_shapes=True and "
             "hl.specialize() any int argument the sizes come from"
@@ -447,16 +462,6 @@ def factored_store(
         )
 
 
-def _same_layout(size: int | torch.SymInt, other: int | torch.SymInt) -> bool:
-    """Whether two dims lay their elements out over the same threads: the
-    same canonical block when either has one (two tiles with equal literal
-    block sizes have equal sizes but different threads), else equal sizes."""
-    block, other_block = canonical_block(size), canonical_block(other)
-    if block is not None or other_block is not None:
-        return block == other_block
-    return CompileEnvironment.current().known_equal(size, other)
-
-
 def _check_aligned(
     value: FactoredValue, part_shape: list[int | torch.SymInt], dim: int
 ) -> None:
@@ -472,7 +477,7 @@ def _check_aligned(
         offset < 0
         or value.dim + offset != dim
         or not all(
-            env.known_equal(size, 1) or _same_layout(size, part_shape[i + offset])
+            env.known_equal(size, 1) or same_axis_layout(size, part_shape[i + offset])
             for i, size in enumerate(value_shape)
         )
     ):
@@ -523,7 +528,7 @@ def stacked(ctx: LoweringContext, node: Node) -> StackedValue:
     for tensor in tensors[1:]:
         assert isinstance(tensor, Node)
         shape = [*tensor.meta["val"].shape]
-        if not all(starmap(_same_layout, zip(first_shape, shape, strict=True))):
+        if not all(starmap(same_axis_layout, zip(first_shape, shape, strict=True))):
             raise _unsupported(
                 f"aten.stack {node.name} of inputs of shapes {first_shape} and "
                 f"{shape} over different blocks; Metal stacks parts only of one "
@@ -546,7 +551,9 @@ def merged_stack(node: Node, value: StackedValue) -> FactoredValue:
     out_shape = [*node.meta["val"].shape]
     d = value.dim
     c = len(value.parts)
-    block_id = env.get_block_id(in_shape[d - 1]) if d >= 1 else None
+    # The dim before the stacked one: a tile's block, or the reduction dim
+    # of a whole-dim ':' slice, whose index is a block's like any other.
+    block_id = env.resolve_block_id(in_shape[d - 1]) if d >= 1 else None
     merged = [*in_shape[: d - 1], c * in_shape[d - 1], *in_shape[d + 1 :]]
     if not (
         block_id is not None

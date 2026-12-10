@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import replace
 from itertools import starmap
 import math
 from typing import TYPE_CHECKING
@@ -48,6 +49,8 @@ from ....language import scan_ops
 from ....runtime.config import Config
 from ...autotuner_heuristics.registry import AutotunerHeuristic
 from ..fragment_dot_support import fragment_half_dot_supported
+from ..fragment_launch import fragment_option_fits_shared_block
+from ..state import cute_env_state
 from .config_keys import CUTE_FRAGMENT_KEYS
 from .heuristics import cute_fragment_bounded_gather
 from .heuristics import cute_fragment_threads
@@ -59,6 +62,7 @@ from .heuristics.cute_fragment_common import fragment_coverage_carrier
 from .heuristics.cute_fragment_common import fragment_root_regions
 from .heuristics.cute_fragment_reduction import MODES as REDUCTION_MODES
 from .heuristics.cute_fragment_reduction import fragment_warp_reduction_supported
+from .heuristics.cute_fragment_reduction import reduction_modes
 from .heuristics.cute_fragment_resources import fragment_resource_carrier
 from .heuristics.cute_fragment_scan_exports import validate_scan_exports
 from .heuristics.cute_fragment_warp_producer_regions import (
@@ -246,6 +250,12 @@ class FragmentKnobHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         knob = cls.knob
+        attention = cute_env_state(env).bf16_kv_attention_match
+        if attention is not None and attention.lq is None:
+            # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``), so no
+            # fragment knob applies, and its runtime-length launch keys only the source's specializations.  (A
+            # static-length match keeps the fact: its plan needs the exact input metadata.)
+            return frozenset()
         if knob.precheck is not None and not knob.precheck(env, device_ir):
             return frozenset()
         host = device_ir.host_function
@@ -310,7 +320,23 @@ def register_fragment_knob_coverage(
     spec = env.config_spec
     if not getattr(spec, knob.root_ids_attribute):
         return
+    if knob is REDUCTION:
+        modes = reduction_modes(spec)
+        knob = replace(
+            knob,
+            coverage=replace(knob.coverage, domain=modes, witness_values=modes[1:]),
+        )
     coverage = knob.coverage
+    # A resource candidate may also become a supplemental witness. Its
+    # launch must satisfy the same requirement as the primary witness.
+    needs_flat = spec.cute_fragment_cta_requires_flat and any(
+        not fragment_option_fits_shared_block(
+            knob.name, value, spec=spec, config=resource_carrier
+        )
+        for value in coverage.witness_values
+    )
+    if needs_flat and "flat" not in spec.allowed_pid_types:
+        return
     ctx = CoverageContext(knob, env, device_ir, resource_carrier, extended_only)
     if coverage.admit is not None and not coverage.admit(ctx):
         return
@@ -326,6 +352,11 @@ def register_fragment_knob_coverage(
         carrier = None if config is None else Carrier(config)
     if carrier is None:
         return
+    if needs_flat and coverage.plan is not None:
+        flat = fragment_coverage_carrier(spec, carrier.config, require_flat=True)
+        if flat is None:
+            return
+        carrier = replace(carrier, config=flat)
     previous = getattr(spec, knob.search_enabled_attribute)
     setattr(spec, knob.search_enabled_attribute, True)
     plan = (coverage.plan or _default_plan)(ctx, carrier)
@@ -380,21 +411,43 @@ def _default_plan(ctx: CoverageContext, carrier: Carrier) -> CoveragePlan | None
     """One Boolean witness on the carrier, or every enum mode strictly kept."""
     coverage = ctx.knob.coverage
     generation = ctx.spec.create_config_generation()
+
+    def mode_carrier(config: Config, value: CoverageValue) -> Config | None:
+        if (
+            ctx.spec.cute_fragment_cta_requires_flat
+            and not fragment_option_fits_shared_block(
+                ctx.knob.name, value, spec=ctx.spec
+            )
+        ):
+            return fragment_coverage_carrier(ctx.spec, config, require_flat=True)
+        return config
+
+    witnesses = []
     try:
-        if coverage.domain == (False, True):
-            ctx.probe(generation, carrier.config, True)
-        else:
-            for mode in coverage.domain:
-                effective = ctx.probe(generation, carrier.config, mode)
-                if effective.config.get(ctx.knob.name, coverage.legacy) != mode:
-                    return None
+        for mode in coverage.domain:
+            config = mode_carrier(carrier.config, mode)
+            if config is None:
+                return None
+            effective = ctx.probe(generation, config, mode)
+            if effective.config.get(ctx.knob.name, coverage.legacy) != mode:
+                return None
+            if mode in coverage.witness_values:
+                witnesses.append((config, mode))
     except InvalidConfig:
         return None
     supplemental = ()
     if not coverage.resource and ctx.resource_carrier is not None:
-        supplemental = ((ctx.resource_carrier, coverage.witness_values[0]),)
+        value = coverage.witness_values[0]
+        resource = mode_carrier(ctx.resource_carrier, value)
+        if resource is not None:
+            try:
+                ctx.probe(generation, resource, value)
+            except InvalidConfig:
+                pass
+            else:
+                supplemental = ((resource, value),)
     return CoveragePlan(
-        tuple((carrier.config, value) for value in coverage.witness_values),
+        tuple(witnesses),
         carrier.dependencies,
         supplemental,
     )
@@ -897,7 +950,7 @@ def _candidate_window(env: CompileEnvironment, node: Node) -> bool:
     if not isinstance(fake, torch.Tensor) or not fake.ndim:
         return False
     lanes = packet_lanes(fake.dtype)
-    strides = static_strides(fake)
+    strides = static_strides(env, fake)
     if lanes is None or strides is None or strides[-1] != 1:
         return False
     if any(stride % lanes for stride in strides[:-1]):
@@ -1163,9 +1216,214 @@ def _warp_scan_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     )
 
 
+def _shared_warp_regions(
+    env: CompileEnvironment, ir: DeviceIR
+) -> dict[int, FragmentRegion]:
+    """Roots that can borrow the persistent CTA under the lowering's proof."""
+    from ..computed_fragment import ordinary_shared_fragment
+    from ..computed_fragment import selection_needs_shared_coordinates
+    from ..computed_fragment import selection_storage_is_disjoint
+    from ..computed_fragment import shared_fragment_graphs
+    from ..full_reduction_owner import requires_full_reduction_owner
+    from ..local_atomic import local_atomic_allocations
+    from ..reduction_coordinates import free_iota_reductions
+
+    if (
+        len(ir.root_ids) <= 1
+        or not (
+            ir.implicit_dependency_starts
+            or (
+                env.has_barrier
+                and len(ir.phases) > 1
+                and env.process_group_name is None
+            )
+        )
+        or local_atomic_allocations(ir.graphs)
+        or requires_full_reduction_owner(ir.graphs)
+    ):
+        return {}
+    free = {node.graph for node in free_iota_reductions(env, ir.graphs)}
+    shared = {}
+    for root in ir.root_ids:
+        region = shared_fragment_graphs(ir.graphs, root)
+        needs_selection = selection_needs_shared_coordinates(region)
+        if needs_selection and not selection_storage_is_disjoint(
+            env, region, allow_unbound=True
+        ):
+            continue
+        if ordinary_shared_fragment(region) and (
+            ir.graphs[root].graph in free or (len(region) == 1 and needs_selection)
+        ):
+            shared[root] = FragmentRegion(root, region)
+    return shared
+
+
+def _warp_fragment_regions(
+    owned: list[FragmentRegion], shared: dict[int, FragmentRegion]
+) -> list[FragmentRegion]:
+    seen = {region.root for region in owned}
+    return [*owned, *(region for root, region in shared.items() if root not in seen)]
+
+
+def _row_carry_carrier(ctx: CoverageContext) -> Carrier | None:
+    ordinary = fragment_coverage_carrier(ctx.spec, None)
+    if ordinary is None:
+        return None
+    if not ctx.spec.cute_fragment_row_carry_shared:
+        return Carrier(ordinary)
+    # A shared barrier launch uses one physical CTA shape in every phase.
+    # The flat row-carry walk owns the whole physical thread coordinate,
+    # so its ordinary logical axes cannot require extra x/y reduction lanes.
+    return Carrier(
+        Config.from_dict(
+            ordinary.config | {"num_threads": [1 for _ in ctx.spec.num_threads]}
+        )
+    )
+
+
+def _row_carry_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
+    from ..computed_fragment import computed_fragment_supported
+    from ..computed_fragment import ordinary_shared_fragment
+    from ..fragment_vector_io import packet_lanes
+    from ..row_carry_stripes import complete_row_extent
+    from ..row_reduction_carry import phase_region
+    from ..row_reduction_carry import row_loop_structure
+    from ..row_reduction_carry import row_phase_reads_are_safe
+    from ..warp_row_dot_spec import admitted_row_dot_loads
+    from ..warp_row_dot_spec import row_dot_structure
+    from ..warp_row_dot_spec import supported_row_dot
+
+    if env.process_group_name is not None:
+        return RootFacts(frozenset())
+    shared = len(ir.root_ids) > 1
+    pipeline = env.config_spec.cross_loop_pipeline
+    if shared and (pipeline is None or "barrier" not in pipeline.choices):
+        # Independent roots have no common barrier launch.
+        return RootFacts(frozenset())
+    roots = set()
+    row_axes: set[int] = set()
+    matched = False
+    contractions: set[tuple[int, int]] = set()
+    unmasked_rows: set[tuple[int, int]] = set()
+    packet_tiles: set[tuple[int, int]] = set()
+    dot_roots: dict[int, list[tuple[int, int]]] = {}
+    compact_extents: dict[int, int] = {}
+    checked_rows: set[int] = set()
+    shared_carry = dot_structure = False
+    for root in ir.root_ids:
+        region = phase_region(ir.graphs, root)
+        plans = []
+        for graph in region:
+            for call in graph.graph.nodes:
+                structure = row_loop_structure(env, call, region)
+                if structure is None:
+                    continue
+                if shared:
+                    shared_carry = True
+                    dot_structure |= row_dot_structure(structure.results)
+                if (plan := structure.bounded(env)) is not None:
+                    plans.append((call, plan))
+        if not plans:
+            continue
+        # Even if the bound buffers now alias, a different input may admit
+        # the same structural row loop; unrelated loops keep dynamic reuse.
+        matched = True
+        if (
+            ordinary_shared_fragment(region)
+            and row_phase_reads_are_safe(env, region, allow_unbound=True)
+            and computed_fragment_supported(
+                env, region, row_carry_owned=True, allow_unbound=True
+            )
+        ):
+            roots.add(root)
+            for call, plan in plans:
+                contractions.add((plan.block_id, plan.end - plan.begin))
+                if plan.unmasked_rows is not None:
+                    unmasked_rows.add(plan.unmasked_rows)
+                for result in plan.results:
+                    for n in result.nodes:
+                        if n.target is not memory_ops.load or not _candidate_window(
+                            env, n
+                        ):
+                            continue
+                        value = n.meta.get("val")
+                        if isinstance(value, torch.Tensor) and (
+                            width := packet_lanes(value.dtype)
+                        ):
+                            tile = width * 32
+                            if (
+                                plan.begin % width == 0
+                                and (plan.end - plan.begin) % tile == 0
+                            ):
+                                packet_tiles.add((plan.block_id, tile))
+                    initial = cast("list[Node]", call.args[3])[result.slot]
+                    shape = cast("torch.Tensor", initial.meta["val"]).shape
+                    if (row := env.resolve_block_id(shape[0])) is not None:
+                        row_axes.add(row)
+                        if shared and row not in checked_rows:
+                            checked_rows.add(row)
+                            extent = complete_row_extent(
+                                env, ir, root, region, row, allow_unbound=True
+                            )
+                            if extent is not None:
+                                compact_extents[row] = extent
+                        if shared and admitted_row_dot_loads(env, plan) is not None:
+                            dot_roots.setdefault(root, []).append((row, plan.block_id))
+    return RootFacts(
+        frozenset(roots),
+        (
+            ("cute_fragment_row_carry_contractions", tuple(sorted(contractions))),
+            ("cute_fragment_row_carry_unmasked_rows", tuple(sorted(unmasked_rows))),
+            ("cute_fragment_row_carry_row_axes", frozenset(row_axes)),
+            (
+                "cute_fragment_row_carry_packet_tiles",
+                frozenset(packet_tiles) if shared else frozenset(),
+            ),
+            ("cute_fragment_row_carry_shared", bool(roots) and shared),
+            ("cute_warp_row_dot_roots", {r: tuple(v) for r, v in dot_roots.items()}),
+            ("cute_fragment_compact_row_extents", compact_extents),
+            ("cute_shared_row_carry_structure", shared_carry),
+            (
+                "cute_warp_row_dot_structure",
+                dot_structure
+                and env.settings.fast_math
+                and supported_row_dot(env.config_spec),
+            ),
+        ),
+        specialized=matched,
+    )
+
+
+def _warp_fragment_reduction_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
+    owned = fragment_regions(ir)
+    shared_regions = _shared_warp_regions(env, ir)
+    regions = _warp_fragment_regions(owned, shared_regions)
+    roots = frozenset(
+        region.root
+        for region in regions
+        if _has_warp_reduction(env, region) and discovery_supported(env, region)
+    )
+    # CTA reduction modes own the entire launch. Any required shared root
+    # without a separate complete phase owner cannot use them.
+    shared = len(regions) != len(owned)
+    return RootFacts(
+        roots,
+        (
+            ("cute_fragment_reduction_shared", shared),
+            (
+                "cute_fragment_warp_reduction_requires_flat",
+                env.config_spec.cute_fragment_cta_requires_flat
+                and not roots.issubset(shared_regions),
+            ),
+        ),
+    )
+
+
 def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     from ..computed_fragment import _static_selection_extent
     from ..computed_fragment import computed_fragment_supported
+    from ..computed_fragment import selection_needs_shared_coordinates
+    from ..computed_fragment import selection_storage_is_disjoint
     from ..selection.ordered_selection import is_ordered_selection
     from ..selection.ordered_selection import ordered_selection_args
     from ..selection.ordered_selection import selection_values_only
@@ -1173,7 +1431,15 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
 
     roots = set()
     cta_roots = set()
-    for region in fragment_regions(ir):
+    shared_only = set()
+    owned = fragment_regions(ir)
+    owned_root_ids = {region.root for region in owned}
+    shared_regions = _shared_warp_regions(env, ir)
+    regions = _warp_fragment_regions(owned, shared_regions)
+    # CTA sorting changes the block for the whole launch. A required shared
+    # fragment may use a warp network, but cannot change its siblings' block.
+    can_own_launch = len(regions) == len(owned)
+    for region in regions:
         # Preserve the native row owner, including its late layout and alias
         # guards. This coordinate belongs only to fragment roots.
         if (
@@ -1184,7 +1450,18 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
             is not None
         ):
             continue
-        if not computed_fragment_supported(env, region.graphs):
+        # A complete intrinsic owner keeps the existing in-place contract.
+        # Only the new cross-phase coordinate proof adds a storage guard.
+        ordinary = computed_fragment_supported(env, region.graphs)
+        if not ordinary and not (
+            len(ir.root_ids) > 1
+            # The projected stage owns its helper graphs. A root borrowing
+            # a persistent block still needs a single ordinary region.
+            and (region.root in owned_root_ids or len(region.graphs) == 1)
+            and selection_needs_shared_coordinates(region.graphs)
+            and selection_storage_is_disjoint(env, region.graphs, allow_unbound=True)
+            and computed_fragment_supported(env, region.graphs, selection_owned=True)
+        ):
             continue
         for node in _nodes(region):
             if not is_ordered_selection(node):
@@ -1204,10 +1481,23 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
                 value.dtype, n, k, values_only=values_only
             ):
                 roots.add(region.root)
-                if value.dtype == torch.int64 and values_only:
+                if not ordinary:
+                    shared_only.add(region.root)
+                # A projected flat stage owns its CTA even when selection
+                # supplies the coordinates; a shared persistent stage does not.
+                if can_own_launch and value.dtype == torch.int64 and values_only:
                     cta_roots.add(region.root)
     return RootFacts(
-        frozenset(roots), (("cute_fragment_cta_topk_root_ids", frozenset(cta_roots)),)
+        frozenset(roots),
+        (
+            ("cute_fragment_cta_topk_root_ids", frozenset(cta_roots)),
+            ("cute_shared_selection_network_root_ids", frozenset(shared_only)),
+            (
+                "cute_fragment_warp_topk_requires_flat",
+                env.config_spec.cute_fragment_cta_requires_flat
+                and not roots.issubset(shared_regions),
+            ),
+        ),
     )
 
 
@@ -1278,7 +1568,7 @@ REDUCTION = FragmentKnob(
     "cute_fragment_reduction",
     "reduction",
     60,
-    (_has_warp_reduction, discovery_supported),
+    roots=_warp_fragment_reduction_roots,
     precheck=_kernel_has_warp_reduction,
     coverage=KnobCoverage(
         mechanism="cute.computed_fragment_reduction",
@@ -1297,6 +1587,16 @@ PRIVATE_SCALAR_LOOPS = FragmentKnob(
     (fragment_supported, _has_private_scalar_loops),
     root_ids_attr="cute_fragment_private_scalar_loop_root_ids",
     coverage=_BOOLEAN_KEEP_FIELD,
+)
+_ROW_CARRY_PRIORITY = 105
+ROW_CARRY = FragmentKnob(
+    "cute_fragment_row_carry",
+    "row_carry",
+    _ROW_CARRY_PRIORITY,
+    roots=_row_carry_roots,
+    coverage=KnobCoverage(
+        deferred=False, resource=False, carrier=_row_carry_carrier, plan=_stripped_plan
+    ),
 )
 REGISTER_LOADS = FragmentKnob(
     "cute_fragment_register_loads",
@@ -1509,11 +1809,71 @@ PURE_PRODUCER_REGIONS = FragmentKnob(
     (fragment_supported, _root_plan_is_lazy),
 )
 
+
+def _half_mma_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
+    from ..analysis.gathered_bf16_mma import gathered_phase_region
+    from ..computed_fragment import computed_fragment_supported
+    from .heuristics.cute_gathered_bf16_mma import gathered_phase_carrier
+    from .heuristics.cute_gathered_bf16_mma import streaming_phase_carriers
+    from .split_merge import split_merge_axes
+    from .split_merge import split_merge_carriers
+
+    roots = {
+        region.root
+        for region in fragment_regions(ir)
+        if _has_half_dot(env, region) and discovery_supported(env, region)
+    }
+    region = gathered_phase_region(ir, env, ir.graphs)
+    if region is not None and computed_fragment_supported(
+        env, region, gathered_fold_owned=True
+    ):
+        carrier = gathered_phase_carrier(env, ir, region)
+        if carrier is not None:
+            roots.add(ir.root_ids[0])
+            streaming = streaming_phase_carriers(env, ir, carrier, region)
+            axes = split_merge_axes(env, ir) if streaming else None
+            parallel = split_merge_carriers(env, ir, streaming, axes) if axes else []
+            carriers = (carrier, *streaming, *parallel)
+            return RootFacts(
+                frozenset(roots),
+                (
+                    (
+                        "cute_gathered_phase_search_lanes",
+                        frozenset(tuple(c.num_threads) for c in carriers),
+                    ),
+                    ("cute_gathered_phase_carriers", tuple(c.config for c in carriers)),
+                    ("cute_parallel_split_merge_axes", axes if parallel else None),
+                    (
+                        "cute_gathered_page_value_bid",
+                        ir.grid_block_ids[0][1]
+                        if any(
+                            c.config.get("cute_gathered_page_pipeline")
+                            for c in carriers
+                        )
+                        else None,
+                    ),
+                ),
+            )
+    return RootFacts(frozenset(roots))
+
+
+def _half_mma_carrier(ctx: CoverageContext) -> Carrier | None:
+    ordinary = fragment_coverage_carrier(ctx.spec, ctx.resource_carrier)
+    if ordinary is None:
+        return None
+    carriers = ctx.spec.cute_gathered_phase_carriers
+    if not carriers:
+        return Carrier(ordinary)
+    selected = Config.from_dict(deepcopy(ordinary.config) | deepcopy(carriers[0]))
+    return Carrier(selected)
+
+
 HALF_MMA = FragmentKnob(
     "cute_fragment_half_mma",
     "half_mma",
     91,
-    (_has_half_dot, discovery_supported),
+    roots=_half_mma_roots,
+    coverage=KnobCoverage(carrier=_half_mma_carrier),
 )
 
 FRAGMENT_KNOBS: tuple[FragmentKnob, ...] = (
@@ -1521,6 +1881,7 @@ FRAGMENT_KNOBS: tuple[FragmentKnob, ...] = (
     REDUCTION,
     PRIVATE_SCALAR_LOOPS,
     REGISTER_LOADS,
+    ROW_CARRY,
     WARP_RESULTS,
     PRODUCER_CACHE,
     WARP_SCAN,
@@ -1567,6 +1928,33 @@ if _UNLISTED_KNOBS:
 CuteFragmentScanHeuristic = fragment_knob_heuristic(SCAN)
 CuteFragmentReductionHeuristic = fragment_knob_heuristic(REDUCTION)
 CuteFragmentPrivateScalarLoopsHeuristic = fragment_knob_heuristic(PRIVATE_SCALAR_LOOPS)
+
+
+class CuteFragmentRowCarryHeuristic(FragmentKnobHeuristic):
+    knob = ROW_CARRY
+    name = ROW_CARRY.name
+    priority = _ROW_CARRY_PRIORITY
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return bool(env.config_spec.cute_fragment_row_carry_root_ids)
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        from .heuristics.cute_row_reduction_carry import row_carry_seeds
+
+        return row_carry_seeds(env.config_spec)
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls.get_seed_configs(env, device_ir)
+        return seeds[0] if seeds else None
+
+
 CuteFragmentRegisterLoadsHeuristic = fragment_knob_heuristic(REGISTER_LOADS)
 CuteFragmentWarpResultsHeuristic = fragment_knob_heuristic(WARP_RESULTS)
 CuteFragmentProducerCacheHeuristic = fragment_knob_heuristic(PRODUCER_CACHE)
@@ -1610,6 +1998,7 @@ register_fragment_reduction_coverage = fragment_knob_registrar(REDUCTION)
 register_fragment_private_scalar_loops_coverage = fragment_knob_registrar(
     PRIVATE_SCALAR_LOOPS
 )
+register_fragment_row_carry_coverage = fragment_knob_registrar(ROW_CARRY)
 register_fragment_register_loads_coverage = fragment_knob_registrar(REGISTER_LOADS)
 register_fragment_warp_results_coverage = fragment_knob_registrar(WARP_RESULTS)
 register_fragment_producer_cache_coverage = fragment_knob_registrar(PRODUCER_CACHE)

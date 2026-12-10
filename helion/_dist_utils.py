@@ -12,6 +12,7 @@ from typing import TypeVar
 import torch
 from torch import Tensor
 from torch._C._distributed_c10d import _SymmetricMemory
+from torch._dynamo.utils import warn_once
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch.utils._pytree import tree_leaves
@@ -20,6 +21,16 @@ import helion
 from helion import exc
 
 T = TypeVar("T")
+
+_UNDETECTED_SYMM_MEM_WARNING = (
+    "torch.distributed is initialized and this PyTorch has no "
+    "torch.distributed._symmetric_memory.is_symm_mem_tensor: without a process "
+    "group Helion cannot tell a symmetric-memory tensor from an ordinary one "
+    "and takes every tensor as ordinary. A symmetric-memory argument is then "
+    "copied into ordinary memory where arguments are copied without a group: "
+    "by the autotuning search of a callable that is not a Helion kernel, and "
+    "for the inputs that autotune_handoff saves."
+)
 
 
 def _resolve_process_group(name: str) -> dist.ProcessGroup:
@@ -85,7 +96,21 @@ def is_symm_mem_tensor(t: Tensor, process_group_name: str | None = None) -> bool
     if hasattr(symm_mem, "is_symm_mem_tensor"):
         return symm_mem.is_symm_mem_tensor(t)
 
-    assert process_group_name is not None
+    # A PyTorch without that API tells a symmetric-memory tensor only by a
+    # rendezvous with its process group, which is a collective operation. A
+    # caller without a group has none to ask (a user callable under the
+    # external autotuner, the handoff pipeline's copies of its inputs; a
+    # Helion kernel always resolves a group on such a PyTorch where
+    # torch.distributed is initialized, ``kernel_uses_symm_mem``), and the
+    # world group cannot be asked for it: the other ranks need not be in this
+    # call. Its tensors are taken as ordinary ones. That is wrong for a
+    # symmetric-memory tensor, which is then copied as an ordinary one, where
+    # a PyTorch with the API fails the copy for want of the group
+    # (``_clone_symm_mem_tensor``); nothing here can tell which tensor it has,
+    # so the first such answer of a process warns.
+    if process_group_name is None:
+        warn_once(_UNDETECTED_SYMM_MEM_WARNING)
+        return False
     try:
         hdl = symm_mem.rendezvous(
             t,
@@ -231,11 +256,23 @@ def sync_seed(
             SeedEnsemble.update_seeds_with_rank()
 
 
+def _is_process_group_name(annotation: object) -> bool:
+    """Whether a parameter annotation is ``hl.ProcessGroupName``: the class, or
+    a string naming it in any dotted form (``from __future__ import
+    annotations``)."""
+    from .language.constexpr import ProcessGroupName
+
+    return annotation is ProcessGroupName or (
+        isinstance(annotation, str)
+        and annotation.rpartition(".")[2] == "ProcessGroupName"
+    )
+
+
 def kernel_declares_process_group(fn: Callable) -> bool:
     """True if the kernel has an ``hl.ProcessGroupName``-annotated argument, an
     explicit declaration that it is a distributed kernel."""
     return any(
-        param.annotation == "hl.ProcessGroupName"
+        _is_process_group_name(param.annotation)
         for param in inspect.signature(fn).parameters.values()
     )
 
@@ -251,7 +288,7 @@ def _find_process_group_name(
 
     signature = inspect.signature(fn)
     for param, arg in zip(signature.parameters.values(), args, strict=True):
-        if param.annotation == "hl.ProcessGroupName":
+        if _is_process_group_name(param.annotation):
             assert isinstance(arg, str), f"{type(arg)}"
             return arg
 

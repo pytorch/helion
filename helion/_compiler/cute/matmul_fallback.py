@@ -470,14 +470,18 @@ def _emit_cute_grouped_sum_reduction(
     direct_warp_ok = pre <= 1 and reduce_extent <= 32
     if direct_warp_ok:
         return backend.reduction_expr(
-            input_name, "sum", 0, threads_in_group=reduce_extent
+            input_name, "sum", 0, threads_in_group=reduce_extent, dtype=value_dtype
         )
 
     lane_expr = backend.thread_linear_index_expr(axis_sizes)
     if lane_expr is None:
         if reduce_extent <= 32:
             return backend.reduction_expr(
-                input_name, "sum", 0, threads_in_group=reduce_extent
+                input_name,
+                "sum",
+                0,
+                threads_in_group=reduce_extent,
+                dtype=value_dtype,
             )
         raise exc.BackendUnsupported(
             "cute",
@@ -494,7 +498,11 @@ def _emit_cute_grouped_sum_reduction(
     if actual_threads > 0 and num_threads > actual_threads:
         if reduce_extent <= 32:
             return backend.reduction_expr(
-                input_name, "sum", 0, threads_in_group=reduce_extent
+                input_name,
+                "sum",
+                0,
+                threads_in_group=reduce_extent,
+                dtype=value_dtype,
             )
         raise exc.BackendUnsupported(
             "cute",
@@ -561,12 +569,12 @@ def _emit_cute_owned_product_sum(
     k_block_id: int,
     owner_lane: str,
 ) -> str:
-    """Describe a complete serial-K and physical-thread FP32 product sum."""
+    """Describe a complete serial-K and physical-thread FP32 (or int32) product sum."""
     from .lane_loops.markers import _lane_reduce_marker_expr
 
     backend = CompileEnvironment.current().backend
-    if value_dtype != torch.float32:
-        raise exc.BackendUnsupported("cute", "staged matmul sum requires FP32")
+    if value_dtype not in (torch.float32, torch.int32):
+        raise exc.BackendUnsupported("cute", "staged matmul sum requires FP32 or int32")
     axis_sizes, block_axes = _cute_active_thread_layout(cg)
     loop_block_axes = getattr(loop_state, "block_thread_axes", {})
     thread_axis = block_axes.get(k_block_id)

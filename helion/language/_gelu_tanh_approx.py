@@ -15,14 +15,14 @@ Helion's tcgen05 epilogue chain analyzer
 (``helion/_compiler/cute/cute_epilogue.py``) and falls back to the
 loud-failure backstop. Folding the whole expression behind a single
 op lets the chain analyzer see exactly one ``_gelu_tanh_approx`` FX
-node and splice the polynomial inline as one chain step against the
-already-bound carrier local.
+node and emit one chain step against the already-bound carrier local.
 
 Inside the tcgen05 chain analyzer, ``_gelu_tanh_approx`` is registered
 as a ``_UnaryOp`` row in ``_ZERO_ARG_TARGETS`` keyed on the api
-wrapper itself (the FX target). The template references the carrier
-local five times in the standard polynomial; the renderer keeps that
-carrier bound before formatting the template.
+wrapper itself (the FX target), lowering to the packed f32x2 helper
+``_cute_gelu_tanh_exact_f32x2`` (which preserves PyTorch's exact
+grouping above), while standalone pointwise CuTe codegen uses
+:func:`epilogue_unary_step_template`.
 
 Backend support: ``cute``, ``triton`` and ``metal``. The ``pallas`` backend
 raises :class:`exc.BackendUnsupported` because Mosaic does not have a
@@ -57,33 +57,31 @@ GELU_ERF_INV_SQRT2: float = 0.7071067811865476
 
 # Templates for backend codegen.
 #
-# The cute template uses ``{inner}`` directly so it plugs into the
-# tcgen05 chain analyzer's ``_UnaryOp.template`` slot
-# (``cute_epilogue.py`` substitutes ``{inner}`` with the current
-# carrier local). The cute-backend codegen below also calls
-# ``.format(inner=...)`` against the lifted local name to share the
-# same template across the splice site and pointwise paths.
+# The standalone CuTe pointwise codegen path formats this ``{inner}``-keyed
+# template against a lifted fp32 local (casting a bf16/fp16 input to fp32
+# first so ``x * x * x`` does not round at 16 bits, then rounding the result
+# back once, as eager does). The tcgen05 epilogue chain analyzer routes
+# ``_gelu_tanh_approx`` through ``_cute_gelu_tanh_exact_f32x2``, which uses
+# the same grouping and constants in packed f32x2 arithmetic.
 #
 # The Triton pointwise template evaluates the entire expression in fp32
 # for fp16/bf16 inputs, then rounds the result back to the input dtype.
 # Keeping the leading ``0.5 * x`` in fp32 avoids premature subnormal rounding.
-# NOTE: the cute template has no bf16/fp16 round-trip on the carrier,
-# unlike the triton template below. The tcgen05 chain analyzer splices
-# this template at a per-thread T2R register where the accumulator is
-# always fp32 (the carrier is the matmul accumulator), so no cast is
-# needed. The standalone cute pointwise codegen path also calls this
-# template; it casts a bf16/fp16 input to fp32 first (``x * x * x``
-# would otherwise round at 16 bits) and rounds the result back to the
-# input dtype once, as eager does.
-_GELU_TANH_APPROX_EXPR_CUTE = (
-    f"(0.5 * ({{inner}}) * (1.0 + cute.math.tanh({GELU_TANH_APPROX_KAPPA!r} *"
-    f" (({{inner}}) + {GELU_TANH_APPROX_CUBIC!r}"
-    f" * (({{inner}}) * ({{inner}}) * ({{inner}}))))))"
-)
-# Exact erf GELU uses a helper so fp32 TensorSSA carriers, including
-# tcgen05 epilogue fragments, can use packed f32x2 mul/fma around the
-# scalar erf while non-fp32 and odd-size TensorSSA inputs keep the
-# scalar cute.math.erf fallback.
+def _gelu_tanh_approx_expr_cute(*, fastmath: bool = False) -> str:
+    tanh_suffix = ", fastmath=True" if fastmath else ""
+    return (
+        f"(0.5 * ({{inner}}) * (1.0 + cute.math.tanh({GELU_TANH_APPROX_KAPPA!r} *"
+        f" (({{inner}}) + {GELU_TANH_APPROX_CUBIC!r}"
+        f" * (({{inner}}) * ({{inner}}) * ({{inner}}))){tanh_suffix})))"
+    )
+
+
+_GELU_TANH_APPROX_EXPR_CUTE = _gelu_tanh_approx_expr_cute()
+# Exact erf GELU routes both pointwise CuTe codegen and tcgen05 epilogues
+# through ``_cute_gelu_erf_exact_f32x2``, which evaluates the libdevice
+# ``__nv_erff`` polynomial and ``0.5 * x * (1.0 + erf(...))`` in packed f32x2
+# arithmetic for even-sized fp32 TensorSSA inputs (keeping the scalar
+# ``cute.math.erf`` fallback for non-fp32 or odd-sized inputs).
 _GELU_ERF_EXPR_CUTE = "_cute_gelu_erf_exact_f32x2({inner})"
 
 
@@ -135,15 +133,13 @@ def _(x: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.gelu(x)
 
 
-def epilogue_unary_step_template() -> str:
-    """Return the cute-backend template (``{inner}``-keyed) for the
-    tcgen05 epilogue chain analyzer.
-
-    The chain renderer in ``cute_epilogue.py`` substitutes ``{inner}`` with
-    its current carrier local; the template returned here is the same one the
-    cute-backend codegen in this module uses, so the two paths cannot drift
-    apart.
+def epilogue_unary_step_template(*, fastmath: bool = False) -> str:
+    """Return the cute-backend ``{inner}``-keyed pointwise template for
+    ``_gelu_tanh_approx`` (passing ``fastmath=True`` to ``cute.math.tanh``
+    when ``fastmath`` is set).
     """
+    if fastmath:
+        return _gelu_tanh_approx_expr_cute(fastmath=True)
     return _GELU_TANH_APPROX_EXPR_CUTE
 
 

@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ...runtime.config import Config
+    from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
     from ..generate_ast import ResidentPrepLowering
     from ..inductor_lowering import CodegenState
@@ -82,8 +83,11 @@ if TYPE_CHECKING:
 
 @_decorators.codegen(_not, "pallas")
 def _(state: CodegenState) -> ast.AST:
+    # ``jnp.logical_not`` for a tracer and Python's ``not`` for an operand
+    # that Python decides while the kernel is traced, which the test of a
+    # plain ``if`` in a statically unrolled loop needs (``truth_ops``).
     return expr_from_string(
-        "jnp.logical_not({lhs})",
+        "_helion_not({lhs})",
         lhs=state.ast_arg(0),
     )
 
@@ -206,6 +210,27 @@ def _raise_unsupported_dynamic_unroll() -> None:
     )
 
 
+def _inner_loop_block_size(state: CodegenState, block_id: int) -> int:
+    """The block size of the inner loop over ``block_id``, as a number.
+
+    The inner-loop lowerings shape a loop's masks and VMEM buffers by its
+    block size when the kernel is compiled.  The block of an ``hl.grid`` is
+    sized by its step, so a step that is known only when the kernel runs
+    (an int argument, an expression of one) gives them no number.
+    """
+    block_value = state.device_function.resolved_block_size(block_id)
+    if not isinstance(block_value, int):
+        raise BackendUnsupported(
+            "pallas",
+            "an inner loop whose step or block size is a value of the call "
+            f"({HostFunction.current().literal_expr(block_value)}) and no "
+            "number of the kernel's source: the loop's masks and VMEM "
+            "buffers are shaped by it when the kernel is compiled. Write it "
+            "as a number.",
+        )
+    return block_value
+
+
 def _uses_buffered_static_unroll(state: CodegenState) -> bool:
     """Whether a static loop requested the existing depth-two load route."""
     if state.config.get("pallas_loop_type", "unroll") != "unroll":
@@ -231,9 +256,9 @@ def _extract_subscript_vals(subscript: object) -> list[object]:
     return result
 
 
-@_decorators.codegen(_for_loop, "pallas")
-def _(state: CodegenState) -> object:
-    """Emit inner device loops for Pallas/TPU.
+def _codegen_inner_loop(state: CodegenState) -> object:
+    """Emit inner device loops for Pallas/TPU, with steps or without: each
+    lowering reads a loop's steps from its node.
 
     Worklist flattening is handled before the ordinary loop-type dispatch: its
     compact tile is already represented by the work-item grid, while its ordered
@@ -253,6 +278,11 @@ def _(state: CodegenState) -> object:
             assert plan is not None
             if plan.grouping == 2:
                 return _codegen_grouped_compact_tile(state)
+            if CompileEnvironment.current().compact_worklist_bucket_rows:
+                return _codegen_bucketed_compact_tile(state)
+        elif _is_compact_static_inner_loop(state):
+            # pyrefly: ignore[bad-return]
+            return state.get_graph(state.proxy_arg(0)).codegen(state)
         return _codegen_fori_loop(state)
     if pallas_loop_type == "emit_pipeline":
         return _codegen_emit_pipeline(state)
@@ -269,44 +299,20 @@ def _(state: CodegenState) -> object:
     return state.get_graph(state.proxy_arg(0)).codegen(state)
 
 
-@_decorators.codegen(_for_loop_step, "pallas")
-def _(state: CodegenState) -> None:
-    """Emit inner stepped device loops for Pallas/TPU."""
-    config = state.config
-    pallas_loop_type = config.get("pallas_loop_type", "unroll")
-    if CompileEnvironment.current().compact_worklist_plan is not None:
-        if _is_compact_ordered_inner_loop(state):
-            if pallas_loop_type == "unroll":
-                _codegen_resident_cache(state)
-                return None
-            if pallas_loop_type == "emit_pipeline":
-                _codegen_emit_pipeline(state)
-                return None
-            assert pallas_loop_type == "fori_loop"
-        if _is_compact_tile_loop(state):
-            plan = CompileEnvironment.current().compact_worklist_plan
-            assert plan is not None
-            if plan.grouping == 2:
-                _codegen_grouped_compact_tile(state)
-                return None
-        _codegen_fori_loop(state)
-        return None
-    if pallas_loop_type == "emit_pipeline":
-        _codegen_emit_pipeline(state)
-        return None
-    if pallas_loop_type == "fori_loop":
-        _codegen_fori_loop(state)
-        return None
-    if _has_supported_dependent_tile_end(state):
-        _codegen_dynamic_unroll(state)
-        return None
-    if _has_dynamic_unroll_bound(state):
-        _raise_unsupported_dynamic_unroll()
-    if _uses_buffered_static_unroll(state):
-        _codegen_fori_loop(state, static_unroll=True)
-        return None
-    # pyrefly: ignore[bad-return]
-    return state.get_graph(state.proxy_arg(0)).codegen(state)
+# Loops with and without steps share one dispatch: the lowerings take the
+# loop's values from ``_loop_values`` and read its steps from the node.
+_decorators.codegen(_for_loop, "pallas")(_codegen_inner_loop)
+_decorators.codegen(_for_loop_step, "pallas")(_codegen_inner_loop)
+
+
+def _loop_values(state: CodegenState) -> tuple[list[ast.AST], list[object]]:
+    """The values a loop takes, as ASTs and as proxies: argument 3 of its
+    node, ``_for_loop`` or ``_for_loop_step``, whose steps are argument 4."""
+    args, proxies = state.ast_args[3], state.proxy_args[3]
+    assert isinstance(args, list)
+    assert isinstance(proxies, list)
+    assert all(isinstance(arg, ast.AST) for arg in args)
+    return args, proxies
 
 
 def _codegen_resident_cache(state: CodegenState) -> object:
@@ -649,6 +655,35 @@ def _classify_loop_tensors(
                     stored_tensors[key] = (fake, tensor_node, sub_vals)
 
     return loaded_tensors, stored_tensors
+
+
+def _decline_new_axis_write_beside_a_branch(
+    graph_info: object, state: CodegenState
+) -> None:
+    """``_classify_loop_tensors`` reads an inner loop's own statements and
+    not the arms of an ``if`` in its body, so a tensor that only an arm
+    loads or stores is not filled or not copied out (KNOWN_GAPS.md,
+    pallas-inner-loop-staging-misses-branch-accesses).  A store with a
+    ``None`` in its subscript in a loop whose body holds such an ``if``,
+    among the loop's statements or below them, is declined rather than
+    added to the kernels that reach the gap."""
+    if not any(
+        node.op == "call_function" and node.target is _if
+        for node in graph_info.graph.nodes  # type: ignore[union-attr]
+    ):
+        return
+    below = _descendant_memory_accesses(graph_info, state)
+    if not below:
+        return
+    for access in (*_own_memory_accesses(graph_info), *below):
+        if access.kind is MemoryAccessKind.STORE and any(
+            entry is None for entry in access.subscript
+        ):
+            raise BackendUnsupported(
+                "pallas",
+                "a new axis (None) in the subscript of a store in an inner "
+                "loop whose body holds an if",
+            )
 
 
 def _scalar_address_expr(
@@ -1300,29 +1335,44 @@ def _is_compact_tile_loop(state: CodegenState) -> bool:
         return False
     if graph_info.block_ids != [plan.compact_axis.block_id]:
         return False
-    args = state.proxy_args[-1]
-    return isinstance(args, list) and not _loop_carried_indices(state, len(args))
+    _, values = _loop_values(state)
+    return not _loop_carried_indices(state, len(values))
+
+
+def _is_compact_static_inner_loop(state: CodegenState) -> bool:
+    """True for a static loop nested in the compact tile (``plan.static_inner_loops``).
+
+    Its operands are whole VMEM blocks of the work-item pipeline (the compact
+    windows and the owner-indexed blocks), so it runs as a plain static loop
+    over them instead of streaming them with its own DMA.
+    """
+    from ..device_ir import ForLoopGraphInfo
+
+    plan = CompileEnvironment.current().compact_worklist_plan
+    if plan is None or not plan.static_inner_loops:
+        return False
+    graph_info = state.get_graph(state.proxy_arg(0))
+    return (
+        isinstance(graph_info, ForLoopGraphInfo)
+        and plan.compact_axis.block_id not in graph_info.block_ids
+    )
 
 
 @contextlib.contextmanager
-def _compact_block_variant(state: CodegenState, factor: int) -> Iterator[None]:
-    """Temporarily codegen the compact loop with ``factor * base_block``."""
-    if factor == 1:
-        yield
-        return
-
+def _compact_block_size(state: CodegenState, size: int) -> Iterator[None]:
+    """Temporarily codegen the compact loop with a ``size``-row block."""
     from ...runtime.config import Config
     from ..tile_dispatch import TileStrategyDispatch
 
     env = CompileEnvironment.current()
     plan = env.compact_worklist_plan
-    assert plan is not None and factor == 2
+    assert plan is not None
     block_id = plan.compact_axis.block_id
     fn = state.device_function
 
     block_sizes = [*fn.config.block_sizes]
     block_index = env.config_spec.block_sizes.block_id_to_index(block_id)
-    block_sizes[block_index] *= factor
+    block_sizes[block_index] = size
     variant_config = Config.from_dict({**fn.config.config, "block_sizes": block_sizes})
 
     original_config = fn.config
@@ -1615,6 +1665,23 @@ def _compact_output_initializers(state: CodegenState) -> list[ast.stmt]:
     return statements
 
 
+def _codegen_compact_variant(
+    state: CodegenState, counters: Mapping[str, int], size: int | None
+) -> tuple[list[ast.AST], dict[str, int]]:
+    """Codegen the compact loop body at ``size`` rows (``None`` keeps base block)."""
+    fn = state.device_function
+    for name, value in counters.items():
+        setattr(fn, name, value)
+    body: list[ast.AST] = []
+    block_ctx = (
+        contextlib.nullcontext() if size is None else _compact_block_size(state, size)
+    )
+    with state.codegen.set_statements(body), block_ctx:
+        result = _codegen_fori_loop(state)
+    assert result is None
+    return body, {name: getattr(fn, name) for name in _CODEGEN_VARIANT_COUNTERS}
+
+
 def _codegen_grouped_compact_tile(state: CodegenState) -> None:
     """Emit static base-block and double-block compact-body variants."""
     from .compact_worklist import compact_ref_names
@@ -1641,21 +1708,11 @@ def _codegen_grouped_compact_tile(state: CodegenState) -> None:
     codegen.grouped_compact_common_statements = common_statements
     try:
         for factor in (1, 2):
-            for name, value in initial_counters.items():
-                setattr(state.device_function, name, value)
-            branch_body: list[ast.AST] = []
-            with (
-                codegen.set_statements(branch_body),
-                _compact_block_variant(state, factor),
-            ):
-                result = _codegen_fori_loop(state)
-            assert result is None
+            size = None if factor == 1 else env.compact_worklist_block * factor
+            branch_body, after = _codegen_compact_variant(state, initial_counters, size)
             if factor == 1:
                 branch_body[:0] = _compact_output_initializers(state)
-                final_counters = {
-                    name: getattr(state.device_function, name)
-                    for name in _CODEGEN_VARIANT_COUNTERS
-                }
+                final_counters = after
 
             fn_name = state.device_function.new_var(f"_compact_group_{factor}")
             comparison = "<=" if factor == 1 else ">"
@@ -1680,6 +1737,66 @@ def _codegen_grouped_compact_tile(state: CodegenState) -> None:
         state.add_statement(statement)
     for fn_def in branch_defs:
         state.add_statement(fn_def)
+
+
+def _codegen_bucketed_compact_tile(state: CodegenState) -> None:
+    """Emit one compact body per row bucket and switch on the live rows.
+
+    A work item's rows ``[start, start + extent)`` lie in the first
+    ``start % sublane + extent`` rows of its window. Variant ``k`` is the
+    compact body codegen'd with a ``k * bucket``-row compact block, so it
+    loads, multiplies and stores only the window's first ``k * bucket`` rows.
+    ``lax.switch`` runs the smallest variant that covers the live rows: a
+    small group pays for a matmul of its own size instead of the whole block.
+    The rows a variant leaves stale are never written back, because the
+    output window ends at the live rows' last sublane tile.
+    """
+    from .compact_worklist import compact_ref_names
+
+    env = CompileEnvironment.current()
+    plan = env.compact_worklist_plan
+    assert plan is not None and plan.static_inner_loops and plan.grouping == 1
+    assert _is_compact_tile_loop(state)
+    bucket = env.compact_worklist_bucket_rows
+    block = env.compact_worklist_block
+    assert 0 < bucket < block and block % bucket == 0, (bucket, block)
+
+    fn = state.device_function
+    initial = {name: getattr(fn, name) for name in _CODEGEN_VARIANT_COUNTERS}
+    final: dict[str, int] | None = None
+    branch_defs: list[ast.FunctionDef] = []
+    for rows in range(bucket, block + 1, bucket):
+        body, after = _codegen_compact_variant(state, initial, rows)
+        if final is None:
+            final = after
+        elif after != final:
+            # The same graph at another row extent must take the same per-op
+            # config slots (load and store indices) as the first variant.
+            raise AssertionError(
+                "row bucket variants consumed different codegen slots: "
+                f"{after} != {final}"
+            )
+        fn_def = statement_from_string(
+            f"def {fn.new_var(f'_rows_{rows}')}():\n    pass"
+        )
+        assert isinstance(fn_def, ast.FunctionDef)
+        fn_def.body = cast("list[ast.stmt]", body) or [ast.Pass()]
+        branch_defs.append(fn_def)
+    assert final is not None
+    for name, value in final.items():
+        setattr(fn, name, value)
+
+    begin_ref, extent_ref = (f"{name}_ref" for name in compact_ref_names(plan))
+    live = f"{begin_ref}[_wid] % {env.compact_worklist_sublane} + {extent_ref}[_wid]"
+    for fn_def in branch_defs:
+        state.add_statement(fn_def)
+    branches = ", ".join(fn_def.name for fn_def in branch_defs)
+    state.add_statement(
+        statement_from_string(
+            f"lax.switch(jnp.minimum(({live} - 1) // {bucket}, "
+            f"{len(branch_defs) - 1}), [{branches}])"
+        )
+    )
 
 
 def _compact_worklist_bounds(
@@ -2007,12 +2124,12 @@ def _compute_grid_and_block_sizes(
         if block_value is not None:
             state.device_function.constexpr_arg(block_size_var, block_value)
         if block_id in aligned_tiles:
-            # Aligned-enclosing span: ceil(end/S)*S - floor(begin/S)*S.
+            # Aligned-enclosing span: ceil(end/S)*S - floor(begin/S)*S (0 when empty).
             begin, end = _get_loop_begin_and_end(state, i)
             sublane = aligned_tiles[block_id]
             a_start = f"(({begin}) - ({begin}) % {sublane})"
             a_end = f"((({end}) + {sublane} - 1) // {sublane} * {sublane})"
-            numel_expr = f"({a_end} - {a_start})"
+            numel_expr = f"jnp.where(({end}) > ({begin}), {a_end} - {a_start}, 0)"
         else:
             numel_expr = _get_loop_numel(state, i)
         grid_parts.append(
@@ -2452,8 +2569,7 @@ def _setup_inner_loop_masks(
                     ]
                 )
                 continue
-            block_value = state.device_function.resolved_block_size(bid)
-            assert isinstance(block_value, int)
+            block_value = _inner_loop_block_size(state, bid)
             numel_expr = _get_loop_numel(state, i)
             mask_stmt = strategy._setup_mask(
                 state, bid, block_value, offset_var, numel_expr
@@ -3329,6 +3445,7 @@ def _build_inner_loop_window(
 ) -> InnerLoopWindow:
     """Build the iteration window for an inner tile loop."""
     loaded, stored = _classify_loop_tensors(graph_info, state)
+    _decline_new_axis_write_beside_a_branch(graph_info, state)
     _record_aligned_tiles(
         state,
         env,
@@ -3387,13 +3504,8 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
     block_ids = graph_info.block_ids
     env = CompileEnvironment.current()
 
-    args = state.ast_args[-1]
-    assert isinstance(args, list)
-    assert all(isinstance(x, ast.AST) for x in args)
-
     # Check if we have loop-carried state (accumulators etc.)
-    proxy_args = state.proxy_args[-1]
-    assert isinstance(proxy_args, list)
+    args, proxy_args = _loop_values(state)
     has_loop_state = len(args) > 0
 
     loop_window = _build_inner_loop_window(state, graph_info, block_ids, env)
@@ -3964,6 +4076,9 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
         )
         idx += 1
 
+    from . import codegen as pallas_codegen
+
+    pallas_codegen.note_staging_loop(state, tensor_to_dma_scratch)
     # Create the pipeline loop state
     pipeline_state = EmitPipelineLoopState(
         strategy=strategy,  # pyrefly: ignore[bad-argument-type]
@@ -4238,11 +4353,7 @@ def _compute_vmem_shapes(
                 if isinstance(block_value_sym, sympy.Integer):
                     parts.append(int(block_value_sym))
                 else:
-                    block_value = state.device_function.resolved_block_size(
-                        block_ids[bid_idx]
-                    )
-                    assert isinstance(block_value, int)
-                    parts.append(block_value)
+                    parts.append(_inner_loop_block_size(state, block_ids[bid_idx]))
             elif bid is not None:
                 outer_block_value = state.device_function.resolved_block_size(bid)
                 if isinstance(outer_block_value, int):
@@ -4285,6 +4396,170 @@ def _runtime_vmem_shape_sources(
         else:
             result.append(None)
     return tuple(result)
+
+
+def _accesses_share_window(
+    reference: torch.fx.Node, block_ids: Sequence[int], state: CodegenState
+) -> bool:
+    """Whether every access to ``reference``'s tensor in the loop is in its window.
+
+    A loop that streams a tensor stages one window of it per step: the block
+    that ``reference``'s subscript selects. Another load or store is in that
+    window if it uses the same subscript or, on a dim tiled by one of
+    ``block_ids``, a row ``tile.begin + c`` with ``0 <= c < block_size``.
+
+    Args:
+        reference: The load or store whose subscript places the window.
+        block_ids: Block ids of the loop's tiles.
+        state: The codegen state, for resolving block sizes.
+    """
+    from ...language.memory_ops import load as _load_op
+    from ...language.memory_ops import store as _store_op
+    from .plan_tiling import TileBeginWithOffsetPattern
+    from .plan_tiling import TilePattern
+
+    def tensor_dims(node: torch.fx.Node) -> list[tuple[object, object]] | None:
+        access = node.meta.get(MEMORY_ACCESS_META)
+        if not isinstance(access, MemoryAccess):
+            return None
+        return [
+            (index, pattern)
+            for index, pattern in zip(access.subscript, access.patterns, strict=True)
+            if index is not None
+        ]
+
+    expected = tensor_dims(reference)
+    tensor_node = reference.args[0]
+    assert isinstance(tensor_node, torch.fx.Node)
+    for user in tensor_node.users:
+        if user.op != "call_function" or user.target not in (_load_op, _store_op):
+            continue
+        dims = tensor_dims(user)
+        if expected is None or dims is None or len(dims) != len(expected):
+            return False
+        for (index, pattern), (ref_index, ref_pattern) in zip(
+            dims, expected, strict=True
+        ):
+            if index is ref_index or index == ref_index:
+                continue
+            if not (
+                isinstance(pattern, TileBeginWithOffsetPattern)
+                and isinstance(ref_pattern, TilePattern)
+                and pattern.block_id == ref_pattern.block_id
+                and pattern.block_id in block_ids
+                and isinstance(pattern.offset, int)
+            ):
+                return False
+            block_size = state.device_function.resolved_block_size(pattern.block_id)
+            if not (isinstance(block_size, int) and 0 <= pattern.offset < block_size):
+                return False
+    return True
+
+
+def _normalize_subscript_atom(item: object) -> object | None:
+    """Normalize one subscript element to a cross-graph hashable key."""
+    from ...language import tile_ops
+
+    if isinstance(item, slice):
+        return ("slice", item.start, item.stop, item.step)
+    if isinstance(item, int) or item is None:
+        return item
+    if isinstance(item, torch.fx.Node):
+        if (
+            item.op == "call_function"
+            and item.target is tile_ops.tile_index
+            and len(item.args) == 1
+        ):
+            inner = _normalize_subscript_atom(item.args[0])
+            return None if inner is None else ("tile_index", inner)
+        val = item.meta.get("val")
+        if isinstance(val, int) and not isinstance(val, bool):
+            return ("int", val)
+        if isinstance(val, torch.SymInt):
+            return ("symint", str(val.node.expr))
+        return item
+    return None
+
+
+def _normalize_subscript_key(subscript: object) -> tuple[object, ...] | None:
+    """Return a hashable cross-graph structural key for a memory-op subscript."""
+    if not isinstance(subscript, (list, tuple)):
+        return None
+    parts: list[object] = []
+    for item in subscript:
+        atom = _normalize_subscript_atom(item)
+        if atom is None and item is not None:
+            return None
+        parts.append(atom)
+    return tuple(parts)
+
+
+def _scan_emit_pipeline_rw_graph(
+    graphs: Sequence[GraphInfo],
+    cur_gid: int,
+    inherited_written: dict[int, set[tuple[object, ...]]],
+    loaded_before_write: set[int],
+    stored_any: set[int],
+) -> None:
+    from ...language.memory_ops import load as _load_op
+    from ...language.memory_ops import store as _store_op
+    from ..device_ir import control_flow_child_graph_ids
+
+    # Copy per child scope so stores inside a nested loop or branch initialize
+    # subsequent loads in that child without counting as unconditional
+    # initialization for the enclosing scope.
+    written = {sid: set(subs) for sid, subs in inherited_written.items()}
+    for node in graphs[cur_gid].graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.target is _load_op:
+            t_node = node.args[0]
+            val = t_node.meta.get("val") if isinstance(t_node, torch.fx.Node) else None
+            if isinstance(val, torch.Tensor):
+                sid = id(val.untyped_storage())
+                sub_key = _normalize_subscript_key(node.args[1])
+                if sub_key is None or sub_key not in written.get(sid, ()):
+                    loaded_before_write.add(sid)
+        elif node.target is _store_op:
+            t_node = node.args[0]
+            val = t_node.meta.get("val") if isinstance(t_node, torch.fx.Node) else None
+            if isinstance(val, torch.Tensor):
+                sid = id(val.untyped_storage())
+                stored_any.add(sid)
+                if node.args[3] is None:
+                    sub_key = _normalize_subscript_key(node.args[1])
+                    if sub_key is not None:
+                        written.setdefault(sid, set()).add(sub_key)
+        else:
+            for child_gid in control_flow_child_graph_ids(node):
+                _scan_emit_pipeline_rw_graph(
+                    graphs, child_gid, written, loaded_before_write, stored_any
+                )
+
+
+def _emit_pipeline_read_before_write_storages(device_ir: DeviceIR) -> set[int]:
+    """Return storage ids that any inner loop loads before writing.
+
+    ``pltpu.emit_pipeline`` allocates ``out_specs`` scratches uninitialized:
+    streaming a tensor that is written and then read at the same subscript in
+    one iteration works (the load sees the value just stored), whereas reading
+    before an unconditional covering store sees uninitialized VMEM.  Returning
+    storage ids kernel-wide ensures sibling loops agree on keeping the tensor
+    on the outer ``pallas_call`` BlockSpec rather than marking it HBM in one
+    loop and reading it as VMEM in another.
+    """
+    from ..device_ir import ForLoopGraphInfo
+
+    rw_storages: set[int] = set()
+    graphs = device_ir.graphs
+    for gid, graph_info in enumerate(graphs):
+        if not isinstance(graph_info, ForLoopGraphInfo):
+            continue
+        loaded_before_write: set[int] = set()
+        stored_any: set[int] = set()
+        _scan_emit_pipeline_rw_graph(graphs, gid, {}, loaded_before_write, stored_any)
+        rw_storages.update(loaded_before_write & stored_any)
+    return rw_storages
 
 
 def _classify_pipelined_tensors(
@@ -4368,6 +4643,12 @@ def _classify_pipelined_tensors(
             if isinstance(val, torch.Tensor):
                 atomic_storages.add(id(val.untyped_storage()))
 
+    emit_pipeline_rw_storages: set[int] = (
+        _emit_pipeline_read_before_write_storages(device_ir)
+        if state.config.get("pallas_loop_type", "unroll") == "emit_pipeline"
+        else set()
+    )
+
     pipelined_ids: set[int] = set()
     for (fake, sub_meta, direction), vmem_shape in zip(
         all_tensor_info, vmem_shapes, strict=True
@@ -4393,6 +4674,18 @@ def _classify_pipelined_tensors(
                         PallasMemorySpace.HBM
                     )
                     continue
+            reference = first_load
+        else:
+            tensor_node = stored_tensors[id(fake)][1]
+            reference = next(
+                node
+                for node in tensor_node.graph.nodes
+                if node.op == "call_function"
+                and node.target is _store_op
+                and node.args[0] is tensor_node
+            )
+        if not _accesses_share_window(reference, block_ids, state):
+            continue
         dim_to_bid = _get_dim_block_ids(sub_meta, env)
         if state.device_function.is_pallas_remote_copy_operand(fake) and not set(
             dim_to_bid.values()
@@ -4409,6 +4702,8 @@ def _classify_pipelined_tensors(
         if id(fake) in outer_access_tensor_ids:
             continue
         if id(fake.untyped_storage()) in atomic_storages:
+            continue
+        if id(fake.untyped_storage()) in emit_pipeline_rw_storages:
             continue
         if range_patterns := contiguous_ranges.get(id(fake)):
             can_render_ranges = all(
@@ -4471,9 +4766,7 @@ def _codegen_dynamic_unroll(state: CodegenState) -> object:
             "different pallas_loop_type"
         )
 
-    args = state.ast_args[-1]
-    assert isinstance(args, list)
-    assert all(isinstance(arg, ast.AST) for arg in args)
+    args, _ = _loop_values(state)
 
     env = CompileEnvironment.current()
     grid_parts, block_size_vars = _compute_grid_and_block_sizes(state, block_ids, env)
@@ -4842,12 +5135,7 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     block_ids = graph_info.block_ids
     env = CompileEnvironment.current()
 
-    args = state.ast_args[-1]
-    assert isinstance(args, list)
-    assert all(isinstance(x, ast.AST) for x in args)
-
-    proxy_args = state.proxy_args[-1]
-    assert isinstance(proxy_args, list)
+    args, proxy_args = _loop_values(state)
     has_loop_state = len(args) > 0
 
     loop_window = _build_inner_loop_window(state, graph_info, block_ids, env)
@@ -5179,6 +5467,9 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
         offset_expr_fn=lambda i, bs: f"{dim_idx_exprs[i]} * {bs} + jnp.arange({bs})",
     )
 
+    from . import codegen as pallas_codegen
+
+    pallas_codegen.note_staging_loop(state, tensor_to_dma_scratch)
     fori_state = ForiLoopState(
         strategy=strategy,  # pyrefly: ignore[bad-argument-type]
         block_id_to_info=block_id_to_info,

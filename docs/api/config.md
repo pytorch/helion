@@ -33,6 +33,12 @@ The `Config` class represents kernel optimization parameters that control how He
 
 Configs are typically discovered automatically through autotuning, but can also be manually specified for more control.
 
+Choose the backend with `backend=` or `HELION_BACKEND` before tuning; it is
+a {doc}`settings` choice, not a `Config` parameter. Config keys and their
+meaning can differ between backends. Retune for the selected backend and
+hardware instead of reusing another backend's explicit configs. See
+{doc}`../backends` for status and selection guidance.
+
 ## Configuration Parameters
 
 ### Block Sizes and Resources
@@ -172,8 +178,29 @@ settings between configurations.
 
    .. note::
       When using a list, provide one strategy for each load and store operation in the order
-      they appear in the kernel. The indexing list is ordered as:
-      ``[load1, load2, ..., loadN, store1, store2, ..., storeM]``
+      they appear in the kernel. Loads and stores share one numbering: a kernel that loads
+      ``x``, stores ``a``, then loads ``y`` and stores ``b`` takes the list
+      ``[load x, store a, load y, store b]``, not its loads ahead of its stores.
+      Two cases leave that order: a load of a ``tile.index`` value or of a stack tensor
+      is not counted in its place (the list keeps an entry for it at its end, which is
+      not read), and a config that rolls a reduction (``reduction_loops``) numbers the
+      loads that the reduction's loop does not need ahead of the loop's.
+
+.. autoattribute:: Config.prefetch_indexing
+
+   Form of each ``hl.prefetch``, in the same formats as ``indexing`` (a single string, or a
+   list with one entry per prefetch in code order). The key exists on the Triton and Gluon
+   backends compiling for NVIDIA (PTX) targets, for kernels where some prefetch can take the
+   ``"tensor_descriptor"`` form; the prefetches of other kernels there lower in the pointer
+   form, and other targets drop prefetches.
+
+   - ``"pointer"`` (default): one bulk L2 prefetch per row segment, else a per-element prefetch
+   - ``"tensor_descriptor"``: TMA box prefetches of the tile the subscript describes, from a
+     tensor map the host builds (requires Hopper+ GPU); a prefetch keeps the pointer form when a
+     box cannot describe it (a gather, an extra mask, box rows not a multiple of 16 bytes), when
+     its tensor is not a kernel input or a view starting a multiple of 16 bytes past one (not a
+     tensor host code allocates), under the cudaMallocAsync allocator, and for a call whose
+     tensor has no 16-byte aligned base
 ```
 
 ### Epilogue Optimization
@@ -292,7 +319,7 @@ def kernel_uniform_indexing(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 # Per-operation indexing strategies for fine-grained control
-# Indexing list is ordered: [load1, load2, ..., store1, store2, ...]
+# One entry per load and store, numbered together in the order the kernel has them
 @helion.kernel(
     config={
         "block_size": 16,

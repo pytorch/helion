@@ -7,11 +7,18 @@ from torch._inductor import config as inductor_config
 from torch._inductor.codegen.triton import TritonOverrides
 from torch._inductor.codegen.triton import triton_compute_type
 from torch._inductor.virtualized import V
+from torch._prims_common import is_integer_dtype
 
+from ..._utils import next_power_of_2
 from ...language._decorators import is_api_func
+from ...language._tracing_ops import _get_symnode
+from ...language._tracing_ops import symnode_value
+from ..compile_environment import CompileEnvironment
+from ..device_function import DeviceFunction
+from ..host_function import HostFunction
 from ..inductor_lowering_extra import keeps_negative_nan_literal
 
-# Tile API functions that always produce non-negative integer values.
+# Tile coordinates and metadata of a canonical, zero-origin traversal.
 _NON_NEGATIVE_TILE_FUNCS = frozenset(
     {
         "tile_index",
@@ -24,6 +31,20 @@ _NON_NEGATIVE_TILE_FUNCS = frozenset(
 )
 
 
+def _static_integer(value: object) -> int | None:
+    if isinstance(value, torch.fx.Node):
+        if value.target is not _get_symnode:
+            return None
+        value = symnode_value(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, torch.SymInt):
+        return CompileEnvironment.current().config_value(
+            value, DeviceFunction.current().config
+        )
+    return None
+
+
 def _is_provably_non_negative(
     node: torch.fx.Node,
     _visited: frozenset[torch.fx.Node] = frozenset(),
@@ -31,8 +52,8 @@ def _is_provably_non_negative(
     """Check if an FX node produces a provably non-negative integer value.
 
     Recognized non-negative sources:
-    - Tile API calls (``tile_index``, ``tile_begin``, etc.): always >= 0
-    - ``prims.iota``: produces [0, 1, 2, ...]
+    - Tile API calls on a canonical traversal from zero
+    - ``prims.iota`` whose emitted lanes are nonnegative in its output dtype
     - ``aten.div.Tensor_mode`` (floordiv) with non-negative dividend AND
       positive divisor: result >= 0
     - ``aten.remainder`` with non-negative dividend AND positive divisor:
@@ -49,43 +70,76 @@ def _is_provably_non_negative(
     target = node.target
     name = getattr(target, "__name__", "")
 
-    # Tile API functions: offset + arange(0, BLOCK), always >= 0
+    # An index in a tile starting at a negative offset can itself be negative.
     if is_api_func(target) and name in _NON_NEGATIVE_TILE_FUNCS:
-        return True
+        tile = node.args[0]
+        size = tile.meta.get("val") if isinstance(tile, torch.fx.Node) else tile
+        if not isinstance(size, (int, torch.SymInt)):
+            return False
+        block_id = CompileEnvironment.current().get_block_id(size)
+        return (
+            block_id is not None
+            and block_id
+            not in HostFunction.current().device_ir.noncanonical_task_origin_block_ids
+        )
 
-    # prims.iota (tl.arange): [0, 1, 2, ...]
+    # Iota also supports signed offsets and increments.
     if target is torch.ops.prims.iota.default:
-        return True
+        length_arg = node.args[0]
+        logical_length = (
+            length_arg.meta.get("val")
+            if isinstance(length_arg, torch.fx.Node)
+            else length_arg
+        )
+        if isinstance(logical_length, torch.SymInt):
+            env = CompileEnvironment.current()
+            block_id = env.resolve_block_id(logical_length)
+            if block_id is not None and env.block_sizes[block_id].reduction:
+                # A rolled iota reuses the absolute reduction index. The
+                # configured chunk does not bound later iterations.
+                return False
+        length = _static_integer(length_arg)
+        start = _static_integer(node.kwargs.get("start", 0))
+        step = _static_integer(node.kwargs.get("step", 1))
+        result = node.meta.get("val")
+        if (
+            length is None
+            or length < 1
+            or start is None
+            or step is None
+            or not isinstance(result, torch.Tensor)
+            or not is_integer_dtype(result.dtype)
+        ):
+            return False
+        last = start + step * (next_power_of_2(length) - 1)
+        return (
+            min(start, last) >= 0 and max(start, last) <= torch.iinfo(result.dtype).max
+        )
 
     # floordiv / remainder: non-negative when dividend >= 0 AND divisor > 0
     if target in (torch.ops.aten.div.Tensor_mode, torch.ops.aten.remainder.Scalar):
         if len(node.args) >= 2:
             dividend, divisor = node.args[0], node.args[1]
+            result = node.meta.get("val")
             if (
                 isinstance(dividend, torch.fx.Node)
+                and isinstance(result, torch.Tensor)
                 and _is_provably_non_negative(dividend, visited)
-                and _is_provably_positive_divisor(divisor)
+                and _is_provably_positive_divisor(divisor, result.dtype)
             ):
                 return True
 
     return False
 
 
-def _is_provably_positive_divisor(node: object) -> bool:
-    """Check if a divisor operand is provably positive.
-
-    Recognizes:
-    - FX nodes whose ``meta["val"]`` is a ``SymInt`` (kernel size parameters
-      like ``M_cols``, ``KH * KW`` -- these represent dimensions and are
-      always positive)
-    - Positive integer constants
-    """
-    if isinstance(node, torch.fx.Node):
-        val = node.meta.get("val")
-        return isinstance(val, torch.SymInt)
-    if isinstance(node, int):
-        return node > 0
-    return False
+def _is_provably_positive_divisor(node: object, dtype: torch.dtype) -> bool:
+    """Prove the sign of the integer that the division actually consumes."""
+    value = _static_integer(node)
+    return (
+        value is not None
+        and is_integer_dtype(dtype)
+        and 0 < value <= torch.iinfo(dtype).max
+    )
 
 
 # The bit pattern of -nan in each float compute type.
@@ -134,7 +188,7 @@ class HelionTritonOverrides(TritonOverrides):
 
         Returns True when the dividend is provably non-negative (derived from
         tile indices or prior non-negative arithmetic) AND the divisor is
-        provably positive (a SymInt size parameter or positive constant).
+        positive in the selected integer dtype.
 
         When both conditions hold, Triton's truncation ``//`` equals Python's
         floor ``//``, and Triton's ``%`` equals Python's ``%``.
@@ -149,7 +203,7 @@ class HelionTritonOverrides(TritonOverrides):
         return (
             isinstance(dividend, torch.fx.Node)
             and _is_provably_non_negative(dividend)
-            and _is_provably_positive_divisor(divisor)
+            and _is_provably_positive_divisor(divisor, val.dtype)
         )
 
     @staticmethod

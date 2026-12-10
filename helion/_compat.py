@@ -403,6 +403,26 @@ def supports_host_tensor_descriptor() -> bool:
     return _supports_host_tensor_descriptor()
 
 
+@functools.cache
+def gluon_api_available() -> bool:
+    """Whether the installed Triton has the Gluon API the gluon backend is
+    written against (Triton 3.8's, or a later one's)."""
+    return triton_is_available() and get_triton_version().release[:2] >= (3, 8)
+
+
+# What ``supports_gluon`` checks, for messages that explain a refusal or skip.
+GLUON_REQUIREMENT = "an NVIDIA GPU of compute capability 10.x and Triton >= 3.8"
+
+
+@functools.cache
+def supports_gluon() -> bool:
+    """Whether the gluon backend can run here: CUDA Blackwell (sm_10x) with
+    ``gluon_api_available``."""
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        return False
+    return gluon_api_available() and torch.cuda.get_device_capability()[0] == 10
+
+
 def tensor_descriptor_supports_dtype(dtype: torch.dtype) -> bool:
     """Whether a Triton tensor descriptor can address elements of ``dtype``.
 
@@ -427,20 +447,28 @@ def target_device_capability(
     if device is not None and device.type != "cuda":
         return None
     if device is not None and device.index is not None:
-        return _target_device_capability(device.index)
-    if not torch.cuda.is_available():
+        index = device.index
+    else:
+        if not torch.cuda.is_available():
+            return None
+        # Resolve the current device per call so set_device is not frozen.
+        index = torch.cuda.current_device()
+    try:
+        return _target_device_capability(index)
+    except _CudaUnavailable:
         return None
-    # device=None means the current device; resolve it per call so a later
-    # set_device is not frozen under one cache key.
-    return _target_device_capability(torch.cuda.current_device())
+
+
+class _CudaUnavailable(Exception):
+    """A transient cache miss before CUDA initialization."""
 
 
 @functools.cache
-def _target_device_capability(index: int) -> tuple[int, int] | None:
-    # Memoize per index (capability is fixed per device). Tests patch the
-    # public wrapper above, mirroring is_hip / _is_hip.
+def _target_device_capability(index: int) -> tuple[int, int]:
+    # An NVML availability check can change before CUDA initializes; only
+    # successful device properties belong in the per-ordinal cache.
     if not torch.cuda.is_available():
-        return None
+        raise _CudaUnavailable
     return torch.cuda.get_device_capability(index)
 
 
@@ -549,15 +577,28 @@ def _is_amd_cdna() -> bool:
     return match is not None and int(match.group(1), 16) >= 0x908
 
 
-@functools.cache
-def _amd_base_arch() -> str | None:
+def amd_base_arch(arch_name: str) -> str:
     """Base AMD GPU architecture, e.g. "gfx942" from "gfx942:sramecc+:xnack-"."""
+    return arch_name.split(":")[0]
+
+
+@functools.cache
+def _amd_base_arch_for_index(device_index: int) -> str | None:
     try:
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        props = torch.cuda.get_device_properties(device_index)
         arch = getattr(props, "gcnArchName", None)
     except Exception:
         return None
-    return None if arch is None else arch.split(":")[0]
+    return None if arch is None else amd_base_arch(arch)
+
+
+@functools.cache
+def _amd_base_arch() -> str | None:
+    """Base architecture of the current AMD GPU (see ``amd_base_arch``)."""
+    try:
+        return _amd_base_arch_for_index(torch.cuda.current_device())
+    except Exception:
+        return None
 
 
 def device_num_sm(device: torch.device | int | None = None) -> int:
@@ -619,7 +660,9 @@ def _get_mtia_tunable_fragments() -> dict[str, ConfigSpecFragment]:
         return {}
 
 
-def supports_tf32_precision_on_amd() -> bool:
+def supports_tf32_precision_on_amd(
+    device: torch.device | int | None = None,
+) -> bool:
     """Check if the AMD GPU supports TF32 (XF32) precision.
 
     Only CDNA3 (gfx942) supports TF32/XF32 in Triton's AMD backend.
@@ -628,7 +671,19 @@ def supports_tf32_precision_on_amd() -> bool:
     Reference: triton/backends/amd/compiler.py only enables tf32 for gfx942.
     """
     # is_hip() stays uncached for the same reason as in supports_amd_cdna_tunables.
-    return is_hip() and _amd_base_arch() == "gfx942"
+    if not is_hip():
+        return False
+    if device is None:
+        return _amd_base_arch() == "gfx942"
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return False
+        device_index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+    else:
+        device_index = device
+    return _amd_base_arch_for_index(device_index) == "gfx942"
 
 
 def shape_env_size_hint(
@@ -726,6 +781,27 @@ def _fp8_block_ptr_padding_broken() -> bool:
         return False
     triton_version = get_triton_version()
     return version.parse("3.8.0") <= triton_version < version.parse("3.9.0")
+
+
+@functools.cache
+def block_ptr_offsets_must_fit_int32() -> bool:
+    """Whether ``tl.make_block_ptr`` refuses Int64 offsets.
+
+    Block pointers before the python-only rewrite of the triton 3.8 series
+    (triton-lang/triton#9668) assert "Block pointers only support 32 bit
+    `offsets/block_shape`"; the rewrite takes Int64 offsets. Looked up in the
+    semantic layer's source, by version without it. See
+    ``BlockedSubscriptIndexing.make_block_ptr``.
+    """
+    if not triton_is_available():
+        return False
+    import triton.language.semantic as semantic
+
+    try:
+        source = inspect.getsource(semantic)
+    except (OSError, TypeError):
+        return get_triton_version() < version.parse("3.8")
+    return "Block pointers only support 32 bit `offsets" in source
 
 
 def sm100_dot_tmem_lhs_broken(device: torch.device) -> bool:

@@ -18,8 +18,22 @@ from torch.utils._sympy.functions import PythonMod
 from . import target_facts
 from .analysis.paged_attention_pair import paired_attention_item_axis
 from .cute_mma_dag import MMA_DAG_ATTENTION_PASS_WARPS
+from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY
+from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
+from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
 from .cute_mma_dag import MMA_DAG_EARLY_TMEM_RETIREMENT_KEY
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_BOTH
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_LEADING
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_OFF
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_TRAILING
 from .cute_mma_dag import MMA_DAG_L2_HINTS
+from .cute_mma_dag import MMA_DAG_PARTITION_BALANCED
+from .cute_mma_dag import MMA_DAG_PARTITION_ITEM
+from .cute_mma_dag import MMA_DAG_PARTITION_KEY
+from .cute_mma_dag import MMA_DAG_PARTITION_SKEW_CHOICES
+from .cute_mma_dag import MMA_DAG_PARTITION_SKEW_KEY
+from .cute_mma_dag import MMA_DAG_PARTITION_WHOLE
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_ATTENTION_SCOPED
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
@@ -27,13 +41,53 @@ from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_CHOICES
 from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_SERIAL
 from .cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
+from .cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from .cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from .cute_mma_dag import MMA_DAG_V_LAG_CHOICES
 from .cute_mma_dag import MMA_DAG_V_LAG_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
 from .cute_mma_dag import MMA_DAG_VALUE_METADATA_SKIP_KEY
+from .cute_mma_dag import paged_attention_boundary_prefetch_ahead_choices
+from .cute_mma_dag import paged_attention_boundary_prefetch_choices
+from .cute_mma_dag import paged_attention_boundary_prefetch_cold_choices
+from .cute_mma_dag import paged_attention_clipped_page_lead_choices
+from .cute_mma_dag import paged_attention_early_retirement_default
+from .cute_mma_dag import paged_attention_key_clip_choices
+from .cute_mma_dag import paged_attention_page_order_choices
+from .cute_mma_dag import paged_attention_partition_look_choices
+from .cute_mma_dag import paged_attention_register_quota_choices
+from .cute_mma_dag import paged_attention_release_lead_choices
+from .cute_mma_dag import paged_attention_value_ring_choices
+from .cute_mma_dag import paged_attention_value_ring_tiles_choices
 from .memory_ops import cute_tensor_base_is_aligned
 from .native_s2f6_contract import NATIVE_S2F6_TARGETS
+from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT
+from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_SOURCE
+from .paged_attention_page_order import REVERSED_ORDER_NEEDS_PAIR
+from .paged_attention_page_order import page_order_offered
+from .paged_attention_page_order import page_order_shift
+from .paged_attention_page_order import reversed_order_missing
+from .paged_attention_partition import partition_q_stages
+from .paged_attention_partition import partition_skew_choices
+from .paged_attention_partition import partition_slot_bits
+from .paged_attention_partition import window_page_bound
+from .paged_attention_partition_bounds import partition_record_bytes
+from .paged_attention_prefetch import boundary_prefetch_form
+from .paged_attention_prefetch import boundary_prefetch_layout
+from .paged_attention_prefetch import range_ahead_distances
+from .paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_DEFAULT
+from .paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_KEY
+from .paged_attention_registers import PAIRED_DEFAULT_REGISTER_QUOTAS
+from .paged_attention_registers import PAIRED_ROLE_WARPS
+from .paged_attention_registers import parse_register_quotas
+from .paged_attention_release import MMA_DAG_RELEASE_LEAD_DEFAULT
+from .paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_GROUP
+from .paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_KEY
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_KEY
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_KEY
+from .paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
 
 if TYPE_CHECKING:
     from ...runtime.config import Config
@@ -115,6 +169,8 @@ class PagedAttentionScheduleFacts:
     partial_statistics: bool = False
     query_tma_available: bool = False
     value_metadata_skip_available: bool = False
+    # Boundary key clips of the paired loader, default first.
+    key_clip_choices: tuple[str, ...] = (MMA_DAG_KEY_CLIP_OFF,)
     key_width: int = 128
     dimension: int = 128
     compute_warps: int = 4
@@ -124,6 +180,55 @@ class PagedAttentionScheduleFacts:
     # Original policy slots of raw K, K scale, raw V and V scale.  None means
     # the source load has no autotuned eviction-policy slot.
     tma_load_slots: tuple[int | None, ...] = ()
+    # Work partitions of the paired schedule this bind can run. For the
+    # persistent ones: the static unit count, the page table's page extent
+    # (which bounds a unit's trip count), the query stages one CTA keeps and
+    # the width of its plan's slot products (``paged_attention_partition``);
+    # for the balanced one also a CTA's record in the launch's workspace.
+    partition_choices: tuple[str, ...] = (MMA_DAG_PARTITION_ITEM,)
+    partition_units: int = 0
+    partition_page_limit: int = 0
+    partition_q_stages: int = 0
+    partition_slot_bits: int = 0
+    partition_record_bytes: int = 0
+    # The range skews the balanced partition can apply (zero is none).
+    partition_skew_choices: tuple[int, ...] = (0,)
+    # Whether a sliding window bounds the pages of a unit: every unit then
+    # streams about the same few pages, whatever its length.
+    windowed: bool = False
+    # The boundary L2 prefetch the paired schedule's one-unit CTAs can run on
+    # this bind's grid (``paged_attention_prefetch``), empty for none.
+    boundary_prefetch_form: str = ""
+    # The distances, in CTAs, at which the spare warp of a balanced CTA can
+    # prefetch for the CTA ahead (``paged_attention_prefetch``'s range-ahead
+    # prefetch, ``cute_mma_dag_boundary_prefetch_ahead``), empty for none.
+    boundary_prefetch_range_ahead: tuple[int, ...] = ()
+    # Whether the paired schedule may stream a unit's pages in bucketed
+    # order (``paged_attention_page_order``): fast math, and a page table
+    # and window under which some unit can have enough interior pages for
+    # the sort to pay. ``page_order_shift`` then drops the bits of a
+    # physical page id below its bucket, from the K tensor's page extent.
+    page_order_available: bool = False
+    page_order_shift: int = 0
+    # What the kernel lacks for the paired schedule to walk a unit's pages
+    # newest first (``paged_attention_page_order.reversed_order_missing``:
+    # fast math, a sliding window in the mask, a source loop that is not
+    # itself reflected), empty where it lacks nothing. A kernel without the
+    # pair proof lacks the schedule.
+    reversed_order_missing: str = REVERSED_ORDER_NEEDS_PAIR
+    # Shared memory the device grants one CTA, in bytes; zero is unknown (a
+    # render without a device). What a deeper raw V ring is checked against
+    # (``paged_attention_shared_memory.value_ring_reason``).
+    smem_capacity: int = 0
+    # Whether one unit per CTA of the paired schedule is a grid of at most
+    # one CTA per SM: one wave, on which a ``loader_tail`` release is the
+    # loader's own (``passes.pdl.loader_tail_release_applies``).
+    one_wave_units: bool = False
+    # Whether that grid is known to take more than one wave: more units
+    # than the SMs of a device whose SM count is known. A ``loader_tail``
+    # config of it renders the automatic release, and a lead of the tail
+    # release renders nothing.
+    past_one_wave_units: bool = False
 
     def min_blocks_per_mp_choices(
         self, *, scoped_registers: bool = False, paired_items: bool = False
@@ -144,7 +249,7 @@ def paged_attention_launch_warps(
     """Physical role topology shared by planning and emitted-launch checks."""
     if paired_items:
         assert per_key and not scoped_registers
-        return 20
+        return sum(PAIRED_ROLE_WARPS)
     if scoped_registers:
         assert per_key
         return 12
@@ -172,6 +277,54 @@ class PagedAttentionSchedule:
     value_metadata_skip: bool = False
     value_metadata_read_overlap: bool = False
     tma_load_hints: tuple[str, ...] = ("", "", "", "")
+    # Which keys that no row sees the boundary tiles' load boxes leave out.
+    key_clip: str = MMA_DAG_KEY_CLIP_OFF
+    # ``item`` runs one unit per CTA. Other partitions run ``partition_units``
+    # units on persistent CTAs with ``q_stages`` query stages each; a unit
+    # streams at most ``partition_page_limit`` pages, the page table's extent,
+    # and a CTA finds its units with ``partition_slot_bits`` wide products.
+    # The balanced partition's CTAs exchange the parts of a split unit
+    # through records of ``partition_record_bytes`` in a launch workspace.
+    partition: str = MMA_DAG_PARTITION_ITEM
+    partition_units: int = 0
+    partition_page_limit: int = 0
+    partition_slot_bits: int = 32
+    q_stages: int = 1
+    partition_record_bytes: int = 0
+    # The balanced partition's range skew in slots; zero is equal shares.
+    partition_skew: int = 0
+    # Registers per thread of the paired body's compute, K conversion, V
+    # conversion and control warps.
+    register_quotas: tuple[int, int, int, int] = PAIRED_DEFAULT_REGISTER_QUOTAS
+    # K pages the idle control warp prefetches per served unit, zero for
+    # none, and the form the bind's grid takes.
+    boundary_prefetch: int = 0
+    boundary_prefetch_form: str = ""
+    # K pages the sibling form's serving CTAs request in a launch without a
+    # head start, zero for none.
+    boundary_prefetch_cold: int = 0
+    # CTAs ahead of its own at which the spare warp of a balanced CTA
+    # prefetches (the range-ahead prefetch), zero for none.
+    boundary_prefetch_ahead: int = 0
+    # Pages ahead of its end at which the loader releases the launch's
+    # dependents, where the render releases from the loader's tail.
+    release_lead: int = MMA_DAG_RELEASE_LEAD_DEFAULT
+    # The order of a unit's pages, and for the bucketed one the bits of a
+    # physical page id below its bucket.
+    page_order: str = MMA_DAG_PAGE_ORDER_SOURCE
+    page_order_shift: int = 0
+    # The pages a reversed walk has left when it takes the unit's oldest
+    # page; zero is that order's own place for it, last.
+    clipped_page_lead: int = MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT
+    # Pages of raw V staged per head, and the shared memory of one CTA that
+    # the depth was admitted on (zero: unknown).
+    value_ring: int = PAIRED_DEFAULT_VALUE_RING
+    # Tiles of a raw V ring counted in tiles, zero for the ring in pages.
+    value_ring_tiles: int = 0
+    smem_capacity: int = 0
+    # Which threads of a balanced CTA look at the counter of the split unit
+    # it runs the lowest part of: the compute group or the spare warp.
+    partition_look: str = MMA_DAG_PARTITION_LOOK_GROUP
 
 
 def plan_paged_attention_schedule(
@@ -210,7 +363,10 @@ def plan_paged_attention_schedule(
     sleep_waits = config.get(MMA_DAG_SLEEP_WAITS_KEY, False)
     if type(sleep_waits) is not bool or (sleep_waits and not paired_items):
         return None
-    early_tmem_retirement = config.get(MMA_DAG_EARLY_TMEM_RETIREMENT_KEY, False)
+    early_tmem_retirement = config.get(
+        MMA_DAG_EARLY_TMEM_RETIREMENT_KEY,
+        paged_attention_early_retirement_default(pass_warps),
+    )
     if type(early_tmem_retirement) is not bool or (
         early_tmem_retirement and not paired_items
     ):
@@ -240,6 +396,111 @@ def plan_paged_attention_schedule(
     )
     if type(value_metadata_read_overlap) is not bool or (
         value_metadata_read_overlap and not value_metadata_skip
+    ):
+        return None
+    key_clips = paged_attention_key_clip_choices(facts, pass_warps, value_metadata_skip)
+    key_clip = config.get(MMA_DAG_KEY_CLIP_KEY, key_clips[0])
+    if type(key_clip) is not str or key_clip not in key_clips:
+        return None
+    partition = config.get(MMA_DAG_PARTITION_KEY, MMA_DAG_PARTITION_ITEM)
+    if (
+        type(partition) is not str
+        or partition
+        not in (facts.partition_choices if paired_items else (MMA_DAG_PARTITION_ITEM,))
+        or (
+            partition != MMA_DAG_PARTITION_ITEM
+            and (not use_query_tma or value_metadata_skip)
+        )
+    ):
+        return None
+    partition_skew = config.get(MMA_DAG_PARTITION_SKEW_KEY, 0)
+    if type(partition_skew) is not int or partition_skew not in (
+        facts.partition_skew_choices
+        if partition == MMA_DAG_PARTITION_BALANCED
+        else (0,)
+    ):
+        return None
+    boundary_prefetch = config.get(MMA_DAG_BOUNDARY_PREFETCH_KEY, 0)
+    if type(
+        boundary_prefetch
+    ) is not int or boundary_prefetch not in paged_attention_boundary_prefetch_choices(
+        facts, pass_warps, value_metadata_skip, partition
+    ):
+        return None
+    boundary_prefetch_cold = config.get(MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY, 0)
+    if type(boundary_prefetch_cold) is not int or boundary_prefetch_cold not in (
+        paged_attention_boundary_prefetch_cold_choices(
+            facts, pass_warps, value_metadata_skip, partition, boundary_prefetch
+        )
+    ):
+        return None
+    boundary_prefetch_ahead = config.get(MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY, 0)
+    if type(boundary_prefetch_ahead) is not int or boundary_prefetch_ahead not in (
+        paged_attention_boundary_prefetch_ahead_choices(
+            facts, pass_warps, value_metadata_skip, partition
+        )
+    ):
+        return None
+    release_lead = config.get(MMA_DAG_RELEASE_LEAD_KEY, MMA_DAG_RELEASE_LEAD_DEFAULT)
+    if type(
+        release_lead
+    ) is not int or release_lead not in paged_attention_release_lead_choices(
+        facts, pass_warps
+    ):
+        return None
+    value_ring = config.get(MMA_DAG_VALUE_RING_KEY, PAIRED_DEFAULT_VALUE_RING)
+    if type(value_ring) is not int or value_ring not in (
+        paged_attention_value_ring_choices(
+            facts, pass_warps, value_metadata_skip, partition
+        )
+    ):
+        return None
+    value_ring_tiles = config.get(MMA_DAG_VALUE_RING_TILES_KEY, 0)
+    if type(value_ring_tiles) is not int or value_ring_tiles not in (
+        paged_attention_value_ring_tiles_choices(
+            facts, pass_warps, value_metadata_skip, partition, value_ring
+        )
+    ):
+        return None
+    page_order = config.get(MMA_DAG_PAGE_ORDER_KEY, MMA_DAG_PAGE_ORDER_SOURCE)
+    if type(page_order) is not str or page_order not in (
+        paged_attention_page_order_choices(
+            facts, pass_warps, value_metadata_skip, partition
+        )
+    ):
+        return None
+    clipped_page_lead = config.get(
+        MMA_DAG_CLIPPED_PAGE_LEAD_KEY, MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT
+    )
+    if type(clipped_page_lead) is not int or clipped_page_lead not in (
+        paged_attention_clipped_page_lead_choices(
+            facts, pass_warps, value_metadata_skip, partition, page_order
+        )
+    ):
+        # Beside any order but the reversed walk a lead names nothing: the
+        # config contract drops it there (normalization), so a config that
+        # still has one was not normalized, and gets no schedule, as with
+        # every other knob above.
+        return None
+    partition_look = config.get(
+        MMA_DAG_PARTITION_LOOK_KEY, MMA_DAG_PARTITION_LOOK_GROUP
+    )
+    if type(partition_look) is not str or partition_look not in (
+        paged_attention_partition_look_choices(
+            facts,
+            pass_warps,
+            value_metadata_skip,
+            partition,
+            value_ring,
+            value_ring_tiles,
+        )
+    ):
+        return None
+    persistent_units = partition != MMA_DAG_PARTITION_ITEM
+    quotas = config.get(MMA_DAG_REGISTER_QUOTAS_KEY, MMA_DAG_REGISTER_QUOTAS_DEFAULT)
+    register_quotas = parse_register_quotas(quotas)
+    if register_quotas is None or quotas not in (
+        paged_attention_register_quota_choices(facts, pass_warps)
     ):
         return None
     query_axis, dimension_axis = semantic.query.tile_dims
@@ -288,6 +549,61 @@ def plan_paged_attention_schedule(
         value_metadata_skip=value_metadata_skip,
         value_metadata_read_overlap=value_metadata_read_overlap,
         tma_load_hints=paged_attention_load_hints(facts, config),
+        key_clip=key_clip,
+        partition=partition,
+        partition_units=facts.partition_units if persistent_units else 0,
+        partition_page_limit=facts.partition_page_limit if persistent_units else 0,
+        partition_slot_bits=facts.partition_slot_bits if persistent_units else 32,
+        q_stages=facts.partition_q_stages if persistent_units else 1,
+        partition_record_bytes=facts.partition_record_bytes
+        if partition == MMA_DAG_PARTITION_BALANCED
+        else 0,
+        partition_skew=partition_skew,
+        register_quotas=register_quotas,
+        boundary_prefetch=boundary_prefetch,
+        boundary_prefetch_form=facts.boundary_prefetch_form
+        if boundary_prefetch
+        else "",
+        boundary_prefetch_cold=boundary_prefetch_cold,
+        boundary_prefetch_ahead=boundary_prefetch_ahead,
+        release_lead=release_lead,
+        value_ring=value_ring,
+        value_ring_tiles=value_ring_tiles,
+        smem_capacity=facts.smem_capacity,
+        page_order=page_order,
+        page_order_shift=facts.page_order_shift,
+        clipped_page_lead=clipped_page_lead,
+        partition_look=partition_look,
+    )
+
+
+def paged_attention_key_clips(
+    *, paired_items: bool, fast_math: bool, windowed: bool
+) -> tuple[str, ...]:
+    """Boundary key clips this kernel may select, default first.
+
+    A shifted load zero-fills the K, V and scale bytes of keys that no row
+    sees and moves the tile's other keys to different lanes. That is not
+    bit-exact, so only fast_math licenses it: a nonfinite V at a hidden key
+    no longer reaches the output as NaN, a zero can change sign, and the
+    denominators and every output accumulator can round differently, without
+    a bound in output ulps (the ``cute_mma_dag_key_clip`` paragraph of the
+    CuTe README, under "Special-purpose emitters", has the details).
+    Scores are unaffected: a masked score is -inf whatever K holds.
+
+    Only the paired loader implements the shift. A leading clip needs a
+    window; the default clips that side alone, and a causal-only kernel
+    keeps whole tiles unless the trailing clip is chosen.
+    """
+    if not paired_items or not fast_math:
+        return (MMA_DAG_KEY_CLIP_OFF,)
+    if not windowed:
+        return (MMA_DAG_KEY_CLIP_OFF, MMA_DAG_KEY_CLIP_TRAILING)
+    return (
+        MMA_DAG_KEY_CLIP_LEADING,
+        MMA_DAG_KEY_CLIP_BOTH,
+        MMA_DAG_KEY_CLIP_TRAILING,
+        MMA_DAG_KEY_CLIP_OFF,
     )
 
 
@@ -369,15 +685,62 @@ def _paged_attention_schedule_facts(
     ):
         # The native head vote must not include a padded register row.
         return None
-    # Two heads double the resident raw/Q/P/state panels. The 180 KiB
-    # conservative aligned budget includes the optional query barrier and
-    # 48 bytes of value metadata flags/barriers. The largest (40-query)
-    # panel uses less than 180,000 bytes including both optional allocations.
+    # Two heads double the resident raw/Q/P/state panels. Every layout of the
+    # paired body with one unit per CTA and the default depth of the raw V
+    # ring (each panel width, with and without the query barrier, the value
+    # metadata's barriers and flags, a boundary prefetch's barrier and a
+    # bucketed page order's tables and barrier: at most 181,144 bytes, in
+    # bucketed order at 40 query columns with the query barrier) fits the
+    # 180 KiB required here: test_paired_shared_memory_stays_inside_its_budget
+    # replays the body's allocations and holds the byte counts. A deeper
+    # ring and a persistent partition's tables are admitted against the
+    # device's own capacity (``value_ring_reason``, ``partition_q_stages``).
     paired_items = (not capacity or capacity >= 184320) and (
         paired_attention_item_axis(env, transport) is not None
     )
     if semantic.partial_statistics is not None and not paired_items:
         return None
+    query_tma_available = (
+        paired_items and paged_query_tma(transport, query_columns) is not None
+    )
+    # A persistent CTA requests each unit's queries by TMA, its launch is
+    # sized from the SM count, and its plan sums one slot per unit and page
+    # in an Int32.
+    q_stages = partition_q_stages(capacity)
+    page_limit = semantic.page_table.fake.shape[1]
+    slot_bits = (
+        partition_slot_bits(transport.items // 2, page_limit, env.config_spec.num_sm)
+        if isinstance(page_limit, int)
+        else 0
+    )
+    persistent_units = (
+        query_tma_available
+        and q_stages > 0
+        and env.config_spec.num_sm > 1
+        and slot_bits > 0
+    )
+    # Merging the parts of a split unit reassociates the source's sums, which
+    # only fast math licenses, and only the normalized epilogue has a merge.
+    balanced_units = (
+        persistent_units
+        and env.settings.fast_math
+        and semantic.partial_statistics is None
+    )
+    # A permutation of whole interior tiles reassociates the recurrence, as
+    # a split unit's merge does, and pays only where some unit can have
+    # enough interior pages: both are facts of the bind.
+    pool_pages = transport.key.raw_shape[4]
+    page_order_available = (
+        paired_items
+        and env.settings.fast_math
+        and isinstance(page_limit, int)
+        and page_order_offered(page_limit, semantic.mask.window_left)
+    )
+    partitions: tuple[str, ...] = (MMA_DAG_PARTITION_ITEM,)
+    if persistent_units:
+        partitions += (MMA_DAG_PARTITION_WHOLE,)
+    if balanced_units:
+        partitions += (MMA_DAG_PARTITION_BALANCED,)
     return PagedAttentionScheduleFacts(
         query_axis=semantic.query.tile_dims[0].index,
         query_rows=transport.query_rows,
@@ -389,14 +752,74 @@ def _paged_attention_schedule_facts(
         reference_scores=semantic.score_reference is not None,
         paired_items=paired_items,
         partial_statistics=semantic.partial_statistics is not None,
-        query_tma_available=paired_items
-        and paged_query_tma(transport, query_columns) is not None,
+        query_tma_available=query_tma_available,
         value_metadata_skip_available=paired_items
         and paged_value_metadata_skip_supported(transport),
+        key_clip_choices=paged_attention_key_clips(
+            paired_items=paired_items,
+            fast_math=env.settings.fast_math,
+            windowed=semantic.mask.window_left is not None,
+        ),
         smem_bytes=smem_bytes,
         tma_load_slots=tuple(
             access.eviction_slot for access in paged_attention_tma_accesses(semantic)
         ),
+        partition_choices=partitions,
+        partition_units=transport.items // 2 if persistent_units else 0,
+        partition_page_limit=int(page_limit) if persistent_units else 0,
+        partition_q_stages=q_stages if persistent_units else 0,
+        partition_slot_bits=slot_bits if persistent_units else 0,
+        partition_record_bytes=partition_record_bytes(query_columns)
+        if balanced_units
+        else 0,
+        # By the pages a unit can walk: the page table's extent, and under
+        # a static window the pages that hold a key one of its rows sees,
+        # where the mask, the query rows and the table prove that count.
+        partition_skew_choices=partition_skew_choices(
+            MMA_DAG_PARTITION_SKEW_CHOICES,
+            transport.items // 2,
+            int(page_limit),
+            env.config_spec.num_sm,
+            window_page_bound(
+                semantic.mask.window_left,
+                transport.query_rows,
+                coords.group,
+                int(page_limit),
+                transport.key_width,
+            ),
+        )
+        if balanced_units
+        else (0,),
+        windowed=semantic.mask.window_left is not None,
+        # One CTA per SM and unit: a static grid on a known SM count, and a
+        # K layout whose pair of heads is one byte range per page.
+        boundary_prefetch_form=boundary_prefetch_form(
+            transport.items // 2, env.config_spec.num_sm
+        )
+        if paired_items and boundary_prefetch_layout(transport) is not None
+        else "",
+        # The balanced partition's range-ahead prefetch: one byte range per
+        # page of K and of V, on a grid of more units than SMs.
+        boundary_prefetch_range_ahead=range_ahead_distances(
+            transport.items // 2, env.config_spec.num_sm
+        )
+        if balanced_units
+        and boundary_prefetch_layout(transport) is not None
+        and boundary_prefetch_layout(transport, transport.value) is not None
+        else (),
+        page_order_available=page_order_available,
+        page_order_shift=page_order_shift(pool_pages) if page_order_available else 0,
+        reversed_order_missing=reversed_order_missing(
+            paired=paired_items,
+            fast_math=env.settings.fast_math,
+            windowed=semantic.mask.window_left is not None,
+            reflected=coords.reflected is not None,
+        ),
+        smem_capacity=capacity,
+        one_wave_units=paired_items
+        and 0 < transport.items // 2 <= env.config_spec.num_sm,
+        past_one_wave_units=paired_items
+        and 1 < env.config_spec.num_sm < transport.items // 2,
     )
 
 

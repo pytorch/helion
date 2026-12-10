@@ -99,6 +99,7 @@ def prove_one_cta_pipeline_facts(
     allocations = state.pipeline_smem_facts
     if (
         gemm is None
+        or gemm.output_count > 1
         or not gemm.owns_output_ring
         or state.matmul_input_dtype != torch.float8_e4m3fn
         or allocations is None

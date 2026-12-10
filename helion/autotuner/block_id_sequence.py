@@ -67,6 +67,17 @@ class _BlockIdItem:
 _BlockIdItemT = TypeVar("_BlockIdItemT", bound=_BlockIdItem)
 
 
+def flattened_entries(values: object) -> list[object]:
+    """The entries of a per-block config value in order, as ``normalize``
+    reads one it flattens: a scalar is one entry, a tuple, a list or a
+    nesting of them their leaves, and ``None`` no entry."""
+    entries: list[object] = []
+    map_aggregate(  # pyrefly: ignore[bad-specialization]
+        () if values is None else values, entries.append
+    )
+    return entries
+
+
 class BlockIdSequence(MutableSequence[_BlockIdItemT]):
     """
     A sequence of _BlockIdItem subclasses that allows for efficient
@@ -230,14 +241,7 @@ class BlockIdSequence(MutableSequence[_BlockIdItemT]):
     ) -> list[object]:
         """Validate and normalize the values for this config item."""
         if flatten:
-            if values is None:
-                values = ()
-            new_values = []
-
-            map_aggregate(  # pyrefly: ignore[bad-specialization]
-                values, new_values.append
-            )
-            values = new_values
+            values = flattened_entries(values)
         elif not isinstance(values, (list, tuple, type(None))):
             raise InvalidConfig(
                 f"Unexpected type for config[{name!r}], expected list or None, got {type(values).__name__}"

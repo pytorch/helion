@@ -31,6 +31,7 @@ from ...ring_mma_dot import ring_mma_geometry_reason
 from ...ring_mma_dot import ring_mma_smem_budget
 from ..flash_surface import pdl_searched
 from ..search_surface import _cute_dot_ring_searchable
+from ..search_surface import cute_dot_row_dtype
 from ..search_surface import cute_fragment_mma_fact
 from .cute import _seq_config_list
 
@@ -48,6 +49,22 @@ _SEED_SHAPES: tuple[tuple[int, int, int, int, str], ...] = (
     (128, 256, 3, 128, "m"),
     (64, 256, 3, 64, "m"),
     (32, 256, 4, 128, "k"),
+)
+# Rows of signed bytes that the kernel converts to the vector's dtype stage
+# half the bytes per element, and their conversion from the ring to the
+# fragments is most of the work.  TritonBench's gather_gemv (int8 weights,
+# S x S matrices; rested interleaved readings on a power-capped B200) reads
+# fastest with 16-row tiles on four or eight warps up to S = 8192 (16 x 512
+# on eight warps with eight stages: 2.7 us at S = 2048 and 6.4 at S = 4096;
+# 16 x 256 on four warps with six stages: 18.4 at S = 8192; helion-triton
+# 4.3, 8.3 and 22.8), and with deeper row tiles where the rows of a call
+# come from DRAM at the bandwidth limit (S = 16384: 64 rows on two warps
+# 78.7 us, 128 rows on four warps with two stages 79.7; helion-triton 80.0).
+_BYTE_ROW_SEED_SHAPES: tuple[tuple[int, int, int, int, str], ...] = (
+    (16, 256, 6, 128, "k"),
+    (16, 512, 8, 256, "k"),
+    (64, 256, 3, 64, "k"),
+    (128, 256, 2, 128, "k"),
 )
 
 
@@ -101,7 +118,11 @@ class CuteGemvRingMmaHeuristic(AutotunerHeuristic):
         k_spec = spec.block_sizes.block_id_lookup(k_block_id)
         seeds: list[Config] = []
         seen: set[tuple[int, int, int, int, str]] = set()
-        for rows, chunk, stages, threads, split in _SEED_SHAPES:
+        elem_bytes = cute_dot_row_dtype(spec, fact).itemsize
+        shapes = _SEED_SHAPES
+        if elem_bytes == 1:
+            shapes = (*_BYTE_ROW_SEED_SHAPES, *_SEED_SHAPES)
+        for rows, chunk, stages, threads, split in shapes:
             m_block = max(rows, m_spec.min_size, m_spec.autotuner_min)
             k_extent = k_spec.size_hint
             k_block = max(min(chunk, k_extent), k_spec.min_size, k_spec.autotuner_min)
@@ -117,9 +138,11 @@ class CuteGemvRingMmaHeuristic(AutotunerHeuristic):
                     threads=threads,
                     stages=stages,
                     split=split,
-                    elem_bytes=fact.lhs_dtype.itemsize,
+                    elem_bytes=elem_bytes,
                     k_width=width,
-                    smem_budget=ring_mma_smem_budget(spec.device),
+                    smem_budget=ring_mma_smem_budget(
+                        spec.device, spec.target_device_capability
+                    ),
                 )
                 is not None
             ):

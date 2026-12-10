@@ -24,6 +24,7 @@ from .resident_sequence import _clone
 from .resident_sequence import _literal_loop_extent
 from .resident_sequence import _qualified
 from .resident_sequence import _reads
+from .resident_sequence import _valid_scalar_arch_load
 from .resident_sequence import _valid_vector_load
 
 if TYPE_CHECKING:
@@ -50,6 +51,7 @@ def memory_key(
     lane: str,
     vector: str | None,
     rename_groups: Mapping[str, str],
+    tensor_dtypes: Mapping[str, str],
 ) -> str | None:
     # These names exist only inside the proof. Reserve every source/alias name
     # before expanding definitions, including bindings that occur later.
@@ -118,15 +120,28 @@ def memory_key(
     ):
         return None
     # Cache policies do not change a read's value. The exact pointer, type,
-    # element index, and surrounding masks remain part of the key.
+    # element index, and surrounding masks remain part of the key. A validated
+    # scalar ``cute.arch.load(ptr, T, ...)`` (whose carrier matches the
+    # tensor's dtype) reads the same value as ``ptr.load()``, so a hinted
+    # producer sweep still hits in an unhinted consumer sweep (and vice versa).
     for node in ast.walk(value):
-        if isinstance(node, ast.Call) and _valid_vector_load(node):
-            node.func = cast("ast.expr", expr_from_string("cute.arch.load"))
-            node.keywords = []
-        elif isinstance(node, ast.Name) and node.id in coordinate_roles:
-            # Tag coordinates only in this final, non-executable comparison
-            # AST. An invalid Python identifier cannot alias any source name,
-            # and the role stays stable across independently named sweeps.
+        if isinstance(node, ast.Call):
+            scalar = _valid_scalar_arch_load(node, tensor_dtypes)
+            if scalar is not None:
+                node.func = ast.Attribute(
+                    value=scalar.pointer, attr="load", ctx=ast.Load()
+                )
+                node.args = []
+                node.keywords = []
+            elif _valid_vector_load(node):
+                node.func = cast("ast.expr", expr_from_string("cute.arch.load"))
+                node.keywords = []
+    # Normalize hinted loads first, then tag coordinate names in the final
+    # non-executable comparison AST.
+    for node in ast.walk(value):
+        if isinstance(node, ast.Name) and node.id in coordinate_roles:
+            # An invalid Python identifier cannot alias any source name, and
+            # the role stays stable across independently named sweeps.
             node.id = f"<sequence-coordinate:{coordinate_roles[node.id]}>"
     return ast.dump(value, include_attributes=False)
 
@@ -139,6 +154,7 @@ def cache_for_value(
     initialized: str,
     origin: str,
     rename_groups: Mapping[str, str],
+    tensor_dtypes: Mapping[str, str],
 ) -> SequenceCache | None:
     assert isinstance(region.loop.target, ast.Name)
     key = memory_key(
@@ -148,6 +164,7 @@ def cache_for_value(
         lane=region.lane_var,
         vector=region.vector_var,
         rename_groups=rename_groups,
+        tensor_dtypes=tensor_dtypes,
     )
     if key is None:
         return None
@@ -161,6 +178,7 @@ def reuse_sequence_cache(
     caches: list[SequenceCache],
     prefix: list[ast.stmt],
     rename_groups: Mapping[str, str],
+    tensor_dtypes: Mapping[str, str],
 ) -> ast.For | None:
     """Clone a later lane loop into cache-hit/original branches if proven."""
     if (
@@ -213,6 +231,7 @@ def reuse_sequence_cache(
             lane=lane_loop.target.id,
             vector=vector_name,
             rename_groups=rename_groups,
+            tensor_dtypes=tensor_dtypes,
         )
         matches = [cache for cache in applicable if cache.key == key]
         if not matches:

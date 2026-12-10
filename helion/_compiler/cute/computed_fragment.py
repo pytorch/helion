@@ -36,6 +36,7 @@ from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import HelperFunctionGraphInfo
 from ..device_ir import RootGraphInfo
+from ..device_ir import codegen_node_order
 from ..device_ir import control_flow_parent_entries
 from ..host_function import HostFunction
 from ..inductor_lowering import GenerateASTFromInductor
@@ -44,29 +45,41 @@ from ..inductor_lowering import ReductionLowering
 from ..inductor_lowering import SympyExprLowering
 from ..inductor_lowering import install_inductor_kernel_handlers
 from . import target_facts
+from .analysis.gathered_bf16_mma import gathered_phase_region
 from .atomic_consumer_fusion import AtomicConsumerRegion
 from .atomic_consumer_fusion import atomic_consumer_regions
 from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
+from .dtypes import masked_select_dtype
 from .fragment_atomics import FragmentAtomicEmitter
 from .fragment_context import Fragment
-from .fragment_context import HostTensor
 from .fragment_context import _fragment_logical_shape
 from .fragment_context import _loop_carry_slots
 from .fragment_context import _resolve
 from .fragment_context import _static_selection_extent
 from .fragment_control_flow import FragmentControlFlow
+from .fragment_domain import selected_ownership
 from .fragment_dot import FragmentDotEmitter
 from .fragment_expression import FragmentExpression
+from .fragment_launch import fragment_option_fits_shared_block
+from .fragment_launch import uses_shared_barrier
 from .fragment_scan import FragmentScanEmitter
 from .fragment_selection import FragmentSelectionEmitter
 from .fragment_shared_arena import SharedArenaRequest
 from .fragment_shared_arena import plan_shared_arena
 from .full_reduction_owner import fragment_store_destinations
 from .full_reduction_owner import requires_full_reduction_owner
+from .gathered_bf16_dot import gathered_bf16_dot
+from .gathered_launch import GATHERED_SEED_THREADS
+from .gathered_launch import gathered_launch_compatible
+from .gathered_page_finalization import emit_direct_gathered_page
+from .gathered_softmax import emit_gathered_softmax_preamble
+from .gathered_softmax import gathered_softmax_page
 from .handler_ops import integer_to_float_expr
 from .handler_ops import scalar_value_dtype
+from .launch_shape import LINEAR_THREAD
 from .local_atomic import local_atomic_allocations
 from .local_atomic import prove_local_atomics
+from .matmul_utils import SHAPE_QUERY_TARGETS
 from .matmul_utils import cute_static_k_invariant_extent
 from .native_s2f6_contract import native_s2f6_asm_matches
 from .pure_producer_regions import pure_producer_plan
@@ -76,13 +89,23 @@ from .reduction_coordinates import independent_reduction_coordinates
 from .reduction_coordinates import owned_iota_reduction_axes
 from .reduction_coordinates import physical_capture_axes
 from .reduction_coordinates import reduction_coordinate_proof
+from .register_loads import host_load_is_readonly
 from .repeated_block_ids import matmul_sum_collapse_nodes
 from .repeated_block_ids import scalar_repeated_block_id
+from .row_reduction_carry import folded_results
+from .row_reduction_carry import phase_region
+from .row_reduction_carry import row_phase_supported
+from .scalar_fragment_assertion import check_grid_count
+from .scalar_fragment_assertion import checked_range_domain
+from .scalar_fragment_assertion import requires_assertion_owner
 from .scalar_lowering import scalar_lowering_context
 from .scan_analysis import additive_scan_helper
 from .scan_analysis import completed_scan_plans
 from .selection.ordered_selection import is_ordered_selection
 from .selection.ordered_selection import ordered_selection_args
+from .selection.ordered_selection import topk_outputs_keep_sort_lanes
+from .split_weighted_merge import emit_split_weighted_merge
+from .state import cute_env_state
 from .static_indexing import shape_only_indices
 from .static_indexing import static_tensor_index
 
@@ -94,6 +117,7 @@ if TYPE_CHECKING:
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
     from .fragment_domain import OwnershipMask
+    from .scalar_fragment_assertion import ScalarFragmentAssertionLowering
 
 
 class FragmentOps(GenerateASTFromInductor):
@@ -234,20 +258,6 @@ class FragmentCompiler(
     the general-purpose fragment emitters, plus the inductor-backed pointwise
     lowering of a fragment node."""
 
-    def convert(
-        self, expression: str, source: torch.dtype | None, dtype: torch.dtype
-    ) -> str:
-        """``expression``, of dtype ``source``, cast to ``dtype``: an integer
-        or a bool becomes a float as in the pointwise lowering
-        (``integer_to_float_expr``), where MLIR could fold an 8-bit float
-        conversion into it."""
-        converted = integer_to_float_expr(
-            expr_from_string(expression), dtype, source, self.cg.device_function
-        )
-        if converted is None:
-            return self.cast(expression, dtype)
-        return ast.unparse(converted)
-
     def pointwise_read(
         self,
         producer: object,
@@ -270,7 +280,16 @@ class FragmentCompiler(
         for name, source in zip(lowering.input_names, inputs, strict=True):
             value = values[source]
             if not isinstance(value, Fragment):
-                scalar = self.scalar(value)
+                tensor_dtypes = (
+                    tuple(
+                        operand.dtype
+                        for other in inputs
+                        if isinstance(operand := values[other], Fragment)
+                    )
+                    if self.checked_root
+                    else ()
+                )
+                scalar = self.value_scalar(value, tensor_dtypes)
                 value = Fragment((), torch.float32, lambda _, scalar=scalar: scalar)
             lookup[name] = (source, value)
         fake = cast("torch.Tensor", node.meta["val"])
@@ -645,8 +664,29 @@ class FragmentCompiler(
         values: dict[Node, object],
         *,
         output_indices: frozenset[int] | None = None,
+        private_loop_outputs: dict[int, tuple[Node, Fragment]] | None = None,
+        allow_direct_store: bool = True,
     ) -> object:
         from .producer_cache import producer_cache_candidates
+
+        if (
+            allow_direct_store
+            and output_indices == frozenset()
+            and self.df.config.get("cute_gathered_page_direct_store")
+            and emit_direct_gathered_page(self, graph, values)
+        ):
+            return []
+        if output_indices is None and self.df.config.get(
+            "cute_fragment_half_mma", False
+        ):
+            fused = gathered_softmax_page(self, graph, values, private_loop_outputs)
+            if fused is not None:
+                return fused
+        if private_loop_outputs is not None:
+            # Ordinary graph evaluation does not promise that all readers of
+            # an incoming carry finished before a returned fragment aliases it.
+            # Keep its established parallel-assignment/synchronization path.
+            private_loop_outputs.clear()
 
         cache_nodes = (
             producer_cache_candidates(graph, self.shape)
@@ -804,18 +844,20 @@ class FragmentCompiler(
             and not self.transparent_node(node)
         ):
             self.synchronize()
+        if target is torch.ops.aten.sum.dim_IntList:
+            folded = self.folded_row_sums.pop(node, None)
+            if folded is not None:
+                return folded
         if target is _tracing_ops._phi:
             return _resolve(node.args[1], values)
-        args = cast("tuple[object, ...]", _resolve(node.args, values))
         fake = node.meta.get("val")
-        if target is _tracing_ops._host_tensor:
-            assert isinstance(fake, torch.Tensor)
-            return HostTensor(
-                self.df.tensor_arg(fake, prefer_name=cast("str", node.args[0])).name,
-                fake,
-            )
         if target in (_tracing_ops._get_symnode, torch.ops.aten.sym_size.int):
+            # Shape-only graph dependencies are intentionally absent from
+            # the evaluated value slice of an independent row carry.
             return fake
+        args = cast("tuple[object, ...]", _resolve(node.args, values))
+        if target is _tracing_ops._host_tensor:
+            return self.host_tensor(node)
         if target is _tracing_ops._new_var:
             return args[0]
         if target is operator.getitem:
@@ -860,6 +902,19 @@ class FragmentCompiler(
         if target is _tracing_ops._while_loop:
             return self.resident_while(node, values)
         if _tracing_ops.is_for_loop_target(target):
+            if self.df.config.get("cute_fragment_half_mma", False):
+                panel = gathered_bf16_dot(self, node, values)
+                if panel is not None:
+                    return panel
+            if (
+                self.df.config.get("cute_fragment_row_carry", False)
+                and self.cg.current_root_graph_info is not None
+                and self.cg.current_root_graph_info.graph_id
+                in self.env.config_spec.cute_fragment_row_carry_root_ids
+            ):
+                folded = folded_results(self, node, values)
+                if folded is not None:
+                    return folded
             return self.loop(node, values)
         if target is atomic_ops.atomic_add:
             if deferred_updates is not None:
@@ -884,6 +939,13 @@ class FragmentCompiler(
             return self.dot(node, values)
         if target is scan_ops._associative_scan:
             return self.scan(node, values)
+        if target is torch.ops.aten._assert_async.msg:
+            lowering = cast("ScalarFragmentAssertionLowering", node.meta["lowering"])
+            predicate = args[0]
+            if not isinstance(predicate, Fragment) or predicate.shape != ():
+                raise exc.BackendUnsupported("cute", lowering.requirement)
+            lowering.emit(self, predicate)
+            return None
         if target is inline_asm_ops.inline_asm_elementwise:
             assert isinstance(fake, torch.Tensor)
             asm, constraints, operands, dtype, _is_pure, _pack = args
@@ -936,16 +998,14 @@ class FragmentCompiler(
             block_id = self.env.resolve_block_id(args[0])
             assert block_id in self.offsets
             offset = self.offsets[block_id]
-            bound = self.bounds[block_id]
+            lane_mask = self.tile_lane_predicate(block_id)
             return Fragment(
                 self.shape(fake.shape),
                 fake.dtype,
                 lambda coords: self.convert(
                     f"({offset}) + ({coords[0]})", self.env.index_dtype, fake.dtype
                 ),
-                logical_domain=lambda coords: (
-                    f"({offset}) + ({coords[0]}) < ({bound})",
-                ),
+                logical_domain=lambda coords: (lane_mask(coords[0]),),
                 pure=True,
             )
         if target in (torch.ops.aten.fmin.default, torch.ops.aten.fmax.default):
@@ -1006,7 +1066,17 @@ class FragmentCompiler(
                 shape,
                 fake.dtype,
                 lambda _: self.convert(
-                    self.scalar(value),
+                    self.value_scalar(
+                        value,
+                        (fake.dtype,),
+                        # torch.tensor constructs a tensor from its input;
+                        # full and scalar_tensor perform scalar assignment.
+                        assignment_dtype=(
+                            None
+                            if target is _tracing_ops._constant_tensor
+                            else fake.dtype
+                        ),
+                    ),
                     value.dtype
                     if isinstance(value, Fragment)
                     else scalar_value_dtype(value),
@@ -1034,13 +1104,27 @@ class FragmentCompiler(
         if target is torch.ops.prims.iota.default:
             start = _resolve(node.kwargs.get("start", 0), values)
             step = _resolve(node.kwargs.get("step", 1), values)
+            # Widen the coordinate before multiplication if either the product
+            # or sum could wrap. Common small iotas keep narrow arithmetic.
+            wide = fake.dtype == torch.int64
+            if wide and isinstance(start, int) and isinstance(step, int):
+                last_delta = max(shape[0] - 1, 0) * step
+                wide = not all(
+                    -(1 << 31) <= v < (1 << 31)
+                    for v in (start, step, last_delta, start + last_delta)
+                )
+
+            def iota(coords: tuple[str, ...]) -> str:
+                coord = self.cast(coords[0], torch.int64) if wide else coords[0]
+                return self.cast(
+                    f"({self.scalar(start, wide=wide)}) + ({coord}) * ({self.scalar(step, wide=wide)})",
+                    fake.dtype,
+                )
+
             return Fragment(
                 shape,
                 fake.dtype,
-                lambda coords: self.cast(
-                    f"{self.scalar(start)} + ({coords[0]}) * {self.scalar(step)}",
-                    fake.dtype,
-                ),
+                iota,
                 pure=True,
                 affine=(start, step)
                 if len(shape) == 1
@@ -1067,37 +1151,67 @@ class FragmentCompiler(
                 dependencies=(source,),
                 logical_domain=source.logical_domain,
             )
-        if target is _tracing_ops._mask_to:
+        if target in (_tracing_ops._mask_to, _tracing_ops._mask_select):
             source_fake = cast("torch.Tensor", cast("Node", node.args[0]).meta["val"])
+            blocks = cast("tuple[int, ...]", args[2]) if len(args) == 3 else None
+            other = args[1]
+            fallback = other if isinstance(other, Fragment) else None
 
-            def masked(coords: tuple[str, ...]) -> str:
-                # A local allocation can have padded physical capacity while
-                # retaining its declared logical domain. Its initialized pad
-                # values are not necessarily neutral for this reduction.
+            def tile_masks(coords: tuple[str, ...]) -> list[OwnershipMask]:
+                # _mask_to fills every invalid lane, including a locally
+                # padded allocation. _mask_select tests only the named loop
+                # tiles: a lane can still hold a valid carry from an earlier
+                # iteration when the last iteration does not visit it.
                 masks: list[OwnershipMask] = (
-                    list(source.domain(coords)) if source.logical_domain else []
+                    list(source.domain(coords))
+                    if blocks is None and source.logical_domain
+                    else []
                 )
                 for coord, size in zip(coords, source_fake.shape, strict=True):
                     bid = self.env.resolve_block_id(size)
-                    if bid is None:
+                    if bid is None or (
+                        blocks is not None
+                        and self.env.canonical_block_id(bid) not in blocks
+                    ):
                         continue
                     if bid in self.offsets:
-                        masks.append(
-                            f"(({self.offsets[bid]}) + ({coord}) < ({self.bounds[bid]}))"
-                        )
+                        masks.append(self.tile_lane_predicate(bid)(coord))
                     elif self.env.block_sizes[bid].reduction:
                         masks.append(
                             f"(({coord}) < ({self.sym(self.env.block_sizes[bid].numel)}))"
                         )
-                mask = self.predicate(masks)
-                return f"({self.cast(source.read(coords), fake.dtype)} if {mask} else {self.cast(self.scalar(args[1]), fake.dtype)})"
+                return masks
 
+            def masked(coords: tuple[str, ...]) -> str:
+                alt = (
+                    fallback.broadcast(coords)
+                    if fallback is not None
+                    else self.scalar(other)
+                )
+                dtype = fake.dtype
+                select_dtype = masked_select_dtype(dtype)
+                selected = f"({self.cast(source.read(coords), select_dtype)} if {self.predicate(tile_masks(coords))} else {self.cast(alt, select_dtype)})"
+                return selected if select_dtype == dtype else self.cast(selected, dtype)
+
+            domain = source.logical_domain
+            if fallback is not None and (domain or fallback.logical_domain):
+
+                def selected_domain(
+                    coords: tuple[str, ...],
+                ) -> tuple[OwnershipMask, ...]:
+                    return selected_ownership(
+                        tile_masks(coords),
+                        source.domain(coords),
+                        fallback.broadcast_domain(coords),
+                    )
+
+                domain = selected_domain
             return Fragment(
                 shape,
                 fake.dtype,
                 masked,
-                dependencies=(source,),
-                logical_domain=source.logical_domain,
+                dependencies=(source, fallback) if fallback is not None else (source,),
+                logical_domain=domain,
             )
         tensor_index = static_tensor_index(node)
         if target is view_ops.subscript or tensor_index is not None:
@@ -1288,8 +1402,11 @@ def computed_fragment_supported(
     *,
     physical_axes: frozenset[int] = frozenset(),
     owned_iota_axes: frozenset[int] = frozenset(),
+    selection_owned: bool = False,
+    row_carry_owned: bool = False,
     snapshot_owned: bool = False,
     bounded_gather_owned: bool = False,
+    gathered_fold_owned: bool = False,
     allow_unbound: bool = False,
 ) -> bool:
     """Structural root ownership shared by search discovery and code generation.
@@ -1455,7 +1572,10 @@ def computed_fragment_supported(
             seen.add(source)
             if source in sources:
                 return True
-            if source.target in (memory_ops.load, _tracing_ops._host_tensor):
+            if (
+                source.target in (memory_ops.load, _tracing_ops._host_tensor)
+                or source.target in SHAPE_QUERY_TARGETS
+            ):
                 continue
             if source in captures:
                 pending.append(captures[source])
@@ -1506,6 +1626,8 @@ def computed_fragment_supported(
 
     def needs_coordinates(node: Node) -> bool:
         nonlocal collapsed_nodes
+        if node.target is torch.ops.aten._assert_async.msg:
+            return True
         index = static_tensor_index(node)
         if index is not None and not shape_only_indices(*index):
             return True
@@ -1655,7 +1777,12 @@ def computed_fragment_supported(
         )
 
     if not (
-        snapshot_owned or bounded_gather_owned or requires_full_reduction_owner(graphs)
+        selection_owned
+        or gathered_fold_owned
+        or row_carry_owned
+        or snapshot_owned
+        or bounded_gather_owned
+        or requires_full_reduction_owner(graphs)
     ) and not any(
         needs_coordinates(node) for info in graphs for node in info.graph.nodes
     ):
@@ -1669,6 +1796,7 @@ def computed_fragment_supported(
         _tracing_ops._phi,
         _tracing_ops._constant_tensor,
         _tracing_ops._mask_to,
+        _tracing_ops._mask_select,
         _tracing_ops._for_loop,
         _tracing_ops._for_loop_step,
         memory_ops.load,
@@ -1676,6 +1804,7 @@ def computed_fragment_supported(
         atomic_ops.atomic_add,
         matmul_ops.dot,
         scan_ops._associative_scan,
+        torch.ops.aten._assert_async.msg,
         inline_asm_ops.inline_asm_elementwise,
         creation_ops.full,
         torch.ops.aten.full.default,
@@ -1722,6 +1851,16 @@ def computed_fragment_supported(
         return False
     for info in graphs:
         for node in info.graph.nodes:
+            # StackTensor lowers its base as (example tensor, pointer table).
+            # The fragment address recipe expects a single FX tensor value.
+            if node.target in (memory_ops.load, memory_ops.store) and isinstance(
+                node.args[0], tuple
+            ):
+                if requires_assertion_owner(env.config_spec):
+                    raise exc.BackendUnsupported(
+                        "cute", "StackTensor memory in a computed fragment root"
+                    )
+                return False
             if is_ordered_selection(node):
                 arguments = ordered_selection_args(node)
                 if arguments is None:
@@ -1777,8 +1916,15 @@ def computed_fragment_supported(
                     return False
                 original_node = cast("Node", index.args[0].args[0])
                 original = original_node.meta["val"]
-                original_shape = _fragment_logical_shape(env, original_node)
-                gathered_shape = _fragment_logical_shape(env, source)
+                original_shape = _fragment_logical_shape(
+                    env,
+                    original_node,
+                    scalar_indexed_loads=True,
+                    tensor_indexed_loads=True,
+                )
+                gathered_shape = _fragment_logical_shape(
+                    env, source, scalar_indexed_loads=True, tensor_indexed_loads=True
+                )
                 if (
                     original_shape is None
                     or gathered_shape is None
@@ -1875,6 +2021,12 @@ def computed_fragment_specialization_facts(
     """Guard shape hints used as capacities before bound-cache publication."""
     if env.settings.static_shapes or ir.host_function is None:
         return frozenset()
+    attention = cute_env_state(env).bf16_kv_attention_match
+    if attention is not None and attention.lq is None:
+        # A proved SM120 BF16-KV attention replaces its whole root (``plan_bf16_kv_attention_sm120``); its
+        # runtime-length launch reads the query length at run time and no fragment capacity is generated.  The
+        # plan's own layout facts are the source's specializations.
+        return frozenset()
     with ir.host_function:
         if computed_fragment_supported(
             env, ir.graphs
@@ -1913,6 +2065,10 @@ def prefer_computed_fragment_root(cg: GenerateAST, root_graph_id: int) -> bool:
             enabled and root_graph_id in roots
             for enabled, roots in (
                 (
+                    config.get("cute_fragment_row_carry", False),
+                    spec.cute_fragment_row_carry_root_ids,
+                ),
+                (
                     config.get("cute_fragment_producer_cache", False),
                     spec.cute_fragment_producer_cache_root_ids,
                 ),
@@ -1945,11 +2101,75 @@ def prefer_computed_fragment_root(cg: GenerateAST, root_graph_id: int) -> bool:
     )
 
 
+def shared_fragment_graphs(graphs: list[GraphInfo], root_id: int) -> list[GraphInfo]:
+    """Graphs executed by this persistent-program branch, excluding sibling roots."""
+    reachable = {
+        gid
+        for gid, _ in codegen_node_order(
+            graphs, [root_id], repeat_conditions=False, unreached=False
+        )
+    }
+    return [info for info in graphs if info.graph_id in reachable]
+
+
+def ordinary_shared_fragment(graphs: list[GraphInfo]) -> bool:
+    # The other schedules have their own static whole-block layouts.
+    return not any(
+        n.target
+        in (
+            _tracing_ops._while_loop,
+            scan_ops._associative_scan,
+            matmul_ops.dot,
+            *atomic_ops.ATOMIC_OPS,
+        )
+        for info in graphs
+        for n in info.graph.nodes
+    )
+
+
+def selection_needs_shared_coordinates(region: list[GraphInfo]) -> bool:
+    """A rank-one top-k consumed on coordinates other than the sorted input lanes."""
+    return any(
+        node.target is torch.ops.aten.topk.default
+        and isinstance(source := node.args[0], Node)
+        and isinstance(value := source.meta.get("val"), torch.Tensor)
+        and value.ndim == 1
+        and not topk_outputs_keep_sort_lanes(node)
+        for info in region
+        for node in info.graph.nodes
+    )
+
+
+def fragment_destinations_are_disjoint(
+    env: CompileEnvironment, region: list[GraphInfo], *, allow_unbound: bool = False
+) -> bool:
+    from ..runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
+
+    destinations = tuple(fragment_store_destinations(region))
+    proven = tensor_pairs_with_proven_disjoint_storage(
+        env, dict(enumerate(destinations)), allow_unbound=allow_unbound
+    )
+    return len(proven) == len(destinations) * (len(destinations) - 1) // 2
+
+
+def selection_storage_is_disjoint(
+    env: CompileEnvironment, region: list[GraphInfo], *, allow_unbound: bool = False
+) -> bool:
+
+    return all(
+        host_load_is_readonly(node, env, region, allow_unbound=allow_unbound)
+        for info in region
+        for node in info.graph.nodes
+        if node.target is memory_ops.load
+    ) and fragment_destinations_are_disjoint(env, region, allow_unbound=allow_unbound)
+
+
 def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     """Own static axes and complete contractions that scalar indexing cannot express."""
     from .autotune.heuristics.cute_fragment_reduction import (
         fragment_warp_reduction_supported,
     )
+    from .autotune.heuristics.cute_fragment_topk_network import active_network_roots
     from .autotune.heuristics.cute_fragment_warp_scan import active_warp_scan_roots
 
     env = CompileEnvironment.current()
@@ -1981,9 +2201,10 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         cg.device_function.config.get("cute_fragment_register_snapshots", False) is True
         and root.graph_id in env.config_spec.cute_fragment_register_snapshots_root_ids
     )
-    topk_network_required = (
-        cg.device_function.config.get("cute_fragment_topk_network", False)
-        and root.graph_id in env.config_spec.cute_fragment_topk_network_root_ids
+    topk_network_required = cg.device_function.config.get(
+        "cute_fragment_topk_network", False
+    ) and root.graph_id in active_network_roots(
+        env.config_spec, cg.device_function.config
     )
     bounded_gather_required = (
         cg.device_function.config.get("cute_fragment_bounded_gather", False) is True
@@ -2041,12 +2262,18 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             physical_axes=physical_axes,
         )
     )
+    ir = cg.host_function.device_ir
+    parallel_merge_required = (
+        cg.device_function.config.get("cute_parallel_split_merge")
+        and root.graph_id == ir.root_ids[-1]
+    )
     fragment_schedule_required = (
         (
             cg.device_function.config.get("cute_fragment_private_scalar_loops", False)
             and root.graph_id
             in env.config_spec.cute_fragment_private_scalar_loop_root_ids
         )
+        or parallel_merge_required
         or capture_schedule_required
         or (
             cg.device_function.config.get("cute_fragment_scan", "serial")
@@ -2087,23 +2314,89 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                 "a planned root cannot share a computed fragment schedule"
             )
         return False
+    if state.lanes.gathered_phase_threads == GATHERED_SEED_THREADS:
+        if emit_split_weighted_merge(cg):
+            return True
+    if parallel_merge_required:
+        raise exc.InvalidConfig("did not emit the configured parallel split merge")
+    multiple_roots = len(ir.root_ids) != 1
+    row_carry_required = (
+        cg.device_function.config.get("cute_fragment_row_carry", False) is True
+        and root.graph_id in env.config_spec.cute_fragment_row_carry_root_ids
+    )
+    if row_carry_required:
+        if (
+            multiple_roots
+            and cg.device_function.config.get("cross_loop_pipeline") != "barrier"
+        ):
+            raise exc.InvalidConfig("shared row carry needs local phase barriers")
+        row_region = phase_region(ir.graphs, root.graph_id)
+        if not row_phase_supported(env, row_region):
+            raise exc.InvalidConfig("a row carry requires phase-local read-only inputs")
+        if not fragment_destinations_are_disjoint(env, row_region):
+            raise exc.InvalidConfig("a row carry requires disjoint output storage")
+    selection_required = False
+
+    def supports_coordinates(
+        region: list[GraphInfo],
+        *,
+        selection_owned: bool,
+        gathered_fold_owned: bool = False,
+    ) -> bool:
+        # An untiled iota may already have a native reduction owner. Compare
+        # the intrinsic and selection-owned cases with the exact same facts.
+        return computed_fragment_supported(
+            env,
+            region,
+            physical_axes=physical_axes,
+            owned_iota_axes=owned_iota_axes,
+            selection_owned=selection_owned,
+            gathered_fold_owned=gathered_fold_owned,
+            row_carry_owned=row_carry_required,
+            snapshot_owned=snapshots_required,
+            bounded_gather_owned=bounded_gather_required,
+        )
+
+    # A local explicit barrier and an inferred barrier pipeline share the
+    # same persistent phase loop. In either case retain the per-root alias,
+    # ordinary-fragment and lane-geometry checks below.
+    cfg = cg.device_function.config
+    shared_barrier = uses_shared_barrier(env.config_spec, cfg)
+    if (multiple_roots and shared_barrier) or cg.host_function.partial_program:
+        region = (
+            ir.graphs
+            if cg.host_function.partial_program
+            else shared_fragment_graphs(ir.graphs, root.graph_id)
+        )
+        needs_selection = selection_needs_shared_coordinates(region)
+        # Ordered flat lowering projects each root into a single-stage host.
+        # Give the serial and warp implementations the same coordinates, but
+        # leave independently owned fragments' existing in-place semantics
+        # alone: their original load/selection walk already materializes it.
+        if (
+            needs_selection
+            and cg.host_function.partial_program
+            and supports_coordinates(region, selection_owned=False)
+        ):
+            needs_selection = False
+        # A projected stage owns the complete launch, including helper
+        # graphs for its own tiled reduction. The persistent shared case
+        # still requires one ordinary root on the common CTA.
+        selection_required = needs_selection and (
+            cg.host_function.partial_program or len(region) == 1
+        )
+        if needs_selection and not selection_storage_is_disjoint(env, region):
+            raise exc.BackendUnsupported(
+                "cute",
+                "torch.topk output requires disjoint input and output storage in a shared phase",
+            )
     if free_required or full_reduction_required:
         # A new complete owner changes the placement of global stores relative
         # to vector reductions. Separate destinations need a disjointness
         # proof; declining into the unowned scalar iota path would lose the
         # complete reduction. Repeated stores through one tensor retain their
         # existing ordered semantics.
-        destinations = {
-            cg.device_function.tensor_arg(tensor).name
-            for tensor in fragment_store_destinations(cg.host_function.device_ir.graphs)
-        }
-        disjoint = cg.device_function.proven_disjoint_tensor_pairs()
-        if any(
-            frozenset((left, right)) not in disjoint
-            for left in destinations
-            for right in destinations
-            if left < right
-        ):
+        if not fragment_destinations_are_disjoint(env, ir.graphs):
             if local_required or fragment_schedule_required or full_reduction_required:
                 raise exc.InvalidConfig(
                     "fragment store destinations require disjoint storage"
@@ -2145,8 +2438,31 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                 "resident reduction schedules cannot share a computed fragment root"
             )
         return False
+    # A required ordinary fragment can share the launch with distinct root
+    # schedules. Its element walk consumes the physical CTA's dimensions;
+    # it cannot choose a block shape on behalf of its siblings.
+    shared_launch = (
+        multiple_roots
+        and (free_required or selection_required or row_carry_required)
+        and not full_reduction_required
+        and not local_required
+        and shared_barrier
+        and all(
+            fragment_option_fits_shared_block(
+                key, value, spec=env.config_spec, config=cg.device_function.config
+            )
+            for key, value in cg.device_function.config.items()
+        )
+    )
+    original_ir = cg.host_function.device_ir
+    wants_gathered_region = (
+        len(original_ir.root_ids) == 2
+        and root.graph_id == original_ir.root_ids[0]
+        and cg.device_function.config.get("cute_fragment_half_mma", False)
+        and gathered_launch_compatible(cg.device_function.config.config)
+    )
     if (
-        len(cg.host_function.device_ir.root_ids) != 1
+        (multiple_roots and not shared_launch and not wants_gathered_region)
         or cg.device_function.config.get("cute_collective_mma", False)
         or cg.device_function.config.get("cute_register_chain", False)
     ):
@@ -2175,6 +2491,8 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         )
         if captured_required
         or local_required
+        or selection_required
+        or row_carry_required
         or free_required
         or snapshots_required
         or bounded_gather_required
@@ -2194,6 +2512,8 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     )
 
     def decline() -> bool:
+        if row_carry_required:
+            raise exc.InvalidConfig("unsupported row carry phase")
         if full_reduction_required:
             raise exc.InvalidConfig(
                 "unmerged full reductions require a supported complete fragment root"
@@ -2235,13 +2555,19 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         for node in info.graph.nodes
     ):
         return decline()
-    if not computed_fragment_supported(
-        CompileEnvironment.current(),
-        graphs,
-        physical_axes=physical_axes,
-        owned_iota_axes=owned_iota_axes,
-        snapshot_owned=snapshots_required,
-        bounded_gather_owned=bounded_gather_required,
+
+    root_id = root.graph_id
+
+    def active_graphs(graphs: list[GraphInfo]) -> list[GraphInfo]:
+        if not shared_launch:
+            return graphs
+        return shared_fragment_graphs(graphs, root_id)
+
+    region = active_graphs(graphs)
+    if shared_launch and not ordinary_shared_fragment(region):
+        return decline()
+    if not wants_gathered_region and not supports_coordinates(
+        region, selection_owned=selection_required
     ):
         return decline()
     # This owner implements configured reduction tiling directly. Keep the
@@ -2251,19 +2577,29 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         not captured_required
         and not local_required
         and not free_required
+        and not selection_required
+        and not row_carry_required
         and not snapshots_required
         and not bounded_gather_required
     ):
         graphs = cg.host_function.device_ir.build_codegen_graphs(
             cg.device_function.config, roll_reductions=False
         )
-    if not computed_fragment_supported(
-        CompileEnvironment.current(),
-        graphs,
-        physical_axes=physical_axes,
-        owned_iota_axes=owned_iota_axes,
-        snapshot_owned=snapshots_required,
-        bounded_gather_owned=bounded_gather_required,
+        region = active_graphs(graphs)
+    # Projection can rebuild graphs without rolling reductions. Prove and
+    # lower the same graph objects and preserve the original ownership facts.
+    gathered_region = (
+        gathered_phase_region(original_ir, env, graphs)
+        if wants_gathered_region
+        else None
+    )
+    if wants_gathered_region and gathered_region is None:
+        return decline()
+    region_graphs = gathered_region if gathered_region is not None else region
+    if not supports_coordinates(
+        region_graphs,
+        selection_owned=selection_required,
+        gathered_fold_owned=gathered_region is not None,
     ):
         return decline()
     root = graphs[root.graph_id]
@@ -2272,8 +2608,16 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     compiler = (
         conditional_attention_compiler(cg, graphs)
         if not fragment_schedule_required
+        and not shared_launch
+        and not requires_assertion_owner()
         else None
     ) or FragmentCompiler(cg, graphs)
+    if shared_launch:
+        # Shared launches can packetize the proved row-carry registers, not
+        # the serial shared staging walks of arbitrary sibling phases.
+        compiler.vector_io = False
+        compiler.unrolled_loops = False
+        compiler.block_volume = compiler.df.new_var("fragment_block_volume")
     if compiler.df.config.get("cute_fragment_warp_producer_regions", False):
         from .warp_producer_regions import WarpProducerRecorder
         from .warp_producer_regions import producer_prefix
@@ -2289,7 +2633,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             "pure producer regions require a current same-owner publication"
         )
     compiler.local_allocations = prove_local_atomics(graphs)
-    for info in graphs:
+    for info in region_graphs:
         for node in info.graph.nodes:
             if node.target is _tracing_ops._if:
                 predicate = node.args[0]
@@ -2301,7 +2645,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                     and math.prod(compiler.shape(value.shape)) != 1
                 ):
                     return decline()
-    for info in graphs:
+    for info in region_graphs:
         for node in info.graph.nodes:
             lowering = node.meta.get("lowering")
             if not isinstance(lowering, (PointwiseLowering, ReductionLowering)):
@@ -2354,31 +2698,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                     if stride < span:
                         return decline()
                     span += (size - 1) * stride
-    grid = cg.current_grid_state
-    assert grid is not None
-    if local_required:
-        if any(
-            cg.device_function.resolved_block_size(bid) != 1
-            for bid in grid.block_id_to_info
-        ):
-            raise exc.InvalidConfig("CTA-local atomics require scalar grid owners")
-    compiler.begin()
-    for bid, info in grid.block_id_to_info.items():
-        compiler.offsets[bid] = grid.strategy.grid_origin_var(bid)
-        compiler.bounds[bid] = cast("str", info.end_var_name)
-    body: list[ast.AST] = []
-    with cg.set_statements(body):
-        compiler.emit(f"{compiler.thread} = cutlass.Int32(cute.arch.thread_idx()[0])")
-        compiler.stage_slabs()
-        compiler.graph(root.graph, {})
-        compiler.flush_pending_barrier()
-        # Root lifetime can be nested in an outer generated grid loop.
-        compiler.synchronize_local_atomics()
-    if compiler.warp_producer_recorder is not None:
-        compiler.warp_producer_recorder.lower(body)
-    capacity = target_facts.per_cta_smem_capacity_bytes(compiler.env.device)
     required_owner = (
-        local_required
+        compiler.checked_root
+        or local_required
         or free_required
         or fragment_schedule_required
         or full_reduction_required
@@ -2388,6 +2710,112 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             for node in info.graph.nodes
         )
     )
+    if cg.device_function.config.get("cute_tiles_per_block", 1) != 1:
+        # Packed grid ownership maps thread.y to a separate logical root tile;
+        # a fragment root uses the whole CTA for a single logical program.
+        if (
+            required_owner
+            or captured_required
+            or (
+                compiler.df.config.get("cute_fragment_half_mma", False)
+                and root.graph_id in env.config_spec.cute_fragment_half_mma_root_ids
+            )
+        ):
+            raise exc.InvalidConfig(
+                "packed grid tiles cannot share a complete fragment CTA"
+            )
+        # Some optional graphs still require whole-CTA fragments in practice.
+        # Let scalar lowering try first; if it refuses, report the config that
+        # made the actual owner incompatible instead of warning about the DSL.
+        if len(cg.host_function.device_ir.root_ids) == 1:
+            compiler.df.cute_state.root_plans.fragment_packed_decline = True
+        return False
+    grid = cg.current_grid_state
+    assert grid is not None
+    if local_required:
+        if any(
+            cg.device_function.resolved_block_size(bid) != 1
+            for bid in grid.block_id_to_info
+        ):
+            raise exc.InvalidConfig("CTA-local atomics require scalar grid owners")
+    compiler.begin()
+    count = 1
+    for bid, info in grid.block_id_to_info.items():
+        compiler.offsets[bid] = grid.strategy.grid_origin_var(bid)
+        if compiler.checked_root:
+            # A scalar root has width one even when its coordinate advances
+            # by a larger stride. A contiguous tiled root advances by its width.
+            width = compiler.df.resolved_block_size(bid)
+            domain = checked_range_domain(
+                compiler,
+                info.begin_expr,
+                info.grid_end_expr,
+                info.grid_step_expr if isinstance(width, int) and width == 1 else width,
+                root=True,
+            )
+            count *= max(1, len(domain))
+            compiler.checked_domains[compiler.offsets[bid]] = domain
+        compiler.bounds[bid] = cast("str", info.end_var_name)
+        compiler.record_tile_interval(bid, info.begin_expr, info.end_expr)
+    if compiler.checked_root:
+        check_grid_count(compiler, count)
+    body: list[ast.AST] = []
+    with cg.set_statements(body):
+        if compiler.block_volume is not None:
+            compiler.emit(
+                f"{compiler.block_volume} = cute.arch.block_dim()[0] * cute.arch.block_dim()[1] * cute.arch.block_dim()[2]"
+            )
+            compiler.emit(
+                f"{compiler.thread} = cute.arch.thread_idx()[0] + cute.arch.block_dim()[0] * (cute.arch.thread_idx()[1] + cute.arch.block_dim()[1] * cute.arch.thread_idx()[2])"
+            )
+        elif gathered_region is not None:
+            compiler.emit(f"{compiler.thread} = {LINEAR_THREAD}")
+        else:
+            compiler.emit(
+                f"{compiler.thread} = cutlass.Int32(cute.arch.thread_idx()[0])"
+            )
+        compiler.stage_slabs()
+        compiler.graph(root.graph, {})
+        compiler.flush_pending_barrier()
+        # Root lifetime can be nested in an outer generated grid loop.
+        compiler.synchronize_local_atomics()
+        if shared_launch and not (
+            body
+            and isinstance(body[-1], ast.Expr)
+            and isinstance(body[-1].value, ast.Call)
+            and ast.unparse(body[-1].value.func) == "cute.arch.sync_threads"
+        ):
+            # The same CTA may immediately reuse the staging buffers for a
+            # different logical tile. All consumers must finish the old tile.
+            compiler.emit("cute.arch.sync_threads()")
+        if compiler.used_gathered_bf16_fold and str(
+            compiler.df.config.pid_type
+        ).startswith("persistent"):
+            # A warp can revisit the shared allocator for the next virtual PID
+            # before its peers have read this one's branch condition or state.
+            compiler.synchronize()
+    if compiler.warp_producer_recorder is not None:
+        compiler.warp_producer_recorder.lower(body)
+    if (
+        gathered_region is not None
+        and compiler.df.config.get("cute_gathered_page_pipeline")
+        and not compiler.used_async_gathered_page
+    ):
+        # A different gathered-dot fold is not evidence that the configured
+        # complete page pipeline ran. Do not time scalar or direct folds
+        # under an explicit async configuration.
+        raise exc.InvalidConfig(
+            "the certified producer did not emit the configured asynchronous gathered page"
+        )
+    if (
+        gathered_region is not None
+        and compiler.df.config.get("cute_gathered_page_direct_store")
+        and not compiler.used_gathered_direct_store
+    ):
+        raise exc.InvalidConfig(
+            "the gathered producer did not finalize its certified single-page partial"
+        )
+    capacity = target_facts.per_cta_smem_capacity_bytes(compiler.env.device)
     if (
         required_owner
         and cg.statements_stack[-1] is compiler.df.body
@@ -2434,8 +2862,10 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             "shared producer caches require a known shared memory capacity"
         )
     if capacity and compiler.smem_bytes > capacity:
-        if required_owner:
-            # These roots have no other owner: the config is invalid.
+        if required_owner or compiler.used_async_gathered_page:
+            # A required owner has no fallback; an explicitly selected async
+            # program must also fit its actual allocation rather than silently
+            # timing a scalar fallback under the pipeline's config.
             raise exc.InvalidConfig(
                 f"computed fragments need {compiler.smem_bytes} shared bytes, exceeding {capacity}"
             )
@@ -2476,7 +2906,23 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                 compiler.threads,
             )
         )
-    cg.device_function.cute_state.lanes.owned_root_block_dims = (compiler.threads, 1, 1)
+    # A declined owner must not add unused step arguments or reject their
+    # values in the ordinary kernel's host wrapper.
+    cg.host_statements.extend(compiler.host_step_statements)
+    compiler.df.arguments.extend(compiler.host_step_arguments)
+    if not shared_launch and gathered_region is None:
+        cg.device_function.cute_state.lanes.owned_root_block_dims = (
+            compiler.threads,
+            1,
+            1,
+        )
+    elif gathered_region is not None:
+        cg.device_function.cute_state.lanes.gathered_phase_threads = compiler.threads
+        cg.device_function.cute_state.lanes.gathered_phase_smem_bytes = (
+            compiler.smem_bytes
+        )
+    if compiler.needs_gathered_softmax_runtime:
+        emit_gathered_softmax_preamble(cg)
     compiler.emit_mma_preamble()
     allocations = compiler.allocations()
     if compiler.shared_arena_plan is not None:
@@ -2491,6 +2937,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                 ),
             )
         )
+    if shared_launch:
+        cg.device_function.preamble.extend(allocations)
+        allocations = []
     for statement in (*allocations, *body):
         cg.add_statement(statement)
     return True

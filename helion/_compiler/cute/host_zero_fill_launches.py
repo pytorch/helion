@@ -45,11 +45,11 @@ import torch
 
 from ..ast_extension import ExtendedAST
 from ..ast_extension import statement_from_string
+from ..zero_fill_kernels import zero_fill_kernel_name
 from .compile_options import compile_options_keyword
 from .host_zero_fills import _EMPTY_FACTORY
 from .host_zero_fills import _factory_call_source
 from .host_zero_fills import _zero_factory
-from .pdl_release import ZERO_FILL_KERNEL_PREFIX
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
@@ -90,13 +90,23 @@ def zero_fill_launches_apply(
     """Whether this kernel's host zero fills launch as dependent kernels:
     the kernel itself launches as a programmatic dependent (``cute_pdl``,
     through the generic path, a wrapper plan's ``use_pdl`` or the tcgen05
-    entry wait) on a target with ``griddepcontrol``."""
+    entry wait) on a target with ``griddepcontrol``.  Not when a whole-root
+    plan's host entry replaces the kernel's launch (``whole_root_host_call``):
+    the rewrite overlaps the fill with this kernel's launch and orders it by
+    this kernel's entry wait, and the entry launches its own kernels instead.
+    (The native proofs of those plans require a fully covered output, whose
+    zero fill ``lower_host_zero_fills`` has already dropped as dead, so in
+    practice such a kernel keeps no fill to rewrite.)"""
     if env.backend_name != "cute" or config.config.get("cute_pdl") is not True:
         return False
     capability = env.config_spec.target_device_capability
     if capability is None or capability < (9, 0):
         return False
     from .passes.pdl import pdl_applies
+    from .passes.pdl import whole_root_host_call
+
+    if whole_root_host_call(device_function):
+        return False
 
     state = device_function.cute_state
     return (
@@ -250,8 +260,9 @@ def lower_host_zero_fill_launches(
     ``lower_host_zero_fills`` does.  Returns the new host statements and the
     module-level statements (the fill kernel definitions and their launch
     attributes) to place ahead of the host function.  ``kernel_name`` is the
-    device function's name; the fill kernels are named after it so a module
-    never holds two alike.
+    device function's name; the fill kernels are named after it
+    (``zero_fill_kernel_name``, the names everything else finds them by) so
+    a module never holds two alike.
     """
     admitted: dict[SourceLocation, tuple[str, str, str, torch.dtype, int | None]] = {}
     for statement in host.body:
@@ -286,7 +297,7 @@ def lower_host_zero_fill_launches(
         assert isinstance(statement, ast.Assign)
         call = statement.value
         assert isinstance(call, ast.Call)
-        fill_name = f"{ZERO_FILL_KERNEL_PREFIX}{index}_{kernel_name.lstrip('_')}"
+        fill_name = zero_fill_kernel_name(index, kernel_name)
         index += 1
         definitions, launch = zero_fill_kernel_launch(
             fill_name,

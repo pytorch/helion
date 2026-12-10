@@ -18,6 +18,7 @@ import torch
 from torch.fx.node import Node
 
 from ..language.inline_asm_ops import inline_asm_elementwise
+from ..language.matmul_ops import _dot_result_shape
 from ..language.matmul_ops import dot as hl_dot
 from ..language.reduce_ops import _reduce
 from ..language.scan_ops import _associative_scan
@@ -217,6 +218,23 @@ def rebound_consumer_dims(
         return [*source_val.shape], False
     if not isinstance(value, torch.Tensor):
         return None
-    if target is torch.ops.aten.where.self or target in _MATMUL_WITH_ACCUMULATOR:
+    if target in _MATMUL_WITH_ACCUMULATOR:
+        return matmul_product_sizes(node), False
+    if target is torch.ops.aten.where.self:
         return [*value.shape], False
     return [*value.shape], True
+
+
+def matmul_product_sizes(node: Node) -> list[int | torch.SymInt]:
+    """The dims of the product a matmul adds its accumulator to, read from its
+    operands (``_dot_result_shape``: the broadcast batch, the lhs rows, the rhs
+    columns): ``hl.dot``'s result takes the accumulator's sizes, so comparing
+    the accumulator with the result would compare it with itself."""
+    if node.target is hl_dot:
+        lhs, rhs = node.args[0], node.args[1]
+    else:
+        lhs, rhs = node.args[1], node.args[2]
+    assert isinstance(lhs, Node) and isinstance(rhs, Node)
+    lhs_val, rhs_val = lhs.meta["val"], rhs.meta["val"]
+    assert isinstance(lhs_val, torch.Tensor) and isinstance(rhs_val, torch.Tensor)
+    return _dot_result_shape(lhs_val, rhs_val)

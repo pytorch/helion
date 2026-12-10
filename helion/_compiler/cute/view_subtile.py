@@ -17,6 +17,7 @@ no-op unless one tiled dimension is split exactly.
 from __future__ import annotations
 
 from itertools import starmap
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -29,6 +30,7 @@ from torch.utils._sympy.functions import FloorDiv
 from ... import exc
 from ...language import memory_ops
 from ...language._tracing_ops import _mask_to
+from ...language.matmul_ops import dot_scaled
 from ...language.view_ops import join as hl_join
 from ...language.view_ops import split as hl_split
 from ...language.view_ops import subscript as hl_subscript
@@ -67,8 +69,11 @@ _PASS_THROUGH_TARGETS = (
 )
 
 
-def annotate_view_subtiles(graphs: list[GraphInfo], config: Config) -> None:
-    """Annotate split views and matching joins with local coordinates."""
+def annotate_view_subtiles(
+    graphs: list[GraphInfo], config: Config, *, generic: bool = False
+) -> dict[torch.fx.Node, int]:
+    """Annotate split-view coordinates and identify the owning output lanes."""
+    owners: dict[torch.fx.Node, int] = {}
     env = CompileEnvironment.current()
     for graph_info in graphs:
         for node in graph_info.graph.nodes:
@@ -78,7 +83,9 @@ def annotate_view_subtiles(graphs: list[GraphInfo], config: Config) -> None:
             if is_noop_view(node):
                 meta = _source_coord_meta(node)
             elif node.target in _VIEW_TARGETS and _feeds_split(node):
-                meta = _split_subtile_coord_meta(node, env, config)
+                meta = _split_subtile_coord_meta(
+                    node, env, config, graphs, generic, owners
+                )
             elif node.target is torch.ops.aten.stack.default:
                 meta = _stack_coord_meta(node)
             elif node.target in _PASS_THROUGH_TARGETS:
@@ -93,6 +100,7 @@ def annotate_view_subtiles(graphs: list[GraphInfo], config: Config) -> None:
                 meta = _pointwise_coord_meta(node)
             if meta is not None:
                 node.meta[CUTE_DIM_LOCAL_COORD_META] = meta
+    return owners
 
 
 def _feeds_split(node: torch.fx.Node) -> bool:
@@ -243,6 +251,38 @@ def _subscript_coord_meta(node: torch.fx.Node) -> list[object | None] | None:
     return [*result, *source]
 
 
+def split_result_layout(meta: list[object | None]) -> list[object | None]:
+    """Assign the twofold split's results adjacent lanes of their source axis.
+
+    A multi-factor view can permute a middle digit of the original index to
+    the trailing pair axis. Shared-memory exchange reindexes the read so the
+    remaining digits describe the contiguous logical half-block index.
+    """
+    pair = meta[-1]
+    if not isinstance(pair, dict) or pair.get("modulus") != 2:
+        return meta
+    parts = pair.get("split_factors")
+    if not isinstance(parts, int):
+        return meta
+    positions = [
+        i
+        for i, info in enumerate(meta)
+        if isinstance(info, dict)
+        and info.get("block_id") == pair.get("block_id")
+        and info.get("split_factors") == parts
+    ]
+    if len(positions) != parts:
+        return meta
+    result = [*meta]
+    divisor = 1
+    for position in reversed(positions):
+        info = meta[position]
+        assert isinstance(info, dict) and isinstance(info["modulus"], int)
+        result[position] = {**info, "divisor": divisor}
+        divisor *= info["modulus"]
+    return result
+
+
 def _split_output_coord_meta(node: torch.fx.Node) -> list[object | None] | None:
     """``hl.split`` outputs keep the input's coordinates minus the pair dim."""
     split_node = node.args[0] if node.args else None
@@ -251,7 +291,7 @@ def _split_output_coord_meta(node: torch.fx.Node) -> list[object | None] | None:
     meta = _source_coord_meta(split_node)
     if meta is None or not meta:
         return None
-    return meta[:-1]
+    return split_result_layout(meta)[:-1]
 
 
 def _pointwise_coord_meta(node: torch.fx.Node) -> list[object | None] | None:
@@ -312,13 +352,158 @@ def _dim_block_id(env: CompileEnvironment, size: int | torch.SymInt) -> int | No
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _compressed_split_store(
+    graphs: list[GraphInfo], split: torch.fx.Node, size: object
+) -> torch.fx.Node | None:
+    """A single ordinary output store of the compressed axis, with no other effect."""
+    from ..device_function import DeviceFunction
+    from ..device_ir import RootGraphInfo
+    from ..inductor_lowering import PointwiseLowering
+    from ..literal_dims import MATMUL_TARGETS
+    from .analysis.specialized_mma import _kernel_specialized_mma_impl
+    from .cute_mma import _host_tensor_loads_and_stores
+    from .cute_mma import _index_reach_limit
+    from .cute_mma import _trace_constant
+    from .cute_mma import write_beside_collective_matmul
+    from .radix_store import _injective
+    from .view_ops import _host_tensor_node
+
+    if not isinstance(size, torch.SymInt):
+        return None
+    df = DeviceFunction.current()
+    roots = [graph.graph for graph in graphs if isinstance(graph, RootGraphInfo)]
+    if (
+        roots != [split.graph]
+        or _kernel_specialized_mma_impl(df, config=df.config) is not None
+    ):
+        # The fragment and worklist epilogues own their existing stores.
+        # This exchange describes an ordinary, single-root scalar kernel.
+        return None
+    pending = [*split.users]
+    seen: set[torch.fx.Node] = set()
+    stores = []
+    while pending:
+        use = pending.pop()
+        if use in seen:
+            continue
+        seen.add(use)
+        if use.target is memory_ops.store:
+            if len(use.args) < 3 or not isinstance(use.args[2], torch.fx.Node):
+                return None
+            stores.append(use)
+        elif (
+            use.target in _VIEW_TARGETS
+            or use.target in _PASS_THROUGH_TARGETS
+            or (
+                use.target is operator.getitem
+                or isinstance(use.meta.get("lowering"), PointwiseLowering)
+            )
+        ):
+            pending.extend(use.users)
+        else:
+            return None
+    if len(stores) != 1 or write_beside_collective_matmul(graphs, stores) is not None:
+        return None
+    env = CompileEnvironment.current()
+    limit = _index_reach_limit(env)
+    for graph in graphs:
+        for access in graph.graph.nodes:
+            if access.target is dot_scaled:
+                # Its scale reads are implicit and have their own addressing.
+                return None
+            if access.target not in (memory_ops.load, memory_ops.store):
+                continue
+            if access.target is memory_ops.store and access is not stores[0]:
+                return None
+            indices = access.args[1]
+            if not isinstance(indices, (list, tuple)) or any(
+                isinstance(index, slice) and index != slice(None) for index in indices
+            ):
+                return None
+            base = _host_tensor_node(access.args[0])
+            tensor = base.meta.get("val") if base is not None else None
+            if not isinstance(tensor, torch.Tensor):
+                # A device-supplied pointer is not a tensor the entry can
+                # compare with the destination.
+                return None
+            if any(_trace_constant(env, stride) is None for stride in tensor.stride()):
+                return None
+            if limit is not None and any(
+                (extent := _trace_constant(env, dim)) is None or extent > limit
+                for dim in tensor.shape
+            ):
+                # Stride products use 64 bits. The source's logical indices
+                # still use the configured index type.
+                return None
+    contractions = MATMUL_TARGETS | {torch.ops.aten.bmm.dtype}
+    if (
+        sum(n.target in contractions for graph in graphs for n in graph.graph.nodes)
+        != 1
+    ):
+        # The single-store exchange has no proof for a second contraction
+        # sharing its tile layout or writing the same staged values.
+        return None
+    store = stores[0]
+    output_node, _, value_node = store.args[:3]
+    if not isinstance(output_node, torch.fx.Node) or not isinstance(
+        value_node, torch.fx.Node
+    ):
+        return None
+    output = output_node.meta.get("val")
+    if not isinstance(output, torch.Tensor):
+        return None
+    reads, writes = _host_tensor_loads_and_stores(df.codegen)
+    output_origins = set(env.tensor_storage_alternatives(output))
+
+    def self_read(tensor: torch.Tensor) -> bool:
+        if df.tensor_arg(tensor).name == df.tensor_arg(output).name:
+            return True
+        # Two caller arguments can be disjoint on a later call. A view
+        # made by the kernel retains its owner's storage on that call.
+        if (
+            env.tensor_input_source(tensor) is not None
+            and env.tensor_input_source(output) is not None
+        ):
+            return False
+        return not output_origins.isdisjoint(env.tensor_storage_alternatives(tensor))
+
+    if (
+        len(writes) != 1
+        or writes[0][0] is not store
+        or any(self_read(tensor) for _, tensor in reads)
+    ):
+        # A destination also used as input needs a per-element independence
+        # proof. Reject it here instead of constructing an impossible guard.
+        return None
+    modes = []
+    for output_size, stride in zip(output.shape, output.stride(), strict=True):
+        extent = _trace_constant(env, output_size)
+        step = _trace_constant(env, stride)
+        if extent is None or step is None or (extent > 1 and step <= 0):
+            return None
+        modes.append((extent, step))
+    if not _injective(modes):
+        return None
+    value = value_node.meta["val"]
+    if not isinstance(value, torch.Tensor) or not any(
+        isinstance(dim, torch.SymInt) and dim.node.expr == FloorDiv(size.node.expr, 2)
+        for dim in value.shape
+    ):
+        return None
+    return store
+
+
 def _split_subtile_coord_meta(
     node: torch.fx.Node,
     env: CompileEnvironment,
     config: Config,
+    graphs: list[GraphInfo],
+    generic: bool,
+    owners: dict[torch.fx.Node, int],
 ) -> list[object | None] | None:
-    """Return coordinate metadata when one tiled dimension becomes two."""
+    """Express the factors of a split tiled dimension in its original coordinate."""
     from .cute_reshape import _get_tile_shape
+    from .cute_reshape import thread_moving_split
 
     output_val = node.meta.get("val")
     source = node.args[0] if node.args else None
@@ -329,7 +514,8 @@ def _split_subtile_coord_meta(
         input_val, torch.Tensor
     ):
         return None
-    if output_val.ndim != input_val.ndim + 1:
+    factors = output_val.ndim - input_val.ndim + 1
+    if factors < 2 or (factors > 2 and (not generic or not env.settings.static_shapes)):
         return None
 
     input_shape = _get_tile_shape(input_val, env, config)
@@ -343,15 +529,11 @@ def _split_subtile_coord_meta(
     for dim, input_extent in enumerate(input_shape):
         if (
             input_shape[:dim] != output_shape[:dim]
-            or input_shape[dim + 1 :] != output_shape[dim + 2 :]
+            or input_shape[dim + 1 :] != output_shape[dim + factors :]
         ):
             continue
-        outer_extent, inner_extent = output_shape[dim : dim + 2]
-        if (
-            outer_extent < 1
-            or inner_extent < 2
-            or outer_extent * inner_extent != input_extent
-        ):
+        extents = output_shape[dim : dim + factors]
+        if min(extents) < 1 or extents[-1] < 2 or math.prod(extents) != input_extent:
             continue
 
         old_coord = input_meta[dim]
@@ -369,20 +551,24 @@ def _split_subtile_coord_meta(
         if not isinstance(block_size, int) or block_size % input_extent:
             continue
 
-        return [
-            *input_meta[:dim],
-            {
-                "block_id": block_id,
-                "divisor": divisor * inner_extent,
-                "modulus": outer_extent,
-            },
-            {
-                "block_id": block_id,
-                "divisor": divisor,
-                "modulus": inner_extent,
-            },
-            *input_meta[dim + 1 :],
-        ]
+        if factors > 2:
+            if old_coord is not None or input_extent != block_size:
+                continue
+            split = thread_moving_split(node)
+            if split is None:
+                continue
+            owner = _compressed_split_store(graphs, split, input_val.shape[dim])
+            if owner is None or (owner in owners and owners[owner] != block_id):
+                continue
+            owners[owner] = block_id
+        factor_coords = []
+        for extent in reversed(extents):
+            digit = {"block_id": block_id, "divisor": divisor, "modulus": extent}
+            if factors > 2:
+                digit["split_factors"] = factors
+            factor_coords.append(digit)
+            divisor *= extent
+        return [*input_meta[:dim], *reversed(factor_coords), *input_meta[dim + 1 :]]
     return None
 
 
@@ -442,7 +628,7 @@ def _split_source_coord_meta(node: torch.fx.Node) -> list[object | None] | None:
                 and split_input_meta
                 and isinstance(split_input_meta[-1], dict)
             ):
-                return [*split_input_meta]
+                return split_result_layout([*split_input_meta])
         return None
 
     value = node.meta.get("val")
@@ -738,38 +924,29 @@ def _subscript_slots(
         if isinstance(entry, torch.fx.Node)
         and isinstance(entry.meta.get("val"), torch.Tensor)
     ]
-    broadcast = env.should_broadcast_tensor_indexers(
-        [fake(entry) for entry in subscript]
-    )
-    shape = (
-        torch.broadcast_shapes(*(indexer.meta["val"].shape for indexer in indexers))
-        if broadcast
-        else ()
-    )
+    group = env.tensor_indexer_broadcast_group([fake(entry) for entry in subscript])
     slots: list[_Slot] = []
-    for entry in subscript:
+    for position, entry in enumerate(subscript):
         value = fake(entry)
         if entry is None:
             slots.append(_Slot("unit"))
         elif isinstance(value, torch.Tensor):
             assert isinstance(entry, torch.fx.Node)
-            if not broadcast:
+            if group is None:
+                for dim in env.tensor_indexer_dim_sources(value):
+                    if dim is None:
+                        if any(env.size_hint(size) != 1 for size in value.shape):
+                            # Several input dims collapsed into one block: it
+                            # has no single lane coordinate to compare.
+                            return None
+                        slots.append(_Slot("index"))
+                    else:
+                        slots.append(_Slot("index", ((entry, dim),)))
+            elif position == group[0]:
                 slots.extend(
-                    _Slot("index", ((entry, dim),)) for dim in range(value.ndim)
+                    _Slot("index", tuple((indexers[i], dim) for i, dim in sources))
+                    for sources in env.tensor_indexer_broadcast_sources(group[1])
                 )
-            elif entry is indexers[0]:
-                for position in range(len(shape)):
-                    slots.append(
-                        _Slot(
-                            "index",
-                            tuple(
-                                (indexer, position - offset)
-                                for indexer in indexers
-                                if position
-                                >= (offset := len(shape) - indexer.meta["val"].ndim)
-                            ),
-                        )
-                    )
         elif isinstance(value, torch.SymInt):
             offset_info = (
                 entry.meta.get("tile_with_offset")

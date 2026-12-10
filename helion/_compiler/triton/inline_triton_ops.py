@@ -27,17 +27,19 @@ from ...language import _decorators
 from ...language.inline_triton_ops import _validate_args
 from ...language.inline_triton_ops import inline_triton
 from ...language.inline_triton_ops import triton_kernel
+from .. import loop_dependency_checker
 from ..ast_extension import convert
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
-from ..loop_dependency_checker import emit_intra_loop_raw_barrier
 from ..output_header import SOURCE_MODULE
 
 if TYPE_CHECKING:
     from types import FunctionType
 
+    from ..device_function import DeviceFunction
     from ..inductor_lowering import CodegenState
 
 
@@ -134,17 +136,17 @@ def _format_triton_source(
     raise exc.InvalidAPIUsage("inline_triton args must be a tuple/list or a mapping")
 
 
+def _parse_inline_module(source: str, kind: str) -> ast.Module:
+    try:
+        return ast.parse(source)
+    except SyntaxError as error:
+        raise exc.InvalidAPIUsage(f"Failed to parse {kind}: {error}") from error
+
+
 def _parse_triton_source(
-    source: str,
+    module: ast.Module,
     require_expression: bool,
 ) -> tuple[list[ast.stmt], ast.AST | None]:
-    try:
-        module = ast.parse(source)
-    except SyntaxError as exc_value:
-        raise exc.InvalidAPIUsage(
-            f"Failed to parse triton_source: {exc_value}"
-        ) from exc_value
-
     if not module.body:
         raise exc.InvalidAPIUsage("triton_source must contain code")
 
@@ -224,17 +226,15 @@ def _ensure_triton_jit_decorator(func_def: ast.FunctionDef) -> ast.FunctionDef:
     )
     if has_jit:
         return func_def
-    func_def.decorator_list.insert(0, cast("ast.expr", expr_from_string("triton.jit")))
+    decorator = CompileEnvironment.current().backend.helper_decorator
+    func_def.decorator_list.insert(0, cast("ast.expr", expr_from_string(decorator)))
     return func_def
 
 
-def _get_or_add_triton_function_preamble(
-    state: CodegenState, triton_source_or_fn: object
-) -> str:
-    """
-    Parse a @triton.jit function definition from source and add it once to the
-    device function preamble. Returns the (possibly renamed) function name to call.
-    """
+def _triton_kernel_source(
+    triton_source_or_fn: object, *, register_origin: bool = True
+) -> tuple[str, str | None]:
+    """Resolve the inline source exactly as the ordinary emitter does."""
     from triton import JITFunction
 
     if isinstance(triton_source_or_fn, str):
@@ -247,10 +247,14 @@ def _get_or_add_triton_function_preamble(
             and "def " not in candidate
         ):
             hf = HostFunction.current()
-            # Ensure SOURCE_MODULE is registered
-            hf.global_scope_origin("")
-            module_obj = hf.global_imports[SOURCE_MODULE].value
-            module_scope = cast("dict[str, object]", module_obj.__dict__)
+            if register_origin:
+                hf.global_scope_origin("")
+                module_obj = hf.global_imports[SOURCE_MODULE].value
+                module_scope = cast("dict[str, object]", module_obj.__dict__)
+            else:
+                # global_scope_origin registers this same dictionary when
+                # the emitter actually visits the inline call.
+                module_scope = cast("FunctionType", hf.fn).__globals__
             fn_obj = module_scope[candidate]
             func_obj = fn_obj if inspect.isfunction(fn_obj) else fn_obj.fn  # type: ignore[attr-defined]
             func_obj_typed: FunctionType = cast("FunctionType", func_obj)
@@ -272,16 +276,77 @@ def _get_or_add_triton_function_preamble(
         assert isinstance(func_obj, JITFunction)
         src = user_defined_triton_kernel_transitive_closure_source_code(func_obj)
         base_name_hint = func_obj_typed.__name__
+    return src, base_name_hint
+
+
+def _inline_source_names(module: ast.Module) -> set[str]:
+    """Return the names Python resolves, including f-strings and normalized identifiers."""
+    names: set[str] = set()
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.arg, ast.keyword)) and (argument := node.arg):
+            names.add(argument)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.partition(".")[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif (
+            isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
+            and node.name
+        ):
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+    return names
+
+
+def inline_module_names(function: DeviceFunction) -> frozenset[str]:
+    """All user names a scan helper must avoid, including later inline calls."""
+    owner = function.codegen.device_function
+    cached = owner._inline_module_names
+    if cached is not None:
+        return cached
+    names: set[str] = set()
+    seen: set[str] = set()
+    for info in owner.codegen.codegen_graphs:
+        if info.graph.find_nodes(op="call_function", target=inline_triton):
+            # Mark our own AST references until the raw format fields have
+            # their real device expressions. This also keeps the attribute
+            # probe a private named helper if a raw local will shadow hasattr.
+            owner._has_raw_inline = True
+            names.add("hasattr")
+        for node in info.graph.find_nodes(op="call_function", target=triton_kernel):
+            argument = node.args[0] if node.args else node.kwargs["triton_source_or_fn"]
+            if isinstance(argument, torch.fx.Node):
+                argument = argument.meta["val"]
+            source, _ = _triton_kernel_source(argument, register_origin=False)
+            if source not in seen:
+                seen.add(source)
+                names.update(
+                    _inline_source_names(
+                        _parse_inline_module(source, "triton_kernel source")
+                    )
+                )
+    result = frozenset(names)
+    owner._inline_module_names = result
+    return result
+
+
+def _get_or_add_triton_function_preamble(
+    state: CodegenState, triton_source_or_fn: object
+) -> str:
+    """
+    Parse a @triton.jit function definition from source and add it once to the
+    device function preamble. Returns the (possibly renamed) function name to call.
+    """
+    src, base_name_hint = _triton_kernel_source(triton_source_or_fn)
     if not src:
         raise exc.InvalidAPIUsage("triton_kernel source must contain a function")
 
-    try:
-        module = ast.parse(src)
-    except SyntaxError as exc_value:
-        raise exc.InvalidAPIUsage(
-            f"Failed to parse triton_kernel source: {exc_value}"
-        ) from exc_value
-
+    module = _parse_inline_module(src, "triton_kernel source")
     func_defs = [node for node in module.body if isinstance(node, ast.FunctionDef)]
     if not func_defs:
         raise exc.InvalidAPIUsage(
@@ -400,7 +465,7 @@ def _emit_output_assertions(
 
 @_decorators.codegen(inline_triton, "triton")
 def _(state: CodegenState) -> ast.AST | list[ast.AST]:
-    emit_intra_loop_raw_barrier(state)
+    loop_dependency_checker.emit_intra_loop_raw_barrier(state)
     triton_source = state.proxy_arg(0)
     args_obj = state.proxy_arg(1)
     output_like = state.proxy_arg(2)
@@ -417,8 +482,12 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
         state.ast_args[1],
     )
 
+    module = _parse_inline_module(formatted, "triton_source")
+    state.device_function.codegen.device_function._raw_inline_names.update(
+        _inline_source_names(module)
+    )
     statements, result_expr = _parse_triton_source(
-        formatted, require_expression=output_like is not None
+        module, require_expression=output_like is not None
     )
     for stmt in statements:
         state.add_statement(stmt)
@@ -449,7 +518,7 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
 
 @_decorators.codegen(triton_kernel, "triton")
 def _(state: CodegenState) -> ast.AST | list[ast.AST]:
-    emit_intra_loop_raw_barrier(state)
+    loop_dependency_checker.emit_intra_loop_raw_barrier(state)
     triton_source_or_fn = state.proxy_arg(0)
     args_obj = state.proxy_arg(1)
     output_like = state.proxy_arg(2)

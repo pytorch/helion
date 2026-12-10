@@ -26,7 +26,9 @@ plan rejects every layout where those differ:
 
 The iota length must be exactly a free block's symbol: a tile-bound, derived
 or literal length is rejected by the lowering, except a tile widened by a
-constant, which :mod:`factored_dims` holds as per-thread parts.
+constant, which :mod:`factored_dims` holds as per-thread parts, and the
+whole extent of a reduction dim (a ``:`` slice's) whose loop holds the iota,
+which is that dim's index (:func:`_reduction_dim_index`).
 """
 
 from __future__ import annotations
@@ -673,22 +675,27 @@ def _assign_axes(
 
 
 def check_free_lanes(
-    plan: FreeArangePlan, mpp_plan: MppPlan, graphs: list[GraphInfo]
+    plan: FreeArangePlan,
+    mpp_plan: MppPlan,
+    graphs: list[GraphInfo],
+    fragment_tiles: bool,
 ) -> None:
     """A free block walked in lanes needs every value that holds it to be
     MPP's: a device view, a cooperative value, or an element-loop store, the
     only code that binds the block's lane (``mpp_matmul._block_layout``).
-    Scalar code evaluating such a value has no lane loop to run in."""
+    Scalar code evaluating such a value has no lane loop to run in.
+    ``fragment_tiles``: the config's tiles take one SIMD group whatever its
+    ``num_warps`` (``search_surface.fragment_tiles``)."""
     laned = [block_id for block_id, (_, _, lanes) in plan.items() if lanes > 1]
     if not laned:
         return
     from .mpp_matmul import _mpp_coop
-    from .mpp_matmul import _operands
+    from .mpp_matmul import matmul_operands
 
     owned: set[Node] = set()
     staged: set[int] = set()
-    for group in mpp_plan.by_matmul.values():
-        _acc, lhs, rhs = _operands(group.matmul)
+    for group in mpp_plan.groups():
+        _acc, lhs, rhs = matmul_operands(group.matmul)
         for node, operand, blocks in (
             (lhs, group.lhs, (group.m_block, group.k_block)),
             (rhs, group.rhs, (group.k_block, group.n_block)),
@@ -708,8 +715,13 @@ def check_free_lanes(
             owned.update((a, b))
         for level in group.levels:
             owned.update((level.arg, level.placeholder, level.exit, level.phi))
-        # A ``_mpp_coop`` seed is staged from the Scalar layout, by thread.
-        if group.seed is not None and group.seed.target is _mpp_coop:
+        # A ``_mpp_coop`` seed is staged from the Scalar layout, by thread,
+        # unless it carries another group's result in registers.
+        if (
+            group.seed is not None
+            and group.seed.target is _mpp_coop
+            and group.seed not in mpp_plan.carried
+        ):
             owned.discard(group.seed)
     for block_id in laned:
         why = (
@@ -719,11 +731,13 @@ def check_free_lanes(
         )
         if why is not None:
             threads, lanes = plan[block_id][1:]
+            # More num_warps gives a fragment config's tiles no threads: its
+            # SIMD groups split the K loops (``fragment_mma``).
+            more = "" if fragment_tiles else ", or more num_warps"
             raise _unsupported(
                 f"block {block_id} on {threads} threads x {lanes} lanes, but "
                 f"{why} reads it in Scalar code, which has no lane loop over a "
-                "free block; give it num_threads equal to its size, or more "
-                "num_warps"
+                f"free block; give it num_threads equal to its size{more}"
             )
 
 
@@ -734,12 +748,12 @@ def _scalar_reader(
     code evaluates (named), or None.  Iotas, loads and pure element-wise
     nodes count only through their users: one used only by MPP-owned nodes,
     shape reads or loop plumbing is never evaluated."""
+    from .mpp_matmul import Graphs
     from .mpp_matmul import _carry
-    from .mpp_matmul import _Graphs
     from .mpp_matmul import _pointwise
 
     env = CompileEnvironment.current()
-    g = _Graphs(graphs)
+    g = Graphs(graphs)
 
     def holds(node: Node) -> bool:
         val = node.meta.get("val")
@@ -792,24 +806,30 @@ def _codegen_iota(
     length = node.meta["val"].shape[0]
     block_id = env.get_block_id(length)
     planned = None if block_id is None else backend.free_arange_plan.get(block_id)
+    dtype = node.kwargs.get("dtype")
+    dtype_str = backend.dtype_str(
+        dtype if isinstance(dtype, torch.dtype) else env.index_dtype
+    )
     if planned is None:
         if (factored := factored_iota(ctx, node)) is not None:
             return factored
+        if (index := _reduction_dim_index(ctx, length)) is not None:
+            return _offset_iota(
+                ctx, backend.cast_expr(index, dtype_str), dtype_str, start, step
+            )
         raise exc.BackendUnsupported(
             "metal",
             f"hl.arange() of length {length}: Metal lowers only a range over a "
-            "block size that no loop owns (hl.register_block_size), or a tile "
-            "widened by a constant c (start c * tile.begin, length c * block_size)",
+            "block size that no loop owns (hl.register_block_size), a tile "
+            "widened by a constant c (start c * tile.begin, length c * "
+            "block_size), or the whole extent of a reduction dim (a ':' "
+            "slice's) inside its loop",
         )
     assert block_id is not None
     axis, threads, lanes = planned
     assert isinstance(ctx.cg, GenerateAST)
     dims = ctx.cg.max_thread_block_dims
     dims[axis] = max(dims[axis], threads)
-    dtype = node.kwargs.get("dtype")
-    dtype_str = backend.dtype_str(
-        dtype if isinstance(dtype, torch.dtype) else env.index_dtype
-    )
     # Not ``backend.thread_index``: that records the axes loops read, which must
     # exclude this one.  ``tid`` and a grid index are unsigned, so both the
     # thread index and the sum are cast, keeping a negative start or step
@@ -817,6 +837,39 @@ def _codegen_iota(
     expr = backend.cast_expr(f"tid[{axis}]", dtype_str)
     if lanes > 1:
         expr = backend.cast_expr(f"{expr} * {lanes} + {lane_name(block_id)}", dtype_str)
+    return _offset_iota(ctx, expr, dtype_str, start, step)
+
+
+def _reduction_dim_index(ctx: LoweringContext, length: object) -> str | None:
+    """The index variable of the reduction dim of extent ``length`` (a
+    whole-dim ``:`` slice's, or the padded dim of a literal extent's) whose
+    loop holds this statement, or None when there is none.
+    ``hl.arange(length)`` over such a dim's whole extent is that dim's index,
+    element by element: a value's dim of that size is laid out over the same
+    reduction dim (``resolve_block_id``), so the range meets the slice's
+    values position by position, and the dim's mask covers its positions
+    past the extent wherever they are read.  Metal's literal-dim check holds
+    the range's dim by that reduction dim too, so it refuses the range where
+    it meets a tile (``literal_dims._MetalLiteralDims.compute``)."""
+    from ..generate_ast import GenerateAST
+
+    env = CompileEnvironment.current()
+    block_id = env.resolve_block_id(length)
+    if block_id is None or not env.block_sizes[block_id].reduction:
+        return None
+    assert isinstance(ctx.cg, GenerateAST)
+    if not ctx.cg.active_device_loops.get(block_id):
+        return None
+    return ctx.cg.index_var(block_id)
+
+
+def _offset_iota(
+    ctx: LoweringContext, expr: str, dtype_str: str, start: object, step: object
+) -> ast.AST:
+    """``start + step * expr``, the iota's element at the position ``expr``
+    (already of type ``dtype_str``), cast back to ``dtype_str`` when it
+    computes a sum or a product."""
+    backend = CompileEnvironment.current().backend
     if step != 1:
         expr = f"{{step}} * {expr}"
     if start != 0:

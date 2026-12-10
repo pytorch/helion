@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import Hashable
 from typing import NamedTuple
+from typing import cast
 
 import sympy
 from torch._dynamo.source import TensorProperty
@@ -36,21 +37,29 @@ from torch._dynamo.source import TensorPropertySource
 
 from ..._utils import next_power_of_2
 from ...autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+from ...language.atomic_ops import ATOMIC_OPS
 from ...runtime.cute.structural_policy import CuteStructuralPolicy
 from ...runtime.kernel import PreparedMetadataSpecializationExtractor
 from ...runtime.kernel import evaluate_sympy_expr
 from ...runtime.kernel import maybe_skip_dtype_check_in_meta_registrations
 from ...runtime.kernel import tensor_property_value
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import shape_env_var_hints
 from ..inductor_lowering_extra import patch_inductor_lowerings
 from . import grouped_static_tail
 from .aux_tensor import host_function_has_tcgen05_aux_kernel_pattern
+from .aux_tensor import host_function_has_tcgen05_col_reduction_sink
 from .aux_tensor import host_function_has_tcgen05_exact_shape_aux_kernel_pattern
+from .aux_tensor import host_function_has_tcgen05_non_broadcast_aux_load
 from .aux_tensor import host_function_matmul_has_non_tcgen05_operand
 from .aux_tensor import host_function_tcgen05_aux_loads_on_every_store
 from .aux_tensor import host_function_tcgen05_rowvec_aux_facts
+from .block_scaled_config import batched_projection_shape
+from .block_scaled_config import possible_row_placement
+from .block_scaled_dot import batched_dot_shape
 from .split_k_exchange import host_function_has_plain_store_body
 from .state import cute_env_state
+from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -110,7 +119,45 @@ def record_host_structural_facts(
     the aux facts), so they are recorded before ``compiler_seed_configs``
     runs; they depend only on the traced host function, not on the runtime
     arguments.
+
+    A batched block-scaled root with two routed destinations also records
+    whether its stores are proved row placements (``cute_scaled_owned_rows``)
+    and the extents the binding proves for them: config normalization
+    repairs a sampled native schedule to one the placement supports (two CTAs
+    only where the extents hold whole pairs of the tile it asks for), and
+    the seeds add the wide cooperative tile. The extents are the binding's
+    under the key of its exact input metadata, as the planner reads them:
+    the literal ones of a static-shape program, and the keyed sizes of a
+    binding with dynamic shapes.
     """
+    if possible_row_placement(config_spec):
+        # The planner and the seeds import the code generator: resolve them
+        # here.
+        from .autotune.heuristics.cute_block_scaled import CuteBlockScaledMmaHeuristic
+        from .block_scaled_mma import proved_owned_rows
+
+        env = CompileEnvironment.current()
+        config_spec.cute_scaled_owned_rows = proved_owned_rows(host_function, env)
+        # ``compiler_seed_configs`` runs right after this hook and registers,
+        # for every binding, the facts its block-scaled seeds key: the exact
+        # input metadata among them. The extents are read under the facts as
+        # they will be, or a binding with dynamic shapes would have none here
+        # and its config would be normalized without them.
+        registered = env.compiler_fact_specialization_facts
+        env.compiler_fact_specialization_facts = (
+            registered
+            | CuteBlockScaledMmaHeuristic.register_facts(env, host_function.device_ir)
+        )
+        if config_spec.cute_scaled_owned_rows:
+            # The packed NVFP4 projection, or the batched MXFP8 contraction.
+            device_ir = host_function.device_ir
+            shape = batched_projection_shape(
+                env, device_ir, allow_static=True
+            ) or batched_dot_shape(env, device_ir, allow_static=True)
+            config_spec.cute_scaled_owned_row_extents = (
+                None if shape is None else shape[1:]
+            )
+        env.compiler_fact_specialization_facts = registered
     config_spec.tcgen05.aux_kernel_detected = (
         host_function_has_tcgen05_aux_kernel_pattern(host_function)
     )
@@ -118,18 +165,39 @@ def record_host_structural_facts(
     # last-arriver check; the knob needs a body whose only side effect is
     # that store.
     config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function
+        host_function,
+        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).
     config_spec.tcgen05.split_k_flat_edge_tma = (
         CompileEnvironment.current().settings.cute_flat_edge_tma
     )
+    config_spec.tcgen05.flat_edge_tma = (
+        CompileEnvironment.current().settings.cute_flat_edge_tma
+    )
+    config_spec.tcgen05.split_k_reduction = (
+        CompileEnvironment.current().settings.split_k_reduction
+    )
     # Codegen refuses an atomic beside the warp roles
-    # (``reject_atomics_beside_warp_roles``); the seeds read this.
-    config_spec.tcgen05.kernel_has_atomics = host_function.device_ir.has_atomic_ops()
+    # (``reject_atomics_beside_warp_roles``); the seeds read this. Relaxed
+    # ``hl.atomic_add`` row-scatter sinks run inside the epilogue warp role,
+    # so they do not count as stray atomics beside the roles.
+    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(
+        host_function.device_ir.graphs
+    )
+    config_spec.tcgen05.kernel_has_atomics = any(
+        node.op == "call_function"
+        and node.target in ATOMIC_OPS
+        and node not in owned_scatter_atomics
+        for graph in host_function.device_ir.graphs
+        for node in graph.graph.nodes
+    )
     config_spec.tcgen05.exact_shape_aux_kernel_detected = (
         host_function_has_tcgen05_exact_shape_aux_kernel_pattern(host_function)
+    )
+    config_spec.tcgen05.non_broadcast_aux_kernel_detected = (
+        host_function_has_tcgen05_non_broadcast_aux_load(host_function)
     )
     # ``pre_acc_wait`` renders only where every store chain has per-subtile
     # auxiliary loads (or the shared fanout epilogue merges the chains); the
@@ -145,6 +213,9 @@ def record_host_structural_facts(
     config_spec.tcgen05.rowvec_aux_facts = host_function_tcgen05_rowvec_aux_facts(
         host_function
     )
+    config_spec.tcgen05.has_col_reduction_sink = (
+        host_function_has_tcgen05_col_reduction_sink(host_function)
+    )
 
 
 def begin_codegen(bound: BoundKernel[Any]) -> None:
@@ -159,7 +230,34 @@ def finish_codegen(bound: BoundKernel[Any], config: Config) -> None:
 
 
 def register_compiled(bound: BoundKernel[Any], config: Config) -> None:
+    if _SEARCHING_CANDIDATES.get():
+        # A config of the search that runs on the binding: its reference
+        # config or a candidate, compiled now or by an earlier search.
+        cute_env_state(bound.env).searched_reduction_extents.extend(
+            bound._cute_reduction_extents.get(bound._normalized_config_copy(config), ())
+        )
     register_reduction_extent_specializations(bound, config)
+
+
+def begin_search(bound: BoundKernel[Any]) -> None:
+    """A search starts on ``bound``: forget the configs of the last one
+    (``register_outgrown_reduction_extents``)."""
+    cute_env_state(bound.env).searched_reduction_extents.clear()
+
+
+def render_record(bound: BoundKernel[Any], config: Config) -> object:
+    """What a render worker hands over with the source of ``config``: the
+    reduction extents that its code generation recorded (``finish_codegen``)
+    on the worker's copy of ``bound``."""
+    return bound._cute_reduction_extents.get(bound._normalized_config_copy(config))
+
+
+def adopt_render_record(
+    bound: BoundKernel[Any], config: Config, record: object
+) -> None:
+    bound._cute_reduction_extents[bound._normalized_config_copy(config)] = cast(
+        "tuple[Hashable, ...]", record
+    )
 
 
 def register_grouped_static_tail_specializations(bound: BoundKernel[Any]) -> None:
@@ -196,6 +294,57 @@ def register_reduction_extent_specializations(
     bound._extend_descriptor_specializations(
         bound.kernel._cute_reduction_extent_descriptors,
         bound._cute_reduction_extents.get(bound._normalized_config_copy(config), ()),
+        lambda descriptor: PreparedMetadataSpecializationExtractor(
+            _CuteReductionExtentExtractor(descriptor, param_names)
+        ),
+    )
+
+
+def register_outgrown_reduction_extents(
+    bound: BoundKernel[Any], args: Sequence[object]
+) -> None:
+    """Key the hint-sized reduction extents of a failed search's configs
+    whose layout ``args`` outgrow.
+
+    The configs that a search compiles key no bucket
+    (``register_reduction_extent_specializations``), so a binding made at
+    one size also takes the search of a first call at another.  Where that
+    call is in a larger bucket, every config with a hint-sized layout
+    raises its guard on the arguments (``emit_hint_bucket_guard``), and a
+    search whose configs all have one ends without a config: its reference
+    config fails, or each of its candidates does.  What code generation
+    recorded for those configs says the same without the error: ``args``
+    give the extent a larger bucket than the hints that its layout was
+    sized from.  Keying such an extent sets the binding of ``args`` apart
+    from this one, and the search runs there (``BoundKernel.autotune``).
+
+    Only the configs that the failed search itself compiled are read
+    (``register_compiled`` since ``begin_search``), wherever their code was
+    generated (``render_record``): the search of a binding that rendered
+    such a layout before and fails for another reason keys nothing.
+    """
+    param_names = tuple(bound.kernel.signature.parameters)
+
+    def outgrown(descriptor: _CuteReductionExtent) -> bool:
+        extractor = _CuteReductionExtentExtractor(descriptor, param_names)
+        bucket = extractor(args)
+        laid_out = extractor.bound_value(bound.env)
+        return (
+            isinstance(bucket, int) and isinstance(laid_out, int) and bucket > laid_out
+        )
+
+    bound._extend_descriptor_specializations(
+        bound.kernel._cute_reduction_extent_descriptors,
+        [
+            descriptor
+            for descriptor in dict.fromkeys(
+                cast(
+                    "list[_CuteReductionExtent]",
+                    cute_env_state(bound.env).searched_reduction_extents,
+                )
+            )
+            if outgrown(descriptor)
+        ],
         lambda descriptor: PreparedMetadataSpecializationExtractor(
             _CuteReductionExtentExtractor(descriptor, param_names)
         ),
@@ -295,3 +444,17 @@ class _CuteReductionExtentExtractor:
                 return None
             values[symbol] = value
         return next_power_of_2(evaluate_sympy_expr(self.descriptor.extent, values))
+
+    def bound_value(self, env: CompileEnvironment) -> Hashable:
+        """The bucket that the binding's thread layout was sized for: the
+        extent at the bind-time hints (``plan_hint_bucket``), whatever the
+        inputs of the call that compiles the config."""
+        hints = shape_env_var_hints(env.shape_env)
+        if any(symbol not in hints for symbol in self.descriptor.symbols):
+            return None
+        return next_power_of_2(
+            evaluate_sympy_expr(
+                self.descriptor.extent,
+                {symbol: int(hints[symbol]) for symbol in self.descriptor.symbols},
+            )
+        )

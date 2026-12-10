@@ -25,9 +25,14 @@ from typing import NoReturn
 from typing import cast
 import uuid
 
+import torch
+from torch.utils._pytree import tree_flatten
+
 from .. import exc
+from .._compiler.zero_fill_kernels import helper_kernel_names
 from ..runtime.precompile_shim import already_compiled
 from ..runtime.precompile_shim import already_compiled_fail
+from ..runtime.precompile_shim import cached_compile_failure_error
 from ..runtime.precompile_shim import make_precompiler
 from .benchmarking import clear_jit_fast_path_caches
 from .benchmarking import synchronize_device
@@ -40,6 +45,9 @@ from .logger import log_generated_triton_code_debug
 from .logger import match_unrecoverable_runtime_error
 from .logger import maybe_dump_triton_failure
 from .process_utils import isolate_forked_worker
+from .process_utils import process_exited
+from .process_utils import release_exited_process
+from .process_utils import signal_process_group
 from .process_utils import signal_process_tree
 from .process_utils import start_isolated_process_group
 from .process_utils import start_without_collection
@@ -71,8 +79,10 @@ class PrecompileContext:
             dumped, a repro printed, an unexpected error raised. Off for a
             caller that compiles the config in-process next and reports its
             failure there (the accuracy baseline): whether the compile
-            finished, outran the timeout or crashed its child
-            (``PrecompileFuture.exit_signal``) and the child's error
+            finished, outran the timeout, crashed its child or left no
+            result (``PrecompileFuture.exit_signal``,
+            ``died_without_result``), whether a failed child's result
+            could not be read (``result_unreadable``) and the child's error
             (``failure_error()``, which the baseline checks for an
             unrecoverable one) are left, and an unrecoverable runtime error
             from the fork precompile's host code is still raised.
@@ -126,6 +136,12 @@ class SerializedCompiledFunction:
     # name is not importable in a fresh process (notebook / exec / import-by-path
     # kernels, whose synthetic module name only exists in the parent).
     source_modules: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    # The module globals that carry ``source_hash`` in the parent beside the
+    # kernel named after the function (the zero-fill kernels a host zero fill
+    # launches, which a backend annotates with the module's hash). The worker
+    # gives them the hash again, so each has the on-disk compile-cache key it
+    # has in the parent.
+    source_hash_globals: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass
@@ -182,6 +198,9 @@ def _serialize_compiled_fn(fn: CompiledConfig) -> SerializedCompiledFunction:
         value = getattr(kernel, "_helion_cute_source_hash", None)
         if isinstance(value, str):
             source_hash = value
+        source_hash_globals = _source_hash_globals(fn, fn_globals, source_hash)
+    else:
+        source_hash_globals = ()
     return SerializedCompiledFunction(
         function_name=fn.__name__,
         source_code=source_code,
@@ -189,6 +208,23 @@ def _serialize_compiled_fn(fn: CompiledConfig) -> SerializedCompiledFunction:
         module_name=module_name,
         source_hash=source_hash,
         source_modules=_collect_source_modules(module),
+        source_hash_globals=source_hash_globals,
+    )
+
+
+def _source_hash_globals(
+    fn: CompiledConfig, fn_globals: dict[str, object], source_hash: str | None
+) -> tuple[str, ...]:
+    """The names of the helper kernels of ``fn``'s module
+    (``helper_kernel_names``) that carry ``source_hash``: the kernels the
+    backend gave the module's hash when it annotated the module. One with a
+    hash of its own, or with none, keeps what the module gave it."""
+    if source_hash is None:
+        return ()
+    return tuple(
+        name
+        for name in helper_kernel_names(fn_globals, fn.__name__)
+        if getattr(fn_globals[name], "_helion_cute_source_hash", None) == source_hash
     )
 
 
@@ -310,25 +346,75 @@ def _load_compiled_fn(fn_spec: SerializedCompiledFunction) -> CompiledConfig:
         if fn_spec.source_hash is not None:
             with contextlib.suppress(AttributeError, TypeError):
                 fn._helion_cute_source_hash = fn_spec.source_hash
+            # The module's other kernels that carried the hash in the parent
+            # (a host zero fill's kernel): without it such a kernel has no
+            # on-disk compile-cache key and is compiled afresh in every job.
+            for name in fn_spec.source_hash_globals:
+                with contextlib.suppress(AttributeError, TypeError):
+                    module.__dict__[name]._helion_cute_source_hash = fn_spec.source_hash
         return fn
     except BaseException:
         sys.modules.pop(module_name, None)
         raise
 
 
+def _module_kernels(fn: CompiledConfig, module: types.ModuleType) -> list[object]:
+    """The kernel objects of the temporary ``module`` that ``fn`` launches,
+    each once: the bundle a multi-stage module declares, the kernel named
+    after ``fn`` (the only kernel of a module without a bundle, and the
+    fallback a conditional bundle keeps beside its stages) and the module's
+    helper kernels (``helper_kernel_names``)."""
+    kernels = getattr(fn, "_helion_cute_kernels", None)
+    if not isinstance(kernels, tuple):
+        kernels = ()
+    module_globals = module.__dict__
+    candidates = (
+        *kernels,
+        module_globals.get(f"_helion_{fn.__name__}"),
+        *(
+            module_globals[name]
+            for name in helper_kernel_names(module_globals, fn.__name__)
+        ),
+    )
+    found = {id(kernel): kernel for kernel in candidates if kernel is not None}
+    return list(found.values())
+
+
 def _unload_compiled_fn(fn: CompiledConfig) -> None:
-    """Release caches and the temporary module created by ``_load_compiled_fn``."""
+    """Release caches, loaded device code and the temporary module created by
+    ``_load_compiled_fn``.
+
+    A compiled launcher that loaded device code of its own (the CuTe
+    runtime's CUDA libraries) releases it here, with the kernel's relaunch
+    state that refers to it, rather than leave it to the launcher's
+    finalizers: the dropped module is cyclic garbage, so those would run
+    wherever the collector next runs, and inside the CUDA graph capture of a
+    later job the unload invalidates that capture. What a launcher releases
+    of a kernel is the launcher's to know (its ``release_kernel``, found by
+    name); it keeps its code when unloading is not safe. Every kernel of the
+    module is released that way (``_module_kernels``), not only the one
+    named after ``fn``.
+
+    The caller must be done with what the module launched: no launch of
+    these kernels may be underway, and no CUDA graph that captured their
+    launches may be replayed afterwards, since its nodes refer to the
+    unloaded code. A kernel object can outlive the module: a stage kernel
+    that two temporary modules share (its source is loaded once in the
+    process) loses its libraries, its launchers and its relaunch state
+    when the first of them is released, and the other compiles or reloads
+    it at its next launch. The handoff evaluation holds one copy at a
+    time. The benchmark worker holds its candidate and, for as long as it
+    lives, the steps of a benchmark prelude
+    (``benchmark_prelude.load_prelude``), which its timing jobs run ahead
+    of their candidate: a step that shares a stage kernel with a candidate
+    loads it again in the next job.
+    """
     clear_jit_fast_path_caches(fn)
     module_name = getattr(fn, "__module__", "")
     if module_name.startswith("_helion_autotune_subprocess_"):
         module = sys.modules.get(module_name)
         if module is not None:
-            kernels = getattr(fn, "_helion_cute_kernels", None)
-            if not isinstance(kernels, tuple):
-                kernels = (module.__dict__.get(f"_helion_{fn.__name__}"),)
-            for cute_kernel in kernels:
-                if cute_kernel is None:
-                    continue
+            for cute_kernel in _module_kernels(fn, module):
                 launchers = getattr(
                     cute_kernel, "_helion_cute_compiled_launchers", None
                 )
@@ -340,6 +426,9 @@ def _unload_compiled_fn(fn: CompiledConfig) -> None:
                         filename = getattr(code, "co_filename", "")
                         if filename.startswith("<helion_cute_launcher:"):
                             linecache.cache.pop(filename, None)
+                        release_kernel = getattr(launcher, "release_kernel", None)
+                        if release_kernel is not None:
+                            release_kernel(cute_kernel)
                 for cache_name in (
                     "_helion_cute_compiled_launchers",
                     "_helion_cute_launch_arg_cache",
@@ -370,15 +459,6 @@ def _detach_error(error: BaseException) -> None:
         pending += [link for link in (node.__cause__, node.__context__) if link]
 
 
-def cached_compile_failure_error() -> RuntimeError:
-    """Why a kernel an earlier compile in this process cached but could not
-    load (``already_compiled_fail``) fails again: the precompile phase and the
-    in-process compile report the same error."""
-    return RuntimeError(
-        "an earlier compile of this kernel in this process could not load it"
-    )
-
-
 def _write_error_result(
     result_path: str, exc: Exception, decorator: str, captured_output: str
 ) -> None:
@@ -405,25 +485,59 @@ def _write_error_result(
         )
 
 
+def _prefetch_code_hook_installed() -> bool:
+    """Whether this process compiles under ``hl.prefetch_code``'s stages hook
+    (``helion.runtime.triton.prefetch_code``, imported by the first kernel that
+    calls it); a spawned child installs it only when told."""
+    from triton import knobs
+
+    hook = knobs.runtime.add_stages_inspection_hook
+    return getattr(hook, "prefetch_code_key", None) is not None
+
+
 def _run_kernel_in_subprocess_spawn(
     fn_spec: SerializedCompiledFunction,
     args_path: str,
     result_path: str,
     decorator: str,
+    prefetch_code_hook: bool = False,
 ) -> None:
     start_isolated_process_group()
     # Exit status 0 only after the "ok" result (see the fork child below).
     status = 1
     _cap: list[str] = [""]
     try:
+        if prefetch_code_hook:
+            # The parent compiles under hl.prefetch_code's stages hook, which
+            # keys every kernel; compile the specialization it will look up.
+            import helion.runtime.triton.prefetch_code  # noqa: F401
+
         fn = _load_compiled_fn(fn_spec)
         args = load_trusted_kernel_args(args_path)
         assert isinstance(args, (tuple, list))
-        synchronize_device()
-        with capture_output() as _cap:
-            # Keep asynchronous device buffers alive until execution completes.
-            _output = fn(*args)
-        synchronize_device()
+        # On the arguments' device: this process's current device is cuda:0,
+        # where a Triton candidate whose arguments are on cuda:1 fails to
+        # launch ("Pointer argument cannot be accessed from Triton"), which
+        # fails the search. A forked child keeps its parent's current device.
+        device = next(
+            (
+                leaf.device
+                for leaf in tree_flatten(list(args))[0]
+                if isinstance(leaf, torch.Tensor) and leaf.device.type == "cuda"
+            ),
+            None,
+        )
+        with (
+            torch.cuda.device(device)
+            if device is not None
+            else contextlib.nullcontext()
+        ):
+            synchronize_device()
+            with capture_output() as _cap:
+                # Keep asynchronous device buffers alive until execution
+                # completes.
+                _output = fn(*args)
+            synchronize_device()
         _write_result_file(result_path, {"status": "ok"})
         status = 0
     except Exception as exc:
@@ -488,13 +602,18 @@ class PrecompileFuture:
     Wraps a child process where we are precompiling a kernel.
 
     Attributes:
-        search (BaseSearch): The search object that initiated the precompilation.
+        ctx (PrecompileContext): What the future needs of the search that
+            started the precompilation.
         config (Config): The configuration to be precompiled.
-        process (mp.Process | None): The process running the precompilation.
+        process (mp.Process | None): The process running the precompilation;
+            None once it was joined and released (``exitcode`` then holds its
+            exit code), and for a future that never had one (``skip``).
         timeout (float): The timeout for the precompilation.
         start_time (float): The time when the precompilation started.
         end_time (float | None): The time when the precompilation ended.
         ok (bool | None): The result of the precompilation (True if successful, False otherwise).
+        exitcode (int | None): The child's exit code, kept when its process
+            object is released.
     """
 
     ctx: PrecompileContext
@@ -520,6 +639,22 @@ class PrecompileFuture:
     # a crash in the backend compiler (an LLVM or MLIR abort, a segfault)
     # rather than an error it reported or the deadline.
     exit_signal: int | None = None
+    # The child failed without a result: it exited with a status of its
+    # own (the backend compiler's ``exit``, or a result it could not
+    # write), no exit status is to be had (the system or other code in the
+    # process reaped the child), or it died from a signal, which
+    # ``exit_signal`` then names. What an in-process compile would do is
+    # unknown in each case.
+    died_without_result: bool = False
+    # The child's result was there and this process could not read it (no
+    # descriptor left, an I/O error, a damaged file): what the child
+    # reported is not known.
+    result_unreadable: bool = False
+    # The child's exit code, kept when its process object is released.
+    exitcode: int | None = None
+    # The child's pid, kept with it: the id of the process group it led,
+    # which may hold what the child left behind.
+    _released_pid: int | None = None
 
     @property
     def elapsed(self) -> float:
@@ -542,12 +677,46 @@ class PrecompileFuture:
         """Check if the precompilation process is still alive."""
         if (p := self.process) is None:
             return False
-        return p.is_alive()
+        return not process_exited(p)
 
     @property
     def started(self) -> bool:
         """Whether the process has been started."""
         return self.start_time is not None
+
+    @property
+    def phase(self) -> Literal["queued", "running", "released", "done"]:
+        """Where the future is in its life, read off its fields.
+
+        - ``queued``: no launch of its child was attempted.
+        - ``running``: the launch was attempted (``start_time`` is set) and
+          the future holds the process object. The child may have exited
+          since it was last asked, or never have started: a launch that
+          raised leaves the future here until it is completed.
+        - ``released``: the process object was released
+          (``_release_process``), after the child exited or after a launch
+          that raised, and the future is not completed yet: the queue
+          completes and reports it in its turn. What an exited child left
+          in its process group is reached through the kept pid; after a
+          failed launch there is no pid and no exit code.
+        - ``done``: the result is known (``ok``), also for a future that
+          never had a child (``skip``).
+        """
+        if self.ok is not None:
+            return "done"
+        if self.start_time is None:
+            return "queued"
+        if self.process is None:
+            return "released"
+        return "running"
+
+    @property
+    def ran_child(self) -> bool:
+        """Whether a child ran and was released. Its exit code may still be
+        unknown: where the system reaps the child (SIGCHLD ignored), or
+        other code in the process does, the child is gone, and
+        ``multiprocessing`` never learns its status."""
+        return self._released_pid is not None
 
     def start(self) -> None:
         """Start the underlying process and set the timer if not already started."""
@@ -622,7 +791,13 @@ class PrecompileFuture:
                 "mp.Process",
                 mp_ctx.Process(
                     target=_run_kernel_in_subprocess_spawn,
-                    args=(fn_spec, args_path, result_path, decorator),
+                    args=(
+                        fn_spec,
+                        args_path,
+                        result_path,
+                        decorator,
+                        _prefetch_code_hook_installed(),
+                    ),
                 ),
             )
             process.daemon = True
@@ -725,6 +900,16 @@ class PrecompileFuture:
                 f"({signal.strsignal(self.exit_signal) or 'unknown'}) before "
                 "reporting a result"
             )
+        if self.died_without_result:
+            status = (
+                "its exit status is not to be had: the system or other code "
+                "in this process reaped it"
+                if self.exitcode is None
+                else f"exit status {self.exitcode}"
+            )
+            return ChildProcessError(
+                f"the precompile subprocess exited before reporting a result ({status})"
+            )
         if self.remote_error is not None:
             return self.remote_error.to_exception()
         return self.prepare_error
@@ -776,15 +961,31 @@ class PrecompileFuture:
     ) -> list[PrecompileFuture]:
         """Start up to the concurrency cap, wait for progress, and return remaining futures."""
         cap = futures[0].ctx.jobs if futures else 1
-        running = [f for f in futures if f.started and f.ok is None and f.is_alive()]
+        running = []
+        for f in futures:
+            if f.phase != "running":
+                continue
+            if f.is_alive():
+                running.append(f)
+            else:
+                # Exited since the last step: closed before a child is
+                # started in its place, so that no more than ``cap`` process
+                # objects are open. The loop below completes and reports it
+                # in its turn, after the deadlines of the futures before it.
+                f._reap_exited()
 
         # Start queued futures up to the cap
-        queued = collections.deque(f for f in futures if not f.started and f.ok is None)
+        queued = collections.deque(f for f in futures if f.phase == "queued")
         while len(running) < cap and queued:
             job = queued.popleft()
             job.start()
             if job.is_alive():
                 running.append(job)
+            else:
+                # Exited already: closed here as well, so that a queue of
+                # children that exit at once does not hold every one's
+                # descriptors until the loop below.
+                job._reap_exited()
 
         # Wait for at least one to finish or time out
         timeout = min([f.seconds_left() for f in running], default=0.0)
@@ -815,21 +1016,40 @@ class PrecompileFuture:
 
     def _kill_without_wait(self) -> None:
         """Issue a hard kill to the underlying process without waiting for exit."""
-        process = self.process
-        if process is None or not self.started:
-            return
-        with contextlib.suppress(Exception):
-            signal_process_tree(process, signal.SIGKILL)
+        if self.phase == "released":
+            self._kill_released_group()
+        elif self.phase == "running":
+            process = self.process
+            assert process is not None
+            with contextlib.suppress(Exception):
+                signal_process_tree(process, signal.SIGKILL)
+
+    def _kill_released_group(self) -> None:
+        """Kill what an exited child left in its process group, for a future
+        that is cancelled while ``released``: between the queue's release of
+        the child (``_reap_exited``) and its completion. Until the release
+        the group was killed through the process object, as it is for every
+        other future that is cancelled incomplete."""
+        assert self.phase == "released"
+        # No pid: the child's launch failed, and it led no group.
+        if self._released_pid is not None:
+            signal_process_group(self._released_pid, signal.SIGKILL)
 
     def cancel(self) -> None:
         """Terminate the underlying process (if any) without waiting for success."""
-        self.end_time = time.time()
-        process = self.process
-        if process is not None:
-            if self.started:
-                with contextlib.suppress(Exception):
-                    signal_process_tree(process, signal.SIGKILL)
-                    process.join()
+        if self.end_time is None:
+            # Unless it is set: the queue closed the exited child before,
+            # or a completion that was interrupted set it.
+            self.end_time = time.time()
+        if self.phase == "released":
+            self._kill_released_group()
+        elif self.phase == "running":
+            process = self.process
+            assert process is not None
+            with contextlib.suppress(Exception):
+                signal_process_tree(process, signal.SIGKILL)
+                process.join()
+                self._release_process()
         if self.ok is None:
             self.ok = False
         if self.failure_reason is None:
@@ -843,26 +1063,54 @@ class PrecompileFuture:
         Returns:
             True if the precompilation was successful, False otherwise.
         """
-        self.end_time = time.time()
-        process = self.process
-        assert process is not None
+        if self.end_time is None:
+            # Unless the queue closed the exited child before
+            # (``_reap_exited``), which is when its compile ended.
+            self.end_time = time.time()
         # If the process hasn't been started yet (shouldn't happen in normal flow),
         # start and immediately terminate to maintain invariants.
         if not self.started:
+            assert self.process is not None
             self.start()
-        if not process.is_alive():
-            self.ok = process.exitcode == 0
-            if not self.ok:
-                signal_process_tree(process, signal.SIGKILL)
+        if self.phase == "running" and not self.is_alive():
+            self._reap_exited()
+        process = self.process
+        # Released: the queue closed the exited child before, or this did.
+        if process is None:
+            # Set once the process is closed: an error raised before leaves
+            # the future incomplete, for ``_cancel_all`` to close or, where
+            # the close itself was interrupted, to kill its group through
+            # the kept pid (``_release_process``).
             reported = self._result_received or (
                 self.result_path is not None and os.path.exists(self.result_path)
             )
-            self._consume_result(raise_on_raise=False)
+            if self.exitcode is None and self.ran_child:
+                # No exit status is to be had (the system reaped the child,
+                # SIGCHLD being ignored, or other code in the process did,
+                # waiting for any child). Its result says whether it compiled,
+                # and what a child that did not left in its group is killed
+                # here, where ``_reap_exited`` could not tell: also when
+                # reporting its error raises, after which no one else would.
+                self.died_without_result = not reported
+                try:
+                    self._consume_result(raise_on_raise=False)
+                finally:
+                    if self.ok is not True:
+                        assert self._released_pid is not None
+                        signal_process_group(self._released_pid, signal.SIGKILL)
+                self.ok = self.ok is True
+            else:
+                self.ok = self.exitcode == 0
+                # A child that succeeded wrote its result before it exited.
+                self.died_without_result = (
+                    self.ran_child and not self.ok and not reported
+                )
+                self._consume_result(raise_on_raise=False)
             if self.ok:
                 self.failure_reason = "ok"
             elif self.failure_reason is None:
                 self.failure_reason = "error"
-            exitcode = process.exitcode
+            exitcode = self.exitcode
             if not reported and exitcode is not None and exitcode < 0:
                 self.exit_signal = -exitcode
             return self.ok
@@ -872,7 +1120,7 @@ class PrecompileFuture:
         report = (
             self.ctx.report_failures and not self.ctx.settings.autotune_ignore_errors
         )
-        if process.is_alive():
+        if not process_exited(process):
             if report:
                 self.ctx.log.warning(
                     msg,
@@ -884,11 +1132,46 @@ class PrecompileFuture:
         # Always hard-kill the process group after the grace period.
         signal_process_tree(process, signal.SIGKILL)
         process.join()
+        self._release_process()
 
         self.ok = False
         self.failure_reason = "timeout"
         self._consume_result(raise_on_raise=False)
         return False
+
+    def _reap_exited(self) -> None:
+        """Release the process object of a child that has exited, after
+        killing what a failed child left in its process group. The compile
+        ended by now, whenever the future is completed and reported."""
+        process = self.process
+        assert process is not None
+        if self.end_time is None:
+            self.end_time = time.time()
+        # Without an exit status (the child was reaped for this process)
+        # the result decides, when the future is completed
+        # (``_mark_complete``).
+        if process.exitcode not in (0, None):
+            signal_process_tree(process, signal.SIGKILL)
+        self._release_process()
+
+    def _release_process(self) -> None:
+        """Release the exited child's process object (closed, or dropped on
+        a Python where closing is not safe: ``release_exited_process``),
+        keeping its exit code.
+
+        It holds two pipe descriptors until it is closed or collected, and
+        the futures of a batch live until the batch is benchmarked: unclosed,
+        a few hundred configs reach the usual limit of 1024 open files.
+        """
+        process = self.process
+        assert process is not None
+        self.exitcode = process.exitcode
+        self._released_pid = process.pid
+        # Cleared first: a release that is interrupted (Ctrl-C inside the
+        # close) leaves an object whose pid cannot be read, and the cancel
+        # that follows kills the group through the kept pid.
+        self.process = None
+        release_exited_process(process)
 
     def _consume_result(self, *, raise_on_raise: bool) -> None:
         if not self._result_received and self.result_path is not None:
@@ -899,6 +1182,7 @@ class PrecompileFuture:
             except FileNotFoundError:
                 message_data = None
             except Exception as err:
+                self.result_unreadable = True
                 if self.remote_error is None:
                     self.remote_error = RemoteError(
                         exc_type=type(err).__name__,

@@ -20,6 +20,7 @@ from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import
 )
 from helion._compiler.cute.prefetch_reduction_packets import _containers
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
@@ -230,6 +231,9 @@ def test_full_fused_population_contains_both_packet_profiles() -> None:
     )
 
 
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_legacy_seed_prefix_and_default_are_unchanged() -> None:
     with patch.object(
         CuteRolledClusterPacketHeuristic, "get_seed_configs", return_value=[]

@@ -9,8 +9,9 @@ layouts are the key of the persisted CuTe compile cache
 positionally by the generated wrapper, the standalone exporter and the
 standalone launcher, so a refactor of the tiers must reproduce them byte for
 byte.  ``test/data/cute_launcher_arg_signature.json`` holds the values the
-launcher produced before the tiers shared one ``ArgSignature``; regenerate it
-only for a deliberate key change:
+launcher produced before the tiers shared one ``ArgSignature``, with one
+deliberate change since (the cache value of a NaN scalar is its bits, where
+it was "nan" for every NaN); regenerate it only for a deliberate key change:
 
     python test/test_cute_launcher_arg_signature.py --write
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
+import struct
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +31,7 @@ import pytest
 import torch
 
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
+from helion.runtime.cute import arg_signature
 from helion.runtime.cute import launcher
 
 pytestmark = pytest.mark.cpu_only
@@ -299,6 +302,122 @@ def test_arg_signature_matches_golden(name: str) -> None:
 def test_golden_covers_every_case() -> None:
     golden = json.loads(GOLDEN.read_text())
     assert set(golden) == {case.name for case in _cases(_Arena())}
+
+
+def _bits(value: float) -> str:
+    return struct.pack("!d", value).hex()
+
+
+def test_a_nan_scalar_is_keyed_by_its_bits() -> None:
+    """``float.hex`` gives "nan" for every NaN, and a launch passes a runtime
+    float by value: the launch key and the last-launch guard keep NaNs of
+    another sign or payload apart, as ``hex`` keeps every other float."""
+    nan = float("nan")
+    payload = struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]
+    assert [_bits(value) for value in (nan, -nan, payload)] == [
+        "7ff8000000000000",
+        "fff8000000000000",
+        "7ff8000000000001",
+    ]
+    # The cache value is a string for every float, and gives the float back
+    # bit for bit: the relaunch compares a launch's scalar with that float.
+    for value in (nan, -nan, payload, 1.5, -0.0, 0.0, float("inf"), -float("inf")):
+        cached = arg_signature.scalar_cache_value("float", value)
+        assert type(cached) is str
+        assert cached == (f"nan:{_bits(value)}" if value != value else value.hex())
+        restored = arg_signature.scalar_of_cache_value("float", cached)
+        assert type(restored) is float and _bits(restored) == _bits(value)
+    for kind, value in (("int", 7), ("bool", True)):
+        cached = arg_signature.scalar_cache_value(kind, value)
+        assert type(cached) is type(value) and cached == value
+        restored = arg_signature.scalar_of_cache_value(kind, cached)
+        assert type(restored) is type(value) and restored == value
+
+    kernel = SimpleNamespace()
+    grid = (1, 1, 1)
+    tensor = _Arena().view(torch.float32, (16,), byte_offset=0)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        mock_cute_launcher_runtime(
+            monkeypatch, lambda dtype, address, space, *, assumed_align: address
+        )
+
+        def key(value: float) -> object:
+            return launcher._cute_launch_arg_cache_key(kernel, (tensor, value), grid)
+
+        assert key(nan) == key(float("nan"))
+        assert len({key(nan), key(-nan), key(payload)}) == 3
+        pinned = launcher._cute_last_launch_arg_guard(kernel, (tensor, nan), grid)
+        assert pinned.matches(kernel, (tensor, float("nan")), grid)
+        assert not pinned.matches(kernel, (tensor, -nan), grid)
+        assert not pinned.matches(kernel, (tensor, payload), grid)
+        assert not pinned.matches(kernel, (tensor, 1.5), grid)
+
+
+def _constexpr_schema(value: float) -> tuple[tuple[object, ...], ...]:
+    cached = arg_signature.scalar_cache_value("float", value)
+    return (("scalar_constexpr", "float", cached, value),)
+
+
+_PAYLOAD_NAN = struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]
+_NO_LITERAL = (float("inf"), -float("inf"), float("nan"), -float("nan"), _PAYLOAD_NAN)
+
+
+def test_the_wrapper_passes_a_constexpr_float_that_no_literal_spells() -> None:
+    """The wrapper holds a Constexpr scalar's value.  ``repr`` spells an
+    infinity and a NaN as names ("inf", "nan") that the wrapper does not
+    define, and no literal has a NaN's sign and payload: the wrapper reads
+    such a value from its globals, and the kernel gets it bit for bit."""
+    pytest.importorskip("cutlass.cute")
+    kernel = SimpleNamespace()
+    for value in (1.5, -0.0, *_NO_LITERAL):
+        wrapper = launcher._create_cute_wrapper(
+            kernel, _constexpr_schema(value), (32, 1, 1)
+        )
+        # The wrapper's Python function, as the DSL runs it to build the
+        # launch: with a kernel that records what it is called with.
+        function = cast("Any", wrapper).__wrapped__
+        passed: list[object] = []
+
+        def record(*args: object, passed: list[object] = passed) -> SimpleNamespace:
+            passed.extend(args)
+            return SimpleNamespace(launch=lambda **options: None)
+
+        function.__globals__["_kernel"] = record
+        function(1, 1, 1, None)
+        assert [type(arg) for arg in passed] == [float]
+        assert _bits(cast("float", passed[0])) == _bits(value)
+
+
+def test_the_wrapper_of_a_nan_constexpr_scalar_is_found_again() -> None:
+    """A NaN is equal to no NaN, so a key of the compiled wrappers that holds
+    one is found again only with the same float object: any other launch
+    compiled the wrapper once more.  The wrapper of such a schema is kept by
+    the scalar's cache value, which is equal for equal bits and for those
+    alone."""
+    pytest.importorskip("cutlass.cute")
+    kernel = SimpleNamespace()
+
+    def compiled(value: float) -> object:
+        return launcher._get_compiled_cute_launcher(
+            kernel, _constexpr_schema(value), (32, 1, 1)
+        )
+
+    values = (1.5, 0.0, -0.0, *_NO_LITERAL)
+    wrappers = [compiled(value) for value in values]
+    assert len({id(wrapper) for wrapper in wrappers}) == len(values)
+    for value, wrapper in zip(values, wrappers, strict=True):
+        again = struct.unpack("!d", struct.pack("!d", value))[0]
+        assert again is not value and _bits(again) == _bits(value)
+        assert compiled(again) is wrapper
+    assert len(kernel._helion_cute_compiled_launchers) == len(values)
+    # Every other schema is its own key: the launch tiers compare it at
+    # each launch, and only a lookup that misses looks further.
+    assert launcher._cute_nan_schema_cache_key(_constexpr_schema(1.5)) is None
+    assert launcher._cute_nan_schema_cache_key(_constexpr_schema(-float("inf"))) is None
+    assert launcher._cute_nan_schema_cache_key((("scalar", "float"),)) is None
+    assert launcher._cute_nan_schema_cache_key(_constexpr_schema(_PAYLOAD_NAN)) == (
+        ("scalar_constexpr", "float", "nan:7ff8000000000001"),
+    )
 
 
 def main() -> None:

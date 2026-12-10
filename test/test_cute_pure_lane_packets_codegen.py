@@ -42,9 +42,9 @@ def _capture(width: int):
     original = affine_vector_io.vectorize_affine_tile_lanes
     captured = []
 
-    def record(body, function, constants):
+    def record(body, function, constants, **options):
         before = ast.parse(ast.unparse(ast.Module(body, []))).body
-        result = original(body, function, constants)
+        result = original(body, function, constants, **options)
         after = ast.parse(ast.unparse(ast.Module(result, []))).body
         captured.append((before, after))
         return result
@@ -223,6 +223,96 @@ def test_packet_keeps_where_semantics_for_nan_infinity_and_signed_zero(width: in
         expected = _execute(before, width, data, -1, probability, helpers)
         actual = _execute(after, width, data, -1, probability, helpers)
         assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rows_through_index(x: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
+    """``out[cols] = x[:, 1:].expand(n, 8)``: each row of ``x`` gives one
+    value, stored eight times to the row of ``out`` that ``cols`` names."""
+    n = x.size(0)
+    out = x.new_zeros([n, 8])
+    for tile in hl.tile(n):
+        value = x[tile, 1][:, None]
+        out[cols[tile], :] = value.expand(value.size(0), 8)
+    return out
+
+
+def test_affine_vectorizer_clones_a_lane_loop_holding_packets() -> None:
+    """``vectorize_affine_tile_lanes`` runs the packet vectorizer and then the
+    affine one over the same body.  The first packs each row's eight stores,
+    inside the tile's lane loop; the second takes that lane loop as a
+    candidate and clones it through ``ast.unparse``, which reads the location
+    of an assignment.  The assignment of the packets' buffer had none, and
+    the render ended in ``AttributeError: 'Assign' object has no attribute
+    'lineno'``.  The assignment of the packets' checks, under their mask's
+    ``if``, had none either."""
+    rows = 65
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(rows, 2, generator=generator)
+    cols = torch.randperm(rows, generator=generator)
+    bound = cpu_bind(_rows_through_index, (x, cols))
+    code = bound.to_code(
+        helion.Config(block_sizes=[32], num_threads=[1, 1], cute_vector_widths=[8, 2])
+    )
+    kernel = next(
+        node
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+    (lane_loop,) = (
+        node
+        for node in ast.walk(kernel)
+        if isinstance(node, ast.For) and ast.unparse(node.target) == "vec_lane_0"
+    )
+    assert "_helion_affine_store = []" in ast.unparse(lane_loop)
+
+    # The kernel as rendered, one thread per CTA.  The model's loads are
+    # fp32, which holds a row index exactly.
+    stored = [float("nan")] * (rows * 8)
+    reads: list[int] = []
+    writes: list[int] = []
+    current = [0]
+
+    def vector_store(pointer: _Pointer, words: list[_U32]) -> None:
+        for index, word in enumerate(words):
+            (pointer + index).store(word.bitcast(_F32))
+
+    def tensor(values: list[float], accesses: list[int], *stride: int) -> Any:
+        return SimpleNamespace(
+            iterator=_Pointer(values, accesses), layout=SimpleNamespace(stride=stride)
+        )
+
+    namespace: dict[str, Any] = {
+        "cutlass": SimpleNamespace(
+            Boolean=bool,
+            Int32=int,
+            Int64=int,
+            Uint32=_U32,
+            Float32=_F32,
+            range_constexpr=range,
+        ),
+        "cute": SimpleNamespace(
+            arch=SimpleNamespace(
+                thread_idx=lambda: (0, 0, 0), block_idx=lambda: (current[0], 0, 0)
+            )
+        ),
+        "_cute_store_u32_vec": vector_store,
+        "_BLOCK_SIZE_0": 32,
+    }
+    kernel.decorator_list = []
+    exec(compile(ast.Module([kernel], []), "<rows-through-index>", "exec"), namespace)
+    tensors = {
+        "x": tensor(x.flatten().tolist(), reads, 2, 1),
+        "cols": tensor(cols.tolist(), reads, 1),
+        "out": tensor(stored, writes, 8, 1),
+    }
+    for block in range(3):
+        current[0] = block
+        namespace[kernel.name](*(tensors[arg.arg] for arg in kernel.args.args))
+    expected = torch.empty(rows, 8)
+    expected[cols] = x[:, 1:].expand(rows, 8)
+    assert torch.equal(torch.tensor(stored).view(rows, 8), expected)
+    assert sorted(writes) == list(range(rows * 8))
 
 
 @pytest.mark.parametrize("function", (low_mem_dropout, low_mem_dropout_bwd))

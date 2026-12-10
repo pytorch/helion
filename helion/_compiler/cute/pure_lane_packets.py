@@ -29,7 +29,10 @@ from .scalar_recipe import _PureExpression
 from .scalar_recipe import _read_names
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
+
+    from .cache_policy_loads import CachePolicy
 
 _PACKET_GLOBALS = _GLOBALS | {"ir"}
 _PTX_ARITHMETIC = frozenset(
@@ -127,9 +130,17 @@ def is_pure_inline_asm_call(call: ast.Call) -> bool:
     width changes the register ABI, not the purity.
     """
     operands = inline_asm_operands(call)
-    if operands is None:
-        return False
-    asm, constraints, pure = operands
+    return operands is not None and is_lane_assembly(*operands)
+
+
+def is_lane_assembly(asm: object, constraints: object, is_pure: object) -> bool:
+    """Whether the lane passes may relocate and duplicate an inline assembly
+    with these constants: pure scalar arithmetic
+    (:func:`is_pure_scalar_assembly`) other than the compiler's own uniform
+    stream.  The one answer for a rendered call
+    (:func:`is_pure_inline_asm_call`) and for the kernel's graph
+    (``asm_packets.has_scalar_arithmetic_assembly``), so that a search opens
+    ``cute_asm_packets`` only where the pass has a call to take."""
     from .philox_stream import SCALAR_ASM
 
     if asm == SCALAR_ASM:
@@ -140,7 +151,7 @@ def is_pure_inline_asm_call(call: ast.Call) -> bool:
         # per-lane RNG loop inside the vector path, where the packet guard's
         # branches disagree on the collected store list.
         return False
-    return is_pure_scalar_assembly(asm, constraints, pure)
+    return is_pure_scalar_assembly(asm, constraints, is_pure)
 
 
 def is_pure_scalar_assembly(asm: object, constraints: object, is_pure: object) -> bool:
@@ -271,6 +282,16 @@ class _PacketVectorizer(_Vectorizer):
         dtypes: dict[str, str],
         disjoint: set[frozenset[str]],
         constexpr: dict[str, int],
+        non_integer_constexprs: frozenset[str] = frozenset(),
+        parameter_names: frozenset[str] = frozenset(),
+        comparison_literals: frozenset[str] = frozenset(),
+        float_names: frozenset[str] = frozenset(),
+        nonboolean_parameters: frozenset[str] = frozenset(),
+        integer_locals: frozenset[str] = frozenset(),
+        numeric_scope: list[ast.stmt] | None = None,
+        tensor_ranks: Mapping[str, int] | None = None,
+        packet_policies: Mapping[str, CachePolicy | None] | None = None,
+        renames: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(
             body,
@@ -279,6 +300,16 @@ class _PacketVectorizer(_Vectorizer):
             dtypes=dtypes,
             disjoint=disjoint,
             constexpr=constexpr,
+            non_integer_constexprs=non_integer_constexprs,
+            parameter_names=parameter_names,
+            comparison_literals=comparison_literals,
+            float_names=float_names,
+            nonboolean_parameters=nonboolean_parameters,
+            integer_locals=integer_locals,
+            numeric_scope=numeric_scope,
+            tensor_ranks=tensor_ranks,
+            packet_policies=packet_policies,
+            renames=renames,
         )
         self.read_counts = Counter(
             node.id
@@ -327,7 +358,10 @@ class _PacketVectorizer(_Vectorizer):
         width: int,
         writes: set[str],
         int32_names: frozenset[str],
+        own: list[ast.expr] | None = None,
     ) -> tuple[list[ast.expr], bool]:
+        # ``own`` (``cute_masked_packets``) takes nothing here: every term of
+        # a mask is a predicate of each lane and stays with the arm's guards.
         if mask is None:
             return [], False
         expression = _expand(mask, local, lane)

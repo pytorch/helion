@@ -36,6 +36,8 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
         from ...tcgen05_schedule_facts import prove_full_tile_schedule_facts
 
         state = env.config_spec._cute_tcgen05_config
+        if state.has_col_reduction_sink:
+            return frozenset()
         # The preceding TMA registrar owns alignment/metadata specialization.
         # These proofs read only its result and compile-time shape/graph facts.
         gemm = analyze_native_gemm(env, device_ir)
@@ -44,6 +46,9 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
             facts.register_full_tile_schedule_facts(state, schedule_facts)
             facts.register_n_edge_cluster_schedule_facts(state, schedule_facts)
         state.dense_gemm_facts = prove_dense_gemm_facts(gemm)
+        facts.register_swapped_dense_gemm_facts(state, gemm, device_ir.graphs)
+        surface.widen_swapped_m_pair_n_search(state)
+        surface.widen_swapped_n_pair_m_search(state)
         surface.widen_paired_pipeline_k_search(state, env)
         one_cta = prove_one_cta_pipeline_facts(env, gemm)
         if state.one_cta_pipeline_facts is not None:
@@ -78,5 +83,8 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
             *seeds.full_tile_schedule_seed_configs(state),
             *seeds.n_edge_cluster_schedule_seed_configs(state),
             *seeds.dense_aligned_n_seed_configs(state),
+            *seeds.dense_aligned_n_search_seed_configs(state),
+            *seeds.swapped_dense_aligned_n_seed_configs(state),
+            *seeds.one_cta_aligned_n_seed_configs(state),
             *seeds.one_cta_pipeline_seed_configs(state),
         ]

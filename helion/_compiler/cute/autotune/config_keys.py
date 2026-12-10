@@ -16,7 +16,9 @@ tables they replaced.
 
 from __future__ import annotations
 
+from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CONFIG_KEYS
 from ..block_scaled_config import BLOCK_SCALED_CONFIG_KEYS
+from ..companion_config import COMPANION_CONFIG_KEYS
 from ..compile_options import (
     CUTE_COMPILER_PIPELINE_CHOICES as CUTE_COMPILER_PIPELINE_CHOICES,
 )
@@ -25,6 +27,8 @@ from ..cute_flash import FLASH_CONFIG_KEYS
 from ..cute_mma_dag import MMA_DAG_KEYS
 from ..cute_register_subblocks import KEYS as RSB_KEYS
 from ..flash_knobs import FLASH_BWD_CONFIG_KEYS
+from ..nvfp4_attention_config import NVFP4_ATTENTION_CONFIG_KEYS
+from ..ragged_k_gemm_config import RAGGED_K_CONFIG_KEYS
 from ..selection.radix_selection_config import CONFIG_KEYS as RADIX_CONFIG_KEYS
 from ..split_k_cluster_config import FINALIZER_KEY as SPLIT_K_FINALIZER_KEY
 from ..split_k_cluster_config import SCHEDULE_KEY as SPLIT_K_SCHEDULE_KEY
@@ -35,6 +39,30 @@ from ..tcgen05_config import CUTE_TCGEN05_GROUPED_CONFIG_KEYS
 from ..tcgen05_config import CUTE_TCGEN05_STRATEGY_CONFIG_KEYS
 from ..tcgen05_config import CUTE_TCGEN05_TUNABLE_KEYS
 from ..tcgen05_flat_grouped_config import CONFIG_KEYS as GROUPED_RNA_CONFIG_KEYS
+
+GRID_INIT_KEY = "cute_in_kernel_grid_init"
+COMPACT_ROWS_KEY = "cute_fragment_compact_rows"
+ORDERED_COLUMN_PAIRS_KEY = "cute_ordered_column_pairs"
+EARLY_INDEXED_INPUT_KEY = "cute_early_indexed_input"
+REUSE_INDEXED_INPUT_KEY = "cute_reuse_indexed_row_input"
+SELECTION_HANDOFF_KEY = "cute_cooperative_selection_merge"
+SPARE_ROW_PREFETCH_KEY = "cute_spare_warp_row_prefetch"
+UNROLL_WARP_ROWS_KEY = "cute_unroll_warp_row_sweeps"
+INDEXED_ROW_EPILOGUE_KEY = "cute_indexed_row_epilogue"
+PHASE_PARTICIPATION_KEY = "cute_phase_participation"
+STAGED_GRID_KEY = "cute_staged_projection_grid"
+DIRECT_INDEXED_PACKETS_KEY = "cute_direct_indexed_packets"
+STAGED_INDEXED_ROWS_KEY = "cute_staged_indexed_rows"
+ROW_DOT_KEY = "cute_warp_row_dot"
+# A looped sweep's other row packets issued a trip ahead beside its first
+# (``pipeline_inner_loads._other_packets``): ``True``, or a register count at
+# which ptxas then caps each thread (``--maxrregcount``), so the CTAs an SM
+# holds stay what they were without the packets' buffers.  An add + LayerNorm
+# of 32768 x 192 bf16 elements on 64-thread CTAs (16 rows of 4 lanes) ran
+# 8.26 us with the first packet ahead (72 registers, 14 CTAs an SM), 9.62 with
+# both (78 registers, 12) and 7.95 with both under 72 registers.
+PIPELINE_ROW_PACKETS_KEY = "cute_pipeline_row_packets"
+PIPELINE_ROW_PACKET_CHOICES: tuple[bool | int, ...] = (False, True, 64, 72, 80)
 
 # -- recurrence / scan / top-k families (keys owned by their emitters) --------
 CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY = "cute_chunk_recurrence_dv_partitions"
@@ -128,8 +156,14 @@ CUTE_FRAGMENT_KEYS: tuple[str, ...] = (
     "cute_fragment_reduction",
     "cute_fp32_dot",
     "cute_fragment_half_mma",
+    "cute_gathered_page_direct_store",
+    "cute_gathered_page_pipeline",
+    "cute_gathered_page_stages",
+    "cute_parallel_split_merge",
     "cute_fragment_threads",
     "cute_fragment_register_loads",
+    "cute_fragment_row_carry",
+    COMPACT_ROWS_KEY,
     "cute_fragment_producer_cache",
     "cute_fragment_warp_scan",
     "cute_fragment_topk_network",
@@ -204,6 +238,24 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_scalar_epilogue_keep_inputs",
     "cute_scalar_epilogue_owner_fold",
     "cute_warp_fp32_redux",
+    GRID_INIT_KEY,
+    "cute_warp_row_reductions",
+    UNROLL_WARP_ROWS_KEY,
+    SPARE_ROW_PREFETCH_KEY,
+    SELECTION_HANDOFF_KEY,
+    "cute_single_row_publication",
+    "cute_parallel_row_sum",
+    "cute_packed_row_publication",
+    "cute_cooperative_row_norm",
+    EARLY_INDEXED_INPUT_KEY,
+    INDEXED_ROW_EPILOGUE_KEY,
+    REUSE_INDEXED_INPUT_KEY,
+    ORDERED_COLUMN_PAIRS_KEY,
+    STAGED_INDEXED_ROWS_KEY,
+    DIRECT_INDEXED_PACKETS_KEY,
+    STAGED_GRID_KEY,
+    PHASE_PARTICIPATION_KEY,
+    ROW_DOT_KEY,
     "cute_register_tile_warp_fold",
     "cute_register_tile_cooperative_fold",
     "cute_register_tile_store_first",
@@ -212,12 +264,24 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_vloop_sink",
     "cute_grid_lane_jam",
     "cute_scratch_forwarding",
+    "cute_share_invariant_operands",
     "cute_pair_lane_math",
+    PIPELINE_ROW_PACKETS_KEY,
     "cute_lane_unroll",
     "cute_unpadded_rows",
     "cute_bool_byte_packets",
     "cute_uniform_lane_compares",
     "cute_tail_peel",
+    "cute_guarded_lanes",
+    "cute_fmnmx_extrema",
+    "cute_predicated_element_loads",
+    "cute_early_sweep_loads",
+    "cute_cached_gathers",
+    "cute_store_packet_tiers",
+    "cute_defer_tile_reduce",
+    "cute_accumulate_stores",
+    "cute_staged_store",
+    "cute_staged_load",
     "cute_dot_fragment_mma",
     "cute_dot_ring_mma",
     "cute_dot_ring_stages",
@@ -230,7 +294,48 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_privatize_atomics",
     "cute_packet_prefetch",
     "cute_wide_packet_hints",
+    "cute_scalar_load_hints",
+    "cute_narrow_load_hints",
+    "cute_pointer_packets",
+    "cute_asm_packets",
+    "cute_scan_warp_totals",
+    "cute_mixed_tile_order",
+    "cute_masked_packets",
 )
+# The knobs that carry ``load_eviction_policies`` onto load forms which
+# dropped them before the knob existed: the L2 policies on 32-byte packets
+# (``cute_wide_packet_hints``) and on 4- and 8-byte element loads, with the
+# predicated form of a masked hinted element (``cute_scalar_load_hints``),
+# and every policy on 2-byte element loads (``cute_narrow_load_hints``).
+CUTE_LOAD_HINT_FORM_KEYS: tuple[str, ...] = (
+    "cute_wide_packet_hints",
+    "cute_scalar_load_hints",
+    "cute_narrow_load_hints",
+)
+# The packet form of the accesses through a device pointer (a stack tensor's
+# lanes), which were single elements before the knob existed.
+CUTE_POINTER_PACKETS_KEY = "cute_pointer_packets"
+# The packets of a lane loop whose arithmetic has inline assembly proven to
+# be scalar arithmetic, where the plain packet staging does not take the
+# loop first (rows of a stack tensor, a packed call, two lanes, a kernel
+# without pointwise facts, among the loops it declines): any inline assembly
+# kept such a loop to single elements before the knob existed.
+CUTE_ASM_PACKETS_KEY = "cute_asm_packets"
+# How a scan over several warps carries between them: one warp-level scan
+# of the warp totals (``scan_ops.scan_warp_totals``) or every thread folding
+# them.  An absent key means the warp scan for a scan that computes in
+# integers, where both give the same bits, and the fold (the form before
+# the knob existed) for a scan with a floating-point value.  A kernel
+# without static shapes folds whatever the key says.
+CUTE_SCAN_WARP_TOTALS_KEY = "cute_scan_warp_totals"
+# The order in which the blocks of a flat grid take its tiles: the linear
+# one (the only one before the knob existed) or a mixed one
+# (``mixed_tile_order``).
+CUTE_MIXED_TILE_ORDER_KEY = "cute_mixed_tile_order"
+# What a mask that is one value for all lanes of a packet decides: whether
+# the fragment takes its packets at all (the form before the knob existed)
+# or whether that one access moves (``affine_vector_io``).
+CUTE_MASKED_PACKETS_KEY = "cute_masked_packets"
 # Launch geometry knobs: never implicit defaults (a pinned config keeps them).
 CUTE_LAUNCH_KEYS: tuple[str, ...] = (
     "cute_cluster_n",
@@ -250,9 +355,13 @@ CUTE_CONFIG_KEYS: frozenset[str] = frozenset(
         *CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS,
         *CUTE_TCGEN05_STRATEGY_CONFIG_KEYS,
         *BLOCK_SCALED_CONFIG_KEYS,
+        *NVFP4_ATTENTION_CONFIG_KEYS,
+        *BF16_KV_ATTENTION_CONFIG_KEYS,
         SPLIT_K_SCHEDULE_KEY,
         SPLIT_K_FINALIZER_KEY,
         *WORKSPACE_CONFIG_KEYS,
+        *RAGGED_K_CONFIG_KEYS,
+        *COMPANION_CONFIG_KEYS,
         *GROUPED_RNA_CONFIG_KEYS,
         *FLASH_CONFIG_KEYS,
         *CUTE_FLASH_GATE_KEYS,
@@ -305,8 +414,11 @@ CUTE_IMPLICIT_DEFAULT_KEYS: frozenset[str] = frozenset(
         *CUTE_MISC_SCHEDULE_KEYS,
         *CUTE_COLLECTIVE_KEYS,
         *BLOCK_SCALED_CONFIG_KEYS,
+        *NVFP4_ATTENTION_CONFIG_KEYS,
+        *BF16_KV_ATTENTION_CONFIG_KEYS,
         SPLIT_K_SCHEDULE_KEY,
         SPLIT_K_FINALIZER_KEY,
         *WORKSPACE_CONFIG_KEYS,
+        *RAGGED_K_CONFIG_KEYS,
     }
 )

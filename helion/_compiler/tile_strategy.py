@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import functools
+from functools import cached_property
 import itertools
 import math
-import operator
 from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import TypeVar
@@ -38,6 +37,7 @@ from .cute.lane_loops.markers import _encloses
 from .cute.lane_loops.markers import _is_constexpr_lane_iter
 from .cute.lane_loops.markers import _lane_loop_extent
 from .cute.lane_loops.markers import _reverse_lane_loop_iter
+from .device_function import FLAT_GRID_ELEMENT_LIMIT
 from .device_function import DeviceFunction
 from .device_function import TensorArg
 from .host_function import HostFunction
@@ -50,6 +50,8 @@ from .program_id import PersistentInterleavedProgramIDs
 from .program_id import PIDInfo
 from .program_id import ProgramIDs
 from .program_id import XYZProgramIDs
+from .program_id import root_coordinate_pid
+from .variable_origin import TensorSizeOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -66,6 +68,7 @@ if TYPE_CHECKING:
     from .inductor_lowering import CodegenState
     from .lane_loop_context import LaneLoopContext
     from .pallas.dma import DmaResources
+    from .type_info import TypeInfo
 
     _T = TypeVar("_T")
     SymIntLike = torch.SymInt | int
@@ -150,10 +153,31 @@ class LoopDimInfo:
     begin_expr: sympy.Expr | None = None
     end_var_name: str | None = None
     end_expr: sympy.Expr | None = None
-    # Absolute end of a root-grid dim; None for device loops.
+    # Absolute end and step from the root grid/tile header, when symbolic.
+    # For scalar grids this is the declared stride; for tiles it is the
+    # positive block width and only its sign establishes emptiness.
     grid_end_expr: sympy.Expr | None = None
+    grid_step_expr: sympy.Expr | None = None
+    unsigned_grid_end: bool = False
+    # A root's logical axis, before multiple tiles may be packed into one CTA.
+    root_axis: PIDInfo | None = None
     # True when the generated extent mask checks both the logical begin and end.
     mask_has_lower_bound: bool = False
+
+    @cached_property
+    def root_tile_count(self) -> str | None:
+        """The logical tile count at root entry, before the kernel body runs."""
+        if self.root_axis is None:
+            return None
+        count = self.root_axis.num_pids_expr(is_device=True)
+        if not isinstance(self.root_axis.numel, str):
+            return count
+        # A tensor bound can be overwritten by the kernel. Sample it outside
+        # the persistent loop, just as the scheduler does for its trip count.
+        fn = DeviceFunction.current()
+        name = fn.new_var("root_tile_count", dce=True)
+        fn.preamble.append(statement_from_string(f"{name} = {count}"))
+        return name
 
     def is_end_matching(self, size: int | torch.SymInt) -> bool:
         expected = _to_sympy(size)
@@ -848,10 +872,19 @@ class DeviceGridState(DeviceLoopOrGridState):
     pending_relocations: list[CuteLaneRelocation] = dataclasses.field(
         default_factory=list
     )
-    # Synthetic reduction lanes materialized as ``cutlass.range_constexpr``
-    # loops OUTSIDE the one-vector tile wrappers (register-tile reductions,
-    # see ``nest_reduction_lane_outside_vector_tiles``).
+    # Lane loops materialized as ``cutlass.range_constexpr`` loops: the
+    # synthetic reduction lanes OUTSIDE the one-vector tile wrappers
+    # (register-tile reductions, see
+    # ``nest_reduction_lane_outside_vector_tiles``) and the component loops
+    # INSIDE a vectorized lane (``component_lane_vars`` below).
     constexpr_lane_vars: set[str] = dataclasses.field(default_factory=set)
+    # Trace-time lane loops that walk the components of each element of the
+    # vectorized lane enclosing them (a backend marks a tile axis it has made
+    # one).  They do not end that lane's vector operations: ``wrap_body``
+    # looks past them for the innermost vectorized lane, and the backend
+    # checks where the operations ended up once the body is placed
+    # (``Backend.demote_grid_tile_vec_stores``).
+    component_lane_vars: set[str] = dataclasses.field(default_factory=set)
     # The thread extents of the root tile's own axes when the grid became
     # active, before the body's reductions added theirs to
     # ``thread_axis_sizes`` (``GenerateAST.set_active_loops``).
@@ -971,6 +1004,7 @@ class DeviceGridState(DeviceLoopOrGridState):
 
     def wrap_body(self, body: list[ast.AST]) -> list[ast.AST]:
 
+        body = CompileEnvironment.current().backend.unroll_grid_lane_loops(self, body)
         needed, kept_setup, spliced_wrappers = self._live_lane_setup(body)
         if self.deferred_vector_ops:
             has_barrier = any(
@@ -984,6 +1018,8 @@ class DeviceGridState(DeviceLoopOrGridState):
             # the innermost live lane only after the entire body is available.
             innermost = None
             for lane_var, _extent in self.lane_loops:
+                if lane_var in self.component_lane_vars:
+                    continue
                 wrapper = self.vec_lane_wrappers.get(lane_var)
                 names = {lane_var}
                 if wrapper is not None:
@@ -1063,6 +1099,16 @@ class DeviceGridState(DeviceLoopOrGridState):
             self.tile_masks,
         )
         rename_groups = _current_rename_groups()
+        backend = CompileEnvironment.current().backend
+        if (
+            scopes
+            and (repeat_read_proof := backend.lane_repeat_read_proof(rename_groups))
+            is not None
+        ):
+            scopes = [
+                dataclasses.replace(scope, repeat_read_proof=repeat_read_proof)
+                for scope in scopes
+            ]
         placement = None
         if (
             live_loops
@@ -1101,7 +1147,6 @@ class DeviceGridState(DeviceLoopOrGridState):
         # statements is moved or dropped afterwards.  Both passes are the
         # backend's (``Backend.demote_grid_tile_vec_stores`` /
         # ``add_lane_nest_barriers``).
-        backend = CompileEnvironment.current().backend
         if placement is None:
             # The full nest keeps every statement inside every loop: a site's
             # later accesses are the body statements after it.
@@ -1239,6 +1284,8 @@ class PersistentReductionState(DeviceLoopOrGridState):
 class TileStrategy:
     _fn: weakref.ReferenceType[DeviceFunction]
     block_ids: list[int]
+    # The blocks to which this root gave Int64 coordinates (_note_root_width).
+    wide_root_blocks: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -1326,16 +1373,21 @@ class TileStrategy:
         return [str(size) for size in self.thread_block_sizes()]
 
     @staticmethod
-    def get_tl_range_kwargs(config: Config, block_idx: int) -> list[str]:
-        """Get the range_extra string for loop unroll factor and num_stages based on config."""
+    def get_tl_range_options(
+        config: Config, block_idx: int
+    ) -> list[tuple[str, object]]:
+        """The ``tl.range`` options (name, value) of the loop over ``block_idx``:
+        unroll factor, warp specialization, num_stages and the rest, from config."""
         env = CompileEnvironment.current()
-        kwargs = []
+        kwargs: list[tuple[str, object]] = []
 
         range_unroll_factor = env.config_spec.range_unroll_factors.config_get(
             config.range_unroll_factors, block_idx, 0
         )
         range_warp_specialize = env.config_spec.range_warp_specialize.config_get(
-            config.range_warp_specializes, block_idx, None
+            CompileEnvironment.current().backend.range_warp_specializes(config),
+            block_idx,
+            None,
         )
         range_num_stages = env.config_spec.range_num_stages.config_get(
             config.range_num_stages, block_idx, 0
@@ -1349,11 +1401,16 @@ class TileStrategy:
             # range pipelines tend to cause CUDA "misaligned address" or
             # "unspecified launch failure" errors. Host-created descriptors
             # do not carry that per-program construction through the range.
-            if range_num_stages > 0 and not config.host_tensor_descriptors:
+            if range_num_stages > 0 and not env.backend.host_tensor_descriptors(config):
                 range_num_stages = 0
             # Host construction has not established that descriptor indexing
-            # is safe with both unrolling and a separate kernel-level pipeline.
-            if range_unroll_factor > 0 and num_stages > 1:
+            # is safe with both unrolling and a separate kernel-level pipeline
+            # (Triton's: gluon has none, its num_stages is the ring's depth).
+            if (
+                range_unroll_factor > 0
+                and num_stages > 1
+                and env.backend.name != "gluon"
+            ):
                 range_unroll_factor = 0
         elif (
             range_num_stages > 1
@@ -1361,46 +1418,52 @@ class TileStrategy:
             and env.block_sizes[block_idx].size
             and env.block_sizes[block_idx].numel.is_number
         ):
-            loop_numel = int(env.block_sizes[block_idx].numel)
-            block_size = int(env.block_sizes[block_idx].from_config_assert(config))
-            if env.backend.effective_num_warps(config) == 1:
+            if env.backend.effective_num_warps(config) != 1:
+                # Multi-warp unrolling plus pipelining can cause CUDA IMA. The
+                # conservative legacy bound, the last tile's remainder over
+                # one unrolled step, is a single stage whenever unrolling is.
+                range_num_stages = 1
+            else:
                 # One-warp kernels have no cross-warp layout hazard. Keep the
                 # pipeline within the number of complete unrolled iterations;
                 # using only the final tile's remainder would collapse every
-                # exactly divisible reduction to one stage.
-                loop_iterations = int(math.ceil(loop_numel / block_size))
-                unrolled_iterations = int(
-                    math.ceil(loop_iterations / range_unroll_factor)
-                )
-                range_num_stages = min(max(1, unrolled_iterations), range_num_stages)
-            else:
-                # Multi-warp unrolling plus pipelining can cause CUDA IMA. Keep
-                # the conservative legacy bound for those kernels.
-                step = range_unroll_factor * block_size
-                last_offset = ((loop_numel - 1) // block_size) * block_size
-                remainder = loop_numel - last_offset
-                range_num_stages = min(
-                    max(1, int(math.ceil(remainder / step))), range_num_stages
-                )
+                # exactly divisible reduction to one stage.  A block with no
+                # size to count by (a scalar the bound kernel does not key,
+                # or a tunable beside a dynamic size) keeps the stages.
+                loop_numel = int(env.block_sizes[block_idx].numel)
+                try:
+                    block_size = env.block_sizes[block_idx].from_config_int(
+                        config, key=False
+                    )
+                except exc.InvalidConfig:
+                    pass
+                else:
+                    loop_iterations = int(math.ceil(loop_numel / block_size))
+                    unrolled_iterations = int(
+                        math.ceil(loop_iterations / range_unroll_factor)
+                    )
+                    range_num_stages = min(
+                        max(1, unrolled_iterations), range_num_stages
+                    )
 
         if range_unroll_factor > 0:
-            kwargs.append(f"loop_unroll_factor={range_unroll_factor}")
+            kwargs.append(("loop_unroll_factor", range_unroll_factor))
         if range_warp_specialize is not None:
-            kwargs.append(f"warp_specialize={range_warp_specialize}")
+            kwargs.append(("warp_specialize", range_warp_specialize))
         if range_num_stages > 0:
-            kwargs.append(f"num_stages={range_num_stages}")
+            kwargs.append(("num_stages", range_num_stages))
 
         range_multi_buffer = env.config_spec.range_multi_buffers.config_get(
             config.range_multi_buffers, block_idx, None
         )
         if range_multi_buffer is not None:
-            kwargs.append(f"disallow_acc_multi_buffer={not range_multi_buffer}")
+            kwargs.append(("disallow_acc_multi_buffer", not range_multi_buffer))
 
         range_flatten = env.config_spec.range_flattens.config_get(
             config.range_flattens, block_idx, None
         )
         if range_flatten is not None:
-            kwargs.append(f"flatten={range_flatten}")
+            kwargs.append(("flatten", range_flatten))
 
         dpf_range = config.get("_triton_range_id_data_partition_factor", None)
         dpf_value = config.get("_triton_range_value_data_partition_factor", None)
@@ -1410,12 +1473,27 @@ class TileStrategy:
             from .compile_environment import warning
 
             if range_supports_data_partition_factor():
-                kwargs.append(f"data_partition_factor={dpf_value}")
+                kwargs.append(("data_partition_factor", dpf_value))
             elif not _warned_data_partition_factor:
                 _warned_data_partition_factor.append(True)
                 warning(exc.TritonOptionUnavailable("data_partition_factor"))
 
         return kwargs
+
+    @staticmethod
+    def get_tl_range_kwargs(config: Config, block_idx: int) -> list[str]:
+        """``get_tl_range_options`` as ``tl.range`` keyword arguments."""
+        return [
+            f"{name}={value}"
+            for name, value in TileStrategy.get_tl_range_options(config, block_idx)
+        ]
+
+    @staticmethod
+    def effective_range_num_stages(config: Config, block_idx: int) -> int:
+        """The stages of the ``tl.range`` loop over ``block_idx``: its
+        ``num_stages`` option, else the kernel's."""
+        options = dict(TileStrategy.get_tl_range_options(config, block_idx))
+        return cast("int", options.get("num_stages", config.num_stages))
 
     @staticmethod
     def get_range_call_str(
@@ -1425,11 +1503,15 @@ class TileStrategy:
         begin: str | None = None,
         end: str,
         step: str | None = None,
+        program_ids: bool = False,
     ) -> str:
         env = CompileEnvironment.current()
 
         # Allow backend to override the range expression entirely
-        backend_range = env.backend.range_str(begin, end, step)
+        emit_range = (
+            env.backend.program_id_range_str if program_ids else env.backend.range_str
+        )
+        backend_range = emit_range(begin, end, step)
         if backend_range is not None:
             return backend_range
 
@@ -1476,6 +1558,7 @@ class TileStrategy:
         state: CodegenState,
         use_proxy_ends: bool = False,
         ends_override: list[object] | None = None,
+        root_axes: Sequence[PIDInfo] = (),
     ) -> dict[int, LoopDimInfo]:
         """Helper to create block_id_to_info dictionary with end bounds.
 
@@ -1594,14 +1677,33 @@ class TileStrategy:
                     end_expr=end_expr,
                 )
 
-        # Root grid arguments carry the absolute logical bounds.
+        # Preserve the declared range, independent of how trips map to CTAs.
         if state.ast_args is None and len(state.proxy_args) == 3:
-            begin_or_end, end, _ = state.proxy_args
+            begin_or_end, end, step = state.proxy_args
             grid_ends = normalize_dim_values(begin_or_end if end is None else end)
-            for block_id, grid_end in zip(self.block_ids, grid_ends, strict=True):
+            steps = (
+                normalize_dim_values(step)
+                if isinstance(step, (list, tuple, torch.Size))
+                else [step] * len(self.block_ids)
+            )
+            for block_id, grid_end, grid_step in zip(
+                self.block_ids, grid_ends, steps, strict=True
+            ):
+                info = block_id_to_info[block_id]
                 if isinstance(grid_end, (int, torch.SymInt, sympy.Expr)):
-                    block_id_to_info[block_id].grid_end_expr = _to_sympy(grid_end)
+                    info.grid_end_expr = _to_sympy(grid_end)
+                elif (
+                    isinstance(grid_end, torch.Tensor)
+                    and grid_end.dtype == torch.uint64
+                ):
+                    info.unsigned_grid_end = True
+                if grid_step is None:
+                    grid_step = 1
+                if isinstance(grid_step, (int, torch.SymInt, sympy.Expr)):
+                    info.grid_step_expr = _to_sympy(grid_step)
 
+        for axis in root_axes:
+            block_id_to_info[axis.block_id].root_axis = axis
         return block_id_to_info
 
     def _setup_block_size_constexpr(
@@ -1637,6 +1739,137 @@ def _clone_lane_loop_with_body(loop: ast.For, body: list[ast.AST]) -> ast.For:
     return cloned
 
 
+def _known_zero_bound(value: object) -> bool:
+    # Testing a scalar tensor or an unbacked SymInt as a Python bool would
+    # specialize the bound while generating its device program.
+    return isinstance(value, (int, sympy.Integer)) and value == 0
+
+
+def _shifted_tile_lane_mask(
+    index: str, start: str, stop: str, *, unsigned: bool = False
+) -> str:
+    # A padded coordinate may wrap below the start. Compare the endpoints
+    # directly; subtracting the start needs an unsigned 64-bit carrier.
+    if unsigned:
+        convert = CompileEnvironment.current().backend.uint64_expr
+        index, start, stop = convert(index), convert(start), convert(stop)
+    lower = f"(({index}) >= ({start}))"
+    # Every signed lane is below this exclusive stop.
+    if not unsigned and stop == str(2**63):
+        return f"({lower})"
+    return f"({lower} & (({index}) < ({stop})))"
+
+
+def _dynamic_shift(begin: object, end: object) -> bool:
+    if isinstance(begin, ast.Constant):
+        begin = begin.value
+    if (
+        begin is None
+        or _known_zero_bound(begin)
+        or (isinstance(begin, str) and begin == "0")
+    ):
+        return False
+    return not (
+        isinstance(begin, (int, sympy.Integer))
+        and isinstance(end, (int, sympy.Integer))
+    )
+
+
+def _unit_grid_step(step: object) -> bool:
+    return step is None or isinstance(step, (int, sympy.Integer)) and step == 1
+
+
+def _tile_padding_can_wrap(
+    begin: object, end: object, block_size: SymIntLike, dtype: torch.dtype
+) -> bool:
+    if isinstance(block_size, int):
+        limit = torch.iinfo(dtype).max
+        if block_size == 1 or (
+            isinstance(begin, (int, sympy.Integer))
+            and (limit + 1 - int(begin)) % block_size == 0
+        ):
+            # The first unrepresentable index is itself a tile boundary.
+            return False
+        if isinstance(end, (int, sympy.Integer)):
+            return int(end) - 1 + (block_size - 1) > limit
+    return True
+
+
+def _unsigned_range_bounds(begin: object, end: object) -> bool:
+    bounds = (begin, end)
+    if not any(isinstance(v, torch.Tensor) and v.dtype == torch.uint64 for v in bounds):
+        return False
+    # A UInt64 load uses all 64 bits; a signed endpoint could require a 65th
+    # bit for either the coordinate domain or the distance.
+    for v in bounds:
+        if isinstance(v, torch.Tensor) and v.dtype in (
+            torch.uint8,
+            torch.uint16,
+            torch.uint32,
+            torch.uint64,
+        ):
+            continue
+        if isinstance(v, (int, sympy.Integer)) and 0 <= int(v) < 2**64:
+            continue
+        if isinstance(
+            v, torch.SymInt
+        ) and CompileEnvironment.current().known_nonnegative(_to_sympy(v)):
+            continue
+        raise exc.InvalidConfig("UInt64 range bounds must both be known nonnegative")
+    return True
+
+
+def _range_tensor_value(value: torch.Tensor) -> str:
+    backend = CompileEnvironment.current().backend
+    arg = DeviceFunction.current().tensor_arg(value)
+    loaded = backend.scalar_load_expr(arg.name)
+    # Boolean tensors may store any nonzero byte for True.
+    return f"({loaded} != 0)" if value.dtype == torch.bool else loaded
+
+
+def _root_coordinate(
+    name: str, expression: str, begin: object, end: object, step: object
+) -> str:
+    if not _unsigned_range_bounds(begin, end):
+        return expression
+    backend = CompileEnvironment.current().backend
+    # A positive range never reaches its stop, and a negative range cannot exceed
+    # its start. A loaded UInt64 on the other side may make this range empty.
+    stride = 1 if step is None else step
+    if isinstance(stride, (int, sympy.Integer)):
+        limit = end if stride > 0 else begin
+        if isinstance(limit, (torch.SymInt, torch.Tensor)):
+            if not isinstance(limit, torch.Tensor) or limit.dtype != torch.uint64:
+                return backend.bounded_uint64_grid_expr(expression)
+        elif isinstance(limit, (int, sympy.Integer)) and int(limit) < 2**63 + int(
+            stride > 0
+        ):
+            return backend.bounded_uint64_grid_expr(expression)
+    return backend.unbounded_uint64_grid_expr(name, expression)
+
+
+def host_grid_axes(
+    begins: Sequence[object], ends: Sequence[object], steps: Sequence[object]
+) -> Iterable[tuple[sympy.Expr, sympy.Expr, sympy.Expr | None]]:
+    """Host-known endpoints and stride direction for Cartesian emptiness checks."""
+    host = HostFunction.current()
+
+    def operand(v: object) -> sympy.Expr | None:
+        if isinstance(v, (int, torch.SymInt, sympy.Expr)):
+            expr = _to_sympy(v)
+            if host.is_host_scalar_expr(expr):
+                return expr
+        return None
+
+    for begin, end, step in zip(begins, ends, steps, strict=True):
+        lo, hi = operand(begin), operand(end)
+        if lo is not None and hi is not None:
+            # A nonzero unsigned device stride advances; zero is checked on device.
+            if isinstance(step, torch.Tensor) and not step.dtype.is_signed:
+                step = 1
+            yield lo, hi, operand(1 if step is None else step)
+
+
 class BlockSizeTileStrategy(TileStrategy):
     def __init__(
         self,
@@ -1651,6 +1884,460 @@ class BlockSizeTileStrategy(TileStrategy):
         )
         self.block_size = block_size
         self.loop_order = loop_order
+
+    @staticmethod
+    def _literal_empty_axes(
+        begins: Sequence[object], ends: Sequence[object], steps: Sequence[object]
+    ) -> bool:
+        for lo, hi, step in zip(begins, ends, steps, strict=True):
+            # Equal endpoints admit no coordinate in either direction, even
+            # if the stride is device-loaded. Zero strides are checked separately.
+            if (
+                isinstance(lo, (int, torch.SymInt, sympy.Expr))
+                and isinstance(hi, (int, torch.SymInt, sympy.Expr))
+                and _to_sympy(lo) == _to_sympy(hi)
+            ):
+                return True
+            st = 1 if step is None else step
+            if (
+                isinstance(lo, (int, sympy.Integer))
+                and isinstance(hi, (int, sympy.Integer))
+                and isinstance(st, (int, sympy.Integer))
+                and st
+                and not range(int(lo), int(hi), int(st))
+            ):
+                return True
+        return False
+
+    def _scalar_root_grid(self) -> bool:
+        from .ast_extension import ExtendedAST
+        from .type_info import GridIndexType
+        from .type_info import IterType
+        from .type_info import SequenceType
+
+        type_info = ExtendedAST.current()[-1]._type_info
+        assert isinstance(type_info, IterType)
+        inner = (
+            type_info.inner.unpack()
+            if isinstance(type_info.inner, SequenceType)
+            else [type_info.inner]
+        )
+        return all(isinstance(value, GridIndexType) for value in inner)
+
+    def _root_offset_statements(
+        self,
+        name: str,
+        offset: str,
+        begin: object,
+        end: object,
+        step: object,
+    ) -> list[str]:
+        result = []
+        if (
+            isinstance(end, torch.Tensor)
+            and end.dtype == torch.uint64
+            and not self._scalar_root_grid()
+        ):
+            # Vector indices are signed. A tile may end at 2**63: its
+            # exclusive edge is UInt64 but its last live lane still fits.
+            # Only reached tiles need coordinates.
+            backend = CompileEnvironment.current().backend
+            u64 = backend.uint64_expr
+            stop = u64(self._expr_str(end))
+            failure = backend.device_error_stmt(
+                "tiled root coordinates exceed signed Int64"
+            )
+            result.append(f"if {stop} > {u64(str(2**63))}:\n    {failure}")
+            offset = backend.cast_expr(offset, backend.dtype_str(torch.int64))
+        else:
+            offset = _root_coordinate(name, offset, begin, end, step)
+        result.append(f"{name} = {offset}")
+        return result
+
+    def _nonnegative_extent(self, count: sympy.Expr, *, root: bool) -> sympy.Expr:
+        if CompileEnvironment.current().known_nonnegative(count):
+            return count
+        if root and HostFunction.current().is_host_scalar_expr(count):
+            # A kernel parameter can shadow the Python builtin max.
+            clipped = sympy.Piecewise((count, sympy.Gt(count, 0)), (0, True))
+            self.fn.root_grid_operand(clipped, "grid_extent")
+            return clipped
+        return sympy.Max(0, count)
+
+    def _range_numel_expr(
+        self,
+        begin: object,
+        end: object,
+        step: object | None,
+        *,
+        root_axes: tuple[Sequence[object], Sequence[object], Sequence[object]]
+        | None = None,
+    ) -> sympy.Expr | str:
+        begin_expr = (
+            _to_sympy(begin)
+            if isinstance(begin, (int, torch.SymInt, sympy.Expr))
+            else None
+        )
+        end_expr = (
+            _to_sympy(end) if isinstance(end, (int, torch.SymInt, sympy.Expr)) else None
+        )
+        diff_expr = (
+            sympy.Add(end_expr, sympy.Mul(-1, begin_expr))
+            if begin_expr is not None and end_expr is not None
+            else None
+        )
+        if step is None:
+            stride = sympy.Integer(1)
+        elif isinstance(step, (int, torch.SymInt, sympy.Expr)):
+            stride = _to_sympy(step)
+        else:
+            assert isinstance(step, torch.Tensor) and step.ndim == 0
+            stride = None
+            if root_axes is not None:
+                self.fn.check_grid_error(
+                    f"({self._expr_str(step)}) == 0", "range() arg 3 must not be zero"
+                )
+        if root_axes is not None and self._literal_empty_axes(*root_axes):
+            return sympy.S.Zero
+        if (
+            root_axes is not None
+            and begin_expr is not None
+            and end_expr is not None
+            and stride is not None
+            and (
+                begin_expr.free_symbols or end_expr.free_symbols or stride.free_symbols
+            )
+            and not (
+                begin_expr == 0
+                and stride == 1
+                and (
+                    isinstance(end_expr, sympy.Symbol)
+                    # An existing host name already carries the exact trip count.
+                    or (
+                        end_expr in HostFunction.current().expr_to_origin
+                        and CompileEnvironment.current().known_nonnegative(end_expr)
+                    )
+                )
+            )
+        ):
+
+            def host(axis: tuple[sympy.Expr, sympy.Expr, sympy.Expr | None]) -> str:
+                lo, hi, st = axis
+                return ", ".join(
+                    (
+                        self.fn.root_grid_operand(lo, "grid_bound"),
+                        self.fn.root_grid_operand(hi, "grid_bound"),
+                        "None"
+                        if st is None
+                        else self.fn.root_grid_operand(st, "grid_stride"),
+                    )
+                )
+
+            axis = (begin_expr, end_expr, stride)
+            others = [
+                f"({host(other)})"
+                for other in host_grid_axes(*root_axes)
+                if other != axis
+            ]
+            args = ", ".join((host(axis), *others))
+            return self.fn.host_grid_arg(
+                "grid_length", f"helion.runtime._grid_range_length({args})"
+            )
+        if diff_expr is not None and stride is not None and not stride.free_symbols:
+            count = (
+                diff_expr
+                if stride == 1
+                else sympy.ceiling(sympy.Mul(diff_expr, sympy.Pow(stride, -1)))
+            )
+            # Per-axis range lengths cannot be negative. Flattening an even
+            # number of empty ranges must not turn them into a live block.
+            return self._nonnegative_extent(count, root=root_axes is not None)
+
+        def bound(value: object, *, compare: bool = False) -> str:
+            text = self._expr_str(value)
+            if isinstance(value, torch.Tensor) and value.dtype in (
+                torch.bool,
+                torch.int8,
+                torch.int16,
+                torch.uint8,
+                torch.uint16,
+                torch.uint32,
+            ):
+                # Triton requires matching signedness for tensor PID division.
+                backend = CompileEnvironment.current().backend
+                return backend.cast_expr(text, backend.dtype_str(torch.int64))
+            if (
+                isinstance(value, torch.Tensor)
+                and value.dtype != torch.int64
+                and (
+                    compare
+                    or not _known_zero_bound(begin)
+                    or stride is None
+                    or stride == -1
+                )
+            ):
+                # Subtract loaded Int32 operands in the signed coordinate type.
+                backend = CompileEnvironment.current().backend
+                return backend.cast_expr(text, backend.dtype_str(torch.int64))
+            return text
+
+        def step_expr(value: object) -> str:
+            text = self._expr_str(value)
+            if not isinstance(value, torch.Tensor):
+                return text
+            backend = CompileEnvironment.current().backend
+            if value.dtype == torch.uint64:
+                # The logical stride may be positive even when its carrier is negative.
+                return backend.uint64_expr(text)
+            if value.dtype != torch.int64:
+                return backend.cast_expr(text, backend.dtype_str(torch.int64))
+            return text
+
+        def narrow_endpoint(value: object) -> bool:
+            if isinstance(value, torch.Tensor):
+                # The difference of two at-most-32-bit integers fits Int64.
+                return value.element_size() <= 4
+            if isinstance(value, (int, sympy.Integer)):
+                return -(2**31) <= int(value) < 2**31
+            return False
+
+        unsigned = _unsigned_range_bounds(begin, end)
+        safe_zero_origin = (
+            _known_zero_bound(begin)
+            and isinstance(stride, sympy.Integer)
+            # range(0, INT64_MIN, -1) has 2**63 elements.
+            and (stride != -1 or narrow_endpoint(end))
+        )
+        if (
+            unsigned
+            or (isinstance(step, torch.Tensor) and step.dtype == torch.uint64)
+            or (
+                not safe_zero_origin
+                and not (narrow_endpoint(begin) and narrow_endpoint(end))
+            )
+        ):
+            # Signed subtraction can wrap before an emptiness test. Compare the
+            # signed endpoints first and subtract in the unsigned domain: a
+            # positive distance can span all 64 bits even when its trip count
+            # fits in a signed index (for example, with stride two).
+            backend = CompileEnvironment.current().backend
+
+            def u64(text: str) -> str:
+                return backend.uint64_expr(text)
+
+            def distance(hi: str, lo: str) -> str:
+                return f"({u64(hi)} - {u64(f'min({hi}, {lo})')})"
+
+            lo, hi = bound(begin), bound(end)
+            if unsigned:
+                lo, hi = u64(self._expr_str(begin)), u64(self._expr_str(end))
+            if isinstance(stride, sympy.Integer):
+                n = distance(hi, lo) if stride > 0 else distance(lo, hi)
+                magnitude = str(abs(int(stride)))
+            else:
+                st = step_expr(step)
+                positive = f"(({st}) > 0)"
+                n = backend.where_expr(positive, distance(hi, lo), distance(lo, hi))
+                magnitude = backend.where_expr(
+                    positive, u64(st), f"({u64('0')} - {u64(st)})"
+                )
+            length = (
+                n
+                if magnitude == "1"
+                else f"(({n}) // ({magnitude}) + (({n}) % ({magnitude}) != 0))"
+            )
+            if (
+                not unsigned
+                and isinstance(end, (int, sympy.Integer))
+                and int(end) == 2**63
+                and isinstance(begin, torch.Tensor)
+            ):
+                # The exclusive stop is greater than every signed start. Use
+                # the inclusive distance, which fits even for INT64_MIN.
+                maximum = u64(str(2**63 - 1))
+                gap = f"({maximum} - {u64(bound(begin))})"
+                last = gap if magnitude == "1" else f"(({gap}) // ({magnitude}))"
+                forward = f"(min({last}, {maximum}) + {u64('1')})"
+                if isinstance(stride, sympy.Integer):
+                    length = forward if stride > 0 else u64("0")
+                else:
+                    length = backend.where_expr(
+                        f"({step_expr(step)}) > 0", forward, u64("0")
+                    )
+            if root_axes is not None:
+
+                def limits(bound: object) -> tuple[int, int]:
+                    if isinstance(bound, (int, sympy.Integer)):
+                        return int(bound), int(bound)
+                    if isinstance(bound, torch.Tensor) and bound.dtype == torch.bool:
+                        return 0, 1
+                    dtype = (
+                        bound.dtype if isinstance(bound, torch.Tensor) else torch.int64
+                    )
+                    info = torch.iinfo(dtype)
+                    return info.min, info.max
+
+                first, last = limits(begin), limits(end)
+                if isinstance(stride, sympy.Integer):
+                    span = last[1] - first[0] if stride > 0 else first[1] - last[0]
+                    max_count = -(-span // abs(int(stride)))
+                else:
+                    max_count = max(last[1] - first[0], first[1] - last[0])
+                if max_count >= 2**63:
+                    live = []
+                    for b, e, sibling_step in zip(*root_axes, strict=True):
+                        if b is begin and e is end and sibling_step is step:
+                            continue
+                        left, right = bound(b, compare=True), bound(e, compare=True)
+                        if _unsigned_range_bounds(b, e):
+                            left, right = u64(left), u64(right)
+                        # A literal exclusive edge may lie outside the signed
+                        # device type. Fold provable order before rendering a
+                        # comparison that would try to convert that literal.
+                        b_min, b_max = limits(b)
+                        e_min, e_max = limits(e)
+                        if b_max < e_min:
+                            ascending, descending = "True", "False"
+                        elif b_min > e_max:
+                            ascending, descending = "False", "True"
+                        else:
+                            ascending = f"(({left}) < ({right}))"
+                            descending = f"(({left}) > ({right}))"
+                        st = 1 if sibling_step is None else sibling_step
+                        if isinstance(st, (int, sympy.Integer)):
+                            live.append(ascending if int(st) > 0 else descending)
+                        else:
+                            live.append(
+                                backend.where_expr(
+                                    f"({step_expr(st)}) > 0", ascending, descending
+                                )
+                            )
+                    self.fn.check_grid_length(length, live)
+            return backend.cast_expr(length, backend.dtype_str(torch.int64))
+
+        delta = f"(({bound(end)}) - ({bound(begin)}))"
+        if stride == 1:
+            return f"max(0, {delta})"
+        step_text = step_expr(step)
+        # Divide same-sign values on reached ranges: Python floor division and
+        # a backend's truncating division agree there. Subtract one in the
+        # direction of travel before dividing, without negating a signed minimum.
+        if isinstance(stride, sympy.Integer) and int(stride) > 0:
+            return f"((max(1, {delta}) - 1) // ({step_text}) + ({delta} > 0))"
+        if isinstance(stride, sympy.Integer) and int(stride) < 0:
+            return f"((min(-1, {delta}) + 1) // ({step_text}) + ({delta} < 0))"
+        # For a live stride its sign is unknown. Round a nonempty quotient up
+        # exactly when there is a remainder; an opposite-sign quotient clamps
+        # to zero under either host or device integer division.
+        return (
+            f"max(0, ({delta} // ({step_text})) + "
+            f"((({delta} < 0) == (({step_text}) < 0)) & "
+            f"(({delta} % ({step_text})) != 0)))"
+        )
+
+    def _expr_str(self, value: object) -> str:
+        raise NotImplementedError
+
+    def _coordinate_step_expr(self, step: object) -> str:
+        # The stride's sign determines the trip count, but its bit pattern
+        # alone determines a reachable coordinate. Keep a UInt64 stride from
+        # turning a negative signed origin into an unsigned program value.
+        value = self._expr_str(step)
+        if isinstance(step, torch.Tensor) and step.dtype == torch.uint64:
+            backend = CompileEnvironment.current().backend
+            return backend.cast_expr(value, backend.dtype_str(torch.int64))
+        return value
+
+    def _note_root_width(self, block_ids: Sequence[int], dtype: str) -> None:
+        """Note the blocks to which this root gives Int64 coordinates, whose
+        offsets a block pointer before Triton 3.8 narrows
+        (``BlockedSubscriptIndexing.wide_axes``)."""
+        env = CompileEnvironment.current()
+        if dtype == env.backend.root_coordinate_type_str(torch.int64):
+            self.wide_root_blocks = self.wide_root_blocks | frozenset(block_ids)
+
+    def _root_coordinate_dtype(
+        self,
+        begin: object,
+        end: object,
+        step: object,
+        tile_width: SymIntLike = 1,
+        *,
+        relative_mask: bool = False,
+        empty_root: bool = False,
+    ) -> str:
+        env = CompileEnvironment.current()
+        # A physical tile forms padded lanes before masking them. Even if
+        # both storage and the loaded stop fit Int8, lane 255 does not.
+        index_dtype = env.index_dtype
+        if torch.iinfo(index_dtype).bits < 32:
+            index_dtype = torch.int32
+        index_type = env.backend.index_type_str(index_dtype)
+        if empty_root:
+            return index_type
+        if isinstance(end, torch.Tensor) and end.dtype in (
+            torch.uint32,
+            torch.int64,
+            torch.uint64,
+        ):
+            # An independently loaded bound can address more coordinates than
+            # a tensor in the loop body. Preserve its width in the lane grid.
+            return env.backend.root_coordinate_type_str(torch.int64)
+        # Ordinary zero-based grids already use the selected tensor index type.
+        # A shifted or strided grid can cross its boundary even on tiny tensors.
+        if _unsigned_range_bounds(begin, end):
+            return env.backend.root_coordinate_type_str(torch.int64)
+        if (
+            _known_zero_bound(begin)
+            and _unit_grid_step(step)
+            and not isinstance(end, (int, sympy.Integer))
+        ):
+            if isinstance(end, torch.Tensor):
+                return index_type
+            if isinstance(end, (torch.SymInt, sympy.Expr)):
+                info = HostFunction.current().expr_to_origin.get(_to_sympy(end))
+                if (
+                    info is not None
+                    and isinstance(info.origin, TensorSizeOrigin)
+                    and not env.wide_empty_grid
+                ):
+                    return index_type
+        stride = 1 if step is None else step
+        if (
+            isinstance(begin, (int, sympy.Integer))
+            and isinstance(end, (int, sympy.Integer))
+            and isinstance(stride, (int, sympy.Integer))
+            and stride != 0
+        ):
+            coords = range(int(begin), int(end), int(stride))
+            if not coords:
+                return index_type
+            first, last = coords[0], coords[-1]
+            if stride == 1:
+                # The final tile forms every lane's coordinate *before* it
+                # masks. A wrapped padded index could compare below the end.
+                if not isinstance(tile_width, int):
+                    width = env.config_constants(_to_sympy(tile_width), self.fn.config)
+                    if not isinstance(width, sympy.Integer):
+                        return env.backend.root_coordinate_type_str(torch.int64)
+                    tile_width = int(width)
+                last += -(last - first + 1) % tile_width
+            # The physical PID is multiplied before adding the origin.
+            for dtype in (index_dtype, torch.int64):
+                # The ordinary flat mask compares the relative lane offset
+                # against the trip count. If that offset fits, an inactive
+                # absolute lane may wrap at Int64 without passing the mask.
+                absolute_last = (
+                    coords[-1] if relative_mask and dtype == torch.int64 else last
+                )
+                operands = (first, absolute_last, last - first, int(stride))
+                limits = torch.iinfo(dtype)
+                if all(limits.min <= x <= limits.max for x in operands):
+                    if dtype == index_dtype and first >= 0 and stride > 0:
+                        return index_type
+                    return env.backend.root_coordinate_type_str(dtype)
+            raise exc.InvalidConfig("root grid coordinate arithmetic exceeds Int64")
+        return env.backend.root_coordinate_type_str(torch.int64)
 
     def _reorder(self, block_ids: list[_T]) -> list[_T]:
         if len(block_ids) <= 1:
@@ -1687,7 +2374,7 @@ class BlockSizeTileStrategy(TileStrategy):
         else:
             raise NotImplementedError(f"Unsupported end type: {type(end)}")
 
-        if begin == 0:
+        if _known_zero_bound(begin):
             # Simple case: numel = end
             return end_expr  # type: ignore[return-value]
         if isinstance(begin, torch.Tensor):
@@ -1908,7 +2595,25 @@ class BlockSizeTileStrategy(TileStrategy):
             return WorklistProgramIDs(upper_expr=str(env.compact_worklist_upper))
         pid_type = self.fn.config.pid_type
         if pid_type == "xyz":
-            assert 1 < len(self.block_ids) <= 3
+            # The config spec offers xyz only for one root of 2 or 3 dims, or
+            # for roots the backend launches separately; a config written or
+            # saved for another kernel can still ask for it.
+            if not 1 < len(self.block_ids) <= 3:
+                dims = len(self.block_ids)
+                raise exc.InvalidConfig(
+                    "pid_type='xyz' can only be used with a root loop of 2 or 3 "
+                    f"dims, got a root loop of {dims} dim{'' if dims == 1 else 's'}"
+                )
+            # Roots that share program IDs launch one flat grid and each
+            # finds its tiles from the shared pid, which XYZProgramIDs never
+            # reads.
+            if isinstance(self.fn.pid, ForEachProgramID) and not (
+                env.backend.roots_fissioned(env)
+            ):
+                raise exc.InvalidConfig(
+                    "pid_type='xyz' can only be used with one root loop, got "
+                    "several root loops that share program IDs"
+                )
             return XYZProgramIDs()
         backend_pid = env.backend.create_program_ids(self.fn, pid_type, self.block_ids)
         if backend_pid is not None:
@@ -1937,11 +2642,15 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         assert isinstance(block_size, (int, torch.SymInt))
         super().__init__(fn, block_ids, block_size, loop_order)
         env = CompileEnvironment.current()
-        self._mask_elidable = not env.backend.force_tile_mask() and env.known_multiple(
-            functools.reduce(  # pyrefly: ignore[incompatible-overload-residual]
-                operator.mul, [env.block_sizes[i].numel for i in block_ids]
-            ),
-            block_size,
+        sizes = [
+            _to_sympy(size)
+            for i in block_ids
+            if isinstance(size := env.block_sizes[i].size, (int, torch.SymInt))
+        ]
+        self._mask_elidable = (
+            not env.backend.force_tile_mask()
+            and len(sizes) == len(block_ids)
+            and env.known_multiple(sympy.Mul(*sizes), block_size)
         )
         # Elision also requires that no sibling section launches this
         # strategy's thread axis wider than the tile, which is unknowable
@@ -1951,6 +2660,7 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         self._mask_var: str | None = self.new_var("mask", dce=True)
         self._offsets_var = self.new_var("offsets", dce=True)
         self._grid_origin_vars: dict[int, str] = {}
+        self._shifted_scalar_axes: set[int] = set()
         # The trip count each block's index is decoded from the flat offset
         # with, recorded by the codegen.
         self.trip_counts: dict[int, sympy.Expr | str] = {}
@@ -1976,6 +2686,24 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
             )
         return self._grid_origin_vars[block_idx]
 
+    @staticmethod
+    def _root_indices() -> tuple[TypeInfo, ...]:
+        from .ast_extension import ExtendedAST
+        from .type_info import IterType
+        from .type_info import SequenceType
+
+        info = ExtendedAST.current()[-1]._type_info
+        if not isinstance(info, IterType):
+            return ()
+        if isinstance(info.inner, SequenceType):
+            return tuple(info.inner.unpack())
+        return (info.inner,)
+
+    @classmethod
+    def _single_root_index(cls) -> TypeInfo | None:
+        axes = cls._root_indices()
+        return axes[0] if len(axes) == 1 else None
+
     def _record_grid_origins(
         self,
         state: CodegenState,
@@ -1983,18 +2711,39 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         block_size_var: str,
         begins: list[object],
         steps: list[object | None],
+        *,
+        walks_elements: bool = False,
     ) -> None:
+        from .type_info import TileIndexType
+
+        if self.block_size == 1:
+            self._shifted_scalar_axes.update(
+                axis
+                for axis, begin, step in zip(self.block_ids, begins, steps, strict=True)
+                if not _known_zero_bound(begin) or not _unit_grid_step(step)
+            )
         if not CompileEnvironment.current().backend.tracks_flat_grid_origins():
             return
         if self.block_size == 1:
             # A singleton flat tile is a singleton Cartesian tile on every
             # axis, including nonzero begins and scalar iteration strides.
             self._grid_origin_vars.update(self.index_vars)
-        elif len(self.block_ids) == 1 and steps[0] in (None, 1):
+        elif len(self.block_ids) == 1 and (
+            _unit_grid_step(steps[0])
+            or (
+                # A fixed hl.tile width steps between contiguous tiles. An
+                # hl.grid step of the same value strides between scalar indices.
+                walks_elements
+                and type(steps[0]) is int
+                and isinstance(self.block_size, int)
+                and steps[0] == self.block_size
+                and type(self._single_root_index()) is TileIndexType
+            )
+        ):
             block_id = self.block_ids[0]
             origin = self.offset_vars[block_id]
             expression = f"({pid_var}) * ({block_size_var})"
-            if begins[0] != 0:
+            if not _known_zero_bound(begins[0]):
                 expression = f"({self._expr_str(begins[0])}) + ({expression})"
             state.add_statement(f"{origin} = {expression}")
             self._grid_origin_vars[block_id] = origin
@@ -2035,61 +2784,49 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
     def _uses_thread_axis(self) -> bool:
         return not (isinstance(self.block_size, int) and self.block_size == 1)
 
+    def _walks_flat_elements(self) -> bool:
+        return (
+            len(self.block_ids) == 1
+            and self._uses_thread_axis()
+            and CompileEnvironment.current().backend.flat_strided_tile_walks_elements()
+        )
+
+    def _wide_flat_index(self, numel: sympy.Expr | str) -> bool:
+        if len(self.block_ids) == 1:
+            return False
+        if isinstance(numel, str):
+            return True
+        size = CompileEnvironment.current().specialize_expr(numel)
+        if isinstance(size, sympy.Integer) and int(size) >= 2**63:
+            raise exc.InvalidConfig(FLAT_GRID_ELEMENT_LIMIT)
+        return not isinstance(size, sympy.Integer) or int(size) >= 2**31
+
     def _numel_str(self, state: CodegenState, value: sympy.Expr | str) -> str:
         if isinstance(value, str):
             return value
         return state.sympy_expr(value)
 
-    def _range_trip_count(
+    def _decode_flat_index(
         self,
-        begin: object,
-        end: object,
-        step: object | None,
-    ) -> sympy.Expr | str:
-        return self._range_numel_expr(begin, end, step)
-
-    def _range_numel_expr(
-        self, begin: object, end: object, step: object | None
-    ) -> sympy.Expr | str:
-        begin_expr = (
-            _to_sympy(begin)
-            if isinstance(begin, (int, torch.SymInt, sympy.Expr))
-            else None
-        )
-        end_expr = (
-            _to_sympy(end) if isinstance(end, (int, torch.SymInt, sympy.Expr)) else None
-        )
-        diff_expr = (
-            sympy.Add(end_expr, sympy.Mul(-1, begin_expr))
-            if begin_expr is not None and end_expr is not None
-            else None
-        )
-        if step is None or step == 1:
-            if diff_expr is not None:
-                return diff_expr
-            return f"(({self._expr_str(end)}) - ({self._expr_str(begin)}))"
-        assert isinstance(step, (int, torch.SymInt, sympy.Expr))
-        step_expr = _to_sympy(step)
-        if getattr(step_expr, "free_symbols", None):
-            return (
-                f"((({self._expr_str(end)}) - ({self._expr_str(begin)})) + "
-                f"({self._expr_str(step)}) - 1) // ({self._expr_str(step)})"
-            )
-        if diff_expr is not None:
-            return sympy.ceiling(sympy.Mul(diff_expr, sympy.Pow(step_expr, -1)))
-        return (
-            f"((({self._expr_str(end)}) - ({self._expr_str(begin)})) + "
-            f"({self._expr_str(step)}) - 1) // ({self._expr_str(step)})"
-        )
+        state: CodegenState,
+        offset: str,
+        preceding: sympy.Expr | str,
+        extent: sympy.Expr | str,
+        wrap: bool,
+    ) -> str:
+        if extent == 0 or preceding == 0:
+            return "0"  # An empty Cartesian product has no coordinate to decode.
+        if preceding != sympy.S.One:
+            offset = f"({offset}) // ({self._numel_str(state, preceding)})"
+        if wrap:
+            offset = f"({offset}) % ({self._numel_str(state, extent)})"
+        return offset
 
     def _expr_str(self, value: object) -> str:
         if isinstance(value, (int, torch.SymInt, sympy.Expr)):
             return self.fn.sympy_expr(_to_sympy(value))
         if isinstance(value, torch.Tensor):
-            tensor_arg = DeviceFunction.current().tensor_arg(value)
-            return CompileEnvironment.current().backend.scalar_load_expr(
-                tensor_arg.name
-            )
+            return _range_tensor_value(value)
         if isinstance(value, str):
             return value
         raise NotImplementedError(f"{type(value)} is not implemented.")
@@ -2121,7 +2858,16 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
             )
             ends_arg = state.proxy_args[1]
         ends = list(ends_arg) if isinstance(ends_arg, (list, tuple)) else [ends_arg]
-        steps = self._normalize_loop_steps(state.proxy_args[2], len(self.block_ids))
+        from .type_info import TileIndexType
+
+        axes = self._root_indices()
+        # A flattened tile walks element coordinates. Its explicit block sizes
+        # describe the physical tile, while an hl.grid step strides coordinates.
+        steps: list[object | None] = (
+            [None] * len(self.block_ids)
+            if axes and all(isinstance(axis, TileIndexType) for axis in axes)
+            else self._normalize_loop_steps(state.proxy_args[2], len(self.block_ids))
+        )
         assert len(begins) == len(self.block_ids)
         assert len(ends) == len(self.block_ids)
         return begins, ends, steps
@@ -2171,39 +2917,52 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         ):
             # A strided single-block tile on a thread axis may walk the
             # elements of its range rather than its trips.
-            elementwise_tile = (
-                env.backend.flat_strided_tile_walks_elements()
-                and len(block_ids) == 1
-                and self._uses_thread_axis()
-                and step not in (None, 1)
-            )
-            numel = (
-                self._range_numel_expr(begin, end, None)
-                if elementwise_tile
-                else self._range_trip_count(begin, end, step)
+            elementwise_tile = self._walks_flat_elements() and not _unit_grid_step(step)
+            numel = self._range_numel_expr(
+                begin,
+                end,
+                None if elementwise_tile else step,
+                root_axes=(begins, ends, steps) if state.ast_args is None else None,
             )
             self.trip_counts[block_idx] = numel
             block_index_var = self.index_var(block_idx)
-            expr = offsets_var
-            if total_numel != sympy.S.One:
-                expr = f"({expr}) // ({self._numel_str(state, total_numel)})"
-            if i + 1 < len(block_ids):
-                expr = f"({expr}) % ({self._numel_str(state, numel)})"
-            step_expr = self._expr_str(step) if step not in (None, 1) else None
+            expr = self._decode_flat_index(
+                state, offsets_var, total_numel, numel, i + 1 < len(block_ids)
+            )
+            step_expr = (
+                self._coordinate_step_expr(step) if not _unit_grid_step(step) else None
+            )
             if step_expr is not None and not elementwise_tile:
                 expr = f"({expr}) * ({step_expr})"
-            if begin != 0:
+            if not _known_zero_bound(begin):
                 expr = f"({self._expr_str(begin)}) + ({expr})"
-            statements.append(statement_from_string(f"{block_index_var} = {expr}"))
+            if state.ast_args is None:
+                statements.extend(
+                    statement_from_string(stmt)
+                    for stmt in self._root_offset_statements(
+                        block_index_var, expr, begin, end, step
+                    )
+                )
+            else:
+                statements.append(statement_from_string(f"{block_index_var} = {expr}"))
             if isinstance(total_numel, str) or isinstance(numel, str):
+                prior, axis = (
+                    self._numel_str(state, total_numel),
+                    self._numel_str(state, numel),
+                )
                 total_numel = (
-                    f"({self._numel_str(state, total_numel)})"
-                    f" * ({self._numel_str(state, numel)})"
+                    self.fn.grid_factor_product(prior, axis)
+                    if state.ast_args is None and total_numel != 1
+                    else f"({prior}) * ({axis})"
                 )
             else:
                 assert isinstance(total_numel, sympy.Expr)
                 assert isinstance(numel, sympy.Expr)
-                total_numel = sympy.Mul(total_numel, numel)
+                total_numel = (
+                    self.fn.root_grid_product(total_numel, numel)
+                    if state.ast_args is None
+                    else sympy.Mul(total_numel, numel)
+                )
 
         mask_var = self.mask_var(-1)
         if mask_var is not None:
@@ -2230,97 +2989,85 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         """
         return self._compute_thread_axis_offset(self.fn.codegen.active_device_loops)
 
+    def _append_flat_root_axis(
+        self, pids: ProgramIDs, axis: PIDInfo
+    ) -> tuple[PIDInfo, ...]:
+        pids.append(axis)
+        # A single flattened axis is still a logical tile. Observing tile.count
+        # disables flattening several dimensions into one physical axis.
+        return (axis,) if len(self.block_ids) == 1 else ()
+
+    def _root_offsets(
+        self, state: CodegenState, pid: str, block: str, dtype: str
+    ) -> None:
+        # An independent arange can use the physical thread axis when the
+        # grid contributes no threads. All those lanes share one grid point.
+        backend = CompileEnvironment.current().backend
+        if backend.single_thread_tile_claims_axis() or self._uses_thread_axis():
+            offsets = backend.arange_expr(
+                self._offsets_var, pid, block, dtype, axis=self._flat_thread_axis()
+            )
+        else:
+            offsets = f"{self._offsets_var} = ({pid}) * ({block})"
+        state.add_statement(offsets)
+
     def codegen_grid(self, state: CodegenState) -> DeviceGridState:
         assert state.ast_args is None
 
-        from .ast_extension import ExtendedAST
         from .type_info import GridIndexType
-        from .type_info import IterType
-        from .type_info import SequenceType
 
-        type_info = ExtendedAST.current()[-1]._type_info
-        scalar_grid_loop = False
-        if isinstance(type_info, IterType):
-            inner = (
-                type_info.inner.unpack()
-                if isinstance(type_info.inner, SequenceType)
-                else [type_info.inner]
-            )
-            scalar_grid_loop = len(inner) == 1 and isinstance(inner[0], GridIndexType)
+        scalar_grid_loop = isinstance(self._single_root_index(), GridIndexType)
 
-        if (
-            scalar_grid_loop
-            and len(self.block_ids) == 1
-            and len(state.proxy_args) == 3
-            and not isinstance(state.proxy_args[0], (list, tuple))
-            and (
-                state.proxy_args[1] is None
-                or not isinstance(state.proxy_args[1], (list, tuple))
-            )
-            and not isinstance(state.proxy_args[2], (list, tuple))
-        ):
-
-            def _range_bound_to_sympy(value: object) -> sympy.Expr:
-                assert isinstance(value, (int, torch.SymInt, sympy.Expr))
-                return _to_sympy(value)
-
-            step = state.proxy_args[2]
-            if step not in (None, 1):
+        if scalar_grid_loop and len(self.block_ids) == 1:
+            (begin,), (end,), (step,) = self._extract_root_bounds(state)
+            if not _unit_grid_step(step):
                 block_id = self.block_ids[0]
-                if state.proxy_args[1] is None:
-                    begin = 0
-                    end = state.proxy_args[0]
-                else:
-                    begin = state.proxy_args[0]
-                    end = state.proxy_args[1]
-                    if isinstance(begin, (list, tuple)):
-                        assert len(begin) == 1
-                        begin = begin[0]
-                    if isinstance(end, (list, tuple)):
-                        assert len(end) == 1
-                        end = end[0]
-                begin_expr = _range_bound_to_sympy(begin)
-                end_expr = _range_bound_to_sympy(end)
-                step_expr = _range_bound_to_sympy(step)
-                trip_count = (
-                    f"(({state.sympy_expr(end_expr)}) - ({state.sympy_expr(begin_expr)}) + "
-                    f"({state.sympy_expr(step_expr)}) - 1) // ({state.sympy_expr(step_expr)})"
+                trip_count = self._range_numel_expr(
+                    begin, end, step, root_axes=([begin], [end], [step])
                 )
-
                 env = CompileEnvironment.current()
-                dtype = env.index_type()
+                dtype = self._root_coordinate_dtype(begin, end, step)
+                self._note_root_width([block_id], dtype)
                 pid_var = state.device_function.new_var("pid_flat", dce=True)
+                coordinate_pid = root_coordinate_pid(pid_var, dtype)
                 offsets_var = self._offsets_var
                 block_size_var = self.block_size_var(-1)
                 self._setup_block_size_constexpr(state, block_size_var, self.block_size)
                 pids = self.select_pid_strategy()
                 if isinstance(state.device_function.pid, ForEachProgramID):
                     pids.shared_pid_var = state.device_function.pid.shared_pid_var
-                pids.append(PIDInfo(pid_var, block_size_var, trip_count, block_id))
-                self._record_grid_origins(
-                    state, pid_var, block_size_var, [begin], [step]
-                )
-                state.add_statement(
-                    env.backend.arange_expr(
-                        offsets_var,
+                root_axes = self._append_flat_root_axis(
+                    pids,
+                    PIDInfo(
                         pid_var,
                         block_size_var,
-                        dtype,
-                        axis=self._flat_thread_axis(),
-                    )
+                        trip_count,
+                        block_id,
+                    ),
                 )
+                self._record_grid_origins(
+                    state, coordinate_pid, block_size_var, [begin], [step]
+                )
+                self._root_offsets(state, coordinate_pid, block_size_var, dtype)
                 index_var = self.index_var(block_id)
+                coordinate = f"({self._expr_str(begin)}) + ({offsets_var}) * ({self._coordinate_step_expr(step)})"
                 state.add_statement(
-                    f"{index_var} = ({state.sympy_expr(begin_expr)}) + ({offsets_var}) * ({state.sympy_expr(step_expr)})"
+                    f"{index_var} = {_root_coordinate(index_var, coordinate, begin, end, step)}"
                 )
                 mask_var = self.mask_var(-1)
                 if mask_var is not None:
-                    mask_terms = [f"{offsets_var} < ({trip_count})"]
-                    thread_mask = env.backend.thread_in_tile_mask_expr(
-                        block_size_var, axis=self._flat_thread_axis()
-                    )
-                    if thread_mask is not None:
-                        mask_terms.insert(0, f"({thread_mask})")
+                    mask_terms = [
+                        f"{offsets_var} < ({self._numel_str(state, trip_count)})"
+                    ]
+                    if (
+                        env.backend.single_thread_tile_claims_axis()
+                        or self._uses_thread_axis()
+                    ):
+                        thread_mask = env.backend.thread_in_tile_mask_expr(
+                            block_size_var, axis=self._flat_thread_axis()
+                        )
+                        if thread_mask is not None:
+                            mask_terms.insert(0, f"({thread_mask})")
                     state.add_statement(
                         statement_from_string(
                             f"{mask_var} = {' and '.join(mask_terms)}"
@@ -2345,7 +3092,7 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                 return DeviceGridState(
                     self,
                     block_id_to_info=self._create_block_id_info_dict(
-                        state, ends_override=[end]
+                        state, ends_override=[end], root_axes=root_axes
                     ),
                     thread_axis_sizes=tracker.sizes,
                     block_thread_axes=tracker.block_axes,
@@ -2359,39 +3106,59 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         )
         env = CompileEnvironment.current()
         dtype = env.index_type()
+        if self._wide_flat_index(total_numel) or any(
+            self._root_coordinate_dtype(
+                b,
+                e,
+                s,
+                self.block_size if len(begins) == 1 else 1,
+                relative_mask=len(begins) == 1 and self.mask_var(-1) is not None,
+                empty_root=self._literal_empty_axes(begins, ends, steps),
+            )
+            != dtype
+            for b, e, s in zip(begins, ends, steps, strict=True)
+        ):
+            dtype = env.backend.root_coordinate_type_str(torch.int64)
+        self._note_root_width(self.block_ids, dtype)
 
         pid_var = state.device_function.new_var("pid_flat", dce=True)
+        coordinate_pid = root_coordinate_pid(pid_var, dtype)
         pids = self.select_pid_strategy()
         if isinstance(state.device_function.pid, ForEachProgramID):
             pids.shared_pid_var = state.device_function.pid.shared_pid_var
 
-        pids.append(PIDInfo(pid_var, block_size_var, total_numel, self.block_ids[0]))
-        self._record_grid_origins(state, pid_var, block_size_var, begins, steps)
+        root_axes = self._append_flat_root_axis(
+            pids,
+            PIDInfo(
+                pid_var,
+                block_size_var,
+                total_numel,
+                self.block_ids[0],
+                # A product with a host-computed range length is already
+                # rendered for the device. Keep the individual axes for the
+                # launcher, where a tensor size is x.size(i), not x_size_i.
+                host_factors=(
+                    tuple(self.trip_counts[i] for i in self.block_ids)
+                    if len(self.block_ids) > 1 and self._wide_flat_index(total_numel)
+                    else ()
+                ),
+            ),
+        )
+        self._record_grid_origins(
+            state,
+            coordinate_pid,
+            block_size_var,
+            begins,
+            steps,
+            walks_elements=self._walks_flat_elements(),
+        )
 
         # A grid whose block size is 1 need not claim a thread axis: its
         # ``offsets = pid * 1 + thread_idx[axis]`` term is always 0 (launch dim
         # for the axis is 1). Emit ``offsets = pid * 1`` instead so the axis is
         # genuinely free for a synthetic free-``hl.arange`` thread axis to reuse
         # without the grid's ``thread_idx[axis] < 1`` mask filtering its lanes.
-        if (
-            not env.backend.single_thread_tile_claims_axis()
-            and not self._uses_thread_axis()
-        ):
-            state.add_statement(
-                statement_from_string(
-                    f"{offsets_var} = ({pid_var}) * ({block_size_var})"
-                )
-            )
-        else:
-            state.add_statement(
-                env.backend.arange_expr(
-                    offsets_var,
-                    pid_var,
-                    block_size_var,
-                    dtype,
-                    axis=self._flat_thread_axis(),
-                )
-            )
+        self._root_offsets(state, coordinate_pid, block_size_var, dtype)
         state.codegen.statements_stack[-1].extend(statements)
 
         pids.codegen(state)
@@ -2403,7 +3170,9 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         else:
             state.device_function.set_pid(pids)
 
-        block_id_to_info = self._create_block_id_info_dict(state, ends_override=ends)
+        block_id_to_info = self._create_block_id_info_dict(
+            state, ends_override=ends, root_axes=root_axes
+        )
         tracker = ThreadAxisTracker()
         if self._uses_thread_axis():
             thread_size: int | None = None
@@ -2522,7 +3291,6 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                         disable = True
                         break
             if disable:
-                flatten_loops.disable_block_id(block_ids[0])
                 if env.backend.reflattens_pointwise_tiles():
                     # This gate exists for vector-model backends, where a
                     # partial-block access (``bias[tile_n]``) cannot
@@ -2533,9 +3301,9 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                     # and let device-IR analysis re-register it once the
                     # PointwiseElementwiseFact (no reductions / matmuls /
                     # accumulators) is known.
-                    cands = env.config_spec.cute_reflatten_candidates
-                    if all(c.block_ids != block_ids for c in cands):
-                        cands.append(spec)
+                    env.config_spec.defer_flatten_loop(block_ids[0], spec=spec)
+                else:
+                    flatten_loops.disable_block_id(block_ids[0])
 
     @staticmethod
     def compacts_tiles(device_ir: DeviceIR) -> bool:
@@ -2564,6 +3332,21 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
 class _BaseNDTileStrategy(BlockSizeTileStrategy):
     # pyrefly: ignore [bad-override]
     block_size: list[SymIntLike]
+
+    @staticmethod
+    def _leading_virtual_pid(
+        state: CodegenState, block_ids: list[int]
+    ) -> PIDInfo | None:
+        """A backend's pid axis ahead of the root's own
+        (``Backend.leading_virtual_pid_axis``): no offset or index of its
+        own, the backend reads its pid variable."""
+        axis = CompileEnvironment.current().backend.leading_virtual_pid_axis(
+            state.device_function, block_ids
+        )
+        if axis is None:
+            return None
+        var, extent = axis
+        return PIDInfo(var, "1", sympy.Integer(extent), block_ids[0])
 
     def __init__(
         self,
@@ -2652,55 +3435,9 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         return [step_arg] * ndim
 
     def _root_grid_steps(self, state: CodegenState) -> list[object | None]:
-        from .ast_extension import ExtendedAST
-        from .type_info import GridIndexType
-        from .type_info import IterType
-        from .type_info import SequenceType
-
-        type_info = ExtendedAST.current()[-1]._type_info
-        assert isinstance(type_info, IterType)
-        inner = (
-            type_info.inner.unpack()
-            if isinstance(type_info.inner, SequenceType)
-            else [type_info.inner]
-        )
-        if not all(isinstance(value, GridIndexType) for value in inner):
-            return [None] * len(self.block_ids)
-        return self._normalize_loop_steps(state.proxy_args[2], len(self.block_ids))
-
-    def _range_numel_expr(
-        self, begin: object, end: object, step: object | None
-    ) -> sympy.Expr | str:
-        begin_expr = (
-            _to_sympy(begin)
-            if isinstance(begin, (int, torch.SymInt, sympy.Expr))
-            else None
-        )
-        end_expr = (
-            _to_sympy(end) if isinstance(end, (int, torch.SymInt, sympy.Expr)) else None
-        )
-        diff_expr = (
-            sympy.Add(end_expr, sympy.Mul(-1, begin_expr))
-            if begin_expr is not None and end_expr is not None
-            else None
-        )
-        if step is None or step == 1:
-            if diff_expr is not None:
-                return diff_expr
-            return f"(({self._expr_str(end)}) - ({self._expr_str(begin)}))"
-        assert isinstance(step, (int, torch.SymInt, sympy.Expr))
-        step_expr = _to_sympy(step)
-        if getattr(step_expr, "free_symbols", None):
-            return (
-                f"((({self._expr_str(end)}) - ({self._expr_str(begin)})) + "
-                f"({self._expr_str(step)}) - 1) // ({self._expr_str(step)})"
-            )
-        if diff_expr is not None:
-            return sympy.ceiling(sympy.Mul(diff_expr, sympy.Pow(step_expr, -1)))
-        return (
-            f"((({self._expr_str(end)}) - ({self._expr_str(begin)})) + "
-            f"({self._expr_str(step)}) - 1) // ({self._expr_str(step)})"
-        )
+        if self._scalar_root_grid():
+            return self._normalize_loop_steps(state.proxy_args[2], len(self.block_ids))
+        return [None] * len(self.block_ids)
 
     def _expr_str(self, value: object) -> str:
         if isinstance(value, (int, torch.SymInt, sympy.Expr)):
@@ -2742,8 +3479,11 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         steps = self._root_grid_steps(state)
 
         tracker = ThreadAxisTracker()
+        root_axes: list[PIDInfo] = []
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
+        if (virtual_pid := self._leading_virtual_pid(state, block_ids)) is not None:
+            pids.append(virtual_pid)
         for i, (block_idx, block_size, begin, end, step) in enumerate(
             reversed(
                 self._reorder(
@@ -2751,22 +3491,32 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                 )
             )
         ):
-            numel = self._range_numel_expr(begin, end, step)
+            numel = self._range_numel_expr(
+                begin, end, step, root_axes=(begins, ends, steps)
+            )
             device_function = state.device_function
-            dtype = env.index_type()
+            dtype = self._root_coordinate_dtype(
+                begin,
+                end,
+                step,
+                block_size,
+                empty_root=self._literal_empty_axes(begins, ends, steps),
+            )
+            self._note_root_width([block_idx], dtype)
             offset_var = self.offset_var(block_idx)
             index_var = self.index_var(block_idx)
             pid_var = device_function.new_var(f"pid_{i}", dce=True)
 
+            offset_pid = root_coordinate_pid(pid_var, dtype)
             begin_offset_expr = ""
-            if begin != 0:
+            if not _known_zero_bound(begin):
                 begin_ast = self._to_ast(begin, to_dtype=dtype)
                 begin_offset_expr = (
                     f"{state.codegen.lift(begin_ast, dce=True, prefix='begin').id} + "
                 )
 
-            if step not in (None, 1):
-                step_ast = self._to_ast(step, to_dtype=dtype)
+            if not _unit_grid_step(step):
+                step_ast = expr_from_string(self._coordinate_step_expr(step))
                 # CuTe DSL preprocessor reserves ``step_<counter>`` (see comment
                 # in ``TileStrategy.__init__``) — the backend renames the lifted
                 # step var to avoid the UnboundLocalError that drove the offset
@@ -2774,28 +3524,27 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                 _offset_prefix, step_prefix = env.backend.loop_var_prefixes()
                 step_var = state.codegen.lift(step_ast, dce=True, prefix=step_prefix).id
                 block_size_var = "1"
-                state.add_statement(
-                    f"{offset_var} = {begin_offset_expr}({pid_var}) * {step_var}"
-                )
+                offset = f"{begin_offset_expr}({offset_pid}) * {step_var}"
             elif block_size != 1:
                 block_size_var = self.block_size_var(block_idx)
                 assert block_size_var is not None
                 self._setup_block_size_constexpr(state, block_size_var, block_size)
-                state.add_statement(
-                    f"{offset_var} = {begin_offset_expr}{pid_var} * {block_size_var}"
-                )
+                offset = f"{begin_offset_expr}{offset_pid} * {block_size_var}"
             else:
                 block_size_var = "1"
-                state.add_statement(f"{offset_var} = {begin_offset_expr}{pid_var}")
+                offset = f"{begin_offset_expr}{offset_pid}"
+            for stmt in self._root_offset_statements(
+                offset_var, offset, begin, end, step
+            ):
+                state.add_statement(stmt)
             axis = thread_axis_offset + thread_axis_map[block_idx]
             # Inactive block_ids never claim a CUDA thread axis (per
             # ``_thread_axis_map``); without the polymorphic
             # ``_uses_thread_axis_for_block`` hook the grid would emit
             # ``thread_idx[axis]`` for them and collide with the inner
             # device-loop on the same axis.
-            uses_thread_axis = step in (
-                None,
-                1,
+            uses_thread_axis = _unit_grid_step(
+                step
             ) and self._uses_thread_axis_for_block(block_idx, block_size)
             bs = block_size_var if uses_thread_axis else "1"
             idx_expr = env.backend.grid_index_expr(offset_var, bs, dtype, axis=axis)
@@ -2823,12 +3572,20 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                 block_size,
                 index_var,
                 end,
+                begin=begin,
+                step=step,
                 thread_axis=axis if uses_thread_axis else None,
                 block_size_var=bs if uses_thread_axis else None,
             )
             if mask_statement is not None:
                 state.add_statement(mask_statement)
-            pid = PIDInfo(pid_var, block_size_var, numel, block_idx)
+            pid = PIDInfo(
+                pid_var,
+                block_size_var,
+                numel,
+                block_idx,
+            )
+            root_axes.append(pid)
             pids.append(pid)
         pids.codegen(state)
         if isinstance(state.device_function.pid, ForEachProgramID):
@@ -2838,7 +3595,9 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         else:
             state.device_function.set_pid(pids)
 
-        block_id_to_info = self._create_block_id_info_dict(state, ends_override=ends)
+        block_id_to_info = self._create_block_id_info_dict(
+            state, ends_override=ends, root_axes=root_axes
+        )
         return DeviceGridState(
             self,
             block_id_to_info=block_id_to_info,
@@ -2863,14 +3622,7 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         if isinstance(x, torch.SymInt):
             return self._to_ast(x._sympy_())
         if isinstance(x, torch.Tensor):
-            # Handle tensor values (for data-dependent bounds)
-            # For scalar tensors, we need to load the value using tl.load
-            from .device_function import DeviceFunction
-
-            tensor_arg = DeviceFunction.current().tensor_arg(x)
-            return expr_from_string(
-                CompileEnvironment.current().backend.scalar_load_expr(tensor_arg.name)
-            )
+            return expr_from_string(_range_tensor_value(x))
         if isinstance(x, str):
             # Already a string expression (for data-dependent numel)
             return expr_from_string(x)
@@ -2885,10 +3637,11 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         body = innermost_body = []
         for_node: ast.For | None = None
         assert len(block_sizes) == len(block_ids)
-        if len(state.ast_args) == 5:
-            _, begins, ends, _, steps = state.ast_args
+        loop_args = env.backend.nd_device_loop_args(state)
+        if len(loop_args) == 5:
+            _, begins, ends, _, steps = loop_args
         else:
-            _, begins, ends, _ = state.ast_args
+            _, begins, ends, _ = loop_args
             steps = None
         _, _, proxy_ends, *_ = state.proxy_args
         assert isinstance(begins, list)
@@ -2906,7 +3659,7 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
         ):
             offset_var = self.offset_var(block_idx)
             index_var = self.index_var(block_idx)
-            if step in (None, 1) and block_size != 1:
+            if _unit_grid_step(step) and block_size != 1:
                 block_size_var = self.block_size_var(block_idx)
                 assert block_size_var is not None
                 self._setup_block_size_constexpr(state, block_size_var, block_size)
@@ -2943,7 +3696,7 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                         end="{end}",
                         step=(
                             ast.unparse(self._to_ast(step, to_dtype=range_dtype))
-                            if step not in (None, 1)
+                            if not _unit_grid_step(step)
                             else block_size_var
                         ),
                     ),
@@ -2958,9 +3711,8 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             # Inactive block_ids never claim a CUDA thread axis (per
             # ``_thread_axis_map``); see ``codegen_grid`` above for the
             # collision this guards against.
-            uses_thread_axis = step in (
-                None,
-                1,
+            uses_thread_axis = _unit_grid_step(
+                step
             ) and self._uses_thread_axis_for_block(block_idx, block_size)
             axis = thread_axis_offset + thread_axis_map[block_idx]
             bs = block_size_var if uses_thread_axis else "1"
@@ -2979,6 +3731,9 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                 block_size,
                 index_var,
                 end,
+                begin=begin,
+                step=step,
+                loop_origin=offset_var,
                 thread_axis=axis if uses_thread_axis else None,
                 block_size_var=bs if uses_thread_axis else None,
             )
@@ -3016,6 +3771,20 @@ class NDTileStrategy(_BaseNDTileStrategy):
     def mask_var(self, block_idx: int) -> str | None:
         return self.mask_vars[block_idx]
 
+    @staticmethod
+    def _static_thread_extent(
+        block_size: SymIntLike, block_size_var: str | None
+    ) -> int | None:
+        """The threads a tile axis spans, as ``_setup_mask`` is told it: a
+        literal ``block_size_var`` (a lane path's thread count), else the
+        block size, which a ``block_size_var`` naming it spans one element
+        per thread; None for a dynamic size or an axis on no thread."""
+        if block_size_var is None:
+            return None
+        if block_size_var.isdigit():
+            return int(block_size_var)
+        return block_size if isinstance(block_size, int) else None
+
     def _setup_mask(
         self,
         state: CodegenState,
@@ -3024,8 +3793,11 @@ class NDTileStrategy(_BaseNDTileStrategy):
         index_var: str,
         end: object,
         *,
+        begin: object = 0,
+        step: object | None = None,
         thread_axis: int | None = None,
         block_size_var: str | None = None,
+        loop_origin: str | None = None,
     ) -> ast.stmt | None:
         """Build the bounds mask for one tile axis."""
         env = CompileEnvironment.current()
@@ -3036,6 +3808,11 @@ class NDTileStrategy(_BaseNDTileStrategy):
             and not (
                 env.backend.launches_surplus_tile_threads()
                 and self.fn.tile_strategy.has_surplus_threads_for_block_id(block_idx)
+            )
+            and env.backend.allows_elided_tile_mask(
+                block_idx,
+                thread_axis,
+                self._static_thread_extent(block_size, block_size_var),
             )
         ):
             self.mask_vars[block_idx] = None
@@ -3089,7 +3866,35 @@ class NDTileStrategy(_BaseNDTileStrategy):
                 parent=self._to_ast(jagged_tile_parent),
             )
 
-        mask_terms = [f"({index_var}) < {{end}}"]
+        values = {"end": self._to_ast(end)}
+        mask = f"({index_var}) < {{end}}"
+        if _unit_grid_step(step):
+            lower = None
+            if loop_origin is None:
+                if _dynamic_shift(begin, end):
+                    lower = ast.unparse(self._to_ast(begin))
+            elif not env.backend.native_nested_tile_bounds and _tile_padding_can_wrap(
+                begin,
+                end,
+                block_size,
+                env.backend.tile_index_dtype(
+                    env.index_dtype,
+                    serial_device_lane=not self._uses_thread_axis_for_block(
+                        block_idx, block_size
+                    ),
+                ),
+            ):
+                # Per-thread schedules can wrap when adding a lane. Compare
+                # with the actual counter: it may have narrowed the input begin.
+                lower = loop_origin
+            if lower is not None:
+                mask = _shifted_tile_lane_mask(
+                    index_var,
+                    lower,
+                    ast.unparse(values["end"]),
+                    unsigned=_unsigned_range_bounds(begin, end),
+                )
+        mask_terms = [mask]
         if (
             thread_axis is not None
             and block_size_var is not None
@@ -3101,7 +3906,7 @@ class NDTileStrategy(_BaseNDTileStrategy):
             if thread_mask is not None:
                 mask_terms.insert(0, f"({thread_mask})")
         return statement_from_string(
-            f"{mask_var} = {' and '.join(mask_terms)}", end=self._to_ast(end)
+            f"{mask_var} = {' and '.join(mask_terms)}", **values
         )
 
     def select_pid_strategy(self) -> ProgramIDs:
@@ -3597,8 +4402,11 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         outer_setup_statements: list[ast.AST] = []
         vec_wrappers: dict[str, VecLaneWrapper] = {}
         tracker = ThreadAxisTracker()
+        root_axes: list[PIDInfo] = []
         thread_axis_offset = self._thread_axis_offset(state)
         thread_axis_map = self._thread_axis_map()
+        if (virtual_pid := self._leading_virtual_pid(state, block_ids)) is not None:
+            pids.append(virtual_pid)
         for i, (block_idx, block_size, begin, end, step) in enumerate(
             reversed(
                 self._reorder(
@@ -3606,23 +4414,32 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                 )
             )
         ):
-            numel = self._range_numel_expr(begin, end, step)
+            numel = self._range_numel_expr(
+                begin, end, step, root_axes=(begins, ends, steps)
+            )
             device_function = state.device_function
-            dtype = env.index_type()
+            dtype = self._root_coordinate_dtype(
+                begin,
+                end,
+                step,
+                block_size,
+                empty_root=self._literal_empty_axes(begins, ends, steps),
+            )
             offset_var = self.offset_var(block_idx)
             index_var = self.index_var(block_idx)
             pid_var = device_function.new_var(f"pid_{i}", dce=True)
             pack = self._cute_pack_by_block.get(block_idx, 1)
 
+            offset_pid = root_coordinate_pid(pid_var, dtype)
             begin_offset_expr = ""
-            if begin != 0:
+            if not _known_zero_bound(begin):
                 begin_ast = self._to_ast(begin, to_dtype=dtype)
                 begin_offset_expr = (
                     f"{state.codegen.lift(begin_ast, dce=True, prefix='begin').id} + "
                 )
 
-            if step not in (None, 1):
-                step_ast = self._to_ast(step, to_dtype=dtype)
+            if not _unit_grid_step(step):
+                step_ast = expr_from_string(self._coordinate_step_expr(step))
                 # CuTe DSL preprocessor reserves ``step_<counter>`` (see comment
                 # in ``TileStrategy.__init__``) — the backend renames the lifted
                 # step var to avoid the UnboundLocalError that drove the offset
@@ -3630,24 +4447,24 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                 _offset_prefix, step_prefix = env.backend.loop_var_prefixes()
                 step_var = state.codegen.lift(step_ast, dce=True, prefix=step_prefix).id
                 block_size_var = "1"
-                state.add_statement(
-                    f"{offset_var} = {begin_offset_expr}({pid_var}) * {step_var}"
-                )
+                offset = f"{begin_offset_expr}({offset_pid}) * {step_var}"
             elif block_size != 1:
                 block_size_var = self.block_size_var(block_idx)
                 assert block_size_var is not None
                 self._setup_block_size_constexpr(state, block_size_var, block_size)
-                state.add_statement(
-                    f"{offset_var} = {begin_offset_expr}{pid_var} * {block_size_var}"
-                )
+                offset = f"{begin_offset_expr}{offset_pid} * {block_size_var}"
             else:
                 block_size_var = "1"
-                state.add_statement(f"{offset_var} = {begin_offset_expr}{pid_var}")
+                offset = f"{begin_offset_expr}{offset_pid}"
+            for stmt in self._root_offset_statements(
+                offset_var, offset, begin, end, step
+            ):
+                state.add_statement(stmt)
 
             elements_per_thread = self._elements_per_thread_for_block(block_idx)
-            uses_thread_axis = step in (None, 1) and self._uses_thread_axis_for_block(
-                block_idx, block_size
-            )
+            uses_thread_axis = _unit_grid_step(
+                step
+            ) and self._uses_thread_axis_for_block(block_idx, block_size)
             axis = thread_axis_offset + thread_axis_map[block_idx]
             static_extent: int | None = None
             if uses_thread_axis:
@@ -3686,7 +4503,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                     # blocked span does.  The step must be 1: a stepped
                     # grid's elements are not contiguous, so a V-wide chunk
                     # from ``base`` would read the wrong ones.
-                    and step in (None, 1)
+                    and _unit_grid_step(step)
                     and elements_per_thread % vec_width == 0
                     # A matmul fallback may suppress root lane loops AFTER
                     # loads already hoisted into the wrapper (cute_mma's
@@ -3821,6 +4638,8 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                 block_size,
                 index_var,
                 end,
+                begin=begin,
+                step=step,
                 thread_axis=axis if isinstance(static_extent, int) else None,
                 block_size_var=(
                     str(self.thread_extent_for_masking(block_idx, static_extent))
@@ -3843,10 +4662,14 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                     extent=numel,
                     step=None,
                 )
-            pid = PIDInfo(pid_var, block_size_var, numel, block_idx)
-            if pack > 1:
-                pid = pid._replace(pack=pack, pack_axis=axis)
-            pids.append(pid)
+            pid = PIDInfo(
+                pid_var,
+                block_size_var,
+                numel,
+                block_idx,
+            )
+            root_axes.append(pid)
+            pids.append(pid._replace(pack=pack, pack_axis=axis) if pack > 1 else pid)
         pids.codegen(state)
         if isinstance(state.device_function.pid, ForEachProgramID):
             shared_pid = state.device_function.pid
@@ -3855,7 +4678,9 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         else:
             state.device_function.set_pid(pids)
 
-        block_id_to_info = self._create_block_id_info_dict(state, ends_override=ends)
+        block_id_to_info = self._create_block_id_info_dict(
+            state, ends_override=ends, root_axes=root_axes
+        )
         lane_loops = [
             (
                 self._lane_var_by_block[block_id],
@@ -3990,10 +4815,11 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                 body = [lane_for]
         for_node: ast.For | None = None
         assert len(block_sizes) == len(block_ids)
-        if len(state.ast_args) == 5:
-            _, begins, ends, _, steps = state.ast_args
+        loop_args = env.backend.nd_device_loop_args(state)
+        if len(loop_args) == 5:
+            _, begins, ends, _, steps = loop_args
         else:
-            _, begins, ends, _ = state.ast_args
+            _, begins, ends, _ = loop_args
             steps = None
         _, _, proxy_ends, *_ = state.proxy_args
         assert isinstance(begins, list)
@@ -4013,7 +4839,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         ):
             offset_var = self.offset_var(block_idx)
             index_var = self.index_var(block_idx)
-            if step in (None, 1) and block_size != 1:
+            if _unit_grid_step(step) and block_size != 1:
                 block_size_var = self.block_size_var(block_idx)
                 assert block_size_var is not None
                 self._setup_block_size_constexpr(state, block_size_var, block_size)
@@ -4050,7 +4876,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                         end="{end}",
                         step=(
                             ast.unparse(self._to_ast(step, to_dtype=range_dtype))
-                            if step not in (None, 1)
+                            if not _unit_grid_step(step)
                             else block_size_var
                         ),
                     ),
@@ -4061,10 +4887,21 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                 orelse=[],
                 type_comment=None,
             )
+            # Keep the unsliced tile start for the padding check: a cluster
+            # slice can already wrap before the first thread adds its lane.
+            loop_origin = offset_var
+            if torch.iinfo(
+                env.backend.tile_index_dtype(env.index_dtype)
+            ).bits == 64 and _tile_padding_can_wrap(
+                begin, end, block_size, torch.int32
+            ):
+                # The backend's range may produce an Int32 induction variable.
+                # Widen before adding the serial lane or cluster slice.
+                offset_var = env.backend.cast_expr(offset_var, dtype)
             elements_per_thread = self._elements_per_thread_for_block(block_idx)
-            uses_thread_axis = step in (None, 1) and self._uses_thread_axis_for_block(
-                block_idx, block_size
-            )
+            uses_thread_axis = _unit_grid_step(
+                step
+            ) and self._uses_thread_axis_for_block(block_idx, block_size)
             axis = thread_axis_offset + thread_axis_map[block_idx]
             static_extent: int | None = None
             if uses_thread_axis:
@@ -4185,6 +5022,9 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                 block_size,
                 index_var,
                 end,
+                begin=begin,
+                step=step,
+                loop_origin=loop_origin,
                 thread_axis=axis if isinstance(static_extent, int) else None,
                 block_size_var=(
                     str(self.thread_extent_for_masking(block_idx, static_extent))
@@ -4278,13 +5118,19 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         # (flattened N-D) form ``flat_multi`` is set and the hoist emits FLAT
         # base pointers (``t.iterator + lane_base``) -- valid only for
         # contiguous tensors covering the whole iteration space, which
-        # ``_cute_vector_load_ctx`` gates per tensor.
+        # ``_cute_vector_load_ctx`` gates per tensor: any other tensor's
+        # packet sits at the element the lane base decodes to, or its
+        # accesses stay per element.
         for block_id in block_ids:
             fn.register_lane(block_id, flat_multi=len(block_ids) > 1)
         self._cute_lane_layout: str = "blocked"
         # ``begin + pid * BLOCK`` of the lane-looped grid: the flattened index
         # var aliases its offset var, so the tile base is recorded separately.
         self._cute_tile_base_expr: str | None = None
+        #: The start of a single block's root range, past zero, on a grid
+        #: without a lane loop, which records no tile base
+        #: (:meth:`tile_begin_var`).
+        self._root_begin_expr: str | None = None
         if self._lane_var is not None:
             env = CompileEnvironment.current()
             block_id = block_ids[-1]
@@ -4363,8 +5209,9 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         # ``w[tile.begin]`` per element). A single lane-looped block records
         # its uniform ``begin + pid * BLOCK`` base; otherwise (multi-block flattened
         # tiles, grids without a lane loop) derive the tile start from the
-        # per-element index: tiles are aligned to their static block size, so
-        # ``index - index % BLOCK`` is the same value for every element of the
+        # per-element index: tiles start at the range's ``begin`` plus a
+        # multiple of their static block size, so ``begin + (index - begin) -
+        # (index - begin) % BLOCK`` is the same value for every element of the
         # tile even though it is rendered per element.
         base = self.cute_tile_base_expr(block_idx)
         if base is not None:
@@ -4384,7 +5231,11 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         index = self.index_var(block_idx)
         if extent == 1:
             return index
-        return f"(({index}) - (({index}) % {extent}))"
+        begin = self._root_begin_expr
+        if begin is None:
+            return f"(({index}) - (({index}) % {extent}))"
+        offset = f"(({index}) - ({begin}))"
+        return f"(({begin}) + {offset} - ({offset} % {extent}))"
 
     def cute_lane_axis(self, block_id: int) -> CuteLaneAxis | None:
         """Static thread / lane distribution of a single flattened block.
@@ -4454,7 +5305,14 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
 
     def codegen_grid(self, state: CodegenState) -> DeviceGridState:
         if self._lane_var is None:
-            return super().codegen_grid(state)
+            grid_state = super().codegen_grid(state)
+            if len(self.block_ids) == 1:
+                begin = self._extract_root_bounds(state)[0][0]
+                if not _known_zero_bound(begin):
+                    self._root_begin_expr = state.sympy_expr(
+                        _to_sympy(cast("int | torch.SymInt", begin))
+                    )
+            return grid_state
 
         offsets_var = self._offsets_var
         offsets_base_var = self.new_var("offsets_base", dce=True)
@@ -4477,7 +5335,7 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         # never flattens, so only a single block can start past zero; its
         # bounds are static here (data-dependent extents take the N-D
         # strategy).
-        assert len(block_ids) == 1 or all(begin == 0 for begin in begins)
+        assert len(block_ids) == 1 or all(_known_zero_bound(begin) for begin in begins)
         begin = _to_sympy(cast("int | torch.SymInt", begins[0]))
 
         if vec_width > 1 and (
@@ -4584,6 +5442,15 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
             )
         for i, block_idx in enumerate(self._reorder(block_ids)):
             numel = env.block_sizes[block_idx].numel
+            # These are lengths of Cartesian axes, not signed factors. Two
+            # reversed intervals must still schedule no work.
+            numel = self._nonnegative_extent(numel, root=True)
+            if not _known_zero_bound(
+                begin
+            ) and HostFunction.current().is_host_scalar_expr(numel):
+                # Two signed endpoints can span more than Int64. A persistent
+                # decoder needs that extent before rounding it to whole tiles.
+                self.fn.root_grid_operand(numel, "grid_extent")
             self.trip_counts[block_idx] = numel
             block_index_var = self.index_var(block_idx)
             expr = offsets_var
@@ -4592,14 +5459,14 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
                 # chunk base plus the V-lane: the form the V-loop sink
                 # recognizes.
                 expr = sink_index_expr
-            if total_numel != sympy.S.One:
-                expr = f"({expr}) // ({state.sympy_expr(total_numel)})"
-            if i + 1 < len(block_ids):
-                expr = f"({expr}) % ({state.sympy_expr(numel)})"
+            expr = self._decode_flat_index(
+                state, expr, total_numel, numel, i + 1 < len(block_ids)
+            )
             lane_setup_statements.append(
                 statement_from_string(f"{block_index_var} = {expr}")
             )
-            total_numel = total_numel * numel
+            self.trip_counts[block_idx] = numel
+            total_numel = self.fn.root_grid_product(total_numel, numel)
 
         mask_var = self.mask_var(-1)
         if mask_var is not None:
@@ -4608,16 +5475,37 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
             bound_var = (
                 offsets_var if sink_index_expr is None else self.index_var(block_ids[0])
             )
-            lane_setup_statements.append(
-                statement_from_string(
-                    f"{mask_var} = {bound_var} < "
-                    f"({state.sympy_expr(begin + total_numel)})"
-                )
+            # A single shifted tile is masked against its absolute stop.
+            # Reconstructing it as begin + max(0, stop - begin) can overflow
+            # and reprint a host-only clamp inside the device program.
+            stop = (
+                self._expr_str(ends[0])
+                if len(block_ids) == 1
+                else state.sympy_expr(total_numel)
             )
+            mask = f"{bound_var} < ({stop})"
+            if len(block_ids) == 1 and _dynamic_shift(begin, ends[0]):
+                mask = _shifted_tile_lane_mask(bound_var, state.sympy_expr(begin), stop)
+            lane_setup_statements.append(statement_from_string(f"{mask_var} = {mask}"))
 
         pid_var = state.device_function.new_var("pid_flat", dce=True)
-        tile_base = f"({pid_var}) * ({block_size_var})"
-        if begin != 0:
+        dtype = env.index_type()
+        if self._wide_flat_index(total_numel) or any(
+            self._root_coordinate_dtype(
+                b,
+                e,
+                s,
+                self.block_size if len(begins) == 1 else 1,
+                empty_root=self._literal_empty_axes(begins, ends, steps),
+            )
+            != env.index_type()
+            for b, e, s in zip(begins, ends, steps, strict=True)
+        ):
+            dtype = env.backend.root_coordinate_type_str(torch.int64)
+        self._note_root_width(self.block_ids, dtype)
+        coordinate_pid = root_coordinate_pid(pid_var, dtype)
+        tile_base = f"({coordinate_pid}) * ({block_size_var})"
+        if not _known_zero_bound(begin):
             # Parenthesized: consumers splice the base into larger
             # expressions (``tile.id`` divides it by the block size).
             tile_base = f"(({state.sympy_expr(begin)}) + {tile_base})"
@@ -4625,8 +5513,23 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         pids = self.select_pid_strategy()
         if isinstance(state.device_function.pid, ForEachProgramID):
             pids.shared_pid_var = state.device_function.pid.shared_pid_var
-        pids.append(PIDInfo(pid_var, block_size_var, total_numel, self.block_ids[0]))
-        self._record_grid_origins(state, pid_var, block_size_var, begins, steps)
+        root_axes = self._append_flat_root_axis(
+            pids,
+            PIDInfo(
+                pid_var,
+                block_size_var,
+                total_numel,
+                self.block_ids[0],
+                host_factors=(
+                    tuple(self.trip_counts[i] for i in self.block_ids)
+                    if self._wide_flat_index(total_numel)
+                    else ()
+                ),
+            ),
+        )
+        self._record_grid_origins(
+            state, coordinate_pid, block_size_var, begins, steps, walks_elements=True
+        )
         if vec_width > 1 and lane_strided:
             # The strided vec base folds the thread index in itself.
             state.add_statement(f"{offsets_base_var} = {tile_base}")
@@ -4649,7 +5552,9 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
             state.device_function.set_pid(pids)
         # Absolute ends, as in ``FlattenedTileStrategy.codegen_grid``:
         # ``tile.end`` and ``tile.count`` read them next to ``begin``.
-        block_id_to_info = self._create_block_id_info_dict(state, ends_override=ends)
+        block_id_to_info = self._create_block_id_info_dict(
+            state, ends_override=ends, root_axes=root_axes
+        )
         lane_loops = []
         if self._lane_var is not None:
             lane_loops = [(self._lane_var, self._elements_per_thread)]
@@ -4698,10 +5603,9 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
             self.trip_counts[block_idx] = numel
             block_index_var = self.index_var(block_idx)
             expr = offsets_var
-            if total_numel != sympy.S.One:
-                expr = f"({expr}) // ({state.sympy_expr(total_numel)})"
-            if i + 1 < len(block_ids):
-                expr = f"({expr}) % ({state.sympy_expr(numel)})"
+            expr = self._decode_flat_index(
+                state, expr, total_numel, numel, i + 1 < len(block_ids)
+            )
             lane_setup_statements.append(
                 statement_from_string(f"{block_index_var} = {expr}")
             )
@@ -4766,6 +5670,8 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         )
 
     def offset_var(self, block_idx: int) -> str:
+        if block_idx in self._shifted_scalar_axes:
+            return self.index_var(block_idx)
         return self._offsets_var
 
     def supports_index_rank_expansion(self) -> bool:

@@ -9,6 +9,14 @@ compute/conversion/control threads 128/64/32 registers. Keep each quota call
 inside its role branch: the vendor compiler rejected a join placed directly
 after divergent quota changes. The scoped schedule requires two resident CTAs
 so the entry budget is below the compute quota and above the donor quotas.
+
+A parity wait cannot tell a phase from the one two later, so each barrier
+several warps wait on advances only after all of them arrived somewhere that
+follows their wait: the converters release the raw ring and publish K and V
+with four arrivals, the compute warps release the scores with four arrivals
+and meet at the softmax's 128-thread barriers before the next PV. The value
+barrier's next phase needs just the PV commit, so the issuing compute warp
+waits on it alone; the other three wait for that PV only.
 """
 
 from __future__ import annotations
@@ -35,25 +43,83 @@ from ._paged_attention_runtime import _packed_scale_layout_supported
 from ._paged_attention_runtime import enqueue_paged_tma_operand
 from ._paged_attention_runtime import stage_scaled_s8_rows_to_tmem
 from ._paged_attention_runtime import stage_scaled_s8_transpose_to_tmem
+from .paged_attention_page_order import ReversedWalk
 
 
 @cute.jit
 def attention_page_coordinates(
-    first: cutlass.Int64,
-    last: cutlass.Int64,
-    step: cutlass.Int64,
-    reflected_dtype: cutlass.Constexpr = None,
-) -> tuple[cutlass.Int64, cutlass.Int64]:
-    """Keep typed source reflection and key-width multiplication before widening."""
-    iteration = first + step
+    first: cutlass.Int64 | cutlass.Int32,
+    last: cutlass.Int64 | cutlass.Int32,
+    step: cutlass.Int64 | cutlass.Int32,
+    page_walk: cutlass.Constexpr = None,
+    integer: cutlass.Constexpr = None,
+) -> tuple[cutlass.Int64 | cutlass.Int32, cutlass.Int64]:
+    """The logical page and key base of step ``step`` of a walk over the
+    pages ``[first, last)``: the one mapping the loader, the softmax's
+    masks, a boundary prefetch and the value-metadata actor share, so that
+    a step is the same tile to all of them.
+
+    ``page_walk`` names the walk (``paged_attention_page_order.PageWalk``).
+    ``None`` is the source's loop, oldest page first. A dtype is the
+    source's own typed reflection
+    ``first + last - 1 - iteration``: keep that reflection and the
+    key-width multiplication typed before widening. A ``ReversedWalk`` is
+    ``cute_mma_dag_page_order="reversed"`` over a source whose loop is not
+    reflected: the iterations of that loop newest first, ``last - 1 -
+    step``, each with the page and the Int64 key base the loop gives it.
+    With a clipped-page lead of ``p > 1`` the walk takes the oldest page,
+    ``first``, when it has ``p`` pages left: at step ``max(last - first -
+    p, 0)``, so a walk of fewer pages takes it first, and every later step
+    takes the page one newer than the plain reversal's. Either way the
+    steps ``[0, last - first)`` take each page of the range once. A step
+    outside them has no page: the result is defined and the caller's own
+    range test discards it (a prefetch evaluates its fixed depth of steps
+    for a unit of any length).
+
+    ``integer`` is the type the walk is computed in, that of ``first``,
+    ``last`` and ``step``. ``None`` is the source's Int64, in which every
+    role calls the mapping but one: the compute groups of the paired body,
+    whose softmax masks take the key base, call it with ``cutlass.Int32``
+    in the warp-uniform tile loop where the bind holds every page index of
+    a range, and 128 times it, below 2**31 (``int32_keys``, a page table
+    of fewer than 2**24 pages). The source's loop and a ``ReversedWalk``
+    are the same integers there, operation for operation: the page comes
+    back in that type and the key base widened to Int64. A source
+    reflection is typed by its own dtype whatever the caller's: its range
+    and step are widened first, and it is the Int64 mapping.
+    """
+    reflected = page_walk is not None and not isinstance(page_walk, ReversedWalk)
+    if cutlass.const_expr(integer is None):
+        integer = cutlass.Int64
+    if cutlass.const_expr(reflected and integer is not cutlass.Int64):
+        first = cutlass.Int64(first)
+        last = cutlass.Int64(last)
+        step = cutlass.Int64(step)
+    if cutlass.const_expr(not isinstance(page_walk, ReversedWalk)):
+        iteration = first + step
+    else:
+        iteration = last - integer(1) - step
+        if cutlass.const_expr(page_walk.clipped_page_lead > 1):
+            clipped_step = last - first - page_walk.clipped_page_lead
+            if clipped_step < 0:
+                clipped_step = integer(0)
+            if step == clipped_step:
+                iteration = first
+            if step > clipped_step:
+                iteration = iteration + integer(1)
     page = iteration
     key_base = iteration * 128
-    if cutlass.const_expr(reflected_dtype is not None):
+    if cutlass.const_expr(reflected):
+        reflected_dtype = page_walk
         total = reflected_dtype(reflected_dtype(first) + reflected_dtype(last))
         prefix = reflected_dtype(total - reflected_dtype(1))
         token = reflected_dtype(cutlass.Int64(prefix) - iteration)
         page = cutlass.Int64(token)
         key_base = cutlass.Int64(reflected_dtype(token * reflected_dtype(128)))
+    if cutlass.const_expr(integer is not cutlass.Int64):
+        # A walk in another type hands its key base on in Int64, which a
+        # reflection's already is.
+        key_base = cutlass.Int64(key_base)
     return page, key_base
 
 
@@ -269,9 +335,11 @@ def paged_attention_partial_body(
                 prims.tcgen05_wait(kind=prims.Tcgen05Wait.STORE)
                 prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.barrier(barrier_id=2, number_of_threads=128)
-            mbar_wait(value_ready, step & 1)
-            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             if warp == 0:
+                # Only the PV issuer waits for V: its commit alone lets the
+                # converters stage the next V and complete the next phase.
+                mbar_wait(value_ready, step & 1)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 mma_128xnx128(
                     base + 64,
                     base + 192,

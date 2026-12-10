@@ -13,8 +13,10 @@ from __future__ import annotations
 import hashlib
 from typing import TYPE_CHECKING
 
+import pytest
 import torch
 
+from . import in_ref_eager_mode
 import helion
 import helion.language as hl
 
@@ -206,6 +208,18 @@ def assert_tf32_bf16_dot(
 CPU_DEVICE = "cpu"
 
 
+def compiled_path_mark() -> pytest.MarkDecorator:
+    """The mark of the tests that launch pinned compiled configs on a device:
+    ref eager mode compiles nothing, and a host without CUDA launches nothing.
+
+    A function, so that importing this module does not ask for CUDA: the test
+    module that marks its tests calls it."""
+    return pytest.mark.skipif(
+        in_ref_eager_mode() or not torch.cuda.is_available(),
+        reason="runtime checks require native CUDA and pinned compiled configs",
+    )
+
+
 def _ordinary_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = a.shape
     _, n = b.shape
@@ -227,6 +241,27 @@ def bind_cpu_gemm(shape: tuple[int, int, int], dtype: torch.dtype) -> BoundKerne
     return helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True).bind(args)
 
 
+def normalized_source(bound: BoundKernel, requested: helion.Config) -> str:
+    """The source ``bound`` generates for ``requested`` as its spec
+    normalizes it."""
+    with bound.env:
+        config = bound.config_spec.normalized_config(requested)
+    return bound.to_code(config)
+
+
+def persistent_gemm_config(**overrides: object) -> helion.Config:
+    """A persistent tcgen05 config of the ``bind_cpu_gemm`` kernel with TMA
+    operands and stores, which ``overrides`` extend."""
+    values: dict[str, object] = {
+        "block_sizes": [128, 128, 64],
+        "pid_type": "persistent_blocked",
+        "indexing": ["tensor_descriptor"] * 3,
+        "tcgen05_ab_stages": 4,
+    }
+    values.update(overrides)
+    return helion.Config(**values)  # pyrefly: ignore[bad-argument-type]
+
+
 def normalize_config(
     bound: BoundKernel, config: helion.Config, *, fix: bool
 ) -> dict[str, object]:
@@ -241,3 +276,47 @@ def normalize_config(
 
 def repaired_config(bound: BoundKernel, config: helion.Config) -> dict[str, object]:
     return normalize_config(bound, config, fix=True)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def flat_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Rank-3 batched matmul kernel shared by tcgen05 PDL CPU and GPU tests."""
+    batch, m, k = a.size()
+    n = b.size(2)
+    out = torch.empty([batch, m, n], dtype=a.dtype, device=a.device)
+    for tile_b, tile_m, tile_n in hl.tile([batch, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(
+                acc, a[tile_b.begin, tile_m, tile_k], b[tile_b.begin, tile_k, tile_n]
+            )
+        out[tile_b.begin, tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def residual_gemm(a: torch.Tensor, b: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
+    """Rank-2 matmul with exact-shape residual add for tcgen05 epilogue tests."""
+    m, k = a.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc + r[tile_m, tile_n].to(torch.float32)).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def bias_gemm(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """Rank-2 matmul with row-vector bias add for tcgen05 epilogue tests."""
+    m, k = a.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc + bias[tile_n].to(torch.float32)).to(out.dtype)
+    return out

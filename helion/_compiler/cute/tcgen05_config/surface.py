@@ -31,10 +31,12 @@ from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
 from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cute_warp_mma_gemm import WARP_MMA_WARP_CHOICES
 from ..cute_warp_mma_gemm import WARP_MMA_WARPS_KEY
-from ..dense_aligned_n import ALIGNED_N_CHOICES
+from ..dense_aligned_n import ALL_ALIGNED_N_CHOICES
+from ..dense_aligned_n import SWAP_AB_KEY
 from ..dense_aligned_n import TILE_N_KEY
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import FANOUT_MODES
+from ..grouped_panel_raster import GROUPED_MIXED_ROWS_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_CHOICES
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
@@ -52,6 +54,7 @@ from ..pipeline_smem import TCGEN05_CTA_GROUP_CHOICES
 from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
 from ..pipeline_smem import TCGEN05_SMEM_AWARE_MAX_AB_STAGES
 from ..pipeline_smem import max_pipeline_ab_stages
+from ..pipeline_smem import paired_pipeline_max_ab_stages
 from ..split_k_workspace_config import workspace_search_fields
 from ..strategies import ROLE_LOCAL_MONOLITHIC_DEFAULT_WARP_SPEC
 from ..strategies import TCGEN05_BATCH_RASTER_CHOICES
@@ -111,15 +114,18 @@ from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_OFF
+from ..tcgen05_constants import TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_DIRECT
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_DYNAMIC
@@ -136,17 +142,29 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CH
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
+from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CHOICES
+from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_SEARCH_CHOICES
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
+from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
+from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
 from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 from ..tcgen05_schedule_facts import native_tma_schedule_supported
 from . import facts
@@ -155,6 +173,7 @@ from . import seeds
 from . import smem
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
 
     from ....autotuner.block_id_sequence import BlockIdSequence
@@ -165,6 +184,8 @@ if TYPE_CHECKING:
 
 
 from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
+from .knobs import CUTE_TCGEN05_OPTION_KEYS
+from .knobs import GROUPED_SPECIALIZED_INT
 from .knobs import TCGEN05_C_STAGES_CHOICES
 from .knobs import TCGEN05_C_STAGES_SEARCH_CHOICES
 from .knobs import TCGEN05_L2_SWIZZLE_SEARCH_SIZES
@@ -179,6 +200,108 @@ from .knobs import parse_tcgen05_grouped_static_problem_signature
 
 if TYPE_CHECKING:
     from . import CuteTcgen05Config
+
+
+def cap_m_search(state: CuteTcgen05Config, block: BlockSizeInfo, maximum: int) -> None:
+    """Remember a native M128 cap only when the author's bounds admitted a paired M256 tile."""
+    try:
+        spec = state.config_spec.block_sizes.block_id_lookup(block.block_id)
+    except KeyError:
+        block.update_max_block(maximum)
+        return
+    prior = spec.declared_max_size
+    candidate = (
+        maximum == spec.size_hint == spec.max_size == 128
+        and (prior is None or prior >= 256)
+        and spec.structural_pin is None
+        and spec.bounded_by_block_id is None
+    )
+    block.update_max_block(maximum)
+    if candidate and spec.max_size == 128:
+        state._native_m_search_cap = (spec.max_size_revision, spec, prior)
+
+
+def scalar_offset_pair_config(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> bool:
+    blocks = config.get("block_sizes")
+    # expose_grouped_offset_m_pair checks that the first logical block is M.
+    return (
+        state.grouped_scalar_offset_pair_reopened
+        and config.get("tcgen05_grouped_mode") == "worklist_nm"
+        and isinstance(blocks, (list, tuple))
+        and bool(blocks)
+        and blocks[0] == 256
+    )
+
+
+def mark_scalar_offset_pair(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    repair_worklist: bool = False,
+) -> tuple[str, ...]:
+    # An outside proposal requests normalization only when a feature
+    # returns a changed key. Its worklist repair chooses the logical M256.
+    will_repair = (
+        repair_worklist
+        and state.grouped_scalar_offset_pair_reopened
+        and config.get("tcgen05_grouped_mode") == "worklist_nm"
+    )
+    if (
+        will_repair
+        and config.get(GROUPED_SPECIALIZED_INT) is True
+        and not scalar_offset_pair_config(state, config)
+    ):
+        # The marker is already present, but the outside proposal still needs
+        # normalization to repair its logical row tile.
+        return ("block_sizes",)
+    if (will_repair or scalar_offset_pair_config(state, config)) and config.get(
+        GROUPED_SPECIALIZED_INT
+    ) is not True:
+        config[GROUPED_SPECIALIZED_INT] = True
+        return (GROUPED_SPECIALIZED_INT,)
+    return ()
+
+
+def expose_grouped_offset_m_pair(
+    state: CuteTcgen05Config, *, seeded: Callable[[], bool]
+) -> None:
+    """Offer a 256-row CTA pair on a proved 128-row masked offset worklist.
+
+    The flat block-size default keeps the dense planner's tile, and so does
+    the bind's default: the grouped worklist seeds become reachable, and a
+    search runs them, but none is promoted
+    (``CuteTcgen05GroupedWorklistHeuristic.should_promote``). A call without
+    autotuning runs the scalar tile that it ran.
+
+    ``seeded`` is asked with the pair on offer and says whether the worklist
+    heuristic then ranks a seed for the bind. A bind for which it ranks none
+    (its device group tables leave the candidates no ring within the
+    device's shared memory) keeps its tile: the offer is taken back, and the
+    row tile's range and default are what they were.
+    """
+    cap = state._native_m_search_cap
+    if cap is None:
+        return
+    revision, block, prior = cap
+    if (
+        state.config_spec.block_sizes[0] is not block
+        or block.max_size_revision != revision
+        or block.max_size != 128
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+    ):
+        return
+    capped = (block.declared_max_size, block.max_size, block.default_size)
+    prior_default = block._fragment(state.config_spec).default()
+    block.declared_max_size = prior
+    block.allow_overshoot(256)
+    block.default_size = prior_default
+    if seeded():
+        state.grouped_offset_m_pair_reopened = True
+        return
+    block.declared_max_size, block.max_size, block.default_size = capped
 
 
 def cap_k_search(state: CuteTcgen05Config, block: BlockSizeInfo, maximum: int) -> None:
@@ -251,6 +374,58 @@ def widen_one_cta_pipeline_k_search(
     return False
 
 
+def widen_swapped_m_pair_n_search(state: CuteTcgen05Config) -> bool:
+    """Widen program N's block-size upper bound from 256 to 512 when
+    ``tcgen05_swap_ab=True`` proves an M-paired (``block_m'=512``) swapped
+    aligned-N tile (``facts._swapped_dense_aligned_n_m_paired``). Respects any
+    user ``hl.register_block_size`` bound or structural pin; non-swapped
+    configs demote ``block_n > 256`` back to 256 in
+    ``repair._normalize_swap_ab_knob``."""
+    dense = state.swapped_dense_gemm_facts
+    pair_bm = 2 * TCGEN05_TWO_CTA_BLOCK_M
+    if dense is None or not facts._swapped_dense_aligned_n_m_paired(state):
+        return False
+    block = state.config_spec.block_sizes.block_id_lookup(dense.block_ids[0])
+    if (
+        block.registered_bounds is not None
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+        or block.max_size != TCGEN05_TWO_CTA_BLOCK_N
+        or block.dim_max_size < pair_bm
+    ):
+        return False
+    old_default = block._fragment(state.config_spec).default()
+    block.max_size = pair_bm
+    block.default_size = old_default
+    return True
+
+
+def widen_swapped_n_pair_m_search(state: CuteTcgen05Config) -> bool:
+    """Widen program M's block-size upper bound from 256 to 512 when
+    ``tcgen05_swap_ab=True`` admits a one-wave N-paired aligned-N tile
+    (carrier 512 along swapped N' = program M, e.g. ``256x352 = 2x176``).
+    Respects any user ``hl.register_block_size`` bound or structural pin."""
+    dense = state.swapped_dense_gemm_facts
+    pair_bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
+    if dense is None or not facts._swapped_dense_aligned_n_n_paired_one_wave_widths(
+        state
+    ):
+        return False
+    block = state.config_spec.block_sizes.block_id_lookup(dense.block_ids[1])
+    if (
+        block.registered_bounds is not None
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+        or block.max_size != TCGEN05_TWO_CTA_BLOCK_N
+        or block.dim_max_size < pair_bn
+    ):
+        return False
+    old_default = block._fragment(state.config_spec).default()
+    block.max_size = pair_bn
+    block.default_size = old_default
+    return True
+
+
 def widen_paired_pipeline_k_search(
     state: CuteTcgen05Config, env: CompileEnvironment
 ) -> bool:
@@ -305,6 +480,17 @@ def widen_paired_pipeline_k_search(
     return True
 
 
+def unbatched_pair128_m_edge_admitted(state: CuteTcgen05Config) -> bool:
+    """Whether ``unbatched_pair128_m_edge`` is admitted on the paired pipeline:
+    the planner proved the 128x64 M-edge shape and TMA alignment, and the
+    heuristic's later TMA/aux fact pass agrees."""
+    return (
+        state.unbatched_pair128_m_edge
+        and state.matmul_operands_tma_provable
+        and not state.aux_kernel_detected
+    )
+
+
 def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     pipeline_facts = state.pipeline_smem_facts
     extents = state.matmul_compile_time_static_extents
@@ -325,9 +511,16 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
         )
     m, n, k = cast("tuple[int, int, int]", extents)
     return (
-        m % 128 == 0
-        and n % 64 == 0
-        and k % 64 == 0
+        # a batch of matrices over an M edge, an N edge or a K tail, which the
+        # batched pair's TMA loads zero-fill and its 3-D TMA store clips
+        # (``search_plan.batched_pair128_matrix``), or an unbatched plain
+        # 16-bit GEMM whose M ends in a partial 128-row tile with a TMA-valid
+        # output (``unbatched_pair128_m_edge``)
+        (
+            state.batched_pair128_matrix
+            or unbatched_pair128_m_edge_admitted(state)
+            or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0)
+        )
         and _tile_in_fragments(fragments, (128, 64, 64))
     )
 
@@ -354,7 +547,32 @@ def region_pid_type_choices(state: CuteTcgen05Config) -> tuple[str, ...] | None:
         )
     ):
         return None
-    return TCGEN05_REGION_PID_TYPE_CHOICES
+    if region_clc_plain(state):
+        return TCGEN05_REGION_PID_TYPE_CHOICES
+    return tuple(
+        choice
+        for choice in TCGEN05_REGION_PID_TYPE_CHOICES
+        if choice != TCGEN05_REGION_PID_TYPE_CLC
+    )
+
+
+def region_clc_plain(state: CuteTcgen05Config) -> bool:
+    """Whether every GEMM launch of a materialized chain is a plain GEMM the
+    CLC region schedule (``persistent_clc``) may deal: its complete
+    allocation facts, no auxiliary epilogue operand, no batch, as the plain
+    CLC search takes single GEMMs (``_plain_clc_persistence_search_enabled``).
+    The schedule also needs the two-CTA region schedule
+    (``repair._region_clc_supported``)."""
+    return bool(state.materialized_pipeline_facts) and (
+        all(batch == 1 for batch in state.materialized_matmul_batches)
+        and all(
+            pipeline_facts is not None
+            and not pipeline_facts.has_auxiliary_loads
+            and not pipeline_facts.rows
+            and not pipeline_facts.exact_aux_itemsizes
+            for pipeline_facts in state.materialized_pipeline_facts
+        )
+    )
 
 
 def _region_pid_types(
@@ -433,20 +651,29 @@ def allow_cluster_m2_search(
     static_k: int,
     max_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES,
     allow_edge_k_tail_family: bool = False,
+    allow_single_k_tile: bool = False,
     allow_fp8_small_grid: bool = False,
     allow_one_wave_tiles: bool = False,
     one_wave_only: bool = False,
+    edge_pair128_only: bool = False,
+    whole_k: bool = False,
 ) -> None:
+    if state.has_col_reduction_sink:
+        return
     assert static_k > 0, "static_k is required for cluster_m=2 K-cap checks"
     assert max_k_tiles > 0, "cluster_m=2 max K tiles must be positive"
     assert allow_one_wave_tiles or not one_wave_only
+    assert allow_edge_k_tail_family or not edge_pair128_only
     state.cluster_m2_search_constraints = Tcgen05ClusterM2SearchConstraints(
         static_k=static_k,
         max_k_tiles=max_k_tiles,
         allow_edge_k_tail_family=allow_edge_k_tail_family,
+        allow_single_k_tile=allow_single_k_tile,
         allow_fp8_small_grid=allow_fp8_small_grid,
         allow_one_wave_tiles=allow_one_wave_tiles,
         one_wave_only=one_wave_only,
+        edge_pair128_only=edge_pair128_only,
+        whole_k=whole_k,
     )
     restrict_cluster_m_search(state, (1, 2))
 
@@ -459,6 +686,7 @@ def _aux_tma_edge_search_enabled(state: CuteTcgen05Config) -> bool:
     return (
         state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
+        and not state.matmul_has_leading_passthrough
         # an operand the producer's ring carries (not only a boolean mask)
         and not facts.exact_aux_mask_only(state)
         and constraints is not None
@@ -487,13 +715,39 @@ def _aux_tma_full_tile_search_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
+def _batched_aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Short-K batched exact-shape aux kernels (e.g. attention scores with
+    K <= 256 and a rank-2 producer-ring aux operand) may use the dedicated
+    producer-warp ``tma`` ring alongside CLC."""
+    constraints = state.cluster_m2_search_constraints
+    extents = state.matmul_compile_time_static_extents
+    k = extents[2] if extents is not None and len(extents) == 3 else None
+    rowvec_facts = state.rowvec_aux_facts
+    return (
+        state.matmul_has_leading_passthrough
+        and state.exact_shape_aux_kernel_detected
+        and state.exact_aux_tma_provable
+        and not facts.exact_aux_mask_only(state)
+        and rowvec_facts is not None
+        and bool(rowvec_facts.producer_ring_aux_itemsizes)
+        and constraints is not None
+        and not constraints.allow_edge_k_tail_family
+        and not constraints.one_wave_only
+        and isinstance(k, int)
+        and 0 < k <= 256
+    )
+
+
 def _aux_tma_search_enabled(state: CuteTcgen05Config) -> bool:
-    # The TMA aux producer is admitted on either the edge+K-tail family or
-    # the full-tile cluster_m=2 family. Exact-shape aux tensors use the
-    # aux-TMA producer on both full and partial-output tiles; non-staged
-    # aux operands remain on the direct guarded load path.
-    return _aux_tma_edge_search_enabled(state) or _aux_tma_full_tile_search_enabled(
-        state
+    # The TMA aux producer is admitted on either the edge+K-tail family, the
+    # full-tile cluster_m=2 family, or short-K batched exact-shape aux kernels.
+    # Exact-shape aux tensors use the aux-TMA producer on both full and
+    # partial-output tiles; non-staged aux operands remain on the direct
+    # guarded load path.
+    return (
+        _aux_tma_edge_search_enabled(state)
+        or _aux_tma_full_tile_search_enabled(state)
+        or _batched_aux_tma_search_enabled(state)
     )
 
 
@@ -511,34 +765,125 @@ def _pdl_searched(state: CuteTcgen05Config) -> bool:
 
 
 def split_k_search_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
-    """The ``tcgen05_split_k`` values the plain GEMM can take: splits no
-    deeper than the K loop of the smallest K tile the search admits,
-    for an unbatched static-shape GEMM (the pipeline reads the operands
-    through TMA on the flat one-CTA path only)."""
+    """The ``tcgen05_split_k`` values the search, the seeds and the defaults
+    offer: ``split_k_admissible_choices``, or none under
+    ``split_k_reduction="none"`` (torch's reduced-precision split-K flag off,
+    through helion.inductor) or for D-less row-scatter sinks
+    (``no_output_ring``), where every K loop runs unsplit."""
+    if state.split_k_reduction == "none" or (
+        state.pipeline_smem_facts is not None
+        and state.pipeline_smem_facts.no_output_ring
+    ):
+        return ()
+    return split_k_admissible_choices(state)
+
+
+def region_split_k_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The ``tcgen05_region_split_k`` entries the GEMM launches of
+    independent roots offer (``TCGEN05_SPLIT_K_SEARCH_CHOICES``, 1 first):
+    none under ``split_k_reduction="none"``, which keeps every K loop
+    unsplit, nor for a chain of dependent phases, whose launches read one
+    another's outputs.  ``repair._region_split_k_refusal`` judges each
+    launch's entry."""
+    if (
+        state.split_k_reduction == "none"
+        or not state.region_merge_search_enabled
+        or len(state.materialized_matmul_block_ids) < 2
+    ):
+        return ()
+    return TCGEN05_SPLIT_K_SEARCH_CHOICES
+
+
+def split_k_exchange_admitted(state: CuteTcgen05Config) -> bool:
+    """Whether a K-split cluster (``tcgen05_cluster_split_k``) may exchange
+    its partials rounded to the output dtype
+    (``tcgen05_split_k_exchange="output"``): ``split_k_reduction="output"``
+    (torch's default reduced-precision flags, through helion.inductor) and a
+    16-bit output."""
+    facts = state.pipeline_smem_facts
+    return (
+        state.split_k_reduction == "output"
+        and facts is not None
+        and facts.output_dtype_bytes == 2
+    )
+
+
+def split_k_exchange_search_enabled(state: CuteTcgen05Config) -> bool:
+    """``tcgen05_split_k_exchange`` on the search surface: admitted, and the
+    cluster's two-way split searched."""
+    return split_k_exchange_admitted(state) and 2 in split_k_search_choices(state)
+
+
+def dense_swap_ab_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether one-CTA skinny-M ``tcgen05_swap_ab=True`` (1 <= M < 64) is
+    exposed on the search surface."""
+    return (
+        state.search_enabled
+        and state.dense_swap_ab_eligible
+        and not state.swap_ab
+        and state.swapped_dense_gemm_facts is None
+        and len(state.config_spec.matmul_facts) == 1
+        and state.matmul_inputs_tma_provable
+        and not state.matmul_has_leading_passthrough
+        and not state.kernel_has_atomics
+        and not state.materialized_matmul_block_ids
+        and state.grouped_worklist_smem_facts is None
+        and not state.grouped_row_union_eligible
+    )
+
+
+def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
+    """``tcgen05_fallback_cluster`` on the search surface (beside a
+    searched ``tcgen05_cluster_n=2``): an unbatched GEMM whose analyzed stores
+    (adopted aux-only stores included) load no non-broadcast auxiliary tensor
+    (plain epilogue, or 1-D broadcast SIMT auxiliary loads such as bias/scale);
+    ``repair._normalize_fallback_cluster`` keeps it on the 4-CTA pair cluster
+    of the persistent pipelines only."""
+    return (
+        not state.matmul_has_leading_passthrough
+        and state.grouped_worklist_smem_facts is None
+        and (
+            not state.non_broadcast_aux_kernel_detected
+            or (state.exact_shape_aux_kernel_detected and state.exact_aux_tma_provable)
+        )
+    )
+
+
+def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The ``tcgen05_split_k`` values the GEMM can take: splits no deeper than
+    the K loop of the smallest K tile the search admits, for a static-shape
+    unbatched GEMM (or batched dual-B, whose wave count is scaled by the
+    leading batch multiplier) whose 128x128 output tiles make less than one
+    and a half waves.  The flat one-CTA pipeline takes the powers of two, the
+    persistent role-local pipeline every value (``repair._normalize_split_k``)."""
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
     if (
         not state.search_enabled
-        # A tile body with an atomic, a second store or a branch would
+        # A tile body with an atomic, an extra store or a branch would
         # run that effect once per split.
         or not state.split_k_plain_body
         or extents is None
         or fragments is None
-        or state.matmul_leading_work_multiplier != 1
-        # a batch of one: codegen splits no leading passthrough axis
-        or state.matmul_has_leading_passthrough
+        or (state.matmul_leading_work_multiplier != 1 and state.dual_b_count == 1)
+        # a batch of one: codegen splits no leading passthrough axis except dual-B
+        or (state.matmul_has_leading_passthrough and state.dual_b_count == 1)
         or state.grouped_worklist_smem_facts is not None
         or any(value is None or value <= 0 for value in extents)
     ):
         return ()
     m, n, k = cast("tuple[int, int, int]", extents)
+    batch_mult = max(1, state.matmul_leading_work_multiplier)
     if (
         state.device_sm_count > 0
-        and -(-m // 128) * -(-n // 128) >= state.device_sm_count
+        and 2 * batch_mult * -(-m // 128) * -(-n // 128) >= 3 * state.device_sm_count
     ):
-        # Enough output tiles to fill the machine: splitting only adds
-        # the partial exchange. Without an SM count (hosts without a
-        # device) the knob stays searchable and so do its seeds.
+        # At least one and a half waves of 128x128 output tiles: their
+        # quantization costs at most a third of a wave, which splitting
+        # would trade for the partial exchange. Fewer tiles leave a
+        # fractional wave that the (tile, split) units of a persistent
+        # pid type can fill. Without an SM count (hosts without a device)
+        # the knob stays searchable and so do its seeds.
         return ()
     k_tiles = -(-k // fragments[2].low)
     return tuple(
@@ -557,10 +902,112 @@ def split_k_tiles_supported(
     )
 
 
+def _grouped_worklist_search_pid(state: CuteTcgen05Config) -> str | None:
+    """The persistent pid type a sampled grouped worklist runs under.
+
+    The kernel's preferred persistent pid type. Where its own pid types leave
+    the persistent ones out (the two-CTA launch-grid contract of a dense
+    schedule, which a worklist does not run), the pid type its compiler
+    worklist seeds carry: the pid fragment encodes that one as a seed value.
+    """
+    pid = facts._preferred_persistent_pid_type(state)
+    if pid is not None:
+        return pid
+    for seed in state.config_spec.compiler_seed_configs:
+        pid = seed.get("pid_type")
+        if (
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+            and isinstance(pid, str)
+            and pid.startswith("persistent_")
+        ):
+            return pid
+    return None
+
+
 def prepare_normalization(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
+    # Grouped worklists enumerate device-provided tiles in a persistent
+    # worker. A sampled flat grid has no worker body: codegen refuses it
+    # (``persistent_pid``). The sample keeps its worklist and MMA choices
+    # under the persistent pid type its family runs under. A neighbor that
+    # moved only the pid type of a static-persistent worklist keeps its
+    # model, and a sample without a persistent model takes the
+    # static-persistent one.
+    device_worklist_sample = (
+        fix_invalid
+        and state.search_enabled
+        and state.grouped_device_worklist_supported
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+    )
+    if (
+        device_worklist_sample
+        and config.get("pid_type") == "flat"
+        and (pid := _grouped_worklist_search_pid(state)) is not None
+    ):
+        config["pid_type"] = pid
+        if config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY) in (
+            None,
+            Tcgen05PersistenceModel.NON_PERSISTENT.value,
+        ):
+            config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+                Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+            )
+    # The static-persistent worker is the only one a device worklist has:
+    # codegen admits runtime-direct (the host's tile table) only on a kernel
+    # without device split sizes, and a grouped CLC schedule only on the
+    # runtime-direct worklist. A sample that asks for runtime-direct loses
+    # the request, and one that carries CLC takes the static-persistent
+    # model, on a flat grid and on a persistent pid type alike: here, before
+    # the options below are judged (they refuse CLC and runtime-direct).
+    if device_worklist_sample:
+        if config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY) is True:
+            config.pop(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY)
+        if repair._is_grouped_clc_config(config):
+            # (the scheduler role goes with the model, as in the grouped CLC
+            # check below)
+            config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+                Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+            )
+            config[TCGEN05_STRATEGY_CONFIG_KEY] = (
+                Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+            )
+            config[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 0
+    # A sampled M,N worklist is projected onto its physical profile first:
+    # the full-allocation, ring and panel options below are judged on the
+    # CTA pair, row tile and width that codegen will see.
+    if fix_invalid:
+        repair._fix_grouped_mn_worklist_search_config(state, config)
+        # A row tile that names no device row tile (``None``, the default of
+        # the row-tile fragment, or a value outside the choices) goes here
+        # and not in the row-tile check below: the worklist runs on the
+        # default row tile, and the passes in between judge it on that tile
+        # (the worklist projection reads no profile off the unknown one).
+        row_tile_key = TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+        row_tile = config.get(row_tile_key)
+        if row_tile_key in config and (
+            type(row_tile) is not int
+            or row_tile not in TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CHOICES
+        ):
+            config.pop(row_tile_key)
+    # Only an M,N worklist can multicast across N. Repair the sampled cluster
+    # before judging its full-allocation and pipeline options. Otherwise the
+    # dense-cluster projection later widens the worklist's logical N to 256.
+    if (
+        fix_invalid
+        and state.search_enabled
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
+        and config.get("tcgen05_cluster_n", 1) == 2
+    ):
+        config["tcgen05_cluster_n"] = 1
+    if not state.materialized_matmul_block_ids:
+        # (independent GEMM roots: ``repair._normalize_region_aligned_n``,
+        # once their merged launch has tied the roots' tiles)
+        repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
     repair._normalize_warp_mma_family(state, config, fix_invalid=fix_invalid)
     repair._normalize_batch_raster(state, config, fix_invalid=fix_invalid)
     repair._normalize_persistent_grid_cap(state, config, fix_invalid=fix_invalid)
@@ -573,10 +1020,72 @@ def prepare_normalization(
         validate_schedule=physical_schedule(config) is not None,
     )
     repair._normalize_grouped_full_coverage(state, config, fix_invalid=fix_invalid)
-    repair._normalize_grouped_ab_tile_k(state, config, fix_invalid=fix_invalid)
-    repair._normalize_grouped_d_shift(state, config, fix_invalid=fix_invalid)
-    repair._normalize_grouped_balanced_workers(state, config, fix_invalid=fix_invalid)
-    repair._normalize_grouped_prefix_adaptive_n(state, config, fix_invalid=fix_invalid)
+    repair._normalize_grouped_ab_tile_k(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
+    # In N,M orientation physical A is the grouped weight. The typed
+    # contraction can disprove the mapping of its immutable descriptor,
+    # independently of output aliasing: the sample keeps its schedule and
+    # the dynamic descriptor before the options below are judged. It is
+    # judged on the tile, block K and cluster the search's worklist
+    # projection will give the sample (a one-CTA sample on a 224 or 256 row
+    # tile runs on the pair, whose physical M tile is 256): the output shift,
+    # the ring and the epilogue rounds below depend on the descriptor the
+    # sample ends on.
+    if fix_invalid:
+        repair._fix_grouped_nm_weight_descriptor_search_config(state, config)
+        if (
+            config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+            and TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
+            not in repair._grouped_worklist_search_projection(state, config)
+        ):
+            config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
+    # In M,N orientation transposed weights are the worklist's MN-major B,
+    # which the launch reads through the descriptor it rewrites for every
+    # group and refuses beside an immutable one. The compiler's own M,N seeds
+    # of such a binding carry no immutable option
+    # (``_tcgen05_grouped_mn_device_tile_seeds``), and a sampled M,N worklist
+    # keeps its tiles on the mutable descriptors with them, where the bind
+    # has those seeds (``grouped_device_mn_major_b_offered``).
+    if (
+        fix_invalid
+        and state.grouped_device_mn_major_b_offered
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+    ):
+        config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
+    # In M,N orientation the immutable input descriptors (full-allocation A)
+    # need the pure worklist proof, on a fresh output or on a caller's
+    # output behind the launch guard (for a worklist without an output
+    # descriptor: the proof of its immutable inputs). Where the binding has
+    # neither, the compiler's own M,N seeds leave the option out
+    # (``_tcgen05_grouped_mn_device_tile_seeds`` reads these facts), and a
+    # sampled M,N worklist keeps its tiles on the mutable descriptors with
+    # them: codegen would refuse every such sample after its render.
+    # Explicit requests still go through the full codegen proof.
+    if (
+        fix_invalid
+        and state.search_enabled
+        and not state.grouped_d_shift_supported
+        and not state.grouped_guarded_d_shift_supported
+        and not state.grouped_mn_full_allocation_supported
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+    ):
+        config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
+    repair._normalize_grouped_d_shift(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
+    repair._normalize_grouped_balanced_workers(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
+    repair._normalize_grouped_prefix_adaptive_n(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
     repair._normalize_grouped_panel_adaptation(state, config, fix_invalid=fix_invalid)
     # A 2x2 cluster on an odd N tile count is repaired to the pair before
     # the fanout is judged, so the sample keeps its fanout and its pair
@@ -627,17 +1136,8 @@ def prepare_normalization(
                 raise InvalidConfig(
                     f"{full_a_key}=True requires an independent device N,M worklist"
                 )
+    repair._normalize_grouped_grid_multiplier(config, fix_invalid=fix_invalid)
     grouped_mode = config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
-    if grouped_mode in TCGEN05_GROUPED_MODES and not (
-        repair._grouped_grid_multiplier_supported(config)
-    ):
-        if fix_invalid:
-            config.pop("num_sm_multiplier", None)
-        else:
-            raise InvalidConfig(
-                "tcgen05 grouped grid multipliers require an independent "
-                "single-CTA N,M worklist without a static execution signature"
-            )
     grouped_clc = repair._is_grouped_clc_config(config)
     if grouped_clc and not repair._is_grouped_runtime_direct_clc_config(config):
         if fix_invalid:
@@ -717,8 +1217,9 @@ def prepare_normalization(
     l2_swizzle_size = config.get(TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1)
     device_mn_swizzle = (
         state.grouped_device_mn_swizzle_supported
-        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
-    )
+        or state.grouped_program_mn_panel_supported
+        or state.grouped_named_mn_panel_supported
+    ) and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
     if (
         grouped_mode == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and type(l2_swizzle_size) is int
@@ -736,6 +1237,8 @@ def prepare_normalization(
                 f"{runtime_direct_key}=True so the host runtime tile table "
                 "owns panel rastering"
             )
+    # (after the panel width is final: the mixed rows are a named panel's)
+    repair._normalize_grouped_mixed_rows(state, config, fix_invalid=fix_invalid)
     if signature_key in config:
         try:
             parse_tcgen05_grouped_static_problem_signature(config[signature_key])
@@ -793,7 +1296,7 @@ def allow_ab_stages_three_search(
     output_stores: int = 1,
 ) -> None:
     assert dtype_bytes > 0, "dtype_bytes must be positive"
-    if facts._matmul_block_indices(state) is None:
+    if facts._matmul_axis_specs(state) is None:
         state.ab_stages_three_search_constraints = None
         return
     budget_bytes = target_facts.per_cta_ab_smem_budget_bytes(device)
@@ -857,7 +1360,8 @@ def _clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
 
 
 def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
-    """Full-tile cluster_m=2 CLC for matmuls without aux operands.
+    """Full-tile cluster_m=2 CLC for plain matmuls and batched aux epilogues
+    over whole pair tiles (``c_input_warps=0``).
 
     The CLC scheduler warp replaces the static tile sweep with the
     hardware tile scheduler, which keeps CTAs fed as tiles finish at
@@ -865,15 +1369,62 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     16384^3: 890 vs 738 TFLOP/s; bf16 8192x28672x8192: 956 vs 906; fp16
     2048x128256x4096: 914 vs 878; fp16 4096^3: 1038 vs 981 — same-GPU
     probe pairs) and on the deep-AB edge family (bf16 5000^3: 883 vs 859),
-    matching quack's is_dynamic_persistent=True default. The aux families
-    keep their own aux-TMA/CLC regimes.
+    matching quack's is_dynamic_persistent=True default. Rank-2 aux kernels
+    without dedicated C-input producer warps (``epi_tma`` or SIMT/rowvec aux)
+    outside the edge + K-tail family (``not constraints.allow_edge_k_tail_family``)
+    also take plain CLC persistence so 2x2 fallback clusters and 512-row
+    M-paired tiles can run dynamic CLC; dedicated C-input-warp and edge-K-tail
+    aux regimes keep their own aux-TMA/CLC path.
+
+    Batched GEMMs (a leading batch axis that only offsets each tile's TMA
+    source) over whole 256x256 pair tiles take it too — both plain and
+    aux-fused with ``c_input_warps=0`` (``epi_tma`` or rowvec) — with a staged
+    work-tile mailbox (``TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT``): their
+    output-bound tiles finish at uneven rates as well (GB300, of QuACK in
+    one process: bf16 32 x 4096x4096x128 on the 256x256 pair 1.006 / 0.994
+    burst / sustained against the static schedule's 0.993 / 0.975; 384 x
+    512x512x64 0.984-0.988 against the static pick's 0.970-0.972).  Other
+    batched shapes, whose pair tiles the CLC candidates
+    (``repair._is_validated_clc_persistence_search_candidate``) do not run,
+    keep their static search, and a grouped GEMM's passthrough is its group
+    loop, scheduled by its own families.
     """
     constraints = state.cluster_m2_search_constraints
+    rank2_aux_clc = (
+        not state.matmul_has_leading_passthrough
+        and not state.materialized_matmul_block_ids
+        and constraints is not None
+        and not constraints.allow_edge_k_tail_family
+    )
+    batched_aux_clc = (
+        state.matmul_has_leading_passthrough
+        and _batched_whole_pair_tiles(state)
+        and not state.materialized_matmul_block_ids
+    )
     return (
-        not state.aux_kernel_detected
-        and not state.matmul_has_leading_passthrough
+        (not state.aux_kernel_detected or rank2_aux_clc or batched_aux_clc)
+        and (
+            not state.matmul_has_leading_passthrough or _batched_whole_pair_tiles(state)
+        )
         and constraints is not None
         and not constraints.one_wave_only
+    )
+
+
+def _batched_whole_pair_tiles(state: CuteTcgen05Config) -> bool:
+    """A batched (not grouped) GEMM whose matrices are whole 256x256 CTA-pair
+    tiles."""
+    extents = state.matmul_compile_time_static_extents
+    if state.grouped_worklist_smem_facts is not None or extents is None:
+        return False
+    m, n, _k = extents
+    return (
+        isinstance(m, int)
+        and isinstance(n, int)
+        and m > 0
+        and n > 0
+        and m % TCGEN05_TWO_CTA_BLOCK_M == 0
+        and n % TCGEN05_TWO_CTA_BLOCK_N == 0
     )
 
 
@@ -920,6 +1471,8 @@ def prepare_override_normalization(
                 "fixed block_sizes overrides cannot select a different physical N tile"
             )
         config[TILE_N_KEY] = 0
+        if SWAP_AB_KEY in config:
+            config[SWAP_AB_KEY] = False
     drop_stale_persistence_model(state, config, overrides)
 
 
@@ -978,8 +1531,16 @@ def flatten_missing_field_default(
     key: str,
     config: dict[str, object],
 ) -> tuple[bool, object]:
+    if (
+        key == TCGEN05_CONSUMER_REGS_CONFIG_KEY
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) in TCGEN05_GROUPED_MODES
+    ):
+        # The grouped lowering reserves a different register budget than dense.
+        return True, TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
     if key in (TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY, TILE_N_KEY):
         return True, 0
+    if key == SWAP_AB_KEY:
+        return True, False
     if key == TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY:
         # The autotuner search surface for this key is the collapsed
         # ``EnumFragment((True,))``; autotuner-generated configs always
@@ -1019,10 +1580,14 @@ def narrow_autotune_to_validated_configs(
     allow_persistent_pid_types: bool = False,
     enable_cluster_m2_search: bool = False,
     cluster_m2_static_k: int | None = None,
+    cluster_m2_max_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES,
     allow_cluster_m2_edge_k_tail_family: bool = False,
+    allow_cluster_m2_single_k_tile: bool = False,
     allow_cluster_m2_fp8_small_grid: bool = False,
     allow_cluster_m2_one_wave_tiles: bool = False,
     cluster_m2_one_wave_only: bool = False,
+    cluster_m2_edge_pair128_only: bool = False,
+    cluster_m2_whole_k: bool = False,
     ab_stages_three_dtype_bytes: int | None = None,
     ab_stages_three_device: torch.device | None = None,
     ab_stages_three_output_dtype_bytes: int | None = None,
@@ -1072,10 +1637,14 @@ def narrow_autotune_to_validated_configs(
         allow_cluster_m2_search(
             state,
             static_k=cluster_m2_static_k_int,
+            max_k_tiles=cluster_m2_max_k_tiles,
             allow_edge_k_tail_family=allow_cluster_m2_edge_k_tail_family,
+            allow_single_k_tile=allow_cluster_m2_single_k_tile,
             allow_fp8_small_grid=allow_cluster_m2_fp8_small_grid,
             allow_one_wave_tiles=allow_cluster_m2_one_wave_tiles,
             one_wave_only=cluster_m2_one_wave_only,
+            edge_pair128_only=cluster_m2_edge_pair128_only,
+            whole_k=cluster_m2_whole_k,
         )
     else:
         restrict_cluster_m_search(state, (1,))
@@ -1105,8 +1674,10 @@ def optional_fragments(
 ) -> dict[str, ConfigSpecFragment]:
     if for_search and state.cluster_m_search_choices is not None:
         cluster_m_choices = state.cluster_m_search_choices
-    else:
+    elif for_search:
         cluster_m_choices = (1, 2)
+    else:
+        cluster_m_choices = (1, 2, 4)
     paired_search = paired_pipeline_search_enabled(state) or bool(
         state.materialized_matmul_block_ids
     )
@@ -1146,9 +1717,12 @@ def optional_fragments(
     cluster_n_choices: tuple[int, ...] = (
         (1, 2) if not for_search or cluster_n_searchable else (1,)
     )
-    if for_search and state.config_spec.has_explicit_pdl:
+    if for_search and (
+        state.config_spec.has_explicit_pdl or state.has_col_reduction_sink
+    ):
         # Pin unrestricted defaults and N-edge cluster facts as well as
-        # heuristic-restricted choices: explicit markers own one launch.
+        # heuristic-restricted choices: explicit markers own one launch, and
+        # column-reduction sinks reduce 128 rows inside a single CTA.
         cluster_m_choices = cluster_n_choices = (1,)
     if for_search:
         # Pinned (``TCGEN05_NUM_EPI_WARPS_SEARCH_CHOICES``) unless the
@@ -1209,12 +1783,24 @@ def optional_fragments(
         ab_stages_max = smem._get_dtype_ab_stages_hard_cap(constraints.dtype_bytes)
     else:
         ab_stages_max = 2
-    # Physical N widths with a proved aligned-N seed (computed once).
+    # Physical N widths the search samples (the seeded ones and the
+    # search's own; computed once).
     aligned_widths = facts._dense_aligned_n_widths(state)
+    swapped_aligned_widths = facts._swapped_dense_aligned_n_widths(state)
+    all_aligned_widths = tuple(
+        dict.fromkeys((*aligned_widths, *swapped_aligned_widths))
+    )
     if state.pipeline_smem_facts is not None and (not for_search or paired_search):
-        ab_stages_max = max(ab_stages_max, TCGEN05_SMEM_AWARE_MAX_AB_STAGES)
-    if aligned_widths:
-        ab_stages_max = max(ab_stages_max, TCGEN05_SMEM_AWARE_MAX_AB_STAGES)
+        ab_stages_max = max(
+            ab_stages_max, paired_pipeline_max_ab_stages(state.pipeline_smem_facts)
+        )
+    if all_aligned_widths:
+        ab_stages_max = max(
+            ab_stages_max,
+            TCGEN05_SMEM_AWARE_MAX_AB_STAGES
+            if state.pipeline_smem_facts is None
+            else paired_pipeline_max_ab_stages(state.pipeline_smem_facts),
+        )
     if state.one_cta_pipeline_facts is not None and (
         not for_search or facts._preferred_persistent_pid_type(state) is not None
     ):
@@ -1235,21 +1821,23 @@ def optional_fragments(
             TCGEN05_CTA_GROUP_CHOICES
             if not for_search
             or (paired_search and two_cta_regions)
-            # The ragged edge family's whole 128-row pairs run the 2-CTA
-            # MMA only when asked for explicitly (``auto`` keeps bf16
+            # The 128-row pairs of the edge and one-wave families run the
+            # 2-CTA MMA only when asked for explicitly (``auto`` keeps bf16
             # bm=128 + cluster_m=2 on the CtaGroup.ONE bridge, which the
             # edge epilogues refuse); let the search ask
-            # (``plain_edge_pair128_admitted``).
-            or (two_cta_regions and repair.plain_edge_pair128_admitted(state))
+            # (``plain_pair128_admitted``).
+            or (two_cta_regions and repair.plain_pair128_admitted(state))
+            or (two_cta_regions and state.dual_b_count > 1)
             else ("auto",)
         ),
         "tcgen05_cluster_m": EnumFragment(cluster_m_choices),
         "tcgen05_cluster_n": EnumFragment(cluster_n_choices),
         "tcgen05_ab_stages": IntegerFragment(1, ab_stages_max, 2),
         "tcgen05_acc_stages": IntegerFragment(1, 2, 2),
-        # One stage per epilogue warp group is enough with two or more
-        # groups (``_normalize_epilogue_groups``: a lone group keeps the
-        # two-stage ring); see ``TCGEN05_C_STAGES_SEARCH_CHOICES``.
+        # One stage per epilogue warp group is enough with two or more groups,
+        # and single-output normal-TMA kernels without store warps also admit
+        # ``c_stages=1`` with one group (``_normalize_epilogue_groups``); see
+        # ``TCGEN05_C_STAGES_SEARCH_CHOICES``.
         "tcgen05_c_stages": EnumFragment(
             TCGEN05_C_STAGES_CHOICES, search_choices=TCGEN05_C_STAGES_SEARCH_CHOICES
         ),
@@ -1258,20 +1846,44 @@ def optional_fragments(
     }
     split_k_choices = split_k_search_choices(state)
     if not for_search or split_k_choices:
-        # Flat one-CTA kernels run each output tile's K loop on this
-        # many CTAs and reduce the partials in the last arriver's TMEM
-        # (``_normalize_split_k`` keeps the knob at 1 off the
-        # flat one-CTA family). Searched only where the output tiles
+        # Run each output tile's K loop on this many CTAs (the flat
+        # one-CTA grid) or scheduler units (a persistent pid type) and
+        # reduce the partials (``_normalize_split_k`` keeps the knob at 1
+        # off those families). Searched only where the output tiles
         # cannot fill the machine; otherwise the knob stays off the
         # surface (explicit configs may still set it).
         fragments[TCGEN05_SPLIT_K_CONFIG_KEY] = EnumFragment(
             TCGEN05_SPLIT_K_SEARCH_CHOICES
         )
+        # A one-CTA tile's split on the CTAs of a ``(1, S, 1)`` cluster,
+        # reduced through DSMEM, instead of the flat grid's
+        # (``tcgen05_cluster_split_k_one_cta``).
+        fragments[TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY] = BooleanFragment()
+    if not for_search or state.member_major_offered:
+        # A members loop that stacks its members into one MMA may run
+        # member-major tiles instead (``CuteTcgen05Config.member_major_tiles``).
+        fragments[TCGEN05_MEMBER_MAJOR_CONFIG_KEY] = BooleanFragment()
+    if not for_search or split_k_exchange_search_enabled(state):
+        # The K-split cluster's partials in fp32 or rounded to the 16-bit
+        # output (``_normalize_split_k_exchange`` keeps "output" on a
+        # cluster split under ``split_k_reduction="output"`` only).
+        fragments[TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY] = EnumFragment(
+            TCGEN05_SPLIT_K_EXCHANGE_CHOICES
+        )
     if not for_search or state.grouped_ab_k_fusion_supported:
         fragments[TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY] = EnumFragment((None, 128))
-    if not for_search or state.grouped_d_shift_supported:
+    if not for_search or (
+        state.grouped_d_shift_supported and not state.grouped_operand_row_view
+    ):
         fragments[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = BooleanFragment()
-    if not for_search or state.grouped_balanced_workers_supported:
+    if not for_search or state.grouped_retire_idle_supported:
+        worker_choices: tuple[object, ...] = (False, True, "retire_idle")
+        if for_search and not state.grouped_balanced_workers_supported:
+            worker_choices = (False, "retire_idle")
+        fragments[TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY] = EnumFragment(
+            worker_choices
+        )
+    elif state.grouped_balanced_workers_supported:
         fragments[TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.grouped_prefix_adaptive_n_search_enabled:
         fragments[TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY] = (
@@ -1288,6 +1900,14 @@ def optional_fragments(
             GROUPED_PANEL_RATIO_CHOICES,
             search_choices=(None, 1, 2, 4),
         )
+    if not for_search or (
+        state.grouped_row_placement and state.grouped_named_mn_panel_supported
+    ):
+        # The row tiles of a panel from the two halves of a group in turn
+        # (``GROUPED_MIXED_ROWS_KEY``). Searched where the rows have
+        # destinations: a placement stores a group's rows in runs of one
+        # destination, which is what the order is for.
+        fragments[GROUPED_MIXED_ROWS_KEY] = BooleanFragment()
     if state.matmul_has_leading_passthrough:
         # The persistent walk over a batched grid (see
         # ``TCGEN05_BATCH_RASTER_CONFIG_KEY``); plain grids raster through
@@ -1305,6 +1925,13 @@ def optional_fragments(
         fragments[TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY] = EnumFragment(
             TCGEN05_PERSISTENT_GRID_CAP_CHOICES
         )
+    if not for_search or (
+        2 in cluster_n_choices and fallback_cluster_search_enabled(state)
+    ):
+        # The 4-CTA pair cluster launched with its pair as the fallback,
+        # filling the SMs its clusters leave over (see
+        # ``TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY``).
+        fragments[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.grouped_full_coverage_eligible:
         fragments[TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY] = EnumFragment(
             TCGEN05_GROUPED_FULL_COVERAGE_MODES
@@ -1340,6 +1967,22 @@ def optional_fragments(
         # (``epi_round_subtiles_refusal``).
         fragments[TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY] = EnumFragment(
             TCGEN05_EPI_ROUND_SUBTILES_CHOICES
+        )
+    elif seed_rounds := _compiler_seed_values(
+        state.config_spec.compiler_seed_configs,
+        TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY,
+        int,
+        lambda value: value in TCGEN05_EPI_ROUND_SUBTILES_CHOICES,
+    ):
+        # A compiler seed may carry rounds of several subtiles (the plain
+        # pair's twins over straddled output rows,
+        # ``seeds.straddled_row_store_seed_configs``): the knob encodes the
+        # seeds' values, search-only where they widen it, so the seeds
+        # survive the flat round trip.
+        fragments[TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY] = (
+            _enum_fragment_with_seed_values(
+                (1,), seed_rounds, search_choices=(1,), search_only_if_widened=True
+            )
         )
     if not for_search or state.grouped_row_union_paired_clc_eligible:
         fragments[STARTUP_PREFILL_KEY] = BooleanFragment()
@@ -1382,10 +2025,13 @@ def optional_fragments(
     # mode on the plain protocol.
     direct_store_inert = (
         state.epilogue_fanout_search_enabled
+        # a members loop's stores share one TMA-store C ring
+        or state.member_count > 1
         or state.grouped_full_coverage_eligible
         or state.grouped_row_union_eligible
         or state.grouped_row_union_cluster4_eligible
         or state.grouped_row_union_paired_clc_eligible
+        or state.dual_b_count > 1
     )
     fragments[TCGEN05_C_STORE_MODE_CONFIG_KEY] = EnumFragment(
         (TCGEN05_C_STORE_MODE_NORMAL, TCGEN05_C_STORE_MODE_DIRECT)
@@ -1397,9 +2043,16 @@ def optional_fragments(
     )
     # Validation admits every aligned width; search admits the proved ones.
     if not for_search:
-        fragments[TILE_N_KEY] = EnumFragment((0, *ALIGNED_N_CHOICES))
-    elif aligned_widths:
-        fragments[TILE_N_KEY] = EnumFragment((0, *aligned_widths))
+        fragments[TILE_N_KEY] = EnumFragment((0, *ALL_ALIGNED_N_CHOICES))
+        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
+    elif all_aligned_widths or (
+        all_aligned_widths := facts.region_all_aligned_n_widths(state)
+    ):
+        # (a merged launch of independent roots reads its ring depth from
+        # ``tcgen05_region_ab_stages``, which its widths leave alone)
+        fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
+    if for_search and (swapped_aligned_widths or dense_swap_ab_search_enabled(state)):
+        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
     # The register-MMA GEMM family and its warp count are searched only
     # where the plan admitted the family (``warp_mma_admitted``); every
     # tcgen05-enabled kernel validates the keys so an explicit request on
@@ -1461,11 +2114,21 @@ def optional_fragments(
         fragments["tcgen05_region_c_stages"] = ListOf(
             EnumFragment((0, 2, 4)), len(state.materialized_matmul_block_ids)
         )
+        if region_split_k_choices(state):
+            fragments[TCGEN05_REGION_SPLIT_K_CONFIG_KEY] = ListOf(
+                EnumFragment(region_split_k_choices(state)),
+                len(state.materialized_matmul_block_ids),
+            )
     if region_chain:
         fragments[TCGEN05_REGION_PID_TYPES_CONFIG_KEY] = ListOf(
-            EnumFragment(TCGEN05_REGION_PID_TYPE_CHOICES),
+            EnumFragment(cast("tuple[str, ...]", region_pid_type_choices(state))),
             len(state.materialized_matmul_block_ids),
         )
+        if (
+            state.region_merge_search_enabled
+            and len(state.materialized_matmul_block_ids) > 1
+        ):
+            fragments[TCGEN05_MERGE_ROOTS_CONFIG_KEY] = BooleanFragment()
     # The materialized-operand PDL edge belongs to fission plans; an
     # ordered chain's launches already order through ``cute_pdl``.
     if (
@@ -1521,10 +2184,27 @@ def optional_fragments(
         fragments[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = EnumFragment(
             TCGEN05_EPI_WARP_GROUP_CHOICES
         )
+    elif seed_subtiles := _compiler_seed_values(
+        state.config_spec.compiler_seed_configs,
+        TCGEN05_EPI_SUBTILE_N_CONFIG_KEY,
+        int,
+        lambda value: value in TCGEN05_EPI_SUBTILE_N_CHOICES,
+    ):
+        # Likewise a seed's configured subtile (the same twins) survives the
+        # flat round trip.
+        fragments[TCGEN05_EPI_SUBTILE_N_CONFIG_KEY] = _enum_fragment_with_seed_values(
+            (None,), seed_subtiles, search_choices=(None,), search_only_if_widened=True
+        )
     if not for_search:
+        # The form of a worklist program's subtile loop: validated here
+        # (``worklist_program_subtiles_refusal``), searched where the
+        # compiler seeded the forms (``flat_fields``).
+        fragments[TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY] = EnumFragment(
+            TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
+        )
         fragments["tcgen05_grouped_worklist_orientation"] = EnumFragment(("nm", "mn"))
-        fragments["tcgen05_grouped_worklist_mma_n"] = EnumFragment(
-            (None, 128, 192, 224, 256)
+        fragments[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = EnumFragment(
+            (None, *TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES)
         )
         fragments[TCGEN05_GROUPED_MODE_CONFIG_KEY] = EnumFragment(TCGEN05_GROUPED_MODES)
         fragments[TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY] = BooleanFragment()
@@ -1599,8 +2279,10 @@ def _target1_tvm_ffi_promotion_requested(config: dict[str, object]) -> bool:
 
 
 def _clear_target1_tvm_ffi_promotion_surface(config: dict[str, object]) -> None:
+    # The pipeline's options, not every key of their prefix: a kernel's own
+    # tunable may be named ``tcgen05_...``.
     for key in list(config):
-        if key.startswith("tcgen05_") or key == "epilogue_subtile":
+        if key in CUTE_TCGEN05_OPTION_KEYS or key == "epilogue_subtile":
             config.pop(key, None)
 
 
@@ -1641,17 +2323,16 @@ def aux_load_mode_autotune_fragments(
 def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
     """Whether ``tcgen05_aux_load_mode="epi_tma"`` is on the search surface.
 
-    The epilogue-issued aux ring needs an exact-shape rank-2 auxiliary
-    operand of any dtype (``exact_shape_aux_kernel_detected``)
-    on a rank-2 matmul; every per-config condition (static full tiles,
-    the standard TMA-store epilogue, the SMEM budget) is judged by
-    ``_normalize_epi_tma`` on the sample.
+    The epilogue-issued aux ring needs an exact-shape rank-2 or rank-3
+    auxiliary operand of any non-bool dtype (``exact_shape_aux_kernel_detected``);
+    every per-config condition (static full tiles, the standard TMA-store
+    epilogue, the SMEM budget) is judged by ``_normalize_epi_tma`` on the
+    sample.
     """
     return (
         state.search_enabled
         and state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
-        and not state.matmul_has_leading_passthrough
         # an operand the ring carries (not only a boolean mask)
         and not facts.exact_aux_mask_only(state)
     )
@@ -1731,6 +2412,11 @@ def consumer_regs_autotune_fragments(
     if not _aux_tma_edge_search_enabled(state):
         if not any(choice != TCGEN05_CONSUMER_REGS_DEFAULT for choice in seed_choices):
             return {}
+        if any(
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) in TCGEN05_GROUPED_MODES
+            for seed in state.config_spec.compiler_seed_configs
+        ):
+            seed_choices = (*seed_choices, TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT)
         return {
             TCGEN05_CONSUMER_REGS_CONFIG_KEY: _enum_fragment_with_seed_values(
                 (TCGEN05_CONSUMER_REGS_DEFAULT,),
@@ -1811,6 +2497,26 @@ def persistence_model_autotune_fragments(
     return {TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: EnumFragment(choices)}
 
 
+def shared_ring_producer_search_enabled(state: CuteTcgen05Config) -> bool:
+    """Whether the search samples two A/B-load warps
+    (``tcgen05_warp_spec_ab_load_warps``; ``cute_mma._build_shared_ring_producer``).
+
+    A plain GEMM over static extents whose operands TMA loads: the second
+    warp halves the serial issue chain per AB stage, which paces the K loop
+    where a stage carries little data (bf16 1000x512x2880, 128x64 CTA pair:
+    0.855 -> 0.999 of cuBLAS) and costs a warp where the data rate already
+    paces it (1500x384x1536 at 128-wide K steps: 0.953 -> 0.950), so the
+    search decides. Aux epilogues keep their own producer-warp families.
+    """
+    return (
+        state.search_enabled
+        and not state.aux_kernel_detected
+        and state.matmul_operands_tma_provable
+        and state.matmul_compile_time_static_extents is not None
+        and not state.materialized_matmul_block_ids
+    )
+
+
 def strategy_autotune_fragments(
     state: CuteTcgen05Config,
 ) -> dict[str, ConfigSpecFragment]:
@@ -1882,7 +2588,9 @@ def strategy_autotune_fragments(
             else None,
         ),
         TCGEN05_WARP_SPEC_MMA_WARPS_KEY: EnumFragment((1,)),
-        TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY: EnumFragment((1,)),
+        TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY: EnumFragment(
+            (1, 2) if shared_ring_producer_search_enabled(state) else (1,)
+        ),
         TCGEN05_WARP_SPEC_EPI_LOAD_WARPS_KEY: EnumFragment((0,)),
         TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: _enum_fragment_with_seed_values(
             scheduler_warps_choices,
@@ -1925,6 +2633,7 @@ def strategy_validation_fragments(
         )
     )
     fragments[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = EnumFragment((0, 1))
+    fragments[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = EnumFragment((1, 2))
     fragments[TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY] = EnumFragment((0, 1))
     # Cycle 91 (Workstream A Stage 3): the user-config validation surface
     # accepts ``{0, 1}`` so an explicit ``store_warps=1`` round-trips; the
@@ -1959,11 +2668,73 @@ def _tcgen05_knob_set(
         repair._reject_config_key(
             config,
             key,
-            f"{key} is only supported for tcgen05-enabled CuTe matmul kernels",
+            f"{key} is only supported for tcgen05-enabled CuTe matmul kernels"
+            + state.epilogue_decline_note(),
             fix_invalid=fix_invalid,
         )
         return False
     return True
+
+
+# The two options the gate of the bounded D shift keeps out of a search
+# (``grouped_d_shift.d_shift_searched``): the shift, and the knob of the
+# paired prefix recipes, which is legal only with the shift. ``flat_fields``
+# leaves them out while the gate is closed and ``repair_search_proposal``
+# takes them out of a proposal, but for one the search's overrides name.
+# Every other grouped option stays a coordinate, the M,N orientation among
+# them: an M,N worklist without the shift stores through its group's own
+# descriptor, as an N,M one does.
+D_SHIFT_PROPOSAL_KEYS: tuple[str, ...] = (
+    TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY,
+    TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY,
+)
+
+
+def repair_search_proposal(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> tuple[str, ...]:
+    """Take out of ``config``, a proposal from outside a search's flat
+    fields (``ConfigSpec.search_proposal``), the options of
+    ``D_SHIFT_PROPOSAL_KEYS`` that are no coordinates of this kernel's
+    search and that ``overrides``, the search's
+    ``autotune_config_overrides``, do not name, and name them.
+
+    A draw or a mutation cannot name such an option, a seed or a cached
+    config that seeds a search comes to it on the flat fields, without the
+    option, and an LLM's reply, which may name whatever normalization
+    accepts, is held to the same here: what is left is the same worklist on
+    the descriptors every candidate of the search stores through. So no
+    candidate stores through the bounded D shift unless the search proposes
+    the shift or its overrides name it. Where the options are coordinates
+    (the gate lifted) a reply may name them as a draw may.
+
+    An option the overrides name is the user's, for every candidate of the
+    search: the overrides are layered over each decoded candidate, and over
+    a proposal after this hook (``ConfigGeneration.layer_overrides``). Its
+    value is theirs to set, so it stays in ``config`` as the reply has it.
+    Taking it out would report a change the overrides undo, and would
+    normalize the proposal without an option it is benchmarked with."""
+    fields = state.config_spec._flat_fields()
+    returned = tuple(
+        key
+        for key in D_SHIFT_PROPOSAL_KEYS
+        if key in config and key not in fields and key not in overrides
+    )
+    for key in returned:
+        del config[key]
+    return returned
+
+
+def grouped_mn_search_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The M,N worklist widths the compiler seeded on this bind."""
+    return _compiler_seed_values(
+        state.config_spec.compiler_seed_configs,
+        TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY,
+        int,
+        lambda value: value in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES,
+    )
 
 
 def flat_fields(
@@ -1978,10 +2749,14 @@ def flat_fields(
     ):
         fields["loop_orders"] = state.config_spec.loop_orders
     fields.update(optional_fragments(state, for_search=True))
-    if state.config_spec.cute_split_k_workspace_available:
-        fields.update(
-            workspace_search_fields(state.config_spec.cute_split_k_partition_choices)
-        )
+    if not state.grouped_d_shift_search_enabled:
+        # Validated wherever a config names them, and no coordinates of a
+        # search: the bounded D shift and the paired prefix recipes, which
+        # run on it (``grouped_d_shift.d_shift_searched``). A config that
+        # reaches a search with them is transferred without them.
+        for key in D_SHIFT_PROPOSAL_KEYS:
+            fields.pop(key, None)
+    fields.update(workspace_search_fields(state.config_spec))
     seeds = state.config_spec.compiler_seed_configs
     if isinstance(fragment := fields.get("tcgen05_ab_stages"), IntegerFragment):
         fields["tcgen05_ab_stages"] = _integer_fragment_with_seed_values(
@@ -2025,10 +2800,20 @@ def flat_fields(
             )
         )
     if modes:
+        # A worklist whose lanes store its values (placed rows, a program) is
+        # searched as a worklist. The kernel's generic lowering is no
+        # candidate beside it: it runs orders of magnitude slower, or cannot
+        # render the tiles a sample gives it, and each such member costs the
+        # search a compile and its timings. Explicit configs may still name it.
+        lane_store = (
+            state.grouped_row_placement or state.grouped_worklist_program
+        ) and TCGEN05_GROUPED_MODE_WORKLIST_NM in modes
         fields[TCGEN05_GROUPED_MODE_CONFIG_KEY] = _enum_fragment_with_seed_values(
             (None,),
             modes,
-            search_choices=(None, TCGEN05_GROUPED_MODE_WORKLIST_NM)
+            search_choices=(TCGEN05_GROUPED_MODE_WORKLIST_NM,)
+            if lane_store
+            else (None, TCGEN05_GROUPED_MODE_WORKLIST_NM)
             if state.grouped_source128_search_enabled
             else (None,),
         )
@@ -2058,14 +2843,11 @@ def flat_fields(
                     ("nm",), mn_orientations, search_choices=("nm", "mn")
                 )
             )
-            widths = _compiler_seed_values(
-                seeds,
-                "tcgen05_grouped_worklist_mma_n",
-                int,
-                lambda value: value in (128, 192, 224, 256),
-            )
-            fields["tcgen05_grouped_worklist_mma_n"] = _enum_fragment_with_seed_values(
-                (None,), widths, search_choices=(None, *widths)
+            widths = grouped_mn_search_widths(state)
+            fields[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = (
+                _enum_fragment_with_seed_values(
+                    (None,), widths, search_choices=(None, *widths)
+                )
             )
             cluster_n = fields["tcgen05_cluster_n"]
             assert isinstance(cluster_n, EnumFragment)
@@ -2076,6 +2858,49 @@ def flat_fields(
                 ),
                 search_choices=(1, 2),
                 original=cluster_n,
+            )
+        program_groups = _compiler_seed_values(
+            seeds,
+            TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY,
+            int,
+            lambda value: value in TCGEN05_EPI_WARP_GROUP_CHOICES and value != 1,
+        )
+        if (
+            state.grouped_worklist_program
+            and program_groups
+            and TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY not in fields
+        ):
+            # The epilogue warp groups of a worklist whose lanes store a
+            # program: searched where the compiler seeded them (a program
+            # expensive enough to keep four warps behind the tile's matmul,
+            # ``_tcgen05_grouped_program_seeds``), over one group and the
+            # seeded counts. Other worklists keep their surface; an explicit
+            # config is validated everywhere.
+            fields[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = (
+                _enum_fragment_with_seed_values(
+                    (1,), program_groups, search_choices=(1, *program_groups)
+                )
+            )
+        program_forms = _compiler_seed_values(
+            seeds,
+            TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY,
+            str,
+            lambda value: value in TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES,
+        )
+        if (
+            state.grouped_worklist_program
+            and program_forms
+            and TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY not in fields
+        ):
+            # The form of the lanes' subtile loop: searched where the
+            # compiler seeded the forms (a program whose unrolled lanes are
+            # near the size a kernel keeps at hand,
+            # ``_tcgen05_grouped_program_seeds``), over the rule's choice
+            # (no name) and the names the seeds carry.
+            fields[TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY] = (
+                _enum_fragment_with_seed_values(
+                    (None,), program_forms, search_choices=(None, *program_forms)
+                )
             )
     runtime_direct = _compiler_seed_values(
         seeds,

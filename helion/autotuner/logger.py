@@ -14,13 +14,13 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import sys
 import tempfile
 import threading
 import time
 import traceback
 from types import TracebackType
+from typing import IO
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -44,6 +44,7 @@ from helion._dist_utils import is_master_rank
 if TYPE_CHECKING:
     from _csv import Writer as CsvWriter
 
+    from .._compiler.backend import Backend
     from ..runtime.config import Config
     from ..runtime.settings import Settings
     from .base_search import _AutotunableKernel
@@ -229,13 +230,24 @@ class AutotuningLogger:
         return self._trace_sink is not None
 
     @_logging_errors()
-    def record_selected_config(self, config: Config) -> None:
+    def record_selected_config(
+        self, config: Config, *, measured_as: Config | None = None
+    ) -> None:
+        """Record the config the search returns.  ``measured_as`` is the
+        config its kernel was timed under where that is another one (a
+        search can return a simpler config of the measured kernel): the
+        event then carries its id as ``measured_config_id``, the id of the
+        kernel's trial rows."""
         if self._trace_sink is not None:
+            fields: dict[str, object] = {}
+            if measured_as is not None:
+                fields["measured_config_id"] = canonical_config_id(measured_as)
             self._trace_sink.record(
                 "selected",
                 self._trace_algorithm,
                 config_id=canonical_config_id(config),
                 config=config.config,
+                **fields,
             )
 
     @_logging_errors()
@@ -270,19 +282,6 @@ class AutotuningLogger:
         """Record native-source progress separately from configuration timings."""
         if self._trace_sink is not None:
             self._trace_sink.record(event, "native_source", **fields)
-
-    @_logging_errors()
-    def record_handoff_chat(self, transcript: Path, session_id: str) -> Path | None:
-        """Save each full agent conversation beside the autotune log files."""
-        filename = self._settings.autotune_log
-        if not filename:
-            return None
-        path = (
-            Path(filename).with_suffix(f".handoff.{session_id}.chat.jsonl").absolute()
-        )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(transcript, path)
-        return path
 
     @_logging_errors()
     def record_handoff_measurement(
@@ -918,7 +917,7 @@ def format_triton_compile_failure(
         "Triton compile failed. This likely indicates a bug in Triton. "
         "Skipping failing config.\n"
         f"Config: {kernel.format_kernel_decorator(config, kernel.settings)}\n"
-        f"Error: {type(err).__name__}: {err}\n"
+        f"Error: {type(err).__name__}: {runtime_error_message(err)}\n"
         f"{SUPPRESSED_TRITON_CODE_MSG}"
     )
 
@@ -940,6 +939,7 @@ _EXPECTED_TRITON_ERRORS_RE: re.Pattern[str] = re.compile(
                 "failed to translate module to LLVM IR",  # Triton LLVM lowering failure
                 "Resource temporarily unavailable",  # LLVM Error
                 "too many blocks in cooperative launch",  # CUDA cooperative launch limit
+                "more threads than a HIP dispatch counts",  # launcher HIP_DISPATCH_REFUSED
                 "too many resources requested for launch",  # Triton resource error
                 "CUDA error: out of memory",  # CUDA runtime OOM during kernel execution
                 "CUDA out of memory",  # PyTorch torch.cuda.OutOfMemoryError
@@ -950,15 +950,67 @@ _EXPECTED_TRITON_ERRORS_RE: re.Pattern[str] = re.compile(
     )
 )
 
+# Errors after which the process's CUDA context fails every later call, so
+# the worker that raised one is replaced: the ones CUDA's headers document
+# that way (``CUresult`` in ``cuda.h``; ``cudaError`` in ``driver_types.h``
+# marks the same ones). Most carry "This leaves the process in an
+# inconsistent state and any further CUDA work will return the same error";
+# after a device-side assert "The context cannot be used anymore", and after
+# the MPS server terminated its client "the process must be terminated and
+# relaunched". Each is listed three times: by a part of the runtime's error
+# string (``cudaGetErrorString``), which is PyTorch's wording; under the
+# driver's name for it (``CUDA_ERROR_ILLEGAL_ADDRESS``), which is what a
+# launcher that calls the driver itself raises; and under the runtime's name
+# (``cudaErrorIllegalAddress``), which is what a launcher raises that reads
+# its launch's result as a ``cudaError_t``.
 _UNRECOVERABLE_RUNTIME_ERROR_RE: re.Pattern[str] = re.compile(
     "|".join(
         map(
             re.escape,
             [
+                "invalid access of peer GPU memory",
+                "CUDA_ERROR_CONTAINED",
+                "cudaErrorContained",
                 "illegal memory access",
-                "misaligned address",
-                "unspecified launch failure",
+                "CUDA_ERROR_ILLEGAL_ADDRESS",
+                "cudaErrorIllegalAddress",
+                "launch timed out and was terminated",
+                "CUDA_ERROR_LAUNCH_TIMEOUT",
+                "cudaErrorLaunchTimeout",
+                "device-side assert triggered",
+                "CUDA_ERROR_ASSERT",
+                "cudaErrorAssert",
+                "hardware stack error",
+                "CUDA_ERROR_HARDWARE_STACK_ERROR",
+                "cudaErrorHardwareStackError",
                 "illegal instruction",
+                "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+                "cudaErrorIllegalInstruction",
+                "misaligned address",
+                "CUDA_ERROR_MISALIGNED_ADDRESS",
+                "cudaErrorMisalignedAddress",
+                "not supported on global/shared address space",
+                "CUDA_ERROR_INVALID_ADDRESS_SPACE",
+                "cudaErrorInvalidAddressSpace",
+                "invalid program counter",
+                "CUDA_ERROR_INVALID_PC",
+                "cudaErrorInvalidPc",
+                "unspecified launch failure",
+                "CUDA_ERROR_LAUNCH_FAILED",
+                "cudaErrorLaunchFailure",
+                "tensor memory not completely freed",
+                "CUDA_ERROR_TENSOR_MEMORY_LEAK",
+                "cudaErrorTensorMemoryLeak",
+                "MPS client has been terminated",
+                "CUDA_ERROR_MPS_CLIENT_TERMINATED",
+                "cudaErrorMpsClientTerminated",
+                "external entity outside of CUDA",
+                "CUDA_ERROR_EXTERNAL_DEVICE",
+                "cudaErrorExternalDevice",
+                # Not CUDA's: an XPU device that was lost, under Unified
+                # Runtime's and Level Zero's names for it.
+                "UR_RESULT_ERROR_DEVICE_LOST",
+                "ZE_RESULT_ERROR_DEVICE_LOST",
             ],
         )
     ),
@@ -966,8 +1018,41 @@ _UNRECOVERABLE_RUNTIME_ERROR_RE: re.Pattern[str] = re.compile(
 )
 
 
-def match_unrecoverable_runtime_error(err: BaseException) -> bool:
-    return bool(_UNRECOVERABLE_RUNTIME_ERROR_RE.search(str(err)))
+# A restored SDK exception can print differently outside its worker. Keep its
+# type for normal exception dispatch, and its remote diagnostic for policy.
+_WORKER_MESSAGE = "_helion_benchmark_worker_message"
+
+
+def _exception_attributes(err: BaseException) -> dict[str, object]:
+    # An exception subclass can override __dict__ or forbid setting attributes.
+    return BaseException.__dict__["__dict__"].__get__(err)
+
+
+def _remember_worker_message(err: BaseException, message: str) -> None:
+    _exception_attributes(err)[_WORKER_MESSAGE] = message
+
+
+def runtime_error_message(err: BaseException) -> str:
+    """Read a runtime diagnostic even when an SDK or user formatter raises."""
+    message = _exception_attributes(err).get(_WORKER_MESSAGE)
+    if isinstance(message, str):
+        return str.__str__(message)
+    try:
+        # Copy the text before a user str subclass can override formatting or pickling.
+        return str.__str__(str(err))
+    except Exception:
+        # BaseException's own arguments, without invoking a subclass property
+        # or formatting arbitrary values (which can fail again, e.g. a tensor).
+        args = BaseException.__dict__["args"].__get__(err)
+        return (
+            ", ".join(arg for arg in args if type(arg) is str)
+            or "<message unavailable>"
+        )
+
+
+def match_unrecoverable_runtime_error(err: BaseException | str) -> bool:
+    message = err if isinstance(err, str) else runtime_error_message(err)
+    return bool(_UNRECOVERABLE_RUNTIME_ERROR_RE.search(message))
 
 
 # A device allocation that failed: in PyTorch's caching allocator, the CUDA /
@@ -979,8 +1064,27 @@ _DEVICE_OUT_OF_MEMORY_RE: re.Pattern[str] = re.compile(
 
 def match_device_out_of_memory(err: BaseException) -> bool:
     return isinstance(err, CudaOOMError) or bool(
-        _DEVICE_OUT_OF_MEMORY_RE.search(str(err))
+        _DEVICE_OUT_OF_MEMORY_RE.search(runtime_error_message(err))
     )
+
+
+def log_candidate_compile_failure(
+    log: AutotuningLogger,
+    settings: Settings,
+    backend: Backend,
+    error: BaseException,
+    message: str,
+) -> None:
+    """Log that a candidate config failed to compile, by the autotuner's
+    policy for such failures: nothing under ``autotune_ignore_errors``, a
+    debug line where the backend (or the Triton classification) expects the
+    failure, else a warning; both with the traceback."""
+    if settings.autotune_ignore_errors:
+        return
+    action = backend.classify_autotune_exception(error) or classify_triton_exception(
+        error
+    )
+    (log.debug if action == "debug" else log.warning)(message, exc_info=True)
 
 
 def classify_triton_exception(err: BaseException) -> Literal["raise", "warn", "debug"]:
@@ -1002,10 +1106,10 @@ def classify_triton_exception(err: BaseException) -> Literal["raise", "warn", "d
     if isinstance(err, IntelGPUError) or err.__class__.__name__ == "IntelGPUError":
         return "warn"
 
-    msg = str(err)
+    msg = runtime_error_message(err)
     if "PassManager::run failed" in msg:
         return "warn"
-    if _EXPECTED_TRITON_ERRORS_RE.search(msg) or match_unrecoverable_runtime_error(err):
+    if _EXPECTED_TRITON_ERRORS_RE.search(msg) or match_unrecoverable_runtime_error(msg):
         return "debug"
     return "raise"
 
@@ -1024,76 +1128,169 @@ def _stable_hash(content: str) -> str:
     return hashlib.sha256(normalized.encode()).hexdigest()[:16]
 
 
+def _read_capture(tmp: IO[bytes]) -> str:
+    r"""The text captured in the file ``tmp``, read by position.
+
+    A process forked inside the capture inherited the descriptor and shares
+    its offset: a seek here would move the place its next write lands. Decoded
+    as a text-mode read does ("\r\n" and "\r" arrive as "\n").
+    """
+    if sys.platform == "win32":
+        # No ``os.pread`` there. A subprocess that inherited the handle
+        # shares its file pointer, as a forked child does the offset; no
+        # caller leaves one writing past its block.
+        tmp.seek(0)
+        data = tmp.read()
+    else:
+        data = bytearray()
+        while chunk := os.pread(tmp.fileno(), 1 << 20, len(data)):
+            data += chunk
+    text = data.decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _flush_into_capture(
+    inheritable: dict[int, bool], block_error: BaseException | None = None
+) -> None:
+    """Flush ``sys.stdout`` and ``sys.stderr`` into the capture, on the
+    descriptors ``inheritable`` (each with whether it is inheritable);
+    ``block_error`` is what the captured block raised.
+
+    A flush that fails (the capture's filesystem is full) keeps its bytes,
+    and the next one writes them: after the descriptors were given back, to
+    the stream the text was captured from. They go to the null device
+    instead; where that cannot be opened (no descriptor left), they stay in
+    the buffer. The text of an interrupted flush goes there too, once the
+    other stream was flushed. Raises the first of the flushes' errors, an
+    interrupt among them ahead of any other; an interrupt while the text is
+    dropped is raised as it is. A flush's error is not raised over an
+    interrupt of the block (Ctrl-C), which a caller would take for a failed
+    compile: the block's interrupt goes on.
+    """
+    failed: list[tuple[IO[str], BaseException]] = []
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except BaseException as e:
+            failed.append((stream, e))
+    if not failed:
+        return
+    with contextlib.suppress(OSError), open(os.devnull, "wb") as null:
+        for fd, keep in inheritable.items():
+            os.dup2(null.fileno(), fd, keep)
+        for stream, _ in failed:
+            _flush_quietly(stream)
+    errors = [error for _, error in failed]
+    interrupts = [e for e in errors if not isinstance(e, Exception)]
+    if interrupts:
+        raise interrupts[0]
+    if block_error is None or isinstance(block_error, Exception):
+        raise errors[0]
+
+
+def _flush_quietly(stream: IO[str]) -> None:
+    # (an error here is the same failure again; an interrupt is not held)
+    with contextlib.suppress(Exception):
+        stream.flush()
+
+
+def _capture_descriptors(
+    stack: contextlib.ExitStack, fds: list[int], result: list[str]
+) -> None:
+    """Point ``fds`` (the descriptors of stdout and stderr) at a capture
+    file, which takes C/C++ output (Triton's LLVM and MLIR passes) as well
+    as Python's. ``stack`` undoes it, last step first, each step whatever
+    the others did: flush the streams, give each descriptor back and close
+    its saved copy, read the text into ``result``, close the file.
+
+    The file is one the system removes by itself (unnamed from the start
+    where the filesystem supports O_TMPFILE, otherwise unlinked as soon as
+    it is made on POSIX and deleted on close on Windows): an autotune
+    worker killed inside the block (a timeout, a cancelled render) never
+    reaches a cleanup. A file rather than a pipe, which would deadlock on
+    output larger than its buffer.
+    """
+    tmp = stack.enter_context(tempfile.TemporaryFile())
+
+    def read() -> None:
+        result[0] = _read_capture(tmp)
+
+    stack.callback(read)
+    # Whether each descriptor is inheritable: ``dup2`` makes its target
+    # inheritable unless told otherwise.
+    inheritable: dict[int, bool] = {}
+    saved: dict[int, int] = {}
+    # (stdout and stderr may share a descriptor)
+    for fd in dict.fromkeys(fds):
+        inheritable[fd] = os.get_inheritable(fd)
+        saved[fd] = os.dup(fd)
+        stack.callback(os.close, saved[fd])
+    # Every descriptor is saved before any is redirected. Each restore is
+    # registered just before its redirect: a descriptor is given back once
+    # its redirect was attempted, and not when an earlier step failed.
+    for fd, keep in inheritable.items():
+        stack.callback(os.dup2, saved[fd], fd, keep)
+        os.dup2(tmp.fileno(), fd, keep)
+
+    def flush(
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        _flush_into_capture(inheritable, exc)
+
+    stack.push(flush)
+
+
+def _capture_python_streams(stack: contextlib.ExitStack, result: list[str]) -> None:
+    """Capture what Python writes to ``sys.stdout`` and ``sys.stderr``, for
+    streams without a descriptor (under pytest, say); ``stack`` puts the
+    streams back and reads the text into ``result``."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved = sys.stdout, sys.stderr
+
+    def read() -> None:
+        result[0] = stdout.getvalue() + stderr.getvalue()
+
+    def restore() -> None:
+        sys.stdout, sys.stderr = saved
+
+    stack.callback(read)
+    # Both streams are saved, and their restore registered, before either
+    # is replaced: an interrupt between the two leaves neither on a capture.
+    stack.callback(restore)
+    sys.stdout = stdout
+    sys.stderr = stderr
+
+
 @contextlib.contextmanager
 def capture_output() -> Iterator[list[str]]:
     """
     Context manager that captures stdout and stderr written during its scope.
 
     Yields a single-element list; after the block exits ``result[0]`` contains
-    the captured text.  The original file descriptors are restored on exit even
-    if an exception is raised.
+    the captured text.  The original streams are restored on exit even if an
+    exception is raised.
 
-    Captures at the file-descriptor level (via a temporary file) so that C/C++
-    output from Triton's LLVM/MLIR compiler passes is captured in addition to
-    Python-level ``print()`` calls.  A temporary file is used instead of a pipe
-    to avoid deadlocks when the captured output exceeds the pipe buffer size.
+    Captures at the file-descriptor level (``_capture_descriptors``), and at
+    the Python level where sys.stdout/sys.stderr don't have file descriptors
+    (``_capture_python_streams``).
 
-    Falls back to Python-level capture when running in environments like pytest
-    where sys.stdout/sys.stderr don't have file descriptors.
+    The block must leave ``sys.stdout``, ``sys.stderr`` and their descriptors
+    open and in place.  The redirect is the whole process's: captures from
+    two threads at once are not supported.
     """
-    result: list[str] = [""]
+    result = [""]
     sys.stdout.flush()
     sys.stderr.flush()
-
-    # Check if we can use file descriptor level capture
-    stdout_fd: int | None = None
-    stderr_fd: int | None = None
-    try:
-        stdout_fd = sys.stdout.fileno()
-        stderr_fd = sys.stderr.fileno()
-        use_fd_capture = True
-    except (AttributeError, io.UnsupportedOperation):
-        # Fall back to Python-level capture (e.g., in pytest or other test frameworks)
-        use_fd_capture = False
-
-    if use_fd_capture:
-        # File descriptor level capture (captures C/C++ output from Triton)
-        assert stdout_fd is not None and stderr_fd is not None
-        saved_stdout_fd = os.dup(stdout_fd)
-        saved_stderr_fd = os.dup(stderr_fd)
-        tmp_fd, tmp_path = tempfile.mkstemp()
+    with contextlib.ExitStack() as stack:
         try:
-            os.dup2(tmp_fd, stdout_fd)
-            os.dup2(tmp_fd, stderr_fd)
-            os.close(tmp_fd)
-            yield result
-        finally:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os.dup2(saved_stdout_fd, stdout_fd)
-            os.dup2(saved_stderr_fd, stderr_fd)
-            os.close(saved_stdout_fd)
-            os.close(saved_stderr_fd)
-            try:
-                result[0] = Path(tmp_path).read_text(encoding="utf-8", errors="replace")
-            finally:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-    else:
-        # Python-level capture (fallback for pytest and similar environments)
-        captured_stdout = io.StringIO()
-        captured_stderr = io.StringIO()
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-
-        try:
-            sys.stdout = captured_stdout
-            sys.stderr = captured_stderr
-            yield result
-        finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-            result[0] = captured_stdout.getvalue() + captured_stderr.getvalue()
+            fds = [stream.fileno() for stream in (sys.stdout, sys.stderr)]
+        except (AttributeError, io.UnsupportedOperation):
+            _capture_python_streams(stack, result)
+        else:
+            _capture_descriptors(stack, fds, result)
+        yield result
 
 
 def dump_triton_failure(
@@ -1119,7 +1316,7 @@ def dump_triton_failure(
     triton_version = getattr(triton, "__version__", "unknown")
 
     error_type = type(err).__qualname__
-    error_msg = str(err)
+    error_msg = runtime_error_message(err)
     if remote_traceback:
         tb_text = remote_traceback
     else:

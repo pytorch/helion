@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import itertools
+import re
 from types import SimpleNamespace
 from typing import Any
 from typing import Literal
@@ -13,6 +14,7 @@ import pytest
 import sympy
 import torch
 
+import helion
 from helion import exc
 from helion._compiler import cross_loop_codegen
 from helion._compiler import cross_loop_scheduler
@@ -22,6 +24,7 @@ from helion._compiler.cross_loop_scheduler import ReadinessEvent
 from helion._compiler.cross_loop_scheduler import ReadinessGraph
 from helion._compiler.cross_loop_scheduler import ReadinessProducer
 from helion._compiler.cross_loop_scheduler import StaticPipelinePlan
+from helion._compiler.cross_loop_scheduler import _barrier_reasons
 from helion._compiler.cross_loop_scheduler import _segmented_nested_loop_counter
 from helion._compiler.cross_loop_scheduler import _select_root_barrier_edges
 from helion._compiler.cross_loop_scheduler import build_static_pipeline_plan
@@ -43,6 +46,13 @@ from helion._compiler.tile_dependency import coordinate_axis_symbol
 from helion._compiler.tile_dependency import instantiate_coordinate_domains
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import TestCase
+from helion._testing import skipIfRefEager
+from helion._testing import skipIfTileIR
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cuda_metadata_trace
+from helion._testing.distributed_kernels import fake_group as fake_group
+from helion._testing.distributed_kernels import scatter_after_local_kernel
+import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
 
@@ -66,8 +76,8 @@ def test_integer_fill_task_bound_preserves_hoisted_execution() -> None:
             block_size=1,
             inner_tasks=1,
             variant_names=frozenset({"virtual_pid"}),
-            read_only_tensors=frozenset(),
-            tensor_names=frozenset(),
+            read_only=frozenset(),
+            allocations={},
         )
 
     result = extent(ast.parse(source).body)
@@ -124,6 +134,105 @@ def test_integer_fill_dry_pass_keeps_the_bound_available() -> None:
             guards,
         )
         assert not cross_loop_codegen._dry_pass_binds(result, guards, set())
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_hold_waits_before_the_first_scatter(fake_group: str) -> None:
+    """The in-band scatter hold runs where the first scatter store's block
+    starts: the roots before it write no scatter row, so their loads issue
+    without it.  The launch is announced and the hold flag read before the
+    first root's tasks."""
+    args = (
+        torch.zeros(32, 64, dtype=torch.bfloat16),
+        torch.zeros(4, 8, 64, dtype=torch.bfloat16),
+        torch.zeros(4, 8, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        fake_group,
+    )
+    scatter_after_local_kernel.reset()
+    with cuda_metadata_trace():
+        code = scatter_after_local_kernel.bind(args).to_triton_code()
+    assert code.count("_hold_after_fallback(") == 1
+    body = code[code.index("def _helion_scatter_after_local_kernel(") :]
+    # The task loops of roots 0 (local) and 1 (the scatter), in order.
+    local, scatter = (
+        m.start() for m in itertools.islice(re.finditer("for virtual_pid in", body), 2)
+    )
+    assert body.index("tile_dependency_peer_held = ") < local
+    announce = re.search(r"tile_dependency_every_rank(_\d+)? = ", body)
+    assert announce is not None
+    assert announce.start() < local
+    hold = body.index("_hold_after_fallback(tile_dependency_peer_state")
+    assert local < hold < scatter
+
+
+def _grid_then_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    res = torch.empty_like(x)
+    for i in hl.grid(8):
+        span = hl.arange(16) + i * 16
+        out[span] = x[span] + 1
+    for tile in hl.tile(128, block_size=32):
+        res[tile] = out[tile] * 2
+    return res
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_grid_index_span_keys_its_readers() -> None:
+    """A grid index is the begin of a tile of its step
+    (``_subscript_dense_span``): each tile of 32 continues after the pair of
+    grid tasks that store it, with no root barrier."""
+    config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
+    with cuda_metadata_trace():
+        kernel = helion.kernel(_grid_then_tile, static_shapes=True)
+        code = kernel.bind((torch.empty(128),)).to_triton_code(config)
+    assert "tile_dependency_root_barrier" not in code, code
+    assert re.search(r"tile_dependency_continuation_task = .* // 2\n", code), code
+
+
+def _merge_then_gemv(
+    att: torch.Tensor, o: torch.Tensor, w: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty([o.size(0), w.size(0)], dtype=torch.float32, device=o.device)
+    heads = o.view(o.size(0), att.size(0), att.size(2), att.size(3))
+    for tile_g, tile_t in hl.tile([att.size(0), att.size(1)], block_size=[1, 1]):
+        heads[tile_t.begin, tile_g.begin, :, :] = att[tile_g.begin, tile_t.begin].to(
+            o.dtype
+        )
+    for tile_n in hl.tile(w.size(0), block_size=64):
+        acc = hl.zeros([tile_n, o.size(0)], dtype=torch.float32)
+        for tile_k in hl.tile(o.size(1), block_size=128):
+            acc = hl.dot(w[tile_n, tile_k], o[:, tile_k].permute(1, 0), acc=acc)
+        out[:, tile_n] = acc.permute(1, 0)
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_a_one_key_counter_keeps_its_producer_inline() -> None:
+    """The K loop reads every head the merge writes: its wait is one counter of
+    all 16 merge tasks. Publishing it is one address, like a root arrival, so
+    the merge's single-trip task stays inline (a noinline call costs the whole
+    kernel registers)."""
+    args = (
+        torch.empty(2, 8, 8, 128),
+        torch.empty(8, 2048, dtype=torch.bfloat16),
+        torch.empty(1024, 2048, dtype=torch.bfloat16),
+    )
+    for pipeline in ("static", "dynamic"):
+        config = helion.Config(
+            pid_type="persistent_blocked", cross_loop_pipeline=pipeline
+        )
+        with cuda_metadata_trace():
+            kernel = helion.kernel(_merge_then_gemv, static_shapes=True)
+            code = kernel.bind(args).to_triton_code(config)
+        assert "tile_dependency_nested_loop_wait" in code, code
+        assert "noinline=True" not in code, code
 
 
 def _domain(
@@ -451,6 +560,7 @@ def _access(
 def _dependency_graph(
     root_axes: list[list[int]],
     *accesses: TileAccess,
+    root_phases: tuple[int, ...] | None = None,
 ) -> TileDependencyGraph:
     return build_tile_dependency_graph(
         tuple(
@@ -458,6 +568,7 @@ def _dependency_graph(
             for index, access in enumerate(accesses)
         ),
         root_axes,
+        root_phases=root_phases,
     )
 
 
@@ -492,11 +603,15 @@ class TestCrossLoopScheduler(TestCase):
         )
         static = _plan(roots, 4, barriers=frozenset(((0, 1),)))
         dynamic = dataclasses.replace(static, dispatch_mode="dynamic")
+        claimed = dataclasses.replace(static, dispatch_mode="claimed")
 
         self.assertEqual(static.execution_orders, dynamic.execution_orders)
         self.assertEqual(static.readiness_counters, dynamic.readiness_counters)
         self.assertEqual(static.root_barrier_arrival_count(0), 4)
         self.assertEqual(dynamic.root_barrier_arrival_count(0), 5)
+        # Claiming workers still publish once each, after their task loop.
+        self.assertEqual(claimed.root_barrier_arrival_count(0), 4)
+        self.assertEqual(claimed.deferred_peer_releases(frozenset({1})), {})
         with self.assertRaisesRegex(ValueError, "invalid cross-loop dispatch mode"):
             dataclasses.replace(static, dispatch_mode=cast("Any", "invalid"))
 
@@ -511,6 +626,7 @@ class TestCrossLoopScheduler(TestCase):
         graph = ReadinessGraph((root,), (event,))
         static = _plan((root,), 1, counters=(counter,))
         dynamic = dataclasses.replace(static, dispatch_mode="dynamic")
+        claimed = dataclasses.replace(static, dispatch_mode="claimed")
 
         def is_safe(plan: StaticPipelinePlan) -> bool:
             return cross_loop_scheduler._schedule_is_progress_safe(
@@ -524,6 +640,7 @@ class TestCrossLoopScheduler(TestCase):
 
         self.assertTrue(is_safe(static))
         self.assertFalse(is_safe(dynamic))
+        self.assertFalse(is_safe(claimed))
 
     def test_static_geometry_uses_all_root_padded_prefixes(self) -> None:
         roots = tuple(
@@ -1129,6 +1246,30 @@ class TestCrossLoopScheduler(TestCase):
             (counter,),
         )
 
+        # With the work budget spent, the nested wait's reason says so.
+        obligation: DependencyObligation = (0, None, 7)
+        consumer = dataclasses.replace(
+            event.consumers[0], covered_obligations=frozenset({obligation})
+        )
+        graph = ReadinessGraph(
+            graph.root_domains, (dataclasses.replace(event, consumers=(consumer,)),)
+        )
+        remaining = 0
+
+        def spent(amount: int) -> bool:
+            nonlocal remaining
+            remaining -= amount
+            return remaining >= 0
+
+        skipped: dict[DependencyObligation, str] = {}
+        self.assertEqual(
+            cross_loop_scheduler.collect_nested_loop_scheduling_counters(
+                graph, spent, skipped
+            ),
+            (),
+        )
+        self.assertEqual(skipped, {obligation: "the scheduler's work budget ran out"})
+
     def test_nested_counter_admission_uses_emitted_wait_count(self) -> None:
         producer_root = _domain((10, 2, 1), identity=0)
         consumer_root = _domain((20, 3, 1), identity=1)
@@ -1490,6 +1631,17 @@ class TestCrossLoopScheduler(TestCase):
         self.assertEqual(len(counters), 1)
         self.assertEqual(counters[0].uniform_arrival_count(), 1)
 
+    def test_a_phase_barrier_orders_a_hint_load(self) -> None:
+        # A later write waits for no hint load: unordered in its phase, ordered
+        # by the barrier that starts the next.
+        hint = dataclasses.replace(_access(root=0, kind="load", block_id=10), hint=True)
+        store = _access(root=1, kind="store", block_id=20)
+        graph = _dependency_graph([[10], [20]], hint, store)
+        self.assertEqual(graph.edges, ())
+        self.assertEqual(graph.unordered_hint_reads, {(0, 0)})
+        graph = _dependency_graph([[10], [20]], hint, store, root_phases=(0, 1))
+        self.assertEqual(graph.unordered_hint_reads, frozenset())
+
     def test_unproved_mapping_builds_root_barrier_event(self) -> None:
         graph = _dependency_graph(
             [[10], [20]],
@@ -1530,6 +1682,10 @@ class TestCrossLoopScheduler(TestCase):
         )
         self.assertEqual(plan.readiness_counters, ())
         self.assertEqual(plan.root_barrier_edges, frozenset(((0, 1),)))
+        self.assertEqual(
+            set(plan.barrier_reasons.values()),
+            {"the producer's tensor has a data-dependent shape, stride or offset"},
+        )
 
         dynamic = build_static_pipeline_plan(
             dependency_graph=graph,
@@ -1541,6 +1697,122 @@ class TestCrossLoopScheduler(TestCase):
         self.assertEqual(dynamic.dispatch_mode, "dynamic")
         self.assertEqual(dynamic.root_barrier_edges, plan.root_barrier_edges)
         self.assertEqual(dynamic.root_barrier_arrival_count(0), 4)
+
+    def test_barrier_reasons_name_only_the_dependencies_without_counters(self) -> None:
+        # tmp_0's dependency has an exact counter, tmp_1's has none: the barrier
+        # tmp_1 forces also orders tmp_0, which is not reported as a cause.
+        graph = _dependency_graph(
+            [[10], [20]],
+            _access(root=0, kind="store", block_id=10),
+            _access(root=1, kind="load", block_id=20),
+            _access(root=0, kind="store", block_id=10, allocation_id=1, exact=False),
+            _access(root=1, kind="load", block_id=20, allocation_id=1, exact=False),
+        )
+        roots, sites = instantiate_coordinate_domains(
+            graph, axis_geometry={10: (4, 16), 20: (4, 16)}
+        )
+        assert all(root is not None for root in roots)
+        root_domains = tuple(root for root in roots if root is not None)
+        plan = build_static_pipeline_plan(
+            dependency_graph=graph,
+            root_task_orders=tuple(_dense(root) for root in root_domains),
+            site_domains=sites,
+            worker_count=4,
+        )
+        self.assertEqual(plan.root_barrier_edges, frozenset(((0, 1),)))
+        allocations = {
+            dependency.dependency_id: edge.allocation_id
+            for edge in graph.edges
+            for dependency in edge.access_dependencies
+        }
+        self.assertEqual(
+            {allocations[dependency] for dependency, *_ in plan.barrier_reasons}, {1}
+        )
+
+    def test_counter_drops_a_producer_whose_barrier_its_consumer_waits_on(
+        self,
+    ) -> None:
+        # Root 2 reads roots 0 and 1 exactly, and root 1 also inexactly: the
+        # barrier 1->2 orders every task of root 1 before root 2, so only root
+        # 0 arrives on root 2's counter.
+        graph = _dependency_graph(
+            [[10], [20], [30]],
+            _access(root=0, kind="store", block_id=10),
+            _access(root=1, kind="store", block_id=20, allocation_id=1),
+            _access(root=1, kind="store", block_id=20, allocation_id=2, exact=False),
+            _access(root=2, kind="load", block_id=30),
+            _access(root=2, kind="load", block_id=30, allocation_id=1),
+            _access(root=2, kind="load", block_id=30, allocation_id=2, exact=False),
+        )
+        roots, sites = instantiate_coordinate_domains(
+            graph, axis_geometry={10: (4, 16), 20: (4, 16), 30: (4, 16)}
+        )
+        assert all(root is not None for root in roots)
+        root_domains = tuple(root for root in roots if root is not None)
+        plan = build_static_pipeline_plan(
+            dependency_graph=graph,
+            root_task_orders=tuple(_dense(root) for root in root_domains),
+            site_domains=sites,
+            worker_count=4,
+        )
+        self.assertEqual(plan.root_barrier_edges, frozenset(((1, 2),)))
+        (counter,) = plan.readiness_counters
+        self.assertEqual([p.producer_root for p in counter.producers], [0])
+        self.assertEqual(counter.uniform_arrival_count(), 1)
+
+    def test_exact_all_to_all_barrier_reason(self) -> None:
+        # The consumer's one task reads every producer task's tile: one total
+        # key, which a root barrier orders as a counter would.
+        graph = _dependency_graph(
+            [[10], [20]],
+            _access(root=0, kind="store", block_id=10),
+            _access(root=1, kind="load", block_id=20),
+        )
+        roots, sites = instantiate_coordinate_domains(
+            graph, axis_geometry={10: (4, 16), 20: (1, 64)}
+        )
+        assert all(root is not None for root in roots)
+        root_domains = tuple(root for root in roots if root is not None)
+        plan = build_static_pipeline_plan(
+            dependency_graph=graph,
+            root_task_orders=tuple(_dense(root) for root in root_domains),
+            site_domains=sites,
+            worker_count=4,
+        )
+        self.assertEqual(plan.readiness_counters, ())
+        self.assertEqual(plan.root_barrier_edges, frozenset(((0, 1),)))
+        self.assertEqual(
+            set(plan.barrier_reasons.values()),
+            {"every consumer task waits for every producer task (exact)"},
+        )
+
+    def test_all_to_all_reason_yields_only_for_an_unkeyed_obligation(self) -> None:
+        # An obligation a keyed all-to-all event still represents keeps that
+        # reason beside why another relation of its was dropped; one only a
+        # whole-root event covers has the dropped relation's reason alone.
+        obligation = (0, None, None)
+        inversion = "the readiness keys do not invert to the producer's tasks"
+        plan = cast(
+            "StaticPipelinePlan",
+            SimpleNamespace(readiness_counters=(), root_barrier_edges={(0, 1)}),
+        )
+
+        def reasons(unkeyed: frozenset[tuple[int, None, None]]) -> set[str]:
+            return set(
+                _barrier_reasons(
+                    plan,
+                    (((0, 1), frozenset((obligation,))),),
+                    frozenset((obligation,)),
+                    {obligation: cross_loop_scheduler._ALL_TO_ALL},
+                    {obligation: inversion},
+                    unkeyed,
+                ).values()
+            )
+
+        self.assertEqual(
+            reasons(frozenset()), {f"{cross_loop_scheduler._ALL_TO_ALL}; {inversion}"}
+        )
+        self.assertEqual(reasons(frozenset((obligation,))), {inversion})
 
     def test_exhausted_relation_budget_uses_root_barrier(self) -> None:
         graph = _dependency_graph(
@@ -1563,6 +1835,48 @@ class TestCrossLoopScheduler(TestCase):
 
         self.assertEqual(plan.readiness_counters, ())
         self.assertEqual(plan.root_barrier_edges, frozenset(((0, 1),)))
+        self.assertEqual(
+            set(plan.barrier_reasons.values()), {"the scheduler's work budget ran out"}
+        )
+
+    def test_spent_budget_keeps_a_whole_root_events_reason(self) -> None:
+        # tmp_0's exact dependency spends the budget first; tmp_1's whole-root
+        # event, built for its inexact layout, keeps that reason alone.
+        graph = _dependency_graph(
+            [[10], [20]],
+            _access(root=0, kind="store", block_id=10),
+            _access(root=1, kind="load", block_id=20),
+            _access(root=0, kind="store", block_id=10, allocation_id=1, exact=False),
+            _access(root=1, kind="load", block_id=20, allocation_id=1, exact=False),
+        )
+        roots, sites = instantiate_coordinate_domains(
+            graph, axis_geometry={10: (4, 16), 20: (4, 16)}
+        )
+        assert all(root is not None for root in roots)
+        root_domains = tuple(root for root in roots if root is not None)
+        allocations = {
+            dependency.dependency_id: edge.allocation_id
+            for edge in graph.edges
+            for dependency in edge.access_dependencies
+        }
+        for budget in range(8):
+            with mock.patch.object(
+                cross_loop_scheduler, "_MAX_SYMBOLIC_RELATION_WORK", budget
+            ):
+                plan = build_static_pipeline_plan(
+                    dependency_graph=graph,
+                    root_task_orders=tuple(_dense(root) for root in root_domains),
+                    site_domains=sites,
+                    worker_count=4,
+                )
+            reasons = {
+                allocations[dependency]: reason
+                for (dependency, *_), reason in plan.barrier_reasons.items()
+            }
+            self.assertEqual(
+                reasons[1],
+                "the producer's tensor has a data-dependent shape, stride or offset",
+            )
 
     def test_relation_budget_degrades_monotonically_to_root_barrier(self) -> None:
         budgets = (0, 1, 2, 4, 8, 12, 16, 32, 64, 128, 192)

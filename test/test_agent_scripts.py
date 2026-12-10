@@ -1,6 +1,8 @@
 """Tests of the agent tooling in ``scripts/``: ``gpu_board.py`` (the shared-GPU
 board), ``run_tests.py`` (the lane runner), and ``helion_pytest_nodeids.py``
-(the isolation identity plugin), which mirror CI's test lanes."""
+(the isolation identity plugin), which mirror CI's test lanes; of the worker
+count ``test/conftest.py`` gives the pytest runs of those lanes; and of the
+pull-request change filter in ``.github/workflows/test.yml``."""
 
 from __future__ import annotations
 
@@ -8,20 +10,24 @@ import contextlib
 from dataclasses import replace
 import errno
 import fcntl
+import gc
+import importlib.metadata
 import importlib.util
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import stat
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from typing import TYPE_CHECKING
 
 import pytest
+
+from test import conftest as test_conftest
 
 if TYPE_CHECKING:
     import types
@@ -90,6 +96,15 @@ def _claim(user: str, gpus: list[int], expires: float, created: float = NOW - 10
 FAKE_OWNERS: dict[tuple[int, int], str] = {}
 
 
+@pytest.fixture(autouse=True)
+def isolate_gpu_masks(monkeypatch):
+    # CI may pin an MI350 through HIP and ROCr. These tests have synthetic
+    # inventories; keep real AMD devices hidden from their subprocesses.
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("GPU_DEVICE_ORDINAL", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "")
+
+
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     """A private board directory with nvidia-smi stubbed, this account named
@@ -106,7 +121,7 @@ def board(tmp_path, monkeypatch):
         lambda info: FAKE_OWNERS.get((info.st_dev, info.st_ino), "me"),
     )
     root = gpu_board.board_dir()
-    gpu_board.BoardDir(root)  # creates the directories
+    gpu_board.BoardDir(root).close()  # creates the directories
     return root
 
 
@@ -249,6 +264,58 @@ def test_durations():
 
 # --------------------------------------------------------------------------
 # gpu_board: the files
+
+
+def test_board_dir_releases_descriptors(board):
+    directory = gpu_board.BoardDir(board)
+    fds = (directory.fd, directory.claims_fd, directory.chat_fd)
+    del directory
+    gc.collect()
+    for fd in fds:
+        with pytest.raises(OSError) as error:
+            os.fstat(fd)
+        assert error.value.errno == errno.EBADF
+
+
+def test_board_dir_closes_descriptors_once(board, monkeypatch):
+    closed = []
+    real_close = os.close
+
+    def record_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "close", record_close)
+        directory = gpu_board.BoardDir(board)
+        directory.close()
+        directory.close()
+    assert sorted(closed) == sorted(
+        (directory.fd, directory.claims_fd, directory.chat_fd)
+    )
+
+
+def test_board_dir_releases_descriptors_on_validation_error(board, monkeypatch):
+    opened = []
+    real_fstat = os.fstat
+
+    def fail_on_chat(fd):
+        if fd not in opened:
+            opened.append(fd)
+            if len(opened) == 3:
+                raise OSError("injected validation failure")
+        return real_fstat(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fail_on_chat)
+        with pytest.raises(OSError) as failure:
+            gpu_board.BoardDir(board)
+    # The traceback keeps the partially initialized object alive during the checks.
+    assert str(failure.value) == "injected validation failure"
+    for fd in opened:
+        with pytest.raises(OSError) as error:
+            real_fstat(fd)
+        assert error.value.errno == errno.EBADF
 
 
 def test_board_directories_and_own_files(board):
@@ -1031,6 +1098,306 @@ def test_lane_markers_match_the_ci_workflow():
     assert run_tests.lane_marker("serial", slow=True, user="a or b") == "a or b"
 
 
+def _workflow_step_run(step_id: str) -> str:
+    """Return the dedented ``run: |`` script of step ``step_id`` in test.yml."""
+    lines = (REPO_ROOT / ".github" / "workflows" / "test.yml").read_text().splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == f"id: {step_id}":
+            step_indent = len(line) - len(line.lstrip(" "))
+            for j in range(i + 1, len(lines)):
+                if lines[j].strip() and (
+                    len(lines[j]) - len(lines[j].lstrip(" ")) < step_indent
+                ):
+                    break
+                if lines[j].strip() == "run: |":
+                    body: list[str] = []
+                    for body_line in lines[j + 1 :]:
+                        if body_line.strip() and (
+                            len(body_line) - len(body_line.lstrip(" ")) <= step_indent
+                        ):
+                            break
+                        body.append(body_line)
+                    return textwrap.dedent("\n".join(body))
+            break
+    raise AssertionError(f"step id {step_id!r} with a block run script not found")
+
+
+def _run_ci_changes_step(
+    tmp_path: Path,
+    entries: list[dict[str, str]],
+    *,
+    event_name: str = "pull_request",
+    changed_files: int | None = None,
+    api_fails: bool = False,
+) -> tuple[dict[str, str], bool]:
+    """Execute test.yml's ``id: changes`` bash step with a stubbed ``gh``."""
+    script = (
+        _workflow_step_run("changes")
+        .replace("${{ github.event_name }}", event_name)
+        .replace("${{ github.repository }}", "pytorch/helion")
+        .replace("${{ github.event.number }}", "123")
+    )
+    assert "${{" not in script, f"unexpanded GitHub expression in script:\n{script}"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh_bin = bin_dir / "gh"
+    gh_bin.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        ': > "$FAKE_GH_CALLED"\n'
+        'if [ "$#" -ne 5 ] \\\n'
+        '  || [ "$1" != "api" ] \\\n'
+        '  || [ "$2" != "--paginate" ] \\\n'
+        '  || [ "$3" != "repos/pytorch/helion/pulls/123/files" ] \\\n'
+        '  || [ "$4" != "--jq" ] \\\n'
+        "  || [ \"$5\" != '.[] | .filename, (.previous_filename // empty)' ]; then\n"
+        '  echo "unexpected gh args: $*" >&2\n'
+        "  exit 2\n"
+        "fi\n"
+        'if [ "${FAKE_GH_FAIL:-0}" = "1" ]; then\n'
+        "  exit 1\n"
+        "fi\n"
+        'cat "$FAKE_GH_FILES"\n'
+    )
+    gh_bin.chmod(stat.S_IRWXU)
+
+    lines: list[str] = []
+    for item in entries:
+        lines.append(item["filename"])
+        if prev := item.get("previous_filename"):
+            lines.append(prev)
+    files_list = tmp_path / "files.txt"
+    files_list.write_text("".join(f"{line}\n" for line in lines))
+    called_marker = tmp_path / "gh_called"
+    called_marker.unlink(missing_ok=True)
+    output_file = tmp_path / "github_output"
+    output_file.write_text("")
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "GITHUB_OUTPUT": str(output_file),
+        "CHANGED_FILES": str(len(entries) if changed_files is None else changed_files),
+        "FAKE_GH_FILES": str(files_list),
+        "FAKE_GH_CALLED": str(called_marker),
+        "FAKE_GH_FAIL": "1" if api_fails else "0",
+    }
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "unexpected gh args" not in proc.stderr, proc.stderr
+    outputs = dict(
+        line.split("=", 1) for line in output_file.read_text().splitlines() if line
+    )
+    return outputs, called_marker.exists()
+
+
+def _repo_relpaths(*patterns: tuple[Path, str]) -> list[str]:
+    paths: list[str] = []
+    for root, pattern in patterns:
+        for path in sorted(root.glob(pattern)):
+            if (
+                path.is_file()
+                and "__pycache__" not in path.parts
+                and (path.suffix == ".py" or path.suffix.startswith(".expected"))
+            ):
+                paths.append(path.relative_to(REPO_ROOT).as_posix())
+    return paths
+
+
+def test_ci_workflow_b200_skip_matches_real_backend_paths(tmp_path):
+    matrix = json.loads((REPO_ROOT / ".github" / "matrix.json").read_text())["include"]
+    b200_backends = {
+        entry["backend"] for entry in matrix if entry["runner"] == "linux.dgx.b200"
+    }
+    assert b200_backends
+    assert b200_backends.isdisjoint({"metal", "pallas", "flydsl"})
+
+    metal_paths = _repo_relpaths(
+        (REPO_ROOT / "helion" / "_compiler" / "metal", "**/*.py"),
+        (REPO_ROOT / "helion" / "_testing", "metal*.py"),
+        (REPO_ROOT / "test", "test_metal*"),
+    )
+    pallas_paths = [
+        *_repo_relpaths(
+            (REPO_ROOT / "helion" / "_compiler" / "pallas", "**/*.py"),
+            (REPO_ROOT / "helion" / "runtime" / "pallas", "**/*.py"),
+            (REPO_ROOT / "test", "test_pallas*"),
+        ),
+        "helion/_compiler/autotuner_heuristics/pallas.py",
+        "test/test_pretuned_kernels_pallas.py",
+        "test/test_pretuned_pallas_kernels.py",
+    ]
+    flydsl_paths = _repo_relpaths(
+        (REPO_ROOT / "helion" / "_compiler" / "flydsl", "**/*.py"),
+        (REPO_ROOT / "test", "test_flydsl*"),
+    )
+    assert metal_paths and pallas_paths and flydsl_paths
+    for path in pallas_paths:
+        assert (REPO_ROOT / path).is_file(), path
+
+    for group in (metal_paths, pallas_paths, flydsl_paths):
+        outputs, called = _run_ci_changes_step(
+            tmp_path, [{"filename": p} for p in group]
+        )
+        assert called
+        assert outputs == {"run-tests": "true", "skip-b200": "true"}, group
+
+
+def test_ci_workflow_change_filter_edge_cases(tmp_path):
+    skip_all = {"run-tests": "false", "skip-b200": "false"}
+    skip_b200 = {"run-tests": "true", "skip-b200": "true"}
+    run_all = {"run-tests": "true", "skip-b200": "false"}
+
+    cases: list[tuple[str, list[dict[str, str]], dict[str, str]]] = [
+        (
+            "docs-only",
+            [
+                {"filename": "README.md"},
+                {"filename": "docs/index.md"},
+                {"filename": "LICENSE"},
+            ],
+            skip_all,
+        ),
+        ("AGENTS.md-only", [{"filename": "AGENTS.md"}], skip_b200),
+        ("KNOWN_GAPS.md-only", [{"filename": "KNOWN_GAPS.md"}], skip_b200),
+        (
+            "backend_api.md-only",
+            [{"filename": "docs/api/backend_api.md"}],
+            skip_b200,
+        ),
+        (
+            "pallas+tested_docs",
+            [
+                {"filename": "helion/_compiler/pallas/backend.py"},
+                {"filename": "helion/_testing/pallas.py"},
+                {"filename": "helion/_testing/pallas_helpers.py"},
+                {"filename": "KNOWN_GAPS.md"},
+                {"filename": "docs/index.md"},
+            ],
+            skip_b200,
+        ),
+        (
+            "flydsl+testing",
+            [
+                {"filename": "helion/_compiler/flydsl/backend.py"},
+                {"filename": "helion/_testing/flydsl.py"},
+                {"filename": "helion/_testing/flydsl_helpers.py"},
+            ],
+            skip_b200,
+        ),
+        (
+            "combined-non-b200-backends",
+            [
+                {"filename": "helion/_compiler/metal/backend.py"},
+                {"filename": "helion/_compiler/pallas/backend.py"},
+                {"filename": "helion/_compiler/flydsl/backend.py"},
+                {"filename": "KNOWN_GAPS.md"},
+            ],
+            skip_b200,
+        ),
+        (
+            "pallas+core",
+            [
+                {"filename": "helion/_compiler/pallas/backend.py"},
+                {"filename": "helion/_compiler/backend.py"},
+            ],
+            run_all,
+        ),
+        (
+            "flydsl+core",
+            [
+                {"filename": "helion/_compiler/flydsl/backend.py"},
+                {"filename": "helion/runtime/__init__.py"},
+            ],
+            run_all,
+        ),
+        (
+            "rename-core-into-pallas",
+            [
+                {
+                    "filename": "helion/_compiler/pallas/moved.py",
+                    "previous_filename": "helion/_compiler/moved.py",
+                }
+            ],
+            run_all,
+        ),
+        (
+            "rename-core-into-flydsl",
+            [
+                {
+                    "filename": "helion/_compiler/flydsl/moved.py",
+                    "previous_filename": "helion/_compiler/moved.py",
+                }
+            ],
+            run_all,
+        ),
+        (
+            "rename-core-into-docs",
+            [
+                {
+                    "filename": "docs/moved.md",
+                    "previous_filename": "helion/_compiler/moved.py",
+                }
+            ],
+            run_all,
+        ),
+        ("empty-list", [], run_all),
+    ]
+    # Negative paths that must never skip B200 (core, Triton/CuTe, look-alikes).
+    for path in (
+        "helion/_compiler/backend.py",
+        "helion/_compiler/autotuner_heuristics/__init__.py",
+        "helion/_compiler/autotuner_heuristics/triton.py",
+        "helion/_compiler/triton/backend.py",
+        "helion/_compiler/cute/backend.py",
+        "helion/runtime/cute/launcher.py",
+        "helion/_compiler/pallas_shared.py",
+        "helion/runtime/pallas_shared.py",
+        "helion/_testing/pallasfoo.py",
+        "helion/_testing/pallas/helper.py",
+        "test/test_pallasian.py",
+        "test/test_metallic.py",
+        "test/test_flydslx.py",
+        "test/test_pretuned_kernels.py",
+        "test/test_pretuned_kernels_pallas_extra.py",
+        "test/test_compile_capture.py",
+        "test/test_cute_lowerings.py",
+    ):
+        cases.append((f"negative:{path}", [{"filename": path}], run_all))
+
+    for label, entries, expected in cases:
+        outputs, called = _run_ci_changes_step(tmp_path, entries)
+        assert called, label
+        assert outputs == expected, label
+
+    # API error, >= 3000 files, and push events all run every job.
+    outputs, called = _run_ci_changes_step(
+        tmp_path, [{"filename": "helion/_compiler/pallas/backend.py"}], api_fails=True
+    )
+    assert called and outputs == run_all
+
+    outputs, called = _run_ci_changes_step(
+        tmp_path,
+        [{"filename": "helion/_compiler/pallas/backend.py"}],
+        changed_files=3000,
+    )
+    assert not called and outputs == run_all
+
+    outputs, called = _run_ci_changes_step(
+        tmp_path,
+        [{"filename": "README.md"}],
+        event_name="push",
+    )
+    assert not called and outputs == run_all
+
+
 def _marker(argv: list[str]) -> str:
     # The last -m is pytest's marker option; the first is python's -m pytest.
     return argv[max(i for i, arg in enumerate(argv) if arg == "-m") + 1]
@@ -1426,10 +1793,15 @@ def test_multi_gpu_claim_and_visibility_survive_serial_reruns(
     # claim lifetime and pytest subprocesses without importing a GPU runtime.
     devices = _gpus()[:4]
     for device in devices:
+        if fail:
+            device.backend = "rocm"
         device.processes.clear()
         device.memory_used_mib = 116
         device.utilization = 0.0
     monkeypatch.setattr(gpu_board, "sample_gpus", lambda *a, **kw: devices)
+    monkeypatch.setattr(
+        gpu_board, "visible_rocm_indices", lambda gpus, **kw: [g.index for g in gpus]
+    )
     monkeypatch.setattr(run_tests, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setenv("PYTEST_ADDOPTS", "-n2")
     monkeypatch.setenv("HELION_TEST_SHARD", "3/4")
@@ -1439,6 +1811,7 @@ def test_multi_gpu_claim_and_visibility_survive_serial_reruns(
         "import json, os\nfrom pathlib import Path\nimport pytest\n"
         "def test_visible_devices(request):\n"
         "    assert os.environ['CUDA_VISIBLE_DEVICES'] == '0,1,2,3'\n"
+        f"    if {fail!r}: assert os.environ['ROCR_VISIBLE_DEVICES'] == 'GPU-aaa,GPU-bbb,GPU-ccc,GPU-ddd'\n"
         "    assert 'HELION_TEST_SHARD' not in os.environ\n"
         "    assert not hasattr(request.config, 'workerinput')\n"
         f"    claims = list(Path({str(board / 'claims')!r}).glob('*.json'))\n"
@@ -2368,49 +2741,22 @@ def test_main_cleared_pyargs_still_rejects_missing_paths(tmp_path, monkeypatch, 
         )
 
 
-def test_review_cpu_examples_build_only_cpu_jobs(tmp_path, monkeypatch):
-    prompt = _load("autoreview").build_review_prompt(False)
-    runner = f"{shlex.quote(sys.executable)} scripts/run_tests.py "
-    examples = [
-        shlex.split(line)[2:] for line in prompt.splitlines() if line.startswith(runner)
-    ]
-    assert len(examples) == 2
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    monkeypatch.setattr(run_tests, "LOGS_DIR", tmp_path / "logs")
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("review CPU examples must not discover or claim GPUs")
-
-    for name in ("sample_gpus", "claim_gpus", "pick_and_claim", "hold_claim"):
-        monkeypatch.setattr(gpu_board, name, unexpected)
-    observed = []
-
-    def capture_jobs(self, jobs, quiet=False):
-        observed.extend(jobs)
-        return {job.name: run_tests.JobResult(job, 0, 0) for job in jobs}
-
-    monkeypatch.setattr(run_tests.Runner, "run", capture_jobs)
-    monkeypatch.setattr(run_tests, "summarize", lambda *args: ("mocked CPU jobs", 0))
-    for argv in examples:
-        args = run_tests.parse_args(argv)
-        assert not args.gpus and not args.force and not args.no_board
-        assert len(args.paths) == 1 and args.paths[0].startswith("test/")
-        assert args.extra in (["-n", "2"], ["-n", "0"])
-        assert run_tests.main(argv) == 0
-    assert [(job.backend, job.lane) for job in observed] == [
-        ("triton", "cpu"),
-        ("cute", "cpu"),
-        ("pallas-interpret", "serial"),
-    ]
-    assert all(job.gpu is None for job in observed)
-    assert all(job.env["CUDA_VISIBLE_DEVICES"] == "" for job in observed)
-
-
 def test_no_board_needs_explicit_gpus(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     with pytest.raises(SystemExit):
         run_tests.parse_args(["--no-board", "-n", "1"])
     assert run_tests.parse_args(["--no-board", "--gpus", "3"]).gpus == ["3"]
+
+
+def test_no_board_ignores_stray_hip_mask_without_kfd(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_board, "KFD", tmp_path / "absent")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    args = run_tests.parse_args(["--no-board"])
+    assert run_tests.explicit_gpus(args) == ["3"]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(SystemExit):
+        run_tests.parse_args(["--no-board"])
 
 
 def test_explicit_gpus_from_the_environment(monkeypatch):
@@ -2663,6 +3009,7 @@ def test_cpu_lane_does_not_discover_or_claim_gpus(tmp_path, monkeypatch):
 
 
 def test_nvidia_smi_is_asked_again_when_it_does_not_answer(monkeypatch):
+    monkeypatch.setattr(gpu_board, "sample_rocm", lambda owner_of: None)
     # It answers in a fraction of a second, but took 20 while a thousand
     # test workers started; a call that times out says nothing about the GPUs.
     calls = []
@@ -2724,6 +3071,99 @@ def test_nvidia_smi_is_asked_again_when_it_does_not_answer(monkeypatch):
     ):
         monkeypatch.setattr(subprocess, "run", raises(error))
         assert gpu_board.sample_gpus() is None
+
+
+def test_sample_rocm_joins_kfd_gpu_ids_to_drm_and_processes(monkeypatch, tmp_path):
+    monkeypatch.setattr(gpu_board, "_nvidia_smi", lambda *args: "")
+    kfd, drm = tmp_path / "kfd", tmp_path / "drm"
+    monkeypatch.setattr(gpu_board, "KFD", kfd)
+    monkeypatch.setattr(gpu_board, "DRM", drm)
+    cpu = kfd / "topology/nodes/0"
+    cpu.mkdir(parents=True)
+    (cpu / "gpu_id").write_text("0")
+    for node, gpu_id, minor in [(10, 28, 130), (2, 19, 129)]:
+        path = kfd / f"topology/nodes/{node}"
+        path.mkdir()
+        (path / "gpu_id").write_text(str(gpu_id))
+        (path / "properties").write_text(
+            f"drm_render_minor {minor}\nunique_id {node}\n"
+        )
+        card = drm / f"renderD{minor}/device"
+        card.mkdir(parents=True)
+        (card / "mem_info_vram_used").write_text(str(8 << 20))
+        (card / "mem_info_vram_total").write_text(str(512 << 20))
+        (card / "gpu_busy_percent").write_text("7")
+    process = kfd / "proc/1234"
+    queue = process / "queues/0"
+    queue.mkdir(parents=True)
+    (queue / "gpuid").write_text("19")
+    (process / "vram_28").write_text("64")
+    gpus = gpu_board.sample_gpus(samples=2, interval=0, owner_of=lambda pid: str(pid))
+    assert [(g.index, g.uuid, g.processes) for g in gpus] == [
+        (0, "GPU-0000000000000002", {"1234": 1}),
+        (1, "GPU-000000000000000a", {"1234": 1}),
+    ]
+    assert (gpus[0].memory_used_mib, gpus[0].memory_total_mib, gpus[0].utilization) == (
+        8,
+        512,
+        7,
+    )
+    (drm / "renderD129/device/gpu_busy_percent").unlink()
+    with pytest.raises(gpu_board.GpuDiscoveryError, match="AMD GPU state"):
+        gpu_board.sample_gpus()
+
+
+def test_rocm_hip_ordinals_are_relative_to_the_visible_rocr_inventory(monkeypatch):
+    gpus = [replace(g, backend="rocm") for g in _gpus()]
+    listing = "  Uuid: GPU-ddd\n  Uuid: GPU-bbb\n"
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, listing)
+    )
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=True) == [1]
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=False) == [3, 1]
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=True) == []
+
+
+def test_runner_binds_the_uuid_sampled_when_the_board_claims(board, monkeypatch):
+    for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising=False)
+    devices = [replace(g, backend="rocm") for g in _gpus()[:2]]
+    snapshots = iter([devices, [replace(devices[0], uuid="GPU-abc"), devices[1]]])
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda *args: next(snapshots))
+    monkeypatch.setattr(gpu_board, "visible_rocm_indices", lambda *args, **kw: [0])
+    mapping = {}
+    with contextlib.ExitStack() as stack:
+        selected = run_tests.acquire_gpus(
+            run_tests.parse_args([]), "test", stack, rocr_uuids=mapping
+        )
+        assert selected == ["0"]
+        assert mapping["0"] == "GPU-abc"
+
+
+def test_multi_gpu_checks_the_resolved_hip_mask_before_claiming(monkeypatch):
+    devices = [replace(g, backend="rocm") for g in _gpus()[:2]]
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda: devices)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    args = run_tests.parse_args(["--backend", "triton", "--multi-gpu", "--lane", "gpu"])
+    monkeypatch.setattr(gpu_board, "visible_rocm_indices", lambda *a, **kw: [0])
+    with (
+        contextlib.ExitStack() as stack,
+        pytest.raises(SystemExit, match="at least two GPUs"),
+    ):
+        run_tests.acquire_gpus(args, "test", stack)
+    monkeypatch.setattr(
+        gpu_board,
+        "visible_rocm_indices",
+        raises(gpu_board.GpuDiscoveryError("rocminfo timed out")),
+    )
+    with (
+        contextlib.ExitStack() as stack,
+        pytest.raises(SystemExit, match="GPU discovery failed: rocminfo timed out"),
+    ):
+        run_tests.acquire_gpus(args, "test", stack)
 
 
 def raises(error):
@@ -3127,6 +3567,18 @@ def test_multi_gpu_default_count():
     )
 
 
+def _write_pid_source(path: Path) -> str:
+    """Statements that write the running process's pid to ``path`` for a
+    reader that waits for ``path`` to exist: through a file renamed into
+    place, as ``write_text`` creates ``path`` before it writes the pid, and
+    a process retired in between leaves it empty. Needs ``os`` and ``Path``."""
+    temp = path.with_name(f"{path.name}.tmp")
+    return (
+        f"Path({str(temp)!r}).write_text(str(os.getpid())); "
+        f"os.replace({str(temp)!r}, {str(path)!r})"
+    )
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux per-job orphan adoption")
 @pytest.mark.parametrize("mode", ["exit", "detached", "cancel", "exception"])
@@ -3145,7 +3597,7 @@ import os, signal, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 parent = os.getppid()
-Path({str(child_file)!r}).write_text(str(os.getpid()))
+{_write_pid_source(child_file)}
 deadline = time.monotonic() + 20
 while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     if not Path(f'/proc/{{parent}}').exists():
@@ -3324,7 +3776,7 @@ while not Path({str(child)!r}).exists():
     second = f"""
 import os, time
 from pathlib import Path
-Path({str(child)!r}).write_text(str(os.getpid()))
+{_write_pid_source(child)}
 deadline = time.monotonic() + 20
 while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     time.sleep(0.01)
@@ -3381,7 +3833,7 @@ def test_runner_log_close_failure_retires_started_job(
     job_log = tmp_path / "close-error.log"
     source = (
         "import os,time; from pathlib import Path; "
-        f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        f"{_write_pid_source(pid_file)}; time.sleep(30)"
     )
     job = run_tests.Job(
         "close-error",
@@ -3671,3 +4123,37 @@ def test_cleanup_unconfirmed_runner_selection_never_acquires(
     assert "--force" not in str(refused.value)
     (retained,) = gpu_board.load_claims(gpu_board.BoardDir(board))
     assert retained.id == claim.id and retained.cleanup_unconfirmed
+
+
+# --------------------------------------------------------------------------
+# test/conftest.py: the default xdist worker count
+
+
+@pytest.mark.parametrize(
+    ("torch_version", "platform", "asks_torch"),
+    [
+        ("2.13.0+rocm7.1", "linux", True),
+        # A source build names its commit or nothing, not its GPU stack.
+        ("2.17.0a0+gitceb5c9d", "linux", True),
+        ("2.17.0", "linux", True),
+        ("2.17.0a0+gitceb5c9d", "darwin", False),
+        ("2.13.0+cpu", "linux", False),
+    ],
+)
+def test_worker_sizing_asks_torch_for_gpu_memory_without_nvidia_smi(
+    monkeypatch, torch_version, platform, asks_torch
+):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command[0])
+        if command[0] == "nvidia-smi":
+            raise FileNotFoundError(command[0])
+        return subprocess.CompletedProcess(command, 0, stdout="16384\n")
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: torch_version)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(subprocess, "run", run)
+    free_gib = test_conftest._free_device_memory_gib()
+    assert free_gib == (16.0 if asks_torch else None)
+    assert commands == ["nvidia-smi", *([sys.executable] if asks_torch else [])]

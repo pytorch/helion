@@ -34,6 +34,27 @@ Scope and safety:
 - The consumer must be a top-level ``w = t + c`` / ``c + t`` / ``t - c`` /
   ``c - t`` assignment (``w`` a name or such a fragment element) in the
   SAME statement list as the multiply.
+- Names are not yet variables here.  The pass runs ahead of ``ast_rename``,
+  which makes one variable of the names a loop's carried value has (the one
+  bound ahead of the loop and the one its body binds), so the counts of the
+  first two items are of names: they select what to contract, and say
+  nothing of what holds a value or reads it.  Both things the pass does
+  with a product are decided on its variable:
+
+  * The addition reads the product only while no name of the product's
+    variable is bound between the two: in ``f = a * b``, a loop that binds
+    ``f`` anew, ``y = f + c``, the addition reads the loop's ``f``, under
+    the one name both have once renamed.  Such a product is not fused, as
+    one whose operand's variable is bound in between is not
+    (``_drop_stale_muls``), its own statement included: ``p = a * r`` with
+    ``p`` a name of ``a``'s variable binds the operand it reads.
+  * The multiply's statement goes with the fusion only if its variable is
+    not read again before it is bound again: ``term = term * r`` in a loop
+    is ``v_1 = term_copy * r`` here, and the loop's next iteration and the
+    code after it read ``term`` (``_Carried.read_later``).  A statement
+    whose value is read again stays beside the fma; the fma is the same
+    either way, so a value's being carried does not change which products
+    contract.
 - Separately, marked distributed-scale subtractions from the existing scale
   hoister are contracted after a definite FP32 type proof. This makes that
   already chosen contraction independent of masked-load scheduling.
@@ -51,10 +72,15 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+from typing import TYPE_CHECKING
 
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
+from ._ast_pass_utils import merged_names
 from .scaled_sub_fusion import contract_distributed_scale_subtractions
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 def _collect_counts(
@@ -157,6 +183,11 @@ def _mark_non_fp32_reads(body: list[ast.stmt]) -> None:
 
 
 _FLOAT_CALL_PREFIXES = ("cutlass.Float32", "cute.math.")
+# The fp32 ``torch.maximum`` / ``minimum`` of a kernel under
+# ``cute_fmnmx_extrema`` (``handler_ops._nan_extremum``), which always return
+# a ``Float32``: typed like the ``cute.math.max`` / ``min`` they replace, so
+# the knob does not cost a product next to an extremum its contraction.
+_FP32_EXTREMA = frozenset({"cute.arch.fmax", "cute.arch.fmin"})
 _NUMERIC_CASTS = (
     "cutlass.Boolean",
     "cutlass.BFloat",
@@ -220,11 +251,14 @@ _RANGE_CALLS = frozenset({"range", "cutlass.range", "cutlass.range_constexpr"})
 class _Fragments:
     """The single-store fp32 fragments (``_single_store_fragments``), the
     names that index one of their elements, and the fragments whose store
-    ``_process_list`` has met with a value proven fp32."""
+    ``_process_list`` has met with a value proven fp32; and whether the
+    kernel's ``cute.arch.fmax`` / ``fmin`` calls are its fp32 pointwise
+    extrema (``_FP32_EXTREMA``)."""
 
     names: frozenset[str]
     indices: frozenset[str]
     proven: set[str] = dataclasses.field(default_factory=set)
+    fp32_extrema: bool = False
 
     def element(self, node: ast.expr) -> bool:
         """``f[i]`` of such a fragment, indexed by one element."""
@@ -335,7 +369,9 @@ def _is_float_expr(
         return _is_float_expr(node.operand, float_names, fragments)
     if isinstance(node, ast.Call):
         func = _callee(node, float_names, fragments)
-        return func.startswith(_FLOAT_CALL_PREFIXES)
+        return func.startswith(_FLOAT_CALL_PREFIXES) or (
+            fragments.fp32_extrema and func in _FP32_EXTREMA
+        )
     return fragments.fp32_element(node)
 
 
@@ -366,26 +402,146 @@ def _fma_call(a: ast.expr, b: ast.expr, c: ast.expr) -> ast.expr:
     return expr_from_string("cute.math.fma({a}, {b}, {c})", a=a, b=b, c=c)
 
 
+def _reads_variable(
+    operands: tuple[ast.expr, ast.expr], variable: str, canon: dict[str, str]
+) -> bool:
+    """Whether a product's operands read ``variable`` (a rename group's
+    name), under any of its names."""
+    return any(
+        canon.get(node.id, node.id) == variable
+        for operand in operands
+        for node in ast.walk(operand)
+        if isinstance(node, ast.Name)
+    )
+
+
 def _drop_stale_muls(
     muls: dict[str, tuple[int, ast.expr, ast.expr]],
     written: str,
     canon: dict[str, str],
 ) -> None:
-    """Moving an operand read down to the consumer is only safe while no
-    other member of the operand's RENAME group is written in between (the
-    pass runs pre-rename: two SSA names may collapse into one loop-carried
-    variable, so a group write would change the value read at the fma).
-    A fragment element's operand names are its fragment and its index."""
+    """A product waits for its addition only while the fma would compute
+    what the addition reads.  The pass runs pre-rename: two SSA names may
+    collapse into one loop-carried variable, so a write of any member of a
+    RENAME group is a write of them all.  Moving an operand read down to the
+    consumer is only safe while no member of the operand's group is written
+    in between (the fma would read the new operand), and the consumer reads
+    the product only while no other member of the product's own group is
+    (it would read that binding).  A fragment element's operand names are
+    its fragment and its index."""
     written_c = canon.get(written, written)
     for name in [*muls]:
-        a, b = muls[name][1], muls[name][2]
-        if any(
-            canon.get(node.id, node.id) == written_c
-            for operand in (a, b)
-            for node in ast.walk(operand)
-            if isinstance(node, ast.Name)
+        if canon.get(name, name) == written_c or _reads_variable(
+            muls[name][1:], written_c, canon
         ):
             del muls[name]
+
+
+# Statements that leave a statement list other than at its end.
+_JUMPS = (ast.Break, ast.Continue, ast.Return, ast.Raise)
+
+
+def _bound_names(stmt: ast.stmt) -> set[str] | None:
+    """The names ``stmt`` binds, for an assignment that only binds names
+    (``a = ...``, ``a, b = ...``); None for any other statement."""
+    if not isinstance(stmt, ast.Assign):
+        return None
+    names: set[str] = set()
+    targets = [*stmt.targets]
+    while targets:
+        target = targets.pop()
+        if isinstance(target, (ast.Tuple, ast.List)):
+            targets.extend(target.elts)
+        elif isinstance(target, ast.Name):
+            names.add(target.id)
+        else:
+            return None
+    return names
+
+
+@dataclasses.dataclass(frozen=True)
+class _Carried:
+    """The kernel's statements and, for each name ``ast_rename`` merges with
+    others, all of them (``merged_names``): one variable once renamed, the
+    value a loop carries."""
+
+    body: list[ast.stmt]
+    merged: Mapping[str, frozenset[str]]
+
+    def read_later(self, binding: ast.stmt) -> bool:
+        """Whether the value ``binding`` assigns to its name is read under
+        another name of the variable the name becomes: by a later iteration
+        of a loop around ``binding`` or by the code after it, on a path
+        from ``binding`` that does not bind the variable again first.  The
+        name itself has no reader left (the pass fused its only one).
+
+        Backward liveness of that one variable over the kernel: a statement
+        that names it reads it, except the assignment that only binds it
+        (and then only if its value does not name it); a loop may run no
+        iteration, its body ends at its head, ``break`` leaves it and
+        ``continue`` returns to its head; a statement of another kind with
+        such a jump inside may end at any of the three places."""
+        names = self.merged.get(binding.targets[0].id)
+        if names is None:
+            # No rename merges the name with another: it is the variable,
+            # and its one read was the addition's.
+            return False
+        read_after_binding = False
+
+        def named(node: ast.AST) -> bool:
+            return any(
+                isinstance(sub, ast.Name) and sub.id in names for sub in ast.walk(node)
+            )
+
+        def block(
+            stmts: list[ast.stmt], live: bool, at_break: bool, at_continue: bool
+        ) -> bool:
+            """Whether the variable is live ahead of ``stmts``, given that
+            it is (``live``) after them and at the places their jumps lead."""
+            nonlocal read_after_binding
+            for stmt in reversed(stmts):
+                if stmt is binding:
+                    read_after_binding = read_after_binding or live
+                live = statement(stmt, live, at_break, at_continue)
+            return live
+
+        def statement(
+            stmt: ast.stmt, live: bool, at_break: bool, at_continue: bool
+        ) -> bool:
+            if isinstance(stmt, ast.If):
+                taken = block(stmt.body, live, at_break, at_continue)
+                skipped = block(stmt.orelse, live, at_break, at_continue)
+                return taken or skipped or named(stmt.test)
+            if isinstance(stmt, (ast.For, ast.While)):
+                head = block(stmt.orelse, live, at_break, at_continue) or any(
+                    named(node)
+                    for node in (
+                        (stmt.target, stmt.iter)
+                        if isinstance(stmt, ast.For)
+                        else (stmt.test,)
+                    )
+                )
+                # Live at the head if an iteration reads it before binding it.
+                if not head and block(stmt.body, False, live, False):
+                    head = True
+                if head:
+                    block(stmt.body, True, live, True)
+                return head
+            if isinstance(stmt, ast.Break):
+                return at_break
+            if isinstance(stmt, ast.Continue):
+                return at_continue
+            bound = _bound_names(stmt)
+            if bound is not None:
+                return named(stmt.value) or (live and not bound & names)
+            if named(stmt):
+                return True
+            if any(isinstance(sub, _JUMPS) for sub in ast.walk(stmt)):
+                return live or at_break or at_continue
+            return live
+
+        block(self.body, False, False, False)
+        return read_after_binding
 
 
 def _process_list(
@@ -395,6 +551,7 @@ def _process_list(
     float_names: set[str],
     canon: dict[str, str],
     fragments: _Fragments,
+    carried: _Carried,
 ) -> None:
     # Forward float-name dataflow + collect fusible multiplies as we go.
     muls: dict[str, tuple[int, ast.expr, ast.expr]] = {}
@@ -423,12 +580,16 @@ def _process_list(
 
     for idx, stmt in enumerate(stmts):
         if isinstance(stmt, (ast.For, ast.While)):
-            _process_list(stmt.body, reads, writes, float_names, canon, fragments)
+            _process_list(
+                stmt.body, reads, writes, float_names, canon, fragments, carried
+            )
             _drop_for_subtree_writes(stmt)
             continue
         if isinstance(stmt, ast.If):
-            _process_list(stmt.body, reads, writes, float_names, canon, fragments)
-            _process_list(stmt.orelse, reads, writes, float_names, canon, fragments)
+            for arm in (stmt.body, stmt.orelse):
+                _process_list(
+                    arm, reads, writes, float_names, canon, fragments, carried
+                )
             _drop_for_subtree_writes(stmt)
             continue
         if not (
@@ -458,7 +619,12 @@ def _process_list(
             and _simple_operand(value.right, float_names, writes, fragments)
         ):
             _drop_stale_muls(muls, name, canon)
-            muls[name] = (idx, value.left, value.right)
+            # A product of its own variable (``a = a * r`` once renamed)
+            # binds its operand: the fma would read the new value wherever
+            # the statement stays.
+            operands = (value.left, value.right)
+            if not _reads_variable(operands, canon.get(name, name), canon):
+                muls[name] = (idx, *operands)
             continue
         if not (
             isinstance(value, ast.BinOp) and isinstance(value.op, (ast.Add, ast.Sub))
@@ -489,7 +655,8 @@ def _process_list(
         stmt.value = fused
         if to_name:
             float_names.add(name)
-        to_delete.append(mul_idx)
+        if not carried.read_later(stmts[mul_idx]):
+            to_delete.append(mul_idx)
         _drop_stale_muls(muls, name, canon)
     for idx in sorted(to_delete, reverse=True):
         del stmts[idx]
@@ -498,17 +665,27 @@ def _process_list(
 
 
 def fuse_fma(
-    body: list[ast.stmt], rename_groups: dict[str, str] | None = None
+    body: list[ast.stmt],
+    rename_groups: dict[str, str] | None = None,
+    *,
+    fp32_extrema: bool = False,
 ) -> list[ast.stmt]:
+    """``fp32_extrema``: the kernel lowers its fp32 ``torch.maximum`` /
+    ``minimum`` to ``cute.arch.fmax`` / ``fmin`` (``cute_fmnmx_extrema``),
+    whose results are fp32 operands like those of the calls they replace."""
     reads, writes = _collect_counts(body)
     _mark_non_fp32_reads(body)
     float_names: set[str] = set()
+    canon = rename_groups or {}
     _process_list(
         body,
         reads,
         writes,
         float_names,
-        rename_groups or {},
-        _single_store_fragments(body, writes),
+        canon,
+        dataclasses.replace(
+            _single_store_fragments(body, writes), fp32_extrema=fp32_extrema
+        ),
+        _Carried(body, merged_names(canon)),
     )
-    return contract_distributed_scale_subtractions(body, rename_groups or {})
+    return contract_distributed_scale_subtractions(body, canon)

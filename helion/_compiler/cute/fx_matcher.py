@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+from itertools import starmap
 import re
 import textwrap
 from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
+
+from ...language import _tracing_ops
+from .analysis.match_common import MatchFailure
+from .analysis.match_common import match_args
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -24,6 +29,53 @@ if TYPE_CHECKING:
 class _TensorRef:
     fake: torch.Tensor
     name: str
+
+
+def through(value: object) -> object:
+    """``value`` past the no-op nodes a traced computation carries: aliases, and masking (``_mask_to``, whatever its
+    fill).  A matcher that skips masking must say why no masked lane reaches a value its plan computes."""
+    while (
+        isinstance(value, torch.fx.Node)
+        and value.op == "call_function"
+        and value.target in (_tracing_ops._mask_to, torch.ops.aten.alias.default)
+    ):
+        value = value.args[0]
+    return value
+
+
+def node_calling(value: object, target: object, nargs: int, what: str) -> torch.fx.Node:
+    """The node computing ``value``, past no-op nodes (``through``), when it calls ``target`` with ``nargs``
+    positional arguments and no keywords (``match_common.match_args``); else ``MatchFailure`` naming ``what``, the
+    value that differs."""
+    node = through(value)
+    try:
+        match_args(node, target, nargs)
+    except MatchFailure:
+        raise MatchFailure(what) from None
+    return cast("torch.fx.Node", node)
+
+
+def operand(value: object, target: object, what: str, *constants: object) -> object:
+    """``x`` of ``value = target(x, *constants)``, each constant of the same type and value as in the source (a
+    bind-time number: a symbolic one, from a module global or a scalar argument, never matches)."""
+    node = node_calling(value, target, 1 + len(constants), what)
+    if not all(starmap(same_constant, zip(node.args[1:], constants, strict=True))):
+        raise MatchFailure(what)
+    return through(node.args[0])
+
+
+def same_constant(arg: object, constant: object) -> bool:
+    """``arg`` is ``constant``: a list (FX keeps an ``immutable_list``) of the same items, or a number / dtype of the
+    same type and value (so a ``bool`` is not an ``int`` and a symbolic number matches nothing)."""
+    if isinstance(constant, list):
+        return isinstance(arg, list) and list(arg) == constant
+    return type(arg) is type(constant) and arg == constant
+
+
+def require_same(value: object, expected: object, what: str) -> None:
+    """``value`` and ``expected`` are one node, past no-op nodes; else ``MatchFailure`` naming ``what``."""
+    if through(value) is not through(expected):
+        raise MatchFailure(what)
 
 
 def _same_ref(lhs: _TensorRef | None, rhs: _TensorRef | None) -> bool:
@@ -41,6 +93,18 @@ def _is_call(node: object, target: object) -> bool:
         and node.op == "call_function"
         and node.target is target
     )
+
+
+def call_node(node: object, target: object, nargs: int) -> torch.fx.Node | None:
+    """``node`` when it calls ``target`` with ``nargs`` positional arguments and no keywords, else None."""
+    if (
+        isinstance(node, torch.fx.Node)
+        and node.target is target
+        and len(node.args) == nargs
+        and not node.kwargs
+    ):
+        return node
+    return None
 
 
 def _binary_args(

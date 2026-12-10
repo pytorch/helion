@@ -38,7 +38,10 @@ Contiguous power-of-two axes use the seg/simd/tg helpers at the launched width.
 Strided rows mask all but one row at a time and reduce the entire contiguous
 group with those helpers. Each thread retains its own row's result. Groups
 that are not aligned whole SIMD groups or power-of-two segments use the same
-row masks with a bounded shared-memory tree.
+row masks with a bounded shared-memory tree. A strided reduction of a value
+that is the same along the lower axes (:func:`uniform_below`: the second
+stage of a reduction over two axes) folds one copy per run instead
+(``group_uniform_*``, ``msl_reduction.UNIFORM_PREAMBLE``).
 
 A reduction over a user tile is owned by the tile's strategy, so its axis
 follows loop nesting rather than ``reduction_axis_first``;
@@ -51,6 +54,9 @@ from __future__ import annotations
 import dataclasses
 import math
 from typing import TYPE_CHECKING
+import weakref
+
+import torch
 
 from ... import exc
 from ..ast_extension import statement_from_string
@@ -62,21 +68,25 @@ from .msl_reduction import SUPPORTED_ARGREDUCTIONS
 from .msl_reduction import SUPPORTED_REDUCTIONS
 
 if TYPE_CHECKING:
-    import torch
+    from collections.abc import Sequence
 
     from ..device_function import DeviceFunction
     from ..device_ir import GraphInfo
+    from ..generate_ast import GenerateAST
     from ..tile_dispatch import TileStrategyDispatch
+    from ..tile_strategy import DeviceLoopState
+    from .mpp_matmul import Graphs
 
 #: Prefix of the generated module-level globals that carry threadgroup scratch
-#: declarations from codegen to ``metal_jit._generate_msl``.  Mirrors how
+#: declarations from codegen to ``metal_jit._generate_msl_kernel``.  Mirrors how
 #: ``_BLOCK_SIZE_*`` globals reach the same place.
 TG_BUFFER_GLOBAL_PREFIX = "_METAL_TG_BUF_"
 
 #: Prefix of the generated module-level globals that describe a group
-#: reduction site, ``(site, axis)``, for ``metal_jit``: it picks
+#: reduction site, ``(site, axis, uniform)``, for ``metal_jit``: it picks
 #: the site's ``group_path`` from the launch and declares the site name as that
-#: path's index.
+#: path's index; ``uniform`` (:func:`uniform_below`) lets it call the site's
+#: ``group_uniform_*`` collective instead (``metal_jit._settle_uniform_sites``).
 RED_SITE_GLOBAL_PREFIX = "_METAL_RED_SITE_"
 
 #: MSL constants ``metal_jit`` declares with the launch's threadgroup size.
@@ -105,9 +115,11 @@ def alloc_threadgroup_buffer(
 
     Every reduction site gets its own buffer.  Sharing one buffer between two
     reductions in the same kernel (LayerNorm's mean and variance, say) races on
-    Apple GPUs even with barriers in between.  *slots* is a count, or a group
-    reduction's site name, which ``metal_jit`` sizes with
-    :func:`group_scratch_slots` once the launch is known.
+    Apple GPUs even with barriers in between.  (MPP and fragment tiles, whose
+    users write the whole tile behind a barrier, share by
+    ``tile_sharing.share_tiles`` and ``fragment_mma.tile_buffer``.)  *slots*
+    is a count, or a group reduction's site name, which ``metal_jit`` sizes
+    with :func:`group_scratch_slots` once the launch is known.
     """
     from ..device_function import DeviceFunction
 
@@ -191,9 +203,10 @@ def plan_reduced_tile_axes(
       onto axes of its own, so the sibling would claim a fresh axis and every
       thread on it would repeat the body.
 
-    Blocks within one multi-block strategy keep their order (``loop_orders``
-    does not move Metal thread axes), so a reduction over the inner block of
-    ``hl.tile([m, n])`` stays strided and takes the ``strided`` collective
+    Blocks within one multi-block strategy take thread axes in its loop
+    order (``loop_orders``, by default the tile's), so a reduction over the
+    block that order puts second (the inner block of ``hl.tile([m, n])``
+    by default) stays strided and takes the ``strided`` collective
     (``masked`` when the stride is not a power of two).
     """
     from ..cute.execution_plans import CuTeGridExecutionPlan
@@ -290,24 +303,218 @@ def _tile_thread_axis(device_fn: DeviceFunction, block_id: int) -> int | None:
     return None
 
 
+#: The thread axes each tile block took in the device loops that have exited,
+#: per code generation (:func:`record_exited_loop`); ``None`` marks a loop
+#: that gave the block no axis.
+_EXITED_AXES: weakref.WeakKeyDictionary[GenerateAST, dict[int, set[int | None]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+#: The blocks whose grid or loops ran around every exited loop of each tile
+#: block, with the thread axis each had there, per code generation
+#: (:func:`record_exited_loop`).
+_EXITED_ENCLOSING: weakref.WeakKeyDictionary[
+    GenerateAST, dict[int, dict[int, int | None]]
+] = weakref.WeakKeyDictionary()
+
+
+def record_exited_loop(device_fn: DeviceFunction, state: DeviceLoopState) -> None:
+    """Keep the thread axes a device loop gave its blocks once its body is
+    rendered (``MetalBackend.finish_device_loop_body``), for a reduction of one
+    of them after the loop (:func:`exited_block_thread_axis`), and the blocks
+    running around the loop (:func:`carry_only_operand`).  A block the loop
+    gave no axis (one thread, or a lane loop) records ``None``, which leaves
+    it no axis to trust."""
+    codegen = device_fn.codegen
+    axes = _EXITED_AXES.setdefault(codegen, {})
+    enclosing = _EXITED_ENCLOSING.setdefault(codegen, {})
+    around = {
+        block: axis
+        for block, axis in _running_axes(device_fn).items()
+        if block not in state.block_ids
+    }
+    for block_id in state.block_ids:
+        axes.setdefault(block_id, set()).add(state.block_thread_axes.get(block_id))
+        before = enclosing.get(block_id, around)
+        enclosing[block_id] = {
+            block: axis
+            for block, axis in around.items()
+            if block in before and before[block] == axis
+        }
+
+
+def _running_axes(device_fn: DeviceFunction) -> dict[int, int | None]:
+    """The tile blocks whose grid or device loops are active here, with the
+    thread axis the innermost of them gives each (``None`` for none)."""
+    from ..tile_strategy import DeviceGridState
+
+    codegen = device_fn.codegen
+    running: dict[int, int | None] = {}
+    grid = codegen.current_grid_state
+    if isinstance(grid, DeviceGridState):
+        for block in grid.block_ids:
+            running[block] = grid.block_thread_axes.get(block)
+    for block, loops in codegen.active_device_loops.items():
+        if loops:
+            running[block] = loops[-1].block_thread_axes.get(block)
+    return running
+
+
 def exited_block_thread_axis(device_fn: DeviceFunction, block_id: int) -> int | None:
     """Thread axis a tile block used in its loop, after that loop has exited.
 
-    Only the dispatcher's plan is left once the loop state is gone.  Under a
-    grid execution plan that gives the block an axis priority, the body took
-    its axis offset from ``thread_axis_for_strategy``
+    Under a grid execution plan that gives the block an axis priority, the
+    body took its axis offset from ``thread_axis_for_strategy``
     (``BlockSizeTileStrategy._compute_thread_axis_offset``), which
     ``thread_axis_for_block_id`` is built on, so the two agree.  Without such a
-    plan the body counts the active loops' axes instead, and the two diverge:
-    threaded sibling loops share their nesting level's axis in the body but
-    get separate axes from the dispatcher.  Then there is no axis to trust and
-    this returns ``None``.
+    plan the body counts the active loops' axes instead, and the dispatcher's
+    layout can differ: threaded sibling loops share their nesting level's
+    axis in the body but get separate axes from the dispatcher.  The axis is
+    then the one the body gave the block, recorded when its loop exited
+    (:func:`record_exited_loop`).  The threads holding the block's partials lie
+    along it wherever the reduction sits, right after the loop or inside a
+    later one, and the launch is built from the body's axes.  A block that
+    no exited loop gave an axis, or whose loops gave it different axes, has
+    none to trust: this returns ``None``.
     """
-    tile_strategy = device_fn.tile_strategy
-    plan = tile_strategy.current_cute_grid_execution_plan(block_ids=(block_id,))
-    if plan is None or plan.priority_for_block(block_id) is None:
-        return None
-    return tile_strategy.thread_axis_for_block_id(block_id)
+    if not _axis_from_records(device_fn, block_id):
+        return device_fn.tile_strategy.thread_axis_for_block_id(block_id)
+    axes = _EXITED_AXES.get(device_fn.codegen, {}).get(block_id, set())
+    return next(iter(axes)) if len(axes) == 1 else None
+
+
+def _axis_from_records(device_fn: DeviceFunction, block_id: int) -> bool:
+    """Whether an exited block's thread axis is the one its loops recorded,
+    because no grid execution plan gives the block an axis priority."""
+    plan = device_fn.tile_strategy.current_cute_grid_execution_plan(
+        block_ids=(block_id,)
+    )
+    return plan is None or plan.priority_for_block(block_id) is None
+
+
+def uses_recorded_axis(device_fn: DeviceFunction, block_id: int) -> bool:
+    """Whether a reduction over an exited block combines on the one axis its
+    loops recorded (:func:`exited_block_thread_axis`), not a plan's axis."""
+    return (
+        _axis_from_records(device_fn, block_id)
+        and exited_block_thread_axis(device_fn, block_id) is not None
+    )
+
+
+def carry_only_operand(
+    device_fn: DeviceFunction,
+    block_id: int,
+    operands: Sequence[torch.fx.Node],
+    graphs: Graphs,
+) -> bool:
+    """Whether a reduction over an exited block reads, through every value its
+    ``operands`` are computed from in any graph, only the block and the blocks
+    that ran around all its loops and run on the same axes still: the loops'
+    own carry, combined with values of the enclosing tiles and with values
+    that a reduction combined away to the enclosing tiles.
+
+    The body puts threaded sibling loops on their nesting level's axis, and a
+    value is one scalar per thread whose data lies where the loop that
+    produced it put it.  A value over the exited block and a sibling's block,
+    running or exited, can hold only their diagonal: thread ``t`` has element
+    ``(t, t)``, and a collective over the recorded axis would combine that
+    diagonal.  So the walk follows a placeholder out to the value its
+    enclosing graph passes in, goes on at a ``_for_loop`` over the block into
+    every value that loop reads, and fails at any other control flow it
+    reaches: a loop over another block, a value a loop carries, an if or a
+    while loop, whose bodies it cannot see.  It fails too where the loop over
+    the block holds control flow: nested sibling tile loops there may share
+    an axis, and a reduction over the running one may fold their diagonal
+    into the carry.  Without nested loops the body's running blocks are the
+    block, on its own axis, and the enclosing tiles.  It stops at a reduction
+    that combined a tile block away into a value over the enclosing tiles
+    alone (:func:`_combined_away`), as at an enclosing tile's value.
+    """
+    from ...language import _tracing_ops
+    from ..compile_environment import CompileEnvironment
+    from ..device_ir import ForLoopGraphInfo
+
+    env = CompileEnvironment.current()
+    running = _running_axes(device_fn)
+    enclosing = _EXITED_ENCLOSING.get(device_fn.codegen, {}).get(block_id, {})
+    allowed = {block_id} | {
+        block
+        for block, axis in enclosing.items()
+        if block in running and running[block] == axis
+    }
+    seen: set[torch.fx.Node] = set()
+    stack = list(operands)
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        value = node.meta.get("val")
+        if isinstance(value, torch.Tensor):
+            for size in value.size():
+                other = env.get_block_id(size)
+                if other is not None and other not in allowed:
+                    return False
+        if _combined_away(node, block_id):
+            continue
+        if node.op == "placeholder":
+            if graphs.carried(node):
+                return False
+            if graphs.owner(node) is not None:
+                outer = graphs.outer(node)
+                if isinstance(outer, torch.fx.Node):
+                    stack.append(outer)
+            continue
+        if _tracing_ops.is_for_loop_target(node.target):
+            info = graphs.info(node.args[0])
+            assert isinstance(info, ForLoopGraphInfo)
+            if block_id not in info.block_ids or any(
+                _tracing_ops.is_for_loop_target(inner.target)
+                or inner.target in (_tracing_ops._if, _tracing_ops._while_loop)
+                for inner in info.graph.nodes
+            ):
+                return False
+            loop_args = node.args[3]
+            assert isinstance(loop_args, (list, tuple))
+            stack.extend(arg for arg in loop_args if isinstance(arg, torch.fx.Node))
+            continue
+        if node.target in (_tracing_ops._if, _tracing_ops._while_loop):
+            return False
+        stack.extend(node.all_input_nodes)
+    return True
+
+
+def _combined_away(node: torch.fx.Node, block_id: int) -> bool:
+    """Whether ``node`` reduces a block away (a tile block or a reduction
+    dim) and leaves a value over neither that block nor ``block_id``: with
+    the walk's check of its sizes, a value over the enclosing tiles alone.
+
+    Such a value carries no block's data: a collective's stages fold the same
+    slots in the same order in every thread of the reduced block's axis, so
+    every thread holds the whole result.  The reduction answered for its own
+    operand where it was emitted (after its loop, by this check; inside it,
+    as the loop's combine).  A reduction reduces one dim, so any other block
+    its operand reads stays in its result: a result still over ``block_id``
+    may hold a diagonal that a reduction over a running sibling folded.  The
+    operand is every value input: a composite lowering's extra reduction
+    (``torch.mean``'s sum) takes its inputs as a list.
+    """
+    from ..compile_environment import CompileEnvironment
+    from ..inductor_lowering import ReductionLowering
+
+    if not isinstance(node.meta.get("lowering"), ReductionLowering):
+        return False
+    env = CompileEnvironment.current()
+
+    def blocks(n: torch.fx.Node) -> set[int]:
+        value = n.meta.get("val")
+        if not isinstance(value, torch.Tensor):
+            return set()
+        return {b for b in map(env.get_block_id, value.size()) if b is not None}
+
+    kept = blocks(node)
+    read = set().union(*map(blocks, node.all_input_nodes))
+    return block_id not in kept and bool(read - kept)
 
 
 def group_path(axis: int, dims: tuple[int, int, int]) -> str:
@@ -338,7 +545,7 @@ def group_scratch_slots(path: str, dims: tuple[int, int, int], axis: int) -> int
     return threads
 
 
-def _group_site(group: ReductionGroup) -> str:
+def _group_site(group: ReductionGroup, uniform: bool = False) -> str:
     """Register a group reduction site for ``metal_jit`` and return its name."""
     from ..device_function import DeviceFunction
 
@@ -346,7 +553,7 @@ def _group_site(group: ReductionGroup) -> str:
     site = device_fn.new_var("_red_site")
     device_fn.codegen.module_statements.append(
         statement_from_string(
-            f"{RED_SITE_GLOBAL_PREFIX}{site} = ({site!r}, {group.axis})"
+            f"{RED_SITE_GLOBAL_PREFIX}{site} = ({site!r}, {group.axis}, {uniform})"
         )
     )
     return site
@@ -380,19 +587,71 @@ def _cast(expr: str, dtype: torch.dtype | None) -> tuple[str, str]:
     return cast_source(metal_type, expr), metal_type
 
 
+def _block_thread_axis(device_fn: DeviceFunction, block_id: int) -> int | None:
+    """The thread axis a block takes: a reduction strategy's own, or the
+    one its tile occupies (:func:`_tile_thread_axis`)."""
+    from ..reduction_strategy import ReductionStrategy
+
+    for strategy in device_fn.tile_strategy.strategies:
+        if isinstance(strategy, ReductionStrategy) and strategy.block_index == block_id:
+            return strategy._get_thread_axis()
+    return _tile_thread_axis(device_fn, block_id)
+
+
+def uniform_below(device_fn: DeviceFunction, operand: torch.Tensor, axis: int) -> bool:
+    """Whether a reduction on thread axis ``axis`` reduces an ``operand`` that
+    is the same on every thread along the axes below it.
+
+    A value's elements lie on the thread axes of its dims' blocks, and every
+    thread of a reduced axis holds the whole result of a collective, so a
+    value with no dim on a lower axis is the same along that axis: the result
+    of a reduction over the lower axes, as in ``x.sum(-1).sum(-1)`` over a
+    tile spread on two axes.  A dim whose size names no block may lie
+    anywhere, and a block whose axis is unknown anywhere below, so either
+    answers ``False``; a block on one thread lies on none.
+    """
+    from ..compile_environment import CompileEnvironment
+
+    if axis == 0:
+        return False
+    env = CompileEnvironment.current()
+    tile_strategy = device_fn.tile_strategy
+    for size in operand.size():
+        if isinstance(size, int) and size == 1:
+            continue
+        block_id = env.get_block_id(size)
+        if block_id is None:
+            return False
+        if (tile_strategy.thread_extent_for_block_id(block_id) or 1) <= 1:
+            continue
+        block_axis = _block_thread_axis(device_fn, block_id)
+        if block_axis is None or block_axis < axis:
+            return False
+    return True
+
+
 def reduction_expr(
     input_name: str,
     reduction_type: str,
     *,
     block_size_var: str | None,
     dtype: torch.dtype | None,
+    operand: torch.Tensor | None = None,
 ) -> str:
+    """A collective reducing ``input_name`` over the thread group of the
+    strategy owning ``block_size_var``.  ``operand``, the reduced value's
+    fake tensor, marks the site of a value the same along the axes below the
+    group's (:func:`uniform_below`), which ``metal_jit`` may then call
+    ``group_uniform_*``: after the passes that match ``group_*`` by name
+    (``deferred_reduction``, ``online_softmax``), whose rewrites keep a
+    value's uniformity."""
     from ..device_function import DeviceFunction
 
     if reduction_type not in SUPPORTED_REDUCTIONS:
         raise exc.BackendUnsupported("metal", f"reduction {reduction_type!r}")
 
-    group = resolve_group(DeviceFunction.current(), block_size_var)
+    device_fn = DeviceFunction.current()
+    group = resolve_group(device_fn, block_size_var)
     value, metal_type = _cast(input_name, dtype)
 
     if group is None:
@@ -405,7 +664,8 @@ def reduction_expr(
     if span & (span - 1) or span > MAX_THREADS_PER_THREADGROUP:
         raise _unsupported_span(reduction_type, span)
 
-    site = _group_site(group)
+    uniform = operand is not None and uniform_below(device_fn, operand, group.axis)
+    site = _group_site(group, uniform)
     partials = alloc_threadgroup_buffer(metal_type, site)
     return (
         f"{NS}.group_{reduction_type}({site}, {partials}, {value}, "
@@ -422,7 +682,12 @@ def combine_expr(reduction_type: str, lhs: str, rhs: str) -> str:
         return f"({lhs} + {rhs})"
     if reduction_type == "prod":
         return f"({lhs} * {rhs})"
-    # c10::metal::max/min propagate NaN, matching torch semantics; ::metal:: does not.
+    if reduction_type == "any":
+        # Bool reductions use normalized 0/1 integer partials (Metal has no
+        # bool shuffle overload). OR preserves that representation.
+        return f"({lhs} | {rhs})"
+    # c10::metal::max/min propagate NaN, matching torch semantics; ::metal:: does
+    # not, nor do the copies a fast_math kernel carries (c10_helpers.FAST_HELPERS).
     return f"c10.metal.{reduction_type}({lhs}, {rhs})"
 
 

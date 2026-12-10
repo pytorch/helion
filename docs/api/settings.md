@@ -44,24 +44,39 @@ time). One can modify Kernel.settings to change settings
 for an already defined kernel.
 ```
 
+## Backend Selection
+
+```{eval-rst}
+.. autoattribute:: Settings.backend
+```
+
+Use `HELION_BACKEND=cute` or `@helion.kernel(backend="cute")` to select CuTe.
+We recommend it on NVIDIA B200/B300 for better performance, with CUDA 13+
+PyTorch and the CuTe dependencies installed. Triton remains the default.
+The decorator argument overrides the environment variable, which is read
+when the kernel is defined. Backend selection is not autotuned.
+
+See {doc}`../backends` for all supported backends, their status and requirements.
+
 ## Configuration Examples
 
 ### Using Environment Variables
 
 ```bash
-env HELION_PRINT_OUTPUT_CODE=1  HELION_AUTOTUNE_EFFORT=none my_kernel.py
+HELION_PRINT_OUTPUT_CODE=1 HELION_AUTOTUNE_EFFORT=none python my_kernel.py
 ```
 
 ### Using Decorator Arguments
 
 ```python
 import logging
+import torch
 import helion
 import helion.language as hl
 
 @helion.kernel(
     autotune_effort="none",           # Skip autotuning
-    print_output_code=True,            # Debug: show generated Triton code
+    print_output_code=True,            # Debug: show generated code
     print_repro=True,                  # Debug: show Helion kernel code, config, and caller code as a standalone repro script
 )
 def my_kernel(x: torch.Tensor) -> torch.Tensor:
@@ -81,9 +96,12 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.index_dtype
 
-   The data type used for index variables in generated code. By default Helion auto-selects
-   between ``torch.int32`` and ``torch.int64`` based on whether any input tensor exceeds
-   ``torch.iinfo(torch.int32).max`` elements. Override via ``HELION_INDEX_DTYPE=<dtype>``
+   The data type used for index variables in generated code. By default Helion uses
+   ``torch.int64`` when an input tensor's element count or any individual dimension
+   exceeds ``torch.iinfo(torch.int32).max``. An empty tensor's dimensions still count:
+   its size can supply an independent grid axis. An explicitly narrow index type
+   still rejects excess elements, but an empty input keeps the selected storage
+   index type and can supply a wider grid coordinate. Override via ``HELION_INDEX_DTYPE=<dtype>``
    (or set it to ``auto`` to keep the automatic behavior).
 
 .. autoattribute:: Settings.dot_precision
@@ -151,6 +169,17 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    config-independent fp32 accumulation (every route accumulates the fp32
    twin and casts once) at the cost of the extra cast kernel.
 
+.. autoattribute:: Settings.cute_ptxas_opt_level
+
+   CuTe only. The optimization level ptxas assembles the kernel at, ``0`` to
+   ``3`` (its ``-O`` option, passed as ``--ptxas-options='-O2'`` in the
+   launcher's compile options); ``None`` (the default) keeps ptxas's own
+   ``-O3``. ``HELION_CUTE_PTXAS_OPT_LEVEL`` applies one to every kernel.
+   helion.inductor sets ``2`` on the kernels that store the parts of a complex
+   output: ptxas ``-O3`` of CUDA 13.0 miscompiles some configs of such kernels,
+   which fault or write wrong values in some processes and not in others
+   (``KNOWN_GAPS.md``, ``cute-ptxas-o3-tile-loop-miscompile``).
+
 .. autoattribute:: Settings.cute_exact_division
 
    CuTe only. By default (``False``) CuTe divides 32-bit and 16-bit floats as
@@ -196,6 +225,81 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    math (flush-to-zero exp, fast online softmax, etc.). May reduce numerical precision and change
    NaN/Inf behavior. Default is ``False``.
    Controlled by ``HELION_FAST_MATH=1``.
+
+.. autoattribute:: Settings.fp_contraction
+
+   Whether the backend compilers may contract a floating-point multiply and the add or subtract
+   that reads it into one fused multiply-add (FMA), which rounds once where the source rounds
+   twice. A new, additive setting: its default, ``True``, keeps the behavior from before it
+   existed. ``HELION_FP_CONTRACTION=0`` sets ``False`` for every kernel.
+
+   With ``False``, every product and every sum the kernel writes separately is rounded on its
+   own, as PyTorch eager rounds each op of a chain such as ``x * y + z``, and which products
+   round on their own no longer depends on the config (which products a compiler contracts can
+   depend on the block size and the number of warps; a reduction's order still does):
+
+   - Triton (and Gluon): the kernel compiles with Triton's ``enable_fp_fusion=False``, so LLVM
+     contracts nothing and ptxas runs with ``--fmad=false`` (PTX ``mul.rn.f32`` and
+     ``add.rn.f32`` where the default has ``fma.rn.f32``). Triton's process-wide
+     ``TRITON_FORCE_DISABLE_FP_FUSION=1`` disables contraction for every kernel and wins over
+     ``True``. Helion names the option only for ``False``, so with ``True`` Triton's default
+     decides: ``TRITON_DEFAULT_FP_FUSION``, on in Triton 3.9, which warns that it turns off in
+     3.10.
+   - CuTe: libNVVM compiles with ``-fma=0`` and ptxas with ``--fmad=false``, and the backend's
+     rewrites that write a separate multiply and add as one explicit FMA skip the kernel: the
+     contraction of ``t = a * b; w = t + c`` into ``cute.math.fma``, the paired square sums of
+     an RMS norm's row (``cute_packed_row_publication`` is not offered) and, under
+     ``fast_math``, the packings into ``fma_packed_f32x2`` and BF16x2 FMAs and the rank-1
+     recurrence templates, whose kernels then take the generic lowering. The attention
+     templates (flash, paged and conditional attention, a flash kernel's fused row epilogue
+     included) compute in forms of their own, such as their scores' scale and biases folded into
+     ``exp2``'s argument, and keep the FMAs they write.
+   - Metal: the shader starts with ``#pragma clang fp contract(off)``, ahead of its include,
+     and the backend's own fusion of a separately written multiply and add into
+     ``metal::fma`` skips the kernel.
+
+   An FMA the program asks for stays fused: ``torch.addcmul`` (Inductor's ``ops.fma`` on CUDA
+   and XPU; on Metal, which lowers it as a multiply and an add, its product rounds), and the
+   internal steps of math functions such as ``exp``, ``erf`` and the IEEE division of
+   ``cute_exact_division``. TileIR, Pallas and FlyDSL raise ``BackendUnsupported`` for
+   ``False``. helion.inductor sets it on the kernels it generates while Inductor's
+   ``emulate_precision_casts`` is on, as stock Inductor compiles its Triton kernels then.
+
+.. autoattribute:: Settings.split_k_reduction
+
+   The split-K reductions the compiler may introduce into a dot's K loop, where several
+   CTAs each compute part of K and their partial products meet through memory. A new,
+   additive setting: its default, ``"accumulator"``, keeps the behavior from before it
+   existed.
+
+   - ``"accumulator"`` (default): split-K is searched; the partials are summed in the
+     accumulator dtype (fp32 for floating-point dots).
+   - ``"output"``: as ``"accumulator"``, and a dot with a 16-bit (``bfloat16`` or ``float16``)
+     output may also keep or exchange its partials rounded to that dtype, where a split-K form
+     offers it; the sum itself stays fp32. On the CuTe backend this offers
+     ``tcgen05_split_k_exchange="output"`` on the 4-CTA cluster split (``tcgen05_split_k=2``
+     with ``tcgen05_cluster_m=2, tcgen05_cluster_n=2``): each CTA pair sends its partner the
+     half of the tile it does not store as packed 16-bit values, and the receiver adds them to
+     its own fp32 partials; and ``cute_split_k_partials="output"`` on the split-K workspace
+     schedule over a plain GEMM store: the producer writes each partition's partials rounded
+     to the output dtype, and the reducer widens them to fp32 for the same sum.
+   - ``"none"``: no split-K. The search, the compiler seeds and the defaults offer none, and a
+     config that asks for one is refused (or, while autotuning, repaired to the unsplit loop):
+     on the CuTe backend ``tcgen05_split_k`` and the split-K workspace schedule
+     (``cute_split_k_workspace`` over a plain GEMM store).
+
+   ``torch.compile(backend="helion")`` sets it on every generated kernel with a
+   dot of 16-bit operands from ``torch.backends.cuda.matmul``'s reduced-precision flags for
+   that dtype (``allow_bf16_reduced_precision_reduction`` and
+   ``allow_bf16_reduced_precision_reduction_split_k``, or the ``fp16`` pair), as cuBLASLt
+   reads them for the operand type: both ``True`` gives ``"output"``, a ``False``
+   reduced-precision flag gives ``"accumulator"``, and a ``False`` split-K flag gives
+   ``"none"``. Warps of one CTA sharing a K loop (their partials summed in fp32 inside the
+   CTA, as cuBLASLt's no-split-K scheme still slices K inside a threadblock), and a kernel
+   that splits K itself (``hl.atomic_add`` of partial products), keep their reductions.
+   Controlled by ``HELION_SPLIT_K_REDUCTION=accumulator|output|none``, except in the kernels
+   ``torch.compile`` generates with a 16-bit dot, where the value from torch's flags takes
+   precedence.
 
 .. autoattribute:: Settings.cute_flash_env_overrides
 
@@ -251,7 +355,11 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
    This flag also appends ``<autotune_log>.trace.jsonl`` with timestamped search
    stages, config evaluations, rebenchmarks, selection, and exact LLM prompts
-   and responses. Recording is disabled by default; set
+   and responses. The ``selected`` event names the returned config; where a
+   search returns a simpler config of the kernel it measured (CuTe: without
+   load-eviction policies the code does not depend on), no trial row carries
+   that config's id and the event's ``measured_config_id`` names the config
+   the kernel was timed under. Recording is disabled by default; set
    ``HELION_AUTOTUNE_LOG=/tmp/run`` and ``HELION_AUTOTUNE_LOG_DETAILS=1`` before
    importing the kernel. Each trace uses a per-search ``run_id``, distinct from
    the identity used by the CSV and metadata.
@@ -353,7 +461,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.autotune_handoff
 
-   Enable automatic native-source optimization after configuration search with ``HELION_AUTOTUNE_HANDOFF=1``. Off by default. Uses the existing search budget or search completion, then runs one continuous Codex session and saves standalone kernels beside the autotune logs. Each candidate submission records a round.
+   Experimental: Helion warns when it runs, and its API may change. Enable automatic native-source optimization after configuration search, on the kernel together with ``autotune_handoff_agent``: ``@helion.kernel(..., autotune_handoff=True, autotune_handoff_agent=agent)``. Off by default. Uses the existing search budget or search completion, then saves standalone kernels beside the autotune logs and asks ``autotune_handoff_agent`` for replacement sources until the hand-off budget runs out. Each proposal records a round.
 
    Standalone handoff input files reject Python callbacks in the supported
    argument tree, including declared record fields, on both save and load.
@@ -365,15 +473,21 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.autotune_handoff_budget_seconds
 
-   Time budget for native-source rounds, excluding search and export. Defaults to 1500 seconds. Controlled by ``HELION_AUTOTUNE_HANDOFF_BUDGET_SECONDS``.
+   Time budget for native-source rounds, excluding search and export. Defaults to 1500 seconds.
+
+.. autoattribute:: Settings.autotune_handoff_agent
+
+   The source agent ``autotune_handoff`` requires: a callable that takes a ``helion.autotuner.HandoffRequest`` and returns replacement sources, keyed by the request's source paths, or ``None`` to end the session. The request carries the task prompt (the bundle's ``prompt.md`` with the session deadline), the retained sources, feedback on the previous proposal (``None`` at first), and the ``time.monotonic()`` deadline. Helion validates and measures each proposal against the incumbent and keeps it only if it is faster beyond the measurement noise. Calls are synchronous and Helion does not interrupt them, so the agent must return by the deadline. An exception ends the session, as do 20 invalid proposals in a row. Each autotuned specialization runs its own session with the same agent; a session's first request has ``feedback`` ``None``. Helion runs no agent of its own: how the agent produces sources (a model API, a coding-agent CLI) and any confinement of that agent are the caller's. Pass as ``@helion.kernel(..., autotune_handoff_agent=agent)``.
 
 .. autoattribute:: Settings.autotune_ignore_errors
 
-   Continue autotuning even when candidate configurations raise recoverable runtime errors (for example, GPU out-of-memory). Default is ``False``. Controlled by ``HELION_AUTOTUNE_IGNORE_ERRORS``.
+   Continue autotuning even when candidate configurations raise recoverable runtime errors (for example, GPU out-of-memory). If an in-process candidate encounters an unrecoverable device error, such as a CUDA assertion or illegal memory access, the search raises ``helion.exc.TritonUnrecoverableRuntimeError`` even when this option is enabled. This applies to Triton and CuTe: the device context cannot safely run another candidate. Default is ``False``. Controlled by ``HELION_AUTOTUNE_IGNORE_ERRORS``.
 
 .. autoattribute:: Settings.autotune_accuracy_check
 
    Validate each candidate configuration against a baseline output before accepting it. A NaN that matches a NaN at the same position counts as accurate; a NaN on one side only does not. Default is ``True``. Controlled by ``HELION_AUTOTUNE_ACCURACY_CHECK``.
+
+   Before the runs the check judges, the free blocks of PyTorch's caching CUDA allocator are filled with a poison byte, so that a config that reads an output before writing it does not pass on values an earlier run left in the memory it recycles. This covers the baseline runs (the execution default's, where it differs, and the autotuning reference config's) and each candidate where the allocator is PyTorch's own in its default configuration; under a configured allocator (``PYTORCH_ALLOC_CONF`` settings, a memory pool of the caller, expandable segments) the poison is partial, and a baseline computed by ``autotune_baseline_fn`` is not preceded by it. Under an allocator backend that is not PyTorch's own (``backend:cudaMallocAsync``, a pluggable allocator) freed-memory poisoning before the accuracy-checked runs of that process is skipped, because its allocator lists no blocks: those runs are judged without it, and the first search of the process logs a warning that names the backend. A backend chosen in ``PYTORCH_ALLOC_CONF`` is the benchmark worker's too; an allocator installed with ``torch.cuda.memory.change_current_allocator`` is not, and the candidates the worker checks are then poisoned as under PyTorch's own allocator.
 
 .. autoattribute:: Settings.autotune_baseline_atol
 
@@ -399,14 +513,25 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
    Controls how aggressively Helion re-runs promising configs to avoid outliers. Default is ``1.5`` (re-benchmark anything within 1.5x of the best).
 
+.. autoattribute:: Settings.autotune_l2_flush_sweep
+
+   Follow every L2 flush of the autotuner's timers, in the search and in the final selection, with a sweep that reads a buffer of twice the L2 with evict-last loads and so displaces the lines earlier calls loaded or stored with an evict-last hint. Those lines survive the flush, which writes ordinary lines, so without the sweep a hinted candidate reads part of its operands warm from its second timed call on, and the search favors hints that a kernel running between other kernels does not profit from. Each timed call then runs behind [flush, sweep] (and a benchmark prelude's work after them), and the reading leaves the sweep out as it leaves the flush out: the CUDA activity trace reads the call's own kernels, and CUDA events time single calls with the flush and the sweep before the start event. A short kernel timed as CUDA graph replays (``HELION_BENCHMARK_CUDAGRAPH=1``) is then timed as single flushed replays instead of batches minus a graph of the flushes alone, which read hinted calls low with the sweep inside. A regime that never flushes (``HELION_AUTOTUNE_L2_FLUSH=0``) does not sweep either. The winners of searches with the sweep get autotune cache keys of their own. Default is ``False``. Controlled by ``HELION_AUTOTUNE_L2_FLUSH_SWEEP``.
+
+.. autoattribute:: Settings.autotune_prelude_regime
+
+   How a search timed behind a benchmark prelude (the kernel calls before it in a sequence, ``benchmark_prelude.timed_behind``, the regime of helion.inductor's ``tune_in_sequence``) times its candidates. ``"flush"`` (the default): every timed call follows an L2 flush and the prelude's work, and the reading leaves the work out. ``"cycle"``: every window of the search and of its final selection captures CUDA graphs of back-to-back cycles over rotating copies of the prelude's tensors (aiming at a round that reads three times the L2, within 2 to 16 copies and fewer where one rotation would outlast 20 ms), one of the work alone and one of the work and the candidate, without a flush; the reading is the median difference of their times per cycle, the time the candidate adds to a cycle, which includes what it does to the next cycle's work: the L2 lines it leaves, and the early launch of that work when the candidate releases its dependents (PDL). The winners of searches in the ``cycle`` regime get autotune cache keys of their own. helion.inductor's ``tune_in_sequence`` searches every kernel it times behind another kernel in the ``cycle`` regime unless ``HELION_AUTOTUNE_PRELUDE_REGIME`` is set or ``HELION_BENCHMARK_CUDAGRAPH`` is off. Controlled by ``HELION_AUTOTUNE_PRELUDE_REGIME``.
+
 .. autoattribute:: Settings.autotune_progress_bar
 
    Toggle the interactive progress bar during autotuning. Default is ``True``. Controlled by ``HELION_AUTOTUNE_PROGRESS_BAR``.
 
 .. autoattribute:: Settings.autotune_config_overrides
 
-   Dict of config key/value pairs to force during autotuning. Useful for disabling problematic candidates or pinning experimental options.
+   Dict of config key/value pairs to force during autotuning. Useful for disabling problematic candidates or pinning experimental options. A search builds every candidate it generates with them, including the configs an LLM proposes in an LLM-guided or LLM-seeded search.
    Provide JSON via ``HELION_AUTOTUNE_CONFIG_OVERRIDES='{"num_warps": 4}'`` for global overrides.
+   An entry of None in ``reduction_loops`` keeps that reduction persistent, and ``{"reduction_loop": None}`` sets every entry to None: the configs the autotuner generates and the default config that effort ``"none"`` runs hold None for the reduction, and the thread budget does not roll its None into chunks, in any config. Of the overrides, only these entries of None reach that default config; the others, chunks of ``reduction_loops`` among them, apply to the configs autotuning generates. The entries name the reduction loops by their positions in a config: a reduction the list leaves off takes its defaults, as in a config, and an entry of None for a reduction Helion cannot roll is met, as that reduction is persistent already. A config given explicitly (``config=``, ``configs=``) or saved keeps the chunks it gives. Where the backend cannot hold such a None, the reduction rolls into chunks, and a warning says so: the default config is the one without the override, and the generated configs take the chunk of the autotuning reference config. A row wider than the reduction threads of a backend whose persistent reductions cover no more than those (FlyDSL, 64 of them), or, where a persistent reduction is one tile over the row's padded extent, wider than a tile (2**20 elements on Triton), rolls in every config, given and generated ones too: a given config's None takes that chunk where a persistent reduction is one tile, and rolls as normalization rolls it without the override elsewhere. Where a persistent reduction is one tile, a row of an extent known only at run time (``static_shapes=False``) has no tile size to check: one wider than a tile when the kernel binds rolls as above, and where the autotuning reference config loops over a narrower one, the default config is the one without the override, and the generated and given configs hold the None unchecked, as a given None does without the override. Otherwise each config holds the None where the backend takes it: one the backend refuses to normalize or to render with it, but takes rolled, rolls, be it the default config, a given or a generated one, or one passed to ``to_code`` or ``compile_config`` (a Triton tile of the padded row and the config's other blocks past 2**20 elements; CuTe lays out one row past its threads per loop; Metal folds the lanes of one reduction dim of static extent, at most 64 a thread), with one warning per binding. A config refused both ways raises what it raised without the override, and a config that rolls at its render still reads None. An error of the backend's own compiler past the render (Triton's, the CuTe DSL's) is not caught: it fails that config as it would.
+   Configs handed to a search as they are (``configs=[...]``) are timed as given. A backend fits the fields it derives from an overridden one; the other fields of a config are not changed, and a config that is not valid with an override is left out like any other invalid candidate. Where that is the default config (an override that needs another option set, which the default leaves off), the search starts from the seed configs, the cached configs and its samples: the pattern and differential-evolution searches log that they leave the default out, and a random search leaves it out without a line.
+   The accuracy baseline's fallback configs (the compiler's seed configs and then sampled configs, tried when the autotuning reference config and its smaller block sizes are refused) are candidates like the search's own: they are built with these values and pass ``autotune_config_filter`` before they are compiled. The autotuning reference config and the execution default are the kernel's own configs and are compiled as they are.
 
 .. autoattribute:: Settings.autotune_effort
 
@@ -447,7 +572,7 @@ See :class:`helion.autotuner.LocalAutotuneCache` for details on cache keys and b
 ```{eval-rst}
 .. autoattribute:: Settings.print_output_code
 
-   Print generated Triton code to stderr. Default is ``False``. Controlled by ``HELION_PRINT_OUTPUT_CODE=1``.
+   Print generated code to stderr. Default is ``False``. Controlled by ``HELION_PRINT_OUTPUT_CODE=1``.
 
 .. autoattribute:: Settings.print_repro
 
@@ -455,7 +580,7 @@ See :class:`helion.autotuner.LocalAutotuneCache` for details on cache keys and b
 
 .. autoattribute:: Settings.output_origin_lines
 
-   Annotate generated Triton code with ``# src[<file>:<line>]`` comments indicating the originating Helion statements.
+   Annotate generated code with ``# src[<file>:<line>]`` comments indicating the originating Helion statements.
    Default is ``True``. Controlled by ``HELION_OUTPUT_ORIGIN_LINES`` (set to ``0`` to disable).
 
 .. autoattribute:: Settings.ignore_warnings
@@ -542,11 +667,14 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 
 | Environment Variable | Maps To | Description |
 |----------------------|---------|-------------|
+| ``HELION_BACKEND`` | ``backend`` | Code generation backend (default ``triton``). Set before defining kernels; an explicit ``backend=`` wins. CuTe is recommended on B200/B300 and requires CUDA 13+ PyTorch and the CuTe dependencies. See {doc}`../backends` for supported values, status and requirements. |
 | ``TRITON_F32_DEFAULT`` | ``dot_precision`` | Sets default floating-point precision for Triton dot products (``"tf32"``, ``"tf32x3"``, ``"ieee"``). This variable does not apply to the Pallas backend. |
 | ``JAX_DEFAULT_MATMUL_PRECISION`` | ``dot_precision`` | Accepts JAX matmul precision values for Pallas dot products (``"default"``, ``"high"``, ``"highest"``, etc., mapped to Helion ``DotPrecision``). On TPU these values emit Pallas default precision. This variable does not apply to the Triton backend. |
 | ``HELION_INDEX_DTYPE`` | ``index_dtype`` | Choose the index dtype (accepts any ``torch.<dtype>`` name, e.g. ``int64``), or set to ``auto``/unset to allow Helion to pick ``int32`` vs ``int64`` based on input sizes. |
 | ``HELION_STATIC_SHAPES`` | ``static_shapes`` | Set to ``0``/``false`` to disable global static shape specialization. |
 | ``HELION_FAST_MATH`` | ``fast_math`` | Set to ``1`` to enable fast math approximations (Helion-level and Inductor-level). May reduce numerical precision and change NaN/Inf behavior. |
+| ``HELION_FP_CONTRACTION`` | ``fp_contraction`` | Set to ``0`` to round every float product and sum on its own: no FMA contraction (Triton ``enable_fp_fusion=False``, CuTe libNVVM ``-fma=0``, Metal ``#pragma clang fp contract(off)``). Default ``1``. |
+| ``HELION_SPLIT_K_REDUCTION`` | ``split_k_reduction`` | ``accumulator`` (default) allows split-K with partials summed in the accumulator dtype, ``output`` also lets a 16-bit output's partials be kept or exchanged in its dtype, ``none`` disables split-K. |
 | ``HELION_PERSISTENT_RESERVED_SMS`` | ``persistent_reserved_sms`` | Reserve this many streaming multiprocessors when launching persistent kernels (``0`` uses all available SMs). |
 | ``HELION_FORCE_AUTOTUNE`` | ``force_autotune`` | Force the autotuner to run even when explicit configs are provided. The result is saved to the cache. |
 | ``HELION_AUTOTUNE_FORCE_PERSISTENT`` | ``autotune_force_persistent`` | Restrict ``pid_type`` to persistent kernel strategies during config search. |
@@ -564,16 +692,12 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_CUTE_RNG_STREAM`` | ``cute_rng_stream`` | CuTe RNG policy: ``auto``, ``word0`` or ``philox4``. |
 | ``HELION_CUTE_GRAPH_CSE`` | ``cute_graph_cse`` | Set to ``0`` to keep duplicate reductions (and the pure chains between them) of the traced device IR as traced on CuTe, for bisecting structural-matcher regressions. Default ``1``; results are bitwise identical either way. |
 | ``HELION_CUTE_EXACT_DIVISION`` | ``cute_exact_division`` | Set to ``1`` for IEEE round-to-nearest fp32 division on CuTe (eager's quotient bit for bit; a division by a loop-invariant scalar goes through the hoisted Markstein sequence). Default ``0``: ``div.full.f32``, within 2 ulp, bit for bit the Triton backend's division. |
+| ``HELION_CUTE_PTXAS_OPT_LEVEL`` | ``cute_ptxas_opt_level`` | CuTe only. Set to ``0``-``3`` to assemble every CuTe kernel at that ptxas ``-O`` level. Default unset: ptxas's own ``-O3``. helion.inductor sets ``2`` on kernels that store the parts of a complex output. |
 | ``HELION_CUTE_PROMOTE_HALF_ATOMIC_OUTPUTS`` | ``cute_promote_half_atomic_outputs`` | Set to ``1`` to accumulate a fresh float16 ``hl.atomic_add`` output in float32 and cast once on return (more accurate, one extra kernel per call, differs from the Triton backend). Default ``0``: add into the float16 storage with native packed half reductions. |
 | ``HELION_AUTOTUNE_RANDOM_SEED`` | ``autotune_random_seed`` | Seed used for randomized autotuning searches. |
 | ``HELION_AUTOTUNE_MAX_GENERATIONS`` | ``autotune_max_generations`` | Upper bound on generations for Pattern Search and Differential Evolution. |
 | ``HELION_AUTOTUNE_BENCHMARK_INPUT_BANKS`` | ``autotune_benchmark_input_banks`` | Independent argument banks per benchmark graph cycle (default ``1``). Multiple banks require the built-in isolated CUDA provider and matching replay/off search and final timing regimes; reported latency is per kernel call. |
 | ``HELION_AUTOTUNE_BUDGET_SECONDS`` | ``autotune_budget_seconds`` | Wall-clock budget for an autotune run. |
-| ``HELION_AUTOTUNE_HANDOFF`` | ``autotune_handoff`` | Automatically hand configuration search to a native-source agent (default off). |
-| ``HELION_AUTOTUNE_HANDOFF_BUDGET_SECONDS`` | ``autotune_handoff_budget_seconds`` | Native-source session budget in seconds (default 1500). |
-| ``HELION_HANDOFF_AGENT`` | (source agent) | Agent CLI: ``codex`` (default) or ``claude``. |
-| ``HELION_HANDOFF_MODEL`` | (source agent) | Model override; defaults to ``gpt-6-astra`` for Codex, ``opus`` for Claude. |
-| ``HELION_HANDOFF_EFFORT`` | (source agent) | Reasoning effort supported by the selected CLI; defaults to ``ultra`` for Codex, ``max`` for Claude. |
 | ``HELION_AUTOTUNE_ACCURACY_CHECK`` | ``autotune_accuracy_check`` | Toggle baseline validation for candidate configs. |
 | ``HELION_AUTOTUNE_EFFORT`` | ``autotune_effort`` | Select autotuning preset (``"none"``, ``"quick"``, ``"full"``). |
 | ``HELION_AUTOTUNE_SEARCH_ACF`` | ``autotune_search_acf`` | Comma-separated list of PTXAS config file paths to search during autotuning. |
@@ -581,8 +705,11 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_BEST_AVAILABLE_MAX_CONFIGS`` | ``autotune_best_available_max_configs`` | Maximum cached configs to seed when using ``from_best_available`` strategy. |
 | ``HELION_BEST_AVAILABLE_MAX_CACHE_SCAN`` | ``autotune_best_available_max_cache_scan`` | Maximum cache files to scan when using ``from_best_available`` strategy. |
 | ``HELION_REBENCHMARK_THRESHOLD`` | ``autotune_rebenchmark_threshold`` | Re-run configs whose performance is within a multiplier of the current best. |
-| ``HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS`` | (effort profile ``final_selection``) | Rounds of the full-effort final selection, which picks the returned config with harness-grade windows after the search (and after the finishing phase and any backend refinement): a 5 s thermal warmup, one 500+500 ms screen of the retained shortlist when it is longer than the finalists, then the best 8 survivors plus the best seed and the search's incumbent run 4 rounds of 500+500 ms steady windows in alternating order; the median across rounds decides and a finalist that misses a round cannot win. Where the kernel's surface names family knobs (knobs whose value picks a distinct kernel body, such as the CuTe flash pipeline family), the best shortlisted config of up to 2 families the ranking would drop, each within 1.25x of the best reading, joins the shortlist and the survivors (``F`` rows of the final-selection table): the search's short windows run at boost clocks while the steady windows run at the sustained, power-capped clock, which depends on the body's energy per call, so a body the search ranks 1-6% behind can win the windows. This adds about 60-150 s to every full-effort autotune on every backend (the search's own 50-200 ms windows mis-rank finalists by 3-6% on power-limited GPUs, and a window needs about 500 ms of warmup after the idle gap between windows before the B200 power limiter settles). ``0`` restores the single-pass final verification and its ``HELION_AUTOTUNE_FINAL_REBENCHMARK_*`` knobs, which the selection otherwise ignores (warned once). Under ``HELION_AUTOTUNE_BUDGET_SECONDS`` the search phase keeps the phase's estimated time back plus the wall time of one search generation (the generation in flight finishes its benchmark pass after the budget check); together they take at most a quarter of the budget, so a long generation shortens the selection rather than the search, except that the selection's smallest plan (up to four finalists: two survivors plus the seed and the incumbent, two rounds, no screen or thermal warmup, about 11-17 s) stays reserved past that generation whenever a quarter of the budget covers it (budgets under about 70 s do not, and skip the selection). The phase is sized to whatever is left when it starts: the screen goes first, then the second regime's column, then the family quota, then rounds (down to 2), then survivors (down to 2), then the thermal warmup; it is skipped when even that does not fit. |
-| ``HELION_AUTOTUNE_TARGET_REGIME`` | (effort profile ``final_selection``) | The L2 regime the full-effort final selection selects by. The search times candidates in the regime of ``HELION_AUTOTUNE_L2_FLUSH`` (``call``: flush before every timed call, the default; ``replay``: one flush, then a burst of back-to-back calls; ``0``: never flushed) and the final selection in ``HELION_AUTOTUNE_FINAL_L2_FLUSH`` (default: the search's regime, ``replay`` for a resident search; with ``HELION_AUTOTUNE_L2_FLUSH`` unset the CuTe backend selects in ``kernel``: flushed before every call like ``call``, each sample the span of the call's kernels in the CUDA activity trace, which CUDA events time too coarsely to rank its finalists; its windows run in the benchmark worker, a warmup and at most 1000 timed calls traced in one session; it falls back to ``call`` when the finalists are timed in-process or by a wall-clock worker, under a process group, without CUDA activity tracing, or when the worker's trace probe fails, e.g. another tool holds the activity API). Each of the three variables also accepts ``kernel``; ``HELION_AUTOTUNE_L2_FLUSH=kernel`` keeps the search per-call flushed (``call``) and moves only the final selection to the trace timer. A warm regime dilutes a kernel's cold start to a fraction of a reading, so finalists that differ only in how the first call treats its operands (an L2 eviction hint on a state load, a prefetch, a pipeline depth) tie there while they differ by 20-40% per call flushed. Unset or ``auto``: the finalists tied within the policy's ``tie_tolerance`` (1%) of the best median in a ``replay`` or ``0`` selection are timed again for ``tiebreak_rounds`` (2) rounds of the same windows per call flushed (in ``kernel`` for the CuTe backend, else ``call``) and the cold medians break the tie (the warm pick stands unless a tied rival is faster cold by more than the tolerance); a ``call`` selection takes no second column. ``call`` / ``replay`` / ``0`` / ``kernel``: every finalist is timed in that regime as well (when it is not the selection's regime already) and that column selects outright, the finalists' recorded time being its median; set it to the regime the kernel is scored in. The final-selection table reports both columns; the second column costs ``tiebreak_rounds`` windows per finalist timed in it, is the second item shed under a budget, and is reserved for only where the regimes call for one. This is not ``HELION_AUTOTUNE_FINAL_L2_FLUSH``, which moves the whole phase (shortlist screen, survivors and rounds) into one regime: under ``TARGET_REGIME=call`` on a ``replay`` selection the shortlist is still screened warm, so a shortlist member that is good only cold can be screened out before the ``call`` column sees it; ``FINAL_L2_FLUSH=call`` is the cheaper choice when only the per-call flushed pick matters, the target regime the one for seeing both columns. |
+| ``HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS`` | (effort profile ``final_selection``) | Rounds of the full-effort final selection, which picks the returned config with harness-grade windows after the search (and after the finishing phase and any backend refinement): a 5 s thermal warmup, one 500+500 ms screen of the retained shortlist when it is longer than the finalists (the search's best configs and the configs it pinned: the pattern searches pin the compiler's seeds, the user's seed configs and the autotuning reference config, a differential-evolution search only when it starts ``from_best_available``; on the CuTe backend, whose heuristics plant 50 to 170 seeds for a tensor-core kernel, a compiler seed the search read beyond 1.25x of its best reading loses its pinned place, except the best four compiler seeds, the seed that stands for the code the kernel runs without autotuning where a compiler seed was promoted to its default config, and the seeds still on a CUDA-event reading, which the search's timer never read: the screen reads them, or the rounds where the shortlist is too short for a screen, which take every shortlisted config still on a CUDA-event reading, a seed or not; where a budget sheds the screen, the rounds read the ones their ranking takes), then the best 8 survivors plus the best seed and the search's incumbent run 4 rounds of 500+500 ms steady windows in alternating order; the median across rounds decides and a finalist that misses a round cannot win. Where the kernel's surface names family knobs (knobs whose value picks a distinct kernel body, such as the CuTe flash pipeline family), the best shortlisted config of up to 2 families the ranking would drop, each within 1.25x of the best reading, joins the shortlist and the survivors (``F`` rows of the final-selection table): the search's short windows run at boost clocks while the steady windows run at the sustained, power-capped clock, which depends on the body's energy per call, so a body the search ranks 1-6% behind can win the windows. This adds about 60-150 s to every full-effort autotune on every backend (the search's own 50-200 ms windows mis-rank finalists by 3-6% on power-limited GPUs, and a window needs about 500 ms of warmup after the idle gap between windows before the B200 power limiter settles). ``0`` restores the single-pass final verification and its ``HELION_AUTOTUNE_FINAL_REBENCHMARK_*`` knobs, which the selection otherwise ignores (warned once). Under ``HELION_AUTOTUNE_BUDGET_SECONDS`` the search phase keeps the phase's estimated time back plus the wall time of one search generation (the generation in flight finishes its benchmark pass after the budget check); together they take at most a quarter of the budget, so a long generation shortens the selection rather than the search, except that the selection's smallest plan (up to four finalists: two survivors plus the seed and the incumbent, two rounds, no screen or thermal warmup, about 11-17 s) stays reserved past that generation whenever a quarter of the budget covers it (budgets under about 70 s do not, and skip the selection). The phase is sized to whatever is left when it starts: the screen goes first, then the second regime's column, then the family quota, then rounds (down to 2), then survivors (down to 2), then the thermal warmup; it is skipped when even that does not fit. |
+| ``HELION_AUTOTUNE_TARGET_REGIME`` | (effort profile ``final_selection``) | The L2 regime the full-effort final selection selects by. The search times candidates in the regime of ``HELION_AUTOTUNE_L2_FLUSH`` (``call``: flush before every timed call, the default; ``replay``: one flush, then a burst of back-to-back calls; ``0``: never flushed) and the final selection in ``HELION_AUTOTUNE_FINAL_L2_FLUSH`` (default: the search's regime, ``replay`` for a resident search; with ``HELION_AUTOTUNE_L2_FLUSH`` unset the CuTe backend selects in ``kernel``: flushed before every call like ``call``, each sample the span of the call's kernels in the CUDA activity trace, which CUDA events time too coarsely to rank its finalists; its windows run in the benchmark worker, a warmup and at most 1000 timed calls traced in one session; it falls back to ``call`` when the finalists are timed in-process or by a wall-clock worker, under a process group, without CUDA activity tracing, or when the worker's trace probe fails, e.g. another tool holds the activity API). Each of the three variables also accepts ``kernel``; ``HELION_AUTOTUNE_L2_FLUSH=kernel`` keeps the search per-call flushed (``call``) and names the trace timer for the final selection; it does not decide which timer reads the search's own candidates (see ``HELION_AUTOTUNE_L2_FLUSH``: a short CuTe search moves to the trace under ``call`` and ``kernel`` alike). A warm regime dilutes a kernel's cold start to a fraction of a reading, so finalists that differ only in how the first call treats its operands (an L2 eviction hint on a state load, a prefetch, a pipeline depth) tie there while they differ by 20-40% per call flushed. Unset or ``auto``: the finalists tied within the policy's ``tie_tolerance`` (1%) of the best median in a ``replay`` or ``0`` selection are timed again for ``tiebreak_rounds`` (2) rounds of the same windows per call flushed (in ``kernel`` for the CuTe backend, else ``call``) and the cold medians break the tie (the warm pick stands unless a tied rival is faster cold by more than the tolerance); a ``call`` selection takes no second column. ``call`` / ``replay`` / ``0`` / ``kernel``: every finalist is timed in that regime as well (when it is not the selection's regime already) and that column selects outright, the finalists' recorded time being its median; set it to the regime the kernel is scored in. In rotating-bank searches (``HELION_AUTOTUNE_BENCHMARK_INPUT_BANKS > 1``) selecting in ``0`` with ``HELION_AUTOTUNE_TARGET_REGIME=0`` (no second L2 regime), finalists tied within ``tie_tolerance`` (1%) at sustained clocks whose settled search readings diverge by more than ``tie_tolerance`` additionally run ``tiebreak_rounds`` alternating rested burst rounds (0.25 s idle, 0+5 ms windows, L2 ``0``) to break the tie while keeping their sustained median as recorded perf. The final-selection table reports both columns; the second column costs ``tiebreak_rounds`` windows per finalist timed in it, is the second item shed under a budget, and is reserved for only where the regimes or rested burst tie-breaking call for one. This is not ``HELION_AUTOTUNE_FINAL_L2_FLUSH``, which moves the whole phase (shortlist screen, survivors and rounds) into one regime: under ``TARGET_REGIME=call`` on a ``replay`` selection the shortlist is still screened warm, so a shortlist member that is good only cold can be screened out before the ``call`` column sees it; ``FINAL_L2_FLUSH=call`` is the cheaper choice when only the per-call flushed pick matters, the target regime the one for seeing both columns. |
+| ``HELION_AUTOTUNE_L2_FLUSH`` | (search timer) | The L2 regime the search times its candidates in: ``call`` (flush before every timed call, the default), ``replay`` (one flush, then a burst of back-to-back calls), ``0`` (never flushed) or ``kernel`` (for the search the same as ``call``; it names the trace timer for the final selection); ``HELION_AUTOTUNE_TARGET_REGIME`` describes the regimes and the final selection's. The timer of a search in the ``call`` regime is one CUDA event pair around each flushed launch, which reads the kernel plus the launch latency (about 4.6 us on a B200) in steps of about 2 us, too coarse to rank the configs of a kernel of a few microseconds. A CuTe pattern, LFBO or differential-evolution search whose initial population's best config reads below 64 us that way therefore moves to the CUDA activity trace, the timer of the CuTe final selection: it reads that population once more on the trace, which replaces the CUDA-event readings (a config the trace reads in neither of two passes leaves the initial population, since its CUDA-event reading cannot be compared with the others; every config the events read within 1024 us is read again, and one they read beyond 1024 us is read again unless they read it beyond the best event reading, taken once for every kernel its call launches, plus the best reading times the re-timing threshold, at least 1: such a config keeps its event reading, and as long as the events add no more than the best event reading to a launch, the other timer reads it beyond that threshold of the best too), and times every later candidate and every re-timing from the trace, in the benchmark worker, after displacing the L2 lines that earlier candidates' evict-last loads left resident on the shared arguments. The single-pass final verification of such a search (quick effort, or ``HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0``) is read from the trace too, at most 1000 timed calls per finalist, in the benchmark worker also under ``HELION_AUTOTUNE_FINAL_REBENCHMARK_ISOLATED=0``. Its pattern-search paths and polish rounds count a step within the repeatability of those readings (three spreads of the population's re-readings, at least 0.5% and 1.5 steps of the trace's 32 ns clock) as a tie instead of the fixed 0.1%: a path stops on a tie, and the polish descent moves across one only to code it has not timed, for at most three rounds without a new lowest reading. The early stop of a differential-evolution search (``min_improvement_delta`` and ``patience``; on by default in ``DESurrogateHybrid``) reads the same repeatability: a best reading that moved less than it over ``patience`` generations is no improvement, also where the delta is 0. (The surrogate hybrid re-times no config during its generations, so for it the repeatability is the 0.5% and the clock's steps.) A window whose trace cannot be read, or a job the benchmark worker cannot take, gives no reading rather than a CUDA-event reading: a new candidate counts as failed and a re-timed config keeps the reading it had. These searches keep CUDA events and the fixed rule: one whose kernel is longer; the LLM-guided search, which has no initial population (so does the LLM stage of the LLM-seeded hybrid, whose readings the second stage's surrogate drops if that stage moves to the trace); the CuTe flash search, whose terminal refinement re-times with wall-clock sweeps in the autotuning process; a multi-shape search; a search under ``HELION_BENCHMARK_CUDAGRAPH=1``, which times its candidates as graph replays; one whose worker cannot trace; one with ``autotune_benchmark_fn``, which re-times with the user's function; one inside ``find_handoff``, whose session ranks and returns the readings of every batch; one whose ``autotune_budget_seconds`` is used up by the initial population, or runs out while that population is read again (the passes stop there and every config keeps its CUDA-event reading); and one whose trace reads none of the initial configs. A config whose kernel leaves a sticky device error in the benchmark worker while the population is read again has failed, not been read: it counts as failed from there on, whichever timer the search goes on with. A search whose candidates are timed in the autotuning process (``autotune_benchmark_subprocess`` off, or ``torch.distributed`` initialized) has no worker to trace in, and there an event pair around one flushed launch also holds the launch's time on the host (on a GB300, grouped projections of 21 and 40 us read 40 and 51 us, the configs of the shorter one alike). A CuTe search timed there whose best initial config reads below 1024 us (one replay batch of kernel time, rather than the 64 us of the worker's event clock: the host time in a sample does not shrink with the kernel) moves to batched CUDA graph replays instead: every later candidate, re-timing and per-call flushed final-selection window is one captured graph of [flush, launch] pairs that holds about a millisecond of kernel time (at most 64 launches) against a graph of the same flushes, which leaves the host out and reads in steps under half a percent of a kernel of 16 us or more (a shorter kernel fills the 64 launches without reaching that kernel time: a 3 us kernel reads in steps of 2%); the initial population is read once more that way, with the same exception (a config the events read beyond 1024 us and beyond that bound keeps its event reading), and the tie rule above applies with the steps of a replay sample. A candidate's window starts by displacing the L2 lines that earlier windows' evict-last loads left resident on the shared arguments, as a traced window does; a re-timing pass, which interleaves its configs on those arguments, does not displace them between two configs, so each config of a pass reads with the lines any of them pinned and can read lower there than in a window of its own. It keeps CUDA events for a kernel with a process group (its ranks launch in lockstep), with ``autotune_benchmark_fn``, on a backend with its own timer, with rotating input banks, behind a benchmark prelude, under ``HELION_AUTOTUNE_L2_FLUSH_SWEEP`` (whose graph replays are single ones), under ``HELION_BENCHMARK_CUDAGRAPH=0``, on a device without CUDA graphs, and when the best initial config's launch cannot be captured; a later candidate that cannot be captured is read with CUDA events, above what a batch reads, one whose first flushed replay outlasts the timer's windows (50 ms or more, where the backend's searches probe for long kernels) is read from that one replay, with its flush and its graph launch (about 0.04 ms on a GB300, under a thousandth of such a launch), and a re-timing or a final-selection window gives a config it cannot read from such a batch no reading: a re-timed config keeps the reading it had, and a finalist without a reading in a round cannot win. |
+| ``HELION_AUTOTUNE_L2_FLUSH_SWEEP`` | ``autotune_l2_flush_sweep`` | Follow every L2 flush of the search and the final selection with a sweep that displaces the L2 lines earlier calls pinned with evict-last hints, which survive the flush (default ``0``). The readings leave the sweep out as they leave the flush out; graph-replayed short kernels are timed as single flushed replays rather than batches minus a flush-only graph. |
+| ``HELION_AUTOTUNE_PRELUDE_REGIME`` | ``autotune_prelude_regime`` | How a search behind a benchmark prelude times its candidates: ``flush`` (default; a flush and the prelude's work before every timed call) or ``cycle`` (CUDA graphs of back-to-back cycles of the work and the candidate over rotating argument copies, reading what the candidate adds to a cycle of the work alone). helion.inductor's ``tune_in_sequence`` uses ``cycle`` for kernels timed behind another unless this variable is set or ``HELION_BENCHMARK_CUDAGRAPH`` is off. |
 | ``HELION_AUTOTUNE_PROGRESS_BAR`` | ``autotune_progress_bar`` | Enable or disable the progress bar UI during autotuning. |
 | ``HELION_AUTOTUNE_IGNORE_ERRORS`` | ``autotune_ignore_errors`` | Continue autotuning even when recoverable runtime errors occur. |
 | ``HELION_AUTOTUNE_CONFIG_OVERRIDES`` | ``autotune_config_overrides`` | Supply JSON forcing particular autotuner config key/value pairs. |
@@ -592,17 +719,16 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_ASSERT_CACHE_HIT`` | ``AutotuneCacheBase`` | When set to ``1``, require a cache hit; raises ``CacheAssertionError`` on cache miss with detailed diagnostics. |
 | ``HELION_AUTOTUNE_CACHE`` | ``autotune_cache`` | Cache class to use (``"LocalAutotuneCache"`` (default), ``"StrictLocalAutotuneCache"``, ``"RemoteAutotuneCache"``, ``"StrictRemoteAutotuneCache"``, ``"AOTAutotuneCache"``). |
 | ``HELION_REMOTE_CACHE_BACKEND`` | (used by ``RemoteAutotuneCache`` and warm-start) | Fully-qualified class path to a ``RemoteCacheBackend`` subclass (e.g. ``mypackage.cache.RedisBackend``); enables remote read-through/write-through caching and, when the backend overrides ``list()``, remote warm-start lookups for ``from_best_available`` / ``helion.from_cache``. |
-| ``HELION_BENCHMARK_CUDAGRAPH`` | (benchmarking) | Wrap ``run_example``'s timing loop in CUDA-graph capture/replay so launch overhead is amortized for both helion and the torch baseline. Defaults on inside ``run_example``, off elsewhere. Set ``0`` to opt out; ``1`` to enable globally. Capture silently falls back to non-CG if unavailable (HIP, no CUDA, nested capture). Note: ``=1`` globally also applies during autotune, which is counterproductive — each of thousands of configs triggers a fresh capture (warmup + sync per config, no reuse across configs since launch parameters differ), captured graphs accumulate memory pool allocations, and many configs raise on capture due to shape/stride differences across the search space. Prefer leaving unset (default off in autotune, on in ``run_example``). When it is on, kernels whose single replay takes under 64 us are timed as one captured graph holding several flushed calls minus a graph of the same flushes, because a lone replay carries the graph launch latency (4-6 us on B200, in ~2 us steps) and would read the same value for every short kernel. |
+| ``HELION_BENCHMARK_CUDAGRAPH`` | (benchmarking) | Wrap ``run_example``'s timing loop in CUDA-graph capture/replay so launch overhead is amortized for both helion and the torch baseline. Unset, it is on inside ``run_example``; autotuning then times calls eagerly, except a call that launches several kernels (CuTe's split-K workspace schedule and materialized fission modules), which the search's trace timer and the per-call kernel timer read as a replay of one captured graph, on the scale of its one-kernel rivals' eager calls (the event timers and a benchmark prelude in the ``flush`` regime keep it eager; the ``cycle`` regime, ``autotune_prelude_regime``, captures the prelude's work and the candidate in CUDA graphs). Set ``0`` to opt out of both; ``1`` to enable globally. Capture silently falls back to non-CG if unavailable (HIP, no CUDA, nested capture). Note: ``=1`` globally also applies during autotune, which is counterproductive — each of thousands of configs triggers a fresh capture (warmup + sync per config, no reuse across configs since launch parameters differ), captured graphs accumulate memory pool allocations, and many configs raise on capture due to shape/stride differences across the search space. Prefer leaving unset (default off in autotune but for those multi-launch calls, on in ``run_example``). When it is on, kernels whose single replay takes under 64 us are timed as one captured graph holding several flushed calls minus a graph of the same flushes, because a lone replay carries the graph launch latency (4-6 us on B200, in ~2 us steps) and would read the same value for every short kernel. A short CuTe search that times its candidates in the autotuning process reads them from such batched replays unless this is ``0`` (see ``HELION_AUTOTUNE_L2_FLUSH``). |
 | ``HELION_BENCHMARK_GRAPH_WARMUP`` | (benchmarking) | Before the first CUDA graph a benchmark captures, drive the process into its steady graph-dispatch state (16 eager launches on side streams, kept alive; ``steady_graph_dispatch``). A fresh process replays graphs with shorter inter-kernel gaps until it has launched about ten kernels on non-default streams, then every graph of the process replays slower for its lifetime, so without the warm-up the first candidates are ranked in one state and the rest in another. Runs once per device per process; a warm-up that cannot run is skipped (and retried at the next capture), never fatal. Defaults on; set ``0`` to measure the fast state itself (the example catalogue drivers pass this variable through to their workers). Any other value logs a warning and keeps the default. |
-| ``HELION_PRINT_OUTPUT_CODE`` | ``print_output_code`` | Print generated Triton code to stderr for inspection. |
+| ``HELION_PRINT_OUTPUT_CODE`` | ``print_output_code`` | Print generated code to stderr for inspection. |
 | ``HELION_PRINT_REPRO`` | ``print_repro`` | Print Helion kernel code, config, and caller code to stderr as a standalone repro script. |
-| ``HELION_OUTPUT_ORIGIN_LINES`` | ``output_origin_lines`` | Include ``# src[...]`` comments in generated Triton code; set to ``0`` to disable. |
+| ``HELION_OUTPUT_ORIGIN_LINES`` | ``output_origin_lines`` | Include ``# src[...]`` comments in generated code; set to ``0`` to disable. |
 | ``HELION_IGNORE_WARNINGS`` | ``ignore_warnings`` | Comma-separated warning names defined in ``helion.exc`` to suppress. |
 | ``HELION_ALLOW_WARP_SPECIALIZE`` | ``allow_warp_specialize`` | Permit warp-specialized code generation for ``tl.range``. |
 | ``HELION_DEBUG_DTYPE_ASSERTS`` | ``debug_dtype_asserts`` | Inject dtype assertions after each lowering step. |
 | ``HELION_INTERPRET`` | ``ref_mode`` | Run kernels through the reference interpreter when set to ``1`` (maps to ``RefMode.EAGER``). |
 | ``HELION_AUTOTUNER`` | ``default_autotuner_fn`` | Select which autotuner implementation to instantiate. Default is ``"LFBOTreeSearch"``. Other options: ``"LFBOPatternSearch"``, ``"DESurrogateHybrid"``, ``"PatternSearch"``, ``"DifferentialEvolutionSearch"``, ``"FiniteSearch"``, ``"RandomSearch"``, ``"LLMGuidedSearch"``, ``"LLMSeededSearch"``, ``"LLMSeededLFBOTreeSearch"``. See :doc:`autotuner` for LLM configuration. |
-| ``HELION_BACKEND`` | ``backend`` | Code generation backend (``"triton"`` (default), ``"pallas"``, ``"cute"``, ``"tileir"``). ``"cute"`` requires PyTorch built against CUDA 13 or later. |
 
 ## See Also
 

@@ -10,6 +10,7 @@ import torch
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch.fx.experimental import proxy_tensor
+from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_map
 
 from .. import exc
@@ -77,6 +78,50 @@ def _(min_or_max: int, max_or_none: int | None = None, /) -> int:
     return max_or_none
 
 
+def _registered_block_bounds(minimum: object, maximum: object) -> tuple[int, int]:
+    if not isinstance(maximum, (int, torch.SymInt)):
+        raise exc.IncorrectTileUsage(
+            f"expected max to be an integer or size, got {maximum!s}"
+        )
+    if not isinstance(minimum, (int, torch.SymInt)):
+        raise exc.IncorrectTileUsage(
+            f"expected min to be an integer or size, got {minimum!s}"
+        )
+    env = CompileEnvironment.current()
+    return assert_integer_power_of_two(max(1, env.size_hint(minimum))), next_power_of_2(
+        env.size_hint(maximum)
+    )
+
+
+def _block_registration_key(
+    minimum: object, maximum: object, bounds: tuple[int, int]
+) -> tuple[tuple[int, int], int | None, int | None]:
+    env = CompileEnvironment.current()
+
+    def block(value: object) -> int | None:
+        return env.get_block_id(value) if isinstance(value, torch.SymInt) else None
+
+    return bounds, block(minimum), block(maximum)
+
+
+def _same_block_registration(
+    first: tuple[tuple[int, int], int | None, int | None],
+    second: tuple[tuple[int, int], int | None, int | None],
+) -> bool:
+    (low, high), min_id, max_id = first
+    (other_low, other_high), other_min_id, other_max_id = second
+    # A minimum only sets the search floor. Equal floors have the same
+    # meaning even across different blocks; the same block can be seen
+    # before and after another registration changes its numeric hint.
+    same_min = low == other_low or (min_id is not None and min_id == other_min_id)
+    # A maximum can select the existing block whose identity is returned.
+    return (
+        same_min
+        and max_id == other_max_id
+        and (max_id is not None or high == other_high)
+    )
+
+
 @_decorators.type_propagation(register_block_size)
 def _(
     min_or_max: TypeInfo, max_or_none: TypeInfo | None = None, /, *, origin: Origin
@@ -86,20 +131,8 @@ def _(
     min_type, max_type = _normalize_begin_end(min_or_max, max_or_none, origin=origin)
     min_proxy = _to_proxy(min_type)
     max_proxy = _to_proxy(max_type)
-    if not isinstance(max_proxy, (int, torch.SymInt)):
-        raise exc.IncorrectTileUsage(
-            f"expected max to be an integer or size, got {max_proxy!s}"
-        )
-    if not isinstance(min_proxy, (int, torch.SymInt)):
-        raise exc.IncorrectTileUsage(
-            f"expected min to be an integer or size, got {min_proxy!s}"
-        )
+    bounds = _registered_block_bounds(min_proxy, max_proxy)
     env = CompileEnvironment.current()
-    # Host scalars (globals, int arguments, `*args` unpacked from a tuple) are
-    # faked into SymInts during type propagation, so min may arrive symbolic even
-    # when the user wrote a constant.  Both bounds only shape the autotuner search
-    # space, so resolve them to hints the same way.
-    min_proxy = env.size_hint(min_proxy)
     existing_block_id = (
         env.get_block_id(max_proxy) if isinstance(max_proxy, torch.SymInt) else None
     )
@@ -109,10 +142,15 @@ def _(
     else:
         block_id = existing_block_id
     loop_spec = env.config_spec.block_sizes.block_id_lookup(block_id)
-    loop_spec.min_size = assert_integer_power_of_two(max(1, min_proxy))
-    loop_spec.max_size = next_power_of_2(env.size_hint(max_proxy))
+    loop_spec.min_size, loop_spec.max_size = bounds
     loop_spec.declared_max_size = loop_spec.max_size
-    return BlockSizeType(origin, env.block_sizes[block_id].var, block_id)
+    loop_spec.registered_bounds = (loop_spec.min_size, loop_spec.max_size)
+    return BlockSizeType(
+        origin,
+        env.block_sizes[block_id].var,
+        block_id,
+        _block_registration_key(min_proxy, max_proxy, bounds),
+    )
 
 
 def _block_id_from_state(state: CodegenState) -> int:
@@ -192,7 +230,10 @@ def register_tunable(name: str, fragment: ConfigSpecFragment) -> int | float | b
     objects and equality. Repeated declarations must agree, including the types
     of scalar choices. Built-in Boolean and thread-count fragments allow repeated
     construction with the same domain. For custom fragments, reuse one instance
-    or define value equality.
+    or define value equality. A fragment's ``default()`` must return the same
+    value on every call: a config that leaves the tunable out is normalized
+    by more than one step of a search (its compile, its timing, the
+    installation of the winner), and each fills the tunable in with that call.
 
     Integer and thread-count fragments return ``int`` and Boolean fragments
     return ``bool``. Enum and custom fragments return ``int | float | bool``;
@@ -276,6 +317,60 @@ def _snapshot_builtin_fragment(
     # with search_choices; memo replaces symbols before it could visit ShapeEnv.
     vars(captured).update(copy.deepcopy(values, memo))
     return captured
+
+
+def _same_replayed_fragment(
+    left: ConfigSpecFragment, right: ConfigSpecFragment, env: CompileEnvironment
+) -> bool:
+    left = _snapshot_builtin_fragment(left, env)
+    right = _snapshot_builtin_fragment(right, env)
+    left_fields, right_fields = (
+        _plain_builtin_fragment_fields(left),
+        _plain_builtin_fragment_fields(right),
+    )
+    if left_fields is None or right_fields is None:
+        return _same_tunable_fragment_domain(left, right)
+
+    def is_leaf(value: object) -> bool:
+        return type(value) not in (list, tuple, dict)
+
+    lhs, left_spec = tree_flatten(left_fields, is_leaf=is_leaf)
+    rhs, right_spec = tree_flatten(right_fields, is_leaf=is_leaf)
+    if left_spec != right_spec:
+        return False
+    symbolic = (torch.SymInt, torch.SymFloat, torch.SymBool)
+    for first, second in zip(lhs, rhs, strict=True):
+        first = _concrete_fragment_metadata(first, env)
+        second = _concrete_fragment_metadata(second, env)
+        if first is second:
+            continue
+        if (
+            (type(first) is int or isinstance(first, torch.SymInt))
+            and (type(second) is int or isinstance(second, torch.SymInt))
+            and (isinstance(first, torch.SymInt) or isinstance(second, torch.SymInt))
+        ):
+            if env.known_equal(first, second):
+                continue
+            return False
+        if isinstance(first, symbolic) or isinstance(second, symbolic):
+            if (
+                type(first) is type(second)
+                and isinstance(first, symbolic)
+                and isinstance(second, symbolic)
+                and env.shape_env.replace(first.node.expr)
+                == env.shape_env.replace(second.node.expr)
+            ):
+                continue
+            return False
+        a, b = _immutable_fragment_key(first), _immutable_fragment_key(second)
+        if a is not None or b is not None:
+            if a != b:
+                return False
+        else:
+            same = first == second
+            if type(same) is not bool or not same:
+                return False
+    return True
 
 
 def _same_tunable_fragment_domain(
@@ -407,7 +502,12 @@ def _codegen_tunable(state: CodegenState) -> ast.AST:
     name = state.proxy_arg(0)
     assert isinstance(name, str)
     config_value = state.config[name]
-    assert isinstance(config_value, (int, float, bool))
+    if not isinstance(config_value, (int, float, bool)):
+        # register_tunable() checks the type of the fragment's default only.
+        raise exc.InvalidConfig(
+            f"tunable {name!r} must be an int, a float or a bool, got "
+            f"{config_value!r} ({type(config_value).__name__})"
+        )
     if not state.codegen.on_device:
         # Host registration executes outside the backend's IR context.
         return expr_from_string(constant_repr(config_value))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 import math
+import statistics
 from typing import TYPE_CHECKING
 
 from .. import exc
@@ -13,6 +14,7 @@ from .compiler_coverage import coverage_policy
 from .effort_profile import PATTERN_SEARCH_DEFAULTS
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import MutableSet
     from collections.abc import Sequence
@@ -24,6 +26,114 @@ if TYPE_CHECKING:
     from .base_search import _AutotunableKernel
     from .config_generation import ConfigGeneration
     from .config_generation import FlatConfig
+
+
+# A search that reads its candidates from the CUDA activity trace
+# (``PopulationBasedSearch.traces_candidates``) moves on from an incumbent
+# only for a step beyond this many spreads of the population's re-readings
+# (``rereading_spread``): the best of a few hundred readings of one config
+# sits about three spreads of a re-reading below another reading of it.
+_TIE_REREADING_SPREADS = 3.0
+# ... and never for less than this fraction: two steady windows of one config
+# read 0.3-0.5% apart (``base_search``'s final-selection tolerance) ...
+_TIE_FLOOR = 0.005
+# ... or than this many steps of the search's timer
+# (``PopulationBasedSearch.candidate_timer_tick``): of the trace's clock
+# (``KERNEL_TRACE_TICK_US``), or of a batched replay sample
+# (``benchmarking.replay_batch_tick``). On the trace
+# a window's median sits on a tick or half-way between two, and a config that
+# sits near a tick's edge reads one tick or the next from window to window
+# (1.6% of a 2 us kernel): of 24 re-readings of an unchanged 1.98 us kernel,
+# 3 read one tick below the other 21. A step of one tick is therefore a tie
+# however many re-readings repeat to the bit, and one of two ticks is not.
+_TIE_TICKS = 1.5
+# Fewer re-read members than this say nothing about the spread.
+_TIE_MIN_REREADINGS = 16
+# The spread is the deviation that this share of the re-readings stay within,
+# in units of the normal deviation with that coverage.
+_SPREAD_COVERAGE = 0.9
+_SPREAD_COVERAGE_DEVIATIONS = statistics.NormalDist().inv_cdf(
+    0.5 + _SPREAD_COVERAGE / 2.0
+)
+
+
+def rereading_spread(members: Iterable[PopulationMember]) -> float:
+    """How far a config's reading moves when it is taken again, as a
+    fraction of the reading.
+
+    A pattern search's generations re-time the members near their best
+    (``rebenchmark_population``), and a differential-evolution comparison
+    re-times a parent and child that both read within the re-timing
+    threshold of the best (``PopulationBasedSearch.compare``), so those
+    members hold two readings of one config: the spread is taken from
+    last / previous - 1 around its median,
+    which takes out what moved every re-reading alike (a longer window, a
+    warmer device). It is the deviation that ``_SPREAD_COVERAGE`` of them
+    stay within, scaled to a normal distribution's standard deviation: the
+    tenth beyond it (bimodal outliers) does not count, and readings that sit
+    on a clock's ticks neither zero it nor inflate it. (A median absolute
+    deviation is zero as soon as half of the re-readings repeat to the bit,
+    and a tick and a half once more than half of them move by one.) ``0.0``
+    when fewer than ``_TIE_MIN_REREADINGS`` members were read twice (always
+    in the surrogate hybrid of differential evolution, whose generations
+    re-time no member).
+
+    Only two readings the member took itself count
+    (``PopulationMember.timer_readings_from``). A config settled with a copy
+    of an earlier candidate's reading holds that copy first, which pairs
+    with nothing; and no member pairs readings of two timers: a search that
+    moves to the trace timer replaces its members' CUDA-event readings
+    (``PopulationBasedSearch._read_on_settled_timer``), which sit 4-5 us
+    above the trace readings of one kernel and, left in, put the spread at
+    tens of percent. (A member it leaves with them, out of the trace's
+    reach, pairs none of them with a reading it takes later.)
+    """
+    steps = [
+        member.perfs[-1] / member.perfs[-2] - 1.0
+        for member in members
+        if len(member.perfs) - member.timer_readings_from >= 2
+        and math.isfinite(member.perfs[-1])
+        and math.isfinite(member.perfs[-2])
+        and member.perfs[-2] > 0.0
+    ]
+    if len(steps) < _TIE_MIN_REREADINGS:
+        return 0.0
+    center = statistics.median(steps)
+    deviations = sorted(abs(step - center) for step in steps)
+    position = _SPREAD_COVERAGE * (len(deviations) - 1)
+    below = math.floor(position)
+    above = min(below + 1, len(deviations) - 1)
+    covered = deviations[below] + (position - below) * (
+        deviations[above] - deviations[below]
+    )
+    return covered / _SPREAD_COVERAGE_DEVIATIONS
+
+
+def trace_tie_tolerance(search: PopulationBasedSearch, perf: float) -> float:
+    """The relative step from a reading of ``perf`` that the readings of a
+    search timed from the CUDA activity trace
+    (``PopulationBasedSearch.traces_candidates``) or from batched graph
+    replays (``replays_candidates``) repeat to: the largest of
+    ``_TIE_REREADING_SPREADS`` spreads of the current population's
+    re-readings (``rereading_spread``, over its kernels: a source alias
+    repeats its kernel's re-reading), ``_TIE_FLOOR`` and ``_TIE_TICKS`` steps
+    of that timer at ``perf``
+    (``PopulationBasedSearch.candidate_timer_tick``). A step within it is a
+    tie for the pattern paths and the polish descent
+    (``PatternSearch._reading_tolerance``) and no improvement for the early
+    stop of the differential-evolution searches
+    (``DifferentialEvolutionSearch._stop_tolerance``)."""
+    ticks = _TIE_TICKS * search.candidate_timer_tick(perf)
+    kernels = [
+        member
+        for member in search.population
+        if search._kernel_holder(member, search.population) is member
+    ]
+    return max(
+        _TIE_FLOOR,
+        ticks,
+        _TIE_REREADING_SPREADS * rereading_spread(kernels),
+    )
 
 
 class InitialPopulationStrategy(enum.Enum):
@@ -88,7 +198,12 @@ class PatternSearch(PopulationBasedSearch):
             initial_population: The number of random configurations to generate for the initial population.
             copies: Count of top Configs to run pattern search on.
             max_generations: The maximum number of generations to run.
-            min_improvement_delta: Relative stop threshold; stop if abs(best/current - 1) < this.
+            min_improvement_delta: Relative stop threshold; a path stops if
+                abs(best/current - 1) < this. A search that times its
+                candidates from the CUDA activity trace stops on the larger
+                of this and what its readings repeat to
+                (``_reading_tolerance``), so 0 no longer takes every step
+                there.
             initial_population_strategy: Strategy for generating the initial population.
                 FROM_RANDOM generates initial_population random configs.
                 FROM_BEST_AVAILABLE uses cached configs from prior runs, and fills the
@@ -199,7 +314,7 @@ class PatternSearch(PopulationBasedSearch):
         # The existing transfer path owns normalization, scalar overrides and
         # invalid-seed handling. It performs no sampling or cache lookup.
         pairs = self.config_gen.seed_flat_config_pairs(log_func=self.log)
-        self.pin_finalist_configs([config for _, config in pairs])
+        self.pin_finalist_configs([config for _, config in pairs], compiler_seed=True)
         seen: MutableSet[Config] = ConfigSet()
         for flat in population:
             try:
@@ -325,7 +440,7 @@ class PatternSearch(PopulationBasedSearch):
                 return ordered
             if self.best_available_pad_random:
                 n_random = max(0, self.initial_population - len(pop))
-                pop.extend(config_gen.random_flat() for _ in range(n_random))
+                pop.extend(config_gen.random_initial_flats(n_random))
             return pop
         population = config_gen.random_population_flat(
             self.initial_population,
@@ -336,19 +451,32 @@ class PatternSearch(PopulationBasedSearch):
         # FROM_BEST_AVAILABLE path): a seed's single in-search reading is often
         # burst-inflated, and without the pin a 2-6% real winner dies to a
         # noisy rival before the steady final rebenchmark can arbitrate.
-        pinned_seed_configs = [
+        # (the user's seeds and the autotuning reference config are asked for
+        # by name; the compiler's seeds are pinned as such, which lets a
+        # backend cut the final selection's shortlist of them)
+        user_seed_configs = [
             config
-            for _flat, config in (
-                *config_gen.user_seed_flat_config_pairs(self._autotune_seed_configs()),
-                *config_gen.seed_flat_config_pairs(),
+            for _flat, config in config_gen.user_seed_flat_config_pairs(
+                self._autotune_seed_configs()
             )
         ]
-        pinned_seed_configs.append(config_gen.unflatten(config_gen.default_flat()))
-        self.pin_finalist_configs(pinned_seed_configs)
+        # (a default the spec refuses, under an override its other fields
+        # do not go with, is no pin, as it is no member of the population:
+        # ``random_population_flat`` left it out above and told the log)
+        default = config_gen.default_flat_config_pair()
+        self.pin_finalist_configs(
+            [*user_seed_configs, *(() if default is None else (default[1],))]
+        )
+        self.pin_finalist_configs(
+            [config for _flat, config in config_gen.seed_flat_config_pairs()],
+            compiler_seed=True,
+        )
         if self.config_gen.config_spec.cute_flash_search_enabled:
             return population
+        # The pre-screen's refill replaces the candidates it rejects and no
+        # more: the slots of the draws the backend declined above stay empty.
         return self._replace_backend_rejected_initial_configs(
-            population, self.initial_population
+            population, len(population)
         )
 
     def _random_fallback_population_target(self) -> int | None:
@@ -391,7 +519,8 @@ class PatternSearch(PopulationBasedSearch):
         self.capture_compiler_seed_members(self.population)
         self.population.sort(key=performance)
         starting_points = []
-        for member in self.population[: self.copies]:
+        # One path per kernel: an initial population keeps its source aliases.
+        for member in self._one_member_per_kernel(self.population)[: self.copies]:
             if math.isfinite(member.perf):  # filter failed compiles
                 starting_points.append(member)
         self.log(
@@ -431,6 +560,10 @@ class PatternSearch(PopulationBasedSearch):
                 self.benchmark_population(
                     unbenchmarked, desc=f"Generation {generation}:"
                 )
+                # A neighbor that repeats earlier code is not a new member.
+                self.population = self._without_source_aliases(
+                    self.population, unbenchmarked
+                )
             # higher-accuracy rebenchmark
             self.rebenchmark_population(
                 self.population, desc=f"Generation {generation}: verifying top configs"
@@ -460,7 +593,9 @@ class PatternSearch(PopulationBasedSearch):
             if len(candidates) <= 1:
                 return  # no new candidates, stop searching
             yield candidates  # yield new population to benchmark in parallel
-            # update search copy and check early stopping criteria
+            # update search copy and check early stopping criteria; a neighbor
+            # that repeats earlier code is no step for this path
+            candidates = self._without_source_aliases(candidates, candidates[1:])
             best = min(candidates, key=performance)
             if self._check_early_stopping(best, current):
                 return
@@ -472,22 +607,77 @@ class PatternSearch(PopulationBasedSearch):
         """
         Check if early stopping criteria are met for the search copy
 
-        Early stops if either the best config has not changed or if
-        the relative improvement is smaller than a user-specified delta
+        Early stops if either the best config has not changed or if the
+        relative improvement is a tie at the incumbent's reading
+        (``_reading_tolerance``: the user-specified delta, and in a search
+        timed from the CUDA activity trace also what its readings repeat
+        to); a tie beyond the delta is logged
 
         Returns:
             True the search copy is terminated, False otherwise.
         """
         if best is current:
             return True  # no improvement, stop searching
-        # Stop if the relative improvement is smaller than a user-specified delta
-        return bool(
-            self.min_improvement_delta > 0.0
-            and math.isfinite(best.perf)
-            and math.isfinite(current.perf)
+        # Stop if the relative improvement is smaller than a user-specified
+        # delta, or than the incumbent's readings repeat to. (A search
+        # without a tolerance takes every step, and a reading of zero has no
+        # relative step.)
+        tolerance = self._reading_tolerance(current.perf)
+        if not (
+            tolerance > 0.0
             and current.perf != 0.0
-            and abs(best.perf / current.perf - 1.0) < self.min_improvement_delta
+            and self._reads_level(best.perf, current.perf, tolerance)
+        ):
+            return False
+        step = abs(best.perf / current.perf - 1.0)
+        if step >= self.min_improvement_delta:
+            self.log(
+                f"A step of {step:.2%} from {self.format_performance(current.perf)} "
+                f"is a tie: readings of one config repeat to {tolerance:.2%}"
+            )
+        return True
+
+    def _reads_level(
+        self, perf: float, reference: float, tolerance: float | None = None
+    ) -> bool:
+        """Whether a reading of ``perf`` is a tie with ``reference``: equal
+        to it, or within ``tolerance`` of it in either direction
+        (``_reading_tolerance`` at ``reference`` unless given: a caller that
+        compares many readings with one reference computes it once).  It is
+        the step ``_check_early_stopping`` does not count as an improvement
+        and the one the polish descent crosses to new code, by one
+        tolerance."""
+        if not math.isfinite(perf) or not math.isfinite(reference):
+            return False
+        if perf == reference:
+            return True
+        if tolerance is None:
+            tolerance = self._reading_tolerance(reference)
+        return (
+            tolerance > 0.0
+            and reference != 0.0
+            and abs(perf / reference - 1.0) < tolerance
         )
+
+    def _reading_tolerance(self, perf: float) -> float:
+        """The relative step from a reading of ``perf`` below which two
+        readings are a tie: the one definition of an improvement for the
+        search paths and for the polish descent, its level moves and its
+        patience included.
+
+        ``min_improvement_delta``, except in a search that reads its
+        candidates from the CUDA activity trace or from batched graph
+        replays (``reads_kernel_durations``; a search timed with CUDA events
+        keeps the fixed delta whatever its backend): such a timer resolves
+        steps far smaller than it repeats to,
+        so a path that took every such step as an improvement would walk on
+        noise through all its generations and polish rounds. There a step
+        also has to exceed what the search's readings repeat to at ``perf``
+        (``trace_tie_tolerance``).
+        """
+        if not self.reads_kernel_durations:
+            return self.min_improvement_delta
+        return max(self.min_improvement_delta, trace_tie_tolerance(self, perf))
 
     def shrink_neighbors(self, neighbors: list[FlatConfig]) -> list[FlatConfig]:
         if self.num_neighbors_cap > 0:

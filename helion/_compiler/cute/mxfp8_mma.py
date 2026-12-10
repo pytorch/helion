@@ -4,31 +4,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import starmap
-import math
-import operator
 from typing import TYPE_CHECKING
 from typing import cast
 
-import sympy
 import torch
 
-from ...language import _tracing_ops
-from ...language import creation_ops
 from ...language import memory_ops
-from ...language import view_ops
 from ...language.matmul_ops import dot_scaled
 from ..compile_environment import CompileEnvironment
 from ..device_function import DeviceFunction
 from ..host_function import HostFunction
-from ..indexing_strategy import subscript_tile_info
+from ..mxfp8 import match_packed_scale
 from .block_scaled_config import mxfp8_epilogue_parameters
 from .block_scaled_config import mxfp8_epilogue_supported
 from .block_scaled_config import mxfp8_shared_memory_bytes
+from .block_scaled_match import covers_output
+from .block_scaled_match import full_k_dot
+from .block_scaled_match import full_k_scale
+from .block_scaled_match import k_contiguous_rows
+from .block_scaled_match import mn_major_scale_words
+from .block_scaled_match import rounding
+from .block_scaled_match import store_only_root_axes
+from .block_scaled_match import store_target
 from .block_scaled_mma import BlockScaledMmaPlan
 from .block_scaled_mma import PreparedOperand
 from .block_scaled_mma import _metadata_resolver
 from .block_scaled_mma import _nonoverlapping_output
 from .block_scaled_provenance import PackedOperand
+from .mxfp8_prepare import scale_byte_offset
 from .promote_output_axis import _fresh_tensors
 
 if TYPE_CHECKING:
@@ -55,220 +58,12 @@ class Mxfp8Match:
     partition_key: str | None = None
 
 
-def _host_tensor(node: object) -> torch.Tensor | None:
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.target is not _tracing_ops._host_tensor
-    ):
-        return None
-    value = node.meta.get("val")
-    return value if isinstance(value, torch.Tensor) and value.ndim == 2 else None
-
-
-def _tile_load(node: object) -> tuple[torch.Tensor, list[object]] | None:
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.target is not memory_ops.load
-        or len(node.args) != 4
-        or node.args[2:] != (None, None)
-        or node.kwargs
-        or not isinstance(node.args[1], (list, tuple))
-        or len(node.args[1]) != 2
-    ):
-        return None
-    tensor = _host_tensor(node.args[0])
-    return (tensor, list(node.args[1])) if tensor is not None else None
-
-
-def _packed_group_expression(
-    node: object, groups: int, *, budget: int = 128
-) -> sympy.Expr | None:
-    """Prove a broadcasted full group iota and its bounded integer arithmetic."""
-    remaining = budget
-    coordinate = sympy.Symbol("group", integer=True, nonnegative=True)
-    if groups <= 0 or groups >= 1 << 26:
-        return None
-    quotient = sympy.floor(sympy.Mul(coordinate, sympy.Rational(1, 4)))
-    remainder = sympy.Mod(coordinate, 4)
-    if not isinstance(remainder, sympy.Expr):
-        return None
-
-    def visit(value: object) -> sympy.Expr | None:
-        nonlocal remaining
-        remaining -= 1
-        if remaining < 0:
-            return None
-        if type(value) is int:
-            return sympy.Integer(value)
-        if not isinstance(value, torch.fx.Node) or value.op != "call_function":
-            return None
-        if value.target in (memory_ops.load, view_ops.subscript):
-            if len(value.args) not in (2, 4) or value.kwargs:
-                return None
-            if len(value.args) == 4 and value.args[2:] != (None, None):
-                return None
-            if not isinstance(value.args[1], (list, tuple)) or any(
-                item is not None and item != slice(None) for item in value.args[1]
-            ):
-                return None
-            return visit(value.args[0])
-        if value.target is torch.ops.aten.unsqueeze.default and len(value.args) == 2:
-            return visit(value.args[0])
-        if value.target is torch.ops.prims.convert_element_type.default:
-            if len(value.args) != 2 or value.args[1] not in (torch.int32, torch.int64):
-                return None
-            return visit(value.args[0])
-        if value.target in (
-            torch.ops.aten.arange.default,
-            torch.ops.aten.arange.start,
-            torch.ops.aten.arange.start_step,
-        ):
-            if value.kwargs.get("dtype", torch.int64) not in (torch.int32, torch.int64):
-                return None
-            values = tuple(value.args)
-            if values not in ((groups,), (0, groups), (0, groups, 1)):
-                return None
-            return coordinate
-        if value.target is torch.ops.prims.iota.default:
-            if (
-                value.args != (groups,)
-                or value.kwargs.get("start", 0) != 0
-                or value.kwargs.get("step", 1) != 1
-                or value.kwargs.get("dtype", torch.int64)
-                not in (torch.int32, torch.int64)
-            ):
-                return None
-            return coordinate
-        if len(value.args) != 2:
-            return None
-        left, right = (visit(item) for item in value.args)
-        if left is None or right is None:
-            return None
-        # Match the bounded byte recipe without algebraic cancellation. A
-        # wider integer expression can overflow before simplifying to this
-        # formula, so arbitrary arithmetic must not become native provenance.
-        if value.target in (
-            operator.floordiv,
-            torch.ops.aten.div.Tensor_mode,
-        ):
-            if value.target is torch.ops.aten.div.Tensor_mode:
-                if value.kwargs != {"rounding_mode": "floor"}:
-                    return None
-            elif value.kwargs:
-                return None
-            return quotient if left == coordinate and right == 4 else None
-        if value.kwargs:
-            return None
-        if value.target in (
-            operator.mod,
-            torch.ops.aten.remainder.Scalar,
-            torch.ops.aten.remainder.Tensor,
-        ):
-            return remainder if left == coordinate and right == 4 else None
-        if value.target in (operator.mul, torch.ops.aten.mul.Tensor):
-            if (left == remainder and right == 8) or (right == remainder and left == 8):
-                return sympy.Mul(remainder, 8)
-        return None
-
-    return visit(node)
-
-
 def _scale(node: object, row: object, groups: int) -> torch.Tensor | None:
-    host = _host_tensor(node)
-    if host is not None and host.dtype in (torch.uint8, torch.float8_e8m0fnu):
-        return host
-    loaded = _tile_load(node)
-    if (
-        loaded is not None
-        and loaded[1] == [row, slice(None)]
-        and loaded[0].dtype
-        in (
-            torch.uint8,
-            torch.float8_e8m0fnu,
-        )
-    ):
-        return loaded[0]
-    if (
-        not isinstance(node, torch.fx.Node)
-        or node.target is not torch.ops.prims.convert_element_type.default
-        or node.args[1:] != (torch.uint8,)
-        or node.kwargs
-    ):
-        return None
-    masked = node.args[0]
-    if (
-        not isinstance(masked, torch.fx.Node)
-        or masked.target not in (operator.and_, torch.ops.aten.bitwise_and.Scalar)
-        or len(masked.args) != 2
-        or masked.args[1] != 255
-        or masked.kwargs
-    ):
-        return None
-    shifted = masked.args[0]
-    if (
-        not isinstance(shifted, torch.fx.Node)
-        or shifted.target
-        not in (
-            operator.rshift,
-            torch.ops.aten.bitwise_right_shift.Tensor,
-            torch.ops.aten.__rshift__.Tensor,
-        )
-        or len(shifted.args) != 2
-        or shifted.kwargs
-    ):
-        return None
-    words = _tile_load(shifted.args[0])
-    if words is None or words[0].dtype != torch.int32 or words[1][0] != row:
-        return None
-    index_value = (
-        words[1][1].meta.get("val") if isinstance(words[1][1], torch.fx.Node) else None
-    )
-    shift_value = (
-        shifted.args[1].meta.get("val")
-        if isinstance(shifted.args[1], torch.fx.Node)
-        else None
-    )
-    if (
-        not isinstance(index_value, torch.Tensor)
-        or index_value.ndim != 1
-        or not isinstance(shift_value, torch.Tensor)
-        or not (
-            shift_value.ndim == 1
-            or (
-                shift_value.ndim == 2
-                and type(shift_value.shape[0]) is int
-                and shift_value.shape[0] == 1
-            )
-        )
-    ):
-        return None
-    # Full iota provenance below proves the exact group extent. A broadcasted
-    # view's metadata may use a symbolic full-slice axis before config binding;
-    # requiring a literal shape here would lose the same source's native seeds.
-    group = sympy.Symbol("group", integer=True, nonnegative=True)
-    remainder = sympy.Mod(group, 4)
-    if not isinstance(remainder, sympy.Expr):
-        return None
-    if _packed_group_expression(words[1][1], groups) != sympy.floor(
-        sympy.Mul(group, sympy.Rational(1, 4))
-    ) or _packed_group_expression(shifted.args[1], groups) != sympy.Mul(remainder, 8):
-        return None
-    return words[0]
-
-
-def _unmask_zero_operand(node: object) -> object:
-    """Native padding reproduces a full contraction's zero-filled tile lanes."""
-    while (
-        isinstance(node, torch.fx.Node)
-        and node.target is _tracing_ops._mask_to
-        and len(node.args) == 2
-        and not node.kwargs
-        and isinstance(node.args[1], (int, float))
-        and node.args[1] == 0
-        and math.copysign(1, node.args[1]) > 0
-    ):
-        node = node.args[0]
-    return node
+    scale = full_k_scale(node, row, (torch.uint8, torch.float8_e8m0fnu))
+    if scale is not None:
+        return scale
+    packed = match_packed_scale(node, row, groups)
+    return packed.tensor if packed is not None else None
 
 
 def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None:
@@ -287,32 +82,11 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
     if len(dots) != 1 or len(stores) != 1:
         return None
     dot, store = dots[0], stores[0]
-    if (
-        len(dot.args) != 8
-        or dot.args[2] != "e4m3"
-        or dot.args[5] != "e4m3"
-        or dot.args[7] not in (None, torch.float32)
-        or dot.kwargs
-        or dot.meta["val"].dtype != torch.float32
-    ):
+    operands = full_k_dot(dot, "e4m3")
+    if operands is None:
         return None
-    lhs = _tile_load(_unmask_zero_operand(dot.args[0]))
-    rhs_node = _unmask_zero_operand(dot.args[3])
-    permuted = (
-        isinstance(rhs_node, torch.fx.Node)
-        and rhs_node.target is torch.ops.aten.permute.default
-        and len(rhs_node.args) == 2
-        and rhs_node.args[1] == [1, 0]
-        and not rhs_node.kwargs
-    )
-    if permuted:
-        rhs_node = cast("torch.fx.Node", rhs_node).args[0]
-    rhs = _tile_load(_unmask_zero_operand(rhs_node))
-    if lhs is None or rhs is None or lhs[1][1] != slice(None):
-        return None
+    lhs, rhs, permuted = operands
     rhs_row = rhs[1][0] if permuted else rhs[1][1]
-    if (rhs[1][1] if permuted else rhs[1][0]) != slice(None):
-        return None
     extent = env.keyed_hint(lhs[0].shape[1])
     if extent is None:
         return None
@@ -321,68 +95,34 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
         _scale(dot.args[1], lhs[1][0], groups),
         _scale(dot.args[4], rhs_row, groups),
     )
-    output = _host_tensor(store.args[0])
+    output = store_target(store, (lhs[1][0], rhs_row))
     if (
         sa is None
         or sb is None
         or output is None
-        or len(store.args) != 4
-        or store.args[3] is not None
-        or store.kwargs
-        or list(store.args[1]) != [lhs[1][0], rhs_row]
         or lhs[0].dtype != torch.float8_e4m3fn
         or rhs[0].dtype != torch.float8_e4m3fn
         or sa.dtype not in (torch.uint8, torch.float8_e8m0fnu, torch.int32)
         or sb.dtype not in (torch.uint8, torch.float8_e8m0fnu, torch.int32)
     ):
         return None
-    acc = dot.args[6]
-    if acc is not None and (
-        not isinstance(acc, torch.fx.Node)
-        or acc.target is not creation_ops.full
-        or not isinstance(acc.args[1], (int, float))
-        or acc.args[1] != 0
-        or math.copysign(1, acc.args[1]) < 0
-        or acc.meta["val"].dtype != torch.float32
-    ):
-        return None
     value = store.args[2]
     round_dtypes = []
-    while (
-        isinstance(value, torch.fx.Node)
-        and value.target is torch.ops.prims.convert_element_type.default
-        and len(value.args) == 2
-        and not value.kwargs
-        and value.args[1] in (torch.float16, torch.bfloat16, torch.float32)
+    while (found := rounding(value)) is not None and found[1] in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
     ):
-        round_dtypes.append(cast("torch.dtype", value.args[1]))
-        value = value.args[0]
+        value, dtype = found
+        round_dtypes.append(dtype)
     if value is not dot or output.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
     ):
         return None
-    allowed = {store}
-    pending = [store]
-    while pending:
-        for node in pending.pop().all_input_nodes:
-            if node not in allowed:
-                allowed.add(node)
-                pending.append(node)
-    if any(node.op != "output" and node not in allowed for node in root.graph.nodes):
-        return None
-    axes = []
-    for row in (lhs[1][0], rhs_row):
-        tile = subscript_tile_info(env, row)
-        if (
-            tile is None
-            or not env.known_equal(tile.offset, 0)
-            or tile.block_size is not None
-        ):
-            return None
-        axes.append(env.canonical_block_id(tile.block_id))
-    if tuple(ir.grid_block_ids[0]) != tuple(axes):
+    axes = store_only_root_axes(root, store, (lhs[1][0], rhs_row), ir)
+    if axes is None:
         return None
     resolve = _metadata_resolver(env)
     m, k = [resolve(s) for s in lhs[0].shape]
@@ -392,12 +132,7 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
         return None
     if any(x <= 0 or x >= 1 << 31 for x in (m, n, k)) or rk != k or k % 32:
         return None
-    if tuple(resolve(x) for x in output.shape) != (m, n):
-        return None
-    if any(
-        resolve(env.block_sizes[axis].numel) != extent
-        for axis, extent in zip(axes, (m, n), strict=True)
-    ):
+    if not covers_output(output, axes, (m, n), resolve):
         return None
     for tensor, rows in ((sa, m), (sb, n)):
         columns = (k + 127) // 128 if tensor.dtype == torch.int32 else k // 32
@@ -405,14 +140,13 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
             return None
         if any(value is None or value < 0 for value in map(resolve, tensor.stride())):
             return None
-        if tensor.dtype == torch.int32:
-            rs, cs = tuple(resolve(x) for x in tensor.stride())
-            if rs != 1 or cs is None or cs < rows or cs % 4:
-                return None
+        if tensor.dtype == torch.int32 and not mn_major_scale_words(
+            tuple(resolve(x) for x in tensor.stride()), rows
+        ):
+            return None
     for tensor, transposed in ((lhs[0], False), (rhs[0], not permuted)):
         strides = tuple(resolve(x) for x in tensor.stride())
-        row_stride, k_stride = strides[::-1] if transposed else strides
-        if k_stride != 1 or row_stride is None or row_stride < k or row_stride % 16:
+        if not k_contiguous_rows(strides[::-1] if transposed else strides, k):
             return None
     if not _nonoverlapping_output(output, resolve):
         return None
@@ -490,6 +224,16 @@ def expose_mxfp8(device_ir: DeviceIR) -> bool:
     spec.cute_mxfp8_problem_shape = (match.m, match.n, match.k)
     spec.cute_mxfp8_output_element_size = match.output.element_size()
     spec.cute_mxfp8_tma_output_available = _tma_output_eligible(match)
+    # Function-local: ``mxfp8_sm120`` imports this module.
+    from .mxfp8_sm120 import generic_lowering_refuses
+    from .mxfp8_sm120 import sm120_mxfp8_operands
+
+    spec.cute_sm120_block_scaled_available = (
+        sm120_mxfp8_operands(match, bound=False) is not None
+    )
+    spec.cute_sm120_block_scaled_native_only = (
+        spec.cute_sm120_block_scaled_available and generic_lowering_refuses(match)
+    )
     return True
 
 
@@ -635,10 +379,8 @@ def plan_mxfp8(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None:
             PreparedOperand(
                 PackedOperand(tensor, scale, (), (), axis),
                 (),
-                (
-                    f"row * {ss[0] * 4} + (group // 4) * {ss[1] * 4} + group % 4"
-                    if scale.dtype == torch.int32
-                    else f"row * {ss[0]} + group * {ss[1]}"
+                scale_byte_offset(
+                    ss[0], ss[1], packed_words=scale.dtype == torch.int32
                 ),
                 numel,
                 span * (4 if scale.dtype == torch.int32 else 1),
@@ -672,5 +414,4 @@ def plan_mxfp8(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None:
         accumulator_stages,
         prefetch_output_registers,
         tma_output,
-        pdl=df.config.get("cute_pdl", False) is True,
     )

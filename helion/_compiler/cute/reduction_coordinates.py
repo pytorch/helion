@@ -32,6 +32,7 @@ from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..device_ir import control_flow_parent_entries
 from ..inductor_lowering import ReductionLowering
+from .matmul_utils import SHAPE_QUERY_TARGETS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -273,7 +274,10 @@ def captured_reduction_coordinates(
                 ):
                     return True
                 pending.append(captures[value])
-            elif value.target not in (memory_ops.load, _tracing_ops._host_tensor):
+            elif (
+                value.target not in (memory_ops.load, _tracing_ops._host_tensor)
+                and value.target not in SHAPE_QUERY_TARGETS
+            ):
                 pending.extend(value.all_input_nodes)
         return False
 

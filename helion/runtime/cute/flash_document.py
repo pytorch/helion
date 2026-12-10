@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING
 import torch
 from torch.utils.weak import WeakIdKeyDictionary
 
+from ..triton.launcher import stream_queue
+from .stream_capture import stream_capturing
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -14,13 +17,18 @@ if TYPE_CHECKING:
 # tile regardless of the configured KV tile width.
 FLASH_DOCUMENT_TILE = 128
 
-# Per document tensor: ``(num_tiles, data_ptr, _version) -> table``. Keyed by
-# tensor identity (weakly, so a dead tensor drops its entry) and guarded by the
-# tensor's version counter, the same contract the grouped scheduler metadata
-# uses (``_tcgen05_grouped_tensor_mutation_key``): ordinary in-place torch
-# writes bump ``_version`` and rebuild the table. The table decides which KV
-# tiles the kernel visits and which it masks, so a stale entry silently drops
-# or admits keys; two write paths bypass the guard:
+# Per document tensor: ``(num_tiles, data_ptr, _version)`` and, under it, one
+# table per CUDA stream. Keyed by tensor identity (weakly, so a dead tensor
+# drops its entry) and guarded by the tensor's version counter, the same
+# contract the grouped scheduler metadata uses
+# (``_tcgen05_grouped_tensor_mutation_key``): ordinary in-place torch writes
+# bump ``_version`` and rebuild the table. A table is built by device
+# operations on the current stream of the tensor's device, and the launch that
+# asked for it runs on that stream, after them. A launch on another stream is
+# not ordered after them: it gets a table of its own, built on its stream, as
+# it gets a workspace of its own (``flash_flex.flex_split_workspace``). The
+# table decides which KV tiles the kernel visits and which it masks, so a
+# stale entry silently drops or admits keys; two write paths bypass the guard:
 #
 # * CUDA-graph capture: a replay re-runs the captured launch with whatever
 #   table pointer was bound at capture time, so a table reused from a warm-up
@@ -61,9 +69,10 @@ def document_tile_bounds(document_ids: torch.Tensor, num_tiles: int) -> torch.Te
     packed layout is assumed; the exact per-score document mask still runs on
     every retained tile.
 
-    The table is cached per document tensor and rebuilt when the tensor's
-    version counter (any in-place torch write) or storage changes, so the
-    steady-state launch pays no extra kernels and keeps a stable table pointer.
+    The table is cached per document tensor and CUDA stream and rebuilt when
+    the tensor's version counter (any in-place torch write) or storage
+    changes, so the steady-state launch pays no extra kernels and keeps a
+    stable table pointer.
     Under CUDA-graph capture it is rebuilt inside the captured region on every
     call (see ``_DOCUMENT_TILE_BOUNDS_CACHE``), so graph replays recompute it
     from the current ids; raw-pointer writes to the ids are not tracked.
@@ -83,18 +92,34 @@ def _versioned_table(
     build: Callable[[torch.Tensor, int], torch.Tensor],
 ) -> torch.Tensor:
     """``build(source, extent)`` cached per ``source`` tensor behind its
-    storage pointer and version counter; rebuilt on every call for inference
-    tensors and inside a CUDA-graph capture (so replays recompute it)."""
-    if source.is_inference() or (
-        source.is_cuda and torch.cuda.is_current_stream_capturing()
-    ):
+    storage pointer and version counter, one table for each CUDA stream that
+    asked (the stream whose launches read it runs the build first; a stream
+    is its queue, ``stream_queue``, so a thread of CUDA's per-thread stream
+    has a table of its own); rebuilt
+    on every call for inference tensors and inside a CUDA-graph capture on
+    the current stream of ``source``'s device (so replays recompute it)."""
+    if source.is_inference():
         return build(source, extent)
+    if source.is_cuda:
+        # The stream of the key is the one that is asked: the current stream
+        # of ``source``'s device, which need not be the thread's current device.
+        index = source.device.index
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            if stream_capturing(index, stream):
+                return build(source, extent)
+            stream = stream_queue(stream)
+    else:
+        stream = None
     key = (extent, source.data_ptr(), source._version)
     cached = cache.get(source)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    table = build(source, extent)
-    cache[source] = (key, table)
+    if cached is None or cached[0] != key:
+        cached = (key, {})
+        cache[source] = cached
+    table = cached[1].get(stream)
+    if table is None:
+        table = build(source, extent)
+        cached[1][stream] = table
     return table
 
 
@@ -105,8 +130,9 @@ ROW_BOUND_PAIR_ROWS = 256
 ROW_BOUND_KV_TILE = 128
 ROW_BOUND_WORK_COLUMNS = 4
 
-# Per lower-bound tensor: ``(seq, data_ptr, _version) -> table``; the same
-# identity / version contract and graph-capture rule as the document table.
+# Per lower-bound tensor: ``(seq, data_ptr, _version)`` and one table per CUDA
+# stream; the same identity / version contract and graph-capture rule as the
+# document table.
 _ROW_BOUND_WORK_CACHE: WeakIdKeyDictionary = WeakIdKeyDictionary()
 
 

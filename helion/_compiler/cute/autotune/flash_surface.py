@@ -16,6 +16,7 @@ from typing import cast
 
 import torch
 
+from ....exc import BackendUnsupported
 from ....exc import InvalidConfig
 from ....runtime.config import Config
 from ....runtime.config_cache import ConfigSet
@@ -35,6 +36,7 @@ from ..cute_flash import FLASH_MASKED_E2E_SCHEDULE_KEY
 from ..cute_flash import FLASH_MMA_INTERLEAVE_KEY
 from ..cute_flash import FLASH_OTHER_REGS_KEY
 from ..cute_flash import FLASH_PERSISTENT_KEY
+from ..cute_flash import FLASH_PERSISTENT_LOOP_KEY
 from ..cute_flash import FLASH_PIPELINE_FAMILY_KEY
 from ..cute_flash import FLASH_ROWMAX_KEY
 from ..cute_flash import FLASH_SOFTMAX_LOWERING_KEY
@@ -372,9 +374,15 @@ def _normalize_cute_flash(
                     raise InvalidConfig(
                         f"{key} must be one of {list(choices)!r}, got {config[key]!r}"
                     )
-        else:
-            if key not in (*e2e_offset_keys, FLASH_PIPELINE_FAMILY_KEY):
-                config[key] = fragment.default()
+        elif key == FLASH_PERSISTENT_LOOP_KEY and config.get(FLASH_PERSISTENT_KEY):
+            # The fragment's default is the loop of the default resolution,
+            # whose persistence may be off. A config that turns persistence
+            # on and names no loop leaves it to the resolution below, which
+            # reads the environment's request as a direct resolution does,
+            # and gets the effective loop written back.
+            pass
+        elif key not in (*e2e_offset_keys, FLASH_PIPELINE_FAMILY_KEY):
+            config[key] = fragment.default()
     if FLASH_PIPELINE_FAMILY_KEY not in config:
         config[FLASH_PIPELINE_FAMILY_KEY] = fragments[
             FLASH_PIPELINE_FAMILY_KEY
@@ -1254,6 +1262,16 @@ def enable_cute_flash_bwd_search(
     ``cute_flash_bwd_row_mma``): its knobs are offered where the facts
     admit the family and searched / seeded on small grids.
     """
+    from ..scalar_fragment_assertion import requires_assertion_owner
+
+    if requires_assertion_owner(config_spec):
+        # Both native families replace the root. The ordinary fragment cannot
+        # take it instead: both backward matchers require a global dQ atomic.
+        raise BackendUnsupported(
+            "cute",
+            "torch._assert_async in fused attention backward requires a fragment "
+            "that can emit the global dQ atomic add",
+        )
     config_spec.cute_flash_bwd_search_enabled = True
     # The backward family (the tcgen05 pair vs the register-MMA rows)
     # picks the body the same way the forward's pipeline family does.

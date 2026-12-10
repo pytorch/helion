@@ -8,6 +8,7 @@ against those facts.  Called from ``search_surface.CuteSearchSurface`` at the
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -21,6 +22,12 @@ from ..cute_mma_dag import MMA_DAG_ATTENTION_PASS_WARPS
 from ..cute_mma_dag import MMA_DAG_AUX_CHOICES
 from ..cute_mma_dag import MMA_DAG_AUX_KEY
 from ..cute_mma_dag import MMA_DAG_AUX_RING
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_CHOICES
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_CHOICES
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_CHOICES
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
 from ..cute_mma_dag import MMA_DAG_CLUSTER_CHOICES
 from ..cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from ..cute_mma_dag import MMA_DAG_CLUSTER_MAX
@@ -38,6 +45,8 @@ from ..cute_mma_dag import MMA_DAG_EPILOGUE_STREAMED
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_CHOICES
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_KEY
 from ..cute_mma_dag import MMA_DAG_KEY
+from ..cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
+from ..cute_mma_dag import MMA_DAG_KEY_CLIP_OFF
 from ..cute_mma_dag import MMA_DAG_L2_CANONICAL
 from ..cute_mma_dag import MMA_DAG_L2_HINTS
 from ..cute_mma_dag import MMA_DAG_LOADS_CHOICES
@@ -50,6 +59,11 @@ from ..cute_mma_dag import MMA_DAG_LOOKAHEAD_OFF
 from ..cute_mma_dag import MMA_DAG_LOOKAHEAD_ON
 from ..cute_mma_dag import MMA_DAG_MODES
 from ..cute_mma_dag import MMA_DAG_OFF
+from ..cute_mma_dag import MMA_DAG_PARTITION_BALANCED
+from ..cute_mma_dag import MMA_DAG_PARTITION_ITEM
+from ..cute_mma_dag import MMA_DAG_PARTITION_KEY
+from ..cute_mma_dag import MMA_DAG_PARTITION_SKEW_KEY
+from ..cute_mma_dag import MMA_DAG_PARTITION_WHOLE
 from ..cute_mma_dag import MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
 from ..cute_mma_dag import MMA_DAG_PASS_WARPS_CHOICES
 from ..cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
@@ -61,7 +75,12 @@ from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_CHOICES
 from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_SERIAL
 from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
+from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_CHOICES
+from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_BARRIER
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_CHOICES
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_CHOICES
 from ..cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
 from ..cute_mma_dag import MMA_DAG_SPLIT_FIXUP
@@ -72,6 +91,8 @@ from ..cute_mma_dag import MMA_DAG_STORE_ACCEPTED
 from ..cute_mma_dag import MMA_DAG_STORE_CHOICES
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
 from ..cute_mma_dag import MMA_DAG_TCGEN05
+from ..cute_mma_dag import MMA_DAG_UNROLL_CHOICES
+from ..cute_mma_dag import MMA_DAG_UNROLL_KEY
 from ..cute_mma_dag import MMA_DAG_V_LAG_CHOICES
 from ..cute_mma_dag import MMA_DAG_V_LAG_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
@@ -90,7 +111,18 @@ from ..cute_mma_dag import mma_dag_pass_warps_reason
 from ..cute_mma_dag import mma_dag_persistent_reason
 from ..cute_mma_dag import mma_dag_ragged_ceilings
 from ..cute_mma_dag import mma_dag_seed_configs
+from ..cute_mma_dag import paged_attention_clipped_page_lead_choices
+from ..cute_mma_dag import paged_attention_early_retirement_default
+from ..cute_mma_dag import paged_attention_key_clip_choices
+from ..cute_mma_dag import paged_attention_page_order_choices
+from ..cute_mma_dag import paged_attention_partition_choices
+from ..cute_mma_dag import paged_attention_partition_look_choices
+from ..cute_mma_dag import paged_attention_partition_skew_choices
 from ..cute_mma_dag import paged_attention_pass_warp_choices
+from ..cute_mma_dag import paged_attention_register_quota_choices
+from ..cute_mma_dag import paged_attention_release_lead_renders
+from ..cute_mma_dag import paged_attention_value_ring_choices
+from ..cute_mma_dag import paged_attention_value_ring_tiles_choices
 from ..cute_register_subblocks import COLSIDE_CHOICES as RSB_COLSIDE_CHOICES
 from ..cute_register_subblocks import COLSIDE_KEY as RSB_COLSIDE_KEY
 from ..cute_register_subblocks import COLSIDE_RMW as RSB_COLSIDE_RMW
@@ -111,11 +143,34 @@ from ..cute_register_subblocks import RegisterSubblockFacts
 from ..cute_register_subblocks import register_subblocks_config_reason
 from ..cute_register_subblocks import register_subblocks_repair
 from ..cutedsl_compat import hinted_cp_async_available
+from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT
+from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_REVERSED
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_SOURCE
+from ..paged_attention_prefetch import BOUNDARY_PREFETCH_SIBLING
+from ..paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_DEFAULT
+from ..paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_KEY
+from ..paged_attention_release import MMA_DAG_RELEASE_LEAD_DEFAULT
+from ..paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_GROUP
+from ..paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_KEY
+from ..paged_attention_shared_memory import MMA_DAG_VALUE_RING_KEY
+from ..paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_KEY
+from ..paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
+from ..pdl_release import CUTE_PDL_CAPTURE_DEFAULT
+from ..pdl_release import CUTE_PDL_CAPTURE_OVERLAP_KEY
+from ..pdl_release import CUTE_PDL_CAPTURE_RELEASE_CHOICES
+from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
+from ..pdl_release import CUTE_PDL_SPREAD_KEY
+from ..pdl_release import capture_policy_available
 from ..phase_load_policies import project_load_policies
 from ..phase_load_policies import scatter_load_policies
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from ....autotuner.config_spec import ConfigSpec
+    from ..paged_attention_transport import PagedAttentionScheduleFacts
 
 
 # The knobs ``_normalize_cute_mma_dag`` sheds from a refused tile before the
@@ -322,7 +377,207 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
     config_spec.cute_mma_dag_probability_schedule = None
     config_spec.cute_mma_dag_value_metadata_skip = None
     config_spec.cute_mma_dag_value_metadata_read_overlap = None
+    config_spec.cute_mma_dag_key_clip = None
+    config_spec.cute_mma_dag_partition = None
+    config_spec.cute_mma_dag_partition_skew = None
+    config_spec.cute_mma_dag_register_quotas = None
+    config_spec.cute_mma_dag_boundary_prefetch = None
+    config_spec.cute_mma_dag_boundary_prefetch_cold = None
+    config_spec.cute_mma_dag_boundary_prefetch_ahead = None
+    config_spec.cute_mma_dag_release_lead = None
+    config_spec.cute_mma_dag_value_ring = None
+    config_spec.cute_mma_dag_value_ring_tiles = None
+    config_spec.cute_mma_dag_page_order = None
+    config_spec.cute_mma_dag_clipped_page_lead = None
+    config_spec.cute_mma_dag_partition_look = None
     if facts.attention is not None and facts.attention.paired_items:
+        # Searched whatever the benchmark's timing regime: the split changes
+        # the roles' instruction schedule, not what a cache holds.
+        config_spec.cute_mma_dag_register_quotas = EnumFragment(
+            choices=paged_attention_register_quota_choices(
+                facts.attention, MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+            )
+        )
+        if len(facts.attention.key_clip_choices) > 1:
+            config_spec.cute_mma_dag_key_clip = EnumFragment(
+                choices=facts.attention.key_clip_choices
+            )
+        partitions = facts.attention.partition_choices
+        if len(partitions) > 1:
+            # The search weighs one unit per CTA against equal shares of the
+            # pages. Whole units on a persistent grid stay a value configs can
+            # name: no measurement favours them (B200, 148 SMs: 9-24% behind
+            # one unit per CTA at 200 and 320 units, that schedule plus the
+            # plan at 128), and the balanced partition is their refinement
+            # wherever both are legal.
+            config_spec.cute_mma_dag_partition = EnumFragment(
+                choices=partitions,
+                search_choices=tuple(
+                    choice for choice in partitions if choice != MMA_DAG_PARTITION_WHOLE
+                ),
+            )
+        skews = facts.attention.partition_skew_choices
+        if len(skews) > 1:
+            # A skew moves units of many pages by a few tenths of a percent,
+            # either way, so it is sampled only where the benchmark resolves that
+            # (``ConfigSpec.cute_mma_dag_partition_skew_searched``).
+            config_spec.cute_mma_dag_partition_skew = EnumFragment(
+                choices=skews,
+                search_choices=(
+                    None if config_spec.cute_mma_dag_partition_skew_searched else (0,)
+                ),
+            )
+        # A field where some config of the kernel can keep its pages
+        # (``search_surface.boundary_prefetch_policy_reason``): the kernel's
+        # only root is the paired one, and on a grid of fewer units than SMs
+        # it also takes the guarded capture policy, which the pages need
+        # there. The prefetch seeds follow the field.
+        prefetch_form = facts.attention.boundary_prefetch_form
+        if prefetch_form and (
+            capture_policy_available(config_spec)
+            if prefetch_form == BOUNDARY_PREFETCH_SIBLING
+            else config_spec.cute_pdl_capture_overlap_available
+        ):
+            # Off is the default and what every search keeps, except one
+            # that times back-to-back calls over a cycle of input banks
+            # (``ConfigSpec.cute_mma_dag_boundary_prefetch_searched``): the
+            # requested pages help only while they are still in L2 when
+            # their unit loads them, which eager timing of one input never
+            # shows and which more inputs than L2 holds turn into a loss.
+            config_spec.cute_mma_dag_boundary_prefetch = EnumFragment(
+                choices=MMA_DAG_BOUNDARY_PREFETCH_CHOICES,
+                search_choices=(
+                    None
+                    if config_spec.cute_mma_dag_boundary_prefetch_searched
+                    else (0,)
+                ),
+            )
+            if prefetch_form == BOUNDARY_PREFETCH_SIBLING:
+                # The sibling form's depth in a launch without a head start:
+                # a field wherever that form's prefetch has one, sampled
+                # where the prefetch is. Its requests pay only for a later
+                # launch that reads the same pages while L2 holds them,
+                # which the bank cycle's back-to-back calls over few inputs
+                # show and nothing else does.
+                config_spec.cute_mma_dag_boundary_prefetch_cold = EnumFragment(
+                    choices=MMA_DAG_BOUNDARY_PREFETCH_COLD_CHOICES,
+                    search_choices=(
+                        None
+                        if config_spec.cute_mma_dag_boundary_prefetch_searched
+                        else (0,)
+                    ),
+                )
+        # The distances of the balanced partition's range-ahead prefetch have
+        # a field of their own, where the bind's grid has them (more units
+        # than SMs) and the kernel's only root is the paired one. Off is
+        # the default, and it is sampled where the page counts are: over a
+        # cycle of input banks.
+        range_ahead = facts.attention.boundary_prefetch_range_ahead
+        if range_ahead and config_spec.cute_pdl_capture_overlap_available:
+            config_spec.cute_mma_dag_boundary_prefetch_ahead = EnumFragment(
+                choices=tuple(
+                    distance
+                    for distance in MMA_DAG_BOUNDARY_PREFETCH_AHEAD_CHOICES
+                    if distance == 0 or distance in range_ahead
+                ),
+                search_choices=(
+                    None
+                    if config_spec.cute_mma_dag_boundary_prefetch_searched
+                    else (0,)
+                ),
+            )
+        if capture_policy_available(config_spec):
+            # A field where some config of the kernel releases from its
+            # loader's tail (``search_surface.release_lead_policy_reason``).
+            # Four pages is the default and what every search keeps, except
+            # one that samples the release itself
+            # (``ConfigSpec.cute_pdl_capture_overlap_searched``): the lead
+            # moves when the next captured call may start, which eager
+            # timing of one launch never shows. The lead seeds follow.
+            # Nor does a search sample it where no partition of the kernel
+            # renders one (one unit per CTA past one wave and no persistent
+            # partition): every value would be the same kernel.
+            config_spec.cute_mma_dag_release_lead = EnumFragment(
+                choices=MMA_DAG_RELEASE_LEAD_CHOICES,
+                search_choices=(
+                    None
+                    if config_spec.cute_pdl_capture_overlap_searched
+                    and any(
+                        paged_attention_release_lead_renders(facts.attention, partition)
+                        for partition in facts.attention.partition_choices
+                    )
+                    else (MMA_DAG_RELEASE_LEAD_DEFAULT,)
+                ),
+            )
+        # A field where one unit per CTA holds a deeper raw V ring on this
+        # device. Searched whatever the benchmark's timing regime: the depth
+        # changes the loader's own schedule, which every timing of the
+        # kernel shows. The seeds name it where it was measured to gain:
+        # beside the longer lead of the tail release (a kernel without a
+        # window, in source and in bucketed page order) and, for a kernel
+        # with a window, in reversed page order beside the clipped page's
+        # lead of eight. A search samples it with one unit per CTA alone
+        # (``SEARCHED_VALUE_RING_PARTITION``).
+        rings = paged_attention_value_ring_choices(
+            facts.attention, MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+        )
+        if len(rings) > 1:
+            config_spec.cute_mma_dag_value_ring = EnumFragment(choices=rings)
+        # A field where a persistent CTA of a kernel with a sliding window
+        # holds a raw V ring counted in tiles on this device. Searched
+        # whatever the benchmark's timing regime, as the depth in pages
+        # is: the count changes the loader's own schedule. A search steps
+        # onto it with a persistent partition (``value_ring_tiles_needs``).
+        ring_tiles = max(
+            (
+                paged_attention_value_ring_tiles_choices(
+                    facts.attention,
+                    MMA_DAG_PASS_WARPS_ATTENTION_PAIRED,
+                    False,
+                    partition,
+                )
+                for partition in facts.attention.partition_choices
+            ),
+            key=len,
+        )
+        if len(ring_tiles) > 1:
+            config_spec.cute_mma_dag_value_ring_tiles = EnumFragment(choices=ring_tiles)
+        # A field where the bind has another page order than the source's:
+        # the bucketed one (fast math and units of enough interior pages),
+        # the reversed walk (fast math and a sliding window over a source
+        # loop that is not reflected). Searched whatever the benchmark's
+        # timing regime: an order changes the launch's own stream, the page
+        # period of a bucketed one and the tiles that rescale under a
+        # reversed one.
+        orders = paged_attention_page_order_choices(
+            facts.attention, MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+        )
+        if len(orders) > 1:
+            config_spec.cute_mma_dag_page_order = EnumFragment(choices=orders)
+        # With the reversed walk, where in it the work item's oldest page
+        # is taken: a field of its own, since which lead gains depends on
+        # the case as the order itself does.
+        leads = paged_attention_clipped_page_lead_choices(
+            facts.attention,
+            MMA_DAG_PASS_WARPS_ATTENTION_PAIRED,
+            page_order=MMA_DAG_PAGE_ORDER_REVERSED,
+        )
+        if len(leads) > 1:
+            config_spec.cute_mma_dag_clipped_page_lead = EnumFragment(choices=leads)
+        # A field where the balanced partition of the kernel has a spare
+        # warp that can look for a unit's lowest part: a grid of more units
+        # than SMs, on a device that holds what the warp stages. Searched
+        # whatever the benchmark's timing regime: the look moves work
+        # between the roles of one launch. A search steps onto the spare
+        # warp's look with the balanced partition (``partition_look_needs``).
+        looks = paged_attention_partition_look_choices(
+            facts.attention,
+            MMA_DAG_PASS_WARPS_ATTENTION_PAIRED,
+            False,
+            MMA_DAG_PARTITION_BALANCED,
+        )
+        if len(looks) > 1:
+            config_spec.cute_mma_dag_partition_look = EnumFragment(choices=looks)
         config_spec.cute_mma_dag_v_lag = EnumFragment(choices=MMA_DAG_V_LAG_CHOICES)
         config_spec.cute_mma_dag_sleep_waits = EnumFragment(choices=(False, True))
         config_spec.cute_mma_dag_early_tmem_retirement = EnumFragment(
@@ -342,6 +597,11 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
                 choices=(False, True)
             )
     config_spec.cute_mma_dag_loads = EnumFragment(choices=MMA_DAG_LOADS_CHOICES)
+    if facts.tma_ring:
+        config_spec.cute_mma_dag_slot_release = EnumFragment(
+            choices=MMA_DAG_SLOT_RELEASE_CHOICES
+        )
+    config_spec.cute_mma_dag_unroll = EnumFragment(choices=MMA_DAG_UNROLL_CHOICES)
     if facts.aux_candidates:
         config_spec.cute_mma_dag_aux = EnumFragment(choices=MMA_DAG_AUX_CHOICES)
     config_spec.cute_mma_dag_derived = EnumFragment(choices=MMA_DAG_DERIVED_CHOICES)
@@ -468,6 +728,10 @@ def _normalize_cute_register_subblocks(
     for key in (
         "cute_fp32_dot",
         "cute_fragment_half_mma",
+        "cute_gathered_page_direct_store",
+        "cute_gathered_page_pipeline",
+        "cute_gathered_page_stages",
+        "cute_parallel_split_merge",
         "cute_fragment_padded_rows",
         "cute_fragment_unrolled_loops",
         "cute_fragment_vector_io",
@@ -477,6 +741,7 @@ def _normalize_cute_register_subblocks(
         "cute_fragment_threads",
         "cute_fragment_mma_rows",
         "cute_fragment_register_loads",
+        "cute_fragment_row_carry",
         "cute_fragment_producer_cache",
         "cute_fragment_warp_scan",
         "cute_fragment_scan",
@@ -548,19 +813,798 @@ def normalize_value_metadata_options(
         config[MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY] = False
 
 
+# The paired schedule's knobs, each with the value that every body ignoring
+# them keeps.
+_PAIRED_KNOB_PINS: tuple[tuple[str, object], ...] = (
+    (MMA_DAG_V_LAG_KEY, 0),
+    (MMA_DAG_SLEEP_WAITS_KEY, False),
+    (MMA_DAG_EARLY_TMEM_RETIREMENT_KEY, False),
+    (MMA_DAG_QUERY_TMA_KEY, False),
+    (MMA_DAG_VALUE_METADATA_SKIP_KEY, False),
+    (MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY, False),
+    (MMA_DAG_PROBABILITY_SCHEDULE_KEY, MMA_DAG_PROBABILITY_SCHEDULE_SERIAL),
+    (MMA_DAG_KEY_CLIP_KEY, MMA_DAG_KEY_CLIP_OFF),
+    (MMA_DAG_REGISTER_QUOTAS_KEY, MMA_DAG_REGISTER_QUOTAS_DEFAULT),
+)
+
+
 def _pin_paired_knobs(config: dict[str, object]) -> None:
     """Bodies that ignore these knobs keep one autotune identity."""
-    for key, default in (
-        (MMA_DAG_V_LAG_KEY, 0),
-        (MMA_DAG_SLEEP_WAITS_KEY, False),
-        (MMA_DAG_EARLY_TMEM_RETIREMENT_KEY, False),
-        (MMA_DAG_QUERY_TMA_KEY, False),
-        (MMA_DAG_VALUE_METADATA_SKIP_KEY, False),
-        (MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY, False),
-        (MMA_DAG_PROBABILITY_SCHEDULE_KEY, MMA_DAG_PROBABILITY_SCHEDULE_SERIAL),
-    ):
+    for key, default in _PAIRED_KNOB_PINS:
         if key in config:
             config[key] = default
+    # One unit per CTA is the only partition of every other body; it and a
+    # missing key are one identity, as are the default of each option popped
+    # below and its missing key: equal shares and no skew, no boundary
+    # prefetch, the tail release's own lead, the raw V ring's two pages, the
+    # source's page order and no lead of the clipped page.
+    config.pop(MMA_DAG_PARTITION_KEY, None)
+    config.pop(MMA_DAG_PARTITION_SKEW_KEY, None)
+    config.pop(MMA_DAG_BOUNDARY_PREFETCH_KEY, None)
+    config.pop(MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY, None)
+    config.pop(MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY, None)
+    config.pop(MMA_DAG_RELEASE_LEAD_KEY, None)
+    config.pop(MMA_DAG_VALUE_RING_KEY, None)
+    config.pop(MMA_DAG_VALUE_RING_TILES_KEY, None)
+    config.pop(MMA_DAG_PAGE_ORDER_KEY, None)
+    config.pop(MMA_DAG_CLIPPED_PAGE_LEAD_KEY, None)
+    config.pop(MMA_DAG_PARTITION_LOOK_KEY, None)
+
+
+def _hold_paired_knob(
+    config: dict[str, object],
+    key: str,
+    default: object,
+    reason: str | None,
+    *,
+    fix_invalid: bool,
+) -> None:
+    """Hold the paired option ``key`` to its contract: a value with a
+    ``reason`` against it is an ``InvalidConfig``, or repaired to
+    ``default`` under ``fix_invalid``, and the default is dropped, since it
+    and the missing key are one identity."""
+    if reason is not None:
+        if not fix_invalid:
+            raise InvalidConfig(reason)
+        config[key] = default
+    value = config.get(key)
+    if type(value) is type(default) and value == default:
+        config.pop(key)
+
+
+def _normalize_partition(
+    facts: CuteMmaDagFacts, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Validate the paired work partition before the attention checks.
+
+    An illegal partition is repaired to one unit per CTA, which keeps the
+    paired schedule and every other knob: coupled changes belong to the
+    search's moves, not to normalization. A range skew the partition cannot
+    apply is repaired to none; no skew and a missing key are one identity.
+    So is a boundary prefetch that this schedule, value transport and
+    partition cannot run: repaired to none, which is the missing key. The
+    dependent-launch policy one of its forms needs is checked once that
+    policy is resolved (``search_surface._normalize_boundary_prefetch_policy``).
+    The depth of that prefetch in a cold launch belongs to its sibling form:
+    beside no pages, or on another grid, it is repaired to none as well. So
+    is a distance of the range-ahead prefetch off the balanced partition, or
+    on a grid that has none.
+    A lead of the tail release that the schedule does not offer is repaired
+    to the release's own four pages, which is the missing key; whether the
+    config releases from the loader's tail at all is checked with the
+    resolved policy too (``search_surface._normalize_release_lead_policy``).
+    A depth of the raw V ring that this schedule, value transport and
+    partition cannot stage in the device's shared memory is repaired to the
+    default's two pages, the missing key; a ring counted in tiles that they
+    cannot stage, or that stands beside another depth in pages, to the ring
+    in pages, the missing key; and a page order they cannot
+    stream to the source's, the missing key as well. A lead of the clipped
+    page is the reversed walk's: a value that is none of the option's is
+    repaired to the default, and a lead beside any other order, which names
+    nothing, is dropped with the default, the missing key. A look of the
+    spare warp that the partition, the grid or the device's shared memory
+    beside the config's raw V ring does not have is repaired to the compute
+    group's, the missing key.
+    """
+    from ..paged_attention_config import paged_attention_boundary_prefetch_ahead_reason
+    from ..paged_attention_config import paged_attention_boundary_prefetch_cold_reason
+    from ..paged_attention_config import paged_attention_boundary_prefetch_reason
+    from ..paged_attention_config import paged_attention_clipped_page_lead_applies
+    from ..paged_attention_config import paged_attention_clipped_page_lead_reason
+    from ..paged_attention_config import paged_attention_page_order_reason
+    from ..paged_attention_config import paged_attention_partition_look_reason
+    from ..paged_attention_config import paged_attention_partition_reason
+    from ..paged_attention_config import paged_attention_partition_skew_reason
+    from ..paged_attention_config import paged_attention_release_lead_reason
+    from ..paged_attention_config import paged_attention_value_ring_reason
+    from ..paged_attention_config import paged_attention_value_ring_tiles_reason
+
+    # In this order: each reason reads the options held before it.
+    _hold_paired_knob(
+        config,
+        MMA_DAG_PARTITION_KEY,
+        MMA_DAG_PARTITION_ITEM,
+        paged_attention_partition_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    _hold_paired_knob(
+        config,
+        MMA_DAG_PARTITION_SKEW_KEY,
+        0,
+        paged_attention_partition_skew_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    _hold_paired_knob(
+        config,
+        MMA_DAG_BOUNDARY_PREFETCH_KEY,
+        0,
+        paged_attention_boundary_prefetch_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    # Behind the pages it extends: a cold depth without them names nothing.
+    _hold_paired_knob(
+        config,
+        MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY,
+        0,
+        paged_attention_boundary_prefetch_cold_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    # The balanced partition's own prefetch, by its distance in CTAs.
+    _hold_paired_knob(
+        config,
+        MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY,
+        0,
+        paged_attention_boundary_prefetch_ahead_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    _hold_paired_knob(
+        config,
+        MMA_DAG_RELEASE_LEAD_KEY,
+        MMA_DAG_RELEASE_LEAD_DEFAULT,
+        paged_attention_release_lead_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    _hold_paired_knob(
+        config,
+        MMA_DAG_VALUE_RING_KEY,
+        PAIRED_DEFAULT_VALUE_RING,
+        paged_attention_value_ring_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    # Behind the depth in pages, beside whose default alone a ring is
+    # counted in tiles.
+    _hold_paired_knob(
+        config,
+        MMA_DAG_VALUE_RING_TILES_KEY,
+        0,
+        paged_attention_value_ring_tiles_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    _hold_paired_knob(
+        config,
+        MMA_DAG_PAGE_ORDER_KEY,
+        MMA_DAG_PAGE_ORDER_SOURCE,
+        paged_attention_page_order_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+    _hold_paired_knob(
+        config,
+        MMA_DAG_CLIPPED_PAGE_LEAD_KEY,
+        MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT,
+        paged_attention_clipped_page_lead_reason(config),
+        fix_invalid=fix_invalid,
+    )
+    if (
+        MMA_DAG_CLIPPED_PAGE_LEAD_KEY in config
+        and not paged_attention_clipped_page_lead_applies(facts, config)
+    ):
+        config.pop(MMA_DAG_CLIPPED_PAGE_LEAD_KEY)
+    # Behind the raw V ring, beside which the look's stage must fit.
+    _hold_paired_knob(
+        config,
+        MMA_DAG_PARTITION_LOOK_KEY,
+        MMA_DAG_PARTITION_LOOK_GROUP,
+        paged_attention_partition_look_reason(facts, config),
+        fix_invalid=fix_invalid,
+    )
+
+
+# What a persistent partition needs of a config's transport: the two options
+# ``paged_attention_partition_reason`` rules on, and the read overlap, which
+# exists only with the value-metadata transport. The search's step onto a
+# partition and a fixed override both take it from here.
+PARTITION_TRANSPORT = MappingProxyType(
+    {
+        MMA_DAG_QUERY_TMA_KEY: True,
+        MMA_DAG_VALUE_METADATA_SKIP_KEY: False,
+        MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY: False,
+    }
+)
+
+
+# What a boundary prefetch needs of a paired config's transport and
+# partition: the options ``paged_attention_boundary_prefetch_reason`` reads.
+# The search's step onto pages and a fixed override both take it through
+# ``boundary_prefetch_needs``, which adds the capture policy on a grid of
+# fewer units than SMs. Like a partition's transport it names no register
+# split: pages run under each.
+BOUNDARY_PREFETCH_ROLE = MappingProxyType(
+    {
+        MMA_DAG_VALUE_METADATA_SKIP_KEY: False,
+        MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY: False,
+        MMA_DAG_PARTITION_KEY: MMA_DAG_PARTITION_ITEM,
+        MMA_DAG_PARTITION_SKEW_KEY: 0,
+    }
+)
+
+
+def boundary_prefetch_needs(form: str | None) -> dict[str, object]:
+    """What pages need of a paired config on a grid whose prefetch has the
+    form ``form`` (``PagedAttentionScheduleFacts.boundary_prefetch_form``):
+    the role's transport and partition (``BOUNDARY_PREFETCH_ROLE``) and, in
+    the form of a grid of fewer units than SMs, the capture policy
+    (``CAPTURE_POLICY``).
+
+    The one statement of it, so that a search's step onto pages
+    (``CuteConfigGenerationExtension._prefetch_neighbor_updates``) takes
+    exactly what a fixed override is held to
+    (``search_surface.reconcile_overridden_boundary_prefetch``)."""
+    needed: dict[str, object] = dict(BOUNDARY_PREFETCH_ROLE)
+    if form == BOUNDARY_PREFETCH_SIBLING:
+        needed.update(CAPTURE_POLICY)
+    return needed
+
+
+def boundary_prefetch_cold_needs(form: str | None, pages: object) -> dict[str, object]:
+    """What a depth of the sibling prefetch in a cold launch needs of a
+    paired config that prefetches ``pages`` pages per served unit: what the
+    pages need (``boundary_prefetch_needs``) and the pages themselves. A
+    config without pages takes the first page count the option has, the
+    one the prefetch seeds lead with.
+
+    The one statement of it, for a search's step onto a depth
+    (``CuteConfigGenerationExtension._prefetch_neighbor_updates``) and a
+    fixed override (``search_surface.reconcile_overridden_boundary_prefetch``).
+    """
+    needed = boundary_prefetch_needs(form)
+    needed[MMA_DAG_BOUNDARY_PREFETCH_KEY] = (
+        pages
+        if type(pages) is int and pages != 0
+        else next(page for page in MMA_DAG_BOUNDARY_PREFETCH_CHOICES if page)
+    )
+    return needed
+
+
+def boundary_prefetch_ahead_needs() -> dict[str, object]:
+    """What a distance of the range-ahead prefetch needs of a paired
+    config: the balanced partition, whose spare warp runs the role, and
+    what that partition needs of the transport (``PARTITION_TRANSPORT``).
+    It names no skew: the role serves under each.
+
+    The one statement of it, for a search's step onto a distance
+    (``CuteConfigGenerationExtension._prefetch_ahead_neighbor_updates``)
+    and a fixed override
+    (``search_surface.reconcile_overridden_boundary_prefetch_ahead``)."""
+    return {MMA_DAG_PARTITION_KEY: MMA_DAG_PARTITION_BALANCED, **PARTITION_TRANSPORT}
+
+
+# What a paired config that leaves out one of the options the needs here
+# name has of it: the option's default. A fixed override's reconciliation
+# compares a candidate that does not name an option against this
+# (``search_surface._reconcile_overridden_paired_knob``), since what a knob
+# needs is not always a default: a cold depth needs pages. The capture
+# policy's own three options are not listed: a candidate takes each of them
+# by name.
+# A ring counted in tiles needs a persistent partition with its query TMA
+# and the default depth in pages. The query TMA's entry is there for that
+# lookup and never decides: a normalized candidate always names the option
+# where the kernel has the query TMA.
+# A distance of the range-ahead prefetch needs the balanced partition, with
+# the same transport.
+PAIRED_NEED_DEFAULTS = MappingProxyType(
+    {
+        MMA_DAG_QUERY_TMA_KEY: False,
+        MMA_DAG_VALUE_METADATA_SKIP_KEY: False,
+        MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY: False,
+        MMA_DAG_PARTITION_KEY: MMA_DAG_PARTITION_ITEM,
+        MMA_DAG_PARTITION_SKEW_KEY: 0,
+        MMA_DAG_BOUNDARY_PREFETCH_KEY: 0,
+        MMA_DAG_VALUE_RING_KEY: PAIRED_DEFAULT_VALUE_RING,
+        CUTE_PDL_SPREAD_KEY: False,
+    }
+)
+
+
+def _paired_loader_needs(one_unit_per_cta: bool) -> dict[str, object]:
+    """What an option of the paired body's own loader needs of a config
+    beyond the paired schedule: no value-metadata transport and, where
+    ``one_unit_per_cta``, the partition of one unit per CTA."""
+    needed: dict[str, object] = {
+        MMA_DAG_VALUE_METADATA_SKIP_KEY: False,
+        MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY: False,
+    }
+    if one_unit_per_cta:
+        needed[MMA_DAG_PARTITION_KEY] = MMA_DAG_PARTITION_ITEM
+        needed[MMA_DAG_PARTITION_SKEW_KEY] = 0
+    return needed
+
+
+def page_order_needs(
+    attention: PagedAttentionScheduleFacts | None, order: object
+) -> dict[str, object]:
+    """What the page order ``order``, other than the source's, needs of a
+    paired config on this bind: the options
+    ``paged_attention_page_order_reason`` reads. No value-metadata
+    transport, and one unit per CTA unless the bind runs the order on every
+    partition (``paged_attention_page_order_choices``): the warp that sorts
+    a bucketed order is the value-metadata actor's and the spare one of a
+    persistent partition, and the reversed walk runs on the persistent
+    partitions only of a grid that holds more units than SMs. On such a
+    grid the walk takes no partition, so a config in reversed order keeps
+    the partition it has; everywhere else an order takes one unit per CTA
+    from every config, whatever partition it is on.
+
+    The one statement of it, so that a search's step onto an order
+    (``CuteConfigGenerationExtension._page_order_neighbor_updates``) takes
+    exactly what a fixed override is held to
+    (``search_surface.reconcile_overridden_page_order``). It names no
+    dependent-launch policy, register split, V lag or ring depth: the
+    orders run under each."""
+    return _paired_loader_needs(
+        not all(
+            order
+            in paged_attention_page_order_choices(
+                attention, MMA_DAG_PASS_WARPS_ATTENTION_PAIRED, False, partition
+            )
+            for partition in (
+                MMA_DAG_PARTITION_ITEM,
+                MMA_DAG_PARTITION_WHOLE,
+                MMA_DAG_PARTITION_BALANCED,
+            )
+        )
+    )
+
+
+def value_ring_needs(
+    attention: PagedAttentionScheduleFacts | None, ring: object, partition: object
+) -> dict[str, object]:
+    """What a raw V ring of ``ring`` pages per head needs of a paired config
+    whose partition is ``partition``: no value-metadata transport, whose
+    actor walks the ring at its default depth, and one unit per CTA where
+    that partition's CTA does not hold the depth in the device's shared
+    memory (``paged_attention_value_ring_choices``).
+
+    The one statement of it, so that a search's step onto a depth
+    (``CuteConfigGenerationExtension._value_ring_neighbor_updates``) takes
+    exactly what a fixed override is held to
+    (``search_surface.reconcile_overridden_value_ring``). Like a
+    partition's transport it names no register split and no V lag: the
+    depth runs under each."""
+    return _paired_loader_needs(
+        ring
+        not in paged_attention_value_ring_choices(
+            attention, MMA_DAG_PASS_WARPS_ATTENTION_PAIRED, False, partition
+        )
+    )
+
+
+def value_ring_tiles_needs(
+    attention: PagedAttentionScheduleFacts | None, tiles: object, partition: object
+) -> dict[str, object]:
+    """What a raw V ring of ``tiles`` tiles needs of a paired config whose
+    partition is ``partition``: no value-metadata transport, the default
+    depth in pages, and a persistent partition whose CTA holds the count
+    (``paged_attention_value_ring_tiles_choices``). A config on such a
+    partition keeps it; one with one unit per CTA, or on a partition
+    without room, takes the first that has room, the balanced one ahead of
+    whole units, with what that partition needs of the transport
+    (``PARTITION_TRANSPORT``).
+
+    The one statement of it, for a search's step onto a count
+    (``CuteConfigGenerationExtension._value_ring_tiles_neighbor_updates``)
+    and a fixed override
+    (``search_surface.reconcile_overridden_value_ring_tiles``)."""
+    needed: dict[str, object] = {
+        MMA_DAG_VALUE_METADATA_SKIP_KEY: False,
+        MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY: False,
+        MMA_DAG_VALUE_RING_KEY: PAIRED_DEFAULT_VALUE_RING,
+    }
+
+    def holds(candidate: object) -> bool:
+        return tiles in paged_attention_value_ring_tiles_choices(
+            attention, MMA_DAG_PASS_WARPS_ATTENTION_PAIRED, False, candidate
+        )
+
+    if not holds(partition):
+        for candidate in (MMA_DAG_PARTITION_BALANCED, MMA_DAG_PARTITION_WHOLE):
+            if holds(candidate):
+                needed[MMA_DAG_PARTITION_KEY] = candidate
+                needed.update(PARTITION_TRANSPORT)
+                break
+    return needed
+
+
+def partition_look_needs() -> dict[str, object]:
+    """What the spare warp's look for a unit's lowest part
+    (``cute_mma_dag_partition_look="spare"``) needs of a paired config: the
+    balanced partition, the only one that splits units, and what that
+    partition needs of the transport (``PARTITION_TRANSPORT``). It names no
+    skew and no ring: where the config's raw V ring leaves the look's stage
+    no room, the config contract refuses the look
+    (``paged_attention_partition_look_reason``).
+
+    The one statement of it, for a search's step onto the look
+    (``CuteConfigGenerationExtension._partition_look_neighbor_updates``)
+    and a fixed override
+    (``search_surface.reconcile_overridden_partition_look``)."""
+    return {
+        MMA_DAG_PARTITION_KEY: MMA_DAG_PARTITION_BALANCED,
+        **PARTITION_TRANSPORT,
+    }
+
+
+# The partition a search samples a deeper raw V ring on: one unit per CTA
+# alone. A persistent CTA that has room for the depth is slower with it
+# (B200, the six ``balanced`` configs of 200 and 320 requests at 32 query
+# columns: 4.3 to 12.8 us more per call of 647 to 762), and a cold search of
+# such a kernel spent 467 of its 576 attention configs on it. So a search's
+# step onto a depth takes this whatever room the config's partition has
+# (``CuteConfigGenerationExtension._value_ring_neighbor_updates``), and its
+# rows on a persistent partition hold the default depth
+# (``_repair_value_ring``). The config contract and a fixed override keep
+# what ``value_ring_needs`` states: a depth wherever the CTA holds it.
+SEARCHED_VALUE_RING_PARTITION = MappingProxyType(
+    {
+        MMA_DAG_PARTITION_KEY: MMA_DAG_PARTITION_ITEM,
+        MMA_DAG_PARTITION_SKEW_KEY: 0,
+    }
+)
+
+
+def take_overridden_partition_transport(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Give a paired candidate what the work partition or range skew that
+    ``overrides``, already layered over it, select needs of it.
+
+    A persistent partition requests each unit's queries by TMA and has no
+    value-metadata actor, and a range skew belongs to the balanced
+    partition (``paged_attention_partition_reason``,
+    ``paged_attention_partition_skew_reason``). A search steps onto either
+    together with those prerequisites
+    (``CuteConfigGenerationExtension._partition_neighbor_updates``). A fixed
+    override is no step: layered over a complete candidate it was rejected
+    wherever the candidate's own transport differed, so
+    ``cute_mma_dag_partition="balanced"`` kept only the paired seeds that
+    already had the query TMA, and a skew alone only the balanced seeds:
+    none where every unit has an SM, which left a search without the paired
+    schedule.
+
+    Under such an override a candidate on the paired schedule therefore
+    takes what the search's step takes: the balanced partition under a skew
+    other than zero, then the query TMA, and it drops the value-metadata
+    transport and its read overlap. A candidate's own skew that the
+    overridden partition cannot apply is dropped, as a key clip that no
+    longer fits is (``rederive_overridden_key_clip``).
+
+    Nothing else changes. An overridden option is never changed, so an entry
+    that names a partition together with a transport that cannot run it is
+    still rejected; a candidate on another schedule is left to that body's
+    rule, whose only partition is one unit per CTA; and a partition or skew
+    the bind does not offer is left for validation to reject."""
+    facts = config_spec.cute_mma_dag_facts
+    named_partition = MMA_DAG_PARTITION_KEY in overrides
+    named_skew = MMA_DAG_PARTITION_SKEW_KEY in overrides
+    if facts is None or not (named_partition or named_skew):
+        return
+    pass_warps = config.get(MMA_DAG_PASS_WARPS_KEY)
+    if pass_warps != MMA_DAG_PASS_WARPS_ATTENTION_PAIRED:
+        return
+    partitions = paged_attention_partition_choices(facts, pass_warps)
+    skew = config.get(MMA_DAG_PARTITION_SKEW_KEY, 0)
+    if named_skew and not named_partition:
+        if (
+            type(skew) is int
+            and skew != 0
+            and MMA_DAG_PARTITION_BALANCED in partitions
+            and skew
+            in paged_attention_partition_skew_choices(facts, MMA_DAG_PARTITION_BALANCED)
+        ):
+            config[MMA_DAG_PARTITION_KEY] = MMA_DAG_PARTITION_BALANCED
+    partition = config.get(MMA_DAG_PARTITION_KEY, MMA_DAG_PARTITION_ITEM)
+    if type(partition) is not str or partition not in partitions:
+        return
+    if not named_skew and (
+        type(skew) is not int
+        or skew not in paged_attention_partition_skew_choices(facts, partition)
+    ):
+        config.pop(MMA_DAG_PARTITION_SKEW_KEY, None)
+    if partition == MMA_DAG_PARTITION_ITEM:
+        return
+    for key, value in PARTITION_TRANSPORT.items():
+        if key not in overrides and (value or config.get(key, False) is not False):
+            config[key] = value
+
+
+def drop_paired_knob_pins(
+    base: dict[str, object], promoted: Mapping[str, object]
+) -> None:
+    """Drop ``base``'s paired knobs where ``promoted``, layered over it next,
+    selects the paired schedule (``ConfigSpec.promoted_default_values``).
+
+    The base default runs another body, which pinned them. A pin left in
+    place reads as a choice of the promoted config, so a knob that config
+    does not name would keep the other body's identity instead of the paired
+    schedule's default: the final join of a schedule that retires its
+    allocation early. Without the pins, normalization derives those
+    defaults."""
+    if promoted.get(MMA_DAG_PASS_WARPS_KEY) != MMA_DAG_PASS_WARPS_ATTENTION_PAIRED:
+        return
+    for key, _pin in _PAIRED_KNOB_PINS:
+        base.pop(key, None)
+
+
+# The options that select the paired schedule, and the dependent-launch
+# policy a proved kernel runs it under by default, spread padding included.
+# Every rule about that policy reads these tables: what a config must hold to
+# keep it (``CAPTURE_POLICY_REQUIREMENTS``), which schedule a kernel is on
+# (``paired_capture_schedule``) and what a search that does not sample the
+# policy keeps (``kept_capture_policy``).
+PAIRED_CAPTURE_SCHEDULE = MappingProxyType(
+    {
+        MMA_DAG_KEY: MMA_DAG_TCGEN05,
+        MMA_DAG_PASS_WARPS_KEY: MMA_DAG_PASS_WARPS_ATTENTION_PAIRED,
+    }
+)
+CAPTURE_POLICY = MappingProxyType(
+    {**CUTE_PDL_CAPTURE_DEFAULT, CUTE_PDL_SPREAD_KEY: False}
+)
+# What the guarded capture policy needs of a config: its own options and the
+# options ``capture_overlap_eligible`` reads.
+CAPTURE_POLICY_REQUIREMENTS = MappingProxyType(
+    {**CAPTURE_POLICY, **PAIRED_CAPTURE_SCHEDULE}
+)
+
+
+def paired_capture_schedule(available: bool, config: Mapping[str, object]) -> bool:
+    """Whether ``config`` selects the proved paired schedule of a kernel
+    whose capture-time dependency proof exists (a single paired root without
+    explicit dependent-launch markers).
+
+    ``available`` is the kernel's side of the rule,
+    ``capture_policy_available`` of a binding; the rest reads ``config``
+    alone. Every rule about the guarded policy takes that one fact as an
+    argument: the rules are also asked what a config does on a kernel that
+    has the proof, whatever binding is at hand
+    (``search_surface._held_capture_overrides``)."""
+    return available and all(
+        config.get(key) == value for key, value in PAIRED_CAPTURE_SCHEDULE.items()
+    )
+
+
+def capture_overlap_eligible(available: bool, config: Mapping[str, object]) -> bool:
+    """Whether the rest of ``config`` permits capture overlap on a kernel
+    whose ``capture_policy_available`` is ``available``: the proved paired
+    schedule under ``cute_pdl``, without spread padding, releasing where a
+    capture launch can.
+
+    The one statement of that rule: normalization asks it, and so do code
+    generation and every hook that acts on the guarded policy, such as the
+    one that declines the policy under a contradicting override (in a
+    search candidate and in a config no search produced), through
+    ``carries_capture_overlap``."""
+    return (
+        paired_capture_schedule(available, config)
+        and config.get("cute_pdl") is True
+        and not config.get(CUTE_PDL_SPREAD_KEY)
+        and config.get("cute_pdl_release", CUTE_PDL_RELEASE_DEFAULT)
+        in CUTE_PDL_CAPTURE_RELEASE_CHOICES
+    )
+
+
+def carries_capture_overlap(available: bool, config: Mapping[str, object]) -> bool:
+    """Whether ``config``, normalized or a candidate under its overrides,
+    launches with the guarded capture overlap on a kernel whose
+    ``capture_policy_available`` is ``available``: it asks for the overlap
+    and the rest of it permits that (``capture_overlap_eligible``)."""
+    overlap = config.get(CUTE_PDL_CAPTURE_OVERLAP_KEY) is True
+    return overlap and capture_overlap_eligible(available, config)
+
+
+def carried_capture_policies() -> tuple[dict[str, object], ...]:
+    """The options ``carries_capture_overlap`` reads, as every normalized
+    config that launches with the guarded overlap can state them: the paired
+    schedule under ``cute_pdl`` with the overlap, on each release a capture
+    launch can use or none named (the automatic one), spread padding off or
+    not named."""
+    carried = {
+        **PAIRED_CAPTURE_SCHEDULE,
+        "cute_pdl": True,
+        CUTE_PDL_CAPTURE_OVERLAP_KEY: True,
+    }
+    policies: list[dict[str, object]] = []
+    for release in (None, *CUTE_PDL_CAPTURE_RELEASE_CHOICES):
+        for spread in (None, False):
+            policy: dict[str, object] = dict(carried)
+            if release is not None:
+                policy["cute_pdl_release"] = release
+            if spread is not None:
+                policy[CUTE_PDL_SPREAD_KEY] = spread
+            policies.append(policy)
+    return tuple(policies)
+
+
+def kept_capture_policy(
+    config_spec: ConfigSpec, overrides: Mapping[str, object]
+) -> dict[str, object] | None:
+    """The dependent-launch options of every candidate on the proved paired
+    schedule in a search that does not sample them: the default policy with
+    the options ``overrides`` name as they state them. ``None`` where
+    nothing is kept: the search owns the policy, the kernel has no capture
+    contract, or the overrides decline the policy or select another
+    schedule.
+
+    Eager timing cannot rank the capture policy: the guard grants its
+    overlap only inside a captured graph, so the knob reads as a tie, or as
+    a loss by the capture test's host time on a host-bound kernel, and a
+    search that steps to ``cute_pdl=False`` returns a config without the
+    overlap the default has. The policy is searched only where the
+    benchmark observes it
+    (``ConfigSpec.cute_pdl_capture_overlap_searched``).
+
+    A fixed override states the option it names and nothing else. While the
+    overridden options still form a guarded policy (``cute_pdl`` and the
+    overlap on, no spread padding, a release a capture launch can use), the
+    options the overrides leave out keep their default: under
+    ``cute_pdl_release="auto"`` a search cannot step off the overlap any
+    more than without the override. An override the policy cannot keep
+    declines it instead (``_decline_overridden_capture_policy``), and
+    nothing is kept. Which overrides those are is decided by the rule
+    normalization and the decline hook apply (``capture_overlap_eligible``),
+    so no policy is kept that they reject.
+
+    Three repairs apply the answer. A flat config is repaired wherever it is
+    made or decoded (``CuteConfigGenerationExtension.repair_flat_config``).
+    The overrides are layered over the decoded config afterwards, so a
+    candidate that an override puts on the paired schedule is repaired once
+    more there (``_keep_overridden_capture_policy``). A proposal from
+    outside the flat fields, which is never decoded from a flat config, is
+    repaired where its search admits it
+    (``_hold_proposed_capture_policy``)."""
+    if config_spec.cute_pdl_capture_overlap_searched:
+        return None
+    # The paired schedule and its policy as the overrides state them: kept
+    # while that is still a guarded policy.
+    stated = {
+        key: overrides.get(key, value)
+        for key, value in CAPTURE_POLICY_REQUIREMENTS.items()
+    }
+    if not carries_capture_overlap(capture_policy_available(config_spec), stated):
+        return None
+    return {key: stated[key] for key in CAPTURE_POLICY}
+
+
+def key_clip_choices(
+    config_spec: ConfigSpec, config: Mapping[str, object]
+) -> tuple[str, ...]:
+    """The key clips the schedule and value transport ``config`` selects can
+    run, its default first."""
+    facts = config_spec.cute_mma_dag_facts
+    assert facts is not None
+    return paged_attention_key_clip_choices(
+        facts.attention,
+        config.get(MMA_DAG_PASS_WARPS_KEY),
+        config.get(MMA_DAG_VALUE_METADATA_SKIP_KEY),
+    )
+
+
+# What a shifted key clip needs of a config: the options
+# ``paged_attention_key_clip_choices`` reads.
+_KEY_CLIP_REQUIREMENTS = MappingProxyType(
+    {
+        MMA_DAG_PASS_WARPS_KEY: MMA_DAG_PASS_WARPS_ATTENTION_PAIRED,
+        MMA_DAG_VALUE_METADATA_SKIP_KEY: False,
+    }
+)
+
+
+def _paired_by_override_alone(
+    config: Mapping[str, object], overrides: Mapping[str, object]
+) -> bool:
+    """Whether ``overrides``, already layered over ``config``, are what put
+    it on the paired schedule, as far as the candidate still shows.
+
+    A candidate is decoded before the overrides are layered over it, and a
+    row on another body has every paired knob pinned by then
+    (``_pin_paired_knobs``). So an override that names the schedule, over a
+    candidate whose paired knobs all hold their pins where the overrides
+    leave them alone, marks a candidate that body pinned. A paired row that
+    chose every pin itself reads the same; any other paired row differs in
+    a knob."""
+    return any(key in overrides for key in PAIRED_CAPTURE_SCHEDULE) and all(
+        config.get(name, pin) == pin
+        for name, pin in _PAIRED_KNOB_PINS
+        if name not in overrides
+    )
+
+
+def rederive_overridden_key_clip(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Drop the key clip of a candidate where ``overrides``, already layered
+    over it, select options that cannot run it, or put the candidate on the
+    paired schedule with the clip another body pinned.
+
+    The clips a config may name follow its other options: only the paired
+    loader shifts a tile, and value-metadata transport keeps whole tiles.
+    Strict normalization treats the two differently. A clip named together
+    with value metadata is rejected, like a clip the kernel offers under no
+    schedule. A clip on another body is not an error: that body pins it to
+    ``off``, as it pins every paired knob (``_pin_paired_knobs``).
+
+    A complete candidate carries a clip that fits its own options; for a
+    windowed kernel that is usually ``leading``, the default no compiler
+    seed spells out. An override that turns value metadata on without
+    naming a clip would leave that clip behind to be rejected: under
+    ``cute_mma_dag_value_metadata_skip=True`` seed transfer dropped every
+    paired seed of a windowed fast_math kernel, also where the same entry
+    selects another schedule, because the transport check precedes the pin.
+    An override of the schedule alone needs no help here: the pin gives the
+    same config with the clip or without it.
+
+    The clip that no longer fits is dropped, so normalization derives the
+    default of the overridden config, as for a config that names the
+    override and no clip. A clip the overridden config still admits stays,
+    also where it was the default of the options the override replaced
+    (whole tiles under an override that turns value metadata off), and an
+    overridden clip is never dropped. A candidate that never admitted its
+    clip is left for validation to reject where the options at fault are
+    its own, those the overrides do not name. Where an override names the
+    option at fault, the candidate's own value is gone by the time this
+    hook runs, and the option is read as the value a shifted clip needs: a
+    config that names a clip of both sides beside value metadata, an error
+    on its own, loses the clip under the override
+    ``cute_mma_dag_value_metadata_skip=True`` like a seed whose clip the
+    override displaced.
+
+    The other direction is an override that selects the paired schedule
+    over a candidate of another body: a compiler seed of the plain attention
+    schedule, a random row whose own schedule slot holds another value. That
+    body pinned the clip to whole tiles, which the paired schedule admits,
+    so nothing is rejected, but the pin would read as the candidate's
+    choice, and every seed the override moves would start without the clip
+    a windowed kernel defaults to. Where the candidate shows that the
+    override alone put it there (``_paired_by_override_alone``), the pinned
+    clip is dropped as well and the paired default is derived. A paired
+    candidate that names another paired knob keeps the whole tiles it
+    chose."""
+    fragment = config_spec.cute_mma_dag_key_clip
+    if fragment is None or MMA_DAG_KEY_CLIP_KEY in overrides:
+        return
+    clip = config.get(MMA_DAG_KEY_CLIP_KEY)
+    if clip is None:
+        return
+    choices = key_clip_choices(config_spec, config)
+    if clip in choices:
+        if clip != choices[0] and _paired_by_override_alone(config, overrides):
+            del config[MMA_DAG_KEY_CLIP_KEY]
+        return
+    # The candidate as it was where an override now sits: it carried the
+    # clip only if its own options satisfy what a shifted clip needs.
+    carried = {
+        **config,
+        **{
+            name: value
+            for name, value in _KEY_CLIP_REQUIREMENTS.items()
+            if name in overrides
+        },
+    }
+    if clip in key_clip_choices(config_spec, carried):
+        del config[MMA_DAG_KEY_CLIP_KEY]
 
 
 def _normalize_cute_mma_dag(
@@ -582,18 +1626,26 @@ def _normalize_cute_mma_dag(
         (MMA_DAG_EXCHANGE_KEY, config_spec.cute_mma_dag_exchange),
         (MMA_DAG_PASS_WARPS_KEY, config_spec.cute_mma_dag_pass_warps),
         (MMA_DAG_LOADS_KEY, config_spec.cute_mma_dag_loads),
+        (MMA_DAG_SLOT_RELEASE_KEY, config_spec.cute_mma_dag_slot_release),
+        (MMA_DAG_UNROLL_KEY, config_spec.cute_mma_dag_unroll),
         (MMA_DAG_AUX_KEY, config_spec.cute_mma_dag_aux),
         (MMA_DAG_DERIVED_KEY, config_spec.cute_mma_dag_derived),
         (MMA_DAG_EPILOGUE_KEY, config_spec.cute_mma_dag_epilogue),
         (MMA_DAG_LOOKAHEAD_KEY, config_spec.cute_mma_dag_lookahead),
     ):
         if fragment is None:
-            # The aux / epilogue knob has no subject here: inert, no
-            # choices.
-            assert key in (MMA_DAG_AUX_KEY, MMA_DAG_EPILOGUE_KEY)
+            # The aux / epilogue / slot release knob has no subject here:
+            # inert, no choices.
+            assert key in (
+                MMA_DAG_AUX_KEY,
+                MMA_DAG_EPILOGUE_KEY,
+                MMA_DAG_SLOT_RELEASE_KEY,
+            )
             config[key] = (
                 MMA_DAG_AUX_CHOICES[0]
                 if key == MMA_DAG_AUX_KEY
+                else MMA_DAG_SLOT_RELEASE_BARRIER
+                if key == MMA_DAG_SLOT_RELEASE_KEY
                 else MMA_DAG_EPILOGUE_ROW
             )
             continue
@@ -617,6 +1669,11 @@ def _normalize_cute_mma_dag(
             config_spec.cute_mma_dag_probability_schedule,
             MMA_DAG_PROBABILITY_SCHEDULE_SERIAL,
         ),
+        (
+            MMA_DAG_REGISTER_QUOTAS_KEY,
+            config_spec.cute_mma_dag_register_quotas,
+            MMA_DAG_REGISTER_QUOTAS_DEFAULT,
+        ),
     ):
         if fragment is not None or key in config:
             value = config.setdefault(key, default)
@@ -629,24 +1686,54 @@ def _normalize_cute_mma_dag(
                 config[key] = default
             if fragment is None:
                 config.pop(key, None)
-    for key, fragment in (
-        (MMA_DAG_SLEEP_WAITS_KEY, config_spec.cute_mma_dag_sleep_waits),
+    clip_fragment = config_spec.cute_mma_dag_key_clip
+    if clip_fragment is not None or MMA_DAG_KEY_CLIP_KEY in config:
+        # A named clip must be one the paired loader runs with this config's
+        # value transport (the value-metadata actor copies unshifted scale
+        # words: whole tiles by default, and a named clip is rejected). A
+        # body other than the paired one then pins it to off, like every
+        # paired knob (``_pin_paired_knobs``).
+        clips = paged_attention_key_clip_choices(
+            facts.attention,
+            MMA_DAG_PASS_WARPS_ATTENTION_PAIRED,
+            config.get(MMA_DAG_VALUE_METADATA_SKIP_KEY),
+        )
+        clip = config.setdefault(MMA_DAG_KEY_CLIP_KEY, clips[0])
+        if type(clip) is not str or clip not in clips:
+            if not fix_invalid:
+                raise InvalidConfig(
+                    f"{MMA_DAG_KEY_CLIP_KEY} must be one of {clips!r}, got {clip!r}"
+                )
+            config[MMA_DAG_KEY_CLIP_KEY] = clips[0]
+        if clip_fragment is None:
+            config.pop(MMA_DAG_KEY_CLIP_KEY, None)
+    # The paired schedule retires its allocation early unless the config says
+    # otherwise; every other body has no such phase.
+    retires_early = paged_attention_early_retirement_default(
+        config.get(MMA_DAG_PASS_WARPS_KEY)
+    )
+    for key, fragment, default in (
+        (MMA_DAG_SLEEP_WAITS_KEY, config_spec.cute_mma_dag_sleep_waits, False),
         (
             MMA_DAG_EARLY_TMEM_RETIREMENT_KEY,
             config_spec.cute_mma_dag_early_tmem_retirement,
+            retires_early,
         ),
-        (MMA_DAG_QUERY_TMA_KEY, config_spec.cute_mma_dag_query_tma),
+        (MMA_DAG_QUERY_TMA_KEY, config_spec.cute_mma_dag_query_tma, False),
     ):
         if fragment is not None or key in config:
-            value = config.setdefault(key, False)
+            value = config.setdefault(key, default)
             if type(value) is not bool or (fragment is None and value):
                 if not fix_invalid:
                     raise InvalidConfig(
                         f"{key} needs a bool and a supported paired transport, got {value!r}"
                     )
-                config[key] = False
+                # What leaving the key out gives. Without the fragment the
+                # option is off, and the key is dropped below.
+                config[key] = False if fragment is None else default
             if fragment is None:
                 config.pop(key, None)
+    _normalize_partition(facts, config, fix_invalid=fix_invalid)
     persistent_fragment = config_spec.cute_mma_dag_persistent
     persistent = config.setdefault(MMA_DAG_PERSISTENT_KEY, 0)
     allowed = (0,) if persistent_fragment is None else persistent_fragment.choices
@@ -713,6 +1800,8 @@ def _normalize_cute_mma_dag(
         config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
         _pin_paired_knobs(config)
         config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+        config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
+        config[MMA_DAG_UNROLL_KEY] = 1
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
         config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
         config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -898,6 +1987,8 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
             config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
             config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+            config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
+            config[MMA_DAG_UNROLL_KEY] = 1
             config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
             config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
             config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -971,7 +2062,7 @@ def _normalize_cute_mma_dag(
     )
     if not facts.identity_candidates and not tcgen05_exchange:
         config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
-    if not facts.staging:
+    if not facts.staging and not facts.element_staging:
         config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
     if not facts.aux_candidates:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
@@ -1001,6 +2092,19 @@ def _normalize_cute_mma_dag(
         loads_subject = facts.tma_ring or facts.fixed_derived
     if not loads_subject:
         config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+    # The slot release has a subject in the warp mode's TMA ring at two
+    # stages or more (the emitter decides per ring whether it applies).
+    if (
+        config[MMA_DAG_KEY] != MMA_DAG_WARP
+        or not facts.tma_ring
+        or config[MMA_DAG_LOADS_KEY] != MMA_DAG_LOADS_TMA
+        or cast("int", config[MMA_DAG_STAGES_KEY]) < 2
+    ):
+        config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
+    # The unroll hint has a subject in the warp mode with a loop (the emitter
+    # applies it to the loops walking a ring).
+    if config[MMA_DAG_KEY] != MMA_DAG_WARP or not facts.loops:
+        config[MMA_DAG_UNROLL_KEY] = 1
     if config[MMA_DAG_KEY] == MMA_DAG_TCGEN05:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
     else:

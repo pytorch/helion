@@ -108,6 +108,16 @@ class CuteStructuralPolicy:
             **{name: getattr(settings, name) for name in CUTE_STRUCTURAL_SETTINGS}
         )
 
+    def matches_settings(self, settings: Settings) -> bool:
+        """Whether ``from_settings(settings)`` is this policy, without
+        building it.  The fields are bools, so identity is equality, and a
+        setting of another type, which ``from_settings`` rejects, matches
+        nothing."""
+        for name in CUTE_STRUCTURAL_SETTINGS:
+            if getattr(settings, name) is not getattr(self, name):
+                return False
+        return True
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class CuteStructuralOrigins:

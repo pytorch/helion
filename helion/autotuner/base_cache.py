@@ -20,11 +20,13 @@ from torch._inductor.codecache import torch_key
 
 from .. import exc
 from .._utils import counters
+from ..runtime.structural_policy import StructuralConfig
 from .base_search import BaseAutotuner
 from .benchmark_provider import _format_selected_multi_shape_measurement
 from .benchmark_provider import _has_valid_multi_shape_measurement
 from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
+from .benchmarking import l2_flush_sweep
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -305,6 +307,26 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
     def get(self) -> Config | None:
         raise NotImplementedError
 
+    def _can_reuse(self, config: Config) -> bool:
+        """A saved search result may depend on host compiler capabilities.
+
+        Asked about the entry as stored, ahead of the backend's hook for
+        unsearched configs (``autotune``): an entry that is unusable on this
+        host is not offered to the hook."""
+        spec = self.autotuner.config_spec
+        # A cache of the application's own may hand back a policy envelope:
+        # the backend answers for its options here, and the envelope for its
+        # policy where the kernel reads the entry (``autotune``).
+        options = config.config if isinstance(config, StructuralConfig) else config
+        return spec.backend.can_reuse_autotune_result(spec, options)
+
+    def _get_usable_config(self) -> Config | None:
+        config = self.get()
+        if config is not None and not self._can_reuse(config):
+            log.info("Ignoring a cached schedule that is unusable on this host")
+            return None
+        return config
+
     @abc.abstractmethod
     def put(self, config: Config) -> None:
         raise NotImplementedError
@@ -358,21 +380,45 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             raise exc.CacheAssertionError(self.kernel.kernel.name)
 
         if not skip_read:
-            if (config := self.get()) is not None:
+            if (config := self._get_usable_config()) is not None:
                 counters["autotune"]["cache_hit"] += 1
                 log.debug("cache hit: %s", str(config))
+                # No search under the kernel's overrides need have written
+                # the entry, and a backend may hold every config the kernel
+                # selects to some of them: this autotuner returns what the
+                # kernel compiles, on a hit as on a miss. ``get`` returns
+                # the entry as stored, and so does a hit for
+                # ``Kernel.autotune_multi``, which asks the hook of each of
+                # its bindings itself.
+                selected = config
+                if not isinstance(self.args, _MultiShapeAutotuneArgs):
+                    selected = self.autotuner.config_spec.unsearched_config(
+                        config, self.autotuner.settings.autotune_config_overrides
+                    )
+                if selected is not config:
+                    # ``set_config`` would have read the entry, where a
+                    # policy envelope answers for its policy; the
+                    # replacement carries none
+                    # (``BoundKernel._unsearched_config``).
+                    self.kernel._normalize_config(config)
                 if self._should_report_cache_hit():
                     kernel_decorator = self.kernel.format_kernel_decorator(
-                        config, self.autotuner.settings
+                        selected, self.autotuner.settings
+                    )
+                    changed = (
+                        ""
+                        if selected is config
+                        else ", as autotune_config_overrides change it"
                     )
                     print(
-                        f"Using cached config:\n\t{kernel_decorator}", file=sys.stderr
+                        f"Using cached config{changed}:\n\t{kernel_decorator}",
+                        file=sys.stderr,
                     )
                     cache_info = self._get_cache_info_message()
                     self.autotuner.log(
                         f"Found cached config for {self.kernel.kernel.name}, skipping autotuning.\n{cache_info}"
                     )
-                return config
+                return selected
 
         counters["autotune"]["cache_miss"] += 1
         log.debug("cache miss")
@@ -405,7 +451,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                             print(f"      Cached:   {cached_val}", file=sys.stderr)
                     if not has_diff:
                         print(
-                            "    (no differences found, likely a hash collision)",
+                            "    (no key differences; the stored result may be unusable on this host)",
                             file=sys.stderr,
                         )
             else:
@@ -685,15 +731,17 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         rebench_autotuner = self._autotuner_factory()
         # ``_prepare`` constructs the ``benchmark_provider``; ``setup`` /
         # ``cleanup`` bracket the provider's lifetime. Mirror the lifecycle
-        # ``BaseSearch.autotune`` runs internally.
-        rebench_autotuner._prepare()
-        rebench_autotuner.benchmark_provider.setup()
-        try:
-            results = rebench_autotuner.benchmark_batch(
-                configs, desc="Best-of-K rebench"
-            )
-        finally:
-            rebench_autotuner.benchmark_provider.cleanup()
+        # ``BaseSearch.autotune`` runs internally, its timers' L2 flush
+        # sweep included (``autotune_l2_flush_sweep``).
+        with l2_flush_sweep(rebench_autotuner.settings.autotune_l2_flush_sweep):
+            rebench_autotuner._prepare()
+            rebench_autotuner.benchmark_provider.setup()
+            try:
+                results = rebench_autotuner.benchmark_batch(
+                    configs, desc="Best-of-K rebench"
+                )
+            finally:
+                rebench_autotuner.benchmark_provider.cleanup()
         return [r.perf for r in results]
 
 

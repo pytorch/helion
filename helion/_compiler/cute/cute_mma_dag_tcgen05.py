@@ -128,6 +128,7 @@ from .cute_mma_dag import Reason
 from .cute_mma_dag import Store
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_call
+from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
 from .cute_mma_dag import mma_dag_ctas_per_sm
 from .cute_mma_dag import staged_store_reason
@@ -144,6 +145,7 @@ from .cute_mma_dag_emitter_base import _TmaMap
 from .cute_mma_dag_emitter_base import tma_wrapper_plan
 from .cute_warp_mma_gemm import _swizzled_chunk
 from .matmul_utils import strip_new_vars
+from .mma_support import cute_fp32_dot_uses_3xtf32
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
@@ -453,9 +455,11 @@ def derived_items(
 
 def _tma_dims(access: Access) -> tuple[int, ...]:
     """The tensor dims of ``access`` in TMA order (innermost first), unit
-    dims dropped."""
-    sizes = [int(s) for s in access.fake.shape]
-    dims = [d for d in range(len(sizes)) if sizes[d] != 1]
+    dims dropped.  A dim is a unit dim when it is provably 1
+    (``_static_int``, which installs no guard): reading a runtime size (a
+    dynamic-shape kernel's M) as an int would guard the binding on its
+    hint."""
+    dims = [d for d, size in enumerate(access.fake.shape) if _static_int(size) != 1]
     dims.sort(key=lambda d: access.strides[d])
     return tuple(dims)
 
@@ -481,6 +485,13 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # and so is a windowed store (rows at a runtime offset under a
         # runtime limit: the TMA / staged stores here do not drop rows).
         return None
+    if any(dot.a.dtype == torch.int8 for dot in program.dots) or (
+        cute_fp32_dot_uses_3xtf32()
+        and any(dot.a.dtype == torch.float32 for dot in program.dots)
+    ):
+        # The int8 dots and the 3xTF32 fp32 dots run on the warp emitter's
+        # INT8 / split-TF32 mma.sync forms only.
+        return None
     if program.windowed:
         # A windowed load (its tile's rows at a runtime offset, zero at and
         # past a runtime limit) is the region renderer's: its TMA box lands
@@ -502,7 +513,18 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
                 ):
                     return None
     from .cute_mma_dag import cluster_split_axis
+    from .cute_mma_dag import padded_row_axes
 
+    if padded_row_axes(program):
+        # A padded row (a K of 49 on a 64-wide row) stays with the warp
+        # emitter, whose staging guards the elements past the extent
+        # (``in_bounds``). The tensor-memory renderers keep whole tiles: their
+        # synchronous pass of a [1024, 49] bf16 A (98-byte rows, which TMA
+        # cannot fetch) in a loop over N tiles loads every column up to 63,
+        #     md_lo = _helion_mma_dag.ldg_bf16_as_f32(md_base + cutlass.Int64(md_spr_t0_0) * 98 + cutlass.Int64(md_spc_t0_0) * 4, nc=True)
+        # reading the next row's elements into columns 49-63 and, from the
+        # last row, past the tensor.
+        return None
     vector_steps = (*program.reduces, *program.vec_ops, *program.vec_stores)
     split = cluster_split_axis(program)
     if (
@@ -3459,18 +3481,25 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         idx_base: str,
         threads: int,
         fence: bool = True,
-    ) -> None:
+    ) -> bool:
         """Every pass of ``tiles`` by the ``threads`` threads with local
         index ``idx_base``: ``wait`` (the TMA of in-place rewrites), the
         passes, then publish the generic writes to the async proxy (unless
         a later fence of the same threads precedes the reading batch).
         Under ``pass_guard`` the passes (and their internal barrier, a
         named barrier over the pass threads) run on the pass threads alone;
-        the wait stays with every thread."""
-        if wait is not None and any(
+        the wait stays with every thread.
+
+        Returns whether ``wait`` was emitted. It is only where a pass
+        rewrites what the TMA delivered; a tile the TMA delivers and no
+        pass touches is still in flight behind passes that only write
+        other tiles, and its readers are the caller's to hold back."""
+        waited = wait is not None and any(
             tile.route in (ROUTE_INPLACE, ROUTE_CONVERT, ROUTE_DERIVED)
             for tile in tiles
-        ):
+        )
+        if waited:
+            assert wait is not None
             self.emit(wait)
         guard = self.pass_guard(threads)
         sync = self.sync
@@ -3494,6 +3523,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                     self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
         finally:
             self.sync = sync
+        return waited
 
     def emit_derived_pass(
         self, tile: Tcgen05Tile, stage: str, idx_base: str, threads: int
@@ -4128,6 +4158,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                                     init.dtype,
                                     paired,
                                     readonly=self.readonly(init),
+                                    hi_address=self.pair_hi_address(
+                                        init, tuple(coords)
+                                    ),
                                 )
                                 self.emit(f"{name}[{j}] = cutlass.Float32({lo})")
                                 self.emit(f"{name}[{j + 1}] = cutlass.Float32({hi})")
@@ -4176,14 +4209,21 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             self.slot_regs[target] = prefix
             loaded.add(target)
 
-    def derived_pair_address(self, step: Derived, access: Access, col: int) -> str:
-        """Address of the pair ``(col, col + 1)`` of the derived value's
+    def derived_pair_coords(
+        self, step: Derived, access: Access, col: int
+    ) -> tuple[str, ...]:
+        """Coordinates of the pair ``(col, col + 1)`` of the derived value's
         2-D tile input in this thread's row."""
         coords = ["0"] * len(access.dims)
         positions = access.tile_positions
         coords[positions[0]] = self.row_var(step.slot)
         coords[positions[1]] = self.col_expr(step.slot, col)
-        return self.address(access, tuple(coords))
+        return tuple(coords)
+
+    def derived_pair_address(self, step: Derived, access: Access, col: int) -> str:
+        """Address of the pair ``(col, col + 1)`` of the derived value's
+        2-D tile input in this thread's row."""
+        return self.address(access, self.derived_pair_coords(step, access, col))
 
     def emit_derived_prefetch(self, step: Derived) -> None:
         """Issue this iteration's pair loads of the derived value's 2-D tile
@@ -4203,7 +4243,13 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 self.derived_words[(access.node, col)] = (word,)
             else:
                 lo, hi = self.pair_load(
-                    address, access.dtype, paired, readonly=self.readonly(access)
+                    address,
+                    access.dtype,
+                    paired,
+                    readonly=self.readonly(access),
+                    hi_address=self.pair_hi_address(
+                        access, self.derived_pair_coords(step, access, col)
+                    ),
                 )
                 self.derived_words[(access.node, col)] = (lo, hi)
 
@@ -4287,6 +4333,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                             self.derived_pair_address(step, access, c),
                             access.dtype,
                             self.pairs_aligned(access, 1),
+                            hi_address=self.pair_hi_address(
+                                access, self.derived_pair_coords(step, access, c)
+                            ),
                         )
                     elif len(words) == 1:
                         unpack = (
@@ -4878,7 +4927,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         for i, info in enumerate(infos):
             value = nxt
             if i:
-                value = f"({value}) // ({' * '.join(counts[:i])})"
+                value = f"({value}) // ({pid.device_product(counts[:i], infos[:i])})"
             if i + 1 < len(infos):
                 value = f"({value}) % ({counts[i]})"
             if info.block_size_var != "1":

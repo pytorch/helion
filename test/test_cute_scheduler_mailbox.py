@@ -24,6 +24,9 @@ from helion._testing.cute_aux import cpu_codegen
 from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import rank_two_code
 from helion._testing.cute_aux import rank_two_inputs
+from helion._testing.cute_dense_tcgen05 import bf16_mm_args
+from helion._testing.cute_dense_tcgen05 import clc_fringe_config
+from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion.exc import InvalidConfig
 import helion.language as hl
 
@@ -129,8 +132,20 @@ def test_scheduler_thread_count_preserves_cluster_routing(
     with cpu_codegen():
         _plain_matmul.reset()
         code = _plain_matmul.bind(args).to_code(config)
-    _assert_all_lane_releases(code, arrivals=6 * 32 * (2 * cluster_n if clc else 1))
-    assert ("consumer_mask=cutlass.Int32(0)" in code) == clc
+    if clc and inert_c_input == 0:
+        # Direct multicast CLC (`PipelineClcFetchAsync`) releases with one
+        # elected lane per consumer warp after `sync_warp()`, so arrivals equal
+        # consumer warps x cluster size (6 * 2 * cluster_n).
+        assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in code
+        assert (
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            f"cutlass.pipeline.Agent.Thread, cutlass.Int32({6 * 2 * cluster_n}))"
+        ) in code
+        assert code.count("tcgen05_sched_pipeline.consumer_release(") == 3
+        assert "with cute.arch.elect_one():\n" in code
+    else:
+        _assert_all_lane_releases(code, arrivals=6 * 32 * (2 * cluster_n if clc else 1))
+        assert ("consumer_mask=cutlass.Int32(0)" in code) == clc
     assert "defer_sync=True" in code
     assert "tcgen05_c_input_warp_valid" not in code
     assert ("cute.arch.clc_response" in code) == clc
@@ -154,8 +169,19 @@ def test_scheduler_staged_mailbox_releases_all_lanes(wait_mode: str) -> None:
     with cpu_codegen():
         _plain_matmul.reset()
         code = _plain_matmul.bind(args).to_code(config)
-    _assert_all_lane_releases(code, arrivals=6 * 32 * 2)
-    assert "tcgen05_sched_pipeline_consumer_state.index]" in code
+    if wait_mode == "normal":
+        assert "cutlass.pipeline.PipelineClcFetchAsync.create(" in code
+        assert (
+            "tcgen05_clc_response_smem_ptr + tcgen05_sched_pipeline_consumer_state.index"
+            in code
+        )
+        assert (
+            "tcgen05_sched_pipeline_consumer_group = cutlass.pipeline.CooperativeGroup("
+            "cutlass.pipeline.Agent.Thread, cutlass.Int32(12))"
+        ) in code
+    else:
+        _assert_all_lane_releases(code, arrivals=6 * 32 * 2)
+        assert "tcgen05_sched_pipeline_consumer_state.index]" in code
 
 
 @pytest.mark.parametrize("wait_mode", ["normal", "warp_leader"])
@@ -230,7 +256,7 @@ def test_grouped_worklist_staged_mailbox_requires_one_cta() -> None:
     with cpu_codegen():
         _device_split_sizes_kernel.reset()
         bound = _device_split_sizes_kernel.bind(args)
-        with pytest.raises(InvalidConfig, match="tcgen05_sched_stage_count=2"):
+        with pytest.raises(InvalidConfig, match="tcgen05_sched_stage_count > 1"):
             bound.config_spec.normalize(dict(config.config), _fix_invalid=False)
 
 
@@ -305,3 +331,27 @@ def test_clustered_scheduler_multiwave_runtime(
             assert torch.equal(captured, first)
         assert torch.equal(lhs, before[0])
         assert torch.equal(rhs, before[1])
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe runtime")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires TCgen05 GPU")
+def test_clc_peer_cta_writes_every_tile_it_reads_from_the_mailbox() -> None:
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("requires a TCgen05-capable GPU")
+    # bf16 131072x144x288: 512 tiles of 256x256 over a 144-column output.
+    # With a mailbox read issued right before the CTA-scoped release, the
+    # leader's next st.async could land in the peer CTA's mailbox before the
+    # read: 7 of 300 calls (GB300) left that warp's 32 rows of the peer CTA's
+    # half of a tile at the NaN the output was filled with.
+    torch.manual_seed(0)
+    lhs, rhs, out = bf16_mm_args(131072, 144, 288, device=DEVICE)
+    bound = plain_mm_into.bind((lhs, rhs, out))
+    bound.set_config(clc_fringe_config())
+    for _ in range(300):
+        lhs.normal_()
+        rhs.normal_()
+        out.fill_(float("nan"))
+        bound(lhs, rhs, out)
+        torch.testing.assert_close(
+            out.float(), torch.mm(lhs, rhs).float(), atol=0.06, rtol=0.02
+        )

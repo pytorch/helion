@@ -29,9 +29,10 @@ This module rewrites the owner loop into:
 2. one cross-thread combine per marker over that list: a warp shuffle per
    element for a one-warp group, or one shared-memory column reduce
    (``_cute_grouped_reduce_shared_columns``) for a multi-warp group;
-3. a consume nest for lane-varying side effects (the state store) and a
-   once-only tail nest for lane-invariant side effects (the reduced output),
-   reading stashed values and finalized results instead of re-running loads.
+3. a consume nest for lane-varying side effects (the state store, and the
+   appends to the packets such stores flush) and a once-only tail nest for
+   lane-invariant side effects (the reduced output), reading stashed values
+   and finalized results instead of re-running loads.
 
 A reduction whose input depends on another reduction's result (the delta-rule
 step ``kts = sum(k * s); s -= k * kts; o = sum(q * s)``, a softmax's sum of
@@ -85,7 +86,6 @@ from ._ast_pass_utils import loop_extent
 from .fuse_two_pass_loads import _is_store_call
 from .hoist_lane_invariant_reductions import _CUTLASS_SCALAR_TYPES
 from .lane_loops.markers import _CUTE_UNIFORM_GLOBAL_NAMES
-from .lane_loops.markers import _combine_expr
 from .lane_loops.markers import _dtype_ctor_from_identity
 from .lane_loops.markers import _grouped_two_stage_reduce_stmts
 from .lane_loops.markers import _grouped_warp_reduce_expr
@@ -149,8 +149,9 @@ class _Unit:
     """A nest emitted after the first accumulate nest.
 
     ``kind`` is ``"phase"`` (the accumulate nest of level ``position``, over
-    the owner lane), ``"consume"`` (the lane-varying side effects, over the
-    owner lane) or ``"tail"`` (the lane-invariant side effects, once).
+    the owner lane), ``"consume"`` (the lane-varying side effects and the
+    appends to the packets they flush, over the owner lane) or ``"tail"``
+    (the other lane-invariant side effects, once).
     ``position`` counts the combines that precede the nest; ``selected`` are
     the leaves it runs for their effect (markers it accumulates, appends and
     stores) and ``required`` the names it must define for them.
@@ -687,15 +688,31 @@ def lower_register_tile_lane_loop(
         _reject("an accumulate-pass producer depends on a reduction result")
 
     # The nests after the first, in emission order.  The lane-varying side
-    # effects move as one block to the earliest position whose combines they
-    # need (``store_first``), else behind the last combine; the lane-invariant
-    # ones (the reduced output) run once behind the last combine.  A position
+    # effects, with the appends to the packets they flush, move as one block
+    # to the earliest position whose combines they need (``store_first``),
+    # else behind the last combine; the other lane-invariant ones (the
+    # reduced output) run once behind the last combine.  A position
     # ``p`` in ``1 .. passes - 1`` is the accumulate nest of level ``p``
     # (the block joins it); ``0`` is a nest of its own between the first
     # accumulate nest and the first combine; ``passes`` is behind the last.
     side_effects = [leaf for leaf in consumers if leaf.kind in ("append", "store")]
-    consume_leaves = [leaf for leaf in side_effects if is_varying(leaf)]
-    tail_leaves = [leaf for leaf in side_effects if not is_varying(leaf)]
+    # A staging list is filled in the nest of the store that flushes it.  A
+    # lane-invariant value stored at a lane-varying address (a value
+    # broadcast over the owner's axis) is appended by statements that read
+    # nothing lane-varying; in the once-only tail they would fill the list
+    # after the consume nest had flushed it empty.
+    varying_store_reads = {
+        name
+        for leaf in side_effects
+        if leaf.kind == "store" and is_varying(leaf)
+        for name in leaf.reads
+    }
+
+    def per_lane(leaf: _Leaf) -> bool:
+        return is_varying(leaf) or leaf.appended_list in varying_store_reads
+
+    consume_leaves = [leaf for leaf in side_effects if per_lane(leaf)]
+    tail_leaves = [leaf for leaf in side_effects if not per_lane(leaf)]
     consume_position = passes
     if options.store_first:
         consume_position = max(
@@ -864,12 +881,8 @@ def lower_register_tile_lane_loop(
         assert marker is not None
         acc = acc_name[leaf.index]
         position = _flat_index(nest, leaf.path, with_owner=False)
-        ctor = _dtype_ctor_from_identity(marker.identity_expr)
-        value = f"{ctor}({marker.input_name})" if ctor else marker.input_name
-        combined = _combine_expr(
-            marker.reduction_type, f"{acc}[{position}]", value, ctor
-        )
-        return statement_from_string(f"{acc}[{position}] = {combined}")
+        slot = f"{acc}[{position}]"
+        return statement_from_string(f"{slot} = {marker.accumulate_expr(slot)}")
 
     def select_phase1(leaf: _Leaf) -> list[ast.AST]:
         if leaf.kind == "marker":

@@ -140,6 +140,66 @@ def constexpr_live_graph_ids(
     return frozenset(live)
 
 
+def _k_loop_callers(
+    graphs: Sequence[GraphInfo], k_loop: torch.fx.Graph
+) -> list[tuple[GraphInfo, torch.fx.Node]]:
+    """The bodies of the loops and branches around the K loop with body
+    ``k_loop``, innermost first, up to the tile loop's own body, each with
+    the node that runs it. The tile loop's own body, which nothing calls,
+    ends the walk and is left out: a K loop that is a statement of it has no
+    such body around it. The walk starts at the body that holds the loop, so
+    ``k_loop`` has to be a loop's body: a dense product written without a K
+    loop has one when it is planned, written by the full-slice rewrite as a
+    statement of the tile loop (``stripmine_full_slice_matmuls``)."""
+    from ..device_ir import control_flow_child_graph_ids
+
+    callers: dict[int, tuple[GraphInfo, torch.fx.Node]] = {}
+    for info in graphs:
+        for node in info.graph.nodes:
+            for child in control_flow_child_graph_ids(node):
+                # Rolling appends graph aliases: the first caller owns it.
+                callers.setdefault(child, (info, node))
+    around: list[tuple[GraphInfo, torch.fx.Node]] = []
+    entry = callers.get(next(info.graph_id for info in graphs if info.graph is k_loop))
+    while entry is not None:
+        holder = entry[0]
+        entry = callers.get(holder.graph_id)
+        if entry is not None:
+            around.append((holder, entry[1]))
+    return around
+
+
+def k_loop_in_a_loop(graphs: Sequence[GraphInfo], k_loop: torch.fx.Graph) -> bool:
+    """Whether a ``for`` or a ``while`` of the tile loop runs the K loop with
+    body ``k_loop`` (a ``while``'s condition runs on every pass like its
+    body). A branch on the way is walked through and decides nothing, so the
+    graphs alone answer: the same at bind time, which has no config, and
+    under every config."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import WhileConditionGraphInfo
+    from ..device_ir import WhileLoopGraphInfo
+
+    loops = (ForLoopGraphInfo, WhileLoopGraphInfo, WhileConditionGraphInfo)
+    return any(
+        isinstance(holder, loops) for holder, _call in _k_loop_callers(graphs, k_loop)
+    )
+
+
+def k_loop_branches(
+    graphs: Sequence[GraphInfo], k_loop: torch.fx.Graph
+) -> list[torch.fx.Node]:
+    """The ``_if`` nodes of the tile loop under whose sides the K loop with
+    body ``k_loop`` stands, innermost first."""
+    from ..device_ir import ElseGraphInfo
+    from ..device_ir import IfGraphInfo
+
+    return [
+        call
+        for holder, call in _k_loop_callers(graphs, k_loop)
+        if isinstance(holder, (IfGraphInfo, ElseGraphInfo))
+    ]
+
+
 def graph_tile_loop_paths(
     device_ir: DeviceIR,
     graphs: Sequence[GraphInfo],
@@ -269,6 +329,33 @@ def tile_loop_facts(
         *loops.values(),
     )
     return path_blocks, strategy_paths
+
+
+def innermost_loop_reduction_blocks(
+    device_ir: DeviceIR, graphs: Sequence[GraphInfo]
+) -> frozenset[int]:
+    """The blocks reduced inside the innermost loop of a tile loop path: the
+    block of every reduction (``ReductionLowering``) in a graph whose stack
+    of tiles is one of :func:`tile_loop_paths` and holds a tile loop, which
+    is that loop's own graph or a branch's under it.  A reduction in a
+    root's graph, or in the graph of a loop around another tile loop, runs
+    behind or around the innermost loop and does not count.  Structure
+    only: no extent is read."""
+    from ..inductor_lowering import ReductionLowering
+
+    graph_paths = _root_graph_tile_loop_paths(device_ir, graphs)
+    innermost = {
+        path
+        for path in _maximal_paths(path for _, _, path in graph_paths)
+        if len(path) > 1
+    }
+    return frozenset(
+        lowering.block_index
+        for _, info, path in graph_paths
+        if path in innermost
+        for node in info.graph.nodes
+        if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+    )
 
 
 def sibling_row_loop_blocks(

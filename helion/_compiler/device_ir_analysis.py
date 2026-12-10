@@ -11,9 +11,11 @@ from typing import cast
 
 import sympy
 import torch
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 
 from .. import exc
 from .. import language as hl
+from .._compat import shape_env_size_hint
 from ..autotuner.config_spec import AccumulatorFact
 from ..autotuner.config_spec import DotAxes
 from ..autotuner.config_spec import DotAxisKind
@@ -25,6 +27,7 @@ from ..autotuner.config_spec import LoopAxisFact
 from ..autotuner.config_spec import MemoryOpFact
 from ..autotuner.config_spec import PipelinedRegion
 from ..autotuner.config_spec import PointwiseElementwiseFact
+from ..autotuner.config_spec import ReductionOperand
 from ..autotuner.config_spec import ResidentRegion
 from ..autotuner.config_spec import ResolvedMatmulFact
 from ..autotuner.config_spec import RootGridFact
@@ -35,12 +38,16 @@ from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _has_unbacked
 from .compile_environment import _symint_free_symbols
 from .compile_environment import _symint_sympy_expr
+from .compile_environment import _to_sympy
+from .fx_side_effects import is_effectful_void_op
 from .fx_side_effects import is_impure_node
 from .indexing_strategy import _contiguous_integer_tensor_index
+from .indexing_strategy import is_block_size_index
 from .indexing_strategy import subscript_index_scale
 from .indexing_strategy import subscript_tile_info
 from .tile_dependency import TILE_ACCESS_META
 from .tile_dependency import _relation_product_is_within_budget
+from .utils import compute_slice_size
 from .utils import is_full_slice
 from .variable_origin import GridOrigin
 from .variable_origin import TileBeginOrigin
@@ -48,8 +55,10 @@ from .variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Container
     from collections.abc import Iterable
+    from collections.abc import Sequence
 
     from ..autotuner.config_spec import ConfigSpec
     from .compile_environment import CompileEnvironment
@@ -229,6 +238,17 @@ TENSOR_ROUTING_OPS = (
     hl.prefetch,
 )
 
+# Ops that keep a prefetching root's loads ordered although they touch no
+# memory: any loop (conservatively: its loads may decide the trip count), a
+# print or breakpoint that shows them, or an assertion that checks them.
+_HINT_BREAKING_OPS = (
+    _tracing_ops._for_loop,
+    _tracing_ops._for_loop_step,
+    _tracing_ops._while_loop,
+    hl.device_print,
+    hl.breakpoint,
+)
+
 
 def _may_access_memory_unseen(node: torch.fx.Node, state: CompilerState) -> bool:
     """Whether a side-effecting Helion op or an op on symmetric memory hides accesses."""
@@ -255,6 +275,133 @@ def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
     return None
 
 
+_CONJUNCTIONS = (
+    torch.ops.aten.bitwise_and.Tensor,
+    torch.ops.aten.logical_and.default,
+    operator.and_,
+)
+
+
+def _launch_uniform_terms(
+    mask: object,
+    uniform_tensor: Callable[[torch.Tensor], object | None],
+) -> tuple[frozenset[object], bool]:
+    """The conjuncts of an extra mask that hold one value for the whole launch
+    (keys equal across roots for the same predicate), and whether every
+    conjunct does.
+
+    A launch-uniform conjunct is one element, reads no tile index or program
+    id and reads some data: it is built from constants, one-element loads at
+    constant indices of tensors the kernel never writes (``uniform_tensor``
+    keys a load's tensor by name and view, None when it may change during the
+    launch), broadcasts and pointwise ops (``torch.Tag.pointwise``) drawing no
+    random numbers. Keys hold only names and numbers, so the rank digest
+    compares them across ranks (a gate built from a rank constant differs
+    there).
+    """
+    from ..language import memory_ops
+    from ..language import view_ops
+
+    def broadcast_only(index: object) -> bool:
+        return isinstance(index, (list, tuple)) and all(
+            item is None or is_full_slice(item) for item in index
+        )
+
+    def constant_index(item: object) -> object | None:
+        if type(item) is int:
+            return item
+        if (
+            isinstance(item, torch.fx.Node)
+            and item.target is torch.ops.prims.iota.default
+            and item.args[:1] == (1,)
+            and item.kwargs.get("start", 0) == 0
+        ):
+            return 0
+        return None
+
+    memo: dict[torch.fx.Node, object | None] = {}
+
+    def single(node: torch.fx.Node) -> bool:
+        """One element: a value the whole launch shares, not one per lane."""
+        fake = node.meta.get("val")
+        return isinstance(fake, torch.Tensor) and fake.numel() == 1
+
+    def key(value: object) -> object | None:
+        if isinstance(value, (bool, int, float)):
+            return ("constant", type(value).__name__, value)
+        if isinstance(value, torch.dtype):
+            return ("dtype", str(value))
+        if (
+            not isinstance(value, torch.fx.Node)
+            or value.op != "call_function"
+            or not single(value)
+        ):
+            return None
+        if value in memo:
+            return memo[value]
+        memo[value] = None
+        target, args = value.target, value.args
+        result: object | None = None
+        if target is view_ops.subscript and len(args) >= 2 and broadcast_only(args[1]):
+            result = key(args[0])
+        elif (
+            isinstance(target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in target.tags
+            and torch.Tag.nondeterministic_seeded not in target.tags
+            and not value.kwargs.keys() - {"dtype"}
+        ):
+            operands = [key(arg) for arg in args]
+            if all(operand is not None for operand in operands):
+                result = (str(target), *operands, value.kwargs.get("dtype"))
+        elif target is memory_ops.load and len(args) >= 2:
+            fake = _accessed_tensor_fake(value)
+            tensor = None if fake is None else uniform_tensor(fake)
+            index = args[1]
+            extra_mask = args[2] if len(args) >= 3 else None
+            if (
+                tensor is not None
+                and extra_mask is None
+                and isinstance(index, (list, tuple))
+            ):
+                items = [constant_index(item) for item in index]
+                if all(item is not None for item in items):
+                    result = ("load", tensor, tuple(items))
+        memo[value] = result
+        return result
+
+    def boolean(value: object) -> bool:
+        fake = value.meta.get("val") if isinstance(value, torch.fx.Node) else None
+        return isinstance(fake, torch.Tensor) and fake.dtype is torch.bool
+
+    def conjuncts(value: object) -> list[object]:
+        if isinstance(value, torch.fx.Node):
+            if (
+                value.target in _CONJUNCTIONS
+                and len(value.args) == 2
+                and all(boolean(arg) for arg in value.args)
+            ):
+                return [*conjuncts(value.args[0]), *conjuncts(value.args[1])]
+            if (
+                value.target is view_ops.subscript
+                and len(value.args) >= 2
+                and broadcast_only(value.args[1])
+                and isinstance(value.args[0], torch.fx.Node)
+                and value.args[0].target in _CONJUNCTIONS
+            ):
+                return conjuncts(value.args[0])
+        return [value]
+
+    def reads_data(term: object) -> bool:
+        return isinstance(term, tuple) and (
+            term[:1] == ("load",) or any(reads_data(part) for part in term)
+        )
+
+    keys = [key(term) for term in conjuncts(mask)]
+    keys = [k if reads_data(k) else None for k in keys]
+    uniform = frozenset(k for k in keys if k is not None)
+    return uniform, bool(keys) and all(k is not None for k in keys)
+
+
 def _subscript_block_id(env: CompileEnvironment, subscript: object) -> int | None:
     """Return the block axis indexed by a tile-provenance subscript."""
     info = subscript_tile_info(env, subscript)
@@ -267,6 +414,175 @@ _INDEX_CASTS = (
     torch.ops.aten._to_copy.default,
 )
 _INDEX_DTYPES = (torch.int32, torch.int64)
+# Broadcasts of an index tensor (``x[None, :]`` may trace to unsqueeze).
+_BROADCASTS = (torch.ops.aten.unsqueeze.default, torch.ops.aten.expand.default)
+
+
+def _is_gather_subscript(env: CompileEnvironment, subscript: object) -> bool:
+    """Whether ``subscript`` is an index tensor that no tile axis resolves: the
+    ``ids[tile]`` of ``table[ids[tile], tile_d]``, but not ``2 * tile.index``."""
+    return (
+        isinstance(subscript, torch.fx.Node)
+        and isinstance(subscript.meta.get("val"), torch.Tensor)
+        and subscript_index_scale(env, subscript)[0] is None
+    )
+
+
+def _placeholder_resolver(
+    device_ir: DeviceIR,
+) -> Callable[[torch.fx.Node], torch.fx.Node]:
+    """A function from a node to itself, or for a placeholder of a rolled or
+    nested graph to the value its enclosing graph passes in."""
+    from .device_ir import HelperFunctionGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
+    graph_info_by_graph = {
+        graph_info.graph: graph_info for graph_info in device_ir.graphs
+    }
+
+    def resolve_placeholder(node: torch.fx.Node) -> torch.fx.Node:
+        seen: set[torch.fx.Node] = set()
+        while node.op == "placeholder" and node not in seen:
+            seen.add(node)
+            graph_info = graph_info_by_graph.get(node.graph)
+            if not isinstance(graph_info, NodeArgsGraphInfo) or isinstance(
+                graph_info, HelperFunctionGraphInfo
+            ):
+                break
+            try:
+                node = graph_info.placeholder_to_outer_arg(node)
+            except KeyError:
+                break
+        return node
+
+    return resolve_placeholder
+
+
+def _reads_memory(
+    subscript: object, resolve: Callable[[torch.fx.Node], torch.fx.Node]
+) -> bool:
+    """Whether the value of ``subscript`` is computed from a load of a tensor in
+    memory: ``ids[tile]`` and anything derived from it. Not a tile, ``hl.arange``
+    or ``tile.index``, however that is subscripted (``tile.index[:, None]`` is a
+    load too, of the index itself), and not a size: the shape of a loaded tensor
+    is not read from memory. ``resolve`` is ``_placeholder_resolver``'s."""
+    pending = [subscript] if isinstance(subscript, torch.fx.Node) else []
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        node = resolve(pending.pop())
+        if node in seen or not isinstance(node.meta.get("val"), torch.Tensor):
+            continue
+        seen.add(node)
+        if node.target is hl.load:
+            base = node.args[0]
+            if (
+                isinstance(base, torch.fx.Node)
+                and resolve(base).target is _tracing_ops._host_tensor
+            ):
+                return True
+        pending.extend(node.all_input_nodes)
+    return False
+
+
+def _index_dims(subscript: object) -> tuple[int | torch.SymInt, ...]:
+    """The dims of an index tensor subscript that are not of size one (none for
+    a scalar index)."""
+    val = subscript.meta.get("val") if isinstance(subscript, torch.fx.Node) else None
+    if not isinstance(val, torch.Tensor):
+        return ()
+    return tuple(
+        size for size in val.shape if not (isinstance(size, int) and size == 1)
+    )
+
+
+def _indexed_region_sizes(
+    env: CompileEnvironment, tensor: torch.Tensor, index_list: torch.fx.node.Argument
+) -> list[int | torch.SymInt]:
+    """The sizes of the region ``tensor[index_list]`` addresses.
+
+    The dims ``SubscriptIndexing.compute_shape`` gives the subscript, but a
+    slice contributes its own length: the reduction dim that stands for it is
+    allocated when the subscript is typed, not here.
+    """
+    index = cast(
+        "list[object]", torch.fx.map_arg(index_list, lambda node: node.meta["val"])
+    )
+    group = env.tensor_indexer_broadcast_group(index)
+    sizes: list[int | torch.SymInt] = []
+    dims = iter(tensor.shape)
+    for position, k in enumerate(index):
+        if k is None:
+            continue  # A new axis of size one: it addresses no dim of the tensor.
+        size = next(dims)
+        if isinstance(k, slice):
+            sizes.append(compute_slice_size(k, size))
+        elif isinstance(k, torch.Tensor):
+            # Adjacent index tensors address one group of dims (the Cartesian
+            # product of 1-D ones, else their broadcast); index tensors that
+            # something else separates each address their own.
+            if group is None:
+                sizes.extend(env.tensor_indexer_dims(k))
+            elif position == group[0]:
+                sizes.extend(env.tensor_indexer_broadcast_shape(group[1]))
+        elif isinstance(k, torch.SymInt) and is_block_size_index(k):
+            sizes.append(k)
+        # Else a scalar (an int, a symbolic value, a grid index): one element
+        # along this dim.
+    return sizes
+
+
+def _block_extents(env: CompileEnvironment) -> dict[sympy.Basic, sympy.Basic]:
+    """Each block's symbol mapped to the extent of the loop it iterates. A block
+    without a single extent has no value here: its symbol stays."""
+    return {
+        info.symbol(): _to_sympy(info.size)
+        for info in env.block_sizes
+        if isinstance(info.size, (int, torch.SymInt))
+    }
+
+
+def _spans_several(
+    env: CompileEnvironment, sizes: Sequence[int | torch.SymInt]
+) -> bool:
+    """Whether a region of ``sizes`` has more than one element with every block at
+    its loop's extent. A size that is not a number then (a dynamic shape, a
+    registered tunable) is taken to."""
+    numel = sympy.Mul(*(_to_sympy(size) for size in sizes))
+    numel = numel.xreplace(_block_extents(env))
+    return not numel.is_number or int(numel) > 1
+
+
+def _numel_at_unit_tiles(
+    env: CompileEnvironment, sizes: Sequence[int | torch.SymInt]
+) -> int | None:
+    """The numel of a region of ``sizes`` for one element of the tunable tiles:
+    every tunable block size set to one, every other block at its loop's extent,
+    a dynamic input size at its hint.
+
+    ``None`` when the region has no such numel:
+
+    * it is not linear in a tunable block size: ``tile // 2`` has no value at a
+      tile of one element, and ``tile * tile`` (two index tensors over one
+      tile) grows with the tile;
+    * it depends on an unbacked value that is not a block size, such as a
+      registered tunable, which has no value before a config picks one.
+    """
+    tunable = {spec.block_id for spec in env.config_spec.block_sizes}
+    unit_tiles: dict[sympy.Basic, sympy.Basic] = {
+        info.symbol(): sympy.Integer(1)
+        for info in env.block_sizes
+        if info.block_id in tunable
+    }
+    numel = sympy.Mul(*(_to_sympy(size) for size in sizes))
+    for tile in numel.free_symbols & unit_tiles.keys():
+        if not numel.is_polynomial(tile) or sympy.degree(numel, tile) > 1:
+            return None
+    # Every other block is as large as the loop it iterates; a region that
+    # needs a block without one extent is not counted.
+    numel = numel.xreplace({**_block_extents(env), **unit_tiles})
+    if _has_unbacked(numel):
+        return None
+    return shape_env_size_hint(env.shape_env, numel)
 
 
 def _scalar_subscript_affine(
@@ -296,6 +612,8 @@ def _scalar_subscript_affine(
                     type(origin) in (GridOrigin, TileBeginOrigin)
                     and isinstance(source, FixedBlockSizeSource)
                     and env.known_equal(source.value, 1)
+                    and env.config_spec.literal_root_grid_steps.get(origin.block_id, 1)
+                    == 1
                 )
             ):
                 return origin.block_id, 1, int(offset), type(origin) is TileIdOrigin
@@ -318,6 +636,8 @@ def _subscript_affine(
 
     Tensor chains step only through integer add/mul and value-preserving nodes;
     anything else is unknown (no block, offset ``None``), i.e. the whole dimension.
+    A broadcast tile index indexes its tile; a broadcast ``arange`` stays unknown
+    (its extent is the unbroadcast vector's).
     """
     if type(subscript) is int:
         return None, 1, subscript, True
@@ -328,6 +648,7 @@ def _subscript_affine(
         return _scalar_subscript_affine(env, host, value)
     scale = 1
     offset = 0
+    broadcast = False
     node: object = subscript
     while isinstance(node, torch.fx.Node):
         info = subscript_tile_info(env, node)
@@ -341,7 +662,12 @@ def _subscript_affine(
         args = node.args
         if target is torch.ops.prims.iota.default:
             start = node.kwargs.get("start", 0)
-            if scale == 1 and type(start) is int and node.kwargs.get("step", 1) == 1:
+            if (
+                scale == 1
+                and not broadcast
+                and type(start) is int
+                and node.kwargs.get("step", 1) == 1
+            ):
                 return None, 1, offset + start, False
             break
         if (
@@ -361,6 +687,9 @@ def _subscript_affine(
             else:
                 break
             node = operand
+        elif target in _BROADCASTS:
+            broadcast = True
+            node = args[0]
         elif (
             target is hl.tile_index
             or (target in _INDEX_CASTS and node.meta["val"].dtype in _INDEX_DTYPES)
@@ -399,8 +728,9 @@ def _subscript_dense_span(
 
     This compact fact preserves the logical tile axis for a contiguous vector
     subscript without materializing its lanes.  It is intentionally narrower
-    than the general affine-index model: one tile-begin symbol, a positive
-    integer scale, and an integer offset.
+    than the general affine-index model: one tile-begin symbol (a grid index
+    is the begin of a tile of its step), a positive integer scale, and an
+    integer offset.
     """
     if not isinstance(subscript, torch.fx.Node):
         return None
@@ -434,13 +764,13 @@ def _subscript_dense_span(
         symbol
         for symbol in base.free_symbols
         if (origin := host.expr_to_origin.get(symbol)) is not None
-        and isinstance(origin.origin, TileBeginOrigin)
+        and type(origin.origin) in (GridOrigin, TileBeginOrigin)
     )
     if len(tile_symbols) != 1:
         return None
     tile_symbol = tile_symbols[0]
     origin = host.expr_to_origin[tile_symbol].origin
-    assert isinstance(origin, TileBeginOrigin)
+    assert isinstance(origin, GridOrigin)
     coefficient = sympy.expand(base).coeff(tile_symbol)
     remainder = env.shape_env.simplify(base - coefficient * tile_symbol)
     if (
@@ -450,6 +780,10 @@ def _subscript_dense_span(
     ):
         return None
     axis = origin.block_id
+    # Scalar root grids always occupy one physical lane, even when their
+    # logical coordinates advance by a larger (or runtime) stride.
+    if env.config_spec.literal_root_grid_steps.get(axis, 1) != 1:
+        return None
     info = env.block_sizes[env.canonical_block_id(axis)]
     # A fixed block size keeps a symbolic var, but arange(value * scale) traces
     # as a constant extent; accept either spelling.
@@ -1022,6 +1356,223 @@ def _tile_from_tensor(
     )
 
 
+def _sized_host_tensor_apis() -> frozenset[object]:
+    # Host-tensor ops whose accesses are recorded as tiles, or that access none.
+    return frozenset(
+        {hl.load, hl.store, hl.prefetch, _tracing_ops._phi, _tracing_ops._new_var}
+    )
+
+
+def _base_is_aligned(fake: torch.Tensor, env: CompileEnvironment) -> bool:
+    """Whether the tensor a load reads starts 16-byte aligned, from facts the
+    bound kernel is keyed on.
+
+    The binding is keyed on dtype, sizes and strides, not on pointer values or
+    storage offsets, so this reads neither: an input's base is assumed 16-byte
+    aligned, and a view an input owns (``tensor_alignment_owner``) adds its
+    traced byte displacement. A tensor no input owns counts only when it views
+    storage a wrapper factory allocated (``tensor_storage_is_compiler_allocated``),
+    by its backed traced storage offset; anything else is not aligned.
+    """
+    owner = env.tensor_alignment_owner(fake)
+    if owner is not None:
+        return owner[1] % 16 == 0
+    if not env.tensor_storage_is_compiler_allocated(fake):
+        return False
+    offset = fake.storage_offset()
+    if isinstance(offset, torch.SymInt) and free_unbacked_symbols(offset):
+        return False  # its hint is a default
+    return env.size_hint(offset) * fake.element_size() % 16 == 0
+
+
+def _extra_mask_keeps_vectors(mask: object, env: CompileEnvironment) -> bool:
+    """Whether a load's extra mask leaves its last-dimension vectors whole: a
+    mask broadcast along that dimension (0-d, or size 1 there) does, one that
+    varies along it splits them. The size is proven equal to 1 statically:
+    comparing a size symbol would guard on it, or replace it, at bind time."""
+    return isinstance(mask, torch.Tensor) and (
+        mask.dim() == 0 or env.known_equal(mask.shape[-1], 1)
+    )
+
+
+def _load_vector_elements(
+    node: torch.fx.Node,
+    env: CompileEnvironment,
+    noncanonical_block_ids: Collection[int],
+) -> int:
+    """Elements one thread can be shown to read in one 16-byte access along the
+    last dimension of a load's value; 1 when that cannot be shown.
+
+    The tensor's stride-1 dimension must be the value's last, read by a slice
+    with a literal start and unit step or by a plain tile whose loop starts at
+    0 with step 1 (a tile with an offset, an index expression, a symbolic start
+    count as not contiguous; an ``hl.grid`` index is a scalar; a gather reads
+    1). The vector is halved until the base offset, a slice's literal start
+    and every other stride are aligned to it, and capped by the largest power of two
+    dividing the extent the load mask compares against (the tile loop's, or
+    the slice's; a load with an ``extra_mask`` not proven broadcast along the
+    last dimension, size 1 there, reads 1). A stride known for
+    every call is used as is; one read at run time is a unit stride only when
+    its hint is 1 and otherwise credits 16 when its hint is a multiple of 16
+    (what Triton specializes at launch), else 1. A symbolic extent credits 16
+    only as a plain launch-argument symbol whose hint is a multiple of 16; an
+    expression credits 1. Under ``triton_do_not_specialize`` nothing read at
+    run time is credited. Negative or possibly clamped slice bounds give 1.
+    A base not 16-byte aligned (``_base_is_aligned``) gives 1: Triton marks
+    a pointer divisible by 16 or knows nothing of it. A stride with an
+    unbacked symbol gives 1.
+    """
+    fake = _accessed_tensor_fake(node)
+    index_list = node.args[1] if len(node.args) >= 2 else None
+    extra_mask = node.args[2] if len(node.args) >= 3 else node.kwargs.get("extra_mask")
+    if (
+        fake is None
+        or not isinstance(index_list, (list, tuple))
+        or not fake.ndim
+        or (
+            extra_mask is not None
+            and not (
+                isinstance(extra_mask, torch.fx.Node)
+                and _extra_mask_keeps_vectors(extra_mask.meta.get("val"), env)
+            )
+        )
+    ):
+        return 1
+    no_specialize = env.settings.triton_do_not_specialize
+
+    def alignment(value: int | torch.SymInt) -> int:
+        """What Triton can prove ``value`` divisible by: an int as is; a plain
+        launch-argument symbol 16 when its hint is a multiple of 16 (Triton
+        specializes that at launch, unless told not to); anything else 1."""
+        if isinstance(value, int):
+            return value
+        expr = value.node.expr
+        if (
+            no_specialize
+            or not isinstance(expr, sympy.Symbol)
+            or free_unbacked_symbols(value)
+        ):
+            return 1
+        return 16 if env.size_hint(value) % 16 == 0 else 1
+
+    strides: list[int] = []
+    unit: list[bool] = []
+    for dim in range(fake.ndim):
+        # known_stride evaluates a specialized symbolic stride with int(), which
+        # guards and replaces the size symbols the stride is a product of: only
+        # ask it about a stride that is already a plain int, and read any other
+        # by its hint below, as a stride read at run time.
+        known = (
+            env.known_stride(fake, dim) if isinstance(fake.stride(dim), int) else None
+        )
+        if known is not None:
+            strides.append(known)
+            unit.append(known == 1)
+            continue
+        # Read at run time: Triton specializes a 1 to a constant and a
+        # multiple of 16 to its divisibility, nothing else.
+        stride = fake.stride(dim)
+        if no_specialize or (
+            isinstance(stride, torch.SymInt) and free_unbacked_symbols(stride)
+        ):
+            return 1  # Triton never learns it, or its hint is a default
+        hint = env.size_hint(stride)
+        strides.append(1 if hint == 1 else (16 if hint % 16 == 0 else 1))
+        unit.append(hint == 1)
+    itemsize = fake.element_size()
+    if not _base_is_aligned(fake, env):
+        # Triton marks a pointer 16-byte divisible or knows nothing of it.
+        return 1
+    offset = 0
+    dim = 0
+    # (tensor dim, read contiguously, extent the load mask compares against)
+    last: tuple[int, bool, int | torch.SymInt] | None = None
+    for subscript in index_list:
+        if subscript is None:
+            last = None
+            continue
+        if dim >= fake.ndim:
+            return 1
+        if isinstance(subscript, slice):
+            start, stop = subscript.start, subscript.stop
+            if not (
+                (start is None or (isinstance(start, int) and start >= 0))
+                and (stop is None or (isinstance(stop, int) and stop >= 0))
+                and subscript.step in (None, 1)
+            ):
+                return 1
+            begin = start or 0
+            size = fake.shape[dim]
+            if stop is not None and not (isinstance(size, int) and stop <= size):
+                return 1  # a bound that may be clamped
+            offset += begin * strides[dim] * itemsize
+            last = (dim, True, (size if stop is None else stop) - begin)
+        elif isinstance(subscript, torch.fx.Node):
+            value = subscript.meta.get("val")
+            info = subscript_tile_info(env, subscript)
+            if isinstance(value, (int, torch.SymInt)) and not is_block_size_index(
+                value
+            ):
+                dim += 1  # a scalar index (an hl.grid index): one element
+                continue
+            if info is None:
+                # A gather: Triton cannot prove the alignment of the gathered
+                # rows (a 256-byte fp16 row gather reads 8 bytes a lane).
+                return 1
+            plain_tile = (
+                isinstance(info.offset, int)
+                and info.offset == 0
+                and isinstance(value, torch.SymInt)
+                and info.block_id not in noncanonical_block_ids
+            )
+            # The mask compares against the tile loop's extent.
+            loop_extent = env.block_sizes[info.block_id].size
+            if not isinstance(loop_extent, (int, torch.SymInt)):
+                return 1
+            last = (dim, plain_tile, loop_extent)
+        elif isinstance(subscript, int):
+            # It moves the base by a multiple of this dim's stride, which the
+            # stride check below holds to the vector (a size-1 dim takes only 0).
+            dim += 1
+            continue
+        else:
+            return 1
+        dim += 1
+    if dim < fake.ndim:
+        last = (fake.ndim - 1, True, fake.shape[-1])  # trailing dims read whole
+    if last is None or not last[1] or not unit[last[0]]:
+        return 1
+    vector = max(1, 16 // itemsize)
+    extent = alignment(last[2])
+    others = [
+        strides[other] * itemsize
+        for other in range(fake.ndim)
+        if other != last[0] and env.size_hint(fake.shape[other]) > 1
+    ]
+    while vector > 1 and (
+        extent % vector
+        or any(value % (vector * itemsize) for value in (offset, *others))
+    ):
+        vector //= 2
+    return vector
+
+
+def _extents_are_exact(value: torch.Tensor, env: CompileEnvironment) -> bool:
+    """Whether every dimension of ``value`` is a block or a constant extent.
+
+    A dimension such as ``B1 * B2`` resolves to no block and has only a generic
+    size hint, which would stand in for its extent under every candidate.
+    """
+    for size in value.shape:
+        if env.resolve_block_id(size) is not None or isinstance(size, int):
+            continue
+        # A backed symbol's hint is the bound extent; an unbacked one (a block
+        # size, a product of them) has only the generic hint.
+        if not (isinstance(size, torch.SymInt) and not free_unbacked_symbols(size)):
+            return False
+    return True
+
+
 def _index_depends_on_loop(
     obj: object,
     env: CompileEnvironment,
@@ -1120,6 +1671,19 @@ class GraphAnalysis:
     dot_nodes: tuple[torch.fx.Node, ...]
     reduction_occurrences: tuple[int, ...]
     reduction_axis_by_node_id: dict[int, int]
+    # (reduction axis, input tile, output tile) per reduction node; the output
+    # tile is None for a reduction to a scalar.
+    reduction_operands: tuple[tuple[int, LiveTile, LiveTile | None], ...]
+    # Whether a value has a dimension that is neither a block nor a known
+    # extent, or the graph has inline asm or an API other than load, store and
+    # prefetch that may take a host tensor: either way no tile records the
+    # per-program size of a value or of a global memory access.
+    has_unsized_value_or_access: bool
+    # Each load's value tile, the elements a thread reads in one 16-byte access
+    # along its last dimension (``_load_vector_elements``), and the positions in
+    # ``reduction_operands`` of the reductions its value reaches without
+    # crossing another reduction.
+    load_vectors: tuple[tuple[LiveTile, int, frozenset[int]], ...]
     memory_tiles: tuple[tuple[torch.fx.Node, LiveTile], ...]
     _memory_tiles_by_loop_axes: dict[frozenset[int], tuple[LiveTile, ...]] = (
         dataclasses.field(
@@ -1137,6 +1701,7 @@ class GraphAnalysis:
         is_reduction_loop: bool,
         dot_targets: frozenset[object],
         resolve_placeholder: Callable[[torch.fx.Node], torch.fx.Node],
+        noncanonical_block_ids: Collection[int],
     ) -> GraphAnalysis:
         from ..language import memory_ops
         from .inductor_lowering import ReductionLowering
@@ -1151,6 +1716,12 @@ class GraphAnalysis:
         reduction_occurrences: list[int] = []
         seen_reductions: set[int] = set()
         reduction_axis_by_node_id: dict[int, int] = {}
+        reduction_operands: list[tuple[int, LiveTile, LiveTile | None]] = []
+        has_unsized_value_or_access = False
+        load_vectors: list[tuple[LiveTile, int, frozenset[int]]] = []
+        vector_loads: list[tuple[torch.fx.Node, LiveTile, int]] = []
+        operand_index_by_node_id: dict[int, int] = {}
+        sized_apis = _sized_host_tensor_apis()
         memory_tiles: list[tuple[torch.fx.Node, LiveTile]] = []
         operand_positions = matmul_operand_positions()
         promoted_lhs_nodes: set[torch.fx.Node] = set()
@@ -1201,18 +1772,62 @@ class GraphAnalysis:
                     if (owner := env.registered_extent_owner(block_id)) is not None:
                         block_id = owner
                     reduction_axis_by_node_id[id(node)] = block_id
+                    # A reduction that compiles reads exactly one tensor.
+                    inputs = [
+                        value
+                        for value in lowering.input_fake_tensors(node)
+                        if value.shape
+                    ]
+                    reduced = inputs[0] if len(inputs) == 1 else None
+                    output = node.meta.get("val")
+                    if (
+                        reduced is not None
+                        and isinstance(output, torch.Tensor)
+                        and _extents_are_exact(reduced, env)
+                        and _extents_are_exact(output, env)
+                    ):
+                        input_tile = _tile_from_tensor(reduced, env, kind="other")
+                        assert input_tile is not None
+                        operand_index_by_node_id[id(node)] = len(reduction_operands)
+                        reduction_operands.append(
+                            (
+                                block_id,
+                                input_tile,
+                                _tile_from_tensor(output, env, kind="other"),
+                            )
+                        )
                     if block_id not in seen_reductions:
                         seen_reductions.add(block_id)
                         reduction_occurrences.append(block_id)
 
             if node.op != "call_function":
                 continue
+            if node.target is hl.inline_asm_elementwise or (
+                is_api_func(node.target)
+                and node.target._allow_host_tensor
+                and node.target not in sized_apis
+            ):
+                # Inline asm, or an API that may take a host tensor other than
+                # load, store and prefetch (a packed fp4 load, an atomic, inline
+                # Triton): it may access global memory, through any alias or
+                # computed address, without a recorded tile.
+                has_unsized_value_or_access = True
+            value = node.meta.get("val")
+            if isinstance(value, torch.Tensor) and not _extents_are_exact(value, env):
+                # Packing would grow a value no live tile records.
+                has_unsized_value_or_access = True
             if node.target is memory_ops.load:
-                memory_tile = _tile_from_tensor(
-                    node.meta.get("val"),
-                    env,
-                    kind="load",
-                )
+                memory_tile = _tile_from_tensor(value, env, kind="load")
+                # Only the original graphs' loads are read (rolled copies are
+                # not), so only they pay for the analysis.
+                if memory_tile is not None and not is_reduction_loop:
+                    vector_loads.append(
+                        (
+                            node,
+                            memory_tile,
+                            _load_vector_elements(node, env, noncanonical_block_ids),
+                        )
+                    )
             elif node.target is memory_ops.store:
                 stored_value = None
                 for arg in node.args:
@@ -1226,6 +1841,21 @@ class GraphAnalysis:
             if memory_tile is not None:
                 memory_tiles.append((node, memory_tile))
 
+        for load_node, load_tile, vector in vector_loads:
+            fed, _stores = _classify_load_dataflow(
+                load_node, reduction_axis_by_node_id.keys(), env
+            )
+            load_vectors.append(
+                (
+                    load_tile,
+                    vector,
+                    frozenset(
+                        operand_index_by_node_id[node_id]
+                        for node_id in fed
+                        if node_id in operand_index_by_node_id
+                    ),
+                )
+            )
         live_tile_steps: list[tuple[LiveTile, ...]] = []
         seen_steps: set[frozenset[int]] = set()
         for live in _live_node_steps(nodes, tile_details, last_use):
@@ -1277,6 +1907,9 @@ class GraphAnalysis:
             dot_nodes=tuple(dot_nodes),
             reduction_occurrences=tuple(reduction_occurrences),
             reduction_axis_by_node_id=reduction_axis_by_node_id,
+            reduction_operands=tuple(reduction_operands),
+            has_unsized_value_or_access=has_unsized_value_or_access,
+            load_vectors=tuple(load_vectors),
             memory_tiles=tuple(memory_tiles),
         )
 
@@ -1342,30 +1975,11 @@ class DeviceIRAnalysis:
         env: CompileEnvironment,
     ) -> DeviceIRAnalysis:
         from .device_ir import ForLoopGraphInfo
-        from .device_ir import HelperFunctionGraphInfo
-        from .device_ir import NodeArgsGraphInfo
         from .device_ir import ReductionLoopGraphInfo
         from .device_ir import control_flow_parent_ids
 
         dot_targets = frozenset(matmul_operand_positions())
-        graph_info_by_graph = {
-            graph_info.graph: graph_info for graph_info in device_ir.graphs
-        }
-
-        def resolve_placeholder(node: torch.fx.Node) -> torch.fx.Node:
-            seen: set[torch.fx.Node] = set()
-            while node.op == "placeholder" and node not in seen:
-                seen.add(node)
-                graph_info = graph_info_by_graph.get(node.graph)
-                if not isinstance(graph_info, NodeArgsGraphInfo) or isinstance(
-                    graph_info, HelperFunctionGraphInfo
-                ):
-                    break
-                try:
-                    node = graph_info.placeholder_to_outer_arg(node)
-                except KeyError:
-                    break
-            return node
+        resolve_placeholder = _placeholder_resolver(device_ir)
 
         graphs = tuple(
             GraphAnalysis.build(
@@ -1377,6 +1991,9 @@ class DeviceIRAnalysis:
                 ),
                 dot_targets=dot_targets,
                 resolve_placeholder=resolve_placeholder,
+                noncanonical_block_ids=frozenset(
+                    device_ir.noncanonical_task_origin_block_ids
+                ),
             )
             for graph_info in device_ir.graphs
         )
@@ -1486,6 +2103,35 @@ class DeviceIRAnalysis:
             step
             for graph in self.non_reduction_graphs
             for step in graph.live_tile_steps
+        )
+
+    def kernel_has_unsized_value_or_access(self) -> bool:
+        """Whether an original graph has a value or a global memory access of
+        no known per-program size (see
+        ``GraphAnalysis.has_unsized_value_or_access``)."""
+        return any(
+            graph.has_unsized_value_or_access for graph in self.non_reduction_graphs
+        )
+
+    def kernel_load_vectors(
+        self,
+    ) -> tuple[tuple[int, LiveTile, int, frozenset[int]], ...]:
+        """Every load of the original graphs: its graph, value tile, vector
+        width and the reductions (``ReductionOperand.index``) its value feeds."""
+        return tuple(
+            (graph.graph_id, tile, vector, fed)
+            for graph in self.non_reduction_graphs
+            for tile, vector, fed in graph.load_vectors
+        )
+
+    def kernel_reduction_operands(self) -> tuple[ReductionOperand, ...]:
+        """Each reduction node of the original graphs with its input and output."""
+        return tuple(
+            ReductionOperand(graph.graph_id, block_id, input_tile, output_tile, index)
+            for graph in self.non_reduction_graphs
+            for index, (block_id, input_tile, output_tile) in enumerate(
+                graph.reduction_operands
+            )
         )
 
     def _kernel_peak_role_tiles(self, field: str) -> tuple[LiveTile, ...]:
@@ -1616,6 +2262,7 @@ class DeviceIRAnalysis:
 
         load_op = memory_ops.load
         store_op = memory_ops.store
+        resolve = _placeholder_resolver(device_ir)
         operand_positions = matmul_operand_positions()
         operands: dict[torch.fx.Node, str] = {}
         records: list[tuple[torch.fx.Node, MemoryOpFact]] = []
@@ -1675,6 +2322,9 @@ class DeviceIRAnalysis:
             subscript_index_scales: tuple[int, ...] = ()
             subscript_affine_block_ids: tuple[int | None, ...] = ()
             subscript_extents: tuple[int, ...] = ()
+            gather_numel: int | None = None
+            row_gather: bool | None = None
+            loaded_index_block_ids: tuple[int | None, ...] = ()
             inner_extent: int | None = None
             accessed_numel = 0
             if fake is not None:
@@ -1714,6 +2364,48 @@ class DeviceIRAnalysis:
                         env.size_hint(fake.shape[position])
                         for position in indexed_positions
                     )
+                    # ``None`` adds an axis and addresses no dim of the tensor.
+                    # In a rolled or nested graph a subscript computed outside
+                    # it is a placeholder: read what it stands for.
+                    subscripts = [
+                        resolve(k) if isinstance(k, torch.fx.Node) else k
+                        for k in index_list
+                        if k is not None
+                    ]
+                    if any(_is_gather_subscript(env, k) for k in subscripts):
+                        gather_numel = _numel_at_unit_tiles(
+                            env, _indexed_region_sizes(env, fake, index_list)
+                        )
+                    # An address that waits on another load. It takes rows
+                    # of what the loaded index picks when the other
+                    # subscripts span more than one element and no loaded
+                    # index addresses a stride-1 dim, which scatters the
+                    # elements themselves. Either way it fetches once for
+                    # each element of its loaded indices.
+                    loaded = [_reads_memory(k, resolve) for k in subscripts]
+                    if any(loaded):
+                        row_gather = not any(
+                            is_loaded and env.size_hint(fake_strides[dim]) == 1
+                            for dim, is_loaded in enumerate(loaded)
+                        ) and _spans_several(
+                            env,
+                            _indexed_region_sizes(
+                                env,
+                                fake,
+                                [
+                                    0 if is_loaded else k
+                                    for k, is_loaded in zip(
+                                        subscripts, loaded, strict=True
+                                    )
+                                ],
+                            ),
+                        )
+                        loaded_index_block_ids = tuple(
+                            env.resolve_block_id(size)
+                            for dim, k in enumerate(subscripts)
+                            if loaded[dim]
+                            for size in _index_dims(k)
+                        )
                 if fake.ndim >= 2:
                     inner_extent = env.size_hint(fake.shape[-1])
 
@@ -1740,6 +2432,9 @@ class DeviceIRAnalysis:
                         subscript_affine_block_ids=subscript_affine_block_ids,
                         subscript_extents=subscript_extents,
                         accessed_numel=accessed_numel,
+                        gather_numel=gather_numel,
+                        row_gather=row_gather,
+                        loaded_index_block_ids=loaded_index_block_ids,
                     ),
                 )
             )
@@ -1763,14 +2458,91 @@ class DeviceIRAnalysis:
         """Record allocation-coordinate accesses used for cross-root scheduling."""
         from ..language import memory_ops
         from ..language.atomic_ops import ATOMIC_OPS
+        from ..language.reduce_ops import _reduce
+        from ..language.scan_ops import _associative_scan
         from .device_ir import memory_op_slots
+        from .loop_dependency_checker import flat_offset_loads
         from .tile_dependency import TileAccess
         from .tile_dependency import owner_roots_by_graph_id
 
         if len(device_ir.root_ids) <= 1:
             return ()
+        # Loads of the tensor they are passed at flat offsets (a footprint of
+        # the whole tensor), not memory ops of the indexing config.
+        flat_loads = flat_offset_loads()
 
         graph_owners = owner_roots_by_graph_id(device_ir)
+
+        def owners_of(graph_id: int) -> tuple[int, ...]:
+            return graph_owners[graph_id] if graph_id < len(graph_owners) else ()
+
+        # A root whose only effects are prefetches warms caches and nothing
+        # else: when its loads only steer prefetch addresses (a newer value
+        # warms another line and changes no result), later writes need not
+        # wait for them (``TileAccess.hint``).  So a root with a loop, a print
+        # or an effect is no such root, nor one where a loaded value reaches a
+        # load's operands (an index, a mask: a stale or newer value could make
+        # it read out of bounds) or a load sits in a branch (its condition may
+        # be such a value).
+        prefetching = {
+            root
+            for graph_analysis in self.graphs
+            if any(
+                node.op == "call_function" and node.target is memory_ops.prefetch
+                for node in graph_analysis.nodes
+            )
+            for root in owners_of(graph_analysis.graph_id)
+        }
+        combine_callers = {
+            node.args[0]: graph_analysis.graph_id
+            for graph_analysis in self.graphs
+            for node in graph_analysis.nodes
+            if node.op == "call_function"
+            and node.target in (_reduce, _associative_scan)
+        }
+
+        def hint_owners_of(graph_id: int) -> tuple[int, ...]:
+            # A reduction's or scan's combine function is a graph no loop
+            # owns: it runs in the roots that call it.
+            while graph_id in combine_callers:
+                graph_id = combine_callers[graph_id]
+            return owners_of(graph_id)
+
+        effectful: set[int] = set()
+        if prefetching:
+            for graph_analysis in self.graphs:
+                owners = hint_owners_of(graph_analysis.graph_id)
+                if not prefetching.intersection(owners):
+                    continue
+                for node in graph_analysis.nodes:
+                    if node.op == "call_function" and (
+                        node.target in _HINT_BREAKING_OPS
+                        or is_effectful_void_op(node)
+                        or _may_access_memory_unseen(node, host.compiler_state)
+                    ):
+                        effectful.update(owners)
+                        break
+
+        def steers_only(root: int) -> bool:
+            top = device_ir.root_ids[root]
+            loaded: set[torch.fx.Node] = set()
+            for graph_analysis in self.graphs:
+                graph_id = graph_analysis.graph_id
+                if root not in hint_owners_of(graph_id):
+                    continue
+                for node in graph_analysis.nodes:
+                    if node.op != "call_function":
+                        continue
+                    reads = node.all_input_nodes
+                    if node.target is memory_ops.load or node.target in flat_loads:
+                        if graph_id != top or not loaded.isdisjoint(reads):
+                            return False
+                        loaded.add(node)
+                    elif graph_id == top and not loaded.isdisjoint(reads):
+                        loaded.add(node)
+            return True
+
+        hint_roots = {root for root in prefetching - effectful if steers_only(root)}
         allocation_ids: dict[torch.UntypedStorage, int] = {}
         accesses: list[TileAccess] = []
         # The indexing slot of each load and store: codegen numbers them in
@@ -1783,14 +2555,60 @@ class DeviceIRAnalysis:
             if node.target in (memory_ops.load, memory_ops.store):
                 slots.setdefault(node, slot)
 
+        def allocation_of(
+            fake: torch.Tensor,
+        ) -> tuple[torch.UntypedStorage, int | None] | None:
+            """The local allocation a tensor views and the rank whose copy a
+            peer view reaches (None: this rank's), or None when unknown."""
+            source = host.compiler_state.ssa_source(fake)
+            if source is None:
+                return None
+            storage = source.untyped_storage()
+            return host.compiler_state.peer_views.get(storage, (storage, None))
+
+        # Allocations some memory op of the kernel writes: a load of this
+        # rank's copy of any other one reads one value for the whole launch.
+        written: set[torch.UntypedStorage] = set()
+        for graph_analysis in self.graphs:
+            for node in graph_analysis.nodes:
+                if node.op == "call_function" and (
+                    node.target is memory_ops.store or node.target in ATOMIC_OPS
+                ):
+                    fake = _accessed_tensor_fake(node)
+                    allocation = None if fake is None else allocation_of(fake)
+                    if allocation is not None:
+                        written.add(allocation[0])
+
+        def uniform_tensor(fake: torch.Tensor) -> object | None:
+            allocation = allocation_of(fake)
+            origin = host.tensor_to_origin.get(fake)
+            if (
+                allocation is None
+                or allocation[1] is not None
+                or allocation[0] in written
+                or origin is None
+                or origin.root_rw_name() is None
+            ):
+                return None
+            # The whole host path (gates[0] and gates[1] differ).
+            return (
+                origin.host_str(),
+                str(fake.dtype),
+                tuple(map(str, fake.shape)),
+                tuple(map(str, fake.stride())),
+                str(fake.storage_offset()),
+            )
+
         for graph_analysis in self.graphs:
             for graph_node_index, node in enumerate(graph_analysis.nodes):
                 if node.op != "call_function":
                     continue
-                is_load = node.target is memory_ops.load
+                is_flat_load = node.target in flat_loads
+                is_load = node.target is memory_ops.load or is_flat_load
                 is_store = node.target is memory_ops.store
                 is_atomic = node.target in ATOMIC_OPS
-                if not (is_load or is_store or is_atomic):
+                if not (is_load or is_store or is_atomic) or is_flat_load:
+                    # A flat load of symmetric memory is no peer load either.
                     if env.process_group_name is not None and (
                         _may_access_memory_unseen(node, host.compiler_state)
                     ):
@@ -1798,7 +2616,8 @@ class DeviceIRAnalysis:
                             f"because {node.name} may access another rank's "
                             "memory outside a load or store"
                         )
-                    continue
+                    if not is_flat_load:
+                        continue
 
                 fake = _accessed_tensor_fake(node)
                 if fake is not None:
@@ -1822,11 +2641,10 @@ class DeviceIRAnalysis:
                 layout_is_symbolically_exact = False
 
                 if fake is not None:
-                    storage = fake.untyped_storage()
-                    # A peer view stands for the local allocation on its owner rank.
-                    allocation = host.compiler_state.peer_views.get(
-                        storage, (storage, None)
-                    )
+                    # A peer view stands for the local allocation on its owner
+                    # rank; an unmapped peer view has none (allocation_id
+                    # stays -1 and the check below rejects the kernel).
+                    allocation = allocation_of(fake)
                     if allocation is not None:
                         storage, owner_rank = allocation
                         allocation_id = allocation_ids.setdefault(
@@ -1859,6 +2677,15 @@ class DeviceIRAnalysis:
                     tensor_shape = symbolic_layout[:rank]
                     tensor_strides = symbolic_layout[rank : 2 * rank]
                     storage_offset = symbolic_layout[-1]
+                    # Local views of a symmetric allocation are placed from its
+                    # base, as its peer views are.
+                    base = host.compiler_state.symmetric_bases.get(
+                        fake.untyped_storage()
+                    )
+                    if base is not None:
+                        storage_offset = env.shape_env.simplify(
+                            storage_offset - sympy.sympify(base)
+                        )
                     index_list = node.args[1] if len(node.args) >= 2 else None
                     if isinstance(index_list, (list, tuple)):
                         subscript_dims = tuple(range(min(len(index_list), fake.ndim)))
@@ -1899,11 +2726,13 @@ class DeviceIRAnalysis:
                     and len(node.args) > (2 if is_load else 3)
                     and node.args[2 if is_load else 3] is not None
                 )
-                owner_roots = (
-                    graph_owners[graph_analysis.graph_id]
-                    if graph_analysis.graph_id < len(graph_owners)
-                    else ()
-                )
+                mask_uniform_terms: frozenset[object] = frozenset()
+                mask_is_uniform = False
+                if has_explicit_mask and not is_flat_load:
+                    mask_uniform_terms, mask_is_uniform = _launch_uniform_terms(
+                        node.args[2 if is_load else 3], uniform_tensor
+                    )
+                owner_roots = owners_of(graph_analysis.graph_id)
                 if owner_roots:
                     node.meta[TILE_ACCESS_META] = tuple(
                         range(len(accesses), len(accesses) + len(owner_roots))
@@ -1912,7 +2741,9 @@ class DeviceIRAnalysis:
                     accesses.append(
                         TileAccess(
                             access_id=len(accesses),
-                            memory_op_index=(slots[node] if not is_atomic else -1),
+                            memory_op_index=(
+                                -1 if is_atomic or is_flat_load else slots[node]
+                            ),
                             graph_id=graph_analysis.graph_id,
                             root=owner_root,
                             allocation_id=allocation_id,
@@ -1929,6 +2760,8 @@ class DeviceIRAnalysis:
                             subscript_offsets=subscript_offsets,
                             subscript_is_scalar=subscript_is_scalar,
                             has_explicit_mask=has_explicit_mask,
+                            mask_uniform_terms=mask_uniform_terms,
+                            mask_is_uniform=mask_is_uniform,
                             subscript_is_full_slice=subscript_is_full_slice,
                             subscript_static_extents=subscript_static_extents,
                             subscript_dense_spans=subscript_dense_spans,
@@ -1936,6 +2769,7 @@ class DeviceIRAnalysis:
                             layout_is_symbolically_exact=layout_is_symbolically_exact,
                             graph_node_index=graph_node_index,
                             affine_subscript_ranges=affine_subscript_ranges,
+                            hint=is_load and owner_root in hint_roots,
                         )
                     )
 
@@ -2073,19 +2907,53 @@ class DeviceIRAnalysis:
         max_op_slab_numel = 1
         storage_itemsize = 1
         gather_stride = 1
+        # The loads behind a loaded index: along which blocks do the row loads
+        # pick their rows, and along which do the element gathers fetch.
+        # Whatever the slab rules below make of such a load, it is one: a
+        # table smaller than the output included.
+        row_load = False
+        row_block_ids: set[int | None] = set()
+        element_block_ids: list[int | None] = []
+        # The rolled alternative of a full slice's loop lists every op a second
+        # time, and a config runs one of the two. The copy reads a subscript
+        # computed outside the loop as a placeholder (KNOWN_GAPS.md,
+        # rolled-graph-subscripts-unresolved), so the widest op is the widest of
+        # the ops outside it.
+        rolled_graph_ids = {
+            graph.graph_id for graph in self.graphs if graph.is_reduction_loop
+        }
         for memory_fact in spec.memory_op_facts:
+            if memory_fact.kind == "load" and memory_fact.row_gather is not None:
+                if memory_fact.row_gather:
+                    row_load = True
+                    row_block_ids.update(memory_fact.loaded_index_block_ids)
+                else:
+                    element_block_ids.extend(memory_fact.loaded_index_block_ids)
+            # A broadcast operand is amortized. This stays ahead of the gather
+            # accounting: an op that touches less than the problem is not
+            # counted, however it is indexed.
             if memory_fact.dtype is None or memory_fact.accessed_numel < total_numel:
                 continue
-            slab_numel += memory_fact.accessed_numel // total_numel
-            op_slab = 1
-            for block_id, extent in zip(
-                memory_fact.subscript_affine_block_ids,
-                memory_fact.subscript_extents,
-                strict=True,
-            ):
-                if block_id is None or block_id not in tiled_ids:
-                    op_slab *= max(1, extent)
-            max_op_slab_numel = max(max_op_slab_numel, op_slab)
+            if memory_fact.gather_numel is not None:
+                # A gathered op is addressed once per index element, however
+                # long the gathered axis is. The tensor-size ratio would
+                # charge it the table's rows per index element (vocab /
+                # tokens for an embedding lookup), and the extents below the
+                # whole gathered axis.
+                op_slab = memory_fact.gather_numel
+                slab_numel += op_slab
+            else:
+                slab_numel += memory_fact.accessed_numel // total_numel
+                op_slab = 1
+                for block_id, extent in zip(
+                    memory_fact.subscript_affine_block_ids,
+                    memory_fact.subscript_extents,
+                    strict=True,
+                ):
+                    if block_id is None or block_id not in tiled_ids:
+                        op_slab *= max(1, extent)
+            if memory_fact.graph_id not in rolled_graph_ids:
+                max_op_slab_numel = max(max_op_slab_numel, op_slab)
             storage_itemsize = max(storage_itemsize, memory_fact.dtype.itemsize)
             for block_id, stride in zip(
                 memory_fact.subscript_block_ids,
@@ -2112,6 +2980,15 @@ class DeviceIRAnalysis:
             sfu_ops=sfu_op_count,
             gather_stride=gather_stride,
             max_op_slab_numel=max_op_slab_numel,
+            # An element gather beside the rows fetches once per element of
+            # its index. Along the blocks the rows are picked along
+            # (``scales[ids[tile]]``, one per row) that is nothing next to the
+            # rows; along any other axis it may be as much as they move.
+            row_gather=row_load
+            and all(
+                block_id is not None and block_id in row_block_ids
+                for block_id in element_block_ids
+            ),
         )
 
     def kernel_matmul_fact(

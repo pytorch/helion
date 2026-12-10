@@ -1,0 +1,540 @@
+"""Barriers placed beside placeholders whose expansion moves statements or not.
+
+Threads that share a tile axis and race on a tensor get a CTA barrier
+(``lane_loops/barriers.py``).  A lane nest holding a ``_helion_*``
+placeholder that a later pass expands refused such a config, since the
+expansion could move statements across the barrier.  Two placeholders move
+none: a dropout's ``_helion_uniform_gt``, which ``lower_uniform_comparisons``
+replaces where it stands, and a ``_helion_lane_reduce`` inside a device loop
+of the nest, whose own lane loop ``split_lane_loop_reductions`` rewrites.
+Beside them the barrier is placed.  A persistent nest's own lane reductions
+move statements, but in an order the split keeps: a barrier their pair needs
+defers past them (``_defer_past_lane_reduces``) and lands in the expanded
+nest (``insert_deferred_barriers``).  Any other placeholder, such as a
+resident sequence reduction's, keeps the refusal.  CPU code generation; the
+``cuda`` tests run the kernels.
+"""
+
+from __future__ import annotations
+
+import ast
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+import torch
+
+import helion
+from helion._compiler.ast_extension import statement_from_string
+from helion._compiler.ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
+from helion._compiler.cute.lane_loops.barriers import HELION_BARRIER_BEFORE_ATTR
+from helion._compiler.cute.lane_loops.barriers import _Block
+from helion._compiler.cute.lane_loops.barriers import _defer_past_lane_reduces
+from helion._compiler.cute.lane_loops.barriers import insert_deferred_barriers
+from helion._compiler.cute.lane_loops.markers import _HELION_LANE_REDUCE_MARKER
+from helion._compiler.cute.lane_loops.statements import LanePlacement
+from helion._compiler.cute.lane_loops.statements import LaneScope
+from helion._testing import DEVICE
+from helion._testing import cpu_render_target
+from helion._testing.cute_codegen import cpu_bind
+import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+cutlass = pytest.importorskip("cutlass")
+
+# Code-generation checks on CPU; the tests that run a kernel are ``cuda``.
+pytestmark = pytest.mark.cpu_only
+
+_HW, _C, _N = 64, 8, 4
+_NHW = _N * _HW
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bn_train(
+    x: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    mean_out: torch.Tensor,
+    rstd_out: torch.Tensor,
+    y: torch.Tensor,
+) -> None:
+    # A BatchNorm in training on an NCHW tensor read through one-channel
+    # tiles: the statistics loop, the running statistics updated in place,
+    # then the normalize loop.
+    for tile_c in hl.tile(_C):
+        acc = hl.zeros([tile_c], dtype=torch.float32)
+        acc2 = hl.zeros([tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(_NHW):
+            v = x[
+                _HW * tile_c.index.reshape([tile_c, 1])
+                + (_C * _HW) * (tile_r.index // _HW)
+                + tile_r.index % _HW
+            ].to(torch.float32)
+            acc = acc + torch.sum(v, -1)
+            acc2 = acc2 + torch.sum(v * v, -1)
+        mean = acc / _NHW
+        var = acc2 / _NHW - mean * mean
+        rstd = torch.rsqrt(var + 1e-5)
+        mean_out[tile_c] = mean
+        rstd_out[tile_c] = rstd
+        rm = running_mean[tile_c]
+        rv = running_var[tile_c]
+        running_mean[tile_c] = rm * 0.9 + mean * 0.1
+        running_var[tile_c] = rv * 0.9 + var * (_NHW / (_NHW - 1)) * 0.1
+        for tile_r in hl.tile(_NHW):
+            index = (
+                _HW * tile_c.index.reshape([tile_c, 1])
+                + (_C * _HW) * (tile_r.index // _HW)
+                + tile_r.index % _HW
+            )
+            v = x[index].to(torch.float32)
+            out = (v - mean.reshape([tile_c, 1])) * rstd.reshape([tile_c, 1])
+            out = out * weight[tile_c].reshape([tile_c, 1])
+            y[index] = torch.relu(out + bias[tile_c].reshape([tile_c, 1])).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bn_train_persistent(
+    x: torch.Tensor,
+    running_mean: torch.Tensor,
+    running_var: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    mean_out: torch.Tensor,
+    rstd_out: torch.Tensor,
+    y: torch.Tensor,
+) -> None:
+    # The same BatchNorm read as one block of the rdim per channel: the mean,
+    # the squared deviations from it, the running statistics updated in place
+    # and the normalized values, from the one block.  The lane loop holds the
+    # reductions' placeholders itself.
+    for tile_c in hl.tile(_C):
+        rdim = hl.zeros([tile_c, 256]).size(1)  # _NHW, as a literal
+        index = (
+            _HW * tile_c.index.reshape([tile_c, 1])
+            + (_C * _HW) * (hl.arange(rdim) // _HW)
+            + hl.arange(rdim) % _HW
+        )
+        v = x[index].to(torch.float32)
+        mean = torch.sum(v, -1) / _NHW
+        d = v - mean.reshape([tile_c, 1])
+        var = torch.sum(d * d, -1) / _NHW
+        rstd = torch.rsqrt(var + 1e-5)
+        mean_out[tile_c] = mean
+        rstd_out[tile_c] = rstd
+        rm = running_mean[tile_c]
+        rv = running_var[tile_c]
+        running_mean[tile_c] = rm * 0.9 + mean * 0.1
+        running_var[tile_c] = rv * 0.9 + var * (_NHW / (_NHW - 1)) * 0.1
+        out = d * rstd.reshape([tile_c, 1]) * weight[tile_c].reshape([tile_c, 1])
+        y[index] = torch.relu(out + bias[tile_c].reshape([tile_c, 1])).to(y.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_then_flagged_read(
+    x: torch.Tensor, y: torch.Tensor, flags: torch.Tensor, out: torch.Tensor
+) -> None:
+    # Every thread stores its lanes of a channel row; after the sum, a branch
+    # every thread of the CTA takes alike (a flag nothing writes) reads an
+    # element another thread stored.
+    for tile_c in hl.tile(_C):
+        v = x[tile_c, :].to(torch.float32)
+        y[tile_c, :] = v * 2.0
+        mean = torch.sum(v, -1) / _NHW
+        head = hl.zeros([tile_c], dtype=torch.float32)
+        if flags[tile_c.begin] > 0:
+            head = y[tile_c, 5]
+        out[tile_c] = mean + head
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_read_then_written(
+    x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> None:
+    # Every thread reads its lanes of ``t`` before the sum, a statement the
+    # sum does not need; after it, one thread writes an element of ``t``
+    # another thread read.
+    for tile_c in hl.tile(_C):
+        v = x[tile_c, :].to(torch.float32)
+        y[tile_c, :] = t[tile_c, :] * 2.0
+        mean = torch.sum(v, -1) / _NHW
+        out[tile_c] = mean
+        t[tile_c, 5] = mean
+
+
+_ROWS, _D = 64, 768
+
+
+@helion.kernel(backend="cute", static_shapes=True, cute_rng_stream="word0")
+def _dropout_layer_norm(
+    seed: torch.Tensor,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    keep: torch.Tensor,
+    normed: torch.Tensor,
+    out: torch.Tensor,
+    out_bf16: torch.Tensor,
+    rstd_out: torch.Tensor,
+) -> None:
+    # helion.inductor's dropout + residual + LayerNorm of a BERT layer.
+    for tile_x in hl.tile(_ROWS):
+        rdim = hl.zeros([tile_x, 768]).size(1)
+        s = seed[()]
+        v = x[tile_x, :].to(torch.float32)
+        r = residual[tile_x, :]
+        w = weight[:]
+        b = bias[:]
+        offsets = (hl.arange(rdim) + 768 * tile_x.index.reshape([tile_x, 1])).to(
+            torch.int32
+        )
+        u = hl.rand([], seed=s, offsets=offsets.to(torch.int64) & 0xFFFFFFFF)
+        k = u > 0.10009765625
+        keep[tile_x, :] = k
+        h = k.to(torch.float32) * v
+        h = h * 1.1111111111111112
+        h = h + r
+        mean = (torch.sum(h, -1) / 768.0).reshape([tile_x, 1])
+        c = h - mean
+        var = torch.sum(c * c, -1) / 768.0
+        rstd = torch.rsqrt(var + 1e-07)
+        n = c * rstd.reshape([tile_x, 1])
+        normed[tile_x, :] = n
+        o = n * w + b
+        out[tile_x, :] = o
+        out_bf16[tile_x, :] = o.to(torch.bfloat16)
+        rstd_out[tile_x] = rstd * 0.0006510416666666666
+
+
+@pytest.fixture
+def cpu_only() -> Iterator[None]:
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        yield
+
+
+def _bn_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
+    x = torch.randn(_N * _C * _HW, device=device).to(torch.bfloat16)
+    channel = [torch.randn(_C, device=device) for _ in range(4)]
+    channel[1] = channel[1].abs() + 0.5
+    empty = [torch.empty(_C, device=device) for _ in range(2)]
+    return (x, *channel, *empty, torch.empty_like(x))
+
+
+def _dropout_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
+    shape = (_ROWS, _D)
+    return (
+        torch.tensor(7, dtype=torch.int64, device=device),
+        torch.randn(shape, device=device).to(torch.bfloat16),
+        torch.randn(shape, device=device),
+        torch.randn(_D, device=device),
+        torch.randn(_D, device=device),
+        torch.empty(shape, dtype=torch.bool, device=device),
+        torch.empty(shape, device=device),
+        torch.empty(shape, device=device),
+        torch.empty(shape, dtype=torch.bfloat16, device=device),
+        torch.empty(_ROWS, device=device),
+    )
+
+
+# 64 threads share each channel of the BatchNorm's tile; the dropout's 16
+# threads along the row share it.
+_BN_CONFIG = {"block_sizes": [2, 256, 64], "num_threads": [0, 1, 64]}
+_DROPOUT_CONFIG = {
+    "block_sizes": [4],
+    "num_threads": [2, 16],
+    "reduction_loops": [1024],
+    "cute_vector_widths": [8, 4],
+}
+
+
+def _code(kernel: helion.Kernel, args: tuple[object, ...], config: dict) -> str:
+    bound = cpu_bind(kernel, args)
+    normalized = bound.config_spec.normalized_config(helion.Config.from_dict(config))
+    with patch(
+        "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
+        return_value=232448,
+    ):
+        code = bound.to_code(normalized)
+    return code[code.index("@cute.kernel") :]
+
+
+def test_running_statistics_written_after_a_reduction_loop_wait_at_a_barrier(
+    cpu_only: None,
+) -> None:
+    """The statistics loop holds the reduction's placeholder; the running
+    statistics' loads and stores sit after it, in the nest's own lists,
+    which the reduction split leaves as they are."""
+    kernel = _code(_bn_train, _bn_args(), _BN_CONFIG)
+    load = kernel.index("running_mean.layout.stride[0])).load()")
+    barrier = kernel.index("cute.arch.sync_threads()", load)
+    store = kernel.index("running_mean.layout.stride[0])).store(", load)
+    assert load < barrier < store, kernel
+
+
+# 64 threads share each channel of the persistent BatchNorm's one block.
+_BN_PERSISTENT_CONFIG = {"block_sizes": [1], "num_threads": [1, 64]}
+
+
+def test_running_statistics_of_a_persistent_block_wait_at_a_deferred_barrier(
+    cpu_only: None,
+) -> None:
+    """The lane loop holds the reductions' placeholders, so the reduction
+    split rewrites the loop the barrier would sit in: the barrier goes before
+    the in-place stores once the nest is expanded, after the reductions and
+    the running statistics' loads (insert_deferred_barriers)."""
+    kernel = _code(_bn_train_persistent, _bn_args(), _BN_PERSISTENT_CONFIG)
+    assert "_helion_lane_reduce" not in kernel
+    load = kernel.index("running_mean.layout.stride[0])).load()")
+    barrier = kernel.index("cute.arch.sync_threads()", load)
+    store = kernel.index("running_mean.layout.stride[0])).store(", load)
+    assert load < barrier < store, kernel
+    # The running variance's store shares the barrier.
+    assert kernel.count("cute.arch.sync_threads()") == 1, kernel
+
+
+def _row_args() -> tuple[torch.Tensor, ...]:
+    return (
+        torch.randn(_C, _NHW).to(torch.bfloat16),
+        torch.randn(_C, _NHW),
+        torch.empty(_C, _NHW),
+        torch.empty(_C),
+    )
+
+
+def test_a_uniform_branch_after_the_reductions_waits_at_a_barrier_before_it(
+    cpu_only: None,
+) -> None:
+    """The branch reading another thread's element is marked as a whole: the
+    barrier goes before it, after the consume pass's stores."""
+    x, _t, y, out = _row_args()
+    kernel = _code(
+        _row_then_flagged_read, (x, y, torch.ones(_C), out), _BN_PERSISTENT_CONFIG
+    )
+    store = kernel.index("y.layout.stride[1])).store(")
+    barrier = kernel.index("cute.arch.sync_threads()", store)
+    load = kernel.index("y.layout.stride[1])).load()", store)
+    branch = kernel.rindex("\n    if ", 0, load)
+    assert store < barrier < branch < load, kernel
+    assert kernel.count("cute.arch.sync_threads()") == 1, kernel
+
+
+def test_a_lane_dependent_read_before_the_reductions_precedes_the_barrier(
+    cpu_only: None,
+) -> None:
+    """The read the sum does not need runs in the consume pass, after the
+    reductions; the write of its tensor moves after that pass
+    (``_lane_invariant_tail_after_consume``) and waits there."""
+    kernel = _code(_row_read_then_written, _row_args(), _BN_PERSISTENT_CONFIG)
+    load = kernel.index("t.layout.stride[1])).load()")
+    barrier = kernel.index("cute.arch.sync_threads()", load)
+    store = kernel.index("t.layout.stride[1])).store(", load)
+    assert load < barrier < store, kernel
+    assert kernel.count("cute.arch.sync_threads()") == 1, kernel
+
+
+def test_a_marked_compound_statement_waits_at_a_barrier_before_it() -> None:
+    """A device loop or a CTA-uniform branch marked as a whole: a barrier
+    before it orders every access inside it."""
+    body = [
+        statement_from_string(line)
+        for line in (
+            "value = (ptr.iterator + 0).load()",
+            "if cta_flag:\n    value = (ptr.iterator + 1).load()",
+            "for i in range(4):\n    (ptr.iterator + i).store(value)",
+        )
+    ]
+    setattr(body[1], HELION_BLOCK_UNIFORM_ATTR, True)
+    for node in body[1:]:
+        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+    heads = [
+        ast.unparse(node).partition("\n")[0] for node in insert_deferred_barriers(body)
+    ]
+    assert heads == [
+        "value = (ptr.iterator + 0).load()",
+        "cute.arch.sync_threads()",
+        "if cta_flag:",
+        "cute.arch.sync_threads()",
+        "for i in range(4):",
+    ]
+    # Marks below a marked device loop in a CTA-uniform branch: the branch's
+    # body is visited, so each mark gets its own barrier, the loop's before
+    # it and the load's after the store it follows.
+    loop_source = (
+        "if cta_flag:\n"
+        "    for i in range(2):\n"
+        "        (ptr.iterator + i).store(value)\n"
+        "        value = (ptr.iterator + i).load()"
+    )
+    branch = statement_from_string(loop_source)
+    assert isinstance(branch, ast.If) and isinstance(branch.body[0], ast.For)
+    setattr(branch, HELION_BLOCK_UNIFORM_ATTR, True)
+    for node in (branch.body[0], branch.body[0].body[1]):
+        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+    (visited,) = insert_deferred_barriers([branch])
+    assert ast.unparse(visited) == (
+        "if cta_flag:\n"
+        "    cute.arch.sync_threads()\n"
+        "    for i in range(2):\n"
+        "        (ptr.iterator + i).store(value)\n"
+        "        cute.arch.sync_threads()\n"
+        "        value = (ptr.iterator + i).load()"
+    )
+    # The same under a branch a thread may skip has no place for them: a
+    # guard holds marked statements with no mark below them and no loop,
+    # beside register arithmetic only (an owner guard holds its store).
+    branch = statement_from_string(loop_source.replace("cta_flag", "thread_flag"))
+    assert isinstance(branch, ast.If) and isinstance(branch.body[0], ast.For)
+    for node in (branch.body[0], branch.body[0].body[1]):
+        setattr(node, HELION_BARRIER_BEFORE_ATTR, True)
+    with pytest.raises(helion.exc.BackendUnsupported, match="_helion_lane_reduce"):
+        insert_deferred_barriers([branch])
+    guard = statement_from_string(
+        "if thread_flag:\n    scale = value * 2\n    (ptr.iterator + 0).store(scale)"
+    )
+    assert isinstance(guard, ast.If)
+    setattr(guard.body[1], HELION_BARRIER_BEFORE_ATTR, True)
+    heads = [
+        ast.unparse(node).partition("\n")[0]
+        for node in insert_deferred_barriers([guard])
+    ]
+    assert heads == ["cute.arch.sync_threads()", "if thread_flag:"]
+    guard.body.insert(0, statement_from_string("value = (ptr.iterator + 1).load()"))
+    with pytest.raises(helion.exc.BackendUnsupported, match="_helion_lane_reduce"):
+        insert_deferred_barriers([guard])
+
+
+def test_a_pair_from_a_deferred_statement_keeps_the_refusal() -> None:
+    """Every thread reads an element after the reductions and its owner then
+    overwrites it: the barrier before the read would serve the overwrite
+    too, so the deferral refuses.  Where both pairs start before the
+    reductions, one barrier orders both."""
+    lines = (
+        "load_0 = (t.iterator + indices_0).load()",
+        "s = _helion_lane_reduce(v, 'sum', 0.0, threads_in_group=32)",
+        "head = (t.iterator + indices_0).load()",
+        "(t.iterator + indices_0).store(s)",
+    )
+    for requests, defers in (([(0, 2), (2, 3)], False), ([(0, 2), (0, 3)], True)):
+        body = [statement_from_string(line) for line in lines]
+        block = _Block(divergent=False, items=list(body), requests=requests)
+        assert block.items is not None
+        placement = LanePlacement("synthetic_lane_1", block.items)
+        scope = LaneScope("synthetic_lane_1", frozenset())
+        assert (
+            _defer_past_lane_reduces(
+                [placement], [scope], [block], {_HELION_LANE_REDUCE_MARKER}
+            )
+            is defers
+        )
+        marked = [getattr(node, HELION_BARRIER_BEFORE_ATTR, False) for node in body]
+        assert marked == [False, False, defers, defers]
+
+
+def test_a_dropout_comparison_leaves_the_barrier_in_place(cpu_only: None) -> None:
+    """The keep mask's store races between the threads that share a row: the
+    barrier follows it in the first pass, beside the comparison the
+    placeholder became, and before the second pass."""
+    kernel = _code(_dropout_layer_norm, _dropout_args(), _DROPOUT_CONFIG)
+    store = kernel.index("keep.layout.stride[1])).store(")
+    barrier = kernel.index("cute.arch.sync_threads()", store)
+    second_pass = kernel.index("for roffset_1 in range(", store)
+    assert store < barrier < second_pass, kernel
+    assert kernel.count("cute.arch.sync_threads()") == 1
+    assert "_helion_uniform_gt" not in kernel
+
+
+def test_a_resident_sequence_reduction_keeps_the_refusal(cpu_only: None) -> None:
+    """``materialize_resident_sequences`` may move statements of the nest, so
+    no barrier is placed beside its placeholder."""
+    config = {
+        "block_sizes": [4, 256, 256],
+        "num_threads": [4, 32, 32],
+        "cute_vector_widths": [1, 8, 8],
+        "cute_reduction_sequence": "resident",
+    }
+    with pytest.raises(helion.exc.BackendUnsupported, match="_helion_sequence_reduce"):
+        _code(_bn_train, _bn_args(), config)
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    if not t.is_floating_point():
+        return t
+    return t.view({8: torch.int64, 4: torch.int32, 2: torch.int16}[t.element_size()])
+
+
+def _run(
+    kernel: helion.Kernel, args: tuple[torch.Tensor, ...], config: dict
+) -> list[torch.Tensor]:
+    fresh = [a.clone() for a in args]
+    bound = kernel.bind(tuple(fresh))
+    bound.set_config(helion.Config(**config))
+    bound(*fresh)
+    torch.cuda.synchronize()
+    return fresh
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+@pytest.mark.parametrize(
+    ("kernel", "config"),
+    [
+        (_bn_train, _BN_CONFIG),
+        (_bn_train_persistent, _BN_PERSISTENT_CONFIG),
+    ],
+    ids=["looped", "persistent"],
+)
+def test_running_statistics_match_eager_and_repeat_bitwise(
+    kernel: helion.Kernel, config: dict
+) -> None:
+    torch.manual_seed(0)
+    args = _bn_args(DEVICE)
+    results = [_run(kernel, args, config) for _ in range(3)]
+    for other in results[1:]:
+        assert all(
+            torch.equal(_bits(a), _bits(b))
+            for a, b in zip(results[0], other, strict=True)
+        )
+    x, running_mean, running_var, weight, bias = (a.float() for a in args[:5])
+    planes = x.view(_N, _C, _HW)
+    mean = planes.mean(dim=(0, 2))
+    var = planes.var(dim=(0, 2), unbiased=False)
+    expected_y = torch.relu(
+        (planes - mean[:, None]) * torch.rsqrt(var + 1e-5)[:, None] * weight[:, None]
+        + bias[:, None]
+    ).to(torch.bfloat16)
+    _, rm, rv, _, _, mean_out, _, y = results[0]
+    torch.testing.assert_close(mean_out, mean, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        rm, running_mean * 0.9 + mean * 0.1, atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        rv,
+        running_var * 0.9 + var * (_NHW / (_NHW - 1)) * 0.1,
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    torch.testing.assert_close(y.view(_N, _C, _HW), expected_y, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_the_dropout_config_matches_the_default_config() -> None:
+    torch.manual_seed(0)
+    args = _dropout_args(DEVICE)
+    default = dict(_dropout_layer_norm.bind(args).config_spec.default_config())
+    reference = _run(_dropout_layer_norm, args, default)
+    results = [_run(_dropout_layer_norm, args, _DROPOUT_CONFIG) for _ in range(3)]
+    for other in results[1:]:
+        assert all(
+            torch.equal(_bits(a), _bits(b))
+            for a, b in zip(results[0], other, strict=True)
+        )
+    keep, normed, out = (results[0][i] for i in (5, 6, 7))
+    assert torch.equal(keep, reference[5])
+    torch.testing.assert_close(normed, reference[6], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(out, reference[7], atol=1e-4, rtol=1e-4)

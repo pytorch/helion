@@ -7,9 +7,15 @@ the pin in ``.github/ci_commit_pins/tritonbench.txt`` (``TRITONBENCH_PIN``),
 args, input patches), and ``--input-sample-mode equally-spaced-k``.  Each
 kernel cites its generator as ``path:line`` at the pin.
 
+``NIGHTLY_KERNELS`` is the nightly's set; ``LLM_KERNELS`` adds operators of
+LLM inference (quantized matmuls, fused norms, RoPE, decode attention) at
+Llama 3 8B's sizes, whose Helion kernels live in ``ops/_llm_kernels.py``
+(qmm_affine4's in ``ops/_affine_qmm_rounded.py``).
+
 Loading this module needs neither Triton nor TritonBench.  Changing anything
 here is a new ``VERSION``; results from different versions are never mixed.
-The torch eager baselines come from ``examples/``, so they are pinned by the
+The nightly kernels' torch eager baselines come from ``examples/`` and the
+LLM operators' from their modules in ``ops/``, so they are pinned by the
 Helion commit each run records, not by this manifest.
 """
 
@@ -23,11 +29,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4"
+VERSION = "nightly-17-v4+mlx-compile+llm-1"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
-PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx")
-BASELINES = ("torch_eager", "torch_compile", "mlx")
+PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
+BASELINES = ("torch_eager", "torch_compile", "mlx", "mlx_compile")
 
 
 @dataclass(frozen=True)
@@ -91,7 +97,7 @@ BF16 = {"bfloat16": (2e-2, 1e-3)}
 
 _ROWS_4096 = tuple({"V": 2**i} for i in range(12, 18))
 
-KERNELS: tuple[Kernel, ...] = (
+NIGHTLY_KERNELS: tuple[Kernel, ...] = (
     Kernel(
         name="rms_norm",
         module="rms_norm",
@@ -305,6 +311,109 @@ KERNELS: tuple[Kernel, ...] = (
     ),
 )
 
+# LLM-inference operators this suite adds to the nightly's: the matmuls,
+# norms, rotary embedding and attention of decoding and verifying a few rows
+# at a time, at Llama 3 8B's sizes (hidden 4096, FFN 14336, 32 query and 8
+# KV heads of 128, vocabulary 128256; qk_norm_rope's per-head norm is
+# Qwen3 8B's at the same sizes), plus Llama 3 70B's hidden 8192 for the
+# norms, whose cost grows with the row.  Their Helion kernels are in
+# ops/_llm_kernels.py, qmm_affine4's in ops/_affine_qmm_rounded.py.
+_DECODE_ROWS = (1, 8, 16, 64, 512)
+LLM_KERNELS: tuple[Kernel, ...] = (
+    Kernel(
+        name="qmm_affine4",
+        module="qmm_affine4",
+        source="LLM linears in MLX's 4-bit affine format, group 64",
+        available=15,
+        num_inputs=20,
+        rows=tuple(
+            {"M": m, "N": n, "K": k}
+            for n, k in ((4096, 4096), (28672, 4096), (4096, 14336))
+            for m in _DECODE_ROWS
+        ),
+        dtype="float16",
+        # Outputs reach |20| (fp16 ulp 0.016): fp16-rounded weights (eager)
+        # are off by up to 0.015 at K = 14336; Helion's fp32 operands (up to
+        # 32 rows), 0.008, and its weight rounded once to fp16 past them, as
+        # MLX's mat-mat kernels round it, 0.011.
+        tolerance={"float16": (1e-2, 2e-2)},
+        notes="q/o projection, fused gate+up, down projection; M = decode, "
+        "draft-verify and prefill rows.",
+    ),
+    Kernel(
+        name="qmv_affine4",
+        module="qmv_affine4",
+        source="qmm_affine4's matrices at 1 and 4 rows on a matrix-vector kernel",
+        available=6,
+        num_inputs=20,
+        rows=tuple(
+            {"M": m, "N": n, "K": k}
+            for n, k in ((4096, 4096), (28672, 4096), (4096, 14336))
+            for m in (1, 4)
+        ),
+        dtype="float16",
+        tolerance={"float16": (1e-2, 2e-2)},
+    ),
+    Kernel(
+        name="q6k_matmul",
+        module="q6k_matmul",
+        source="GGUF Q6_K linears (llama.cpp's block_q6_K), read as raw bytes",
+        available=6,
+        num_inputs=20,
+        rows=tuple(
+            {"M": m, "N": n, "K": k}
+            for n, k in ((4096, 14336), (128256, 4096))
+            for m in (1, 8, 64)
+        ),
+        dtype="float16",
+        tolerance={"float16": (1e-2, 1e-2)},
+        notes="down projection and output head; MLX has no Q6_K format, so "
+        "its column runs llama.cpp's Metal kernels.",
+    ),
+    Kernel(
+        name="rms_norm_add_rms_norm",
+        module="rms_norm_add_rms_norm",
+        source="RMSNorm -> residual add -> RMSNorm between decoder layers",
+        available=6,
+        num_inputs=20,
+        rows=tuple({"M": m, "H": 4096} for m in (1, 16, 256, 4096))
+        + tuple({"M": m, "H": 8192} for m in (1, 4096)),
+        dtype="float16",
+        # MLX's RMSNorm rounds the normalized value before the weight, so h
+        # takes one more fp16 rounding than eager's (0.0064 against 0.0048
+        # at |h| ~ 6); Helion rounds where MLX does.
+        tolerance={"float16": (1e-2, 1e-2)},
+    ),
+    Kernel(
+        name="qk_norm_rope",
+        module="qk_norm_rope",
+        source="per-head q/k RMSNorm + NeoX rotary embedding, head-major output",
+        available=4,
+        num_inputs=20,
+        rows=tuple(
+            {"R": r, "H": 32, "D": 128, "start": start}
+            for r, start in ((1, 4096), (16, 4096), (512, 0), (4096, 0))
+        ),
+        dtype="float16",
+        tolerance={"float16": (1e-2, 2e-3)},
+    ),
+    Kernel(
+        name="decode_attention",
+        module="decode_attention",
+        source="GQA attention of the newest T query rows against an L-key cache",
+        available=9,
+        num_inputs=20,
+        rows=tuple(
+            {"HQ": 32, "HKV": 8, "T": t, "L": keys, "D": 128}
+            for t in (1, 4, 16)
+            for keys in (1024, 8192, 32768)
+        ),
+        dtype="float16",
+        tolerance={"float16": (1e-2, 1e-3)},
+    ),
+)
+KERNELS = (*NIGHTLY_KERNELS, *LLM_KERNELS)
+
 # A fixed spread of cells measured against itself by --calibrate.
 GUARD_SET: tuple[tuple[str, int], ...] = (
     ("softmax", 0),
@@ -338,8 +447,13 @@ def sentinel() -> tuple[Kernel, Case]:
 
 
 def tolerance(kernel: Kernel, provider: str, dtype: str) -> tuple[float, float]:
-    """The strict (rtol, atol) for ``provider``'s output on ``kernel``."""
-    return kernel.baseline_tolerance.get(provider, kernel.tolerance)[dtype]
+    """The strict (rtol, atol) for ``provider``'s output on ``kernel``.
+    ``mlx_compile`` runs MLX's formulation, so it takes MLX's tolerance
+    unless the kernel names one for it."""
+    tolerances = kernel.baseline_tolerance
+    if provider == "mlx_compile" and provider not in tolerances:
+        provider = "mlx"
+    return tolerances.get(provider, kernel.tolerance)[dtype]
 
 
 def manifest_hash() -> str:

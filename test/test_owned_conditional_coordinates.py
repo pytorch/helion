@@ -6,13 +6,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from .test_cute_flash_resident_choice import _spec as _dense_spec
-from .test_cute_flash_stateful_choice import _spec as _causal_spec
 import helion
 from helion._compiler.cute.cute_flash import _flash_resident_softmax_overrides
 from helion._compiler.cute.cute_flash import flash_structural_leaf_from_config
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_flash import causal_stateful_spec as _causal_spec
+from helion._testing.cute_flash import dense_resident_spec as _dense_spec
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.search_space_logger import canonical_config_id
 from helion.autotuner.surrogate_pattern_search import LFBOPatternSearch

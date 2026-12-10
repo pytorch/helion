@@ -355,9 +355,12 @@ def _plan_split_single_token_rank1_recurrence(
     df = DeviceFunction.current()
     capability = env.config_spec.target_device_capability
     # This schedule intentionally demotes FP32 intermediates and reassociates
-    # reductions.  Settings.fast_math is the user opt-in for those changes.
+    # reductions.  Settings.fast_math is the user opt-in for those changes;
+    # its BF16x2 FMAs contract the recurrence's separately written products
+    # and sums, so not under Settings.fp_contraction=False.
     if (
         not env.settings.fast_math
+        or not env.settings.fp_contraction
         or df.config.pid_type != "flat"
         or capability is None
         or capability < (10, 0)

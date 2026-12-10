@@ -460,11 +460,16 @@ def _broadcast_counts(code: str, columns: int) -> list[list[int]]:
     }
     exec(program, scope)
     run = cast("Callable[..., None]", scope[name])
+
+    def tensor(*stride: int) -> SimpleNamespace:
+        # A vector path's alignment guard reads the row strides of x and out.
+        return SimpleNamespace(iterator=0, layout=SimpleNamespace(stride=stride))
+
     values: list[list[int]] = []
     for z, y, x in product(range(launch[2]), range(launch[1]), range(launch[0])):
         current_thread = (x, y, z)
         current_inputs = []
-        run(None, None, None, None, 1e-5)
+        run(tensor(columns, 1), tensor(1), tensor(1), tensor(columns, 1), 1e-5)
         values.append(current_inputs)
     assert all(len(value) == (columns + 1) // 2 for value in values)
     groups: dict[tuple[int, int], list[int]] = {}

@@ -29,26 +29,36 @@ traced device graphs. None compile or launch GPU code.
 
 from __future__ import annotations
 
+import array
 import ast
+import collections
+import collections.abc
 import dataclasses
 import enum
+import functools
 import gc
 import importlib
+import inspect
 import operator
 import struct
+import sys
 import types
 from typing import TYPE_CHECKING
 from typing import NamedTuple
+from typing import NoReturn
+from typing import cast
 import unittest
 from unittest.mock import patch
 import weakref
 
+import numpy as np
 import pytest
 import sympy
 import torch
 from torch._dynamo.source import LocalSource
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
+import torch.distributed._symmetric_memory as symm_mem
 
 import helion
 from helion._argument_device import _ArgumentDeviceResolver
@@ -61,20 +71,30 @@ from helion._compiler.cute.runtime_hooks import _CuteReductionExtent
 from helion._compiler.cute.runtime_hooks import _CuteReductionExtentExtractor
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 from helion.autotuner import EnumFragment
 from helion.autotuner import IntegerFragment
 from helion.autotuner import LocalAutotuneCache
+from helion.autotuner.aot_cache import ShapeKey
+from helion.autotuner.aot_cache import _serialize_value
 from helion.autotuner.base_search import BaseSearch
+from helion.autotuner.base_search import _normalize_spec_key_str
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import NumThreadsFragment
 import helion.language as hl
+from helion.language._decorators import is_api_func
 from helion.language.constexpr import ConstExpr
+from helion.runtime.kernel import _HELD_DEPTH
 from helion.runtime.kernel import PreparedMetadataSpecializationExtractor
+from helion.runtime.kernel import _constant_key
 from helion.runtime.kernel import _contains_tensor
+from helion.runtime.kernel import _DefaultNode
+from helion.runtime.kernel import _EqualityKey
 from helion.runtime.kernel import _GuardedInputFact
 from helion.runtime.kernel import _IdentityKey
 from helion.runtime.kernel import _implied_by_exact_metadata
 from helion.runtime.kernel import _make_prepared_arg_guard
+from helion.runtime.kernel import _ReadOrderNode
 from helion.runtime.kernel import _RuntimeInputSpecializationExtractor
 from helion.runtime.kernel import _SpecializationAlias
 from helion.runtime.kernel import _TensorDescriptorAlignmentExtractor
@@ -149,6 +169,7 @@ def test_callable_fast_key_keeps_fragment_alias_relationships(kind):
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("nested", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_callable_float_defaults_preserve_signed_zero_in_cached_programs(nested):
     @helion.kernel(autotune_effort="none")
     def apply_default(x, fn):
@@ -202,6 +223,7 @@ def test_callable_float_defaults_preserve_signed_zero_in_cached_programs(nested)
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_bool_and_integer_bind_to_their_own_program(wrapped, nested):
     def add_direct(x, scalar: hl.constexpr):
         out = torch.empty_like(x, dtype=torch.int64)
@@ -251,6 +273,7 @@ def test_constexpr_bool_and_integer_bind_to_their_own_program(wrapped, nested):
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_float_binding_preserves_signed_zero(wrapped):
     fn = _dynamic_add_scalar.fn if wrapped else _dynamic_add_constexpr.fn
     kernel = helion.kernel(fn, autotune_effort="none")
@@ -285,6 +308,7 @@ def test_constexpr_float_binding_preserves_signed_zero(wrapped):
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_float_keys_preserve_nan_payloads(wrapped):
     fn = _dynamic_add_scalar.fn if wrapped else _dynamic_add_constexpr.fn
     kernel = helion.kernel(fn, autotune_effort="none")
@@ -358,6 +382,7 @@ def _nested_constexpr_float(x: torch.Tensor, values: hl.constexpr) -> torch.Tens
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nested_constexpr_float_identity(wrapped):
     kernel = helion.kernel(_nested_constexpr_float.fn, autotune_effort="none")
     tensor = torch.empty(17)
@@ -420,6 +445,7 @@ def _dynamic_add_scalar_list(x: torch.Tensor, values: list[int]) -> torch.Tensor
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("float_first", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nested_finite_constexpr_preserves_type_in_both_cache_orders(
     wrapped, float_first
 ):
@@ -481,6 +507,104 @@ def _flatten_key(key: object):
         yield key
 
 
+def _names_itself(k: object, d: object):
+    def apply(t: torch.Tensor, d: object = d) -> torch.Tensor:
+        return t + k + d if apply is not None else t  # type: ignore[operator]
+
+    return apply
+
+
+def _two_that_hold_each_other(k: object, d: object):
+    def apply(t: torch.Tensor, d: object = d) -> torch.Tensor:
+        return second(t) + d  # type: ignore[operator]
+
+    def second(t: torch.Tensor) -> torch.Tensor:
+        return t + k if apply is not None else t  # type: ignore[operator]
+
+    return apply
+
+
+def _decorators_wrapper(k: object, d: object):
+    def decorator(fn: Callable[[torch.Tensor], torch.Tensor]):
+        def wrapper(t: torch.Tensor, d: object = d) -> torch.Tensor:
+            return fn(t) + d if wrapper is not None else t  # type: ignore[operator]
+
+        return wrapper
+
+    @decorator
+    def apply(t: torch.Tensor) -> torch.Tensor:
+        return t + k  # type: ignore[operator]
+
+    return apply
+
+
+def _container_with_itself(k: object, d: object):
+    holder: list[object] = []
+
+    def apply(t: torch.Tensor, d: object = d) -> torch.Tensor:
+        return t + k + d + len(holder)  # type: ignore[operator]
+
+    holder.append(apply)
+    return apply
+
+
+def _default_with_a_cell_of_it(k: object, d: object):
+    def via(t: torch.Tensor) -> torch.Tensor:
+        return apply(t, False)
+
+    def apply(t: torch.Tensor, outer: bool = True, inner: object = via) -> torch.Tensor:
+        return inner(t) if outer else t + k + d  # type: ignore[operator]
+
+    return apply
+
+
+def _default_with_a_default_of_it(k: object, d: object):
+    def via(t: torch.Tensor, back: object = None) -> torch.Tensor:
+        return back(t, False)  # type: ignore[operator]
+
+    def apply(t: torch.Tensor, outer: bool = True, inner: object = via) -> torch.Tensor:
+        return inner(t) if outer else t + k + d  # type: ignore[operator]
+
+    via.__defaults__ = (apply,)
+    return apply
+
+
+def _cell_with_a_default_of_it(k: object, d: object):
+    def via(t: torch.Tensor, back: object = None) -> torch.Tensor:
+        return back(t, False)  # type: ignore[operator]
+
+    def apply(t: torch.Tensor, outer: bool = True) -> torch.Tensor:
+        return via(t) if outer else t + k + d  # type: ignore[operator]
+
+    via.__defaults__ = (apply,)
+    return apply
+
+
+def _helper_that_names_itself(k: object, d: object):
+    def count(n: int) -> int:
+        return 0 if n == 0 else 1 + count(n - 1)
+
+    def apply(t: torch.Tensor, d: object = d) -> torch.Tensor:
+        return t + k + d + count(2)  # type: ignore[operator]
+
+    return apply
+
+
+# Function arguments whose closure cells or defaults reach a function that
+# reaches itself: the argument, or (the last) a helper in a cell of it; ``k``
+# and ``d`` are cells or defaults of each
+_SELF_REACHING = {
+    "names itself": _names_itself,
+    "two that hold each other": _two_that_hold_each_other,
+    "a decorator's wrapper": _decorators_wrapper,
+    "a container with itself": _container_with_itself,
+    "a default with a cell of it": _default_with_a_cell_of_it,
+    "a default with a default of it": _default_with_a_default_of_it,
+    "a cell with a default of it": _cell_with_a_default_of_it,
+    "a helper that names itself": _helper_that_names_itself,
+}
+
+
 class _Point(NamedTuple):
     a: int
     b: int
@@ -489,6 +613,113 @@ class _Point(NamedTuple):
 class _Mode(enum.Enum):
     A = 1
     B = 2
+
+
+@dataclasses.dataclass
+class _Holder:
+    h: object
+    n: object = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenHolder:
+    h: object
+    n: object = 0
+
+
+@dataclasses.dataclass
+class _UnsetField:
+    h: object
+    later: object = dataclasses.field(init=False)
+
+
+@dataclasses.dataclass(eq=False)
+class _UnsetNoEq:
+    h: object
+    later: object = dataclasses.field(init=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class _UnsetFrozen:
+    h: object
+    later: object = dataclasses.field(init=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Uncompared:
+    n: int
+    h: object = dataclasses.field(compare=False, default=None)
+
+
+class _RaisingHash:
+    def __hash__(self) -> int:
+        raise RuntimeError("no hash")
+
+
+class _RaisingEq:
+    __hash__ = object.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("no equality")
+
+
+class _RaisingRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("no repr")
+
+
+def _no_method(*args: object, **kwargs: object) -> NoReturn:
+    raise RuntimeError("a method of the subclass ran")
+
+
+class _RaisingList(list):
+    __iter__ = __len__ = __getitem__ = __eq__ = __repr__ = _no_method
+
+
+class _RaisingTuple(tuple):
+    __slots__ = ()
+    __iter__ = __len__ = __getitem__ = __eq__ = __hash__ = __repr__ = _no_method
+
+
+class _RaisingSet(set):
+    __iter__ = __len__ = __contains__ = __eq__ = __repr__ = _no_method
+
+
+class _RaisingDict(dict):
+    __iter__ = __len__ = __getitem__ = __eq__ = __repr__ = _no_method
+    items = keys = values = _no_method
+
+
+class _RaisingMapping(collections.abc.Mapping):
+    def __getitem__(self, key: object) -> int:
+        return 2
+
+    def __iter__(self) -> NoReturn:
+        raise RuntimeError("no iteration")
+
+    def __len__(self) -> int:
+        return 1
+
+
+def _adding(k: object):
+    """A helper that closes over ``k``, and what rebinds that cell."""
+
+    def helper(t: torch.Tensor) -> torch.Tensor:
+        return t + k  # type: ignore[operator]
+
+    def rebind(value: object) -> None:
+        nonlocal k
+        k = value
+
+    return helper, rebind
+
+
+class _Partial(functools.partial):
+    pass
+
+
+class _Bag(list):
+    pass
 
 
 def _with_default(value: object):
@@ -791,6 +1022,53 @@ class TestFastDispatchKey(unittest.TestCase):
         self.assertFalse(guard(({"pair": [x], "scale": 2},)))
         self.assertFalse(guard(({"pair": [x, y], "other": 2},)))
         self.assertFalse(guard(({"pair": [x, torch.empty_like(x)], "scale": 2},)))
+
+    def test_prepared_guard_checks_a_parameter_in_the_tensor_guard(self) -> None:
+        """A ``Parameter`` reads its metadata as the tensor it wraps does, so
+        the one C++ guard of the plain tensors checks it too, with its exact
+        type and ``requires_grad`` as for a plain tensor: the generated guard
+        compares none of its metadata in Python."""
+        x = torch.empty(64)
+        weight = torch.nn.Parameter(torch.empty(64))
+        guard = _make_prepared_arg_guard(_static_add1, ([x, weight],))
+        names = guard.__globals__
+        self.assertIn("cxx_tensor_check", names)
+        self.assertFalse(
+            [
+                name
+                for name in names
+                if name.startswith(("dtype_", "shape_", "stride_", "device_"))
+            ]
+        )
+
+        def parameter(data: torch.Tensor, **kwargs: bool) -> torch.nn.Parameter:
+            return torch.nn.Parameter(data, **kwargs)
+
+        self.assertTrue(guard(([torch.empty(64), parameter(torch.empty(64))],)))
+        for other in (
+            # A plain tensor in the Parameter's place, and the reverse.
+            [x, torch.empty(64)],
+            [parameter(torch.empty(64)), weight],
+            # A Parameter that autograd does not track.
+            [x, parameter(torch.empty(64), requires_grad=False)],
+            # Another dtype, shape and strides.
+            [x, parameter(torch.empty(64, dtype=torch.float64))],
+            [x, parameter(torch.empty(65))],
+            [x, parameter(torch.empty(128)[::2])],
+        ):
+            self.assertFalse(guard((other,)))
+        # Static indices keep a Parameter on the Python comparisons, as they
+        # keep a plain tensor there.
+        marked = parameter(torch.empty(64))
+        marked._dynamo_static_indices = {0}  # type: ignore[attr-defined]
+        python_guard = _make_prepared_arg_guard(_static_add1, ([x, marked],))
+        self.assertTrue(
+            [name for name in python_guard.__globals__ if name.startswith("dtype_")]
+        )
+        again = parameter(torch.empty(64))
+        again._dynamo_static_indices = {0}  # type: ignore[attr-defined]
+        self.assertTrue(python_guard(([torch.empty(64), again],)))
+        self.assertFalse(python_guard(([torch.empty(64), parameter(torch.empty(64))],)))
 
     def test_prepared_guard_does_not_retain_tensors_with_gc_disabled(self) -> None:
         gc_was_enabled = gc.isenabled()
@@ -1205,6 +1483,494 @@ class TestFastDispatchKey(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     _make_prepared_arg_guard(_dynamic_add_scalar, (x, fn))
 
+    def test_argument_that_holds_itself_is_refused(self) -> None:
+        """An argument whose read does not end is refused, by its name where
+        the read was its own.  A read goes through a container's items, a
+        dataclass's fields and a function's closure cells and defaults level
+        by level and remembers none of the values it is inside, and a
+        constexpr keys by the value itself, so that a key's lookup asks for
+        its hash: an argument that holds itself ended in ``RecursionError``.
+        Each form of one, at each entry that reads the arguments ahead of a
+        compile, for a kernel that was called before and for one that was
+        not: the specialization key names the argument that it reads and
+        refuses, without a name, the one whose hash its lookup asks for;
+        the fast key is None; a bind, the bind of a capture, a call, an
+        autotune and the construction of a bound kernel refuse.  So does a
+        container nested deeper than a read goes.  A container that two
+        items hold, without a cycle, keys."""
+        x = torch.empty(64, dtype=torch.float32)
+        items: list[object] = [2]
+        items.append(items)
+
+        def in_a_cell(t: torch.Tensor) -> torch.Tensor:
+            return t * len(items)
+
+        def as_a_default(t: torch.Tensor, others: object = items) -> torch.Tensor:
+            return t
+
+        def in_cell(value: object):
+            def reads(t: torch.Tensor) -> object:
+                return value
+
+            return reads
+
+        @dataclasses.dataclass
+        class Holder:
+            held: list[object]
+
+        @dataclasses.dataclass(frozen=True)
+        class Frozen:
+            held: object
+
+        def entries(
+            kernel: helion.Kernel, args: tuple[object, ...]
+        ) -> dict[str, Callable[[], object]]:
+            return {
+                "bind": lambda: kernel.bind(args),
+                "bind of a capture": lambda: kernel._bind_isolated(args),
+                "call": lambda: kernel(*args),
+                "autotune": lambda: kernel.autotune(args),
+                "bound kernel": lambda: kernel_module.BoundKernel(kernel, args),
+            }
+
+        mapping: dict[str, object] = {"a": 2}
+        mapping["self"] = mapping
+        inner: list[object] = []
+        pair = (2, inner)
+        inner.append(pair)
+        holder = Holder([2])
+        holder.held.append(holder)
+        # Hashed by its fields, so its hash has no end: the key of a default
+        # and the key of a constexpr ask for it.
+        knot = Frozen(2)
+        object.__setattr__(knot, "held", knot)
+        deep: object = 2
+        for _ in range(5_000):  # Python's recursion limit is 1,000 frames
+            deep = [deep]
+        scalar, annotated = _dynamic_add_scalar.fn, _dynamic_add_constexpr.fn
+        fragment = EnumFragment((items,))
+        named = (
+            r"unsupported argument 's' of kernel '\w+': it holds itself or "
+            "holds a value that does, or it is nested too deep to read"
+        )
+        unnamed = (
+            r"unsupported arguments of kernel '\w+': one of them holds itself "
+            "or holds a value that does, or is nested too deep to read"
+        )
+        refused = (
+            r"unsupported arguments? ('s' )?of kernel '\w+': (it|one of them) "
+            "holds itself or holds a value that does, or (it )?is nested too "
+            "deep to read"
+        )
+        # (the form, the kernel, the argument, whether its key reads it)
+        for name, fn, argument, read in (
+            ("a list", scalar, items, True),
+            ("a list in a closure cell", scalar, in_a_cell, True),
+            ("a list as a default", scalar, as_a_default, True),
+            ("a dict", scalar, mapping, True),
+            ("a tuple through a list", scalar, pair, True),
+            ("a dataclass through a list", scalar, holder, True),
+            ("a list below a list", scalar, [items], True),
+            ("a frozen dataclass as a default", scalar, _with_default(knot), True),
+            ("a list in an annotated fragment", annotated, fragment, True),
+            ("a list nested too deep", scalar, deep, True),
+            # A constexpr keys by the value itself: its key reads nothing,
+            # and the lookup of the key asks for the hash.  The bind of a
+            # capture and a bound kernel built by hand look no key up.
+            ("a frozen dataclass as a constexpr", scalar, ConstExpr(knot), False),
+            ("in a tuple, as a constexpr", scalar, ConstExpr((2, knot)), False),
+            ("as a constexpr in a list", scalar, [ConstExpr(knot)], False),
+            ("as a constexpr in a cell", scalar, in_cell(ConstExpr(knot)), False),
+        ):
+            kernel = helion.kernel(fn, static_shapes=False)
+            before = kernel.specialization_key((x, 2))
+            before_fast = kernel._fast_dispatch_key((x, 2))
+            args = (x, argument)
+            with self.subTest(kind=name):
+                with self.assertRaisesRegex(
+                    TypeError, named if read else unnamed
+                ) as raised:
+                    kernel.specialization_key(args)
+                self.assertIsInstance(raised.exception.__cause__, RecursionError)
+                self.assertIsNone(kernel._fast_dispatch_key(args))
+                self.assertIsNone(kernel._fast_dispatch_key_and_guards(args))
+                # ``Kernel.__call__`` asks the fast key first once its
+                # dispatch cache holds something.
+                for called_before in (False, True):
+                    cache = {"an earlier call": None} if called_before else {}
+                    for entry, run in entries(kernel, args).items():
+                        if not read and entry in ("bind of a capture", "bound kernel"):
+                            continue
+                        with (
+                            self.subTest(entry=entry, again=called_before),
+                            patch.object(kernel, "_dispatch_cache", cache),
+                            self.assertRaisesRegex(TypeError, refused),
+                        ):
+                            run()
+                # The next argument keys as before.
+                self.assertEqual(kernel.specialization_key((x, 2)), before)
+                self.assertEqual(kernel._fast_dispatch_key((x, 2)), before_fast)
+
+        # No cycle: a container that two items hold keys like two equal
+        # ones, and a list nested 100 deep keys.
+        full = _dynamic_add_scalar.specialization_key
+        fast = _dynamic_add_scalar._fast_dispatch_key
+        shared = [2, 3]
+        self.assertEqual(full((x, [shared, shared])), full((x, [[2, 3], [2, 3]])))
+        self.assertEqual(fast((x, [shared, shared])), fast((x, [[2, 3], [2, 3]])))
+        nested: object = 2
+        for _ in range(100):
+            nested = [nested]
+        hash(full((x, nested)))
+        self.assertIsNotNone(fast((x, nested)))
+
+    def test_read_of_the_arguments_together_that_does_not_end_is_refused(
+        self,
+    ) -> None:
+        """A read that takes the arguments together refuses without a name.
+        The bind of a ``torch.compile`` capture looks no key up, so an
+        unhashable constexpr that holds itself is first read by the bound
+        kernel's walks.  The lookup of a key compares it with the keys of
+        earlier calls by a constexpr's own ``==``, which has no end for two
+        pairs of values that hold each other: the specialization key, the
+        bind and the call of a kernel, keyed or not, refuse the second.
+        The same value again is found, since a lookup compares by identity
+        first."""
+        x = torch.empty(64, dtype=torch.float32)
+        items: list[object] = [2]
+        items.append(items)
+        unnamed = (
+            "unsupported arguments of kernel '_dynamic_add_scalar': one of "
+            "them holds itself or holds a value that does, or is nested too "
+            "deep to read"
+        )
+        with self.assertRaisesRegex(TypeError, unnamed) as raised:
+            _dynamic_add_scalar._bind_isolated((x, ConstExpr(items)))
+        self.assertIsInstance(raised.exception.__cause__, RecursionError)
+
+        @dataclasses.dataclass(eq=True)
+        class Ring:
+            other: object
+
+            def __hash__(self) -> int:
+                return 7
+
+        def ring() -> Ring:
+            one, two = Ring(None), Ring(None)
+            one.other, two.other = two, one
+            return one
+
+        first, second = ring(), ring()
+        for keyed in (False, True):
+            kernel = helion.kernel(
+                _dynamic_add_scalar.fn,
+                static_shapes=False,
+                key=(lambda t, s: 0) if keyed else None,
+            )
+            key = kernel._base_specialization_key((x, ConstExpr(first)))
+            fast_key = kernel._fast_dispatch_key((x, ConstExpr(first)))
+            # As a bind of the first value leaves the kernel: its key among
+            # the published schemas, its fast key in the dispatch cache.
+            with (
+                self.subTest(keyed=keyed),
+                patch.object(kernel, "_specialize_extra", {key: []}),
+                patch.object(kernel, "_dispatch_cache", {fast_key: None}),
+            ):
+                hash(kernel.specialization_key((x, ConstExpr(first))))
+                for entry in (kernel.specialization_key, kernel.bind):
+                    with self.assertRaisesRegex(TypeError, unnamed) as raised:
+                        entry((x, ConstExpr(second)))
+                    self.assertIsInstance(raised.exception.__cause__, RecursionError)
+                with self.assertRaisesRegex(TypeError, unnamed):
+                    kernel(x, ConstExpr(second))
+
+    @unittest.skipUnless(
+        hasattr(symm_mem, "is_symm_mem_tensor"), "requires symm_mem.is_symm_mem_tensor"
+    )
+    def test_argument_that_holds_itself_is_refused_in_a_process_group(self) -> None:
+        """In a process group the walk for symmetric-memory tensors comes
+        ahead of the key and reads every argument at once: a bind, the bind
+        of a capture and the call of a keyed kernel that was called before
+        refuse without a name."""
+        x = torch.empty(64, dtype=torch.float32)
+        items: list[object] = [2]
+        items.append(items)
+        unnamed = (
+            "unsupported arguments of kernel '_dynamic_add_scalar': one of "
+            "them holds itself or holds a value that does"
+        )
+        kernel = helion.kernel(
+            _dynamic_add_scalar.fn, static_shapes=False, key=lambda t, s: 0
+        )
+        with patch.object(kernel_module.dist, "is_initialized", return_value=True):
+            for entry in (kernel.bind, kernel._bind_isolated):
+                with self.assertRaisesRegex(TypeError, unnamed):
+                    entry((x, items))
+            with (
+                patch.object(kernel, "_dispatch_cache", {"an earlier call": None}),
+                self.assertRaisesRegex(TypeError, unnamed),
+            ):
+                kernel(x, items)
+
+    @skipIfRefEager("the compile types an argument; ref mode does not compile")
+    def test_argument_that_holds_itself_is_refused_by_its_typing(self) -> None:
+        """An argument that holds itself and has a key is refused where the
+        compile types it, the last read of an argument ahead of the kernel's
+        body: a constexpr dataclass hashed by identity whose field is
+        itself, in an eager bind and in the bind of a capture, and one that
+        is unhashable in the bind of a capture, which hashes no key.  The
+        typing went through the fields by recursion (``RecursionError``).
+        The same dataclass without the cycle is typed.  The call of a bound
+        kernel compares the arguments with those it was bound for, and
+        refuses another list, one that holds itself, there."""
+
+        @dataclasses.dataclass(eq=False)
+        class Link:
+            parent: object = None
+
+        @dataclasses.dataclass
+        class Holder:
+            held: list[object]
+
+        def unread(x: torch.Tensor, value: object) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] * 2
+            return out
+
+        x = torch.empty(64, dtype=torch.float32)
+        link = Link()
+        link.parent = link
+        holder = Holder([2])
+        holder.held.append(holder)
+        refusal = (
+            "unsupported argument 'value' of kernel 'unread': it holds "
+            "itself or holds a value that does"
+        )
+        kernel = helion.kernel(unread, static_shapes=False)
+        hash(kernel.specialization_key((x, ConstExpr(link))))
+        for bind in (kernel.bind, kernel._bind_isolated):
+            with self.assertRaisesRegex(TypeError, refusal) as raised:
+                bind((x, ConstExpr(link)))
+            self.assertIsInstance(raised.exception.__cause__, RecursionError)
+        with self.assertRaisesRegex(TypeError, refusal):
+            kernel._bind_isolated((x, ConstExpr(holder)))
+        kernel._bind_isolated((x, ConstExpr(Link())))
+
+        items: list[object] = [2]
+        items.append(items)
+        bound = kernel.bind((x, [2, 3]))
+        metadata = kernel_module._CompilerSeedSpecializationExtractor(
+            "input_tensor_metadata", 0
+        )
+        with (
+            patch.object(
+                bound, "_compiler_seed_specialization_extractors", (metadata,)
+            ),
+            self.assertRaisesRegex(
+                TypeError, "unsupported arguments of kernel 'unread': one of them"
+            ),
+        ):
+            bound(x, items)
+
+    def test_error_that_is_no_read_of_an_argument_stays(self) -> None:
+        """What is not a read of the arguments keeps its error.  The
+        application's ``key=`` function raises what it raised, from one
+        call of the function, at each entry and for a kernel that was
+        called before: a ``RecursionError`` of its own, a ``TypeError``
+        that it chains to one, and the refusal of another kernel that it
+        calls.  So after the kernel has run, where a call asks the function
+        again for the fast key and, with specialization extras, for one
+        more bind.  A constexpr whose hash raises another error raises it,
+        and an unhashable constexpr raises that it is unhashable, also one
+        that holds itself: at the first lookup of the key, as before."""
+        x = torch.empty(64, dtype=torch.float32)
+        items: list[object] = [2]
+        items.append(items)
+        calls: list[int] = []
+
+        def too_deep(depth: int = 0) -> int:
+            return too_deep(depth + 1)
+
+        def chained() -> int:
+            raise TypeError("invalid key") from RecursionError("cause")
+
+        def relayed() -> int:
+            return hash(_dynamic_add1.specialization_key((items,)))
+
+        # (what the function does, the error, the call of it that raises)
+        fails: list[tuple[Callable[[], int], type[Exception], int]] = []
+
+        def key(t: torch.Tensor, s: int) -> int:
+            calls.append(s)
+            fail, _raised, nth = fails[0]
+            return fail() if len(calls) >= nth else 0
+
+        def raises_once(run: Callable[[], object], count: int) -> None:
+            fail, raised, _nth = fails[0]
+            calls.clear()
+            with self.assertRaises(raised) as caught:
+                run()
+            self.assertEqual(len(calls), count)
+            if fail is chained:
+                self.assertIs(type(caught.exception), TypeError)
+                self.assertEqual(str(caught.exception), "invalid key")
+            elif fail is relayed:
+                self.assertIn("kernel '_dynamic_add1'", str(caught.exception))
+
+        kernel = helion.kernel(_dynamic_add_scalar.fn, static_shapes=False, key=key)
+        for fail, raised in (
+            (too_deep, RecursionError),
+            (chained, TypeError),
+            (relayed, TypeError),
+        ):
+            fails[:] = [(fail, raised, 1)]
+            for called_before in (False, True):
+                cache = {"an earlier call": None} if called_before else {}
+                for entry in (
+                    lambda: kernel.specialization_key((x, 2)),
+                    lambda: kernel.bind((x, 2)),
+                    lambda: kernel._bind_isolated((x, 2)),
+                    lambda: kernel(x, 2),
+                    lambda: kernel_module.BoundKernel(kernel, (x, 2)),
+                ):
+                    with patch.object(kernel, "_dispatch_cache", cache):
+                        raises_once(entry, 1)
+
+            def bound_call(bound: object, *args: object) -> str:
+                # In the place of the compile of a config and the launch.
+                bound._run = lambda *args: "ran"  # type: ignore[attr-defined]
+                return "ran"
+
+            # After the run: the function's second call (the fast key),
+            # and its third (the bind of a kernel with extras).
+            with patch.object(kernel_module.BoundKernel, "__call__", bound_call):
+                for extras, nth in ((False, 2), (True, 3)):
+                    fails[:] = [(fail, raised, nth)]
+                    ran = helion.kernel(
+                        _dynamic_add_scalar.fn, static_shapes=False, key=key
+                    )
+                    ran._has_specialization_extras = extras
+                    raises_once(lambda: ran(x, 2), nth)  # noqa: B023
+
+        class RaisingHash:
+            def __hash__(self) -> int:
+                raise ValueError("no hash")
+
+        full = _dynamic_add_scalar.specialization_key
+        for entry in (full, _dynamic_add_scalar.bind):
+            with self.assertRaisesRegex(ValueError, "no hash"):
+                entry((x, ConstExpr(RaisingHash())))
+        for unhashable in ([2, 3], items):
+            with self.assertRaisesRegex(TypeError, "unhashable"):
+                full((x, ConstExpr(unhashable)))
+            self.assertIsNone(
+                _dynamic_add_scalar._fast_dispatch_key((x, ConstExpr(unhashable)))
+            )
+
+    def test_call_does_not_fail_after_its_kernel_has_run(self) -> None:
+        """Once a call's kernel has run, a read that does not end refuses
+        nothing: the fast paths are not published.  A call asks for the fast
+        key again after the run, and for a kernel with specialization extras
+        that reads the specialization key a frame deeper than the call's
+        bind read it.  For a list nested right at the depth that read still
+        goes, from two depths of the caller (a level takes two frames), with
+        and without extras, a first call and a later one: the call returns
+        the kernel's result, or is refused before the kernel runs.  So for a
+        dispatch cache whose store does not end: nothing is published and
+        the call returns."""
+        x = torch.empty(64, dtype=torch.float32)
+        runs: list[int] = []
+
+        def launcher(*args: object) -> str:
+            runs.append(1)
+            return "ran"
+
+        def bound_call(bound: object, *args: object) -> str:
+            # In the place of the compile of a config and the launch.
+            bound._run = launcher  # type: ignore[attr-defined]
+            return launcher(*args)
+
+        def unread(x: torch.Tensor, value: object) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] * 2
+            return out
+
+        def nested(depth: int) -> object:
+            value: object = 2
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        def reads(depth: int) -> bool:
+            try:
+                _dynamic_add_scalar.specialization_key((x, nested(depth)))
+            except TypeError:
+                return False
+            return True
+
+        def call(kernel: helion.Kernel, argument: object, frames: int) -> object:
+            if frames:
+                return call(kernel, argument, frames - 1)
+            return kernel(x, argument)
+
+        low, high = 1, 2_000
+        while high - low > 1:
+            middle = (low + high) // 2
+            low, high = (middle, high) if reads(middle) else (low, middle)
+        ran = refused = 0
+        with patch.object(kernel_module.BoundKernel, "__call__", bound_call):
+            cases = [
+                (extras, frames, depth)
+                for extras in (False, True)
+                for frames in (0, 1)
+                for depth in (100, low - 2, low - 1, low)
+            ]
+            for extras, frames, depth in cases:
+                kernel = helion.kernel(unread, static_shapes=False)
+                kernel._has_specialization_extras = extras
+                argument = nested(depth)
+                for _again in range(2):
+                    runs.clear()
+                    try:
+                        result = call(kernel, argument, frames)
+                    except TypeError as error:
+                        self.assertIn("nested too deep to read", str(error))
+                        self.assertEqual(runs, [], (extras, frames, depth))
+                        refused += 1
+                    else:
+                        self.assertEqual(result, "ran")
+                        ran += 1
+            self.assertGreater(ran, 0)
+            self.assertGreater(refused, 0)
+
+            class Endless(dict):
+                def __setitem__(self, key: object, value: object) -> None:
+                    raise RecursionError("the comparison of two keys")
+
+            kernel = helion.kernel(_dynamic_add_scalar.fn, static_shapes=False)
+            with patch.object(kernel, "_dispatch_cache", Endless()):
+                self.assertEqual(kernel(x, 2), "ran")
+                self.assertIsNone(kernel._prepared_call)
+
+            # With specialization extras the call binds once more after
+            # the run, for the bound kernel to publish: so for that bind.
+            kernel = helion.kernel(_dynamic_add_scalar.fn, static_shapes=False)
+            kernel._has_specialization_extras = True
+            bind = kernel._bind
+            binds: list[int] = []
+
+            def bind_once(args: tuple[object, ...]) -> object:
+                if binds:
+                    raise kernel._endless_argument(1) from RecursionError("later")
+                binds.append(1)
+                return bind(args)
+
+            with patch.object(kernel, "_bind", bind_once):
+                self.assertEqual(kernel(x, 2), "ran")
+                self.assertIsNone(kernel._prepared_call)
+
     def test_hashable_tensor_free_defaults_key_by_value(self) -> None:
         """A hashable default with no tensor inside keys by its own equality,
         like a constexpr: a frozenset, namedtuple, frozen dataclass, enum
@@ -1438,6 +2204,1050 @@ class TestFastDispatchKey(unittest.TestCase):
         guard = _make_prepared_arg_guard(_dynamic_add_scalar, (x, closing_over(2)))
         self.assertTrue(guard((x, closing_over(3))))
         self.assertFalse(guard((x, closing_over(3.0))))
+
+    def test_function_argument_that_reaches_itself_is_refused(self) -> None:
+        """A function argument can reach itself through its closure cells and
+        defaults, or reach a helper that does.  The walk of them had no end
+        (``RecursionError`` in the full key, the fast key and the prepared
+        guard).  It stops at a function it is inside, and such an argument
+        has no key: the full key refuses it by name, the fast key is None
+        and the guard is not built.  A function that holds another function
+        of its own code is no cycle and keys as it did."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def full(fn: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, fn))
+
+        def fast(fn: object) -> Hashable:
+            return _static_add1._fast_dispatch_key((x, fn))
+
+        def plain(k: object):
+            def apply(t: torch.Tensor) -> torch.Tensor:
+                return t + k  # type: ignore[operator]
+
+            return apply
+
+        before = full(plain(2))
+        before_fast = fast(plain(2))
+        for name, make in _SELF_REACHING.items():
+            with self.subTest(kind=name):
+                refused = make(2, 10)
+                with self.assertRaisesRegex(
+                    TypeError, "unsupported function argument .* reaches itself"
+                ):
+                    full(refused)
+                self.assertIsNone(fast(refused))
+                with self.assertRaises(TypeError):
+                    _make_prepared_arg_guard(_dynamic_add_scalar, (x, refused))
+                # Beside another argument, and in a list: refused as well.
+                with self.assertRaisesRegex(TypeError, "reaches itself"):
+                    _dynamic_add_scalar.specialization_key((x, [plain(2), refused]))
+                # The walk is left as it was: the next argument keys as before.
+                self.assertEqual(full(plain(2)), before)
+                self.assertEqual(fast(plain(2)), before_fast)
+
+        # The refusal names the argument and the function the walk met again.
+        with self.assertRaisesRegex(
+            TypeError, r"argument '\S+\.apply': .* comes back to '\S+\.count'"
+        ):
+            full(_helper_that_names_itself(2, 10))
+
+        # A cell that holds another function of the same code is that
+        # function, not a cycle: the walk knows a function by identity.
+        def holding(k: object, other: object = None):
+            def apply(t: torch.Tensor) -> torch.Tensor:
+                return t + k if other is not None else t  # type: ignore[operator]
+
+            if other is None:
+                other = apply
+            return apply
+
+        with self.assertRaisesRegex(TypeError, "reaches itself"):
+            full(holding(2))
+        beside = holding(2, holding(2.5, 0))
+        assert beside.__closure__ is not None
+        held = beside.__closure__[beside.__code__.co_freevars.index("other")]
+        self.assertIs(held.cell_contents.__code__, beside.__code__)
+        self.assertEqual(full(beside), full(holding(2, holding(2.5, 0))))
+        self.assertNotEqual(full(beside), full(holding(2, holding(2, 0))))
+        self.assertIsNotNone(fast(beside))
+        guard = _make_prepared_arg_guard(_dynamic_add_scalar, (x, beside))
+        self.assertTrue(guard((x, holding(2, holding(2.5, 0)))))
+        self.assertFalse(guard((x, holding(2, holding(2, 0)))))
+
+    def test_function_met_again_the_other_way_is_no_cycle(self) -> None:
+        """The specialization key reads the cells of the argument by type and
+        what a default reaches by value.  A helper in a list or tuple of the
+        argument's cell whose default is the argument brings the walk back
+        to the argument, by value: there the container is keyed whole, the
+        helper in it is not read, and the key ends, as it did.  A walk that
+        stopped at the function alone refused an argument that had a key."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def make(hold: Callable[[object], object]):
+            def apply(t: torch.Tensor) -> torch.Tensor:
+                return helpers[0](t)  # type: ignore[index]
+
+            def helper(t: torch.Tensor, back: object = None) -> torch.Tensor:
+                return t + 1
+
+            helpers = hold(helper)
+            helper.__defaults__ = (apply,)
+            return apply
+
+        for name, hold in (
+            ("a list", lambda helper: [helper]),
+            ("a tuple", lambda helper: (helper,)),
+        ):
+            with self.subTest(held=name):
+                fn = make(hold)
+                key = _dynamic_add_scalar.specialization_key((x, fn))
+                self.assertEqual(key, _dynamic_add_scalar.specialization_key((x, fn)))
+                # A function default: no fast key and no prepared call, as
+                # before.
+                self.assertIsNone(_static_add1._fast_dispatch_key((x, fn)))
+                with self.assertRaisesRegex(TypeError, "callable default"):
+                    _make_prepared_arg_guard(_dynamic_add_scalar, (x, fn))
+
+    def test_container_default_keys_what_it_holds(self) -> None:
+        """What a default holds is baked into the kernel.  A container
+        default keeps its own key, by equality or identity, and beside it
+        stand the keys of the functions it holds, read like a default that
+        is a function, and of the items of a list, dict, set or dataclass
+        that is not frozen.  The container alone kept the key after a cell
+        of a function in it was rebound or an item was replaced, and the
+        call reused the old kernel."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def full(fn: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, fn))
+
+        def holding(k: object, hold: Callable[[object], object]):
+            def helper(t: torch.Tensor) -> torch.Tensor:
+                return t + k  # type: ignore[operator]
+
+            def apply(t: torch.Tensor, others: object = ()) -> torch.Tensor:
+                return t
+
+            def rebind(value: object) -> None:
+                nonlocal k
+                k = value
+
+            apply.__defaults__ = (hold(helper),)
+            return apply, rebind
+
+        # A function in a container: its cell rebound is another key, and
+        # the cell bound back is the key it was (the container is the same).
+        for name, hold in (
+            ("a tuple", lambda helper: (helper,)),
+            ("a list", lambda helper: [helper]),
+            ("a set", lambda helper: {helper}),
+            ("a frozenset", lambda helper: frozenset({helper})),
+            ("a dict", lambda helper: {"h": helper}),
+            ("a frozen dataclass", lambda helper: _FrozenHolder(helper)),
+            ("a dataclass", lambda helper: _Holder(helper)),
+            ("a bound method", lambda helper: types.MethodType(helper, x)),
+            ("a partial", lambda helper: functools.partial(helper)),
+            ("a list in a tuple", lambda helper: ([helper],)),
+            ("a tuple in a dict", lambda helper: {"h": (helper,)}),
+            ("a subclass of partial", lambda helper: _Partial(helper)),
+        ):
+            with self.subTest(held=name):
+                kept, rebind = holding(2, hold)
+                before = full(kept)
+                self.assertEqual(full(kept), before)
+                rebind(5)
+                self.assertNotEqual(full(kept), before)
+                rebind(2)
+                self.assertEqual(full(kept), before)
+                # The container built again is the key it was on its own:
+                # a new function in a new container, another key.
+                self.assertNotEqual(full(holding(2, hold)[0]), before)
+
+        # An item of a container that can change in place.  A tensor beside
+        # the number keeps each container keyed by identity.
+        def with_default(default: object):
+            def apply(t: torch.Tensor, others: object = default) -> torch.Tensor:
+                return t
+
+            return apply
+
+        box = [x, 2]
+        table = {"t": x, "n": 2}
+        items = {x, 2}
+        holder = _Holder(x, 2)
+        inner = (x, [x, 2])
+        bag = _Bag([x, 2])
+        for name, default, change in (
+            ("a list's item", box, lambda: box.__setitem__(1, 3)),
+            ("a dict's value", table, lambda: table.__setitem__("n", 3)),
+            ("a set's item", items, lambda: items.add(3)),
+            ("a dataclass's field", holder, lambda: setattr(holder, "n", 3)),
+            ("a list in a tuple", inner, lambda: inner[1].__setitem__(1, 3)),
+            ("an item of a subclass of list", bag, lambda: bag.__setitem__(1, 3)),
+        ):
+            with self.subTest(changed=name):
+                fn = with_default(default)
+                before = full(fn)
+                self.assertEqual(full(fn), before)
+                change()
+                self.assertNotEqual(full(fn), before)
+
+        # A container that keys by its equality and is built again from the
+        # same functions is the key it was.  A frozenset's members are read
+        # in its iteration order, as a trace reads them: one built again
+        # in another order is the same key where it iterates the same.
+        first, _ = holding(2, lambda helper: helper)
+        second, _ = holding(3, lambda helper: helper)
+        (one,) = first.__defaults__
+        (two,) = second.__defaults__
+        for name, build in (
+            ("a tuple", lambda: (one, two)),
+            ("a frozenset", lambda: frozenset([("a", one), ("b", two)])),
+            ("a frozenset", lambda: frozenset([("b", two), ("a", one)])),
+            ("a frozen dataclass", lambda: _FrozenHolder((one,), (two,))),
+        ):
+            with self.subTest(rebuilt=name):
+                self.assertEqual(
+                    full(with_default(build())), full(with_default(build()))
+                )
+        forward = frozenset([("a", one), ("b", two)])
+        backward = frozenset([("b", two), ("a", one)])
+        self.assertEqual(
+            full(with_default(forward)) == full(with_default(backward)),
+            list(forward) == list(backward),
+        )
+        self.assertNotEqual(
+            full(with_default(frozenset([("a", one), ("b", two)]))),
+            full(with_default(frozenset([("a", two), ("b", one)]))),
+        )
+
+        # What had a key keeps one: the reads go where the walk did not go
+        # before, and nothing they meet there refuses the argument.
+        def in_its_own_default(t: torch.Tensor, others: object = ()) -> torch.Tensor:
+            return t
+
+        in_its_own_default.__defaults__ = ((in_its_own_default,),)
+
+        def names_itself(t: torch.Tensor) -> torch.Tensor:
+            return names_itself(t)
+
+        ring: list[object] = [x]
+        ring.append(ring)
+
+        def holds_a_ring(t: torch.Tensor) -> torch.Tensor:
+            return t + len(ring)
+
+        def closing_over(update: object):
+            def helper(t: torch.Tensor) -> object:
+                return update
+
+            return helper
+
+        loop = _Holder(x)
+        loop.n = loop  # type: ignore[assignment]
+        knot = _FrozenHolder(x)
+        object.__setattr__(knot, "n", knot)
+        for name, default in (
+            ("the argument in its own default", None),
+            ("a helper that names itself", (names_itself,)),
+            ("a list that holds itself, in a helper's cell", (holds_a_ring,)),
+            ("an API function in a helper's cell", (closing_over(hl.atomic_add),)),
+            ("a dataclass that holds itself", loop),
+            ("a frozen one that does, in a helper's cell", (closing_over(knot),)),
+            (
+                "a dataclass with a field never assigned, in a partial",
+                functools.partial(closing_over(2), _UnsetField(x)),
+            ),
+        ):
+            with self.subTest(kept=name):
+                fn = in_its_own_default if default is None else with_default(default)
+                self.assertEqual(full(fn), full(fn))
+        # An argument that reaches itself is refused as before, with a
+        # container default too.
+        with self.assertRaisesRegex(TypeError, "reaches itself"):
+            full(_names_itself(2, (names_itself,)))
+
+    def test_holder_default_reads_each_member_as_a_node(self) -> None:
+        """What a holder holds is in the key as one node a member, in the
+        order a trace reads the holder.  Two helpers of one factory have one
+        code object: counted, or run together into one sequence, their keys
+        were the same after the cells of the two were swapped."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        first, rebind_first = _adding(2)
+        second, rebind_second = _adding(5)
+        holders = {
+            "a tuple": (first, second),
+            "a list": [first, second],
+            "a dict's values": {"a": first, "b": second},
+            "a dict's keys": {first: 0, second: 1},
+            "a set": {first, second},
+            "a frozenset": frozenset({first, second}),
+            "a frozenset of tuples": frozenset({("a", first), ("b", second)}),
+            "a namedtuple": _Point(first, second),  # type: ignore[arg-type]
+            "a frozen dataclass": _FrozenHolder(first, second),
+            "a dataclass": _Holder(first, second),
+            "a partial's arguments": functools.partial(first, first, second),
+            "a partial's keywords": functools.partial(first, a=first, b=second),
+            "a bound method": types.MethodType(first, (second,)),
+            "a deque": collections.deque([first, second]),
+            "a list in a tuple": ([first], [second]),
+        }
+        for name, holder in holders.items():
+            with self.subTest(cells_swapped=name):
+                before = full(holder)
+                rebind_first(5)
+                rebind_second(2)
+                self.assertNotEqual(full(holder), before)
+                rebind_first(2)
+                rebind_second(5)
+                self.assertEqual(full(holder), before)
+        # The members themselves swapped in place, where the holder has an
+        # order of its own.
+        pair = [first, second]
+        table = {"a": first, "b": second}
+        fields = _Holder(first, second)
+        queue = collections.deque([first, second])
+        for name, holder, swap in (
+            ("a list", pair, pair.reverse),
+            ("a dict", table, lambda: table.update(a=table["b"], b=table["a"])),
+            (
+                "a dataclass",
+                fields,
+                lambda: fields.__init__(fields.n, fields.h),  # type: ignore[misc]
+            ),
+            ("a deque", queue, queue.reverse),
+        ):
+            with self.subTest(members_swapped=name):
+                before = full(holder)
+                swap()
+                self.assertNotEqual(full(holder), before)
+                swap()
+                self.assertEqual(full(holder), before)
+        # A set has none: its members are read in the order it iterates
+        # in, so two equal frozensets are one key where they iterate alike.
+        forward = frozenset([first, second])
+        backward = frozenset([second, first])
+        self.assertEqual(
+            full(forward) == full(backward), list(forward) == list(backward)
+        )
+
+    def test_holder_default_names_what_a_reference_comes_back_to(self) -> None:
+        """A holder or a function that the read of a default's holders meets
+        again is named by its place among those read.  Named by its type or
+        its code object alone, a reference that was moved from one enclosing
+        value to another kept the key."""
+        x = torch.empty(64, dtype=torch.float32)
+        tensor = torch.empty(2)
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        # A list that holds a list that holds one of the two.
+        child: list[object] = []
+        outer: list[object] = [tensor, child]
+        child.append(outer)
+        before = full(outer)
+        child[0] = child
+        self.assertNotEqual(full(outer), before)
+        child[0] = outer
+        self.assertEqual(full(outer), before)
+
+        # A helper's cell that holds one of the lists the helper is in.
+        helper, rebind = _adding(None)
+        inner: list[object] = [helper]
+        outer = [inner, 1, 2]
+        rebind(outer)
+        before = full(outer)
+        rebind(inner)
+        self.assertNotEqual(full(outer), before)
+        rebind(outer)
+        self.assertEqual(full(outer), before)
+
+        # Two helpers of one factory, one's cell bound to the other or to
+        # itself.
+        one, rebind_one = _adding(None)
+        two, rebind_two = _adding(None)
+        rebind_one(two)
+        rebind_two(one)
+        before = full((one, two))
+        rebind_two(two)
+        self.assertNotEqual(full((one, two)), before)
+
+        # Each depth of the read: the innermost list holds one of the lists
+        # around it.
+        levels: list[list[object]] = [[tensor] for _ in range(4)]
+        for depth in range(3):
+            levels[depth].append(levels[depth + 1])
+        levels[3].append(None)
+        keys = []
+        for target in levels:
+            levels[3][1] = target
+            keys.append(full(levels[0]))
+        self.assertEqual(len(set(keys)), 4)
+
+        # A holder that two places share is read once: the key of a call
+        # whose default is lists that each hold the one before twice is
+        # linear in their count, 60 here, and not in their 2 ** 60 paths.
+        shared: list[object] = [helper]
+        for _ in range(60):
+            shared = [shared, shared]
+        self.assertEqual(full(shared), full(shared))
+        self.assertEqual(
+            _constant_key(_dynamic_add_scalar, shared),
+            _constant_key(_dynamic_add_scalar, shared),
+        )
+        deep: list[object] = [tensor]
+        for _ in range(200):
+            deep = [deep]
+        self.assertEqual(full(deep), full(deep))
+
+    def test_holder_default_asks_no_hash_of_what_it_holds(self) -> None:
+        """Origin/main keyed a holder by its identity or its equality and
+        never looked at what an unhashable holder holds.  The read of it
+        asks a holder below the default for no hash and no equality: what
+        had a key keeps one.  The default's own hash is asked as before,
+        and an error of it is raised as before."""
+        x = torch.empty(64, dtype=torch.float32)
+        tensor = torch.empty(2)
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        helper, _ = _adding(2)
+        hazards = {
+            "a hash that raises": _RaisingHash,
+            "an equality that raises": _RaisingEq,
+            "a field that does not compare": lambda: _Uncompared(1, helper),
+            "an unhashable item": lambda: [tensor, {}],
+        }
+        holders = {
+            "a list": lambda item: [helper, item],
+            "a dict": lambda item: {"h": helper, "i": item},
+            "a tuple with a list": lambda item: ([helper], item),
+            "a partial": lambda item: functools.partial(helper, item),
+            "a dataclass": lambda item: _Holder(helper, item),
+            "a deque": lambda item: collections.deque([helper, item]),
+            "a bound method": lambda item: types.MethodType(helper, [item]),
+            "a helper's cell": lambda item: [_adding(item)[0]],
+            # Hashable holders: the default's own key hashes them, as
+            # origin/main did, and an error of that hash is raised.
+            "a tuple": lambda item: (helper, item),
+            "a frozen dataclass": lambda item: _FrozenHolder(helper, item),
+            "a namedtuple": lambda item: _Point(helper, item),
+        }
+        hashed = ("a tuple", "a frozen dataclass", "a namedtuple")
+        for hazard, make in hazards.items():
+            for holder, hold in holders.items():
+                with self.subTest(hazard=hazard, holder=holder):
+                    default = hold(make())
+                    if holder in hashed and hazard == "a hash that raises":
+                        with self.assertRaises(RuntimeError):
+                            full(default)
+                    else:
+                        self.assertEqual(full(default), full(default))
+        # A default whose own hash raises has no key, as before: an
+        # identity would not follow what it holds.
+        with self.assertRaises(RuntimeError):
+            full(_RaisingHash())
+
+    def test_default_that_raised_raises_what_it_raised(self) -> None:
+        """A default for which the call raised before raises the same error:
+        the read of what a default holds gives no key to a default that had
+        none.  A dataclass with a field that was never assigned raises
+        ``AttributeError``: in the default's hash where it is hashed by its
+        fields, in the walk for tensors where it is hashed by identity, in
+        the walk for tunable fragments where it is unhashable.  A hashable
+        holder that holds itself raises ``RecursionError`` in its hash,
+        which the specialization key refuses by name, as it does a list
+        that holds itself (``_endless_argument_error``).
+
+        Where such an object had a key it keeps one, and the key reads what
+        the default holds: in a ``collections.deque``, which those walks do
+        not enter, and a holder that holds itself beside an unhashable
+        item, on which its hash ends."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        places = {
+            "the default": lambda held: held,
+            "in a list": lambda held: [held, 1.5],
+            "in a tuple": lambda held: (held, 1.5),
+            "in a dict": lambda held: {"options": held},
+        }
+        for make in (_UnsetField, _UnsetNoEq, _UnsetFrozen):
+            for place, hold in places.items():
+                with (
+                    self.subTest(unset=make.__name__, place=place),
+                    self.assertRaisesRegex(AttributeError, "no attribute 'later'"),
+                ):
+                    full(hold(make(2)))
+            with self.subTest(unset=make.__name__, place="in a deque"):
+                held = make(2)
+                default = collections.deque([held])
+                before = full(default)
+                self.assertEqual(full(default), before)
+                object.__setattr__(held, "h", 3)
+                self.assertNotEqual(full(default), before)
+        knot = _FrozenHolder(2)
+        object.__setattr__(knot, "n", knot)
+        for place in ("the default", "in a tuple"):
+            with (
+                self.subTest(knot=place),
+                self.assertRaisesRegex(
+                    TypeError, "holds itself or holds a value that does"
+                ) as refused,
+            ):
+                full(places[place](knot))
+            self.assertIsInstance(refused.exception.__cause__, RecursionError)
+        items = [2]
+        knot = _FrozenHolder(items)
+        object.__setattr__(knot, "n", knot)
+        before = full(knot)
+        self.assertEqual(full(knot), before)
+        items[0] = 5
+        self.assertNotEqual(full(knot), before)
+
+    def test_holders_nested_past_the_recursion_limit(self) -> None:
+        """Hashable holders nested too deep for the default's hash or for
+        its walk for tensors had no key and have none: those two go by
+        recursion, and their ``RecursionError`` is the specialization
+        key's refusal by name of an argument that is nested too deep
+        (``_endless_argument_error``).  Unhashable holders nested deeper
+        than the read goes had a key and keep one: what is below has its
+        identity and is not read (``KNOWN_GAPS.md``), and what was read
+        beside it keeps its key.
+
+        The read of what a default holds does not recurse.  It enters
+        ``_HELD_DEPTH`` holders and functions below one another, whatever
+        the recursion limit and the frames that the test's runner has
+        taken: half of that is read whole, three times that is past the
+        read.  A function that is the default of another counts as a
+        holder does.  The key of one default is one key however deep the
+        call stands: a read by recursion ended where the stack ended,
+        which is another holder or function from a call that stands
+        deeper, down to the last frames of the stack."""
+        x = torch.empty(64, dtype=torch.float32)
+        limit = sys.getrecursionlimit()
+        room = limit - len(inspect.stack(0))
+        inside, past = _HELD_DEPTH // 2, 3 * _HELD_DEPTH
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        def nest(wrap: Callable[[object], object], depth: int):
+            helper, rebind = _adding(2)
+            value: object = helper
+            for _ in range(depth):
+                value = wrap(value)
+            return value, rebind
+
+        def deque(value: object) -> object:
+            return collections.deque([value])
+
+        def deque_and_function(value: object) -> object:
+            return collections.deque([_with_default(value)])
+
+        # The walk for tensors takes two frames a holder.
+        for depth in (room, 3 * limit):
+            default, _ = nest(_FrozenHolder, depth)
+            with (
+                self.subTest(frozen=depth),
+                self.assertRaisesRegex(TypeError, "nested too deep to read"),
+            ):
+                full(default)
+
+        # The key of one default is one key however deep the call stands: a
+        # dispatch that asks it twice, from two depths, finds its kernel.
+        def from_deeper(frames: int, default: object) -> Hashable:
+            if frames == 0:
+                return full(default)
+            return from_deeper(frames - 1, default)
+
+        def functions(above: int):
+            # Each the default of the one before, the first in a list.
+            first, rebind = nest(_with_default, above - 1)
+            return [first], rebind
+
+        # A helper with ``above`` holders and functions above it.
+        chains = {
+            "deques": lambda above: nest(deque, above),
+            "functions": functions,
+            "deques and functions in turn": lambda above: nest(
+                deque_and_function, above // 2
+            ),
+        }
+        # Half of what the read enters, three times that, and the two on
+        # either side of where it ends: the helper is read where it is one
+        # of the ``_HELD_DEPTH`` that the read enters, from here and from
+        # deeper in the stack, down to its last 40 frames (the key of a
+        # call takes fewer than 20; a read by recursion took one to four
+        # for each holder and function).
+        for above in (inside, past, _HELD_DEPTH - 1, _HELD_DEPTH):
+            for name, chain in chains.items():
+                with self.subTest(chain=name, above=above):
+                    default, rebind = chain(above)
+                    before = full(default)
+                    for frames in (1, 50, room // 3, room - 80, room - 40):
+                        self.assertEqual(from_deeper(frames, default), before)
+                    rebind(5)
+                    self.assertEqual(full(default) != before, above < _HELD_DEPTH)
+        # Beside a holder that is nested too deep: a helper that the read
+        # reached keeps its key, ahead of the deep one and behind it.
+        for place in (0, 1):
+            deep, _ = nest(deque, past)
+            helper, rebind = _adding(2)
+            default = [helper, deep] if place == 0 else [deep, helper]
+            before = full(default)
+            self.assertEqual(full(default), before)
+            rebind(5)
+            with self.subTest(sibling=place):
+                self.assertNotEqual(full(default), before)
+
+    def test_function_in_a_holder_has_the_node_of_a_default_function(self) -> None:
+        """The read of what a holder holds reads a function itself, and not
+        through ``_function_key``, whose walk goes by recursion and refuses
+        a function that it meets again.  The node is the key that
+        ``_function_key`` gives a default that is that function: the code
+        object, a node for each cell (an empty cell has its own), for each
+        default and for each keyword default by its name."""
+
+        def make(empty: bool):
+            def helper(
+                t: torch.Tensor,
+                scale: float = 1.5,
+                *,
+                shift: int = 2,
+                flag: bool = True,
+            ) -> torch.Tensor:
+                return t * scale + k + later
+
+            k = 2
+            if not empty:
+                later = 0
+            return helper
+
+        for empty in (True, False):
+            helper = make(empty)
+            alone = _constant_key(_dynamic_add_scalar, helper)
+            held = _constant_key(_dynamic_add_scalar, [helper])
+            with self.subTest(an_empty_cell=empty):
+                assert isinstance(alone, tuple)
+                assert isinstance(held, tuple)
+                self.assertEqual(held[1], (alone,))
+                code, cells, defaults, keywords = alone
+                self.assertIs(code, helper.__code__)
+                self.assertEqual(len(cells), 2)
+                self.assertEqual(cells[1] == (types.CellType,), empty)
+                self.assertEqual(len(defaults), 1)
+                self.assertEqual([name for name, _ in keywords], ["flag", "shift"])
+        # A function without cells and defaults is its code object in both.
+        self.assertEqual(
+            _constant_key(_dynamic_add_scalar, (_no_method,)),
+            (
+                _EqualityKey((_no_method,)),
+                (_constant_key(_dynamic_add_scalar, _no_method),),
+            ),
+        )
+
+    def test_holder_default_keys_its_numbers_by_type(self) -> None:
+        """A number that a holder holds is a node by the constexpr rules:
+        its type and its value.  The holder's own key is an equality or an
+        identity, and ``1``, ``1.0`` and ``True``, and ``0.0`` and
+        ``-0.0``, were one key in a tuple beside a function, in a
+        frozenset, in a frozen dataclass and in a namedtuple."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        helper, _ = _adding(2)
+        holders = {
+            "a tuple beside a function": lambda n: (helper, n),
+            "a frozenset": lambda n: frozenset({n}),
+            "a frozen dataclass": lambda n: _FrozenHolder(n),
+            "a namedtuple": lambda n: _Point(n, 0),
+            "a partial": lambda n: functools.partial(helper, n),
+        }
+        for name, hold in holders.items():
+            with self.subTest(holder=name):
+                self.assertEqual(len({full(hold(n)) for n in (1, 1.0, True)}), 3)
+                self.assertNotEqual(full(hold(0.0)), full(hold(-0.0)))
+                same = hold(1.0)
+                self.assertEqual(full(same), full(same))
+
+    def test_standard_library_holders_are_read(self) -> None:
+        """The holders of the standard library whose contents can change
+        while the object stays: a buffer has its bytes in the key, the
+        others their items in order.  Each kept its identity key after an
+        item was replaced in place."""
+        x = torch.empty(64, dtype=torch.float32)
+        tensor = torch.empty(2)
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        def setter(holder: object, key: object):
+            return lambda n: holder.__setitem__(key, n)  # type: ignore[attr-defined]
+
+        factory, rebind = _adding(2)
+        under: dict[str, object] = {"a": 2}
+        holders = {
+            "a bytearray": (v := bytearray([2, 0]), setter(v, 0)),
+            "an array": (v := array.array("i", [2, 0]), setter(v, 0)),
+            "a deque": (v := collections.deque([2, 0]), setter(v, 0)),
+            "a mappingproxy": (types.MappingProxyType(under), setter(under, "a")),
+            "a defaultdict's factory": (collections.defaultdict(factory), rebind),
+            "an OrderedDict": (v := collections.OrderedDict(a=2), setter(v, "a")),
+            "a Counter": (v := collections.Counter(a=2), setter(v, "a")),
+            "a ChainMap": (v := collections.ChainMap({"a": 2}), setter(v, "a")),
+            "a UserList": (v := collections.UserList([2, 0]), setter(v, 0)),
+            "a UserDict": (v := collections.UserDict(a=2), setter(v, "a")),
+        }
+        for name, (holder, change) in holders.items():
+            for place, default in (
+                ("a default", holder),
+                ("in a list", [tensor, holder]),
+            ):
+                with self.subTest(holder=name, place=place):
+                    before = full(default)
+                    self.assertEqual(full(default), before)
+                    change(5)
+                    self.assertNotEqual(full(default), before)
+                    change(2)
+                    self.assertEqual(full(default), before)
+        # The order of an OrderedDict's entries is read too.
+        ordered = collections.OrderedDict(a=tensor, b=2)
+        before = full(ordered)
+        ordered.move_to_end("a")
+        self.assertNotEqual(full(ordered), before)
+        # A NumPy array of objects holds them as a list does: as the default
+        # and in a list, a cell of a helper in it rebound is another key,
+        # and so is the array with another shape.  The fast key and the
+        # prepared guard have none for it.
+        helper, rebind_helper = _adding(2)
+        objects = np.empty(2, dtype=object)
+        objects[0] = helper
+        for name, default in (("the default", objects), ("in a list", [objects])):
+            with self.subTest(objects=name):
+                rebind_helper(2)
+                objects.shape = (2,)
+                before = full(default)
+                self.assertEqual(full(default), before)
+                rebind_helper(5)
+                after = full(default)
+                self.assertNotEqual(after, before)
+                objects.shape = (1, 2)
+                self.assertNotEqual(full(default), after)
+                args = (x, _with_default(default))
+                self.assertIsNone(_dynamic_add_scalar._fast_dispatch_key(args))
+                with self.assertRaises(TypeError):
+                    _make_prepared_arg_guard(_dynamic_add_scalar, args)
+        # So does an array of records with a field of objects, whose bytes
+        # are addresses too, and one record of it on its own.  A record's
+        # field holds one helper and its field of two objects another: a
+        # cell of either rebound, a number of the record replaced and a
+        # field renamed are each another key.
+        in_a_field, rebind_field = _adding(2)
+        in_a_subarray, rebind_subarray = _adding(2)
+        records = np.empty(1, dtype=[("n", "i4"), ("f", "O"), ("g", "O", (2,))])
+        records[0] = (1, in_a_field, (None, in_a_subarray))
+
+        def set_number(n: object) -> None:
+            records[0]["n"] = 1 if n == 2 else n
+
+        def rename(n: object) -> None:
+            records.dtype.names = ("n", "f" if n == 2 else "h", "g")
+
+        for name, default in (
+            ("the default", records),
+            ("in a list", [records]),
+            ("one record", records[0]),
+        ):
+            before = full(default)
+            for part, change in (
+                ("a field's helper", rebind_field),
+                ("a subarray's helper", rebind_subarray),
+                ("a number", set_number),
+                ("a field's name", rename),
+            ):
+                with self.subTest(records=name, changed=part):
+                    self.assertEqual(full(default), before)
+                    change(5)
+                    self.assertNotEqual(full(default), before)
+                    change(2)
+                    self.assertEqual(full(default), before)
+            args = (x, _with_default(default))
+            self.assertIsNone(_dynamic_add_scalar._fast_dispatch_key(args))
+            with self.assertRaises(TypeError):
+                _make_prepared_arg_guard(_dynamic_add_scalar, args)
+        # A memoryview and a NumPy array of numbers are not read (the
+        # listed gap): in a list each keeps the key it has, a released view
+        # too.
+        memory = bytearray([2, 0])
+        writable = memoryview(memory)
+        released = memoryview(b"x")
+        released.release()
+        for name, item in (
+            ("a memoryview", writable),
+            ("a released memoryview", released),
+            ("a NumPy array", np.array([2, 0])),
+        ):
+            with self.subTest(unread=name):
+                default = [tensor, item]
+                before = full(default)
+                memory[0] = 5
+                self.assertEqual(full(default), before)
+                memory[0] = 2
+        # Where the default's own hash reaches a writable or a released
+        # memoryview it raises ValueError, and the call has no key, as
+        # before: an identity would not say that an item of it changed.
+        for name, item in (("writable", writable), ("released", released)):
+            for place, default in (
+                ("a default", item),
+                ("in a tuple", (factory, item)),
+            ):
+                with (
+                    self.subTest(memoryview=name, place=place),
+                    self.assertRaises(ValueError),
+                ):
+                    full(default)
+
+    def test_holder_default_runs_no_method_of_a_subclass(self) -> None:
+        """A subclass of a built-in container is read through the built-in
+        type's own iterator: no method that the subclass overrides runs,
+        so one that raises takes no key away and the items are read all
+        the same.  A holder whose own read raises is not read, and what
+        stands beside it is.  Lists nested half as deep as the read enters
+        are read; nested as deep as the frames that are left let the
+        constexpr rules go ahead of the read, they have a key."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def full(default: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+        helper, rebind = _adding(2)
+        holders = {
+            "a list": _RaisingList([helper, 2]),
+            "a tuple": _RaisingTuple((helper, 2)),
+            "a set": _RaisingSet({helper}),
+            "a dict": _RaisingDict(a=helper, b=2),
+        }
+        for name, holder in holders.items():
+            for place, default in (("a default", holder), ("in a list", [holder])):
+                with self.subTest(holder=name, place=place):
+                    if (name, place) == ("a tuple", "a default"):
+                        # The default's own hash is the subclass's: it
+                        # raises as before.
+                        with self.assertRaises(RuntimeError):
+                            full(default)
+                        continue
+                    before = full(default)
+                    rebind(5)
+                    self.assertNotEqual(full(default), before)
+                    rebind(2)
+                    self.assertEqual(full(default), before)
+        changed = holders["a list"]
+        before = full(changed)
+        list.__setitem__(changed, 1, 5)
+        self.assertNotEqual(full(changed), before)
+        # A mapping of the user's behind a mappingproxy: its iteration is
+        # the user's code. It is not read, the helper beside it is.
+        unread = [helper, types.MappingProxyType(_RaisingMapping())]
+        before = full(unread)
+        rebind(5)
+        self.assertNotEqual(full(unread), before)
+        rebind(2)
+        # Half of what the read enters is read whole; the frames that are left
+        # are as deep as the constexpr rules go ahead of the read.
+        room = sys.getrecursionlimit() - len(inspect.stack(0))
+        for depth, read in ((_HELD_DEPTH // 2, True), (room - 50, False)):
+            deep: list[object] = [helper]
+            for _ in range(depth):
+                deep = [deep]
+            before = full(deep)
+            self.assertEqual(full(deep), before)
+            if read:
+                rebind(5)
+                self.assertNotEqual(full(deep), before)
+                rebind(2)
+
+    def test_attribute_of_a_default_is_not_in_the_key(self) -> None:
+        """Pins a listed gap (``KNOWN_GAPS.md``,
+        ``function-argument-key-misses-baked-values``): the key of a default
+        reads no attribute of an instance, no element of a NumPy array and
+        nothing below 2,000 nested holders. The call after such a change
+        reuses the kernel compiled for the old value."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def with_default(default: object):
+            def apply(t: torch.Tensor, others: object = default) -> torch.Tensor:
+                return t
+
+            return apply
+
+        def adding(k: int):
+            def helper(t: torch.Tensor) -> torch.Tensor:
+                return t + k
+
+            def rebind(value: int) -> None:
+                nonlocal k
+                k = value
+
+            return helper, rebind
+
+        scale = types.SimpleNamespace(value=2)
+        fn = with_default(scale)
+        before = _dynamic_add_scalar.specialization_key((x, fn))
+        scale.value = 5
+        # The attribute set in place is the key it was.
+        self.assertEqual(_dynamic_add_scalar.specialization_key((x, fn)), before)
+        table = np.array([2, 3])
+        fn = with_default(table)
+        before = _dynamic_add_scalar.specialization_key((x, fn))
+        table[0] = 5
+        # The element of a NumPy array set in place is the key it was.
+        self.assertEqual(_dynamic_add_scalar.specialization_key((x, fn)), before)
+        helper, rebind = adding(2)
+        deep: object = helper
+        for _ in range(2000):
+            deep = collections.deque([deep])
+        fn = with_default(deep)
+        before = _dynamic_add_scalar.specialization_key((x, fn))
+        rebind(5)
+        # The cell of a helper below 2,000 nested deques rebound is the key it was.
+        self.assertEqual(_dynamic_add_scalar.specialization_key((x, fn)), before)
+
+    def test_a_list_that_holds_itself_leaves_the_walk_of_functions(self) -> None:
+        """A list that holds itself, in a closure cell or as a default of a
+        function argument, is refused from inside the walk of that function
+        (``_endless_argument_error``).  The error leaves ``_FunctionWalk``
+        as it was: the same functions key once the list no longer holds
+        itself, where a function left in the walk would be refused as one
+        that reaches itself."""
+        x = torch.empty(64, dtype=torch.float32)
+        items: list[object] = [2]
+        items.append(items)
+
+        def in_a_cell(t: torch.Tensor) -> torch.Tensor:
+            return t * len(items)
+
+        def as_a_default(t: torch.Tensor, others: object = items) -> torch.Tensor:
+            return t
+
+        for fn in (in_a_cell, as_a_default):
+            with self.assertRaisesRegex(TypeError, "holds itself or holds a value"):
+                _dynamic_add_scalar.specialization_key((x, fn))
+            self.assertIsNone(_static_add1._fast_dispatch_key((x, fn)))
+        items.pop()
+        for fn in (in_a_cell, as_a_default):
+            hash(_dynamic_add_scalar.specialization_key((x, fn)))
+        self.assertIsNotNone(_static_add1._fast_dispatch_key((x, in_a_cell)))
+
+    def test_api_function_argument_keys_by_the_function(self) -> None:
+        """A Helion API function that is itself an argument, or an element of
+        one, is one object for every kernel and keys by itself, as a builtin
+        does: its own cells are the decorator's, the function itself among
+        them, and the walk of them raised ``RecursionError``.  A function
+        argument that holds one in a cell or a default raised it too: it has
+        no key and is refused by name, like an argument that holds a helper
+        which reaches itself."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def full(fn: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, fn))
+
+        def fast(fn: object) -> Hashable:
+            return _static_add1._fast_dispatch_key((x, fn))
+
+        key = fast(hl.atomic_add)
+        assert isinstance(key, tuple)
+        self.assertEqual(key[1], (types.FunctionType, hl.atomic_add))
+        self.assertNotEqual(key, fast(hl.atomic_max))
+        self.assertEqual(full(hl.atomic_add), full(hl.atomic_add))
+        self.assertNotEqual(full(hl.atomic_add), full(hl.atomic_max))
+        guard = _make_prepared_arg_guard(_dynamic_add_scalar, (x, hl.atomic_add))
+        self.assertTrue(guard((x, hl.atomic_add)))
+        self.assertFalse(guard((x, hl.atomic_max)))
+        # An element of a tuple or list argument is an argument too.
+        for hold in (tuple, list):
+            adds, maxes = hold([hl.atomic_add]), hold([hl.atomic_max])
+            self.assertEqual(full(adds), full(hold([hl.atomic_add])))
+            self.assertNotEqual(full(adds), full(maxes))
+
+        def closing_over(update: object):
+            def apply(out: torch.Tensor, tile: object, t: torch.Tensor) -> None:
+                update(out, [tile], t[tile])  # type: ignore[operator]
+
+            return apply
+
+        for name, held in (
+            ("a cell", closing_over(hl.atomic_add)),
+            ("a default", _with_default(hl.atomic_add)),
+            ("a keyword default", _with_kwdefault(hl.atomic_add)),
+        ):
+            with self.subTest(held=name):
+                with self.assertRaisesRegex(
+                    TypeError,
+                    r"unsupported function argument '\S+\.apply': .* meets the "
+                    "Helion API function 'atomic_add'",
+                ):
+                    full(held)
+                self.assertIsNone(fast(held))
+                with self.assertRaises(TypeError):
+                    _make_prepared_arg_guard(_dynamic_add_scalar, (x, held))
+        # The walk is left as it was.
+        self.assertEqual(full(hl.atomic_add), full(hl.atomic_add))
+
+    def test_wrapper_of_an_api_function_keys_as_a_function(self) -> None:
+        """``functools.wraps`` copies an API function's attributes, its mark
+        among them, to a user's wrapper.  The wrapper is not the API
+        function: it has a body and closure cells of its own, which the
+        kernel reads, and it keys as any function does, by its code and its
+        cells.  Keyed by itself, a wrapper built again was another key and a
+        rebound cell the same one.  A wrapper that holds the API function in
+        a cell is refused like any argument that does."""
+        x = torch.empty(64, dtype=torch.float32)
+
+        def scaled(scale: object):
+            @functools.wraps(hl.atomic_add)
+            def apply(out: torch.Tensor, index: object, value: torch.Tensor) -> None:
+                hl.atomic_add(out, index, value * scale)  # type: ignore[arg-type]
+
+            return apply
+
+        def holding(update: Callable[..., object]):
+            @functools.wraps(update)
+            def apply(out: torch.Tensor, index: object, value: torch.Tensor) -> None:
+                update(out, index, value)
+
+            return apply
+
+        def full(fn: object) -> Hashable:
+            return _dynamic_add_scalar.specialization_key((x, fn))
+
+        def fast(fn: object) -> Hashable:
+            return _static_add1._fast_dispatch_key((x, fn))
+
+        wrapper = scaled(2)
+        self.assertTrue(is_api_func(wrapper))
+        self.assertEqual(full(wrapper), full(scaled(2)))
+        self.assertNotEqual(full(wrapper), full(scaled(2.5)))
+        self.assertIsNotNone(fast(wrapper))
+        self.assertEqual(fast(wrapper), fast(scaled(2)))
+        self.assertNotEqual(fast(wrapper), fast(scaled(2.5)))
+        guard = _make_prepared_arg_guard(_dynamic_add_scalar, (x, wrapper))
+        self.assertTrue(guard((x, scaled(2))))
+        self.assertFalse(guard((x, scaled(2.5))))
+        with self.assertRaisesRegex(TypeError, "meets the Helion API function"):
+            full(holding(hl.atomic_add))
+        self.assertIsNone(fast(holding(hl.atomic_add)))
 
 
 class TestMemoizedFastDispatchKey(unittest.TestCase):
@@ -2276,6 +4086,7 @@ def test_nested_fragment_fast_key_and_prepared_guard_snapshot_domain(kind):
 
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_fragment_mutation_routes_actual_cached_dispatch_to_new_bound(keyed):
     # Real bind/type propagation/cache publication, replacing only native
     # execution with a return of the selected BoundKernel identity.
@@ -2310,6 +4121,7 @@ def test_fragment_mutation_routes_actual_cached_dispatch_to_new_bound(keyed):
 
 
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nan_fragment_mutation_invalidates_prepared_cached_dispatch():
     kernel = helion.kernel(_register_dispatch_fragment.fn, autotune_effort="none")
     first_bits, changed_bits = "7ff8000000000001", "fff8000000000002"
@@ -2385,6 +4197,7 @@ def _register_annotated_container_dispatch_fragment(x, fragments: hl.constexpr):
 @pytest.mark.parametrize("annotation", [False, True])
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_container_mutation_rebinds_cached_dispatch(annotation, keyed):
     original = (
         _register_annotated_container_dispatch_fragment
@@ -2424,6 +4237,376 @@ def test_constexpr_container_mutation_rebinds_cached_dispatch(annotation, keyed)
         assert not guard(args)
         assert first.config_spec.user_defined_tunables["factor"].high == 128
         assert changed.config_spec.user_defined_tunables["factor"].high == 256
+
+
+@helion.kernel(static_shapes=False, autotune_effort="none")
+def _apply_function(x: torch.Tensor, fn) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = fn(x[tile])
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_holder_default_key_reaches_the_autotune_cache(tmp_path, monkeypatch):
+    """The autotune cache names a kernel's file by a hash of its key's repr
+    (``stable_hash``), on every call that tunes. The node of a default that
+    holds a function prints no holder through the holder's own repr, and a
+    value keyed by its equality prints its type's name and its id where its
+    own repr raises: a list subclass and an object whose repr raises, a
+    dataclass in a deque with a field that was never assigned (its repr
+    raises ``AttributeError``), and holders that share their items 60 levels
+    deep (whose repr does not end) reach the cache and miss it.  An identity
+    key prints a holder's type, and any other object as it prints."""
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    x = torch.empty(37)
+    helper, _ = _adding(2)
+    shared: list[object] = [helper]
+    for _ in range(60):
+        shared = [shared, shared]
+    defaults = {
+        "an unset field in a deque": collections.deque([_UnsetField(helper)]),
+        "a list whose repr raises": _RaisingList([helper, 2]),
+        "an object whose repr raises": _RaisingRepr(),
+        "an object whose repr raises, in a tuple": (helper, _RaisingRepr()),
+        "holders shared 60 levels deep": shared,
+    }
+    for name, default in defaults.items():
+        fn = _with_default(default)
+        kernel = helion.kernel(_apply_function.fn, autotune_effort="none")
+        with cpu_render_target():
+            bound = kernel.bind((x, fn))
+            with (
+                patch(
+                    "helion.autotuner.local_cache.extract_device",
+                    return_value=torch.device("cuda:0"),
+                ),
+                patch(
+                    "helion.autotuner.local_cache.get_device_name",
+                    return_value="cpu-test-target",
+                ),
+                patch("torch.cuda.is_available", return_value=True),
+            ):
+                cache = LocalAutotuneCache(BaseSearch(bound, (x, fn)))
+            assert cache.get() is None, name
+            assert cache.key.stable_hash() == cache.key.stable_hash(), name
+    equality = _EqualityKey(_RaisingRepr())
+    assert repr(equality) == repr(equality)
+    assert f"_RaisingRepr at {id(equality.value):#x}" in repr(equality)
+    assert repr(_EqualityKey((1, "a"))) == "(<class 'tuple'>, (1, 'a'))"
+    held = [_UnsetField(helper)]
+    assert repr(_IdentityKey(held)) == "_IdentityKey(list)"
+    assert repr(_IdentityKey(held[0])) == "_IdentityKey(_UnsetField)"
+    tensor = torch.zeros(2)
+    assert repr(_IdentityKey(tensor)) == f"_IdentityKey({tensor!r})"
+    raising = _RaisingRepr()
+    assert repr(_IdentityKey(raising)) == (
+        f"_IdentityKey(_RaisingRepr at {id(raising):#x})"
+    )
+
+
+class _Level(enum.IntEnum):
+    LOW = 1
+
+
+def _first_default_key(key: tuple[Hashable, ...]) -> Hashable:
+    """In a specialization key, the key of the first default of the
+    argument that is a function: a function's key is its code object, its
+    cells, its defaults and its keyword defaults."""
+    function = next(
+        part
+        for part in key
+        if isinstance(part, tuple) and part and isinstance(part[0], types.CodeType)
+    )
+    return function[2][0]
+
+
+def test_default_key_outlives_the_process_as_it_did() -> None:
+    """Two caches look into a specialization key and outlive the process:
+    the AOT cache hashes it through ``_serialize_value``
+    (``ShapeKey.stable_hash``), and a warm start matches the text of
+    ``str(key)`` that another process stored.  The AOT cache writes what it
+    wrote: a default that keys by its equality as the pair of its type and
+    its value, which its key was, and of a holder that pair alone, without
+    the nodes beside it (a holder nested deeper than the read enters has
+    its identity among them); the hash comes back from a round trip through
+    ``to_dict``.  It refuses what it refused, with the same words: a
+    default keyed by its identity, a holder among them.  An identity-keyed
+    default prints as it did, a holder with no address in the text."""
+    x = torch.empty(8)
+
+    def key_of(default: object) -> tuple[Hashable, ...]:
+        return _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+
+    def default_key(default: object) -> Hashable:
+        return _first_default_key(key_of(default))
+
+    shared = (b"x",)
+    # Below ``_HELD_DEPTH`` a holder has its identity in the node.
+    deep: tuple[object, ...] = shared
+    for _ in range(_HELD_DEPTH + 5):
+        deep = (deep,)
+    defaults = {
+        "bytes": b"x",
+        "a complex number": 1j,
+        "an IntEnum member": _Level.LOW,
+        "a frozenset of strings": frozenset({"a", "b", "c"}),
+        "a namedtuple": _Point(1, 2),
+        "a torch.Size": torch.Size([2, 3]),
+        "a tuple that holds a tuple twice": (shared, shared),
+        "a frozenset whose items share a tuple": frozenset(
+            {("a", shared), ("b", shared)}
+        ),
+        "tuples nested deeper than the read enters": deep,
+    }
+    for name, default in defaults.items():
+        shape = ShapeKey("k", key_of(default), "hw")
+        first = shape.stable_hash()
+        assert ShapeKey.from_dict(shape.to_dict()).stable_hash() == first, name
+        # The bytes that were written before this key had nodes.
+        pair = (type(default), default)
+        assert _serialize_value(default_key(default)) == _serialize_value(pair), name
+    for name in ("a namedtuple", "a tuple that holds a tuple twice"):
+        node = cast("tuple[Hashable, ...]", default_key(defaults[name]))
+        assert isinstance(node, _DefaultNode), name
+        assert type(node[0]) is _EqualityKey, name
+    for value in (b"x", 1j, _Level.LOW, range(3)):
+        pair = (type(value), value)
+        if isinstance(value, range):
+            with pytest.raises(TypeError, match="Cannot serialize"):
+                _serialize_value(pair)
+            with pytest.raises(TypeError, match="Cannot serialize"):
+                _serialize_value(_EqualityKey(value))
+        else:
+            assert _serialize_value(_EqualityKey(value)) == _serialize_value(pair)
+    # Keyed by identity: refused as before, a holder with its nodes too.
+    helper, _ = _adding(2)
+    for default in (torch.zeros(2), [helper, 2], {"a": helper}, (helper, [1])):
+        with pytest.raises(TypeError, match="^Cannot serialize type: _IdentityKey$"):
+            ShapeKey("k", key_of(default), "hw").stable_hash()
+    # A hashable holder of a function: refused at the function, as before.
+    with pytest.raises(TypeError, match="^Cannot serialize type: function$"):
+        ShapeKey("k", key_of((helper, 2)), "hw").stable_hash()
+    # The text that a warm start matches: the default as it prints, where
+    # it is no holder; a holder's type and its items.
+    tensor = torch.zeros(2)
+    assert f"_IdentityKey({tensor!r})" in str(key_of(tensor))
+    text = _normalize_spec_key_str(str(key_of([_Holder(1.5), "a"])))
+    assert "_IdentityKey(list)" in text
+    assert "_IdentityKey(_Holder)" in text
+    assert "0x" not in text
+
+
+@dataclasses.dataclass(frozen=True)
+class _Unprinted:
+    held: object = dataclasses.field(repr=False)
+    more: object = dataclasses.field(default=None, repr=False)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Ring:
+    items: list[object]
+
+
+def _plus_one(t: torch.Tensor) -> torch.Tensor:
+    return t + 1
+
+
+def _plus_two(t: torch.Tensor) -> torch.Tensor:
+    return t + 2
+
+
+def test_a_sets_order_does_not_reach_what_outlives_the_process() -> None:
+    """A set gives its items in an order that is one process's (strings
+    hash anew in each), and the read of a default follows it: the nodes of
+    the items stand in that order, and a holder that two items share has
+    its node at the item read first. Neither reaches the AOT hash, which
+    is of the default's own key alone, nor the text that names the autotune
+    cache's file and that a warm start matches: a set's items print sorted
+    and a shared holder prints the same at each of its places. Each
+    default is read here in the two orders of its sets, in one process: the
+    keys differ, the hash and the text do not. A hashable default's own
+    key prints the default as before, so a set that the default's own repr
+    shows stands there in the order the process gives, which this test
+    does not turn; a field with ``repr=False`` and items that print alike
+    show no order."""
+    x = torch.empty(8)
+    items_of = kernel_module._container_items
+
+    def other_order(value: object) -> list[object]:
+        items = items_of(value)
+        return items[::-1] if isinstance(value, (set, frozenset)) else items
+
+    def read(default: object, reverse: bool) -> tuple[Hashable, str, str]:
+        fn = _with_default(default)
+        with patch.object(
+            kernel_module, "_container_items", other_order if reverse else items_of
+        ):
+            key = _dynamic_add_scalar.specialization_key((x, fn))
+        try:
+            hashed = ShapeKey("k", key, "hw").stable_hash()
+        except TypeError as error:
+            hashed = str(error)
+        return key, hashed, _normalize_spec_key_str(str(key))
+
+    def classes() -> tuple[type, type]:
+        return type("Same", (), {}), type("Same", (), {})
+
+    shared = (b"x",)
+    member = ("a",)
+    one, two = classes()
+    tied = (one,)
+    three, four = classes()
+    twice = (three,)
+    equal, again = tuple([b"y"]), tuple([b"y"])
+    defaults = {
+        "a holder that two items share": frozenset({("a", shared), ("b", shared)}),
+        "the same in a list": [frozenset({("a", shared), ("b", shared)})],
+        "an item that the default holds before the set": (
+            member,
+            frozenset({member, ("b",)}),
+        ),
+        "an item that the default holds behind the set": (
+            frozenset({member, ("b",)}),
+            member,
+        ),
+        "a holder met in the set and held behind it": [
+            frozenset({("a", shared), ("b", (b"z",))}),
+            shared,
+        ],
+        "two items that print alike, one held behind the set": (
+            frozenset({tied, (two,)}),
+            tied,
+        ),
+        "two items that print alike and share otherwise": [
+            frozenset({(twice, twice), ((four,), (four,))})
+        ],
+        "two items, each with an equal tuple of its own twice": [
+            frozenset({(equal, equal, "a"), (again, again, "b")})
+        ],
+        "a set in a set": frozenset({frozenset({"a", "z"}), frozenset({"b", "y"})}),
+        "a set that the default's repr does not show": _Unprinted(
+            frozenset({"a", "b", "c"})
+        ),
+        "a shared holder in a set that the repr does not show": _Unprinted(
+            frozenset({("a", shared), ("b", shared)}), shared
+        ),
+    }
+    for name, default in defaults.items():
+        key, hashed, text = read(default, reverse=False)
+        other_key, other_hashed, other_text = read(default, reverse=True)
+        assert key != other_key, name
+        assert hashed == other_hashed, name
+        assert text == other_text, name
+    # The text itself: the items sorted, the shared tuple by a digest of
+    # its text at both places and once in full behind the nodes.
+    key, hashed, text = read(defaults["a holder that two items share"], False)
+    node = _first_default_key(cast("tuple[Hashable, ...]", key))
+    held = "_SeenKey(<class 'tuple'> #306f8c61de0b)"
+    assert repr(node).endswith(
+        "_SetItemsKey(nodes=("
+        f"(<class 'tuple'>, ((<class 'str'>, 'a'), {held})), "
+        f"(<class 'tuple'>, ((<class 'str'>, 'b'), {held})))), "
+        "(#306f8c61de0b=(<class 'tuple'>, ((<class 'bytes'>, b'x'),)),))"
+    )
+    pair = (frozenset, defaults["a holder that two items share"])
+    assert _serialize_value(node) == _serialize_value(pair)
+    # Left to the read's order, and so to the process where the default's
+    # own repr does not show the set: two shared holders whose texts differ
+    # by a code object alone (the second one met is numbered), holders that
+    # hold each other through two items, and a holder that one item holds
+    # where the read enters no more and another item holds above that.
+    first, second = (_plus_one,), (_plus_two,)
+    ring, other_ring = _Ring([None, "a"]), _Ring([None, "b"])
+    ring.items[0], other_ring.items[0] = other_ring, ring
+    deep: tuple[object, ...] = ((shared,), shared)
+    for _ in range(_HELD_DEPTH - 4):
+        deep = (deep,)
+    left = {
+        "two shared holders that differ by a function": [
+            frozenset({(first, first, "a"), (second, second, "b")})
+        ],
+        "two items that hold each other": [frozenset({ring, other_ring})],
+        "a holder past the depth of the read and above it": [
+            frozenset({("a", deep), ("b", shared)})
+        ],
+    }
+    for name, default in left.items():
+        key, hashed, text = read(default, reverse=False)
+        other_key, other_hashed, other_text = read(default, reverse=True)
+        assert key != other_key, name
+        assert hashed == other_hashed, name
+        assert text != other_text, name
+
+
+def test_text_of_a_default_that_shares_or_holds_itself() -> None:
+    """The text of a default's key names the autotune cache's file, is what
+    a warm start matches, and names a compiled module in the process
+    (``_default_text``). A default that holds no set and nothing twice
+    prints as the tuple that its node is. A holder that two places share
+    prints a digest at both and its text once: two defaults that differ in
+    which holder a place comes back to print apart where the holders'
+    texts differ, also by a function alone, and holders that share their
+    items 60 levels deep print 61 short texts. A holder that holds itself,
+    two that hold each other and a function whose default comes back to
+    the holder that has it print how far up the read was inside them."""
+    x = torch.empty(8)
+
+    def node_of(default: object) -> Hashable:
+        return _first_default_key(
+            _dynamic_add_scalar.specialization_key((x, _with_default(default)))
+        )
+
+    def text_of(default: object) -> str:
+        return repr(node_of(default))
+
+    helper, _ = _adding(2)
+    other, _ = _adding(3)
+    plain = node_of([helper, (b"x", 1.5), {"a": [other]}])
+    assert type(plain) is _DefaultNode
+    assert _DefaultNode.__repr__ is tuple.__repr__
+    shared = (b"x",)
+    assert type(node_of((shared, shared))) is _ReadOrderNode
+    assert type(node_of([frozenset({"a"}), helper])) is _ReadOrderNode
+    assert text_of((shared, shared)) == (
+        "((<class 'tuple'>, ((b'x',), (b'x',))), "
+        "(_SeenKey(<class 'tuple'> #306f8c61de0b), "
+        "_SeenKey(<class 'tuple'> #306f8c61de0b)), "
+        "(#306f8c61de0b=(<class 'tuple'>, ((<class 'bytes'>, b'x'),)),))"
+    )
+    for holder in (list, tuple, collections.deque):
+        for a, b, apart in (
+            ((b"a",), (b"b",), True),
+            ((_plus_one,), (_plus_two,), True),
+            (tuple([b"x"]), tuple([b"x"]), False),
+        ):
+            first = _normalize_spec_key_str(text_of(holder([a, b, a, b])))
+            second = _normalize_spec_key_str(text_of(holder([a, b, b, a])))
+            assert (first != second) is apart, (holder, a)
+            assert text_of(holder([a, b, a])) != text_of(holder([a, b, b]))
+    a, b = (_plus_one,), (_plus_two,)
+    by_function = text_of([a, b, a, b])
+    digest = by_function.split("#")[1].split(")")[0]
+    assert f"#{digest}.1)" in by_function
+    assert f"#{digest}.1=" in by_function
+    levels: list[object] = [helper]
+    for _ in range(60):
+        levels = [levels, levels]
+    assert text_of(levels).count("=(_IdentityKey(list), ") == 60
+    assert len(text_of(levels)) < 10_000
+    itself: list[object] = [helper]
+    itself.append(itself)
+    assert text_of(itself).endswith(", _SeenKey(1 up)))")
+    one: list[object] = [helper]
+    one.append([one])
+    assert text_of(one).endswith(", (_IdentityKey(list), (_SeenKey(2 up),))))")
+
+    def reaching(t: torch.Tensor, held: object = None) -> torch.Tensor:
+        return t
+
+    back: list[object] = [reaching]
+    reaching.__defaults__ = (back,)
+    assert text_of(back).endswith(", (), (_SeenKey(2 up),), ()),))")
 
 
 @pytest.mark.parametrize("kind", ["boolean", "threads", "boolean_threads_high"])
@@ -2543,6 +4726,7 @@ def _read_annotated_fragment_offset(x, fragment: hl.constexpr):
 @pytest.mark.parametrize("annotation", [False, True])
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_fragment_extra_state_keeps_distinct_cached_bindings(
     boolean, annotation, keyed
 ):
@@ -2620,6 +4804,7 @@ def _compare_fragment_pair(x, pair: hl.constexpr):
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_fragment_equality_partition_routes_cached_binding(
     fragment_type, wrapped, keyed
 ):
@@ -2688,6 +4873,97 @@ def test_fragment_alias_partition_spans_arguments_and_unordered_membership():
     )
     fresh = BooleanFragment()
     assert aliases(shared) == aliases((hl.constexpr(fresh), [hl.constexpr((fresh,))]))
+
+
+def test_fragment_alias_walk_enters_shared_holders_once():
+    """Holders that share their items are walked per holder, not per path.
+    Under ``level = [level, level]`` sixteen times over (65,536 paths), the
+    walk reads the field of one dataclass a few dozen times before it keeps
+    its memo, and once with the memo from the start. A list that holds
+    itself beside the dataclass is no different: coming back to itself is
+    the same cut by every path. A holder that holds a fragment, or whose
+    walk came back to a holder above it, is walked by every path that
+    reaches it: each is an occurrence of the fragment."""
+    reads = []
+
+    @dataclasses.dataclass
+    class Counted:
+        item: object = None
+
+        def __getattribute__(self, name: str) -> object:
+            if name == "item":
+                reads.append(name)
+            return object.__getattribute__(self, name)
+
+    def shared(leaf: object, levels: int = 16) -> object:
+        for _ in range(levels):
+            leaf = [leaf, leaf]
+        return leaf
+
+    aliases = kernel_module._input_fragment_aliases
+    fragment = BooleanFragment()
+    other = BooleanFragment()
+    knot: list[object] = [Counted()]
+    knot.append(knot)
+    for leaf in ([Counted()], knot):
+        reads.clear()
+        assert aliases((shared(leaf), fragment, fragment)) == (0, 0)
+        assert len(reads) < 256
+
+    # The memo from the first holder that the walk enters again.
+    again = [1]
+    with patch.object(kernel_module, "_PLAIN_WALK_HOLDERS", 0):
+        for leaf in ([Counted()], knot):
+            reads.clear()
+            assert aliases((again, again, shared(leaf), fragment, fragment)) == (0, 0)
+            assert len(reads) == 1
+        # A fragment that two paths reach is two occurrences, beside holders
+        # that are not walked again.
+        holder = [fragment]
+        quiet = shared([1.5], 3)
+        assert aliases((again, again, [quiet, holder, quiet, holder, other])) == (
+            0,
+            0,
+            1,
+        )
+        assert aliases((again, again, [quiet, [other], quiet, holder, other])) == (
+            0,
+            1,
+            0,
+        )
+        # A holder whose walk came back to one above it found less than it
+        # holds: met again outside that holder, it is walked. So is the
+        # holder between the two.
+        top: list[object] = []
+        inner = [top]
+        middle = [inner]
+        top.extend([middle, fragment])
+        assert aliases((again, again, top, middle, inner, middle)) == (0, 0, 0, 0)
+
+
+def test_fragment_alias_walk_result_does_not_depend_on_where_the_memo_starts():
+    """The walk enters ``_PLAIN_WALK_HOLDERS`` holders as it always did, then
+    notes which holders it enters, and keeps its memo once it has entered
+    holders again that many times. It goes on with the same stack and the
+    same fragments: nothing is walked twice for the change, and nothing found
+    before it is dropped. Around both counts, with a fragment under the
+    holder that is entered again or without one, the partition has an entry
+    for every path to a fragment."""
+    aliases = kernel_module._input_fragment_aliases
+    count = kernel_module._PLAIN_WALK_HOLDERS
+    fragment = BooleanFragment()
+    other = BooleanFragment()
+    # A holder whose walk comes back to the one above it, entered at both.
+    outer: list[object] = []
+    child = [outer]
+    outer.extend([child, other])
+    for plain in (count - 1, count, count + 1):
+        flat = [[index] for index in range(plain)]
+        for again in (count - 1, count, count + 1, count + 2):
+            values = (*flat, *[[1.5]] * (again + 1), outer, child)
+            assert aliases(values) == (0, 0)
+            values = (*flat, *[[fragment]] * (again + 1), outer, child)
+            assert aliases(values) == (*[0] * (again + 1), 1, 1)
 
 
 if __name__ == "__main__":

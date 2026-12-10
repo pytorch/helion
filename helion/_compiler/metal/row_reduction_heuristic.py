@@ -13,6 +13,12 @@ Reaching that layout from the default config takes a larger pass block and a
 pass thread count other than 0, 1 or the fragment's maximum in one move,
 which the search's neighbours never make.
 
+A row grid with two or more pass loops over at least 64 rows is also
+seeded, ahead of those, with one row per threadgroup at 512 and 1024
+threads, each thread taking up to 64 lanes so a tile covers the row in few
+steps: every pass re-reads the row, which then stays in cache where packed
+rows would overflow it.
+
 A pass reduced after its loop needs one element per thread
 (``MetalBlockReductionStrategy._needs_loop_carried_accumulator``), so it is
 seeded at ``V = 1`` across the whole thread budget instead, its row block at
@@ -29,6 +35,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
+from torch.fx import Node
+
 from ..._compat import num_compute_units
 from ...autotuner.config_spec import GRID_PROGRAMS_PER_COMPUTE_UNIT
 from ...runtime.config import Config
@@ -38,6 +47,9 @@ from ..inductor_lowering import ReductionLowering
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
 from .backend import MetalBackend
+from .loop_counter import steps_fit_int
+from .scalar_partition import full_thread_tile_config
+from .strided_reduction_heuristic import _access_strides
 
 if TYPE_CHECKING:
     from ...autotuner.config_fragment import BlockSizeFragment
@@ -49,6 +61,17 @@ _SIMD_GROUPS_PER_ROW = (1, 4)
 # Threadgroups of one SIMD group measured 6-10% slower than four rows of them
 # on 12672-wide fp16 rows.
 _SIMD_GROUPS_PER_THREADGROUP = 4
+# A row its passes re-read: threads of a one-row threadgroup, and the most
+# lanes each takes so the tile covers the row in few steps.
+_REREAD_THREADS = (512, 1024)
+_REREAD_MAX_LANES = 64
+# The streaming default's pass layout: a threadgroup of threads of 4
+# consecutive 2-byte lanes, 8 bytes a thread a tile, over 4096-element pass
+# blocks.
+_STREAM_THREADS = MAX_THREADS_PER_THREADGROUP
+_STREAM_LANES = 4
+# Rows a re-read seed needs, one threadgroup each, to occupy the GPU.
+_REREAD_MIN_ROWS = 64
 
 
 def _occupancy_floor(rows: int, fragment: BlockSizeFragment) -> int:
@@ -93,6 +116,55 @@ def _reduces_pass_after_loop(
     return False
 
 
+def _pass_loop_count(device_ir: DeviceIR, pass_block_ids: tuple[int, ...]) -> int:
+    """The device loops that walk a pass block: passes sharing one
+    registered block size count once each."""
+    from ..device_ir import ForLoopGraphInfo
+
+    return sum(
+        isinstance(info, ForLoopGraphInfo)
+        and len(info.block_ids) == 1
+        and info.block_ids[0] in pass_block_ids
+        for info in device_ir.graphs
+    )
+
+
+def _counted_scan_bounds(
+    device_ir: DeviceIR, pass_block_ids: tuple[int, ...], width: int
+) -> bool:
+    """Whether every loop over a pass block runs over ``[0, end)``, its
+    bounds plain integers and ``end <= INT_MAX - width``: the loops the
+    counted strict scan lowers (``metal_jit._complete_group_scan``).  Such a
+    loop's ``int`` counter also stays within ``INT_MAX`` if it is not
+    counted (``steps_fit_int``)."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_parent_entries
+    from ..device_ir import device_loop_bounds
+
+    parents = {
+        child: entry[0]
+        for child, entry in control_flow_parent_entries(device_ir.graphs).items()
+    }
+    for info in device_ir.graphs:
+        if not isinstance(info, ForLoopGraphInfo):
+            continue
+        for block in info.block_ids:
+            if block not in pass_block_ids:
+                continue
+            bounds = device_loop_bounds(info, parents, block)
+            if bounds is None:
+                return False
+            begin, end = bounds
+            if (
+                not isinstance(begin, int)
+                or begin != 0
+                or not isinstance(end, int)
+                or end > 2**31 - 1 - width
+            ):
+                return False
+    return True
+
+
 def _pass_load_itemsize(
     env: CompileEnvironment, pass_block_ids: tuple[int, ...]
 ) -> int:
@@ -126,6 +198,14 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
+        return MetalRowReductionHeuristic.row_seed_configs(env, device_ir)
+
+    @staticmethod
+    def row_seed_configs(
+        env: CompileEnvironment, device_ir: DeviceIR, *, reread: bool = True
+    ) -> list[Config]:
+        """The row seeds; with ``reread`` false, without the one-row seeds of
+        re-read passes."""
         spec = env.config_spec
         if spec.matmul_facts or spec.reduction_loops:
             return []
@@ -155,10 +235,12 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
         pass_fragments = [blocks[b]._fragment(spec) for b in pass_block_ids]
         pass_high = min(f.high for f in pass_fragments)
         if _reduces_pass_after_loop(device_ir, pass_block_ids):
-            # Codegen combines the block after its loop only under a grid plan
-            # that fixes its thread axis (``exited_block_thread_axis``), which
-            # a reduction dimension or threaded passes of distinct block ids
-            # deny.
+            # Codegen combines the block after its loop on the axis its loop
+            # used (``exited_block_thread_axis``).  The one shape below is
+            # sized for a row whose pass is that block alone: a reduction
+            # dimension's threads or threaded passes of distinct block ids
+            # change the row's thread budget, and no shape is measured for
+            # them, so they get no seed.
             if reserved > 1 or len(pass_block_ids) > 1:
                 return []
             shapes = [(floor, min(budget // floor, pass_high), 1)]
@@ -169,6 +251,30 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                 (min(max(floor, group // threads), row_fragment.high), threads, lanes)
                 for threads in (g * SIMD_WIDTH for g in _SIMD_GROUPS_PER_ROW)
             ]
+            if (
+                reread
+                and _pass_loop_count(device_ir, pass_block_ids) > 1
+                and row_fragment.low == 1
+                and blocks[row_block_id].size_hint >= _REREAD_MIN_ROWS
+            ):
+                # Each pass re-reads the row.  Packed rows keep several rows
+                # in flight per threadgroup, a working set that overflows the
+                # cache on wide rows, so every pass reads memory; with one
+                # row per threadgroup the later passes find it in cache
+                # (1.8x on 30522-wide bf16 cross-entropy rows on an M4 Pro).
+                # First: a bounded search measures only the leading seeds.
+                extent = max(blocks[b].size_hint for b in pass_block_ids)
+                one_row = []
+                for threads in _REREAD_THREADS:
+                    per_thread = -(-extent // threads)
+                    reach = 1 << (per_thread - 1).bit_length()
+                    shape = (1, threads, max(lanes, min(reach, _REREAD_MAX_LANES)))
+                    width = min(threads * shape[2], pass_high)
+                    # A pass loop's counter is a signed int: no wide tile
+                    # whose last step would pass INT_MAX.
+                    if steps_fit_int(device_ir, dict.fromkeys(pass_block_ids, width)):
+                        one_row.append(shape)
+                shapes = one_row + shapes
         seeds = []
         for rows, threads, lanes in shapes:
             width = min(threads * lanes, pass_high)
@@ -198,3 +304,360 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                 )
             )
         return seeds
+
+
+class MetalStrictRowScanHeuristic(MetalRowReductionHeuristic):
+    """Try full and half groups for wide max/denominator scans.
+
+    The ordinary row seeds give lanes several elements per tile and cannot
+    reach the counted strict scan. Offer one element per thread without
+    replacing the default. A two-pass scan can peel one ragged tail from
+    contiguous rows, including padded row pitches; the MSL pass independently
+    proves its masks, exp-sum dataflow and runtime argument disjointness.
+    That proof comes with the strict replay of a max that is visible beyond
+    its exponents (a logsumexp, or a stored row max). A softmax's max, used
+    only in ``exp(x - max)``, moves without a replay and its scans keep
+    their loops, so for it these seeds are plain one-element-per-thread
+    candidates.
+    """
+
+    name = "metal_strict_row_scan"
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        from ...language._tracing_ops import _mask_to
+        from ..device_ir import ForLoopGraphInfo
+
+        spec = env.config_spec
+        if (
+            not env.settings.static_shapes
+            or env.settings.fast_math
+            or spec.matmul_facts
+            or spec.reduction_loops
+        ):
+            return []
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None:
+            return []
+        outer, passes = plan
+        blocks = {block.block_id: block for block in spec.block_sizes}
+        if (
+            len(passes) not in (2, 3)
+            or set(blocks) != {outer, *passes}
+            or {block.block_id for block in spec.num_threads} != set(blocks)
+            or blocks[outer].size_hint < 256
+            or blocks[outer]._fragment(spec).low > 1
+        ):
+            return []
+
+        fragments = {axis: blocks[axis]._fragment(spec) for axis in passes}
+        inputs: set[tuple[str, int]] = set()
+        for axis, kind in zip(passes[:2], ("max", "sum"), strict=True):
+            loops = [
+                graph
+                for graph in device_ir.graphs
+                if isinstance(graph, ForLoopGraphInfo) and graph.block_ids == [axis]
+            ]
+            if len(loops) != 1:
+                return []
+            (loop,) = loops
+            reductions = [
+                (node, op.reduction_type, op.block_index)
+                for node in loop.graph.nodes
+                if isinstance(op := node.meta.get("lowering"), ReductionLowering)
+            ]
+            if len(reductions) != 1:
+                return []
+            ((red, reduction_type, block_id),) = reductions
+            if (reduction_type, block_id) != (kind, axis):
+                return []
+            if kind == "sum":
+                # Keep ordinary max/sum pairs out of this seed family. This
+                # is a cheap shape of the dataflow, not the codegen proof.
+                value = red.args[0]
+                if isinstance(value, Node) and value.target is _mask_to:
+                    value = value.args[0]
+                if not (
+                    isinstance(value, Node)
+                    and value.target is torch.ops.aten.exp.default
+                    and isinstance(shift := value.args[0], Node)
+                    and shift.target is torch.ops.aten.sub.Tensor
+                ):
+                    return []
+            accesses = [
+                access
+                for access in spec.memory_op_facts
+                if access.graph_id == loop.graph_id
+            ]
+            if len(accesses) != 1:
+                return []
+            (load,) = accesses
+            if (
+                load.kind != "load"
+                or load.tensor_name is None
+                or load.dtype is None
+                or load.subscript_affine_block_ids != (outer, axis)
+                or len(load.subscript_strides) != 2
+                or load.subscript_strides[1] != 1
+                or load.subscript_strides[0] < blocks[axis].size_hint
+                or load.subscript_index_scales != (1, 1)
+                or load.gather_numel is not None
+                # For shorter streams, keep the existing vector-packed seeds.
+                or blocks[axis].size_hint * load.dtype.itemsize < 64 * 1024
+            ):
+                return []
+            inputs.add((load.tensor_name, load.subscript_strides[0]))
+        if len(inputs) != 1:
+            return []
+        ((_, pitch),) = inputs
+
+        def scan_fits(axis: int, width: int) -> bool:
+            extent = blocks[axis].size_hint
+            if (
+                width > extent
+                or not fragments[axis].low <= width <= fragments[axis].high
+            ):
+                return False
+            if extent % width == 0:
+                # The complete-scan MSL matcher still requires a packed row.
+                return pitch == extent
+            # Only the two matched scans know how to peel their tails. A
+            # third pass still requires the prior complete-tile layout.
+            return len(passes) == 2 and pitch >= extent
+
+        stages = [(outer, axis) for axis in passes]
+        return [
+            seed
+            for width in (MAX_THREADS_PER_THREADGROUP, MAX_THREADS_PER_THREADGROUP // 2)
+            if all(scan_fits(axis, width) for axis in passes)
+            and (
+                seed := full_thread_tile_config(
+                    spec, {outer: 1, **dict.fromkeys(passes, width)}, stages
+                )
+            )
+            is not None
+        ]
+
+
+class MetalRereadRowHeuristic(MetalRowReductionHeuristic):
+    """Make the widest one-row seed of re-read row passes the default
+    where the passes only reduce and walk the row with unit stride.
+
+    The default packs rows into a threadgroup, so each pass of a wide row
+    reads memory again; one row per threadgroup finds the row in cache for
+    its later passes (``row_seed_configs``).  The widest threadgroup covers
+    the row in the fewest steps (1.2x the half group on 262144-wide bf16
+    rows on an M4 Pro).  A pass that stores streams its output, and keeps
+    the default ``MetalStreamingReductionHeuristic`` gives it.  A pass whose
+    address walks its row with a stride (a transposed input, or a flattened
+    address with a stride on the pass block) gets no default here either:
+    these threads would read its lanes a row apart, which the column default
+    (``MetalStridedReductionHeuristic``) avoids.  An address that does not
+    read as strides (a gather, a modulo) is not judged.
+    """
+
+    name = "metal_reread_row"
+    promote_seed_to_default = True
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        from ..device_ir import ForLoopGraphInfo
+
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None:
+            return []
+        passes = {
+            graph.graph_id
+            for graph in device_ir.graphs
+            if isinstance(graph, ForLoopGraphInfo)
+        }
+        for access in env.config_spec.memory_op_facts:
+            if access.kind == "store" and access.graph_id in passes:
+                return []
+            for block_id, stride, scale in zip(
+                access.subscript_affine_block_ids,
+                access.subscript_strides,
+                access.subscript_index_scales,
+                strict=True,
+            ):
+                if block_id in plan[1] and stride * scale not in (0, 1):
+                    return []
+        # A flattened address (``x[r + 2048 * c]``) has no subscript per
+        # block: read its strides as the column default's check does
+        # (``_access_strides``), each access alone, so an address that does
+        # not read (a gather, a modulo) leaves the others checked.
+        if any(
+            strides.get(block_id, 0) not in (0, 1)
+            for _numel, strides in _access_strides(env, device_ir, skip_unread=True)
+            or ()
+            for block_id in plan[1]
+        ):
+            return []
+        packed = cls.row_seed_configs(env, device_ir, reread=False)
+        reread = [
+            seed for seed in cls.row_seed_configs(env, device_ir) if seed not in packed
+        ]
+        return sorted(reread, key=lambda seed: -seed.num_warps)[:1]
+
+
+class MetalCountedRowScanHeuristic(MetalStrictRowScanHeuristic):
+    """Make the full-group strict scan the default of a max and exp-sum row
+    scan with no other pass whose loops the counted strict scan can lower
+    (``_counted_scan_bounds``), or the half group where only its bounds fit.
+
+    The counted strict scan then lowers both passes where the MSL matcher
+    proves the rest; a third pass keeps the tile layout, and there the
+    re-read seed is the faster default.
+    """
+
+    name = "metal_counted_row_scan"
+    promote_seed_to_default = True
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None or len(plan[1]) != 2:
+            return []
+        return [
+            seed
+            for seed in super().get_seed_configs(env, device_ir)
+            if _counted_scan_bounds(device_ir, plan[1], max(seed.block_sizes))
+        ][:1]
+
+
+class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
+    """Use a group per outer element for very long contiguous streaming passes.
+
+    Serializing an entire inner extent in one thread gives adjacent lanes the
+    stride of the outer dimension. When there is enough outer work, the
+    no-search schedule is one row per threadgroup of 1024 threads, each
+    taking 4 consecutive lanes of a 4096-element pass block
+    (``_stream_config``); where that layout does not fit, it is the row
+    seed's 128 threads of 8 lanes over 1024-element pass blocks.  Both are
+    sized for 2-byte elements, so only rows whose passes load nothing but
+    2-byte elements qualify, and only where the passes' ``int`` counters
+    cannot step past ``INT_MAX`` (``steps_fit_int``).
+    """
+
+    name = "metal_streaming_reduction"
+    promote_seed_to_default = True
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        if not env.settings.static_shapes:
+            return []
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None:
+            return []
+        outer, passes = plan
+        spec = env.config_spec
+        blocks = {b.block_id: b.size_hint for b in spec.block_sizes}
+        # Require at least 128 iterations of the 1024-element streaming tile and
+        # 256 independent groups; outside this region retain normal search.
+        if blocks.get(outer, 0) < 256 or any(
+            blocks.get(p, 0) < 128 * 1024 for p in passes
+        ):
+            return []
+        # Both layouts are sized for 2-byte elements: every load the passes
+        # index must be one.
+        loads = [
+            m
+            for m in spec.memory_op_facts
+            if m.kind == "load"
+            and {*m.subscript_block_ids, *m.subscript_affine_block_ids} & set(passes)
+        ]
+        if (
+            not loads
+            or any(m.dtype is None or m.dtype.itemsize != 2 for m in loads)
+            or not steps_fit_int(device_ir, dict.fromkeys(passes, 1024))
+        ):
+            return []
+        stores = [m for m in spec.memory_op_facts if m.kind == "store"]
+        if len(stores) != 1 or stores[0].subscript_block_ids not in {
+            (outer, p) for p in passes
+        }:
+            return []
+        for m in spec.memory_op_facts:
+            if m.row_gather is not None or m.gather_numel is not None:
+                return []
+            for bid, stride, scale in zip(
+                m.subscript_affine_block_ids,
+                m.subscript_strides,
+                m.subscript_index_scales,
+                strict=True,
+            ):
+                if bid in passes and stride * scale not in (0, 1):
+                    return []
+        if (stream := cls._stream_config(env, device_ir, outer, passes)) is not None:
+            return [stream]
+        # Reuse the established row candidate, not a parallel second tiler:
+        # its 1024-element pass blocks of 128 threads, never a one-row re-read
+        # seed whose tile a pass's fragment clamped to the same width.
+        return [
+            config
+            for config in MetalRowReductionHeuristic.row_seed_configs(
+                env, device_ir, reread=False
+            )
+            if config.block_sizes
+            == [1 if b.block_id == outer else 1024 for b in spec.block_sizes]
+            and config.num_threads
+            == [0 if b.block_id == outer else 128 for b in spec.num_threads]
+        ]
+
+    @staticmethod
+    def _stream_config(
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        outer: int,
+        passes: tuple[int, ...],
+    ) -> Config | None:
+        """One row per threadgroup of 1024 threads of 4 lanes over 4096-element
+        pass blocks, where it fits: the passes reduce 2-byte loads
+        (``_pass_load_itemsize``); as for the row seeds, the kernel's blocks
+        are the row and its passes, with no matmul or rolled reduction; no pass
+        is reduced after its loop, which needs one element per thread
+        (``MetalBlockReductionStrategy._needs_loop_carried_accumulator``); no
+        reduction axis reserves threads of its own; the passes' counters stay
+        in ``int`` at that width; and the pass blocks admit the width and the
+        row block one row."""
+        spec = env.config_spec
+        items = {b.block_id: b for b in spec.block_sizes}
+        width = _STREAM_THREADS * _STREAM_LANES
+        if (
+            _pass_load_itemsize(env, passes) != 2
+            or spec.matmul_facts
+            or spec.reduction_loops
+            or set(items) != {outer, *passes}
+            or _reduces_pass_after_loop(device_ir, passes)
+            or not steps_fit_int(device_ir, dict.fromkeys(passes, width))
+        ):
+            return None
+        backend = env.backend
+        assert isinstance(backend, MetalBackend)
+        full = Config.from_dict(
+            {
+                **spec.default_config().config,
+                "num_warps": MAX_THREADS_PER_THREADGROUP // SIMD_WIDTH,
+            }
+        )
+        if backend._reserved_reduction_threads(full, device_ir=device_ir) != 1:
+            return None
+        if items[outer]._fragment(spec).low > 1 or not all(
+            (f := items[p]._fragment(spec)).low <= width <= f.high for p in passes
+        ):
+            return None
+        return Config(
+            block_sizes=[1 if b.block_id == outer else width for b in spec.block_sizes],
+            num_threads=[
+                0 if b.block_id == outer else _STREAM_THREADS for b in spec.num_threads
+            ],
+            num_warps=_STREAM_THREADS // SIMD_WIDTH,
+        )

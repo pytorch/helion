@@ -16,6 +16,7 @@ from unittest.mock import patch
 from hypothesis import given
 from hypothesis import settings
 from hypothesis import strategies as st
+import numpy as np
 import pytest
 import torch
 
@@ -32,6 +33,7 @@ from helion._compiler.cute.autotune.search_surface import (
 from helion._compiler.cute.autotune.search_surface import (
     enable_cute_chunk_recurrence_search,
 )
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.grouped_worklist_policy import GroupedWorklistTargetPolicy
 from helion._compiler.cute.strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from helion._compiler.cute.tcgen05_config import Tcgen05AbStagesThreeSearchConstraints
@@ -91,7 +93,9 @@ from helion._compiler.cute.tcgen05_constants import (
     resolve_tcgen05_grouped_worklist_mma_profile,
 )
 from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
+from helion._compiler.flydsl.backend import FlyDSLBackend
 from helion._compiler.pallas.backend import PallasBackend
+from helion._compiler.triton.backend import GluonBackend
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
@@ -99,6 +103,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfXPU
+from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.padded_range_kernels import grid_pick_column
@@ -114,6 +119,7 @@ from helion.autotuner.config_spec import LoopOrderSpec
 from helion.autotuner.config_spec import MatmulFact
 from helion.autotuner.config_spec import ReductionLoopSpec
 import helion.language as hl
+from helion.runtime.settings import _get_backend
 
 pytestmark = pytest.mark.cpu_only
 
@@ -370,6 +376,91 @@ class TestPallasLoadBufferCountConfig(TestCase):
             )
 
 
+class TestPallasWorklistBufferCountConfig(TestCase):
+    @staticmethod
+    def _config_spec(num_tensors: int) -> ConfigSpec:
+        spec = ConfigSpec(backend=PallasBackend())
+        spec.pallas_worklist_buffer_count.length = num_tensors
+        return spec
+
+    def test_kept_only_with_a_compact_worklist(self) -> None:
+        spec = self._config_spec(3)
+        self.assertEqual(spec.pallas_worklist_buffer_count.default(), [2, 2, 2])
+        for grouping in (1, 2):
+            with self.subTest(grouping=grouping):
+                config = helion.Config(
+                    pallas_worklist_grouping=grouping,
+                    pallas_worklist_buffer_count=[3, 4, 2],
+                )
+                spec.normalize(config)
+                self.assertEqual(config.pallas_worklist_buffer_count, [3, 4, 2])
+        config = helion.Config(pallas_worklist_grouping=1)
+        spec.normalize(config)
+        self.assertNotIn("pallas_worklist_buffer_count", config)
+        for config in (
+            helion.Config(pallas_worklist_buffer_count=[3, 4, 2]),
+            helion.Config(
+                pallas_worklist_grouping=0, pallas_worklist_buffer_count=[3, 4, 2]
+            ),
+        ):
+            with self.subTest(config=config):
+                spec.normalize(config)
+                self.assertNotIn("pallas_worklist_buffer_count", config)
+
+    def test_rejects_invalid_explicit_lists(self) -> None:
+        spec = self._config_spec(2)
+        for value in ((2, 3), [3], [2, True], [1, 2], [9, 2]):
+            with self.subTest(value=value), self.assertRaises(exc.InvalidConfig):
+                spec.normalize(
+                    helion.Config.from_dict(
+                        {
+                            "pallas_worklist_grouping": 1,
+                            "pallas_worklist_buffer_count": value,
+                        }
+                    )
+                )
+
+    def test_accepts_counts_up_to_8(self) -> None:
+        spec = self._config_spec(2)
+        config = helion.Config(
+            pallas_worklist_grouping=1, pallas_worklist_buffer_count=[8, 5]
+        )
+        spec.normalize(config)
+        self.assertEqual(config.pallas_worklist_buffer_count, [8, 5])
+
+
+class TestPallasWorklistBucketRowsConfig(TestCase):
+    def test_kept_only_with_grouping_one(self) -> None:
+        spec = ConfigSpec(backend=PallasBackend())
+        config = helion.Config(
+            pallas_worklist_grouping=1, pallas_worklist_bucket_rows=32
+        )
+        spec.normalize(config)
+        self.assertEqual(config.pallas_worklist_bucket_rows, 32)
+        for config in (
+            helion.Config(pallas_worklist_bucket_rows=32),
+            helion.Config(pallas_worklist_grouping=0, pallas_worklist_bucket_rows=32),
+            helion.Config(pallas_worklist_grouping=2, pallas_worklist_bucket_rows=32),
+        ):
+            with self.subTest(config=config):
+                # Without grouping 1 the bucket does not apply: normalize drops it.
+                spec.normalize(config)
+                self.assertNotIn("pallas_worklist_bucket_rows", config)
+
+    def test_rejects_invalid_values(self) -> None:
+        spec = ConfigSpec(backend=PallasBackend())
+        for value in (-16, True, 16.0, "16"):
+            with self.subTest(value=value), self.assertRaises(exc.InvalidConfig):
+                spec.normalize(
+                    helion.Config.from_dict(
+                        {
+                            "pallas_worklist_grouping": 1,
+                            "pallas_worklist_bucket_rows": value,
+                        }
+                    )
+                )
+
+
 def _count_columns_then_sum_rows(
     x: torch.Tensor, pos: torch.Tensor, y: torch.Tensor, z: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -578,6 +669,74 @@ def _sum_two_ranges_then_a_wide_row(x: torch.Tensor) -> torch.Tensor:
         row = hl.full([1, 1024], 2.0, dtype=x.dtype)
         out[tile_m, 2] = (x[tile_m, 0:1] * 0 + row).sum(-1)
     return out
+
+
+def _sum_rows(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile, :].to(torch.float32).sum(-1)
+    return out
+
+
+def _sum_rows_against_a_ramp(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        rdim = hl.zeros([tile, 512]).size(1)
+        ramp = hl.arange(rdim).to(torch.float32)
+        out[tile] = (x[tile, :] * ramp).sum(-1)
+    return out
+
+
+def _sum_two_rows(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x_sums = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    y_sums = torch.empty([y.size(0)], dtype=torch.float32, device=y.device)
+    for tile in hl.tile(x.size(0)):
+        x_sums[tile] = x[tile, :].sum(-1)
+        y_sums[tile] = y[tile, :].sum(-1)
+    return x_sums, y_sums
+
+
+def _sum_rows_by_twos(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0), block_size=2):
+        out[tile] = x[tile, :].to(torch.float32).sum(-1)
+    return out
+
+
+def _row_variances(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :].to(torch.float32)
+        centered = row - row.mean(-1, keepdim=True)
+        out[tile] = (centered * centered).mean(-1)
+    return out
+
+
+def _sum_columns(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(1)], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(x.size(1)):
+        out[tile_n] = x[:, tile_n].float().sum(0).to(x.dtype)
+    return out
+
+
+def _bind_with_overrides(
+    fn: Callable[..., object],
+    args: tuple[torch.Tensor, ...],
+    overrides: dict[str, object],
+    *,
+    static_shapes: bool = True,
+) -> Any:
+    """``fn`` bound on CPU for the backend under test with
+    ``autotune_config_overrides=overrides``."""
+    kernel = helion.kernel(
+        fn,
+        backend="cute" if _get_backend() == "cute" else "triton",
+        static_shapes=static_shapes,
+        autotune_config_overrides=overrides,
+    )
+    return cpu_bind(kernel, args)
 
 
 @onlyBackends(["triton", "cute"])
@@ -820,6 +979,59 @@ class TestConfigAPI(TestCase):
                     helion.Config.from_dict({"cross_loop_pipeline": "unknown"})
                 )
 
+    def test_retired_pipeline_drops_a_saved_value(self) -> None:
+        """A kernel whose only cross-loop dependencies were a prefetch-only
+        root's loads offers no cross_loop_pipeline: a config saved before
+        still normalizes, without the key and with a warning."""
+        with patch("helion._compat.is_hip", return_value=False):
+            spec = ConfigSpec(backend=TritonBackend())
+            spec.cross_loop_pipeline_retired = True
+            config = helion.Config(
+                cross_loop_pipeline="static", pid_type="persistent_blocked"
+            )
+            with self.assertLogs("helion.autotuner.config_spec", "WARNING") as logs:
+                spec.normalize(config)
+            self.assertNotIn("cross_loop_pipeline", config)
+            self.assertIn(
+                "Ignoring cross_loop_pipeline='static'", "\n".join(logs.output)
+            )
+            # On Gluon a saved cross_loop_tmem_prefetch, whose candidates exist
+            # only under the pipeline, goes too, with or without it.
+            spec = ConfigSpec(backend=GluonBackend())
+            spec.cross_loop_pipeline_retired = True
+            for config, fix in (
+                (
+                    helion.Config(
+                        cross_loop_pipeline="dynamic",
+                        cross_loop_tmem_prefetch=[True],
+                        pid_type="persistent_blocked",
+                    ),
+                    False,
+                ),
+                (
+                    helion.Config(
+                        cross_loop_pipeline="dynamic",
+                        cross_loop_tmem_prefetch=[True],
+                        pid_type="persistent_blocked",
+                    ),
+                    True,  # the autotuner's fixing path drops them the same way
+                ),
+                (
+                    helion.Config(
+                        cross_loop_tmem_prefetch=[True], pid_type="persistent_blocked"
+                    ),
+                    False,
+                ),
+            ):
+                with self.assertLogs("helion.autotuner.config_spec", "WARNING") as logs:
+                    spec.normalize(config, _fix_invalid=fix)
+                self.assertNotIn("cross_loop_pipeline", config)
+                self.assertEqual(config.get("cross_loop_tmem_prefetch", []), [])
+                self.assertIn(
+                    "cross_loop_tmem_prefetch=[True]: this kernel",
+                    "\n".join(logs.output),
+                )
+
     def test_legacy_cross_loop_schedule_normalizes_to_pipeline(self) -> None:
         with patch("helion._compat.is_hip", return_value=False):
             spec = ConfigSpec(backend=TritonBackend())
@@ -917,6 +1129,453 @@ class TestConfigAPI(TestCase):
                 spec_with(wide, {0}).normalized_config(
                     {"reduction_loops": [None, 64, None, None]}
                 )
+
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_of_none_is_honored(self) -> None:
+        # autotune_config_overrides={"reduction_loops": [None]}, or the scalar
+        # {"reduction_loop": None}, keeps the row in one block.  CuTe's thread
+        # budget used to roll the row of 1536, past its 1024 reduction
+        # threads, into chunks of 1024 (ConfigSpec.normalize()), also in the
+        # search's configs after the override was merged, and effort "none"
+        # ran the default, which rolls it; the scalar clashed with the list a
+        # generated config holds ("Cannot specify both").  Now the default
+        # and the generated configs hold None, and no thread budget rolls a
+        # config's None.  A config that gives a chunk, explicit or saved,
+        # keeps it.  Without the override, configs load as before (CuTe rolls
+        # a None).  A kernel whose reduction Helion cannot roll has no slot:
+        # the override's None is met there rather than rejected.
+        cute = _get_backend() == "cute"
+        with cpu_render_target():
+            for overrides in (
+                {},
+                {"reduction_loops": [None]},
+                {"reduction_loop": None},
+            ):
+                bound = _bind_with_overrides(
+                    _sum_rows, (torch.empty(16, 1536),), overrides
+                )
+                spec = bound.config_spec
+                default = spec.default_config()
+                explicit = {"block_sizes": default.block_sizes}
+                chunk = spec.normalized_config({**explicit, "reduction_loops": [256]})
+                given = spec.normalized_config({**explicit, "reduction_loops": [None]})
+                generated = spec.create_config_generation(overrides=overrides or None)
+                drawn = [generated.random_config().reduction_loops for _ in range(8)]
+                code = bound.to_code(default) if cute else ""
+                with self.subTest(overrides=overrides):
+                    self.assertEqual(
+                        [slot.override_persistent for slot in spec.reduction_loops],
+                        [bool(overrides)],
+                    )
+                    self.assertEqual(chunk.reduction_loops, [256])
+                    if overrides:
+                        self.assertEqual(default.reduction_loops, [None])
+                        self.assertEqual(given.reduction_loops, [None])
+                        self.assertEqual(drawn, [[None]] * 8)
+                        if cute:
+                            # The row in one block: each thread's lanes, no loop
+                            # over chunks.
+                            self.assertIn("synthetic_lane", code)
+                            self.assertNotIn("roffset", code)
+                    elif cute:
+                        self.assertEqual(default.reduction_loops, [1024])
+                        self.assertEqual(given.reduction_loops, [1024])
+                        self.assertIn("roffset", code)
+            for overrides in ({"reduction_loops": [None]}, {"reduction_loop": None}):
+                bound = _bind_with_overrides(
+                    _sum_rows_against_a_ramp, (torch.empty(16, 512),), overrides
+                )
+                spec = bound.config_spec
+                with self.subTest(slotless=overrides):
+                    self.assertEqual(len(spec.reduction_loops), 0)
+                    generated = spec.create_config_generation(overrides=overrides)
+                    self.assertNotIn(
+                        "reduction_loops", generated.random_config().config
+                    )
+                    bound.to_code(spec.default_config())
+
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_names_slots_by_their_config_positions(
+        self,
+    ) -> None:
+        # The override's entries name the reduction_loops slots by their
+        # positions in a config, which the layout of older versions' slots
+        # reorders (DeviceIR._record_legacy_reduction_loops): the retired
+        # slot of the columns marked beside a row sum goes ahead of the sum's
+        # slot, and the 2097152-wide row ahead of the branch's 256-wide sum,
+        # whose dim was allocated first.  Each entry of None keeps the
+        # reduction of its own slot persistent, a chunk loops its own, and the
+        # scalar spreads None to every slot.
+        x, pos = torch.empty(16, 200), torch.zeros(16, dtype=torch.int64)
+        beside = (x, pos, torch.empty(16, 1024))
+        branch = (x, pos, torch.empty(16, 256), torch.empty(2, 2097152))
+        with cpu_render_target():
+            for fn, args, overrides, marked, drawn in (
+                (
+                    _mark_columns_beside_a_row_sum,
+                    beside,
+                    {"reduction_loops": [None, 64]},
+                    [(200, False), (1024, False)],
+                    [None, 64],
+                ),
+                (
+                    _mark_columns_beside_a_row_sum,
+                    beside,
+                    {"reduction_loop": None},
+                    [(200, False), (1024, True)],
+                    [None, None],
+                ),
+                (
+                    _count_columns_in_a_branch_beside_row_sums,
+                    branch,
+                    {"reduction_loops": [64, None]},
+                    [(2097152, False), (256, True)],
+                    [64, None],
+                ),
+            ):
+                spec = _bind_with_overrides(fn, args, overrides).config_spec
+                generated = spec.create_config_generation(overrides=overrides)
+                with self.subTest(kernel=fn.__name__, overrides=overrides):
+                    self.assertEqual(
+                        [
+                            (slot.size_hint, slot.override_persistent)
+                            for slot in spec.reduction_loops
+                        ],
+                        marked,
+                    )
+                    self.assertEqual(generated.random_config().reduction_loops, drawn)
+
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_of_none_keeps_seeds_and_knobs(self) -> None:
+        # The override marks its slots (ReductionLoopSpec.override_persistent)
+        # rather than pinning them as a padded range's (persistent_reason),
+        # which seeds and knobs read as a dim that never rolls.  Within the
+        # reduction threads, where the override's None held before, a kernel
+        # keeps the seeds, the search space and the default it has without
+        # the override, and a CuTe register tile keeps its fold knob.
+        override = {"reduction_loops": [None]}
+        with cpu_render_target():
+            plain, marked = (
+                _bind_with_overrides(
+                    _sum_rows, (torch.empty(16, 768),), overrides
+                ).config_spec
+                for overrides in ({}, override)
+            )
+            self.assertEqual([slot.pinned for slot in marked.reduction_loops], [False])
+            self.assertEqual(marked.compiler_seed_configs, plain.compiler_seed_configs)
+            self.assertEqual(marked.default_config(), plain.default_config())
+            self.assertEqual(
+                *(
+                    [
+                        (type(fragment), vars(fragment))
+                        for fragment in spec.create_config_generation().flat_spec
+                    ]
+                    for spec in (marked, plain)
+                )
+            )
+            if _get_backend() != "cute":
+                return
+            for overrides in ({}, override):
+                # 8 threads of 4-wide vectors over 32 columns, and 8 threads
+                # over the 64 rows: a register tile, which keeps its knobs.
+                bound = _bind_with_overrides(
+                    _sum_columns, (torch.empty(64, 128),), overrides
+                )
+                spec = bound.config_spec
+                (rows,) = spec.reduction_block_ids
+                (columns,) = spec.block_sizes.valid_block_ids()
+                config = spec.normalized_config(
+                    helion.Config(
+                        block_sizes=[32],
+                        num_threads=[
+                            {columns: 8, rows: 8}.get(block_id, 0)
+                            for block_id in spec.num_threads.valid_block_ids()
+                        ],
+                        reduction_loops=[None],
+                        cute_vector_widths=[
+                            4 if block_id == columns else 1
+                            for block_id in spec.cute_vector_widths.valid_block_ids()
+                        ],
+                        cute_register_tile_cooperative_fold=True,
+                    )
+                )
+                with self.subTest(overrides=overrides):
+                    self.assertEqual(config.reduction_loops, [None])
+                    self.assertIs(
+                        config.config["cute_register_tile_cooperative_fold"], True
+                    )
+
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_of_none_rolls_where_no_lanes_walk_it(
+        self,
+    ) -> None:
+        # A backend whose persistent reductions cover no more than their
+        # threads (Backend.walks_wide_persistent_reductions: FlyDSL, with 64
+        # of them) would sum only part of a wider row it kept persistent.
+        # The override's None of such a row rolls into chunks as before, with
+        # one warning, while that of a row within the threads holds.  CuTe
+        # with the lane walk withheld rolls its row of 1536 the same way, in
+        # a loop whose chunks cover every column.  A refusal without a
+        # message is named by its type.
+        logger = "helion.autotuner.config_spec"
+        with cpu_render_target():
+            spec = ConfigSpec(backend=FlyDSLBackend(), target_device_capability=None)
+            spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=16))
+            for block_id, size in ((1, 1536), (2, 64)):
+                spec.reduction_loops.append(
+                    ReductionLoopSpec(block_id=block_id, size_hint=size)
+                )
+            with self.assertLogs(logger, "WARNING") as logs:
+                spec.mark_override_persistent_reductions(
+                    {"reduction_loops": [None, None]}
+                )
+            (warning,) = logs.output
+            self.assertIn(
+                "reduction_loops[0] (1536 wide, past its 64 reduction threads)",
+                warning,
+            )
+            self.assertEqual(
+                [slot.override_persistent for slot in spec.reduction_loops],
+                [False, True],
+            )
+            given = spec.normalized_config(
+                {"block_sizes": [1], "reduction_loops": [None, None]}
+            )
+            for config in (spec.default_config(), given):
+                self.assertEqual(config.reduction_loops, [64, None])
+            with self.assertLogs(logger, "WARNING") as logs:
+                spec.warn_override_persistence_refused(AssertionError())
+                spec.warn_override_persistence_refused(AssertionError("again"))
+            (warning,) = logs.output
+            self.assertIn("reduction_loops[1] persistent", warning)
+            self.assertIn("(AssertionError)", warning)
+            if _get_backend() != "cute":
+                return
+            override = {"reduction_loops": [None]}
+            with (
+                patch.object(CuteBackend, "walks_wide_persistent_reductions", False),
+                self.assertLogs(logger, "WARNING") as logs,
+            ):
+                bound = _bind_with_overrides(
+                    _sum_rows, (torch.empty(16, 1536),), override
+                )
+                spec = bound.config_spec
+                default = spec.default_config()
+                generated = spec.create_config_generation(overrides=override)
+                drawn = generated.random_config()
+                code = bound.to_code(default)
+            self.assertEqual(len(logs.output), 1)
+            self.assertEqual(
+                [slot.override_persistent for slot in spec.reduction_loops], [False]
+            )
+            self.assertEqual(default.reduction_loops, [1024])
+            self.assertIsNotNone(drawn.reduction_loops[0])
+            self.assertRegex(
+                code,
+                r"for roffset_\d+ in range\(cutlass\.Int32\(0\), cutlass\.Int32\(1536\)",
+            )
+
+    @skipIfNotTriton("the tile limit applies where a persistent reduction is one tile")
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_of_none_rolls_a_row_past_the_tile(
+        self,
+    ) -> None:
+        # A Triton persistent reduction is one tile over the row's padded
+        # extent, and no tile holds more than 2**20 elements.  The override's
+        # None of a row of 2**21 rolls into chunks, with one warning, in the
+        # default config, in a given config and in the configs the autotuner
+        # generates, which hold the slot's reference chunk rather than the
+        # override's None.  A row of 2**20 in tiles of two rows passes the
+        # limit too, though the row alone does not: a config whose tile would
+        # (all of them, the tiles being fixed) rolls the row, with one
+        # warning, as without the override; in tiles of two rows of 4096 the
+        # None holds.  (Under dynamic shapes a tile has no size to check:
+        # test_reduction_loops_override_of_none_stands_on_a_row_of_runtime_extent.)
+        override = {"reduction_loops": [None]}
+        logger = "helion.autotuner.config_spec"
+        for fn, rows in (
+            (_sum_rows, torch.empty(2, 2097152)),
+            (_sum_rows_by_twos, torch.empty(2, 1048576)),
+        ):
+            with cpu_render_target(), self.assertLogs(logger, "WARNING") as logs:
+                plain = _bind_with_overrides(fn, (rows,), {}).config_spec
+                spec = _bind_with_overrides(fn, (rows,), override).config_spec
+                generated = spec.create_config_generation(overrides=override)
+                drawn = [generated.random_config().reduction_loops for _ in range(4)]
+                default = spec.default_config()
+                reference = spec.autotune_reference_config()
+                given = spec.normalized_config(
+                    {"block_sizes": default.block_sizes, "reduction_loops": [None]}
+                )
+            with self.subTest(kernel=fn.__name__):
+                self.assertEqual(default, plain.default_config())
+                self.assertEqual(reference, plain.autotune_reference_config())
+                self.assertEqual(given.reduction_loops, reference.reduction_loops)
+                self.assertIsNotNone(given.reduction_loops[0])
+                self.assertEqual(drawn, [reference.reduction_loops] * 4)
+                (warning,) = [
+                    line for line in logs.output if "autotune_config_overrides" in line
+                ]
+                self.assertIn("1048576 elements", warning)
+        with cpu_render_target():
+            spec = _bind_with_overrides(
+                _sum_rows_by_twos, (torch.empty(2, 4096),), override
+            ).config_spec
+            self.assertEqual(spec.default_config().reduction_loops, [None])
+
+    @skipIfNotTriton("the tile limit applies where a persistent reduction is one tile")
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_of_none_stands_on_a_row_of_runtime_extent(
+        self,
+    ) -> None:
+        # Under dynamic shapes the tile of a Triton persistent reduction has
+        # no size to check against the 2**20 elements of a tile: later calls
+        # may lengthen or shorten the row.  Where the reference config loops
+        # over the row, the override's None stands, unchecked and without a
+        # warning, in the configs the autotuner generates and in a given
+        # config, as a given None does without the override, and the default
+        # config is the one without the override.  So a row of 8192, which
+        # the reference config loops over in chunks of 4096 and the default
+        # config keeps persistent, gets no less persistence from the
+        # override.  A row of 2**20 in tiles of two rows holds the None too:
+        # Triton's compiler refuses its tile at this extent, as it refuses a
+        # given None there without the override.
+        override = {"reduction_loops": [None]}
+        for fn, rows in (
+            (_sum_rows, torch.empty(16, 8192)),
+            (_sum_rows_by_twos, torch.empty(2, 1048576)),
+        ):
+            with (
+                cpu_render_target(),
+                patch("helion.autotuner.config_spec.log.warning") as warning,
+            ):
+                plain = _bind_with_overrides(
+                    fn, (rows,), {}, static_shapes=False
+                ).config_spec
+                spec = _bind_with_overrides(
+                    fn, (rows,), override, static_shapes=False
+                ).config_spec
+                generated = spec.create_config_generation(overrides=override)
+                drawn = [generated.random_config().reduction_loops for _ in range(4)]
+                default = spec.default_config()
+                given = spec.normalized_config(
+                    {"block_sizes": default.block_sizes, "reduction_loops": [None]}
+                )
+            with self.subTest(kernel=fn.__name__):
+                (slot,) = spec.reduction_loops
+                self.assertFalse(slot.override_persistent)
+                self.assertNotIn(
+                    slot.block_id, spec.persistent_reduction_numel_constraints
+                )
+                self.assertIsNotNone(
+                    spec.autotune_reference_config().reduction_loops[0]
+                )
+                self.assertEqual(default, plain.default_config())
+                self.assertEqual(given.reduction_loops, [None])
+                self.assertEqual(drawn, [[None]] * 4)
+                self.assertFalse(
+                    [
+                        call
+                        for call in warning.call_args_list
+                        if "autotune_config_overrides" in str(call.args[0])
+                    ]
+                )
+        # A row past the 2**20 elements of a tile when the kernel binds rolls,
+        # with the warning, as a static one does: Triton's compiler refuses a
+        # persistent tile at that extent.
+        with (
+            cpu_render_target(),
+            patch("helion.autotuner.config_spec.log.warning") as warning,
+        ):
+            spec = _bind_with_overrides(
+                _sum_rows, (torch.empty(2, 2**21),), override, static_shapes=False
+            ).config_spec
+            generated = spec.create_config_generation(overrides=override)
+            drawn = [generated.random_config().reduction_loops for _ in range(4)]
+        (slot,) = spec.reduction_loops
+        self.assertFalse(slot.override_persistent)
+        self.assertNotIn(None, [loops[0] for loops in drawn])
+        self.assertTrue(
+            [
+                call
+                for call in warning.call_args_list
+                if "autotune_config_overrides" in str(call.args[0])
+            ]
+        )
+
+    @skipUnlessBackends(["cute"])
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_of_none_rolls_where_its_config_is_refused(
+        self,
+    ) -> None:
+        # Where the backend refuses a config that keeps the override's None,
+        # and takes it rolled as without the override, that config rolls,
+        # with one warning per binding:
+        # - its render: CuTe lays out one laned persistent row per loop, and
+        #   the sum over 2048 columns, which has no slot, always walks lanes,
+        #   so the 1536-wide sum kept persistent beside it makes the lowering
+        #   refuse the kernel ("nested reduction has no complete
+        #   enclosing-lane schedule").  The default config, which reads None,
+        #   renders the code of the kernel without the override.
+        # - its normalization: 1024 rows of a block on 1024 threads leave a
+        #   persistent row no thread, a given config that the thread budget
+        #   makes valid by rolling it, and so do the generated configs of an
+        #   override that pins those blocks and threads.
+        logger = "helion.autotuner.config_spec"
+        override = {"reduction_loops": [None]}
+        pinned = {"block_sizes": [1024], "num_threads": [1024, 0]}
+        args = (torch.empty(16, 1536), torch.empty(16, 2048))
+        with cpu_render_target():
+            plain = _bind_with_overrides(_sum_two_rows, args, {})
+            bound = _bind_with_overrides(_sum_two_rows, args, override)
+            default = bound.config_spec.default_config()
+            with self.assertLogs(logger, "WARNING") as logs:
+                code = bound.to_code(default)
+                again = bound.to_code(default)
+            self.assertEqual(default.reduction_loops, [None])
+            self.assertEqual(code, plain.to_code(plain.config_spec.default_config()))
+            self.assertEqual(again, code)
+            (warning,) = logs.output
+            self.assertIn(
+                "nested reduction has no complete enclosing-lane schedule", warning
+            )
+            rows = (torch.empty(8192, 1536),)
+            spec = _bind_with_overrides(_sum_rows, rows, override).config_spec
+            with self.assertLogs(logger, "WARNING") as logs:
+                given = spec.normalized_config({**pinned, "reduction_loops": [None]})
+            self.assertEqual(given.reduction_loops, [1024])
+            (warning,) = logs.output
+            self.assertIn("has no thread budget left", warning)
+            spec = _bind_with_overrides(
+                _sum_rows, rows, {**override, **pinned}
+            ).config_spec
+            generated = spec.create_config_generation(overrides={**override, **pinned})
+            with self.assertLogs(logger, "WARNING") as logs:
+                drawn = [generated.random_config().reduction_loops for _ in range(4)]
+            self.assertEqual(drawn, [[1024]] * 4)
+            self.assertEqual(len(logs.output), 1)
+
+    @skipIfNotTriton("the promoted seed asserted is one of the Triton heuristics'")
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reduction_loops_override_of_none_holds_over_a_promoted_chunk(
+        self,
+    ) -> None:
+        # The Triton heuristics promote a seed that rolls the variances of
+        # rows of 65536 into chunks to the default config, which effort
+        # "none" runs: the override's None holds over that chunk.
+        x = torch.empty(64, 65536, dtype=torch.bfloat16)
+        with cpu_render_target():
+            for overrides in ({}, {"reduction_loops": [None]}):
+                spec = _bind_with_overrides(_row_variances, (x,), overrides).config_spec
+                promoted = spec.compiler_default_config
+                with self.subTest(overrides=overrides):
+                    self.assertIsNotNone(promoted)
+                    (chunk,) = promoted.reduction_loops
+                    self.assertIsNotNone(chunk)
+                    self.assertEqual(
+                        spec.default_config().reduction_loops,
+                        [None] if overrides else [chunk],
+                    )
 
     @skipIfNotTriton("Triton configs are the saved configs that must keep loading")
     @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
@@ -1263,15 +1922,21 @@ class TestConfigAPI(TestCase):
         # through the range nor the sum over it masks them again.
         self.assertNotIn("tl.arange(0, 256) < 200", code)
 
-    def test_cross_loop_pipeline_is_not_supported_on_amd(self) -> None:
+    def test_cross_loop_pipeline_is_barrier_only_on_amd(self) -> None:
         with patch("helion._compat.is_hip", return_value=True):
-            spec = ConfigSpec(backend=TritonBackend())
-            self.assertFalse(spec.supports_config_key("cross_loop_pipeline"))
-            with self.assertRaisesRegex(
-                exc.InvalidConfig,
-                "is not supported by backend",
-            ):
-                spec.enable_cross_loop_pipeline()
+            backend = TritonBackend()
+            # Barrier mode lowers to portable Triton (grid barrier plus a
+            # cooperative launch); static/dynamic emit PTX counter waits.
+            self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
+            spec = ConfigSpec(backend=backend)
+            self.assertTrue(spec.supports_config_key("cross_loop_pipeline"))
+            spec.enable_cross_loop_pipeline(choices=backend.cross_loop_pipelines())
+            fragment = spec._flat_fields()["cross_loop_pipeline"]
+            self.assertIsInstance(fragment, EnumFragment)
+            assert isinstance(fragment, EnumFragment)
+            self.assertEqual(fragment.choices, ("barrier",))
+            # The in-band multi-rank transport is still NVIDIA-only.
+            self.assertFalse(spec.supports_config_key("cross_loop_inband_protocol"))
 
     def test_cross_loop_pipeline_is_not_supported_on_xpu(self) -> None:
         with patch("helion._compat.is_hip", return_value=False):
@@ -2247,6 +2912,73 @@ class TestConfigSpecNormalizedCopy(TestCase):
         self.assertEqual(len(requested_nested), 2)
         self.assertIs(normalized_nested[0], opaque)
         self.assertIs(normalized_nested[1], tensor)
+
+
+class _Scale(int):
+    pass
+
+
+class _Index:
+    """An index that is no number: equal only to itself."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __index__(self) -> int:
+        return self.value
+
+
+_OPAQUE_CHOICES = (1, "wide", _Scale(2))
+
+
+def _scaled_by_choice(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    scale = hl.register_tunable("scale", EnumFragment(choices=_OPAQUE_CHOICES))
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * scale
+    return out
+
+
+class TestConfigValueEdgeCases(TestCase):
+    def test_loop_order_with_an_entry_that_is_no_index_is_invalid(self) -> None:
+        """An entry that is not hashable raised a TypeError from the set the
+        check builds, which the callers that ask about one config of a batch
+        (``BoundKernel.has_compiled_config``) do not catch."""
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.loop_orders.append(LoopOrderSpec([0, 1]))
+        for value in ([0, []], [{}, 1], [1.0, 0.0], [0, 0], [0, 2]):
+            with self.subTest(value=value), self.assertRaises(exc.InvalidConfig):
+                spec.normalize(helion.Config(loop_orders=[value]))
+        # A tuple of ints normalizes, and bools and numpy integers, which
+        # index as ints, stay accepted: a config built in code may hold them.
+        # They are stored as the ints they index as.
+        for value in (
+            (1, 0),
+            [True, False],
+            [np.int64(1), np.int64(0)],
+            [_Index(1), _Index(0)],
+        ):
+            config = helion.Config(loop_orders=[value])
+            spec.normalize(config)
+            self.assertEqual(config.loop_orders, [[1, 0]])
+            self.assertEqual([type(i) for i in config.loop_orders[0]], [int, int])
+
+    @skipIfRefEager("ref eager mode generates no code")
+    def test_tunable_choice_that_is_no_scalar_is_an_invalid_config(self) -> None:
+        """``hl.register_tunable`` checks the type of the fragment's default
+        only; a config that selects a choice of another type failed an
+        assert in code generation."""
+        bound = cpu_bind(helion.kernel(_scaled_by_choice), (torch.empty(64),))
+        self.assertIn("scale = 1", bound.to_code(helion.Config(block_sizes=[16])))
+        with self.assertRaisesRegex(
+            exc.InvalidConfig, "tunable 'scale' must be an int, a float or a bool"
+        ):
+            bound.to_code(helion.Config(block_sizes=[16], scale="wide"))
+        # A value of a subclass of int compiles as it did.
+        self.assertIn(
+            "scale = 2",
+            bound.to_code(helion.Config(block_sizes=[16], scale=_Scale(2))),
+        )
 
 
 class TestCuteTcgen05ConfigSpecSplit(TestCase):
@@ -3536,10 +4268,10 @@ class TestCuteTcgen05ConfigSpecSplit(TestCase):
             patch("helion._compat._supports_tensor_descriptor", return_value=True),
             # Patch the helion seam: torch.cuda.get_device_capability is
             # memoized behind _target_device_capability (is_hip / _is_hip
-            # pattern), so config_spec's get_target_device_capability() must
+            # pattern), so the CuTe search surface's capability must
             # be patched at the wrapper, not the cached torch query.
             patch(
-                "helion._compiler.cute.autotune.search_surface.get_target_device_capability",
+                "helion._compat.target_device_capability",
                 return_value=(9, 0),
             ),
         ):

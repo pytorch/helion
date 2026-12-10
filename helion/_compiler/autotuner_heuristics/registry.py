@@ -61,6 +61,16 @@ class AutotunerHeuristic:
     ] = frozenset()
 
     @classmethod
+    def seed_specialization_facts(
+        cls, env: CompileEnvironment
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The runtime facts this binding's emitted seeds depend on, which the
+        bound-kernel cache adds once the heuristic fires:
+        ``CACHE_SPECIALIZATION_FACTS``, unless the heuristic knows the
+        binding's seeds read fewer (``register_facts`` ran first)."""
+        return cls.CACHE_SPECIALIZATION_FACTS
+
+    @classmethod
     def register_facts(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:

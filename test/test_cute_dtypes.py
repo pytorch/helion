@@ -31,6 +31,13 @@ def test_register_names_agree_with_the_backend_dtype_str() -> None:
         assert backend.dtype_str(dtype) == name, dtype
 
 
+def test_the_dtypes_spelled_as_another_type_are_read_from_the_table() -> None:
+    # uint64 is the signed integer of its width in generated code and the
+    # packed float4 dtype its raw byte; every other dtype keeps its sign,
+    # its width and its kind.
+    assert {torch.uint64, torch.float4_e2m1fn_x2} == dtypes.CUTLASS_RESPELLED_DTYPES
+
+
 def test_standalone_launcher_carries_the_pointer_table() -> None:
     """The Helion-free standalone launcher's frozen copy equals the table
     (read as source: the exporter splices the module text; importing it

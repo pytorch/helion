@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -22,6 +23,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_sibling_roots import two_transposed_gemm_roots
 import helion.language as hl
 from helion.language import _tracing_ops
 
@@ -403,6 +405,34 @@ def test_local_allocation_reachability_includes_while_else() -> None:
         GraphInfo(graph_id, torch.fx.Graph()) for graph_id in (1, 2, 3)
     ]
     assert {info.graph_id for info in _reachable_graphs(graphs)} == {0, 1, 2, 3}
+
+
+# The second root's 8 x 2 universal tile runs in the launch block of the
+# first root's larger tile: 4 threads in y (8 x 4), and also 16 in x (16 x 4).
+@pytest.mark.parametrize("block_sizes", [[8, 4, 16, 8, 2, 32], [16, 4, 16, 8, 2, 16]])
+@skipIfNotCUDA()
+@skipIfRefEager("checks the universal MMA lowering")
+def test_universal_root_runs_in_a_wider_sibling_launch(block_sizes: list[int]) -> None:
+    kernel = helion.kernel(
+        two_transposed_gemm_roots,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    x = torch.randn(64, 64, device=DEVICE, dtype=torch.bfloat16)
+    w0 = torch.randn(32, 64, device=DEVICE, dtype=torch.bfloat16)
+    w1 = torch.randn(16, 64, device=DEVICE, dtype=torch.bfloat16)
+    bound = kernel.bind((x, w0, w1))
+    config = helion.Config(block_sizes=block_sizes)
+    source = bound.to_code(config)
+    assert "MmaUniversalOp" in source
+    (launch,) = re.findall(r"block=\((\d+), (\d+), (\d+)\)", source)
+    block_x, block_y, _ = map(int, launch)
+    assert block_x >= block_sizes[0] and block_y >= block_sizes[1]
+    assert (block_x, block_y) != (8, 2)
+    y0, y1 = bound.compile_config(config)(x, w0, w1)
+    for actual, w in ((y0, w0), (y1, w1)):
+        torch.testing.assert_close(actual, (w.float() @ x.float().T).to(x.dtype))
 
 
 @pytest.mark.parametrize("compute", ["warp", "tcgen05"])

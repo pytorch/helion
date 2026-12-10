@@ -159,7 +159,8 @@ def test_full_source_inverse_and_unchanged_wrapper(m: int, n: int, k: int) -> No
     assert counts == {
         "metadata": 1,
         "flag": 1,
-        "init": 2,
+        # The template copy, its small allocation class and the fence.
+        "init": 3,
         "changed": 1,
         "copy": 1,
         "dense": 1,
@@ -443,6 +444,45 @@ def test_actual_dense_producer_covers_tiles_once_and_preserves_terminal(
                 assert packet[8] == 0
                 tiles.append((packet[0], packet[1]))
         assert sorted(tiles) == list(itertools.product(range(rows), range(columns)))
+
+
+def test_omitted_consumer_registers_are_judged_as_codegen_compiles_them() -> None:
+    """A grouped config that omits the consumer registers compiles with the
+    grouped default (240). The BK64/AB2 pipeline is the regs-240 profile, so
+    its sparse config is the named one; the BK128/AB4 pipeline needs 256
+    registers, and its sparse config is refused by normalization, where
+    codegen refused it. The binds name 32-bit row indices, the type of the
+    offsets: the schedule is none of a layout narrower than its row indices,
+    so the named config's text is a bind's of this test and not the module's
+    ``sources``, which are rendered under the environment's index type. The
+    two configs render on two fresh binds, one on each: on this kernel the
+    sizes that one ``to_code`` call specializes stay for the configs
+    generated after it on the same bind (KNOWN_GAPS.md,
+    to-code-specializes-sizes-for-later-configs)."""
+    with _target():
+        bound, named_bound = (
+            helion.kernel(
+                grouped_gemm_jagged.fn,
+                backend="cute",
+                static_shapes=False,
+                autotune_effort="none",
+                cute_segmented_matmul_tiling=True,
+                index_dtype=torch.int32,
+            )._bind_isolated(_inputs())
+            for _ in range(2)
+        )
+        spec = bound.config_spec
+        sparse = _config()
+        assert sparse.config.pop("tcgen05_consumer_regs") == 240
+        assert spec.normalized_config(sparse)[KEY] == "fixed_tma_dense"
+        assert bound.to_code(sparse) == named_bound.to_code(_config())
+        wide = _config()
+        wide.config.update(block_sizes=[256, 128, 128], tcgen05_ab_stages=4)
+        wide.config["tcgen05_consumer_regs"] = 256
+        assert spec.normalized_config(wide)[KEY] == "fixed_tma_dense"
+        wide.config.pop("tcgen05_consumer_regs")
+        with pytest.raises(InvalidConfig, match=KEY):
+            spec.normalized_config(wide)
 
 
 @pytest.mark.parametrize("mode", ["fixed_tma_dense", "fixed_tma_dense_local"])

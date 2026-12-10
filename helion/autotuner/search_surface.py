@@ -3,9 +3,11 @@
 A backend contributes config keys, flat fields, normalization phases and
 compiler seeds to the backend-neutral ``ConfigSpec`` through one stateless
 object returned by ``Backend.config_spec_extension()``.  Every method of
-:class:`BackendSearchSurface` is the no-op default (Triton, Pallas and Metal
-add nothing beyond their ``tunable_fragments``); the CuTe implementation lives
-in ``helion/_compiler/cute/autotune/search_surface.py``.
+:class:`BackendSearchSurface` is the no-op default (Triton and Pallas add
+nothing beyond their ``tunable_fragments``); the CuTe implementation lives in
+``helion/_compiler/cute/autotune/search_surface.py``, and Metal's, whose
+keys and fields apply to some kernels only, in
+``helion/_compiler/metal/search_surface.py``.
 
 The surface also hands every ``ConfigGeneration`` one
 :class:`ConfigGenerationExtension` (``config_generation_extension``, stored
@@ -44,6 +46,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
+
+    import torch
 
     from ..runtime.config import Config
     from .block_id_sequence import BlockIdSequence
@@ -93,6 +97,12 @@ class BackendSearchSurface:
         """The capability a spec built without one validates against."""
         return None
 
+    def default_target_device_capability_for(
+        self, device: torch.device
+    ) -> tuple[int, int] | None:
+        """Resolve an explicit device, preserving existing no-argument hooks."""
+        return self.default_target_device_capability()
+
     def fields(
         self, config_spec: ConfigSpec, *, flash_pipeline_family: str | None = None
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment] | None:
@@ -130,6 +140,20 @@ class BackendSearchSurface:
         """The chunk a too-large rolled reduction loop is capped to."""
         return min(max_chunk, block_threshold)
 
+    def keeps_wide_persistent_reduction(
+        self, config_spec: ConfigSpec, config: Mapping[str, object], block_id: int
+    ) -> bool:
+        """Whether ``config`` keeps the reduction over ``block_id`` persistent
+        although its extent passes the backend's reduction thread cap: its
+        threads hold several of its elements each.  Normalization then leaves
+        a persistent ``reduction_loops`` entry unrolled and the strategy
+        dispatch does not force a loop (``TileStrategyDispatch``), except
+        where it normalizes with ``_wide_persistent_rows`` False, as
+        ``BoundKernel.render_rolled_fallback`` does for a config whose
+        persistent form the backend refuses: that rolls the reduction as
+        without this hook.  The default rolls every such reduction."""
+        return False
+
     def normalize_reduction_threads(
         self,
         config_spec: ConfigSpec,
@@ -137,7 +161,15 @@ class BackendSearchSurface:
         *,
         fix_invalid: bool,
         register_tiles: bool,
+        override_persistence: bool,
+        wide_persistent_rows: bool,
     ) -> None:
+        """Fit the reductions of ``config`` to the backend's thread budget;
+        ``override_persistence`` keeps the None of one the override marks
+        persistent (``ReductionLoopSpec.override_persistent``), and
+        ``wide_persistent_rows`` that of one the backend holds in registers
+        on fewer threads than its elements
+        (``keeps_wide_persistent_reduction``)."""
         return
 
     def normalize_after_defaults(
@@ -174,6 +206,32 @@ class BackendSearchSurface:
         """The ordered compiler seeds of the spec's enabled families."""
         return []
 
+    def repair_search_proposal(
+        self,
+        config_spec: ConfigSpec,
+        config: dict[str, object],
+        overrides: Mapping[str, object],
+    ) -> tuple[str, ...]:
+        """Hold ``config``, the options of a proposal that reaches a search
+        from outside its flat search space, to what a search of this kernel
+        under ``overrides`` proposes on its own
+        (``ConfigSpec.search_proposal``).
+
+        A backend that keeps an option out of its searches while it still
+        validates the option in a config returns it here, in place, to the
+        value every candidate of the search has, and names the options it
+        changed. ``overrides`` say which search that is; applying them is
+        not the hook's part, since the search layers them over the proposal
+        afterwards (``ConfigGeneration.layer_overrides``). The default
+        changes nothing: whatever normalization accepts may be proposed."""
+        return ()
+
+    def extra_fields(self, config_spec: ConfigSpec) -> dict[str, ConfigSpecFragment]:
+        """Flat fields appended to the generic table (when ``fields`` returns
+        None), before the user's tunables: the backend's knobs that apply to
+        this kernel (``ConfigSpec.backend_facts``).  Default: none."""
+        return {}
+
     def prepare_config_generation_overrides(
         self, config_spec: ConfigSpec, overrides: Mapping[str, object] | None
     ) -> tuple[dict[str, object] | None, str | None]:
@@ -193,6 +251,86 @@ class BackendSearchSurface:
         overrides: Mapping[str, object],
     ) -> None:
         return
+
+    def overrides_without_search(
+        self,
+        config_spec: ConfigSpec,
+        config: Mapping[str, object],
+        overrides: Mapping[str, object],
+    ) -> dict[str, object] | None:
+        """The options to compile in place of ``config``, which no search
+        under ``overrides`` produced, or ``None`` to compile it as it is.
+
+        ``autotune_config_overrides`` act on a search: every candidate is
+        built with them. A config the kernel selects without one (an
+        autotune cache hit, AOT tuning data, the default of a kernel that
+        does not autotune) is compiled as it is, whatever the overrides
+        name; the default keeps that. A backend returns a changed copy for
+        the entries that must hold for such a config too, and leaves
+        ``config`` itself alone: caches share the configs they return.
+
+        The contract (``ConfigSpec.unsearched_config`` asks):
+
+        * ``config_spec`` is the spec of the binding that compiles the
+          config, and the answer may depend on it. The AOT standalone
+          export of a kernel without static shapes and without a
+          structural policy cannot follow that: its file holds the code of
+          one binding for every call, and a call whose binding gets
+          another answer than the binding the file holds is rejected
+          (``AOTAutotuneCache._check_ordinary_dynamic_answer``). Under a
+          structural policy such a kernel's calls share a variant by
+          group, and a call whose answer generates other code than its
+          group's is rejected as a binding collision
+          (``AOTAutotuneCache._compile_policy_dynamic``). The export of a
+          kernel with static shapes holds a variant per call and follows
+          the answer. Without a structural policy, the file of a kernel
+          that holds overrides keys every call by the tensor-descriptor
+          predicates too, whichever calls the answer leaves with
+          descriptor indexing (``AOTAutotuneCache._maybe_run_compile``).
+        * The hook returns ``None`` for its own result and for a config a
+          search under ``overrides`` produced. A config may come by more
+          than once before it is compiled, and what a kernel compiles must
+          not depend on how often the hook was asked. Options equal to
+          ``config``'s are read as ``None``.
+        * It reads ``overrides`` through ``overrides_held_without_search``
+          alone, and is not asked where that holds nothing.
+
+        A backend that replaces ``Backend.autotune`` and holds an override
+        passes what it selects through ``BoundKernel._unsearched_config``
+        itself. One exception, which ``Backend.autotune`` makes as well: for
+        the carrier of ``Kernel.autotune_multi``
+        (``_MultiShapeAutotuneArgs``) it returns its selection as made,
+        since that call asks the hook for each of its bindings, the anchor
+        among them."""
+        return None
+
+    def overrides_held_without_search(
+        self, overrides: Mapping[str, object]
+    ) -> dict[str, object]:
+        """What ``overrides_without_search`` reads of ``overrides``: nothing
+        by default.
+
+        What a kernel generates from a config no search produced depends on
+        its overrides through this alone, so it belongs to the identity of
+        such an artifact: an AOT standalone export keeps what it generated
+        under one answer apart from what it generates under another
+        (``ConfigSpec.unsearched_overrides_identity``). A backend
+        returns the entries the hook may apply, and may name entries that
+        act alike once: two override sets with equal answers must generate
+        the same code from every config. The answer is an identity, so the
+        hook is given the overrides themselves; an empty answer is the one
+        case the caller enforces, by not asking the hook
+        (``ConfigSpec.unsearched_config``).
+
+        An export holds a variant for every shape the kernel was called
+        with, so the answer is read off the overrides alone, without the
+        spec of one binding: an entry that can apply to some binding is
+        named for all of them, the bindings it cannot apply to included. An
+        answer that changed with the bound shape would set the shapes of
+        one kernel apart: each would replace the file of the others, or
+        under a structural policy be refused it.
+        """
+        return {}
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
         """Drop the optional coordinates the public default config leaves implicit."""
@@ -295,8 +433,10 @@ class ConfigGenerationExtension:
     (defaults, random draws, mutations, ``flatten``),
     ``conditional_neighbor_updates`` when constructing search neighbors,
     ``shrink_for_threads`` when ``shrink_config`` bounds a random or mutated
-    config without ``num_warps``, and ``initial_population_flats`` first
-    thing in ``random_population_flat``.
+    config without ``num_warps``, ``initial_population_flats`` first
+    thing in ``random_population_flat`` and ``admits_random_initial_flat``
+    on each random draw that pads the generic population of an iterative
+    search.
     The structural-coverage hooks size and seed the population-based searches
     (``PatternSearch``, ``PopulationBasedSearch``); the defaults describe a
     surface without a structural design.  The CuTe implementation (SIMT
@@ -345,6 +485,22 @@ class ConfigGenerationExtension:
         """A structurally designed initial population of ``n`` flat configs,
         or ``None`` for the generic seeds-then-random population."""
         return None
+
+    def admits_random_initial_flat(self, flat_config: FlatConfig) -> bool:
+        """Whether a random draw belongs in the generic initial population
+        (``ConfigGeneration.random_population_flat``); the default admits
+        every draw. A backend declines the draws of a surface on which they
+        cannot compete with its seeds, and the population is then smaller
+        than requested rather than padded with them. Seeds stand in for
+        draws only where they start the search: a backend that decides by
+        its seeds admits every draw of a search whose user filters its
+        candidates (``ConfigGeneration.search_filters_configs``, set under
+        ``autotune_config_filter``), where the filter says which seeds
+        start it only when they are benchmarked. Asked for the starting
+        points of an iterative search only: the candidates of a
+        ``RandomSearch`` (``ConfigGeneration.random_population``) are its
+        whole search and keep every draw."""
+        return True
 
     def population_floor(self, n: int) -> int:
         """The smallest population that measures every structural leaf."""

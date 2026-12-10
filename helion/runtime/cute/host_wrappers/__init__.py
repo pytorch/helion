@@ -16,10 +16,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from . import bf16_kv_attention_sm120
 from . import block_scaled
+from . import block_scaled_sm120
 from . import flash
 from . import gathered
 from . import mma_dag
+from . import nvfp4_attention_sm120
 from . import recurrences
 from . import tcgen05
 from .context import HostWrapperContext as HostWrapperContext
@@ -29,7 +32,17 @@ if TYPE_CHECKING:
     from .context import HostWrapperEmitter as HostWrapperEmitter
 
 HOST_WRAPPER_EMITTERS: dict[str, HostWrapperEmitter] = {}
-for _module in (block_scaled, flash, gathered, mma_dag, recurrences, tcgen05):
+for _module in (
+    block_scaled,
+    block_scaled_sm120,
+    nvfp4_attention_sm120,
+    bf16_kv_attention_sm120,
+    flash,
+    gathered,
+    mma_dag,
+    recurrences,
+    tcgen05,
+):
     for _emitter in _module.EMITTERS:
         assert _emitter.kind not in HOST_WRAPPER_EMITTERS, _emitter.kind
         HOST_WRAPPER_EMITTERS[_emitter.kind] = _emitter

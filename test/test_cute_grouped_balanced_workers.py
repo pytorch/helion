@@ -4,6 +4,7 @@ import ast
 from copy import deepcopy
 from itertools import count
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,17 +12,19 @@ import torch
 from test._cute_grouped_gemm_split_sizes import _device_offsets_kernel
 from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
 from test.cute_population_contracts import _target
-from test.test_cute_grouped_ab_k import _unsupported_k_loop
-from test.test_cute_grouped_d_shift import _args
-from test.test_cute_grouped_d_shift import _config as _d_shift_config
 from test.test_cute_grouped_d_shift import _plans
 from test.test_cute_grouped_d_shift import _unsafe_output
 
 from helion._compiler.cute.grouped_balanced_workers import GroupedBalancedWorkersPlan
 from helion._compiler.cute.grouped_balanced_workers import balanced_workers_index_domain
+from helion._compiler.cute.tcgen05_config import repair
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import with_index_type
+from helion._testing.cute_grouped_gemm import _unsupported_k_loop
+from helion._testing.cute_grouped_gemm import grouped_d_shift_args as _args
+from helion._testing.cute_grouped_gemm import grouped_d_shift_config as _d_shift_config
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
@@ -365,6 +368,41 @@ def test_unsupported_profiles_and_config_values_fail_closed(updates) -> None:
         config.config.update(updates)
         with pytest.raises(InvalidConfig):
             bound.config_spec.normalized_config(config)
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        (True, "balanced workers require a pure fresh-output signed device M,N"),
+        ("retire_idle", "grouped worker retirement needs .* a guarded destination"),
+    ],
+)
+def test_planner_refusal_states_the_requirements_of_the_requested_balance(
+    value, text
+) -> None:
+    """The planner repeats the config check on its own plan. An N,M worklist
+    into its own output is neither profile: ``True`` needs the M,N schedule,
+    ``retire_idle`` a caller's output behind the launch guard."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(
+            with_index_type(_device_offsets_kernel), _args("offsets", torch.int32)
+        )
+        config = _d_shift_config("nm")
+        for key in (
+            "tcgen05_grouped_full_allocation_a",
+            "tcgen05_grouped_d_shift",
+            "tcgen05_grouped_worklist_mma_n",
+        ):
+            config.config.pop(key)
+        config.config[KEY] = value
+        # Normalization refuses both configs before the planner sees them.
+        with pytest.raises(InvalidConfig):
+            bound.config_spec.normalized_config(config)
+        with (
+            patch.object(repair, "_normalize_grouped_balanced_workers"),
+            pytest.raises(BackendUnsupported, match=text),
+        ):
+            bound.to_code(config)
 
 
 @pytest.mark.parametrize("variant", range(4))

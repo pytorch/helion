@@ -13,7 +13,9 @@ from . import target_facts
 from .materialized_fission_codegen import _region_graph_ids
 from .pipeline_smem import Tcgen05PipelineSmemFacts
 from .state import cute_env_state
+from .tcgen05_config import smem
 from .tcgen05_config import surface
+from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -41,6 +43,21 @@ def _mma_operand_cone(node: torch.fx.Node) -> frozenset[torch.fx.Node]:
     return frozenset(cone)
 
 
+def _rank1_broadcast_view(node: torch.fx.Node) -> bool:
+    """Whether ``node`` makes a rank-1 vector a column or a row of the tile
+    (``b[tile_n][:, None]``, ``b[tile_n].unsqueeze(-1)``, ``b[tile_m][None,
+    :]``): a pure view, which the epilogue chain reads as its broadcast leaf
+    (the swap-AB linear's bias column, ``cute_epilogue``'s colvec form)."""
+    from .cute_epilogue import _mask_base_from_broadcast
+
+    for axis in (0, 1):
+        base = _mask_base_from_broadcast(node, data_axis=axis)
+        if base is not None:
+            value = base.meta.get("val")
+            return isinstance(value, torch.Tensor) and value.ndim == 1
+    return False
+
+
 def _plain_gemm_region_loops(
     graphs: Sequence[GraphInfo],
     node: torch.fx.Node,
@@ -52,8 +69,9 @@ def _plain_gemm_region_loops(
 
     Admits the matmul ``node``, the stores in ``stores`` (its proved epilogue
     chains), the ``admitted`` nodes (the matmul's operand cone, whose layout
-    ops the candidate analysis proved), tile and loop plumbing, loads and
-    pure pointwise math; any other op -- a store the matmul does not reach,
+    ops the candidate analysis proved), tile and loop plumbing, loads, pure
+    pointwise math and rank-1 broadcast views (``_rank1_broadcast_view``);
+    any other op -- a store the matmul does not reach,
     an atomic, a reduction, a collective, an unknown lowering -- returns
     ``None``.  The tcgen05 region codegen runs only the matmul's fused
     epilogue per element, so anything else in the region would fail there
@@ -102,7 +120,7 @@ def _plain_gemm_region_loops(
                     return None
             elif other.target in scalar_ops:
                 loops += other.target is _tracing_ops._for_loop
-            elif other in admitted:
+            elif other in admitted or _rank1_broadcast_view(other):
                 continue
             elif not (
                 isinstance(other.target, torch._ops.OpOverload)
@@ -170,18 +188,73 @@ def _paired_region_smem_facts(
     )
 
 
+def _region_output_tma_legal(
+    env: CompileEnvironment,
+    node: torch.fx.Node,
+    graphs: Sequence[GraphInfo],
+    *,
+    output_column_major: bool = False,
+) -> bool:
+    """Whether every store of the launch's accumulator may take the TMA store:
+    a TensorMap over each destination matching the launch's output major
+    (``cute_mma._tcgen05_tma_destination_is_legal``, which the launch's
+    render checks again). A root 91 elements wide into ``torch.empty``
+    (182-byte rows) has none."""
+    from .cute_mma import _tcgen05_tma_destination_is_legal
+    from .cute_mma import _trace_mma_to_stores
+
+    stores = _trace_mma_to_stores(node, list(graphs))
+    return stores is not None and all(
+        _tcgen05_tma_destination_is_legal(
+            env, store, output_column_major=output_column_major
+        )
+        for store in stores
+    )
+
+
+def _region_row_operands(
+    node: torch.fx.Node, graphs: Sequence[GraphInfo]
+) -> tuple[tuple[torch.dtype, int | None], ...]:
+    """The dtype and extent of each N-broadcast row the launch's store chains
+    load, in chain order, boolean masks (which never stage) left out.
+    The extent is the one the store lowering reads (the host row's length):
+    the partial-output body stages a row in shared memory only where it is
+    whole 128-bit copies (``cute_epilogue.rowvec_aux_stage_copy_elems``)."""
+    from .aux_tensor import _step_host_tensor
+    from .aux_tensor import analyze_tcgen05_matmul_store_chains
+
+    rows: list[tuple[torch.dtype, int | None]] = []
+    chains = analyze_tcgen05_matmul_store_chains(graphs, node, adopt_aux_only=False)
+    for _store, chain in chains or ():
+        for leaf in chain.auxiliary_tensor_loads:
+            host = _step_host_tensor(leaf)[1]
+            if leaf.broadcast_axis != 1 or host.dtype == torch.bool:
+                continue
+            extent = host.shape[0]
+            rows.append((host.dtype, extent if isinstance(extent, int) else None))
+    return tuple(rows)
+
+
 def _place_region_candidates(
     env: CompileEnvironment,
     device_ir: DeviceIR,
     regions: Sequence[frozenset[int]],
     candidates: Sequence[tuple[_CuteMmaNode, torch.Tensor, CuteTcgen05SearchPlan]],
+    *,
+    allow_batched: bool = False,
 ) -> tuple[_Placed, set[int]] | None:
     """Assign each proved candidate to the one separately launched root it lives in.
 
-    Every admitted contraction is a plain, static, 2-D fp16/bf16 GEMM whose
-    output tile is exactly its root's grid and whose three axes are its own;
-    two candidates in one root, a shared axis, or a small-N / batched operand
-    declines the whole surface.
+    Every admitted contraction is a plain, static fp16/bf16 GEMM whose output
+    tile is exactly its root's grid and whose three axes are its own; two
+    candidates in one root, a shared axis, or a small-N operand declines the
+    whole surface, as does a batched operand unless ``allow_batched`` (an
+    ordered chain's launches: one batch per tile on the leading axis).  A
+    matrix GEMM's operand tiles are rank 2; a batched GEMM's A tile is rank 2
+    where a scalar index takes the batch (``x[tile_b.begin, tile_m, tile_k]``)
+    and rank 3 in helion.inductor's form (``x[tile_b, tile_m, tile_k]`` under
+    ``torch.baddbmm``), the batch tile leading, against a B tile of the same
+    form or a matrix every batch entry shares.
     """
     graph_ids = {id(info.graph): info.graph_id for info in device_ir.graphs}
     placed: _Placed = {}
@@ -191,11 +264,21 @@ def _place_region_candidates(
         axes = (operands.m_block_id, operands.n_block_id, operands.k_block_id)
         graph_id = graph_ids.get(id(candidate.lhs.graph))
         owners = [i for i, region in enumerate(regions) if graph_id in region]
+        # A batched GEMM's leading batch axis (one batch per tile, its block
+        # pinned to 1) is the third axis of its launch's scheduler.
+        batch = (
+            operands.leading_passthrough_block_id
+            if operands.has_leading_passthrough
+            else None
+        )
         if (
             len(owners) != 1
             or owners[0] in placed
-            or operands.has_leading_passthrough
-            or lhs.ndim != 2
+            or lhs.ndim not in ((2, 3) if batch is not None else (2,))
+            or (
+                operands.has_leading_passthrough
+                and (batch is None or not allow_batched)
+            )
             or operands.lhs.source_fake.dtype not in (torch.float16, torch.bfloat16)
             or operands.rhs.source_fake.dtype != operands.lhs.source_fake.dtype
             or tuple(device_ir.grid_block_ids[owners[0]]) != operands.output_block_ids
@@ -209,7 +292,52 @@ def _place_region_candidates(
             return None
         placed[owners[0]] = (candidate, plan)
         occupied.update(axes)
+        if batch is not None and batch in env.config_spec.block_sizes.valid_block_ids():
+            occupied.add(batch)
     return placed, occupied
+
+
+def _register_region_dense_facts(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    regions: Sequence[frozenset[int]],
+    placed: _Placed,
+) -> None:
+    """Each independent root's dense-GEMM facts, as its own launch would
+    prove them (``analyze_region_native_gemm``): the aligned-N family of
+    that root in their merged launch (``_dense_aligned_n_plan``'s
+    ``region``)."""
+    from .dense_gemm import prove_dense_gemm_facts
+    from .tcgen05_schedule_facts import analyze_region_native_gemm
+
+    state = env.config_spec._cute_tcgen05_config
+    state.materialized_dense_gemm_facts = tuple(
+        prove_dense_gemm_facts(
+            analyze_region_native_gemm(
+                env,
+                device_ir,
+                [info for info in device_ir.graphs if info.graph_id in regions[index]],
+                shape,
+                (
+                    placed[index][0].operands.m_block_id,
+                    placed[index][0].operands.n_block_id,
+                    placed[index][0].operands.k_block_id,
+                ),
+            )
+        )
+        for index, shape in zip(
+            sorted(placed), state.materialized_matmul_shapes, strict=True
+        )
+    )
+
+
+def _static_batch(env: CompileEnvironment, candidate: _CuteMmaNode) -> int:
+    """The batch of a GEMM launch: 1 for a matrix, 0 when it is not static."""
+    block_id = candidate.operands.leading_passthrough_block_id
+    if block_id is None:
+        return 1
+    size = env.block_sizes[block_id].size
+    return size if isinstance(size, int) and not isinstance(size, bool) else 0
 
 
 def _register_region_mma_search(
@@ -225,9 +353,10 @@ def _register_region_mma_search(
 ) -> None:
     """Publish one tile triple, shape and pipeline budget per GEMM launch.
 
-    ``region_pid_types`` marks an ordered barrier chain: its launches are
-    flat, and ``tcgen05_region_pid_types`` may run the GEMM launches as the
-    static persistent two-CTA pipeline (``CuteTcgen05Config``).
+    ``region_pid_types`` marks an ordered chain (barrier phases, or
+    independent GEMM roots launched once per root): its launches are flat,
+    and ``tcgen05_region_pid_types`` may run the GEMM launches as static
+    persistent pipelines, two-CTA or one-CTA (``CuteTcgen05Config``).
     """
     from .pipeline_smem import analyze_pipeline_smem_facts
     from .tcgen05.search_plan import _cuda_num_sms_or_zero
@@ -247,10 +376,22 @@ def _register_region_mma_search(
         )
         for _candidate, plan in (placed[index] for index in indices)
     )
+    # The batch of a batched launch (its leading axis, one batch per tile),
+    # 1 for a matrix, 0 when the batch is not static.
+    state.materialized_matmul_batches = tuple(
+        _static_batch(env, candidate)
+        for candidate, _plan in (placed[i] for i in indices)
+    )
+    state.materialized_matmul_has_leading_passthrough = tuple(
+        candidate.operands.leading_passthrough_block_id is not None
+        for candidate, _plan in (placed[i] for i in indices)
+    )
     # Preserve ordinary single-output facts; complete shared-fanout validation
     # later accounts for its second ring from the typed paired-store proof.
     facts = []
     pair_budget_facts = []
+    output_tma_legal = []
+    row_operands = []
     for index in indices:
         candidate, _plan = placed[index]
         capacity = target_facts.per_cta_smem_capacity_bytes(
@@ -259,8 +400,22 @@ def _register_region_mma_search(
         region_graphs = [
             info for info in device_ir.graphs if info.graph_id in regions[index]
         ]
+        sixteen_bit_chain = region_pid_types and (
+            candidate.operands.lhs.source_fake.dtype in (torch.float16, torch.bfloat16)
+        )
         fact = analyze_pipeline_smem_facts(
-            candidate, mma_nodes[id(candidate)], region_graphs, capacity_bytes=capacity
+            candidate,
+            mma_nodes[id(candidate)],
+            region_graphs,
+            capacity_bytes=capacity,
+            allow_leading_passthrough=region_pid_types,
+            # 16-bit bias rows of an ordered chain's launches: the region's
+            # stage limit prices their ``pre_acc_wait`` row stage
+            # (``_materialized_paired_stage_limits``) ...
+            allow_broadcasts=sixteen_bit_chain,
+            # ... and bias columns, read in place (``b[tile_n][:, None]``,
+            # the swap-AB linear's)
+            allow_columns=sixteen_bit_chain,
         )
         facts.append(fact)
         pair_budget_facts.append(
@@ -271,8 +426,22 @@ def _register_region_mma_search(
                 capacity_bytes=capacity,
             )
         )
+        output_tma_legal.append(
+            _region_output_tma_legal(
+                env,
+                mma_nodes[id(candidate)],
+                region_graphs,
+                output_column_major=candidate.output_column_major,
+            )
+        )
+        row_operands.append(
+            _region_row_operands(mma_nodes[id(candidate)], region_graphs)
+        )
     state.materialized_pipeline_facts = tuple(facts)
     state.materialized_pair_budget_facts = tuple(pair_budget_facts)
+    state.materialized_output_tma_legal = tuple(output_tma_legal)
+    state.materialized_row_operands = tuple(row_operands)
+
     spec.tcgen05.search_enabled = True
     state.materialized_matmul_block_ids = tuple(
         (
@@ -366,7 +535,8 @@ def enable_phase_mma_search(
     *,
     mma_nodes: dict[int, torch.fx.Node],
 ) -> bool:
-    """Admit one native contraction per ``hl.barrier()`` phase launched in order.
+    """Admit one native contraction per ``hl.barrier()`` phase launched in
+    order, or per root of a kernel whose roots are independent GEMMs.
 
     Explicit barrier phases lower to ordered per-phase launches under
     ``pid_type="flat"`` (``generate_ordered_phases``): the same separate
@@ -377,18 +547,25 @@ def enable_phase_mma_search(
     cannot host the tcgen05 pipeline; enabling this surface makes the
     multi-root planning veto the persistent pid types, leaving the ordered
     launches.  Within the flat chain, ``tcgen05_region_pid_types`` may run
-    individual GEMM launches as the static persistent two-CTA pipeline of
-    the standalone single-GEMM surface (``CuteTcgen05Config``), each with
+    individual GEMM launches as a static persistent pipeline of the
+    standalone single-GEMM surface, two-CTA or, on the narrow tiles no CTA
+    pair runs, one-CTA (``CuteTcgen05Config``), each with
     its own complete allocation proof and ring depth, and the flat launches
     keep the one-CTA pipeline at the depth their tile fits.  One GEMM phase
     beside plain phases is a chain of this kind as well: planned per phase
     it gets the per-launch pid types and the plain phases their layout
     knobs, which the standalone single-GEMM surface (a flat-only, cluster-
-    less launch of a multi-root kernel) cannot offer.  Anything unproven
-    declines (the caller falls back to that standalone surface) and the SIMT
-    lowering stays.
+    less launch of a multi-root kernel) cannot offer.  Independent roots
+    (``ordered_phases.independent_roots``: no barrier, no root touching the
+    storage another root writes) lower the same way, one launch per root,
+    when every root is a GEMM; beside a matmul-free root they keep the one
+    shared launch of the root dispatch.  Anything unproven declines (the
+    caller falls back to that standalone surface) and the SIMT lowering
+    stays.
     """
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
+    from .ordered_phases import independent_roots
+    from .ordered_phases import independent_roots_supported
     from .ordered_phases import ordered_phases_supported
 
     host = device_ir.host_function
@@ -396,23 +573,37 @@ def enable_phase_mma_search(
     if (
         cute_env_state(env).fission_plan is not None
         or host is None
-        or not env.has_barrier
         or len(device_ir.root_ids) < 2
-        or len(device_ir.phases) != len(device_ir.root_ids)
         or "flat" not in spec.allowed_pid_types
         or not candidates
         or not all(result.guards_complete for result in planning_results)
+    ):
+        return False
+    independent = independent_roots(device_ir)
+    if independent:
+        if not independent_roots_supported(host, device_ir):
+            return False
+    elif (
+        not env.has_barrier
+        or len(device_ir.phases) != len(device_ir.root_ids)
         or not ordered_phases_supported(host, device_ir)
     ):
         return False
     regions = [
         _region_graph_ids(device_ir.graphs, root_id) for root_id in device_ir.root_ids
     ]
-    placement = _place_region_candidates(env, device_ir, regions, candidates)
+    placement = _place_region_candidates(
+        env, device_ir, regions, candidates, allow_batched=True
+    )
     if placement is None:
         return False
     placed, occupied = placement
     if not placed:
+        return False
+    if independent and len(placed) != len(regions):
+        # Independent roots beside a matmul-free root keep their one shared
+        # launch (the root dispatch): planned per root they would take a
+        # launch each, and only GEMM launches merge back into one.
         return False
     # A GEMM phase holds exactly its admitted matmul and its three axes, every
     # store its result reaches is a chain the tcgen05 epilogue splices, and
@@ -433,11 +624,13 @@ def enable_phase_mma_search(
             candidate, _plan = placed[index]
             operands = candidate.operands
             mma_node = mma_nodes[id(candidate)]
-            if matmuls != [mma_node] or active != {
-                operands.m_block_id,
-                operands.n_block_id,
-                operands.k_block_id,
-            }:
+            axes = {operands.m_block_id, operands.n_block_id, operands.k_block_id}
+            if operands.leading_passthrough_block_id is not None:
+                axes.add(operands.leading_passthrough_block_id)
+            if matmuls != [mma_node] or active not in (
+                axes,
+                axes - {operands.leading_passthrough_block_id},
+            ):
                 return False
             chains = analyze_tcgen05_matmul_store_chains(
                 region_graphs, mma_node, adopt_aux_only=False
@@ -474,6 +667,43 @@ def enable_phase_mma_search(
         reason="independent CuTe MMA barrier phases",
         region_pid_types=True,
     )
+    state = spec._cute_tcgen05_config
+    state.region_merge_search_enabled = independent
+    if independent:
+        _register_region_dense_facts(env, device_ir, regions, placed)
+    if independent and surface.region_pid_type_choices(state) is not None:
+        # A merged launch runs every root on one tile, so a root narrower or
+        # shorter than that tile computes padding on the persistent region
+        # pipeline: its loads zero-fill and its last tile's stores clip, on
+        # the TMA store or predicated copies
+        # (``smem._materialized_paired_stage_limits``).  For M, a plain 16-bit
+        # unbatched root over whole 512-row M tiles (``plan.max_search_m ==
+        # 512``, ``smem.region_m_pair_root_eligible``) may also reach the
+        # 512-row M-paired tile.  A block size the user bounded keeps its
+        # range, and ``region_overshoot_ceilings`` records the pre-raise
+        # ceiling (at most 256) so flat launches stay capped
+        # (``repair._clamp_flat_region_overshoot``).
+        for region, index in enumerate(state.materialized_matmul_region_indices):
+            candidate, plan = placed[index]
+            m_ceiling = (
+                2 * TCGEN05_TWO_CTA_BLOCK_M
+                if (
+                    plan.max_search_m == 2 * TCGEN05_TWO_CTA_BLOCK_M
+                    and smem.region_m_pair_root_eligible(state, region)
+                )
+                else TCGEN05_TWO_CTA_BLOCK_M
+            )
+            for block_id, ceiling in (
+                (candidate.operands.m_block_id, m_ceiling),
+                (candidate.operands.n_block_id, TCGEN05_TWO_CTA_BLOCK_M),
+            ):
+                block = spec.block_sizes.block_id_lookup(block_id)
+                if block.registered_bounds is not None or (
+                    block.structural_pin is not None
+                ):
+                    continue
+                state.region_overshoot_ceilings[block_id] = block.max_size
+                block.allow_overshoot(ceiling)
     _publish_plain_phases(env, device_ir, plain_block_ids, plain_grids)
     return True
 

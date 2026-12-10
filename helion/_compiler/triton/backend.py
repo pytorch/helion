@@ -3,13 +3,18 @@ helion/_compiler/backend.py."""
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
+import dis
 import functools
+import inspect
+import itertools
 import math
 import os
 import sys
 import tempfile
+from types import CodeType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Sequence
@@ -19,11 +24,14 @@ import torch
 from ... import _compat
 from ... import exc
 from ..ast_extension import expr_from_string
+from ..ast_extension import statement_from_string
 from ..backend import Backend
 from ..backend import BackendState
 from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
 from ..backend import log
+from ..output_code_utils import private_module_statements
+from .spin_loops import pin_spin_loops_of
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -31,13 +39,19 @@ if TYPE_CHECKING:
     from torch._inductor.ops_handler import OpsHandler
 
     from ...autotuner.config_fragment import ConfigSpecFragment
+    from ...autotuner.config_spec import ConfigSpec
     from ...autotuner.llm.profile import LlmPromptProfile
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..compile_environment import CompileEnvironment
     from ..device_function import Argument
+    from ..device_function import DeviceBodyContext
+    from ..device_function import DeviceFunction
+    from ..device_ir import DeviceIR
+    from ..emitter_protocols import RetryPolicy
     from ..inductor_lowering import GenerateASTFromInductor
+    from ..inductor_lowering import GraphInterpreter
 
     InductorOpOverrides = OpsHandler[Any]
 
@@ -57,6 +71,23 @@ def _triton_jit_supports_do_not_specialize() -> bool:
 
 # Triton options a config asked for that this build lacks, warned once each.
 _warned_unavailable_options: set[str] = set()
+
+
+def _global_module_attrs(source: str, module_name: str) -> set[str]:
+    """Find direct module accesses, excluding parameters, locals and closures."""
+    scopes = [compile(source, "<standalone>", "exec", dont_inherit=True)]
+    attrs: set[str] = set()
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(k for k in scope.co_consts if isinstance(k, CodeType))
+        for name, attr in itertools.pairwise(dis.get_instructions(scope)):
+            if (
+                name.opname in ("LOAD_GLOBAL", "LOAD_NAME")
+                and name.argval == module_name
+                and attr.opname in ("LOAD_ATTR", "LOAD_METHOD")
+            ):
+                attrs.add(attr.argval)
+    return attrs
 
 
 # Under fast_math Triton also lowers torch.sigmoid with libdevice's fast exp
@@ -91,9 +122,38 @@ class TritonBackend(Backend):
         # Triton >= 3.9 removed block pointers (triton-lang/triton#10833).
         return supports_block_ptr()
 
+    def prefetch_box_possible(
+        self, tensor: torch.Tensor, index: Sequence[object], has_extra_mask: bool
+    ) -> bool:
+        from .memory_ops import tensor_prefetch_possible
+
+        return tensor_prefetch_possible(tensor, index, has_extra_mask)
+
     @property
     def name(self) -> str:
         return "triton"
+
+    @property
+    def uses_triton_compiler(self) -> bool:
+        return True
+
+    @property
+    def native_nested_tile_bounds(self) -> bool:
+        # All three front ends use the same native nested range induction.
+        return True
+
+    @property
+    def compiler_pipelines_ranges(self) -> bool:
+        return True
+
+    def pipeline_loops(
+        self, body: list[ast.stmt], device_function: DeviceFunction
+    ) -> list[ast.stmt]:
+        # Keep Triton's pipeliner off loops holding a wait it would move
+        # loads across.
+        if not self.compiler_pipelines_ranges:
+            return body
+        return pin_spin_loops_of(body, device_function)
 
     def handler_op_overrides(self) -> HandlerOpOverrides:
         return TritonHandlerOpOverrides()
@@ -109,6 +169,19 @@ class TritonBackend(Backend):
 
     @property
     def supports_inter_loop_barriers(self) -> bool:
+        return True
+
+    @property
+    def orders_overlapping_inputs(self) -> bool:
+        return True
+
+    @property
+    def intra_loop_barriers_order_reads(self) -> bool:
+        return True
+
+    @property
+    def intra_loop_barriers_order_flat_loads(self) -> bool:
+        # The packed-load codegen places the barrier (``quantized_ops.py``).
         return True
 
     def supports_intra_loop_barriers(self, *, in_divergent_control_flow: bool) -> bool:
@@ -158,8 +231,38 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def controls_fp_contraction(self) -> bool:
+        # Triton's ``enable_fp_fusion`` compile option (launcher_keyword_args());
+        # TileIR's front end feeds another compiler, which does not read it.
+        return self.uses_triton_compiler
+
+    @property
     def supports_eager_prepared_call(self) -> bool:
         return True
+
+    def range_warp_specializes(self, config: Config) -> list[bool | None]:
+        specialized = config.range_warp_specializes
+        if any(specialized):
+            from .packed_mxfp8 import render_drops_whole_dot
+
+            # An Inductor render under which the packed MXFP8 dot keeps the
+            # generic loads the binding's own launches replace cannot
+            # warp-specialize their loops.
+            if render_drops_whole_dot(config):
+                return [False if enabled else enabled for enabled in specialized]
+        return specialized
+
+    def reads_inductor_call_facts(
+        self, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> bool:
+        # The native packed MXFP8 lowering's descriptor and pointer forms read
+        # the traced layouts of its operands and scale words, and the
+        # dispatch guards that key them (``triton/packed_mxfp8.py``).
+        from ..mxfp8 import native_packed_mxfp8_kernel
+
+        return super().reads_inductor_call_facts(
+            env, device_ir
+        ) or native_packed_mxfp8_kernel(env, device_ir.graphs)
 
     @property
     def supports_inductor_fusion(self) -> bool:
@@ -200,9 +303,21 @@ class TritonBackend(Backend):
         if key == "host_tensor_descriptors":
             return self.name == "triton" and _compat.supports_host_tensor_descriptor()
         if key == "cross_loop_pipeline":
-            return self.name == "triton" and not _compat.is_hip()
+            # Barrier mode is portable Triton (inductor x_grid_barrier plus a
+            # cooperative launch, which ROCm exposes via
+            # hipDeviceAttributeCooperativeLaunch); the static/dynamic
+            # pipelines emit PTX waits and stay NVIDIA-only, see
+            # cross_loop_pipelines().
+            return self.uses_triton_compiler
+        if key == "cross_loop_inband_protocol":
+            # distributed_ops lowers the in-band transport.
+            return self.uses_triton_compiler and not _compat.is_hip()
         if key in ("load_cache_modifiers", "store_cache_modifiers"):
             return True
+        if key == "prefetch_indexing":
+            # Its prefetches are PTX; HIP drops them (ConfigSpec also needs a
+            # CUDA target: CompileEnvironment.ptx_capability).
+            return self.uses_triton_compiler and not _compat.is_hip()
         if key == "waves_per_eu":
             return _compat.is_hip()
         if key == "matrix_instr_nonkdim":
@@ -221,6 +336,16 @@ class TritonBackend(Backend):
         from ..autotuner_heuristics.triton import TRITON_HEURISTICS
 
         return TRITON_HEURISTICS
+
+    def cross_loop_pipelines(self) -> tuple[str, ...]:
+        if _compat.is_hip():
+            # static/dynamic arrival-counter waits lower to PTX spins
+            # (ld.acquire.gpu.global, bar.warp.sync, redux.sync.min); only the
+            # barrier lowering is target-portable today.  Inherited by Gluon
+            # and TileIR, which do not run on HIP today; the narrowing is
+            # correct for them too when they do.
+            return ("barrier",)
+        return super().cross_loop_pipelines()
 
     def tunable_fragments(self) -> dict[str, ConfigSpecFragment]:
         from ..._compat import get_mtia_tunable_fragments
@@ -242,6 +367,9 @@ class TritonBackend(Backend):
             fragments.update(get_mtia_tunable_fragments())
 
         return fragments
+
+    def probe_long_autotune_kernels(self, config_spec: ConfigSpec) -> bool:
+        return True
 
     def setup_compile_cache_dir(self, device_index: int) -> None:
         if "TRITON_CACHE_DIR" not in os.environ:
@@ -338,6 +466,42 @@ class TritonBackend(Backend):
         from torch._inductor.codegen.triton import triton_acc_type
 
         return triton_acc_type(dtype)
+
+    def bounded_uint64_grid_expr(self, value: str) -> str:
+        # A loaded UInt64 origin otherwise makes a provably small index unsigned.
+        return self.cast_expr(value, self.dtype_str(torch.int64))
+
+    def unbounded_uint64_grid_expr(self, name: str, value: str) -> str:
+        if self.name != "triton":
+            return super().unbounded_uint64_grid_expr(name, value)
+        from ..device_function import DeviceFunction
+
+        DeviceFunction.current().triton_unbounded_uint64_axes.add(name)
+        return self.uint64_expr(value)
+
+    def finalize_kernel_def(
+        self,
+        fn_def: ast.FunctionDef,
+        prefix: list[ast.stmt],
+        ctx: DeviceBodyContext,
+    ) -> list[ast.stmt]:
+        if axes := ctx.device_function.triton_unbounded_uint64_axes:
+            from ..uint64_grid import narrow_uint64_grid_uses
+
+            narrow_uint64_grid_uses(
+                fn_def,
+                axes,
+                lambda v: expr_from_string("tl.cast({v}, tl.int64)", v=v),
+                {
+                    "triton_helpers.div_floor_integer": 2,
+                    "triton_helpers.remainder_integer": 1,
+                },
+                self.name,
+            )
+        return super().finalize_kernel_def(fn_def, prefix, ctx)
+
+    def device_error_stmt(self, message: str) -> str:
+        return f"helion_triton_helpers.device_error({message!r})"
 
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
         return f"tl.cast({expr_str}, {dtype_str})"
@@ -463,7 +627,7 @@ class TritonBackend(Backend):
         if not do_not_specialize or not _triton_jit_supports_do_not_specialize():
             return self.function_decorator
         return (
-            "triton.jit("
+            f"{self.function_decorator}("
             f"do_not_specialize={do_not_specialize!r}, "
             f"do_not_specialize_on_alignment={do_not_specialize!r})"
         )
@@ -475,6 +639,41 @@ class TritonBackend(Backend):
     @property
     def default_launcher_name(self) -> str:
         return "_default_launcher"
+
+    def embedded_helper_source(self, body: str) -> str:
+        """Inline the Helion device helpers referenced by generated Triton."""
+        statements: list[ast.stmt] = []
+        if "helion_tensor_maps." in body:
+            from ...runtime.triton import tensor_maps
+
+            statements += private_module_statements(
+                inspect.getsource(tensor_maps),
+                "_make_helion_tensor_maps",
+                ["prefetch_map"],
+            )
+            statements += ast.parse(
+                "helion_tensor_maps = _make_helion_tensor_maps()"
+            ).body
+        if "helion_triton_helpers" in body:
+            names = _global_module_attrs(body, "helion_triton_helpers")
+            if unsupported := names - {"device_error"}:
+                raise ValueError(
+                    f"unsupported standalone Triton helpers: {sorted(unsupported)}"
+                )
+            if names:
+                from ...runtime.triton import helpers
+
+                statements += private_module_statements(
+                    "import triton.language as tl\nfrom triton.language.semantic import TritonSemantic\n"
+                    + inspect.getsource(inspect.unwrap(helpers.device_error)),
+                    "_make_helion_triton_helpers",
+                    ["device_error"],
+                )
+                statements += ast.parse(
+                    'helion_triton_helpers = types.ModuleType("helion_triton_helpers")\n'
+                    "helion_triton_helpers.device_error = _make_helion_triton_helpers().device_error"
+                ).body
+        return ast.unparse(ast.Module(body=statements, type_ignores=[]))
 
     @property
     def dependency_free_launcher_info(self) -> LauncherInfo:
@@ -504,6 +703,8 @@ class TritonBackend(Backend):
             "libdevice": "from torch._inductor.runtime.triton_compat import libdevice",
             "_helion_tensor_descriptor": "from triton.tools.tensor_descriptor import TensorDescriptor as _helion_tensor_descriptor",
             "helion_dist_utils": "from helion.runtime.triton import dist_utils as helion_dist_utils",
+            "helion_prefetch_code": "from helion.runtime.triton import prefetch_code as helion_prefetch_code",
+            "helion_tensor_maps": "from helion.runtime.triton import tensor_maps as helion_tensor_maps",
             "helion_triton_helpers": "from helion.runtime.triton import helpers as helion_triton_helpers",
             "nvshmem": "import torch.distributed._symmetric_memory._nvshmem_triton as nvshmem",
             "requires_nvshmem": "from torch.distributed._symmetric_memory._nvshmem_triton import requires_nvshmem",
@@ -637,7 +838,7 @@ class TritonBackend(Backend):
         # Workaround for triton bug: warp_specialize requires at least 4 warps
         # See: https://github.com/triton-lang/triton/issues/7354
         num_warps = config.num_warps
-        if any(config.range_warp_specializes):
+        if any(self.range_warp_specializes(config)):
             num_warps = max(4, num_warps)
         return num_warps
 
@@ -693,6 +894,26 @@ class TritonBackend(Backend):
             ptx_option = f"--apply-controls {advanced_controls_file}"
             args.append(f"ptx_options={ptx_option!r}")
 
+        # Settings.fp_contraction=False: Triton compiles the kernel without
+        # contracting a multiply and an add into an FMA (no LLVM contract
+        # flags, ptxas --fmad=false), so for out = x * y + z the PTX keeps
+        #     mul.rn.f32  %r15, %r1, %r3;
+        #     add.rn.f32  %r7, %r15, %r5;
+        # where by default it has fma.rn.f32 %r7, %r1, %r3, %r5. tl.fma stays
+        # an FMA. The launch passes it to triton.compile with num_warps.
+        if not CompileEnvironment.current().settings.fp_contraction:
+            if supported is not None and "enable_fp_fusion" not in supported:
+                raise exc.BackendUnsupported(
+                    self.name,
+                    "fp_contraction=False: this Triton build has no "
+                    "enable_fp_fusion compile option",
+                )
+            # The setting's, over a config's own _triton_config_enable_fp_fusion
+            # (passed on above): the launch takes the keyword once, where a
+            # second would fail it with "keyword argument repeated".
+            args = [arg for arg in args if not arg.startswith("enable_fp_fusion=")]
+            args.append("enable_fp_fusion=False")
+
         return args
 
     def grid_barrier_stmt(self, sem_arg: str) -> str:
@@ -712,8 +933,11 @@ class TritonBackend(Backend):
         if has_rng_ops:
             out.append("_rng_seed_buffer")
         from ..compile_environment import CompileEnvironment
+        from ..cross_loop_codegen import tagged_codegen_graph
+        from ..cross_loop_dsmem import cluster_size
+        from ..cross_loop_dsmem import dsmem_transports
         from ..device_function import DeviceFunction
-        from ..host_function import HostFunction
+        from ..matmul_utils import kernel_holds_tensor_memory
 
         device_fn = DeviceFunction.current()
         if device_fn.triton_remote_copy_signal_slots:
@@ -757,6 +981,9 @@ class TritonBackend(Backend):
                 )
             )
             out.append(f"_persistent_state_specs=({specs},)")
+            if device_fn.timeline is not None:
+                timeline = (device_fn.timeline.slot, device_fn.timeline.meta)
+                out.append(f"_timeline={timeline!r}")
             if any(spec[3] for spec in device_fn.triton_persistent_state_specs):
                 process_group_name = CompileEnvironment.current().process_group_name
                 if process_group_name is None:
@@ -766,10 +993,25 @@ class TritonBackend(Backend):
                 out.append(
                     f"_persistent_state_process_group_name={process_group_name!r}"
                 )
-                # Ranks compare the digest when they first allocate the state.
-                graph = HostFunction.current().device_ir.tile_dependency_graph
+                # Ranks compare the digest when they first allocate the state;
+                # it covers the transports this config picked (tagged or Lamport).
+                graph = tagged_codegen_graph(device_fn)
                 assert graph is not None
-                out.append(f"_persistent_state_rank_digest={graph.rank_digest()!r}")
+                peer = device_fn.peer_state
+                lamport = tuple(
+                    (allocation_id, box.lanes, box.lane_bits)
+                    for allocation_id, box in sorted(
+                        peer.mailboxes.items() if peer is not None else ()
+                    )
+                    if box.lane_bits is not None
+                )
+                out.append(
+                    f"_persistent_state_rank_digest={graph.rank_digest(lamport)!r}"
+                )
+                # And that their tagged pushes cover each tensor once (T7).
+                if peer is not None and peer.mirrors:
+                    shares = tuple(peer.mirrors[i].share for i in sorted(peer.mirrors))
+                    out.append(f"_persistent_state_rank_shares={shares!r}")
         env = CompileEnvironment.current()
         if env.pdl_entry or env.pdl_exit:
             out.append("launch_pdl=True")
@@ -778,6 +1020,12 @@ class TritonBackend(Backend):
                 "_minimum_resident_programs="
                 f"{device_fn.triton_minimum_resident_programs}"
             )
+        elif has_barrier and not kernel_holds_tensor_memory():
+            # A cooperative grid's launch patches only tensor memory; without
+            # any it skips the patched launch's compile lookup and lock.
+            out.append("_tensor_memory=False")
+        if transports := dsmem_transports(device_fn):
+            out.append(f"_cluster_size={cluster_size(transports)}")
         out.extend(self.launcher_keyword_args(config, has_barrier=has_barrier))
         return out
 
@@ -795,7 +1043,262 @@ class TritonBackend(Backend):
         return frozenset({"grid", "warmup", "num_warps", "num_stages"})
 
 
+class GluonBackend(TritonBackend):
+    """Triton's lowering, compiled as one native Gluon kernel: the body traces
+    with Gluon semantics (``gluon_ops.tl_namespace`` as ``tl``), layouts assigned by
+    ``gluon_layout`` as Triton's compiler would; a ring (``num_stages`` >= 2
+    on a persistent program per SM) adds producer and MMA partitions
+    (``gluon_ring``)."""
+
+    @property
+    def name(self) -> str:
+        return "gluon"
+
+    @property
+    def compiler_pipelines_ranges(self) -> bool:
+        # Gluon pipelines its loops in Helion (``pipeline_loops``).
+        return False
+
+    @property
+    def places_pdl_markers(self) -> bool:
+        # The ring slices the body into partitions, each keeping the grid wait
+        # where its statements need it (and the code prefetch in an idle one).
+        return True
+
+    # Keys no Gluon compile pass reads (no loop flatten or accumulator
+    # multi-buffering; the ring sets its .maxnreg): a config carrying one is
+    # rejected. (``host_tensor_descriptors`` is Triton's alone: Gluon's descriptors
+    # are always the host's.) Loop unroll happens as Gluon traces the loop
+    # (``gluon_layout._unrolled``), pipelining in ``gluon_ring``.
+    _IGNORED_KEYS = frozenset(["maxnreg", "range_flattens", "range_multi_buffers"])
+
+    def supports_config_key(self, key: str) -> bool:
+        # Keys only the Gluon backend implements: the ring lowering
+        # (``gluon_ring``), and dsmem with or without a ring.
+        if key in (
+            "cross_loop_tmem_prefetch",
+            "cross_loop_dsmem",
+            "worker_registers",
+            "cross_loop_claim_groups",
+        ):
+            return True
+        return key not in self._IGNORED_KEYS and super().supports_config_key(key)
+
+    def tmem_prefetch_candidates(self, device_ir: DeviceIR) -> list[list[int]]:
+        from .gluon_ring import tmem_prefetch_candidates
+
+        return tmem_prefetch_candidates(device_ir)
+
+    def supports_block_ptr_indexing(self) -> bool:
+        return False
+
+    @property
+    def tiles_exceed_extents(self) -> bool:
+        # The ring's MMAs and TMA boxes take hardware-sized tiles.
+        return True
+
+    def validate_environment(self) -> None:
+        if not _compat.supports_gluon():
+            raise exc.BackendUnsupported(
+                self.name,
+                f"this device or Triton: it needs {_compat.GLUON_REQUIREMENT}",
+            )
+
+    def descriptor_call(self, method: str, desc: str, args: str) -> str:
+        return f"tl.{method}_tensor_descriptor({desc}, {args})"
+
+    def host_tensor_descriptors(self, config: Config) -> bool:
+        # Gluon's descriptors carry a shared layout: always host ones.
+        return True
+
+    def range_warp_specializes(self, config: Config) -> list[bool | None]:
+        # The ring's own partitions take the requests (``gluon_ring``).
+        return []
+
+    def retry_policy(self) -> RetryPolicy:
+        from .gluon_ring import REGENERATION
+
+        return REGENERATION
+
+    def finalize_kernel_def(
+        self,
+        fn_def: ast.FunctionDef,
+        prefix: list[ast.stmt],
+        ctx: DeviceBodyContext,
+    ) -> list[ast.stmt]:
+        from ..cross_loop_dsmem import cluster_entry
+        from ..cross_loop_dsmem import cluster_exit
+        from ..cross_loop_dsmem import dsmem_transports
+        from .gluon_ring import finalize_ring
+
+        trailing = super().finalize_kernel_def(fn_def, prefix, ctx)
+        statements = finalize_ring(fn_def, ctx)
+        transports = dsmem_transports(ctx.device_function)
+        if transports and ctx.device_function.ring is None:
+            # The barrier orders thread 0's init before every thread's waits
+            # (a ring's ``warp_specialize`` start does).
+            fn_def.body[:0] = [
+                cluster_entry(transports),
+                statement_from_string("tl.debug_barrier()"),
+            ]
+            fn_def.body.append(cluster_exit(transports))
+        return [*statements, *trailing]
+
+    def pipeline_loops(
+        self, body: list[ast.stmt], device_function: DeviceFunction
+    ) -> list[ast.stmt]:
+        from .gluon_pipeline import software_pipeline
+
+        return software_pipeline(body, device_function)
+
+    def codegen_node(self, interp: GraphInterpreter, node: torch.fx.Node) -> object:
+        from .gluon_ops import codegen_node
+
+        return codegen_node(interp, node)
+
+    @property
+    def function_decorator(self) -> str:
+        return "_helion_gluon.native_kernel"
+
+    @property
+    def helper_decorator(self) -> str:
+        return "gluon.jit"
+
+    @property
+    def library_imports(self) -> dict[str, str]:
+        return {
+            **super().library_imports,
+            "tl": "from helion._compiler.triton.gluon_ops import tl_namespace as tl",
+            "gluon": "from triton.experimental import gluon",
+            "gl": "from triton.experimental.gluon import language as gl",
+            "_helion_gluon": "from helion._compiler.triton import gluon_ops as _helion_gluon",
+            "_helion_ring": "from helion._compiler.triton import gluon_ring as _helion_ring",
+            # Host descriptors carry Gluon's shared layout.
+            "_helion_tensor_descriptor": "from helion._compiler.triton.gluon_ring import ring_descriptor as _helion_tensor_descriptor",
+        }
+
+    @property
+    def state(self) -> BackendState:
+        return BackendState.EXPERIMENTAL
+
+    @property
+    def codegen_name(self) -> str:
+        return "triton"
+
+
 class TritonHandlerOpOverrides(HandlerOpOverrides):
+    @staticmethod
+    def _bf16_helper_extremum(
+        handler: GenerateASTFromInductor, a: object, b: object, *, maximum: bool
+    ) -> str | None:
+        from torch._inductor import config as inductor_config
+        from torch._inductor.virtualized import V
+
+        from ..compile_environment import CompileEnvironment
+        from ..helper_function import HelperCodegen
+        from .reduce_ops import EXTREMUM_IS_MAXIMUM
+        from .reduce_ops import interpreter_hasattr
+
+        node = V.current_node
+        if (
+            not isinstance(handler.cg, HelperCodegen)
+            or CompileEnvironment.current().backend_name != "triton"
+            or inductor_config.use_fast_math
+            or node is None
+            or EXTREMUM_IS_MAXIMUM.get(node.target) is not maximum
+            or len(node.args) != 2
+            or not all(
+                isinstance(arg, torch.fx.Node)
+                and isinstance(arg.meta.get("val"), torch.Tensor)
+                and arg.meta["val"].dtype is torch.bfloat16
+                for arg in node.args
+            )
+        ):
+            return None
+        operation = (
+            handler.parent_handler.maximum
+            if maximum
+            else handler.parent_handler.minimum
+        )
+        check = interpreter_hasattr(handler.cg.device_function)
+        fresh = handler.cg.device_function.new_var
+        left, right = fresh("left_fp32"), fresh("right_fp32")
+        left_word, right_word = fresh("left_word"), fresh("right_word")
+        winner, winner_word = fresh("winner_fp32"), fresh("winner_word")
+        left_magnitude, right_magnitude = (
+            fresh("left_magnitude"),
+            fresh("right_magnitude"),
+        )
+        pick = fresh("pick_left")
+        result = fresh("extremum")
+
+        # Triton 3.7 and 3.9 interpreter handles carry array data. Widen
+        # their bf16 words into the high 16 bits of fp32, including subnormals.
+        widen = (
+            "({value}.to(tl.uint16, bitcast=True).to(tl.uint32) << 16)"
+            ".to(tl.float32, bitcast=True) if {value}.dtype == tl.bfloat16 else {value}"
+        )
+        operands = [handler._to_ast(value) for value in (a, b)]
+        left_wide, right_wide = [
+            expr_from_string(widen, value=operand) for operand in operands
+        ]
+        # On a host flushing denormals, compare distinct subnormals/zeros by
+        # their IEEE order. Negative words reverse, positive words flip sign.
+
+        def ordered(word: str) -> str:
+            return f"tl.where(({word} >> 31) != 0, {word} ^ 0xffffffff, {word} ^ 0x80000000)"
+
+        op = ">" if maximum else "<"
+        handler.cg.add_statement(
+            statement_from_string(
+                "if tl.constexpr({check}({a}, 'handle') and {check}({b}, 'handle')"
+                " and {check}({a}.handle, 'data')"
+                " and ({a}.dtype == tl.bfloat16 or {a}.dtype == tl.float32)"
+                " and ({b}.dtype == tl.bfloat16 or {b}.dtype == tl.float32)"
+                " and ({a}.dtype == tl.bfloat16 or {b}.dtype == tl.bfloat16)):\n"
+                f"    {left} = {{left_wide}}\n"
+                f"    {right} = {{right_wide}}\n"
+                f"    {winner} = {{numeric}}\n"
+                f"    {left_word} = {left}.to(tl.uint32, bitcast=True)\n"
+                f"    {right_word} = {right}.to(tl.uint32, bitcast=True)\n"
+                f"    {winner_word} = {winner}.to(tl.uint32, bitcast=True)\n"
+                # Preserve the installed operation's tie and NaN choice. If
+                # it canonicalizes a NaN, select an original NaN operand.
+                f"    {pick} = ({winner_word} == {left_word}) | "
+                f"(({left} != {left}) & ({winner_word} != {right_word}))\n"
+                f"    {left_magnitude} = {left_word} & 0x7fffffff\n"
+                f"    {right_magnitude} = {right_word} & 0x7fffffff\n"
+                f"    {pick} = tl.where((({left_magnitude} | {right_magnitude}) != 0)"
+                f" & (({left_magnitude} < 0x00800000) | ({right_magnitude} < 0x00800000))"
+                f" & ({left_magnitude} <= 0x7f800000) & ({right_magnitude} <= 0x7f800000),"
+                f" {ordered(left_word)} {op} {ordered(right_word)}, {pick})\n"
+                "    if {a}.dtype == tl.bfloat16 and {b}.dtype == tl.bfloat16:\n"
+                f"        {result} = tl.where({pick}, {{a}}, {{b}})\n"
+                "    else:\n"
+                f"        {result} = tl.where({pick}, {left_word}, {right_word}).to(tl.float32, bitcast=True)\n"
+                "else:\n"
+                f"    {result} = {{native}}",
+                a=operands[0],
+                b=operands[1],
+                check=ast.Name(id=check, ctx=ast.Load()),
+                left_wide=left_wide,
+                right_wide=right_wide,
+                numeric=handler._parse_op(operation(left, right)),
+                native=handler._parse_op(operation(a, b)),
+            )
+        )
+        return result
+
+    def maximum(
+        self, handler: GenerateASTFromInductor, a: object, b: object
+    ) -> str | None:
+        return self._bf16_helper_extremum(handler, a, b, maximum=True)
+
+    def minimum(
+        self, handler: GenerateASTFromInductor, a: object, b: object
+    ) -> str | None:
+        return self._bf16_helper_extremum(handler, a, b, maximum=False)
+
     def div_rn(
         self, handler: GenerateASTFromInductor, a: object, b: object
     ) -> str | None:
@@ -827,6 +1330,15 @@ class TileIRBackend(TritonBackend):
     def name(self) -> str:
         return "tileir"
 
+    @property
+    def compiler_pipelines_ranges(self) -> bool:
+        # TileIR's Triton front end feeds another compiler.
+        return False
+
+    @property
+    def uses_triton_compiler(self) -> bool:
+        return False
+
     def handler_op_overrides(self) -> HandlerOpOverrides:
         return TileIRHandlerOpOverrides()
 
@@ -840,7 +1352,28 @@ class TileIRBackend(TritonBackend):
         # pass pipeline does not legalize.
         return False
 
+    @property
+    def orders_overlapping_inputs(self) -> bool:
+        # No barrier walk runs here.
+        return False
+
     def supports_intra_loop_barriers(self, *, in_divergent_control_flow: bool) -> bool:
+        return False
+
+    @property
+    def intra_loop_barriers_order_reads(self) -> bool:
+        # No barrier walk runs here: the write hazards would only pin loops
+        # out of ``range_warp_specialize``.
+        return False
+
+    @property
+    def intra_loop_barriers_carry_iterations(self) -> bool:
+        # Likewise for the hazards carried across iterations.
+        return False
+
+    @property
+    def intra_loop_barriers_order_flat_loads(self) -> bool:
+        # And for the packed quantized loads.
         return False
 
     @property

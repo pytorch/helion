@@ -11,8 +11,10 @@ own dependents (``cute_pdl_release``): right after the wait (``entry``, so
 the next kernel of a sequence launches early too) or after the body's last
 statement (``exit``); ``none`` leaves the implicit trigger at grid
 completion; ``last_wave`` guards the entry release to the CTAs of the
-launch's last wave (plain entry for a one-wave grid); ``auto`` (the default,
-and the only searched value) resolves at codegen to ``entry`` while the
+launch's last wave (plain entry for a one-wave grid); ``launch`` releases
+right ahead of the wait (searched only for a kernel timed in back-to-back
+cycles behind its predecessor); ``auto`` (the default,
+and the only value searched elsewhere) resolves at codegen to ``entry`` while the
 launch grid is known to fit in one wave of resident CTAs and to
 ``last_wave`` past it or when the host sizes the grid at runtime, counting
 the CTAs the launcher receives (every root of a multi-root kernel, the
@@ -36,13 +38,6 @@ import pytest
 import torch
 from torch._inductor.codecache import PyCodeCache
 
-from test._cute_vloop_sink_kernels import col_reduce_max_dynamic
-from test._cute_vloop_sink_kernels import col_reduce_sum_dynamic
-from test._cute_vloop_sink_kernels import col_reduce_sum_from8_static
-from test._cute_vloop_sink_kernels import col_reduce_sum_lower_triangle_static
-from test._cute_vloop_sink_kernels import col_reduce_sum_pair_dynamic
-from test._cute_vloop_sink_kernels import col_reduce_sum_static
-from test._cute_vloop_sink_kernels import col_weighted_mean_static
 from test.test_cute_dynamic_vector_reduction import _bind_rms_norm
 from test.test_cute_dynamic_vector_reduction import _dynamic_kernel
 from test.test_cute_dynamic_vector_reduction import _rms_norm_specialized_n
@@ -50,8 +45,10 @@ from test.test_cute_dynamic_vector_reduction import _rolled_config
 
 import helion
 from helion import exc
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.host_zero_fill_launches import MAX_FILL_NUMEL
 from helion._compiler.cute.pdl_release import ZERO_FILL_KERNEL_PREFIX
+from helion._compiler.cute.pdl_release import generic_release_rendered
 from helion._compiler.cute.pdl_release import resident_ctas_per_sm
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -62,6 +59,8 @@ from helion._testing import patch_target_facts
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_dense_tcgen05 import plain_mm_into as _plain_mm_into
+from helion._testing.cute_mma_dag import flat_bmm as _flat_bmm
 from helion._testing.cute_pdl import CONTROL_DELAY as _CONTROL_DELAY
 from helion._testing.cute_pdl import PRODUCER_BLOCK as _BLOCK
 from helion._testing.cute_pdl import PRODUCER_GRID as _PRODUCER_GRID
@@ -70,7 +69,22 @@ from helion._testing.cute_pdl import attribute_only_control as _attribute_only_c
 from helion._testing.cute_pdl import kernel_definition as _kernel_def
 from helion._testing.cute_pdl import produce as _produce
 from helion._testing.cute_pdl import triton_kernels as _tk
+from helion._testing.cute_vloop_sink_kernels import (
+    COLUMN_SUM_SINK_CONFIG as _COLUMN_SUM,
+)
+from helion._testing.cute_vloop_sink_kernels import col_reduce_max_dynamic
+from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_dynamic
+from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_from8_static
+from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_lower_triangle_static
+from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_pair_dynamic
+from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_static
+from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_static
+from helion._testing.cute_zero_fill import COLUMN_SUM_CONFIG as _ATOMIC_COLUMN_SUM
+from helion.autotuner.benchmark_prelude import BenchmarkPrelude
+from helion.autotuner.benchmark_prelude import PreludeStep
+from helion.autotuner.benchmark_prelude import timed_behind
 from helion.autotuner.benchmarking import _make_cudagraph_replay
+from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -111,15 +125,6 @@ def two_roots(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
         out_y[tile_m, tile_n] = y[tile_m, tile_n] + 1
     return out_x, out_y
 
-
-_COLUMN_SUM = {
-    "block_sizes": [1024, 16],
-    "num_threads": [128, 4],
-    "cute_vector_widths": [1, 4],
-    "cute_lane_layouts": ["strided", "blocked"],
-    "cute_vloop_sink": True,
-    "cute_lane_unroll": 8,
-}
 
 _RELEASE = "cute.arch.griddepcontrol_launch_dependents()"
 _ATTRIBUTE = "._helion_cute_use_pdl = True"
@@ -234,7 +239,8 @@ def _statements_ahead_of_the_wait(
     may wait late, below a memory-touching loop, right before the first
     touch of a filled tensor; its entry release then leads the body.  Such
     a kernel's statements ahead of the wait may touch memory but never a
-    filled tensor; the release block is left out of the returned list."""
+    filled tensor; the release block is left out of the returned list.  So
+    is the plain release right before the wait (``launch``)."""
     waits = [
         index
         for index, statement in enumerate(kernel.body)
@@ -242,7 +248,11 @@ def _statements_ahead_of_the_wait(
     ]
     assert len(waits) == 1, ast.unparse(kernel)[:600]
     ahead = kernel.body[: waits[0]]
-    if waits[0] > 0 and _release_block(kernel, 0):
+    if (
+        waits[0] > 0
+        and _release_block(kernel, 0)
+        and any(isinstance(statement, (ast.For, ast.While)) for statement in ahead)
+    ):
         # The late form: the entry release leads, a memory-touching loop
         # runs ahead of the wait and no statement ahead touches a filled
         # tensor.
@@ -252,8 +262,9 @@ def _statements_ahead_of_the_wait(
                 isinstance(node, ast.Name) and node.id in filled
                 for node in ast.walk(statement)
             ), ast.unparse(statement)
-        assert any(isinstance(statement, (ast.For, ast.While)) for statement in ahead)
         return [ast.unparse(statement) for statement in ahead]
+    if ahead and ast.unparse(ahead[-1]) == _RELEASE:
+        ahead = ahead[:-1]
     for statement in ahead:
         for node in ast.walk(statement):
             assert not isinstance(node, ast.Subscript), ast.unparse(statement)
@@ -343,7 +354,11 @@ def _without_dependent_launch(code: str) -> str:
     ]
     statements = [ast.unparse(s) for s in kernel.body]
     wait = statements.index(_WAIT)
-    if wait > 0 and _release_block(kernel, 0):
+    if wait > 0 and statements[wait - 1] == _RELEASE:
+        # The release right ahead of the wait (``launch``), below whatever
+        # the passes hoisted above both.
+        del kernel.body[wait - 1 : wait + 1]
+    elif wait > 0 and _release_block(kernel, 0):
         # The late wait: the release block leads the body, the wait follows
         # the loop ahead of the first touch of a filled tensor.
         del kernel.body[wait]
@@ -385,6 +400,102 @@ def test_the_column_sum_waits_before_its_first_global_access(cpu_only: None) -> 
     # The attribute is set on the kernel object the host code launches.
     kernel = _kernel_def(on)
     assert f"_launcher({kernel.name}," in on
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def zero_fill_demo(x: torch.Tensor) -> torch.Tensor:
+    """Column sums through atomics into a zero-filled accumulator (the fill
+    stays), under a name that begins like a fill kernel's."""
+    m, n = x.size()
+    out = torch.zeros([n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        hl.atomic_add(out, [tile_n], x[tile_m, tile_n].to(torch.float32).sum(0))
+    return out
+
+
+def test_a_kernel_named_like_a_fill_kernel_keeps_its_kernel_proper(
+    cpu_only: None,
+) -> None:
+    """The device kernel of a kernel ``zero_fill_demo`` begins with the fill
+    kernels' prefix. It is the kernel proper all the same, its fill kernel
+    is the one the generator's rule names for it, and the release check
+    reads the former and never the latter."""
+    bound = cpu_bind(zero_fill_demo, (torch.empty(1024, 1024, dtype=torch.bfloat16),))
+    on, _ = _on_and_off(bound, _ATOMIC_COLUMN_SUM)
+    fill = f"{ZERO_FILL_KERNEL_PREFIX}0_helion_zero_fill_demo"
+
+    def kernels(code: str) -> dict[str, ast.FunctionDef]:
+        return {
+            node.name: node
+            for node in ast.parse(code).body
+            if isinstance(node, ast.FunctionDef)
+            and any(ast.unparse(d) == "cute.kernel" for d in node.decorator_list)
+        }
+
+    assert set(kernels(on)) == {fill, "_helion_zero_fill_demo"}
+    assert _kernel_def(on).name == "_helion_zero_fill_demo"
+    assert f"_launcher({fill}, " in on
+    assert generic_release_rendered(on)
+    # With the kernel's own release off only the fill kernel releases at
+    # entry, which is no early release of the kernel.
+    late = bound.to_code(
+        bound.config_spec.normalized_config(
+            helion.Config.from_dict(
+                _ATOMIC_COLUMN_SUM | {"cute_pdl": True, "cute_pdl_release": "none"}
+            )
+        )
+    )
+    assert _kernel_def(late).name == "_helion_zero_fill_demo"
+    assert [ast.unparse(s) for s in kernels(late)[fill].body[:2]] == [
+        _WAIT,
+        _RELEASE,
+    ]
+    assert not generic_release_rendered(late)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def atomic_copy(x: torch.Tensor) -> torch.Tensor:
+    """Atomics into a zero-filled output from the kernel's only loop: the
+    fill stays, and nothing touches memory ahead of the first mention of the
+    filled tensor."""
+    out = torch.zeros(x.size(0), dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        hl.atomic_add(out, [tile], x[tile])
+    return out
+
+
+def test_the_launch_release_stays_ahead_of_the_wait_behind_a_fill_kernel(
+    cpu_only: None,
+) -> None:
+    # Behind its fill kernel the kernel's wait is held back
+    # (``passes.pdl.place_late_wait``).  With no memory-touching loop ahead
+    # of the first mention of the filled tensor it keeps its plain place,
+    # and ``launch`` keeps the release ahead of it; ``auto`` (``entry`` on
+    # this one-wave grid of 64 CTAs) keeps it after.  The fill kernel's own
+    # source waits before it releases.
+    bound = cpu_bind(atomic_copy, (torch.empty(1 << 14, dtype=torch.float32),))
+    fill = f"{ZERO_FILL_KERNEL_PREFIX}0_helion_atomic_copy"
+
+    def heads(**placement: object) -> dict[str, list[str]]:
+        config = helion.Config(
+            block_sizes=[256], num_threads=128, cute_pdl=True, **placement
+        )
+        code = bound.to_code(bound.config_spec.normalized_config(config))
+        return {
+            node.name: [ast.unparse(s) for s in node.body[:2]]
+            for node in ast.parse(code).body
+            if isinstance(node, ast.FunctionDef)
+            and any(ast.unparse(d) == "cute.kernel" for d in node.decorator_list)
+        }
+
+    assert heads(cute_pdl_release="launch") == {
+        "_helion_atomic_copy": [_RELEASE, _WAIT],
+        fill: [_WAIT, _RELEASE],
+    }
+    assert heads() == {
+        "_helion_atomic_copy": [_WAIT, _RELEASE],
+        fill: [_WAIT, _RELEASE],
+    }
 
 
 def test_dynamic_grids_and_pointwise_kernels_follow_the_grid_rule(
@@ -451,6 +562,14 @@ def test_hoisted_register_allocations_may_precede_the_wait(
     assert _assert_only_the_dependent_launch_differs(on, off) == [
         "_fuse_cache_0 = cute.make_rmem_tensor(64, cutlass.Uint16)"
     ]
+    # ``launch`` puts the release right ahead of the wait, below the hoisted
+    # allocation, which the final selection still reads as an early release.
+    ahead = _on_and_off(bound, dict(config.config) | {"cute_pdl_release": "launch"})[0]
+    assert _releases_ahead_of_the_wait(ahead)
+    assert _assert_only_the_dependent_launch_differs(ahead, off) == [
+        "_fuse_cache_0 = cute.make_rmem_tensor(64, cutlass.Uint16)"
+    ]
+    assert generic_release_rendered(ahead)
 
 
 def test_the_knob_is_a_searchable_boolean(cpu_only: None) -> None:
@@ -514,6 +633,18 @@ def _release_code(bound: Any, config: dict[str, object], placement: str) -> str:
     )
 
 
+def _releases_ahead_of_the_wait(code: str) -> bool:
+    """Whether the kernel's only release is the statement right before its
+    wait (``launch``)."""
+    statements = [ast.unparse(s) for s in _kernel_def(code).body]
+    wait = statements.index(_WAIT)
+    return (
+        wait > 0
+        and statements[wait - 1] == _RELEASE
+        and _RELEASE not in (statements[wait + 1 :])
+    )
+
+
 def test_the_release_placements_add_one_line_in_the_named_spot(
     cpu_only: None,
 ) -> None:
@@ -528,7 +659,7 @@ def test_the_release_placements_add_one_line_in_the_named_spot(
     assert none.splitlines() == [
         line for line in on.splitlines() if _RELEASE not in line
     ]
-    for placement in ("exit", "entry"):
+    for placement in ("exit", "entry", "launch"):
         code = _release_code(bound, _COLUMN_SUM, placement)
         assert code.count(_RELEASE) == 1, placement
         stripped = [line for line in code.splitlines() if _RELEASE not in line]
@@ -539,6 +670,16 @@ def test_the_release_placements_add_one_line_in_the_named_spot(
             # Right after the wait: the dependents may launch before this
             # kernel's first memory access, their own wait orders them.
             assert statements[wait + 1] == _RELEASE
+        elif placement == "launch":
+            # Right ahead of the wait: the dependents may launch before this
+            # kernel's own predecessor completes.  Among finalists a search
+            # cannot tell apart it ranks with the configs that release
+            # nothing early, behind ``entry``.
+            assert _releases_ahead_of_the_wait(code)
+            config = bound.config_spec.normalized_config(
+                helion.Config(**_COLUMN_SUM, cute_pdl=True, cute_pdl_release=placement)
+            )
+            assert CuteBackend.finalist_preference(config, lambda c=code: c) == 2
         else:
             # After the body's last statement, with the body between.
             assert statements[-1] == _RELEASE
@@ -593,6 +734,7 @@ def test_the_release_knob_rides_on_cute_pdl(cpu_only: None) -> None:
         "exit",
         "last_wave",
         "loader_tail",
+        "launch",
     )
     assert spec._flat_fields()["cute_pdl_release"].search_choices == ("auto",)
     # The nested-row seeds turn the knob on, leave the placement to its
@@ -605,6 +747,88 @@ def test_the_release_knob_rides_on_cute_pdl(cpu_only: None) -> None:
     with patch.object(below, "target_device_capability", (8, 0)):
         assert below._flat_fields()["cute_pdl_release"].search_choices == ("auto",)
         assert _dependent_launch(below) == {}
+
+
+def test_only_a_search_in_sequence_cycles_samples_the_launch_release(
+    cpu_only: None,
+) -> None:
+    # ``launch`` changes when the next kernel of a sequence launches, which
+    # only a search timed in back-to-back cycles behind a prelude reads: a
+    # kernel whose settings name that regime samples it
+    # (``search_surface.launch_release_observed``), read at bind.  The
+    # kernel binds outside the prelude block and searches inside it, as the
+    # gfb sequence search does, and its compiler coverage groups (two here)
+    # still hold the search space their registration recorded.
+    x = torch.empty(1024, 1024, dtype=torch.bfloat16)
+    prelude = BenchmarkPrelude((PreludeStep(fn=lambda: None, args=()),), (x,))
+
+    def bind(regime: str) -> Any:
+        kernel = helion.kernel(
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+            autotune_prelude_regime=regime,
+        )(col_reduce_sum_static.fn)
+        spec = cpu_bind(kernel, (x,)).config_spec
+        assert spec.compiler_coverage_groups
+        return spec
+
+    def search_choices(spec: Any) -> tuple[object, ...]:
+        with timed_behind(prelude):
+            spec.create_config_generation().initial_population_view()
+            field = spec._flat_fields()["cute_pdl_release"]
+        assert isinstance(field, EnumFragment)
+        assert field.search_choices is not None
+        return field.search_choices
+
+    cycle = bind("cycle")
+    assert search_choices(cycle) == ("auto", "launch")
+    assert search_choices(bind("flush")) == ("auto",)
+
+    # A candidate's ``launch`` stays only in such a search behind a prelude;
+    # the same kernel searched with none (its harness tuned it alone) reads
+    # it as ``auto``, which no isolated timing can tell apart from it.
+    def searched_release(behind: bool) -> object:
+        config = cycle.normalized_config(
+            helion.Config(**_COLUMN_SUM, cute_pdl=True, cute_pdl_release="launch")
+        )
+        with timed_behind(prelude if behind else None):
+            generation = cycle.create_config_generation()
+            _flat, searched = generation.canonicalize_flat(generation.flatten(config))
+        return searched.config["cute_pdl_release"]
+
+    assert searched_release(True) == "launch"
+    assert searched_release(False) == "auto"
+
+
+def test_a_proposed_launch_release_stays_only_where_the_search_ranks_it(
+    cpu_only: None,
+) -> None:
+    # A proposal (an LLM's reply) reaches the search from outside its flat
+    # fields (``ConfigSpec.search_proposal``): its ``launch`` reads as
+    # ``auto`` as a decoded candidate's does, unless the search times behind
+    # a prelude in cycles or an override of the release keeps it.
+    x = torch.empty(1024, 1024, dtype=torch.bfloat16)
+    prelude = BenchmarkPrelude((PreludeStep(fn=lambda: None, args=()),), (x,))
+    kernel = helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        autotune_prelude_regime="cycle",
+    )(col_reduce_sum_static.fn)
+    spec = cpu_bind(kernel, (x,)).config_spec
+    proposal = spec.normalized_config(
+        helion.Config(**_COLUMN_SUM, cute_pdl=True, cute_pdl_release="launch")
+    )
+
+    def admitted(behind: bool, overrides: dict[str, object] | None = None) -> object:
+        with timed_behind(prelude if behind else None):
+            config, _returned = spec.search_proposal(proposal, overrides)
+        return config.config["cute_pdl_release"]
+
+    assert admitted(True) == "launch"
+    assert admitted(False) == "auto"
+    assert admitted(False, {"cute_pdl_release": "launch"}) == "launch"
 
 
 def test_the_flat_round_trip_keeps_the_grid_rule(cpu_only: None) -> None:
@@ -791,10 +1015,13 @@ def _last_wave_guard(code: str) -> str | None:
     grid needs more than one wave (preceded by the CTA's dispatch-order
     index; the release is the guard's only statement, the else branch is
     empty); ``None`` when the kernel releases at plain entry (the release is
-    the statement right after the wait)."""
+    the statement right after the wait) or right ahead of the wait
+    (``launch``)."""
     kernel = _kernel_def(code)
     statements = [ast.unparse(s) for s in kernel.body]
     wait = statements.index(_WAIT)
+    if wait > 0 and statements[wait - 1] == _RELEASE:
+        return None
     # The release block follows the wait, or leads the body ahead of a late
     # wait (a kernel whose zero fills launch as fill kernels).
     start = 0 if wait > 0 and _release_block(kernel, 0) else wait + 1
@@ -1267,9 +1494,13 @@ def test_the_spread_knob_rides_on_cute_pdl(cpu_only: None) -> None:
 # the launch attribute becomes a programmatic edge.  A control that launches
 # the knob-on module without its wait has to read stale data: that proves the
 # producer really overlaps the launch and the wait is load-bearing.  The
-# pure-launch chain at the end shows why a kernel that releases its dependents
-# at entry has to stay an ordinary launch (the materialized-fission producer,
-# which ``_stage_config`` keeps away from the knob).  The release placements
+# controls run inside a CUDA graph (``_stale_graph_runs``), and so do the
+# zero-stale checks they back up, at the same producer delay: launched
+# eagerly, the host's launch latency can let the producer finish before the
+# dependent starts, and the race is then never lost.  The pure-launch chain at
+# the end shows why a kernel that releases its dependents at entry has to stay
+# an ordinary launch (the materialized-fission producer, which
+# ``_stage_config`` keeps away from the knob).  The release placements
 # (``cute_pdl_release``) are told apart by a dependent that does not wait: it
 # reaches the kernel's input while the kernel still reads it only when the
 # kernel released at entry.
@@ -1305,11 +1536,9 @@ def _stale_runs(
     """Runs producer -> ``fn`` back to back and counts runs whose output
     differs (bitwise) from the reference of the source just produced.
 
-    ``delay`` is the producer's spin count ahead of every store: the
-    zero-stale assertions hold at any delay, while the positive control (a
-    programmatic launch without the wait) needs a producer that outlives the
-    consumer's host launch latency, or the race it demonstrates may never
-    be lost."""
+    ``delay`` is the producer's spin count ahead of every store.  The
+    zero-stale assertions hold at any delay; a positive control (a
+    programmatic launch without the wait) uses ``_stale_graph_runs``."""
     stale = torch.zeros((), dtype=torch.int64, device=DEVICE)
     for i in range(iterations):
         j = i & 1
@@ -1319,11 +1548,43 @@ def _stale_runs(
     return int(stale)
 
 
+def _stale_graph_runs(
+    fn: Callable[..., torch.Tensor],
+    x: torch.Tensor,
+    sources: list[torch.Tensor],
+    references: list[torch.Tensor],
+    replays: int,
+    *,
+    delay: int = _CONTROL_DELAY,
+) -> int:
+    """``_stale_runs`` inside one CUDA graph: producer -> ``fn`` for each
+    source, captured once and replayed ``replays`` times; counts the outputs
+    that differ (bitwise) from their references.  The graph starts ``fn``
+    behind its producer with no host launch in between, so a programmatic
+    launch without its wait loses the race whatever the host's launch
+    latency is.  ``delay`` defaults to the controls' ``CONTROL_DELAY``."""
+
+    def chain() -> list[torch.Tensor]:
+        outputs = []
+        for source in sources:
+            _produce(source, x, delay=delay)
+            outputs.append(fn(x))
+        return outputs
+
+    replay = _make_cudagraph_replay(chain)
+    stale = torch.zeros((), dtype=torch.int64, device=DEVICE)
+    for _ in range(replays):
+        for out, reference in zip(replay(), references, strict=True):
+            stale += (out != reference).any()
+    torch.cuda.synchronize()
+    return int(stale)
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
+@skipIfCudaCapabilityLessThan((9, 0), reason="PDL needs sm90")
 class TestCutePdl(TestCase):
-    @skipIfCudaCapabilityLessThan((9, 0), reason="PDL needs sm90")
     def test_explicit_api_chain_eager_and_graph_replay(self) -> None:
         @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
         def entry_release(x: torch.Tensor) -> torch.Tensor:
@@ -1360,6 +1621,7 @@ class TestCutePdl(TestCase):
         self.assertEqual(
             _stale_runs(entry, x, sources, references, 8, delay=_CONTROL_DELAY), 0
         )
+        self.assertEqual(_stale_graph_runs(entry, x, sources, references, 4), 0)
         standalone_code = bound.to_code(
             helion.Config(block_sizes=[256], num_threads=128),
             options=helion.OutputCodeOptions(allow_helion_deps=False),
@@ -1370,12 +1632,11 @@ class TestCutePdl(TestCase):
             _stale_runs(standalone, x, sources, references, 8, delay=_CONTROL_DELAY),
             0,
         )
+        self.assertEqual(_stale_graph_runs(standalone, x, sources, references, 4), 0)
         # The same programmatic launch without its wait must see stale input:
         # this proves the delayed producer exercises the dependency edge.
         control = _attribute_only_control(bound, code)
-        self.assertGreater(
-            _stale_runs(control, x, sources, references, 8, delay=_CONTROL_DELAY), 0
-        )
+        self.assertGreater(_stale_graph_runs(control, x, sources, references, 4), 0)
         side = torch.cuda.Stream()
         with torch.cuda.stream(side):
             _produce(sources[0], x, delay=_CONTROL_DELAY)
@@ -1447,36 +1708,18 @@ class TestCutePdl(TestCase):
                     int(bool(release.get("cute_pdl_spread")) and not control),
                 )
                 self.assertEqual(_stale_runs(on, x, sources, references, iterations), 0)
-                # One graph holding producer -> kernel -> producer -> kernel:
-                # the launch attribute becomes a programmatic edge inside the
-                # graph.
-                side = torch.cuda.Stream()
-                with torch.cuda.stream(side):
-                    _produce(sources[0], x)
-                    on(x)
-                torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    _produce(sources[0], x)
-                    out0 = on(x)
-                    _produce(sources[1], x)
-                    out1 = on(x)
-                for _ in range(iterations // 4):
-                    graph.replay()
-                    torch.cuda.synchronize()
-                    self.assertTrue(torch.equal(out0, references[0]))
-                    self.assertTrue(torch.equal(out1, references[1]))
+                # Producer -> kernel -> producer -> kernel in one graph, where the
+                # launch attribute becomes a programmatic edge: the conditions of
+                # the control below.
+                self.assertEqual(
+                    _stale_graph_runs(on, x, sources, references, iterations // 4), 0
+                )
             _bound, on, on_code = _build(kernel, x, **_COLUMN, cute_pdl=True)
             if control:
                 attribute_only = _attribute_only_control(bound, on_code)
                 self.assertGreater(
-                    _stale_runs(
-                        attribute_only,
-                        x,
-                        sources,
-                        references,
-                        iterations,
-                        delay=_CONTROL_DELAY,
+                    _stale_graph_runs(
+                        attribute_only, x, sources, references, iterations // 2
                     ),
                     0,
                 )
@@ -1553,7 +1796,6 @@ class TestCutePdl(TestCase):
         # its wait.
         n = 512 * 1024
         x = torch.empty(n, dtype=torch.bfloat16, device=DEVICE)
-        out = torch.empty_like(x)
         flag = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         sources = [
             torch.randn(n, dtype=torch.bfloat16, device=DEVICE),
@@ -1562,19 +1804,20 @@ class TestCutePdl(TestCase):
         iterations = 50
 
         def stale_runs(*, middle_is_dependent: bool, release_first: bool) -> int:
-            stale = torch.zeros((), dtype=torch.int64, device=DEVICE)
-            for i in range(iterations):
-                j = i & 1
-                _produce(sources[j], x, delay=256)
+            # The middle kernel and the copy behind each producer, in one graph.
+            def middle_then_copy(x: torch.Tensor) -> torch.Tensor:
                 _tk()._middle[(_PRODUCER_GRID,)](
                     flag, RELEASE_FIRST=release_first, launch_pdl=middle_is_dependent
                 )
+                out = torch.empty_like(x)
                 _tk()._copy_without_wait[(n // _BLOCK,)](
                     x, out, n, BLOCK=_BLOCK, launch_pdl=True
                 )
-                stale += (out != sources[j]).any()
-            torch.cuda.synchronize()
-            return int(stale)
+                return out
+
+            return _stale_graph_runs(
+                middle_then_copy, x, sources, sources, iterations // 2, delay=256
+            )
 
         # The fission producer's shape: an ordinary launch that releases at
         # entry.  It starts after the producer completes, so its dependents
@@ -1586,3 +1829,200 @@ class TestCutePdl(TestCase):
         self.assertGreater(stale_runs(middle_is_dependent=True, release_first=True), 0)
         # A dependent launch that waits before it releases is safe.
         self.assertEqual(stale_runs(middle_is_dependent=True, release_first=False), 0)
+
+    def test_a_release_ahead_of_the_wait_keeps_the_kernels_behind_it_ordered(
+        self,
+    ) -> None:
+        # ``launch`` releases the dependents ahead of the kernel's own wait.
+        # Producer (releases at entry, writes x late) -> middle kernel under
+        # ``launch`` -> reader of x launched as a dependent: the reader may
+        # start while the producer still runs, and its own wait, which waits
+        # for the middle kernel and so for the producer, orders its loads.
+        # A copy of x launched behind the middle kernel without a wait of its
+        # own reads x unwritten: the middle kernel did release before its
+        # wait.
+        @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        n = 1 << 18
+        x = torch.empty(n, dtype=torch.float32, device=DEVICE)
+        y = torch.zeros(1 << 14, dtype=torch.float32, device=DEVICE)
+        sources = [torch.full_like(x, value) for value in (3, 17)]
+        references = [source + 1 for source in sources]
+        config = {"block_sizes": [256], "num_threads": 128, "cute_pdl": True}
+        _bound, middle, middle_code = _build(
+            add_one, y, **config, cute_pdl_release="launch"
+        )
+        self.assertTrue(_releases_ahead_of_the_wait(middle_code))
+        _bound, reader, _code = _build(add_one, x, **config)
+
+        def middle_then_reader(x: torch.Tensor) -> torch.Tensor:
+            middle(y)
+            return reader(x)
+
+        self.assertEqual(
+            _stale_runs(
+                middle_then_reader, x, sources, references, 8, delay=_CONTROL_DELAY
+            ),
+            0,
+        )
+        self.assertEqual(
+            _stale_graph_runs(middle_then_reader, x, sources, references, 4), 0
+        )
+
+        def middle_then_copy(x: torch.Tensor) -> torch.Tensor:
+            middle(y)
+            out = torch.empty_like(x)
+            _tk()._copy_without_wait[(n // _BLOCK,)](
+                x, out, n, BLOCK=_BLOCK, launch_pdl=True
+            )
+            return out
+
+        self.assertGreater(
+            _stale_graph_runs(middle_then_copy, x, sources, sources, 4), 0
+        )
+
+    def test_flat_two_cta_per_sm_pdl_waits_before_tmem_alloc_orders_bmm(
+        self,
+    ) -> None:
+        # tcgen05 TMEM exists on SM10x (not SM120/SM121); 2 CTAs/SM at
+        # 128x64x64 ab=4 c=2 needs >= 227 KiB per-CTA opt-in SMEM.
+        props = torch.cuda.get_device_properties(DEVICE)
+        if props.major != 10:
+            pytest.skip("tcgen05 requires SM10x")
+        if props.shared_memory_per_block_optin < 232448:
+            pytest.skip("requires >= 232448 B opt-in SMEM for 2 CTAs/SM")
+        num_sm = props.multi_processor_count
+        if num_sm <= 16:
+            pytest.skip("requires >16 SMs for partial 2-CTA/SM wave")
+        # 8 tiles per batch (m=1024, bm=128, n=64, bn=64); pick batch so
+        # num_sm < batch * 8 < 2 * num_sm on any SM10x GPU (B200/GB200/GB300).
+        batch = max(1, (3 * num_sm // 2) // 8)
+        assert num_sm < batch * 8 < 2 * num_sm
+        a = torch.empty(batch, 1024, 512, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.ones(batch, 64, 512, dtype=torch.bfloat16, device=DEVICE).transpose(
+            1, 2
+        )
+        cfg = helion.Config(
+            block_sizes=[128, 64, 64],
+            pid_type="flat",
+            tcgen05_ab_stages=4,
+            tcgen05_acc_stages=1,
+            cute_pdl=True,
+        )
+        bound = _flat_bmm.bind((a, b))
+        code = bound.to_code(cfg)
+        self.assertEqual(code.count(_WAIT), 1)
+        self.assertLess(
+            code.index(_WAIT), code.index("tcgen05_tmem_allocator.allocate(")
+        )
+        fn = bound.compile_config(cfg)
+        control = _attribute_only_control(bound, code)
+        sources = [torch.full_like(a, value) for value in (1.0, 2.0)]
+        references = [
+            torch.full(
+                (batch, 1024, 64), value * 512.0, dtype=torch.bfloat16, device=DEVICE
+            )
+            for value in (1.0, 2.0)
+        ]
+        # Moved wait orders reads behind a late-writing releasing producer in a
+        # CUDA graph; stripping the wait exposes stale reads.
+        self.assertEqual(
+            _stale_graph_runs(lambda x: fn(x, b), a, sources, references, 4), 0
+        )
+        self.assertGreater(
+            _stale_graph_runs(lambda x: control(x, b), a, sources, references, 4), 0
+        )
+
+    def test_direct_multicast_clc_matches_and_orders_behind_producer(self) -> None:
+        props = torch.cuda.get_device_properties(DEVICE)
+        if props.major != 10:
+            pytest.skip("tcgen05 CLC requires SM10x")
+
+        gen = torch.Generator(device=DEVICE).manual_seed(0)
+        a_rand = torch.randn(
+            1000, 512, dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ) / (512**0.5)
+        b_rand = torch.randn(
+            2048, 512, dtype=torch.bfloat16, device=DEVICE, generator=gen
+        ).t()
+        ref_rand = torch.mm(a_rand, b_rand)
+        a = torch.empty_like(a_rand)
+        b_ones = torch.ones_like(b_rand)
+        out = torch.empty(1000, 2048, dtype=torch.bfloat16, device=DEVICE)
+
+        # Verify non-uniform tile mapping on 2x1 and 2x2 fallback-cluster CLC.
+        for cluster_n, fallback in ((1, False), (2, True)):
+            kw: dict[str, object] = {
+                "block_sizes": [256, 128, 64],
+                "pid_type": "persistent_interleaved",
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": cluster_n,
+                "tcgen05_persistence_model": "clc_persistent",
+                "tcgen05_strategy": "role_local_with_scheduler",
+                "tcgen05_warp_spec_scheduler_warps": 1,
+                "tcgen05_ab_stages": 4,
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": 2,
+                "cute_pdl": True,
+            }
+            if fallback:
+                kw["tcgen05_fallback_cluster"] = True
+            bound = helion.kernel(
+                _plain_mm_into.fn,
+                static_shapes=True,
+                backend="cute",
+                autotune_effort="none",
+            ).bind((a_rand, b_rand, out))
+            cfg = bound.config_spec.normalized_config(helion.Config(**kw))
+            code = bound.to_code(cfg)
+            self.assertIn("cutlass.pipeline.PipelineClcFetchAsync.create(", code)
+            self.assertIn("multicast=True)", code)
+            self.assertNotIn("_cute_store_shared_remote_x4", code)
+            fn = bound.compile_config(cfg)
+            out.zero_()
+            fn(a_rand, b_rand, out)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                out.float(), ref_rand.float(), atol=5e-2, rtol=2e-2
+            )
+
+            if fallback:
+                sources = [torch.full_like(a, value) for value in (1.0, 2.0)]
+                references = [
+                    torch.full(
+                        (1000, 2048), value * 512.0, dtype=torch.bfloat16, device=DEVICE
+                    )
+                    for value in (1.0, 2.0)
+                ]
+
+                def run_into(
+                    x: torch.Tensor, f: Callable[..., object] = fn
+                ) -> torch.Tensor:
+                    dst = torch.empty_like(out)
+                    f(x, b_ones, dst)
+                    return dst
+
+                self.assertEqual(
+                    _stale_graph_runs(run_into, a, sources, references, 4), 0
+                )
+                # Negative control: strip TMA's wait (the first occurrence,
+                # keeping the scheduler warp's wait so CLC queries remain valid)
+                # and confirm the CUDA graph exposes stale reads.
+                control_fn = _attribute_only_control(
+                    bound, code, expected_waits=3, strip_count=1
+                )
+                self.assertGreater(
+                    _stale_graph_runs(
+                        lambda x, cf=control_fn: run_into(x, cf),
+                        a,
+                        sources,
+                        references,
+                        4,
+                    ),
+                    0,
+                )

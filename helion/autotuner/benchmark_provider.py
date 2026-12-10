@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import datetime
 import functools
+import gc
 import hashlib
 from itertools import count
 from itertools import starmap
@@ -36,12 +37,16 @@ from torch.utils._pytree import tree_map_only
 from .. import exc
 from ..runtime.config import Config
 from ..runtime.config import _config_key
+from ..runtime.config import _ConfigObjectIdentity
 from ..runtime.config_cache import ConfigCache
 from ..runtime.config_cache import ConfigSet
 from ..runtime.config_cache import _stored_config
 from ..runtime.precompile_shim import already_compiled
 from ..runtime.precompile_shim import already_compiled_fail
+from ..runtime.precompile_shim import cached_compile_failure_error
 from ..runtime.precompile_shim import make_precompiler
+from ..runtime.settings import _env_get_bool
+from ..runtime.triton.launcher import HIP_DISPATCH_REFUSED
 from .accuracy import assert_close as _assert_close
 from .accuracy import effective_fp8_accuracy
 from .accuracy import entirely_nan
@@ -50,24 +55,39 @@ from .accuracy import is_fp8_dtype
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
 from .accuracy import tensor_dtypes
+from .accuracy import unlisted_allocator_backend
 from .benchmark_job import AccuracyCheckJob
 from .benchmark_job import AccuracyCheckResult
 from .benchmark_job import BenchmarkJob
 from .benchmark_job import CompiledFunctionLoadError
 from .benchmark_job import KernelTimerProbeJob
 from .benchmark_job import _cuda_device_of
+from .benchmark_prelude import BenchmarkPrelude
+from .benchmark_prelude import PreludeFailed
+from .benchmark_prelude import PreludeRefused
+from .benchmark_prelude import PreludeUnsupported
+from .benchmark_prelude import active_prelude
+from .benchmark_worker import PHASE_COMPILED
 from .benchmark_worker import BenchmarkCompileTimeout
 from .benchmark_worker import BenchmarkSubprocessError
 from .benchmark_worker import BenchmarkTimeout
 from .benchmark_worker import BenchmarkWorker
 from .benchmark_worker import BenchmarkWorkerUnkillable
+from .benchmark_worker import job_phase
 from .benchmarking import _BATCH_MEMORY_FRACTION
+from .benchmarking import _BENCHMARK_CUDAGRAPH_ENV
+from .benchmarking import PRELUDE_REGIMES
+from .benchmarking import SEARCH_REPLAY_BATCH_US
+from .benchmarking import KernelTraceUnreadable
+from .benchmarking import ReplayTimerArgs
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import clear_jit_fast_path_caches
 from .benchmarking import do_bench
 from .benchmarking import do_bench_generic
 from .benchmarking import final_selection_l2_flush_mode
 from .benchmarking import final_selection_second_regime
+from .benchmarking import interleaved_bench
+from .benchmarking import l2_flush_sweep_enabled
 from .benchmarking import synchronize_device
 from .input_banks import InputBankError
 from .input_banks import InputBankMemoryError
@@ -84,14 +104,15 @@ from .logger import AutotuneLogEntry
 from .logger import capture_output
 from .logger import classify_triton_exception
 from .logger import format_triton_compile_failure
+from .logger import log_candidate_compile_failure
 from .logger import log_generated_triton_code_debug
 from .logger import match_unrecoverable_runtime_error
 from .logger import maybe_dump_triton_failure
+from .logger import runtime_error_message
 from .precompile_future import PrecompileContext
 from .precompile_future import PrecompileFuture
 from .precompile_future import _ExtractedLaunchArgs
 from .precompile_future import _serialize_compiled_fn
-from .precompile_future import cached_compile_failure_error
 from .progress_bar import iter_with_progress
 from .render_pool import DEFAULT_MAX_JOBS as _RENDER_POOL_DEFAULT_MAX_JOBS
 from .render_pool import CudaDeviceFacts
@@ -136,6 +157,24 @@ def _searching_candidates() -> Iterator[None]:
         _SEARCHING_CANDIDATES.reset(token)
 
 
+# True while ``Kernel.autotune_multi`` installs its shared winner on every
+# case's binding: a config the search produced, which a case's shape may
+# normalize differently from the anchor's, so normalization gives it none of
+# the warnings a provided config gets.
+_INSTALLING_SHARED_WINNER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_INSTALLING_SHARED_WINNER", default=False
+)
+
+
+@contextlib.contextmanager
+def _installing_shared_winner() -> Iterator[None]:
+    token = _INSTALLING_SHARED_WINNER.set(True)
+    try:
+        yield
+    finally:
+        _INSTALLING_SHARED_WINNER.reset(token)
+
+
 MultiShapeAggregation = Literal["geomean", "max"]
 MultiShapeReference = Literal["default", "baseline"] | None
 _SUCCESSFUL_BENCHMARK_STATUSES = frozenset(("ok", "deduplicated"))
@@ -144,14 +183,23 @@ _COMPILER_SEED_TIMEOUT_RETRY_LIMIT = 1
 # the kernel's ConfigSpec sets no compiler-seed retry count of its own.
 _DEFAULT_CONFIG_TIMEOUT_RETRY_REPETITIONS = 3
 _COMPILE_CONFIG_FAILURE_SOURCE_DOMAIN = b"helion.compile_config_failure.v1\0"
+# An allocator backend whose accuracy-judged runs get no poison is named
+# once per process (``LocalBenchmarkProvider._warn_unpoisoned_allocator``).
+_unpoisoned_allocator_warned = False
 # How many configs the accuracy baseline may try, counting the autotuning
 # reference config itself, before giving up (see _compute_reference_baseline).
 _MAX_REFERENCE_BASELINE_ATTEMPTS = 4
 # Configs sampled from the search space and tried for the accuracy baseline
 # when the compiler refuses the autotuning reference config (and every shrink
 # of it): a kernel whose conservative lowering a backend declines can still
-# have configs that run.
+# have configs that run.  A sampled config the backend refuses in code
+# generation (``_refused_in_codegen``) reaches no compiler and does not count.
 _MAX_SAMPLED_BASELINE_ATTEMPTS = 8
+# How many configs the accuracy baseline samples in all, refused ones
+# included: a refusal costs one code generation and no compile, and a count,
+# unlike a time, is reached by every rank of a distributed search together
+# (``_run_reference_or_sampled_baseline``).
+_MAX_SAMPLED_BASELINE_DRAWS = 64
 # The relative L2 difference the execution default's outputs (and the
 # arguments it mutates) may show against the autotuning reference config's
 # before the search is refused (``_compute_reference_baseline``): two correct
@@ -162,6 +210,30 @@ BASELINE_CONSISTENCY_MAX_RELATIVE_L2 = 0.05
 
 def _benchmark_status_succeeded(status: str) -> bool:
     return status in _SUCCESSFUL_BENCHMARK_STATUSES
+
+
+def _benchmark_result_has_reading(result: BenchmarkResult) -> bool:
+    """Whether a result of ``benchmark`` holds a reading: a status that
+    succeeded and a finite, positive time. A joint result has a reading
+    only where every shape's result holds one, and an abandoned batch hands
+    on a result without one as a failure (``_abandoned_batch_reading``)."""
+    return (
+        _benchmark_status_succeeded(result.status)
+        and math.isfinite(result.perf)
+        and result.perf > 0
+    )
+
+
+def _abandoned_batch_reading(result: BenchmarkResult) -> IsolatedBenchmarkTiming:
+    """A result of ``benchmark`` in the form of
+    ``BenchmarkWorkerUnkillable.batch_results``: its reading, or the failure
+    of a config without one (a timeout, else an error, as a joint result
+    counts a shape's)."""
+    if result.status == "timeout":
+        return IsolatedBenchmarkFailure("timeout")
+    if _benchmark_result_has_reading(result):
+        return result.perf
+    return IsolatedBenchmarkFailure("error")
 
 
 def _baseline_failure_is_unrecoverable(error: BaseException) -> bool:
@@ -179,13 +251,48 @@ def _baseline_failure_is_unrecoverable(error: BaseException) -> bool:
     return isinstance(cause, BaseException) and match_unrecoverable_runtime_error(cause)
 
 
+def _drop_tracebacks(error: BaseException) -> None:
+    """Drop the traceback of ``error`` and of every exception it was raised
+    *from*.  Their frames hold a failed baseline attempt's cloned arguments
+    and outputs, and a launcher's refusal arrives as an ``exc.InvalidConfig``
+    raised from the launcher's own error (``helion.runtime.default_launcher``),
+    whose traceback holds them too.  An exception's ``__context__`` is left
+    alone: it may be one the caller of the autotune is handling."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__
+
+
+def _free_failed_attempt(error: BaseException) -> None:
+    """Free the clones a failed baseline attempt ran on, once the handler of
+    its error has ended (until Python 3.11 a handler keeps the traceback of
+    the exception it handles): drop the tracebacks that hold them
+    (``_drop_tracebacks``) and collect, since arguments with a cycle of
+    their own (a record and a callback that returns it) leave a clone that
+    only the collector frees."""
+    _drop_tracebacks(error)
+    gc.collect()
+
+
+def _launch_has_too_many_programs(error: BaseException) -> bool:
+    """Whether a baseline attempt was refused for the size of its grid (the
+    launcher's ``HIP_DISPATCH_REFUSED``).  A smaller block size only adds
+    programs, so the reference config does not shrink for it; the sampled
+    configs, larger blocks among them, are tried instead."""
+    return HIP_DISPATCH_REFUSED in runtime_error_message(error)
+
+
 class _BaselineAttemptError(Exception):
     """A baseline attempt that failed before its run: its precompile
     subprocess did not live to report -- killed past
     ``autotune_compile_timeout`` (``timed_out``) rather than compiled
-    in-process without a deadline, or dead from a signal (a crash in the
-    backend compiler) rather than repeated in-process, where it would end the
-    autotune -- or, in a distributed search, it reported a compile error
+    in-process without a deadline, or dead from a signal or failed without
+    a result (a crash in the backend compiler) rather than repeated
+    in-process, where it would end the autotune -- or it reported a failure
+    this process could not read, or, in a distributed search, a compile error
     where a peer rank's finished, or a peer rank failed the attempt
     (``_shared_baseline_failure``).  ``back_off``: a smaller config may avoid
     it (``_can_back_off_baseline``); when every attempt of the autotuning
@@ -233,6 +340,21 @@ class _BaselineAttemptFailure(NamedTuple):
             back_off=back_off,
             timed_out=self.timed_out,
         )
+
+
+def _refused_in_codegen(error: Exception) -> bool:
+    """Whether ``error``, which this process's ``compile_config`` raised for a
+    baseline attempt (``_compile_baseline_config``), is the backend refusing
+    the config in code generation, before any compiler ran:
+    ``exc.BackendUnsupported`` (the cute backend declines a lane loop whose
+    barrier it cannot place) or ``exc.InvalidConfig`` (a config rule).  It
+    goes by the error's type and by where the error arose:
+    ``classify_autotune_exception`` does not tell a refusal from a bug (the
+    cute backend warns on both, Triton's classification raises on
+    ``exc.BackendUnsupported``), and the same types raised by an attempt's
+    run (at a launch, which can follow its compile) are not code
+    generation's."""
+    return isinstance(error, (exc.BackendUnsupported, exc.InvalidConfig))
 
 
 def _leaf_names(tree: object, prefix: str) -> list[str]:
@@ -503,7 +625,9 @@ def _categorical_config_values(config: Config) -> list[tuple[str, object]]:
 
 
 def _first_line(error: BaseException, limit: int = 240) -> str:
-    text = f"{type(error).__name__}: {error}".strip().splitlines()
+    text = (
+        f"{type(error).__name__}: {runtime_error_message(error)}".strip().splitlines()
+    )
     first = text[0] if text else type(error).__name__
     return first if len(first) <= limit else first[: limit - 3] + "..."
 
@@ -571,6 +695,14 @@ class IsolatedBenchmarkFailure(NamedTuple):
 
 IsolatedBenchmarkTiming = float | None | IsolatedBenchmarkFailure
 
+# The window of a candidate's reading: about this many milliseconds of timed
+# calls after one of warm-up, in the benchmark worker or in process. A search
+# that times bank cycles re-times in the same window
+# (``PopulationBasedSearch._bank_cycle_retimings``), and a multi-shape search
+# with ``relative_to="baseline"`` times in it the baseline its candidates'
+# readings are divided by (``MultiShapeBenchmarkProvider._measure_reference``).
+CANDIDATE_WINDOW_MS = 50
+
 
 @dataclasses.dataclass(frozen=True)
 class _PendingEffectiveSourceFailure:
@@ -598,6 +730,10 @@ _BUDGET_EXEMPT_CANDIDATES = 3
 # succeeds (code generation that reads tensor data, say) are given up after
 # this many in a row: they would only add fork overhead to the serial path.
 _RENDER_POOL_MAX_FORK_ONLY_FAILURES = 3
+# Distinct errors of candidates' benchmark jobs a search warns about, each in
+# full once (``LocalBenchmarkProvider._report_worker_exception``). Errors of
+# re-timings have no limit.
+_WORKER_EXCEPTION_WARNINGS = 8
 
 
 def _local_rank_count() -> int:
@@ -690,6 +826,31 @@ class BenchmarkProvider(abc.ABC):
         """Return whether a successful measurement produced ``source_hash``."""
         return False
 
+    def settles_source_aliases(self) -> bool:
+        """Whether a config whose generated source an earlier config of the
+        run produced comes back from :meth:`benchmark` as a source alias: the
+        status ``"deduplicated"``, the earlier config's compiled function and
+        its reading, without a timing.
+
+        A search treats aliases as the kernels they repeat only where its
+        provider reports them (``PopulationBasedSearch._collapses_source_aliases``).
+        ``False`` by default, for a provider whose every result is a timing of
+        its own.
+        """
+        return False
+
+    @contextlib.contextmanager
+    def fresh_source_timings(self) -> Iterator[None]:
+        """Time every config of the batches benchmarked inside, also one
+        whose generated source this provider holds a reading of.
+
+        A caller that benchmarks a config again to read it again
+        (``MultiShapeBenchmarkProvider.rebenchmark``) asks for a timing, not
+        for the provider's record of the config's source.  The default does
+        nothing: a provider that settles no aliases times every config.
+        """
+        yield
+
     def take_effective_source_repairs(self) -> MutableMapping[Config, BenchmarkResult]:
         """Return and clear source-equivalent repairs discovered since last read."""
         return ConfigCache()
@@ -712,6 +873,12 @@ class BenchmarkProvider(abc.ABC):
         """Why a search found no config when every candidate it tested was
         dropped by the benchmark worker's compile deadline (the detail of
         its ``NoConfigFound``); None when that is not what happened."""
+        return None
+
+    def prelude_failure_cascade(self) -> str | None:
+        """Why a search behind a benchmark prelude found no config when the
+        prelude took readings from it (the detail of its
+        ``PreludeSearchFailed``); None when it took none."""
         return None
 
     def invalidate_effective_source_hash(self, source_hash: str) -> None:
@@ -781,6 +948,66 @@ class BenchmarkProvider(abc.ABC):
         ...
 
 
+def benchmark_prelude_unsupported(
+    settings: Settings, config_spec: ConfigSpec, kernel: _AutotunableKernel
+) -> str | None:
+    """Why a search of ``kernel`` (with its ``settings`` and ``config_spec``)
+    cannot time its candidates behind a benchmark prelude, None when it can.
+    Such a search takes every reading in the benchmark worker: in the default
+    regime between an L2 flush and a CUDA event pair or trace marker, in the
+    ``cycle`` regime in captured cycles of the work and the candidate
+    (``benchmark_prelude``), so the setups that time elsewhere, or whose
+    search regime does not flush before every call, cannot. The provider refuses a prelude with this reason
+    (``LocalBenchmarkProvider._check_benchmark_prelude``), so a caller can
+    ask first and tune such a kernel alone instead."""
+    backend = config_spec.backend
+    if (
+        settings.autotune_benchmark_input_banks > 1
+        or not settings.autotune_benchmark_subprocess
+        or settings.autotune_benchmark_fn is not None
+        or settings.autotune_handoff
+        # (a wall-clock benchmark worker is a backend's own do_bench too)
+        or backend.get_do_bench() is not None
+        or dist.is_initialized()
+        or kernel.env.device.type != "cuda"
+        or torch.version.hip is not None
+        or not kernel.supports_subprocess_benchmark()
+        # (its terminal refinement times in this process)
+        or config_spec.cute_flash_search_enabled
+    ):
+        return (
+            "a benchmark prelude requires the built-in benchmark worker with "
+            "its CUDA event and trace timers on an NVIDIA device: no rotating "
+            "input banks, custom benchmark callbacks, handoff, distributed "
+            "kernels, wall-clock timing or in-process refinement"
+        )
+    if _env_get_bool(_BENCHMARK_CUDAGRAPH_ENV, default=False):
+        # A replay runs a candidate on the arguments of its capture, not on
+        # the ones the prelude's work has just made.
+        return (
+            "a benchmark prelude cannot be timed through CUDA graph replays "
+            f"({_BENCHMARK_CUDAGRAPH_ENV})"
+        )
+    backend_regime = backend.default_final_selection_regime()
+    final_regime = final_selection_l2_flush_mode(backend_regime)
+    regimes = {
+        "HELION_AUTOTUNE_L2_FLUSH": _resolve_l2_flush_mode(None),
+        "HELION_AUTOTUNE_FINAL_L2_FLUSH": final_regime,
+        "HELION_AUTOTUNE_TARGET_REGIME": final_selection_second_regime(
+            final_regime, backend_regime
+        ),
+    }
+    for variable, regime in regimes.items():
+        if regime is not None and regime not in PRELUDE_REGIMES:
+            return (
+                "a benchmark prelude runs between the L2 flush and every timed "
+                "call, so the search, its final selection and the regime it "
+                f"selects by must flush per call {PRELUDE_REGIMES}; {variable} "
+                f"resolves to {regime!r}"
+            )
+    return None
+
+
 class LocalBenchmarkProvider(BenchmarkProvider):
     """Local single-machine benchmark provider.
 
@@ -800,6 +1027,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # ``_timed_out_config_role``). Created on first use so a provider built
     # without ``__init__`` keeps working.
     _input_bank_count: int = 1
+    # The prelude the search's candidates are timed behind
+    # (``benchmark_prelude.timed_behind``; None: alone, as always outside
+    # such a block) and its file for the benchmark worker (``setup``).
+    _benchmark_prelude: BenchmarkPrelude | None = None
+    _prelude_path: str | None = None
     _private_argument_copies_disabled: bool = False
     _measured_config_values: set[tuple[str, object]] | None = None
     _compile_failure_values: dict[tuple[str, object], tuple[int, str]] | None = None
@@ -813,6 +1045,45 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # of a worker whose first job was one of them (``compile_deadline_cascade``).
     _compile_deadline_failures: int = 0
     _longest_cold_start_seconds: float = 0.0
+    # Candidates that had no reading because of the prelude
+    # (``prelude_failure_cascade``).
+    _prelude_failures: int = 0
+    # Benchmark jobs that raised, per error text warned about: candidates'
+    # jobs, the candidates' jobs whose text came after the limit, and
+    # re-timings (``_report_worker_exception``). The dicts are created on
+    # first use, as the search facts above.
+    _candidate_exception_counts: dict[str, int] | None = None
+    _unlisted_candidate_exceptions: int = 0
+    _retiming_exception_counts: dict[str, int] | None = None
+    # Set inside ``fresh_source_timings``: every config of a batch is timed,
+    # also one whose generated source this provider holds a reading of.
+    _fresh_source_timings: bool = False
+    # Set inside ``isolated_timings_within_budget``: ``benchmark_isolated``
+    # asks the budget hook before each function and times none once the
+    # budget is used up.
+    _isolated_timings_budgeted: bool = False
+    # Whether the benchmark worker times the search's candidates and
+    # re-timings (the jobs that name no regime) from the CUDA activity trace
+    # (``BenchmarkJob.trace_kernel_durations``). The search sets it once,
+    # after its initial population
+    # (``PopulationBasedSearch._settle_candidate_timer``), so every later
+    # reading of the search is on one scale. False: CUDA events time them.
+    trace_search_candidates: bool = False
+    # Whether the in-process timer reads the search's candidates from batched
+    # CUDA graph replays (``do_bench``'s ``default_cudagraph`` with batches
+    # of ``SEARCH_REPLAY_BATCH_US``): a search whose candidates are timed in
+    # this process sets it once, after its initial population
+    # (``PopulationBasedSearch._settle_candidate_timer``). An event pair
+    # around one launch also holds the launch's time on the host, which a
+    # replay leaves out. False: CUDA events time them.
+    replay_search_candidates: bool = False
+    # Whether the benchmark worker was asked for a profiling session (the
+    # trace probe, a traced window, a ``kernel`` window) since
+    # ``restart_profiled_benchmark_worker`` last gave it a new process. A
+    # session leaves the activity API attached to its process, where CUDA
+    # events read every later launch longer. (An upper bound: a job that ran
+    # into the timeout since replaced the process as well.)
+    worker_profiled: bool = False
 
     def __init__(
         self,
@@ -865,6 +1136,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     "rotating input banks require an isolated benchmark worker; "
                     "distributed, MTIA, and unsupported worker contexts are not supported"
                 )
+        self._benchmark_prelude = active_prelude()
+        self._prelude_path = None
+        if self._benchmark_prelude is not None:
+            self._check_benchmark_prelude()
         self._accuracy_failure_config_ids: list[int] = []
         self._compile_failure_config_ids: list[int] = []
         self._worker_failure_config_ids: list[int] = []
@@ -930,6 +1205,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             raise
         finally:
             self._drop_baseline_precompile_args()
+        # The arguments as the baseline left them serve the accuracy check of
+        # the ones it wrote.  For a kernel that writes none they are the
+        # baseline's whole clone, which nothing reads: do not keep it for
+        # the search.
+        if not self.mutated_arg_indices:
+            self._baseline_post_args = None
         # The baseline runs -- two configs, each on its own copy of the
         # arguments, and the comparison of their outputs in fp32 -- leave this
         # process's caching allocator holding several times the arguments'
@@ -964,6 +1245,78 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             and result.status in ("ok", "deduplicated")
             and math.isfinite(result.perf)
         )
+
+    def settles_source_aliases(self) -> bool:
+        return self._effective_source_dedup_enabled()
+
+    @contextlib.contextmanager
+    def fresh_source_timings(self) -> Iterator[None]:
+        """:meth:`benchmark` settles a config whose source it has timed with
+        that first reading; inside this block it times every config.  The
+        records stay as they are: a config that is new after the block is
+        settled with the first reading as before."""
+        previous = self._fresh_source_timings
+        self._fresh_source_timings = True
+        try:
+            yield
+        finally:
+            self._fresh_source_timings = previous
+
+    @contextlib.contextmanager
+    def isolated_timings_within_budget(self) -> Iterator[None]:
+        """Inside this block :meth:`benchmark_isolated` asks the budget hook
+        (``budget_exceeded_fn``) before each function and times no further
+        one once the budget is used up.  A function it did not get to comes
+        back as ``None``, a timing that could not be taken, so the caller
+        keeps the reading it has.
+
+        Re-timings are not cut otherwise: a verification finishes the
+        generation in flight, whose members within the re-timing threshold
+        of the best it reads again.  A pass over a whole population
+        (``PopulationBasedSearch._read_on_settled_timer``) is timing work
+        of the size of a batch of candidates, which the budget covers as it
+        covers theirs.  The hook is asked as it is, without agreeing the
+        cutoff across a process group: only a search that reads its
+        candidates from the CUDA activity trace runs such a pass, and none
+        in a process group does.  Without ``autotune_budget_seconds`` the
+        hook never says stop and every function is timed.
+        """
+        previous = self._isolated_timings_budgeted
+        self._isolated_timings_budgeted = True
+        try:
+            yield
+        finally:
+            self._isolated_timings_budgeted = previous
+
+    def refresh_source_reading(self, fn: object, perf: float) -> None:
+        """Replace the recorded reading of ``fn``'s generated source with
+        ``perf``.
+
+        A later config with the same source is settled with this record
+        instead of a timing.  A search that moves its readings to another
+        timer (``PopulationBasedSearch._read_on_settled_timer``) moves the
+        records of the kernels it read again with them, so a config settled
+        from here on does not carry a reading of the timer the search left.
+        """
+        source_hash = self.config_spec.backend.generated_source_hash(fn)
+        if source_hash is None:
+            return
+        result = self._effective_source_results.get(source_hash)
+        if result is not None:
+            self._effective_source_results[source_hash] = result._replace(perf=perf)
+
+    def forget_source_reading(self, fn: object) -> None:
+        """Drop the recorded reading of ``fn``'s generated source, so the
+        next config with that source is timed instead of settled with it.
+
+        For a kernel the search could not read on the timer it moved to
+        (``PopulationBasedSearch._read_on_settled_timer``): the record holds
+        a reading of the timer the search left.  The source stays valid,
+        unlike one that ``invalidate_effective_source_hash`` rejects.
+        """
+        source_hash = self.config_spec.backend.generated_source_hash(fn)
+        if source_hash is not None:
+            self._effective_source_results.pop(source_hash, None)
 
     def take_effective_source_repairs(self) -> MutableMapping[Config, BenchmarkResult]:
         repairs = self._effective_source_repairs
@@ -1226,6 +1579,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             )
         self._record_compile_failure(config, error)
 
+    def prelude_failure_cascade(self) -> str | None:
+        if self._prelude_failures == 0:
+            return None
+        return (
+            f"{self._prelude_failures} of the "
+            f"{self._autotune_metrics.num_configs_tested} tested configs had no "
+            "reading because of the benchmark prelude they were timed behind"
+        )
+
     def compile_deadline_cascade(self) -> str | None:
         tested = self._autotune_metrics.num_configs_tested
         if tested == 0 or self._compile_deadline_failures != tested:
@@ -1252,6 +1614,100 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             id(fn): config for fn, config in zip(fns, configs, strict=True)
         }
 
+    def _report_worker_exception(
+        self,
+        job: str,
+        config: Config | None,
+        error: Exception,
+        *,
+        retiming: bool = False,
+    ) -> None:
+        """Count and log a benchmark job that raised: a candidate's timing
+        job once its candidate had compiled and run, or its accuracy check,
+        either of which drops the candidate, or a re-timing (``retiming``),
+        which gives no reading.
+
+        What comes here is a job's exception that the parent restored and
+        that is no sticky CUDA error, or, for an accuracy check or a
+        re-timing, one this process raised before the job reached the
+        worker. (A sticky CUDA error, a timeout, a worker that died and an
+        exception the parent could not restore are reported on their own.)
+        The worker lives on past such an error, so nothing else shows it,
+        with one exception: ``BenchmarkWorker.run`` replaces the worker
+        before it raises a device out-of-memory error, and warns about that
+        error only where it first ran the job again in the new worker. The
+        error's text is the one it had in the worker
+        (``runtime_error_message``). The first job that raises an error
+        logs it in full at WARNING.
+        Later jobs with the same text log at DEBUG, and at WARNING their
+        number, with the text's first line, each time it doubles. The texts
+        of candidates and of re-timings are told apart: candidates whose
+        jobs fail with more than ``_WORKER_EXCEPTION_WARNINGS`` different
+        texts (errors that quote their config) say so once and log the
+        further texts at DEBUG, while every new text of a re-timing is
+        warned about, however many the candidates produced: each stands for
+        a reading the search lost. The search's summary names the totals
+        (``AutotuneMetrics``).
+
+        Under ``autotune_ignore_errors`` the job is counted and nothing is
+        warned about: every job's error is a DEBUG line, as the in-process
+        path logs nothing for a candidate that raises there under the
+        setting.
+
+        Not for a candidate's timing job that raises in its compile and
+        first call (``_skip_subprocess_candidate``).
+        """
+        self._autotune_metrics.num_worker_job_exceptions += 1
+        if retiming:
+            self._autotune_metrics.num_isolated_rebenchmark_exceptions += 1
+        name = type(error).__name__
+        error_text = runtime_error_message(error)
+        text = f"{name}: {error_text}"
+        message = (
+            f"{job} subprocess raised"
+            + (f" for {config!r}" if config is not None else "")
+            + f": {text}"
+        )
+        if self.settings.autotune_ignore_errors:
+            self.log.debug(message)
+            return
+        if retiming:
+            counts = self._retiming_exception_counts
+            if counts is None:
+                counts = self._retiming_exception_counts = {}
+            jobs = "re-timings"
+        else:
+            counts = self._candidate_exception_counts
+            if counts is None:
+                counts = self._candidate_exception_counts = {}
+            jobs = "candidate jobs"
+            if text not in counts and len(counts) >= _WORKER_EXCEPTION_WARNINGS:
+                self._unlisted_candidate_exceptions += 1
+                if self._unlisted_candidate_exceptions > 1:
+                    self.log.debug(message)
+                    return
+                self.log.warning(
+                    f"{message}\nCandidate jobs of this search have raised more "
+                    f"than {_WORKER_EXCEPTION_WARNINGS} different errors; "
+                    "further new ones of candidates are logged at DEBUG."
+                )
+                return
+        seen = counts[text] = counts.get(text, 0) + 1
+        if seen == 1:
+            self.log.warning(message)
+            return
+        self.log.debug(message)
+        if seen & (seen - 1) == 0:
+            # (the first line that says something: a text can open with a
+            # blank one)
+            first_line = next(
+                (line.strip() for line in error_text.splitlines() if line.strip()), ""
+            )
+            self.log.warning(
+                f"{job} subprocess raised an error again, {seen} {jobs} so "
+                f"far: {name}: {first_line}"
+            )
+
     def _isolated_failure_subject(self, fn: Callable[..., object], desc: str) -> str:
         config = self._isolated_candidate_configs.get(id(fn))
         return f"{desc} subprocess failed" + (
@@ -1270,6 +1726,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         - Otherwise, run the kernel with its execution default, backing off to
           the conservative autotuning reference (see _compute_reference_baseline)
         """
+        if self.settings.autotune_accuracy_check:
+            # Before the first run the check judges, and outside the output
+            # captures the later ones run in.
+            self._warn_unpoisoned_allocator()
         # Use custom baseline function if provided
         if self.settings.autotune_baseline_fn is not None:
             new_args = _clone_args(self.args, self.kernel.env.process_group_name)
@@ -1327,6 +1787,28 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 baseline_output, mutated_arg_idxs, baseline_post_args
             )
         return baseline_output, mutated_arg_idxs, baseline_post_args
+
+    def _warn_unpoisoned_allocator(self) -> None:
+        """Say once per process that the runs this process checks get no
+        poison under its allocator backend, which lists no blocks
+        (``unlisted_allocator_backend``): they may pass on values an earlier
+        run left in the memory they recycle. The backend is a process's own:
+        one chosen in ``PYTORCH_ALLOC_CONF`` is the benchmark worker's too,
+        an allocator installed with
+        ``torch.cuda.memory.change_current_allocator`` is not, and the
+        candidates that worker checks are then poisoned as usual."""
+        global _unpoisoned_allocator_warned
+        if _unpoisoned_allocator_warned:
+            return
+        backend = unlisted_allocator_backend(self.kernel.env.device)
+        if backend is None:
+            return
+        _unpoisoned_allocator_warned = True
+        self.log.warning(
+            "Freed-memory poisoning before the accuracy-checked runs of this "
+            f"process is skipped: its CUDA allocator backend {backend!r} "
+            "lists no blocks."
+        )
 
     def _warn_about_nan_baseline(
         self,
@@ -1412,6 +1894,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         execution = self.config_spec.default_config()
         if _config_key(execution) == _config_key(reference):
             return self._run_reference_or_sampled_baseline(reference)
+        promoted: tuple[object, Sequence[object]] | None = None
+        failed: Exception | None = None
         try:
             promoted = self._run_baseline_config(
                 execution, "Execution default", shrink=False
@@ -1420,18 +1904,22 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             if _baseline_failure_is_unrecoverable(e):
                 # The device may be in a bad state.
                 raise
+            failed = e
+        if promoted is None:
+            assert failed is not None
             # The execution default failed -- a config the compiler refused
             # (``exc.InvalidConfig``) or one the device rejected: the
             # reference config exists for exactly this.  The traceback holds
             # this attempt's cloned args and outputs; drop it so they are
-            # freed before the next attempt.
-            e.__traceback__ = None
+            # freed before the next attempt, which starts here, after the
+            # handler.
+            _free_failed_attempt(failed)
             self.log.warning(
                 f"The execution default {execution} failed to compute the "
-                f"accuracy baseline ({e}); retrying with the autotuning "
+                f"accuracy baseline ({failed}); retrying with the autotuning "
                 "reference config"
             )
-            return self._run_reference_or_sampled_baseline(reference)
+            return self._run_reference_or_sampled_baseline(reference, (execution,))
         # The default's output is the baseline, once the reference agrees
         # with it: the accuracy check judges every candidate against the
         # baseline, so a default whose lowering is wrong would reject the
@@ -1474,11 +1962,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return promoted
 
     def _run_reference_or_sampled_baseline(
-        self, reference: Config
+        self, reference: Config, tried: Sequence[Config] = ()
     ) -> tuple[object, Sequence[object]]:
         """The autotuning reference config's baseline run, or, when the
-        compiler refuses it and every shrink of it, the first of a few configs
-        sampled from the search space that runs (``_sampled_baseline_configs``).
+        compiler refuses it and every shrink of it, the first that runs of the
+        compiler's seeds and then configs sampled from the search space
+        (``_sampled_baseline_configs``).
 
         A backend can decline a kernel's conservative lowering for a reason no
         block size fixes (the cute backend refuses an ``hl.split`` exchange
@@ -1486,17 +1975,36 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         other points of the search space compile and run; without a baseline
         the search never starts.  Any config that runs is as good an oracle
         as the reference was: both are lowerings of the kernel over its
-        input.  An unrecoverable runtime error, or a failure the backend
+        input.  Up to ``_MAX_SAMPLED_BASELINE_ATTEMPTS`` sampled configs
+        reach the compiler; one the backend refuses in code generation
+        (``_refused_in_codegen``) does not count, up to
+        ``_MAX_SAMPLED_BASELINE_DRAWS`` configs in all, as the search space
+        of such a kernel can be mostly refusals.  The ranks of a distributed
+        search draw the same samples and decide each alike: a sample is the
+        baseline where it ran on every rank, and counts unless every rank
+        refused it.  An unrecoverable runtime error, or a failure the backend
         classifies as a bug rather than a config's (``_can_back_off_baseline``),
         still stops the search right away, as does a reference whose every
         attempt compiled past ``autotune_compile_timeout``: a sampled config
         is no likelier to compile in time than a smaller block size of the
-        reference, and each of the ``_MAX_SAMPLED_BASELINE_ATTEMPTS`` would wait
-        out the deadline and the kill's grace period again."""
+        reference, and each of the ``_MAX_SAMPLED_BASELINE_ATTEMPTS`` would
+        wait out the deadline and the kill's grace period again.  ``tried``
+        holds a config that already failed (the execution default), which
+        the seeds among the sampled configs skip, as they skip ``reference``
+        and the smaller block sizes that were tried for it; a random draw
+        is compared with none of them.  The reference config and the
+        execution default are the kernel's own and compile as they are; the
+        sampled configs are a search's candidates, under its overrides and
+        through its filter."""
         failures: list[Exception] = []
+        # The reference config and the smaller block sizes tried for it.
+        attempted: list[Config] = []
         try:
             return self._run_baseline_config(
-                reference, "Autotuning reference config", failures=failures
+                reference,
+                "Autotuning reference config",
+                failures=failures,
+                attempted=attempted,
             )
         except exc.InvalidConfig as error:
             cause = error.__cause__
@@ -1510,41 +2018,185 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 for failure in failures
             ):
                 raise
-            error.__traceback__ = None
             reference_error = error
-        for config in self._sampled_baseline_configs(_MAX_SAMPLED_BASELINE_ATTEMPTS):
+        # After the handler, as after each sampled config's below: the next
+        # attempt clones the arguments once the failed one's are freed.
+        _free_failed_attempt(reference_error)
+        attempts = 0
+        for config in self._sampled_baseline_configs(
+            _MAX_SAMPLED_BASELINE_DRAWS, (*attempted, *tried)
+        ):
+            refused: list[Exception] = []
+            result: tuple[object, Sequence[object]] | None = None
+            failed: Exception | None = None
             try:
                 result = self._run_baseline_config(
-                    config, "Sampled baseline config", shrink=False
+                    config, "Sampled baseline config", shrink=False, refused=refused
                 )
             except Exception as e:
                 if _baseline_failure_is_unrecoverable(e):
                     raise
-                e.__traceback__ = None
-                self.log.warning(f"Sampled baseline config {config} failed ({e})")
-                continue
-            cause = reference_error.__cause__ or reference_error
-            self.log.warning(
-                f"Using the sampled config {config} for the accuracy baseline; "
-                f"the autotuning reference config {reference} failed to run ({cause})"
-            )
-            return result
-        raise reference_error
-
-    def _sampled_baseline_configs(self, count: int) -> list[Config]:
-        """Up to ``count`` random configs of the search space to try for the
-        baseline; none when the spec cannot generate them."""
-        from .config_generation import ConfigGeneration
-
-        try:
-            generation = ConfigGeneration(
-                self.config_spec,
+                failed = e
+            if failed is not None:
+                if refused:
+                    # Code generation refused the config, so the attempt
+                    # cloned no arguments (``_run_baseline_config``): only
+                    # the traceback goes.  Such refusals can be most of the
+                    # draws, and a collection takes longer than one of them.
+                    _drop_tracebacks(failed)
+                else:
+                    _free_failed_attempt(failed)
+                self.log.warning(f"Sampled baseline config {config} failed ({failed})")
+            # The ranks decide each sample alike, in one collective: a rank that
+            # decided alone could stop drawing where its peers go on, and each
+            # draw syncs a seed between them (``random_config``).  A rank whose
+            # run hit an unrecoverable error stopped above, without a collective.
+            outcomes = all_gather_object(
+                (result is not None, bool(refused)),
                 process_group_name=self.kernel.env.process_group_name,
             )
-            return [generation.random_config() for _ in range(count)]
+            if all(ran for ran, _ in outcomes):
+                assert result is not None
+                cause = reference_error.__cause__ or reference_error
+                self.log.warning(
+                    f"Using the sampled config {config} for the accuracy baseline; "
+                    f"the autotuning reference config {reference} failed to run "
+                    f"({cause})"
+                )
+                return result
+            if result is not None:
+                self.log.warning(
+                    f"Sampled baseline config {config} failed on a peer rank"
+                )
+                # This rank's run of it goes as a failed attempt does: its
+                # output and clones are freed before the next sample's.
+                result = None
+                gc.collect()
+            if not all(was_refused for _, was_refused in outcomes):
+                attempts += 1
+                if attempts == _MAX_SAMPLED_BASELINE_ATTEMPTS:
+                    break
+        raise reference_error
+
+    def _sampled_baseline_configs(
+        self, count: int, tried: Sequence[Config]
+    ) -> Iterator[Config]:
+        """Up to ``count`` configs of the search space to try for the
+        baseline, drawn as they are tried: the compiler's seeds but those
+        ``tried`` already, then random configs; none when the spec cannot
+        generate them.  The seeds come first: they are the backend's picks
+        of configs that lower the kernel well, where a random point of a
+        search space most of which a backend refuses (lane-loop and tile
+        limits) seldom runs, and a random draw that fails (no valid point
+        found) ends the configs without dropping the seeds.
+
+        They are candidates of the search and come as its candidates do:
+        from the generation a search builds (``PopulationBasedSearch``:
+        under ``autotune_config_overrides``, with the advanced-controls
+        files of ``autotune_search_acf``, and with the compiler's coverage
+        choices frozen where ``disable_autotuner_heuristics`` freezes them),
+        and through the user's ``autotune_config_filter`` and the backend's
+        screen (``_baseline_candidate``).  They are built under the
+        overrides; the user's filter may then rewrite or drop each, and the
+        backend's screen rules out what the filter returns, as for the
+        search's candidates (``BaseSearch._apply_config_filter``).  Two
+        seeds the filter rewrites into one config are one candidate, and so
+        are a seed and a config ``tried`` that the spec normalizes alike
+        (``_baseline_config_key``).
+
+        A seed that the filter or the screen drops, or that repeats a
+        config, is none of the ``count``: the seeds are a list that ends.
+        A random draw is one of the ``count`` also where the filter or the
+        screen drops it, so a filter that takes no config ends the draws.
+        The caller decides each config in one collective of the ranks of a
+        distributed search (``_run_reference_or_sampled_baseline``), which
+        are handed the same configs in the same order: the seeds, the
+        filter and the screen do not depend on the rank, the ranks that
+        fall back tried the same configs for the reference, and each draw
+        syncs a seed (``random_config``)."""
+        try:
+            generation = self.config_spec.create_config_generation(
+                overrides=self.settings.autotune_config_overrides or None,
+                advanced_controls_files=self.settings.autotune_search_acf or None,
+                process_group_name=self.kernel.env.process_group_name,
+                compiler_coverage_enabled=(
+                    not self.settings.disable_autotuner_heuristics
+                ),
+            )
         except Exception as e:
             self.log.warning(f"No sampled baseline configs: {e}")
-            return []
+            return
+        # The seed transfer skips seeds the spec can't hold itself; an error
+        # past it is a bug, which surfaces.
+        known = {self._baseline_config_key(config) for config in tried}
+        seeds = 0
+        for _, seed in generation.seed_flat_config_pairs():
+            if seeds >= count:
+                return
+            config = self._baseline_candidate(seed)
+            if config is None:
+                continue
+            key = self._baseline_config_key(config)
+            if key in known:
+                continue
+            known.add(key)
+            seeds += 1
+            yield config
+        for _ in range(count - seeds):
+            try:
+                config = generation.random_config()
+            except exc.InvalidConfig as e:
+                self.log.warning(f"No more sampled baseline configs: {e}")
+                return
+            candidate = self._baseline_candidate(config)
+            if candidate is not None:
+                yield candidate
+
+    def _baseline_config_key(self, config: Config) -> object:
+        """What tells two baseline configs apart: the key of ``config`` as
+        the spec normalizes it (``ConfigSpec.normalized_config``), which is
+        the copy that ``BoundKernel.compile_config`` takes before any
+        render of it.  A key that the compile drops, one that a filter
+        added, say, makes no second config of one that was tried.  A config
+        whose render rolled (``BoundKernel.render_rolled_fallback``) is
+        keyed by the form it had before, not by the rolled form that
+        compiled: a seed equal to the rolled form is compiled again, and
+        takes an attempt where it fails past code generation.  A config
+        that the spec cannot normalize, or that cannot be keyed, is
+        compared as it is: by its own key, or, where a value of it has none
+        (a set, say), by identity, as a candidate of its own.  The spec's
+        error may be of any type, since a filter can write any value, also
+        one that the spec computes with: on a target that takes
+        ``maxnreg``, a ``num_warps`` of zero beside a ``maxnreg`` is a
+        division by zero.  No such error may end the baseline here, outside
+        any attempt: the compile runs the same normalization and raises the
+        same error in the config's attempt, where the fallback judges it
+        like every other error of a config."""
+        try:
+            return _config_key(self.config_spec.normalized_config(config))
+        except Exception:
+            pass
+        try:
+            return _config_key(config)
+        except TypeError:
+            return _ConfigObjectIdentity(config)
+
+    def _baseline_candidate(self, config: Config) -> Config | None:
+        """A sampled baseline ``config`` as the search would try it, or None
+        where the search would not: what the user's
+        ``autotune_config_filter`` makes of it (the filter may rewrite a
+        config or drop it), unless the backend's screen rules that out
+        (``Backend.autotune_config_is_viable``).  The search passes every
+        candidate through both before it compiles it
+        (``BaseSearch._apply_config_filter``)."""
+        config_filter = self.settings.autotune_config_filter
+        candidate = config_filter(config) if config_filter is not None else config
+        if candidate is None or not self.config_spec.backend.autotune_config_is_viable(
+            self.config_spec, candidate
+        ):
+            self.log.debug(lambda: f"Sampled baseline config {config} is filtered out")
+            return None
+        return candidate
 
     def _run_baseline_config(
         self,
@@ -1553,6 +2205,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         *,
         shrink: bool = True,
         failures: list[Exception] | None = None,
+        refused: list[Exception] | None = None,
+        attempted: list[Config] | None = None,
     ) -> tuple[object, Sequence[object]]:
         """Compile and run ``config`` on cloned arguments for the accuracy
         baseline: ``(output, args)``, the arguments as the run left them.
@@ -1567,13 +2221,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         (``_baseline_failure_is_unrecoverable``).  A config whose compile
         outruns the candidates' deadline or crashes the precompile subprocess
         fails the same way, before it runs here (``_compile_baseline_config``).
-        ``failures`` collects the error of each failed attempt."""
+        ``failures`` collects the error of each failed attempt, ``refused``
+        that of each attempt this process's code generation refused
+        (``_compile_baseline_config``), and ``attempted`` every config that
+        was tried: ``config`` and its smaller block sizes."""
         if failures is None:
             failures = []
         failure: tuple[Exception, Config, str] | None = None
         shrinks = 0
         while True:
-            compiled = self._compile_baseline_config(config)
+            if attempted is not None:
+                attempted.append(config)
+            compiled = self._compile_baseline_config(config, refused=refused)
             # A config that did not compile clones no arguments: after an
             # unrecoverable error the device may be in a bad state.
             new_args: Sequence[object] = (
@@ -1599,13 +2258,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     # its traceback.
                     failure = (e, config, role)
                     break
-                # The traceback holds this attempt's cloned args and outputs;
-                # drop it so they are freed before the next attempt.
-                e.__traceback__ = None
+                # The traceback holds this attempt's cloned args and outputs,
+                # as does this frame (a run whose synchronization failed
+                # returned its output): drop them so they are freed before
+                # the next attempt.
+                _drop_tracebacks(e)
+                new_args = ()
+                baseline_output = None
                 if failure is None:
                     failure = (e, config, role)
                 shrinks += 1
-                if shrinks >= _MAX_REFERENCE_BASELINE_ATTEMPTS:
+                if (
+                    shrinks >= _MAX_REFERENCE_BASELINE_ATTEMPTS
+                    or _launch_has_too_many_programs(e)
+                ):
                     break
                 smaller = self.config_spec.shrink_block_sizes_once(config)
                 if smaller is None:
@@ -1651,9 +2317,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             "to provide a custom baseline function (e.g. PyTorch eager implementation of your kernel)."
         ) from error
 
-    def _compile_baseline_config(self, config: Config) -> CompiledConfig | Exception:
+    def _compile_baseline_config(
+        self, config: Config, *, refused: list[Exception] | None = None
+    ) -> CompiledConfig | Exception:
         """Compile a baseline attempt's ``config``: the compiled function, or
         the error the attempt fails with (code generation's, say).
+        ``refused`` collects the error with which this process's code
+        generation refused the config (``_refused_in_codegen``): what this
+        returns can be a peer rank's failure instead
+        (``_shared_baseline_failure``).
 
         With a precompile pool the backend compile first runs as a
         candidate's does, in an ``autotune_precompile`` subprocess held to
@@ -1662,11 +2334,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         only in-process, where no deadline reaches the backend compiler:
         ptxas ran for over two hours on the 8.7 MB PTX of an ``hl.rand``
         kernel's default config (block size 32) and hung a cold autotune
-        before its search began.  A precompile killed at the deadline or dead
-        from a signal (a crash the in-process compile would repeat here)
-        fails the attempt with ``_BaselineAttemptError``; one that
-        finished, failed (the attempt's run reports the failure as it always
-        has) or could not start leaves the attempt as without a pool
+        before its search began.  A precompile killed at the deadline, dead
+        from a signal (a crash the in-process compile would repeat here),
+        failed without a result, or failed with a result this process could
+        not read (either may hide such a crash) fails the attempt with
+        ``_BaselineAttemptError``; one that finished, failed with an error
+        it reported (the attempt's run reports the failure as it always has)
+        or could not start leaves the attempt as without a pool
         (``autotune_precompile`` off, or a backend such as CuTe without one).
 
         The ranks of a distributed search fail an attempt alike, so all back
@@ -1690,6 +2364,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             with _searching_candidates():
                 compiled = self.kernel.compile_config(config, allow_print=False)
         except Exception as e:
+            if refused is not None and _refused_in_codegen(e):
+                refused.append(e)
             if not pool or match_unrecoverable_runtime_error(e):
                 # No collective: the device may be in a bad state.
                 return e
@@ -1773,11 +2449,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         specialization the run then loads from the cache
         (``_create_precompile_future``).  Returns ``(failed, reported)``:
         the attempt's failure when the subprocess did not live to report --
-        killed at the deadline, with the compilers it started, or dead from
-        a signal -- or reported an unrecoverable runtime error (a spawned
-        child runs the kernel, on its own device context), and the error a
-        precompile that failed reported, both None when it finished or could
-        not start.  The precompile reports no failure itself
+        killed at the deadline, with the compilers it started, dead from a
+        signal, or failed without a result -- when it failed and its result
+        could not be read here, or when it reported an unrecoverable runtime
+        error (a spawned child runs the kernel, on its own device context);
+        and the error a precompile that failed reported, both None when it
+        finished or could not start.  The precompile reports no failure itself
         (``report_failures``): the attempt's run that follows reports it,
         once.  An unrecoverable runtime error from the host code a fork
         precompile runs in this process is raised, as for a candidate."""
@@ -1798,8 +2475,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"{future.failure_error()}, killed after {future.elapsed:.1f}s",
                 timed_out=True,
             ), None
-        if future.exit_signal is not None:
+        if future.exit_signal is not None or future.died_without_result:
             return _BaselineAttemptError(str(future.failure_error())), None
+        if future.result_unreadable and not future.ok:
+            # What the failed child reported is lost; it may have been an
+            # error this process must not repeat, so the attempt fails too.
+            return _BaselineAttemptError(
+                "the precompile subprocess's result could not be read: "
+                f"{future.failure_error()}"
+            ), None
         error = future.failure_error()
         if error is not None and match_unrecoverable_runtime_error(error):
             # The child's: this process's device is fine, so the attempt
@@ -1992,6 +2676,28 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._precompile_tmpdir = tempfile.TemporaryDirectory()
         return self._precompile_tmpdir.name
 
+    def _check_benchmark_prelude(self) -> None:
+        """A search behind a prelude takes every reading in the benchmark
+        worker, between an L2 flush and a CUDA event pair or trace marker
+        (``benchmark_prelude``): refuse the setups that time elsewhere or
+        without a flush before every call, as rotating input banks refuse
+        theirs."""
+        assert self._benchmark_prelude is not None
+        mismatch = self._benchmark_prelude.mismatch(self.args)
+        if mismatch is not None:
+            # The worker runs every candidate on the prelude's arguments:
+            # they must be the ones this search specialized and checked its
+            # candidates on (a block that covers another kernel's search, or
+            # arguments not given as the compiled function takes them).
+            raise PreludeRefused(
+                f"the benchmark prelude is not of this search's call: {mismatch}"
+            )
+        reason = benchmark_prelude_unsupported(
+            self.settings, self.config_spec, self.kernel
+        )
+        if reason is not None:
+            raise PreludeRefused(reason)
+
     def setup(self) -> None:
         """Prepare precompile tmpdir and args for spawn mode."""
         tmpdir = self._precompile_dir()
@@ -2027,6 +2733,24 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     self._precompile_baseline_post_args_path = post_args_path
                 else:
                     self._benchmark_in_process(error)
+        if self._benchmark_prelude is not None:
+            # (the checks above left the worker on: its arguments crossed)
+            prelude_path = os.path.join(tmpdir, "prelude.pt")
+            try:
+                self._benchmark_prelude.save(prelude_path)
+            except PreludeUnsupported as error:
+                raise PreludeRefused(str(error)) from error
+            self._prelude_path = prelude_path
+            self.log(
+                f"Timing every candidate behind a prelude of "
+                f"{len(self._benchmark_prelude.steps)} earlier kernel call(s), "
+                + (
+                    "in back-to-back cycles of the prelude's work and the "
+                    "candidate over rotating argument copies"
+                    if self.settings.autotune_prelude_regime == "cycle"
+                    else "run between the L2 flush and each timed call"
+                )
+            )
 
     def _benchmark_in_process(self, error: Exception) -> None:
         """Keep the benchmark and accuracy check in this process (the
@@ -2035,6 +2759,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         if self._input_bank_count > 1:
             raise InputBankError(
                 "rotating input banks require arguments that can cross the "
+                f"benchmark subprocess boundary: {error}"
+            ) from error
+        if self._benchmark_prelude is not None:
+            raise PreludeRefused(
+                "a benchmark prelude requires arguments that can cross the "
                 f"benchmark subprocess boundary: {error}"
             ) from error
         self._args_unpicklable = True
@@ -2141,10 +2870,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         Rank-specialized distributed code can produce a different source
         partition on each rank. Keeping every rank's benchmark loop identical
-        is more important than deduplicating those uncommon searches.
+        is more important than deduplicating those uncommon searches. Not
+        inside ``fresh_source_timings``, whose batches ask for timings.
         """
         return (
-            self.config_spec.backend.should_deduplicate_generated_sources(
+            not self._fresh_source_timings
+            and self.config_spec.backend.should_deduplicate_generated_sources(
                 self.config_spec
             )
             and not dist.is_initialized()
@@ -2369,7 +3100,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         )
 
     def _render_jobs(self) -> int:
-        """Render workers alive at once.
+        """Render workers alive at once (but for workers given up after
+        their kill: ``RenderFuture._reap_killed``).
 
         The precompile job setting when given; otherwise the CPUs this
         process may run on, shared between the autotuning processes of the
@@ -2381,6 +3113,36 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return max(1, jobs)
         jobs = _available_cpus() // _local_rank_count()
         return max(1, min(jobs, _RENDER_POOL_DEFAULT_MAX_JOBS))
+
+    @staticmethod
+    def _needs_render_worker(kernel: BoundKernel[Any], config: Config) -> bool:
+        """Whether ``config`` gets a render worker.
+
+        Asked for the whole batch before its first compile. The worker is
+        handed the config as the batch has it, and its source is cached
+        under that config: the worker, the cache and the parent's compile
+        then each normalize it once, from the same config, and reach one
+        key. (A normalized config is not handed on: normalizing it again
+        need not give it back.)
+
+        No worker for
+
+        - a config the kernel has compiled;
+        - a config this cannot answer for, whatever the error (a rejected
+          knob, a malformed value): a worker would fail on it in the same
+          way. This runs for the whole batch before its first config is
+          compiled, so the error is left to the parent's compile of that
+          config, which reports it as that config's failure. (Where the
+          failure handler itself cannot take the config, the batch still
+          ends, as it did: a value JSON cannot encode on a backend that
+          deduplicates sources, or a float that is not finite where the
+          failure message is formatted with a CuTe structural policy.)
+        """
+        try:
+            # The key ``compile_config`` looks up.
+            return kernel._normalized_config_copy(config) not in kernel._compile_cache
+        except Exception:
+            return False
 
     def _render_ahead(self, configs: list[Config]) -> RenderAhead | None:
         """Start rendering ``configs`` in forked workers, or None for inline."""
@@ -2400,7 +3162,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             facts=self._cuda_facts,
             result_path=self._next_precompile_result_path,
             log=self.log,
-            already_compiled=kernel.has_compiled_config,
+            needs_worker=[
+                self._needs_render_worker(kernel, config) for config in configs
+            ],
         )
 
     def benchmark(
@@ -2460,6 +3224,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         ``compile_time`` is the precompile future's wall time with a pool;
         when streaming it is the in-process ``compile_config`` wall time
         (code generation and module load, not a later JIT at first call).
+
+        A benchmark worker that survives its kill ends the batch with
+        ``BenchmarkWorkerUnkillable``. The error names the position of the
+        config that worker was timing (``fn_index``) and carries what the
+        batch knows of each of its configs by then (``batch_results``): the
+        reading or the failure of a config it has settled, the failure of a
+        config whose precompile failed, and ``None`` for every other config.
+        With a pool the batch compiles ahead, so a config after the one
+        under test can be among those that failed.
         """
         self._no_viable_config_error = None
         self.batch_configs_started = 0
@@ -2581,7 +3354,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             every rank times the same configs and the timing loop's per-config
             collectives pair them."""
             attempted: list[int] = []
-            for i in unit:
+
+            def compile_one(i: int) -> bool:
+                """Generate config ``i``'s code; False once the budget stops
+                the batch."""
                 # Past the budget, a few more candidates still compile while
                 # the search has no successful measurement (streaming times
                 # each at once; with a pool, only while nothing in the batch
@@ -2593,7 +3369,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 exceeded, stop = self._budget_step_synced(protected=protected)
                 if stop:
-                    break
+                    return False
                 if exceeded:
                     exemptions["compile"] += 1
                 attempted.append(i)
@@ -2610,7 +3386,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 if rendered is not None and rendered.status == "ok":
                     assert renders is not None and rendered.code is not None
-                    renders.kernel.prime_rendered_code(config, rendered.code)
+                    renders.kernel.prime_rendered_code(
+                        config, rendered.code, rendered.record
+                    )
+                    # The kernel has the source now; the batch's futures live
+                    # until it is timed and need not hold every source too.
+                    rendered.code = None
                     self._render_fork_only_failures = 0
                 elif rendered is not None and rendered.status == "timeout":
                     # Rendering in-process now costs the same render again; a
@@ -2668,8 +3449,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                                 "candidates in-process."
                             )
                 except Exception as e:
-                    if worker_failed:
+                    if worker_failed or (
+                        rendered is not None and rendered.status == "cached"
+                    ):
                         # The parent fails too: a real failure of the config.
+                        # So is that of a config that was given no worker
+                        # (one the provider could not answer for; a compiled config
+                        # does not fail here): its worker would have failed.
                         self._render_fork_only_failures = 0
                     results[i] = results[i]._replace(completed_at=time.perf_counter())
                     no_viable_config = (
@@ -2682,22 +3468,38 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     maybe_dump_triton_failure(
                         self.kernel, config, e, captured_output=captured[0] or None
                     )
-                    if not self.settings.autotune_ignore_errors:
-                        action = self.config_spec.backend.classify_autotune_exception(
-                            e
-                        ) or classify_triton_exception(e)
-                        log = self.log.debug if action == "debug" else self.log.warning
-                        log(
-                            "Skipping config that failed to compile: "
-                            f"{self.kernel.format_kernel_decorator(config, self.settings)}",
-                            exc_info=True,
-                        )
+                    log_candidate_compile_failure(
+                        self.log,
+                        self.settings,
+                        self.config_spec.backend,
+                        e,
+                        "Skipping config that failed to compile: "
+                        f"{self.kernel.format_kernel_decorator(config, self.settings)}",
+                    )
                     if first_error["value"] is None:
                         first_error["value"] = e
                     if no_viable_config:
                         if raise_if_no_viable_config:
                             raise
                         self._no_viable_config_error = e
+                return True
+
+            # With a pool the whole batch's code is generated here, serially,
+            # before the first precompile starts: seconds per config for a
+            # large kernel, so the batch gets a bar of its own. A streamed
+            # unit is one config, which the per-unit bar already reports.
+            with contextlib.closing(
+                iter_with_progress(
+                    unit,
+                    total=len(unit),
+                    description=f"{desc} generating code",
+                    enabled=self.settings.autotune_progress_bar and not streaming,
+                )
+            ) as codegen_progress:
+                for i in codegen_progress:
+                    # A budget stop or an error closes the bar where it is.
+                    if not compile_one(i):
+                        break
 
             # Every rank attempted the same configs (the budget's stop is
             # agreed); code generation can still fail on one rank only (its
@@ -2795,11 +3597,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 if futures is None:
                     return inline_compile_times.get(valid_indices[index])
                 future = futures[index]
-                return (
-                    future.elapsed
-                    if future.process is not None and future.started
-                    else None
-                )
+                # Only a future whose child ran has a compile time.
+                return future.elapsed if future.ran_child else None
 
             def record_untimed_result(
                 index: int, is_working: bool, reason: str
@@ -2936,14 +3735,38 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     source_hash is not None
                     and source_hash in self._compiler_seed_source_hashes
                 )
-                if compiler_seed_source and source_hash is not None:
-                    perf = self._benchmark_function(
-                        config,
-                        fn,
-                        effective_source_hash=source_hash,
-                    )
-                else:
-                    perf = self._benchmark_function(config, fn)
+                try:
+                    if compiler_seed_source and source_hash is not None:
+                        perf = self._benchmark_function(
+                            config,
+                            fn,
+                            effective_source_hash=source_hash,
+                        )
+                    else:
+                        perf = self._benchmark_function(config, fn)
+                except BenchmarkWorkerUnkillable as error:
+                    # the worker that could not be reaped ran this config;
+                    # the batch returns nothing, so what it knows goes
+                    # along: every result it has settled, and the failed
+                    # precompile of a config it has not reached (the loop
+                    # times none of those). With a pool both can be of a
+                    # config after this one.
+                    error.fn_index = result_index
+                    known = [
+                        None
+                        if result.completed_at is None
+                        else _abandoned_batch_reading(result)
+                        for result in results
+                    ]
+                    for later in range(index + 1, len(valid_indices)):
+                        if not is_workings[later]:
+                            known[valid_indices[later]] = IsolatedBenchmarkFailure(
+                                "timeout"
+                                if precompile_status[later] == "timeout"
+                                else "error"
+                            )
+                    error.batch_results = tuple(known)
+                    raise
                 current_accuracy_failure = (
                     deduplicate_sources
                     and len(self._accuracy_failure_config_ids) > accuracy_failure_count
@@ -3137,6 +3960,33 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # None means the subprocess path could not handle this config
             # (e.g., serialization failed); fall through to in-process.
 
+        if self.trace_search_candidates:
+            # The search reads its candidates from the CUDA activity trace in
+            # the benchmark worker. A candidate the worker cannot take has no
+            # reading, as one whose traced window cannot be read
+            # (``KernelTraceUnreadable``): the in-process timer reads with
+            # CUDA events, on another scale than the readings it would be
+            # compared with.
+            self.log.warning(
+                f"No reading of {config!r}: the benchmark worker cannot time "
+                "it, and this search reads its candidates from the CUDA "
+                "activity trace"
+            )
+            self._record_worker_failure(config, "error")
+            return inf
+
+        if self._benchmark_prelude is not None:
+            # Likewise behind a prelude: the in-process timer would time the
+            # candidate alone, in another L2 state than the readings it
+            # would be compared with.
+            self.log.warning(
+                f"No reading of {config!r}: the benchmark worker cannot time "
+                "it, and this search times its candidates behind a prelude"
+            )
+            self._record_worker_failure(config, "error")
+            self._prelude_failures += 1
+            return inf
+
         if self._input_bank_count > 1:
             raise exc.InvalidAPIUsage(
                 "rotating input banks cannot fall back to in-process benchmarking"
@@ -3257,17 +4107,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         benchmark_callable,
                         return_mode="median",
                         warmup=1,
-                        rep=50,
+                        rep=CANDIDATE_WINDOW_MS,
                         process_group_name=self.kernel.env.process_group_name,
                         probe_long_kernel=self._probe_long_kernel(),
                         pre_warmed=True,
+                        **self.replay_timer_kwargs(benchmark_runner, candidate=True),
                     )
                 else:
                     res = benchmark_runner(
                         benchmark_callable,
                         return_mode="median",
                         warmup=1,
-                        rep=50,
+                        rep=CANDIDATE_WINDOW_MS,
                         process_group_name=self.kernel.env.process_group_name,
                     )
             res = sync_object(
@@ -3291,14 +4142,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 e,
                 captured_output=_captured_output[0] or None,
             )
-            if match_unrecoverable_runtime_error(e):
+            message = runtime_error_message(e)
+            if match_unrecoverable_runtime_error(message):
                 self.kernel.maybe_log_repro(self.log.error, self.args, config)
                 raise exc.TritonUnrecoverableRuntimeError(
-                    reason=str(e),
+                    reason=message,
                     decorator=self.kernel.format_kernel_decorator(
                         config, self.settings
                     ),
-                    error=f"{type(e).__qualname__}: {e}",
+                    error=f"{type(e).__qualname__}: {message}",
                     isolation=self._in_process_benchmark_reason(),
                 ) from e
             _backend = getattr(getattr(self, "config_spec", None), "backend", None)
@@ -3319,7 +4171,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 self.kernel.maybe_log_repro(self.log.error, self.args, config)
                 raise exc.TritonError(
-                    error=f"{type(e).__qualname__}: {e}",
+                    error=f"{type(e).__qualname__}: {message}",
                     decorator=decorator,
                     code=SUPPRESSED_TRITON_CODE_MSG,
                 ) from e
@@ -3344,7 +4196,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     config,
                     prefix=f"Generated Triton code for {decorator}:",
                 )
-                self.log.debug(f"Benchmarking failed: {type(e).__name__}: {e}")
+                self.log.debug(f"Benchmarking failed: {type(e).__name__}: {message}")
                 self.kernel.maybe_log_repro(self.log.debug, self.args, config)
 
             self._record_compile_failure(config, e)
@@ -3396,7 +4248,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 latency = self._run_subprocess_benchmark_job(
                     fn,
                     warmup=1,
-                    rep=50,
+                    rep=CANDIDATE_WINDOW_MS,
                     fixed_repetitions=retry_repetitions,
                 )
             if latency is None:
@@ -3416,7 +4268,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return inf
         except BenchmarkSubprocessError as e:
             # Timeout or unexpected worker exit; skip config and continue.
-            self.log.warning(f"Benchmark subprocess failed for {config!r}: {e}")
+            self.log.warning(
+                f"Benchmark subprocess failed for {config!r}: {runtime_error_message(e)}"
+            )
             if isinstance(e, BenchmarkTimeout):
                 self._warn_timed_out_role(
                     config, e, retried_repetitions=retried_repetitions
@@ -3426,25 +4280,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "timeout" if isinstance(e, BenchmarkTimeout) else "error",
             )
             return inf
-        except Exception as e:
-            e.__traceback__ = None
-            if match_unrecoverable_runtime_error(e):
-                # Worker is already killed; parent CUDA is unaffected.
-                # Skip this config and continue the search.
-                decorator = self.kernel.format_kernel_decorator(config, self.settings)
-                self.log.warning(
-                    f"Skipping config that triggered an unrecoverable runtime "
-                    f"error in the benchmark subprocess: "
-                    f"{type(e).__qualname__}: {e}\n  Config: {decorator}"
-                )
-                self.kernel.maybe_log_repro(self.log.warning, self.args, config)
-                self._record_compile_failure(config, e)
-                return inf
-            self.log.debug(
-                f"Benchmark subprocess raised for {config!r}: {type(e).__name__}: {e}"
-            )
-            self._record_compile_failure(config, e)
+        except KernelTraceUnreadable as e:
+            # The search reads its candidates from the trace and this window
+            # gave no reading there: the candidate has none, as one whose
+            # job failed in the worker (an event reading would sit on
+            # another scale than the readings it is compared with).
+            self.log.warning(f"No reading of {config!r}: {runtime_error_message(e)}")
+            self._record_worker_failure(config, "error")
             return inf
+        except PreludeFailed as e:
+            # The prelude's failure, not the candidate's: no reading, and
+            # no compile failure charged to the config's values.
+            self.log.warning(f"No reading of {config!r}: {runtime_error_message(e)}")
+            self._record_worker_failure(config, "error")
+            self._prelude_failures += 1
+            return inf
+        except Exception as e:
+            return self._skip_subprocess_candidate(config, e, "benchmark")
 
         if self.settings.autotune_accuracy_check:
             try:
@@ -3453,7 +4305,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 raise
             except BenchmarkSubprocessError as e:
                 self.log.warning(
-                    f"Accuracy check subprocess failed for {config!r}: {e}"
+                    f"Accuracy check subprocess failed for {config!r}: {runtime_error_message(e)}"
                 )
                 self._record_worker_failure(
                     config,
@@ -3461,27 +4313,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 return inf
             except Exception as e:
-                e.__traceback__ = None
-                if match_unrecoverable_runtime_error(e):
-                    # Worker is already killed; parent CUDA is unaffected.
-                    # Skip this config and continue the search.
-                    decorator = self.kernel.format_kernel_decorator(
-                        config, self.settings
-                    )
-                    self.log.warning(
-                        f"Skipping config that triggered an unrecoverable runtime "
-                        f"error in the accuracy check subprocess: "
-                        f"{type(e).__qualname__}: {e}\n  Config: {decorator}"
-                    )
-                    self.kernel.maybe_log_repro(self.log.warning, self.args, config)
-                    self._record_compile_failure(config, e)
-                    return inf
-                self.log.debug(
-                    f"Accuracy check subprocess raised for {config!r}: "
-                    f"{type(e).__name__}: {e}"
-                )
-                self._record_compile_failure(config, e)
-                return inf
+                return self._skip_subprocess_candidate(config, e, "accuracy check")
 
             if accuracy_result is not None:
                 if not accuracy_result.ok:
@@ -3508,6 +4340,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 working_args = self.args
             try:
                 with capture_output():
+                    # As before every run the accuracy check judges, where
+                    # the poison's claims are exact (the allocator's default
+                    # configuration). Elsewhere this run is judged without
+                    # the poison, as it always was, rather than made to
+                    # reserve memory on every call (KNOWN_GAPS.md,
+                    # poison-claims-under-configured-allocator).
+                    poison_cached_device_memory(self.kernel.env.device, only_exact=True)
                     output = fn(*working_args)
                     synchronize_device()
                 if not self._validate_against_baseline(config, output, working_args):
@@ -3515,20 +4354,21 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     return inf
             except Exception as e:
                 e.__traceback__ = None
-                if match_unrecoverable_runtime_error(e):
+                message = runtime_error_message(e)
+                if match_unrecoverable_runtime_error(message):
                     # This ran in the parent process, so the IMA poisoned
                     # the parent CUDA context; the search cannot continue.
                     self.kernel.maybe_log_repro(self.log.error, self.args, config)
                     raise exc.TritonUnrecoverableRuntimeError(
-                        reason=str(e),
+                        reason=message,
                         decorator=self.kernel.format_kernel_decorator(
                             config, self.settings
                         ),
-                        error=f"{type(e).__qualname__}: {e}",
+                        error=f"{type(e).__qualname__}: {message}",
                         isolation=self._in_process_benchmark_reason(),
                     ) from e
                 self.log.debug(
-                    f"Accuracy check raised for {config!r}: {type(e).__name__}: {e}"
+                    f"Accuracy check raised for {config!r}: {type(e).__name__}: {message}"
                 )
                 self._record_compile_failure(config, e)
                 return inf
@@ -3538,6 +4378,35 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self._clear_jit_fast_path_caches(fn)
 
         return float(latency)
+
+    def _skip_subprocess_candidate(
+        self, config: Config, error: Exception, phase: str
+    ) -> float:
+        error.__traceback__ = None
+        message = runtime_error_message(error)
+        if match_unrecoverable_runtime_error(message):
+            # The worker was retired; the parent's context can continue.
+            decorator = self.kernel.format_kernel_decorator(config, self.settings)
+            self.log.warning(
+                f"Skipping config that triggered an unrecoverable runtime error in the "
+                f"{phase} subprocess: {type(error).__qualname__}: {message}\n  Config: {decorator}"
+            )
+            self.kernel.maybe_log_repro(self.log.warning, self.args, config)
+        elif phase == "benchmark" and job_phase(error) != PHASE_COMPILED:
+            # The timing job's compile and first call, which a backend that
+            # does not precompile runs in the worker: an invalid config is
+            # expected to fail there, and the summary counts it ("configs
+            # failed to compile or run"). An error raised before the job ran
+            # (a wrapper that cannot be serialized under input banks) has no
+            # phase either. An accuracy check that raises is always reported.
+            self.log.debug(
+                f"{phase.capitalize()} subprocess raised for {config!r}: "
+                f"{type(error).__name__}: {message}"
+            )
+        else:
+            self._report_worker_exception(phase.capitalize(), config, error)
+        self._record_compile_failure(config, error)
+        return inf
 
     def _run_candidate_benchmark_job(
         self, config: Config, fn: CompiledConfig
@@ -3552,7 +4421,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         confirms it.
         """
         try:
-            return self._run_subprocess_benchmark_job(fn, warmup=1, rep=50)
+            return self._run_subprocess_benchmark_job(
+                fn, warmup=1, rep=CANDIDATE_WINDOW_MS
+            )
         except BenchmarkCompileTimeout as error:
             if error.cold_start_seconds is None or self.budget_exceeded_fn():
                 raise
@@ -3561,7 +4432,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"compile deadline ({error}) as the first job of a fresh worker "
                 f"that took {error.cold_start_seconds:.1f}s to start"
             )
-        return self._run_subprocess_benchmark_job(fn, warmup=1, rep=50)
+        return self._run_subprocess_benchmark_job(fn, warmup=1, rep=CANDIDATE_WINDOW_MS)
 
     def _run_subprocess_accuracy_check_job(
         self, fn: CompiledConfig
@@ -3605,9 +4476,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 ),
             )
         except CompiledFunctionLoadError as error:
-            if self._input_bank_count > 1:
-                # Rotating banks cannot fall back in-process. Reject only this
-                # candidate, keeping the worker available for later wrappers.
+            if self._input_bank_count > 1 or self._benchmark_prelude is not None:
+                # Rotating banks and a search behind a prelude cannot fall
+                # back in-process. Reject only this candidate, keeping the
+                # worker available for later wrappers.
                 raise
             self._disable_unloadable_benchmark_worker(error)
             return None
@@ -3646,9 +4518,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             mutated_arg_indices=tuple(self.mutated_arg_indices),
             l2_flush_mode=l2_flush_mode,
             input_banks=self._input_bank_count,
+            prelude_path=self._prelude_path,
+            prelude_regime=self.settings.autotune_prelude_regime,
+            # (the search's ``autotune_l2_flush_sweep`` block)
+            l2_flush_sweep=l2_flush_sweep_enabled(),
+            # the final selection names its windows' regime; the search's
+            # candidates and re-timings (no regime named) follow its timer
+            trace_kernel_durations=(
+                self.trace_search_candidates and l2_flush_mode is None
+            ),
         )
         if timeout is None:
             timeout = float(self.settings.autotune_benchmark_timeout)
+        if not job.use_wall_clock and (
+            job.trace_kernel_durations or job.l2_flush_mode == "kernel"
+        ):
+            # the window runs a profiling session in the worker
+            self.worker_profiled = True
         try:
             return float(
                 worker.run(
@@ -3658,9 +4544,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
             )
         except CompiledFunctionLoadError as error:
-            if self._input_bank_count > 1:
-                # Rotating banks cannot fall back in-process. Reject only this
-                # candidate, keeping the worker available for later wrappers.
+            if self._input_bank_count > 1 or self._benchmark_prelude is not None:
+                # Rotating banks and a search behind a prelude cannot fall
+                # back in-process. Reject only this candidate, keeping the
+                # worker available for later wrappers.
                 raise
             self._disable_unloadable_benchmark_worker(error)
             return None
@@ -3715,6 +4602,54 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f"falling back in-process: {error}"
         )
 
+    def replay_timer_kwargs(
+        self, timer: object, *, candidate: bool = False
+    ) -> ReplayTimerArgs:
+        """What ``do_bench`` or ``interleaved_bench`` (``timer``) takes to
+        read a call from the batched graph replays of a search that settled
+        on them (``replay_search_candidates``); nothing for another timer or
+        search.
+
+        A reading that the search compares with others it holds (a
+        re-timing, a final-selection window) comes from such a batch or is
+        none, ``inf``: ``replay_batch_only`` of ``do_bench``, and what
+        ``interleaved_bench`` does with ``replay_batch_us``. The first
+        reading of a ``candidate`` is the exception. One whose launch
+        cannot be captured is read with CUDA events (``do_bench``,
+        ``_maybe_cudagraph_replay``), above the replays by the launch's
+        host time, and one whose batch cannot be captured from single
+        replays, above them by a graph launch, never below: the candidate
+        has a reading and ranks behind where its kernel would. One whose
+        first flushed replay outlasts the timer's windows, where the
+        backend probes for long kernels (``_probe_long_kernel``), is read
+        from that replay, with its flush and its graph launch: above a
+        launch of 50 ms or more by what one flush takes (about 0.04 ms on
+        a GB300, under a thousandth of the launch), which no batch of a
+        short kernel comes near."""
+        if not self.replay_search_candidates or timer not in (
+            do_bench,
+            interleaved_bench,
+        ):
+            return {}
+        kwargs: ReplayTimerArgs = {
+            "default_cudagraph": True,
+            "replay_batch_us": SEARCH_REPLAY_BATCH_US,
+        }
+        if timer is do_bench and not candidate:
+            kwargs["replay_batch_only"] = True
+        return kwargs
+
+    def benchmark_worker_started(self) -> bool:
+        """Whether this provider runs its jobs in a benchmark worker: one
+        was started (for a candidate, an accuracy check or a probe) and was
+        not dropped or disabled since.  Its process may be down: a job that
+        timed out or left a sticky device error killed it, or the provider
+        replaced it after a profiling session
+        (``restart_profiled_benchmark_worker``), and the next job respawns
+        it.  So the answer does not depend on what the last candidate was (a
+        source alias runs no job and respawns nothing)."""
+        return self._benchmark_worker is not None
+
     def steady_window_benchmark_available(self) -> bool:
         """Whether finalists can be timed in the killable benchmark worker."""
         return (
@@ -3731,9 +4666,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             available = False
             if self.steady_window_benchmark_available():
                 device = _cuda_device_of(self.args)
+                # the probe runs a profiling session in the worker
+                self.worker_profiled = True
                 try:
                     reason = self._get_benchmark_worker().run(
-                        KernelTimerProbeJob(None if device is None else device.index),
+                        KernelTimerProbeJob(
+                            None if device is None else device.index,
+                            # (behind a prelude the trace must split its
+                            # work off too, and under the search's sweep
+                            # the sweep)
+                            prelude_path=self._prelude_path,
+                            l2_flush_sweep=l2_flush_sweep_enabled(),
+                        ),
                         timeout=float(self.settings.autotune_benchmark_timeout),
                     )
                 except BenchmarkWorkerUnkillable:
@@ -3759,11 +4703,41 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._worker_kernel_timer = available
         return self._worker_kernel_timer
 
+    def restart_profiled_benchmark_worker(self) -> None:
+        """Give the benchmark worker a new process if a profiling session
+        was asked of its current one (``worker_profiled``); the next job
+        starts it, as after a job that ran into the timeout.
+
+        A session leaves the activity API attached to its process, and CUDA
+        events then read every launch of that process longer: on a B200 a
+        short Triton kernel's launch read 16.1 us in a new process and
+        19.1 us after one session in it. A search that tried the trace and
+        goes on with CUDA events (``PopulationBasedSearch._settle_candidate_timer``)
+        read its initial population before the session, so candidates timed
+        in that process would read about 3 us above it there, a fifth of
+        that kernel's reading and more of a shorter one's. The worker itself
+        stays (``benchmark_worker_started``), and so does the probe's answer
+        (``worker_kernel_timer_available``, asked once per provider): a
+        ``kernel`` or traced window checks its own process again
+        (``BenchmarkJob``) and gives no reading where the new one cannot
+        trace. A worker that survives its kill raises
+        ``BenchmarkWorkerUnkillable``.
+        """
+        if self.worker_profiled and self._benchmark_worker is not None:
+            self._benchmark_worker.shutdown()
+        self.worker_profiled = False
+
     def private_argument_copies_affordable(self, count: int) -> bool:
         """Whether ``count`` private copies of the kernel arguments fit on the
         device next to the originals and leave room for rotating input banks
         (CUDA tensors only; other devices share)."""
         if self._private_argument_copies_disabled:
+            return False
+        if self._benchmark_prelude is not None:
+            # The prelude's work hands every finalist its arguments, written
+            # anew behind each flush, and every window first displaces the
+            # lines earlier ones pinned (``do_bench``): copies would keep
+            # nothing more apart.
             return False
         tensors = [
             tensor
@@ -3871,8 +4845,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         timings: list[IsolatedBenchmarkTiming] = []
         for index, (fn, args_slot) in enumerate(zip(fns, args_slots, strict=True)):
+            if self._isolated_timings_budgeted and self.budget_exceeded_fn():
+                # not timed (``isolated_timings_within_budget``): the caller
+                # keeps the reading it has
+                timings.append(None)
+                continue
             if fresh_process and self._benchmark_worker is not None:
-                self._shutdown_isolated_worker(index - 1 if index else None)
+                self._shutdown_isolated_worker(index - 1 if index else None, timings)
             try:
                 try:
                     timing = self._run_subprocess_benchmark_job(
@@ -3889,8 +4868,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         ),
                     )
                 except BenchmarkWorkerUnkillable as error:
-                    # the worker that could not be reaped ran this candidate
+                    # the worker that could not be reaped ran this candidate;
+                    # the batch returns nothing, so what it read goes along
                     error.fn_index = index
+                    error.batch_results = tuple(timings)
                     raise
                 except InputBankMemoryError as error:
                     if args_slot is not None:
@@ -3905,25 +4886,42 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 except InputBankError:
                     raise
                 except BenchmarkTimeout as e:
-                    self.log.warning(f"{self._isolated_failure_subject(fn, desc)}: {e}")
+                    self.log.warning(
+                        f"{self._isolated_failure_subject(fn, desc)}: {runtime_error_message(e)}"
+                    )
                     self._autotune_metrics.num_isolated_rebenchmark_timeouts += 1
                     timings.append(IsolatedBenchmarkFailure("timeout"))
                     continue
-                except BenchmarkSubprocessError as e:
-                    # A compile deadline or a dead worker: the candidate was
-                    # measured before, so its earlier timing is kept.
-                    self.log.warning(f"{self._isolated_failure_subject(fn, desc)}: {e}")
+                except (
+                    BenchmarkSubprocessError,
+                    KernelTraceUnreadable,
+                    PreludeFailed,
+                ) as e:
+                    # A compile deadline, a dead worker or a window the trace
+                    # could not read: the candidate was measured before, so
+                    # its earlier timing is kept.
+                    self.log.warning(
+                        f"{self._isolated_failure_subject(fn, desc)}: {runtime_error_message(e)}"
+                    )
                     timing = None
                 except Exception as e:
                     e.__traceback__ = None
-                    if match_unrecoverable_runtime_error(e):
-                        self.log.warning(f"{desc} sticky CUDA error skipped: {e}")
+                    # A restored exception keeps its original type, including
+                    # a possibly broken __str__. Classify and log the same text.
+                    message = runtime_error_message(e)
+                    if match_unrecoverable_runtime_error(message):
+                        self.log.warning(f"{desc} sticky CUDA error skipped: {message}")
                         # The confirmation re-ran a previously accepted candidate in
                         # an isolated worker; a sticky CUDA error means that config is
                         # still unsafe, so remove it from contention.
                         timings.append(IsolatedBenchmarkFailure("error"))
                         continue
-                    self.log.debug(f"{desc} subprocess raised: {type(e).__name__}: {e}")
+                    self._report_worker_exception(
+                        desc,
+                        self._isolated_candidate_configs.get(id(fn)),
+                        e,
+                        retiming=True,
+                    )
                     timing = None
                 # A wrapper-load failure disables the worker because later
                 # candidates may depend on the same unavailable source module.
@@ -3935,17 +4933,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 timings.append(None if timing is None else float(timing))
             finally:
                 if fresh_process and self._benchmark_worker is not None:
-                    self._shutdown_isolated_worker(index)
+                    self._shutdown_isolated_worker(index, timings)
         return timings
 
-    def _shutdown_isolated_worker(self, fn_index: int | None) -> None:
+    def _shutdown_isolated_worker(
+        self,
+        fn_index: int | None,
+        batch_results: Sequence[IsolatedBenchmarkTiming] = (),
+    ) -> None:
         """Shut the isolated worker down; a worker that cannot be reaped names
-        the batch position of the candidate it last ran."""
+        the batch position of the candidate it last ran and carries
+        ``batch_results``, what that batch has read."""
         assert self._benchmark_worker is not None
         try:
             self._benchmark_worker.shutdown()
         except BenchmarkWorkerUnkillable as error:
             error.fn_index = fn_index
+            error.batch_results = tuple(batch_results)
             raise
         finally:
             self._benchmark_worker = None
@@ -3970,6 +4974,12 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
     ) -> None:
         if not isinstance(args, _MultiShapeAutotuneArgs):
             raise TypeError("MultiShapeBenchmarkProvider requires multi-shape args")
+        if active_prelude() is not None:
+            # A prelude precedes one call of one kernel on one set of
+            # arguments (``benchmark_prelude``).
+            raise exc.InvalidAPIUsage(
+                "a benchmark prelude cannot time a multi-shape search"
+            )
         from .metrics import AutotuneMetrics
 
         self.kernel = kernel
@@ -4038,6 +5048,15 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 total, kept = failures.get(pair, (0, first))
                 failures[pair] = (total + failed, kept)
         return _unmeasured_config_values(measured, failures)
+
+    def settles_source_aliases(self) -> bool:
+        # A joint result of ``benchmark`` is a reading of every shape: "ok",
+        # "error" or "timeout".  A child may settle a shape's source with
+        # its record, but two configs are one kernel only when every shape's
+        # source agrees, which no status of the joint result says.  (The
+        # repairs a flash search collects are "deduplicated": that search
+        # runs its own alias policy.)
+        return False
 
     def take_effective_source_repairs(self) -> MutableMapping[Config, BenchmarkResult]:
         repairs = self._effective_source_repairs
@@ -4153,7 +5172,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 functools.partial(baseline_fn, *reference_args),
                 return_mode="median",
                 warmup=1,
-                rep=50,
+                rep=CANDIDATE_WINDOW_MS,
                 process_group_name=child.kernel.env.process_group_name,
             )
         except Exception as error:
@@ -4257,24 +5276,52 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 len(child._worker_failure_config_ids),
                 child._autotune_metrics.num_unique_sources,
                 child._autotune_metrics.num_source_deduplications,
+                child._autotune_metrics.num_worker_job_exceptions,
+                child._autotune_metrics.num_isolated_rebenchmark_exceptions,
             )
             for child in self.children
         ]
-        child_results = [
-            self._benchmark_child(
-                child,
-                materialized,
-                desc=f"{desc} shape {index + 1}",
-                case_index=index,
-                raise_if_no_viable_config=raise_if_no_viable_config,
-            )
-            for index, child in enumerate(self.children)
-        ]
+        child_results: list[list[BenchmarkResult]] = []
+        for index, child in enumerate(self.children):
+            try:
+                child_results.append(
+                    self._benchmark_child(
+                        child,
+                        materialized,
+                        desc=f"{desc} shape {index + 1}",
+                        case_index=index,
+                        raise_if_no_viable_config=raise_if_no_viable_config,
+                    )
+                )
+            except BenchmarkWorkerUnkillable as error:
+                # The child numbers the batch of its shape; the caller's
+                # batch is the joint one over ``configs``.
+                self._number_abandoned_batch(
+                    error, child_results, valid_indices, len(configs)
+                )
+                raise
         # Child retries can repair an aggregate result from an earlier batch.
         # Consume those repairs before the current row replaces the stored
         # multi-shape measurement for the same materialized config.
         if self._collect_effective_source_repairs:
             self._collect_child_effective_source_repairs()
+        # Jobs, not configs: each shape's job that raised is one, in a
+        # re-timing (``record_results`` unset) as much as in a first timing.
+        # The children warn about their jobs (``_report_worker_exception``);
+        # the search's summary counts them from here.
+        for child, (
+            *_,
+            before_job_exceptions,
+            before_rebenchmark_exceptions,
+        ) in zip(self.children, child_metric_snapshots, strict=True):
+            self._autotune_metrics.num_worker_job_exceptions += (
+                child._autotune_metrics.num_worker_job_exceptions
+                - before_job_exceptions
+            )
+            self._autotune_metrics.num_isolated_rebenchmark_exceptions += (
+                child._autotune_metrics.num_isolated_rebenchmark_exceptions
+                - before_rebenchmark_exceptions
+            )
         if record_results:
             accuracy_failure_ids: set[int] = set()
             compile_failure_ids: set[int] = set()
@@ -4285,6 +5332,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 before_worker,
                 before_unique_sources,
                 before_source_deduplications,
+                *_,
             ) in zip(self.children, child_metric_snapshots, strict=True):
                 accuracy_failure_ids.update(
                     child._accuracy_failure_config_ids[before_accuracy:]
@@ -4309,12 +5357,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             original = configs[config_index]
             row = [child[child_config_index] for child in child_results]
             timings = [result.perf for result in row]
-            valid = all(
-                _benchmark_status_succeeded(result.status)
-                and math.isfinite(result.perf)
-                and result.perf > 0
-                for result in row
-            )
+            valid = all(_benchmark_result_has_reading(result) for result in row)
             perf = (
                 _aggregate_multi_shape_timings(
                     timings,
@@ -4512,6 +5555,43 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
         ) or classify_triton_exception(error)
         return child.settings.autotune_ignore_errors or action == "debug"
 
+    @staticmethod
+    def _number_abandoned_batch(
+        error: BenchmarkWorkerUnkillable,
+        rows: Sequence[Sequence[BenchmarkResult]],
+        valid_indices: Sequence[int],
+        count: int,
+    ) -> None:
+        """Give ``error``, which ended the batch of one shape, the numbering
+        of the joint batch over ``count`` configs and what that batch read.
+
+        The child numbers the materialized configs, whose positions in the
+        joint batch are ``valid_indices``, and its ``batch_results`` are the
+        readings of its shape; ``rows`` are the results of the shapes before
+        it. A config failed in the joint batch when it failed on a shape, as
+        a timeout when it timed out on one, or when it is invalid for the
+        anchor shape and was not materialized. No other config has a joint
+        reading: the batch did not time every shape.
+        """
+        materialized = set(valid_indices)
+        joint: list[IsolatedBenchmarkTiming] = [
+            None if position in materialized else IsolatedBenchmarkFailure("error")
+            for position in range(count)
+        ]
+        shapes = [
+            *([_abandoned_batch_reading(result) for result in row] for row in rows),
+            error.batch_results,
+        ]
+        for readings in shapes:
+            for position, reading in zip(valid_indices, readings, strict=False):
+                if isinstance(reading, IsolatedBenchmarkFailure) and (
+                    joint[position] is None or reading.status == "timeout"
+                ):
+                    joint[position] = reading
+        if error.fn_index is not None:
+            error.fn_index = valid_indices[error.fn_index]
+        error.batch_results = tuple(joint)
+
     def _record_aggregate_result(
         self,
         config: Config,
@@ -4591,12 +5671,18 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
     ) -> list[float]:
         if self.budget_exceeded_fn():
             return list(previous_timings)
-        results = self._benchmark(
-            configs,
-            desc=desc,
-            record_results=False,
-            check_budget=False,
-        )
+        # A re-timing asks every shape for a new reading.  A child that
+        # deduplicates generated sources would answer each config with the
+        # first reading of its source and time nothing.
+        with contextlib.ExitStack() as fresh:
+            for child in self.children:
+                fresh.enter_context(child.fresh_source_timings())
+            results = self._benchmark(
+                configs,
+                desc=desc,
+                record_results=False,
+                check_budget=False,
+            )
         if self.log.trace_enabled:
             for result in results:
                 self._record_rebenchmark_result(result)

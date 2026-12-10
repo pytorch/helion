@@ -31,6 +31,7 @@ from ...language._tracing_ops import _for_loop
 from ...language._tracing_ops import _for_loop_step
 from ...language._tracing_ops import _new_var
 from ...language.memory_ops import store
+from ...language.view_ops import join
 from ...language.view_ops import split
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
@@ -53,6 +54,7 @@ from ..variable_origin import BlockSizeOrigin
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import reach_matmul_anchors
 from .emitters.memory_access import _cute_resolve_active_slice_block_id
+from .handler_ops import promoted_stack_operands
 from .indexing import CuteShapeChainView
 from .indexing import is_cute_shape_chain_target
 from .literal_dims import check_literal_slot_dims
@@ -1020,6 +1022,7 @@ def _resolve_shape_chain_expr(
         coords = _coords()
         selector = coords[dim]
         input_exprs: list[ast.AST] = []
+        dtypes: list[torch.dtype] = []
         for tensor in tensors:
             assert isinstance(tensor, Node)
             input_val = tensor.meta.get("val")
@@ -1036,10 +1039,31 @@ def _resolve_shape_chain_expr(
             if input_expr is None:
                 return None
             input_exprs.append(input_expr)
-        return _stack_choice_expr(
+            dtypes.append(input_val.dtype)
+        cg = cast("GenerateAST", ctx.cg)
+        raw_inputs = [cg.type_witness(expr) for expr in input_exprs]
+        promoted = promoted_stack_operands(
             input_exprs,
-            selector=selector,
+            dtypes,
+            value.dtype,
+            df,
+            has_type_witness=any(
+                a is not b for a, b in zip(raw_inputs, input_exprs, strict=True)
+            ),
         )
+        if promoted is None:
+            return _stack_choice_expr(input_exprs, selector=selector)
+        original = _stack_choice_expr(raw_inputs, selector=selector)
+        # Validate the complete original selection at every level. Only
+        # its result type is used, and the value goes through the stack's
+        # declared widening before any further numerical use.
+        result = expr_from_string(
+            "_cute_join_cast({promoted}, {type_source})",
+            promoted=_stack_choice_expr(promoted, selector=selector),
+            type_source=env.backend.cast_ast(original, value.dtype),
+        )
+        cg.record_type_witness(result, original)
+        return result
 
     resolved = ctx.env.get(node)
     if isinstance(resolved, CuteShapeChainView):
@@ -1610,6 +1634,87 @@ def is_cute_thread_moving_reshape_value(cg: GenerateAST, node: Node) -> bool:
     return not in_place[node]
 
 
+# Shape views that hand a consumer the values of their input, one for one.
+_SPLIT_PASS_THROUGH_TARGETS = frozenset(
+    {
+        torch.ops.aten.permute.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.clone.default,
+        _new_var,
+    }
+)
+
+
+def thread_moving_split(node: Node) -> Node | None:
+    """Find the split of a computed tile whose tiled axis becomes several factors.
+
+    This shape identifies programs served by the grouped worklist epilogue.
+    A static ordinary kernel can also lower it when a checked shared-memory
+    exchange and the compressed output store have a valid lane layout.
+    Keep existing worklist admission independent of the generic config's
+    exchange and shared-memory budget.
+    """
+    source = node.args[0] if node.args else None
+    value = node.meta.get("val")
+    source_value = source.meta.get("val") if isinstance(source, Node) else None
+    if (
+        node.op != "call_function"
+        or node.target not in VIEW_TARGETS
+        or not isinstance(value, torch.Tensor)
+        or not isinstance(source_value, torch.Tensor)
+    ):
+        return None
+    meta = node.meta.get(CUTE_DIM_LOCAL_COORD_META)
+    if meta is not None and not any(
+        isinstance(info, dict) and info.get("split_factors") for info in meta
+    ):
+        return None
+    added = value.ndim - source_value.ndim
+    if added < 2:
+        return None
+    assert isinstance(source, Node)
+    held = source
+    while held.target in (_new_var, torch.ops.aten.clone.default) and isinstance(
+        copied := held.args[0], Node
+    ):
+        held = copied
+    if (
+        held.target in _CHAIN_PROOF_VIEW_TARGETS
+        or held.target is torch.ops.aten.stack.default
+    ):
+        return None
+    env = CompileEnvironment.current()
+    before, after = source_value.shape, value.shape
+    for dim, size in enumerate(before):
+        if (
+            env.get_block_id(size) is not None
+            and all(map(env.known_equal, before[:dim], after[:dim]))
+            and all(map(env.known_equal, before[dim + 1 :], after[dim + 1 + added :]))
+            and sum(
+                isinstance(part, int) and part > 1
+                for part in after[dim : dim + 1 + added]
+            )
+            >= 2
+        ):
+            break
+    else:
+        return None
+    pending = [node]
+    seen = {node}
+    while pending:
+        for user in pending.pop().users:
+            if user.op != "call_function" or user in seen:
+                continue
+            if user.target is split:
+                return user
+            if user.target in _SPLIT_PASS_THROUGH_TARGETS:
+                seen.add(user)
+                pending.append(user)
+    return None
+
+
 def _thread_moving_reshape_error(
     input_shape: list[int], output_shape: list[int], consumer: str
 ) -> exc.BackendUnsupported:
@@ -1916,8 +2021,7 @@ def _subscript_slot_dims(
     }
     sizes: list[int | torch.SymInt] = []
     block_ids: list[int | None] = []
-    tensor_indexers = [idx for idx in subscript if isinstance(idx, torch.Tensor)]
-    should_broadcast = env.should_broadcast_tensor_indexers([*subscript])
+    group = env.tensor_indexer_broadcast_group([*subscript])
     tensor_dim = 0
     for position, idx in enumerate(subscript):
         if idx is None:
@@ -1928,7 +2032,11 @@ def _subscript_slot_dims(
             tensor.shape[tensor_dim], 1
         )
         tile_info = _get_tile_with_offset_info(idx, state.fx_node, position)
-        if tile_info is not None and tile_info.block_size is not None:
+        if (
+            (group is None or not isinstance(idx, torch.Tensor))
+            and tile_info is not None
+            and tile_info.block_size is not None
+        ):
             # ``_cute_index_exprs`` takes its unit-dim "0" branch first and
             # does not use the block then.
             if not unit_dim:
@@ -1952,10 +2060,10 @@ def _subscript_slot_dims(
         elif isinstance(idx, int):
             tensor_dim += 1
         elif isinstance(idx, torch.Tensor):
-            if not should_broadcast:
+            if group is None:
                 indexer_sizes = [*env.tensor_indexer_dims(idx)]
-            elif idx is tensor_indexers[0]:
-                indexer_sizes = [*env.tensor_indexer_broadcast_shape(tensor_indexers)]
+            elif position == group[0]:
+                indexer_sizes = [*env.tensor_indexer_broadcast_shape(group[1])]
             else:
                 indexer_sizes = []
             sizes.extend(indexer_sizes)
@@ -2059,31 +2167,61 @@ def _fx_subscript_dims(
     return sizes, block_ids
 
 
-def block_size_arange_block_ids(graphs: Sequence[GraphInfo]) -> set[int]:
-    """Block ids whose block size sizes an ``hl.arange`` in ``graphs``.
+def rectangular_tile_block_ids(
+    graphs: Sequence[GraphInfo], *, exchanges: bool
+) -> set[int]:
+    """Block ids whose block size sizes an op in ``graphs`` that counts or
+    arranges the elements of a rectangular tile of the block, which a
+    flattened tile is not, like the tile attributes that disable flattening
+    (``_disable_flatten_get_tile``):
 
-    Such a range counts positions in a rectangular tile of the block
-    (``hl.arange(tile.block_size)``), which a flattened tile is not, like the
-    other tile attributes that disable flattening (``_disable_flatten_get_tile``).
+    * an ``hl.arange(tile.block_size)`` counts positions in the tile;
+    * with ``exchanges``, an ``hl.split``, an ``hl.join`` or a reshape that
+      does more than add or remove unit dims.  The split exchange keys a
+      flattened tile of loaded values by the same coordinates and refuses
+      the layouts it cannot (``split_exchange.verify_split_smem_exchange``),
+      but a tile.index rearranged that way was not part of what it proves:
+      flattened over [4, 16], ``hl.split(tile_d.index.view(bs // 2, 2))``
+      renders ``split_smem = alloc_smem(Int32, 16)`` at ``offsets_0_1 %
+      _BLOCK_SIZE_0_1 % 16``, which four threads would share.  Callers pass
+      it for the choices that tile.index deferred.
     """
     env = CompileEnvironment.current()
     block_ids: set[int] = set()
-    for graph_info in graphs:
-        for node in graph_info.graph.nodes:
-            if node.op != "call_function" or node.target not in (
-                torch.ops.prims.iota.default,
-                torch.ops.aten.arange.default,
-            ):
+
+    def note(value: object) -> None:
+        for tensor in value if isinstance(value, (tuple, list)) else (value,):
+            if not isinstance(tensor, torch.Tensor):
                 continue
-            value = node.meta.get("val")
-            if not isinstance(value, torch.Tensor):
-                continue
-            for size in value.shape:
+            for size in tensor.shape:
                 if not isinstance(size, torch.SymInt):
                     continue
                 for symbol in size.node.expr.free_symbols:
                     if (block_id := env.get_block_id(symbol)) is not None:
                         block_ids.add(env.canonical_block_id(block_id))
+
+    for graph_info in graphs:
+        for node in graph_info.graph.nodes:
+            if node.op != "call_function":
+                continue
+            value = node.meta.get("val")
+            if node.target in (
+                torch.ops.prims.iota.default,
+                torch.ops.aten.arange.default,
+            ) or (exchanges and node.target in (split, join)):
+                note(value)
+            elif (
+                exchanges
+                and node.target in VIEW_TARGETS
+                and isinstance(node.args[0], Node)
+            ):
+                source = node.args[0].meta.get("val")
+                if isinstance(source, torch.Tensor) and isinstance(value, torch.Tensor):
+                    if [size for size in source.shape if size != 1] != [
+                        size for size in value.shape if size != 1
+                    ]:
+                        note(source)
+                        note(value)
     return block_ids
 
 
@@ -2167,6 +2305,7 @@ def check_pointwise_rebound_block_ids(
     *,
     defer_tcgen05_epilogues: bool = True,
     operand_env: Mapping[Node, object] | None = None,
+    only_operands: Collection[Node] | None = None,
 ) -> dict[Node, ast.AST]:
     """Handle an element-wise op that binds an operand dim to another block id
     than the dims it is combined with (``t + t.T`` with equal block sizes,
@@ -2212,6 +2351,8 @@ def check_pointwise_rebound_block_ids(
     )
     pending: list[tuple[Node, torch.Tensor, list[tuple[int, int, int]]]] = []
     for operand in rebound_operands(node):
+        if only_operands is not None and operand not in only_operands:
+            continue
         operand_val = operand.meta.get("val")
         if not isinstance(operand_val, torch.Tensor):
             continue
@@ -2430,7 +2571,25 @@ def store_rebound_dims(
     if not rebound:
         return []
     value_shape = _get_tile_shape(value_val, env, config)
-    for dim, _value_block_id, slot_block_id in rebound:
+    for dim, value_block_id, slot_block_id in rebound:
+        value_block = env.block_sizes[value_block_id]
+        slot_block = env.block_sizes[slot_block_id]
+        # A full slice uses the reduction's logical size. Two distinct
+        # sizes can round up to the same launch width, such as 3 and 4.
+        # A tile can cover a portion of its input. Its problem size and
+        # the shape of the tile can therefore differ.
+        if (
+            env.dispatch_guards_enforced
+            and value_block.reduction
+            and slot_block.reduction
+            and isinstance(value_block.size, int)
+            and isinstance(slot_block.size, int)
+            and value_block.size not in (1, slot_block.size)
+        ):
+            raise exc.ShapeMismatch(
+                f"stored tile dim {dim} of logical extent {value_block.size}",
+                f"subscript tile of logical extent {slot_block.size}",
+            )
         slot_extent = block_extent(env, config, slot_block_id)
         if value_shape[dim] != slot_extent:
             raise exc.ShapeMismatch(
@@ -2480,7 +2639,26 @@ def codegen_cute_store_rebound_value(
     assert isinstance(value_val, torch.Tensor)
     cg = state.codegen
     assert isinstance(cg, GenerateAST)
-    _slot_sizes, slot_block_ids = _subscript_slot_dims(state, tensor, subscript)
+    slot_sizes, slot_block_ids = _subscript_slot_dims(state, tensor, subscript)
+    env = CompileEnvironment.current()
+    # A store must reach every destination slot, even a slot filled by
+    # broadcasting a single source element. A zero-stride source axis
+    # can repeat a read; the store's independently resolved slots decide
+    # whether all output coordinates are written.
+    destination_blocks = [
+        env.canonical_block_id(block)
+        for size, block in zip(slot_sizes, slot_block_ids, strict=True)
+        if block is not None
+        and not env.known_equal(size, 1)
+        and block_extent(env, state.device_function.config, block) not in (0, 1)
+    ]
+    if len(set(destination_blocks)) != len(destination_blocks) and not any(
+        env.known_equal(size, 0) for size in slot_sizes
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a store exchange requires independent coordinates for its destination slots",
+        )
     value_node = state.fx_node.args[2] if state.fx_node is not None else None
     return codegen_cute_rebound_exchange(
         cg,
@@ -2572,6 +2750,19 @@ def codegen_cute_rebound_exchange(
                 f"{description} to a block without a thread coordinate",
             )
         read_coords[dim] = coord
+    # Coordinates used twice by a producer fill only a diagonal of shared
+    # memory. A consumer with two independent coordinates would read cells
+    # the exchange never staged. Use the actual slot coordinates chosen by
+    # the access resolver, since equal-size full slices can use distinct lanes.
+    consumers_by_writer: dict[str, str] = {}
+    for extent, writer, reader in zip(
+        value_shape, own_coords, read_coords, strict=True
+    ):
+        if extent > 1 and consumers_by_writer.setdefault(writer, reader) != reader:
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{description} requires independent coordinates for the unstaged cells",
+            )
     value_blocks = {
         env.canonical_block_id(block_id)
         for size in value_val.shape

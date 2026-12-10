@@ -7,12 +7,15 @@ from contextlib import ExitStack
 from contextlib import contextmanager
 import dataclasses
 import importlib.util
+import operator
+import re
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
 from unittest import SkipTest
 from unittest.mock import patch
+import weakref
 
 import torch
 from torch._inductor.runtime.hints import DeviceProperties
@@ -21,27 +24,35 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
+from torch.utils._triton import has_triton
 
+from .._compiler.backend import Backend
 from .._compiler.compile_environment import CompileEnvironment
+from .._compiler.cute import cute_mma
+from .._compiler.cute import tcgen05_constants
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
 from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
 from .._compiler.cute.target_facts import B200
+from .._compiler.tensor_utils import host_dispatch_mode
 from .._utils import triton_is_available
 from ..runtime.config import Config
 from ..runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
 from ..runtime.ref_mode import RefMode
 from ..runtime.ref_mode import RefModeContext
 from ..runtime.ref_mode import RefModeTorchFunctionMode
+from ..runtime.settings import Settings
 from . import cpu_render_target
 from . import default_cute_mma_support
 from . import patch_cute_mma_support
 from . import patch_target_facts
+import helion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
     from collections.abc import Sequence
+    from contextlib import AbstractContextManager
     from pathlib import Path
     from types import ModuleType
     from typing import Any
@@ -52,7 +63,6 @@ if TYPE_CHECKING:
     from .._compiler.cute.full_tile_bounds import FullTilePlan
     from ..runtime.kernel import BoundKernel
     from ..runtime.kernel import Kernel
-    from ..runtime.settings import Settings
 
 
 def tcgen05_mma_support() -> SimpleNamespace:
@@ -115,6 +125,60 @@ def stage_sources(source: str) -> list[str]:
         and isinstance(node.args[0], ast.Constant)
         and isinstance(node.args[0].value, str)
     ]
+
+
+class _HostModules:
+    """Load actual generated host code, replacing device functions with tokens."""
+
+    def __init__(self) -> None:
+        self.sources: list[str] = []
+        self.markers: list[SimpleNamespace] = []
+
+    def load(self, source: str, extra: str = "") -> SimpleNamespace:
+        self.sources.append(source)
+        module = ast.parse(source)
+        namespace: dict[str, object] = {
+            "torch": torch,
+            "operator": operator,
+            "_default_cute_launcher": None,
+            "PyCodeCache": self,
+            "__file__": "<cpu-fission-test>",
+        }
+        stage_hosts = [
+            stmt
+            for stmt in module.body
+            if isinstance(stmt, ast.FunctionDef)
+            and "__region_" in stmt.name
+            and not stmt.name.startswith("_helion_")
+        ]
+        if stage_hosts:
+            assert len(stage_hosts) == 1
+            host = stage_hosts[0]
+            marker = SimpleNamespace(index=len(self.markers))
+            self.markers.append(marker)
+            namespace[f"_helion_{host.name}"] = marker
+            statements: list[ast.stmt] = [host]
+        else:
+            statements = [
+                stmt
+                for stmt in module.body
+                if not isinstance(stmt, (ast.Import, ast.ImportFrom))
+            ]
+        statements.insert(
+            0,
+            ast.ImportFrom(
+                module="__future__", names=[ast.alias(name="annotations")], level=0
+            ),
+        )
+        exec(
+            compile(
+                ast.fix_missing_locations(ast.Module(body=statements, type_ignores=[])),
+                "<cpu-fission-test>",
+                "exec",
+            ),
+            namespace,
+        )
+        return SimpleNamespace(**namespace)
 
 
 def load_generated_module(path: Path) -> ModuleType:
@@ -185,21 +249,142 @@ def kernel_body(code: str) -> str:
     )
 
 
+# Bytes of the element types generated kernels allocate shared memory in.
+_SMEM_ELEMENT_BYTES = {
+    "Uint8": 1,
+    "BFloat16": 2,
+    "Float16": 2,
+    "Int32": 4,
+    "Float32": 4,
+    "Int64": 8,
+}
+
+
+def smem_allocations(code: str) -> list[tuple[str, int | None, int]]:
+    """The shared memory a rendered CuTe module allocates, in source order.
+
+    Args:
+        code: Source of a rendered module.
+
+    Returns:
+        ``(name, bytes, alignment)`` of each ``name = cute.arch.alloc_smem(
+        dtype, count[, alignment=...])`` statement. ``bytes`` is None where
+        the count is not a literal (a layout's ``cute.cosize``); without an
+        alignment argument the element's size aligns the allocation.
+    """
+    statements = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "cute.arch.alloc_smem"
+    ]
+    allocations: list[tuple[str, int | None, int]] = []
+    for node in sorted(statements, key=lambda node: node.lineno):
+        call = cast("ast.Call", node.value)
+        element = _SMEM_ELEMENT_BYTES[
+            ast.unparse(call.args[0]).removeprefix("cutlass.")
+        ]
+        count = call.args[1]
+        if isinstance(count, ast.Call) and ast.unparse(count.func) == "cutlass.Int32":
+            count = count.args[0]
+        elements = count.value if isinstance(count, ast.Constant) else None
+        alignment = element
+        for keyword in call.keywords:
+            assert keyword.arg == "alignment"
+            alignment = cast("int", ast.literal_eval(keyword.value))
+        allocations.append(
+            (
+                ast.unparse(node.targets[0]),
+                element * elements if isinstance(elements, int) else None,
+                alignment,
+            )
+        )
+    return allocations
+
+
+def priced_smem_allocations(
+    footprint: Callable[[], int],
+) -> tuple[list[tuple[int, int]], int]:
+    """What a tcgen05 shared-memory footprint bound prices.
+
+    Args:
+        footprint: A call of a bound of ``tcgen05_constants``, such as
+            ``tcgen05_grouped_worklist_smem_bytes`` with its geometry bound.
+
+    Returns:
+        The ``(bytes, alignment)`` allocations the bound lays out, in order,
+        and its total. Tests compare the allocations with those of a rendered
+        kernel (``smem_allocations``).
+    """
+    append = tcgen05_constants._append_aligned_tcgen05_smem
+    with patch.object(
+        tcgen05_constants, "_append_aligned_tcgen05_smem", wraps=append
+    ) as appended:
+        total = footprint()
+    return [call.args[1:] for call in appended.call_args_list], total
+
+
 def cpu_bind(
     kernel: Kernel[object],
     args: tuple[object, ...],
     *,
     capability: tuple[int, int] | None = (10, 0),
+    num_sm: int = 148,
 ) -> BoundKernel[object]:
     """Bind ``kernel`` for code generation on a CPU-only process.
 
     ``capability`` is the compute capability the bound kernel targets; ``None``
     models an unknown target (``target_device_capability`` without CUDA).
+    ``num_sm`` is the SM count the bind reads for its persistent grids: the
+    B200's unless a test models a device with another count.
     """
     if reason := codegen_skip_reason(kernel.settings.backend):
         raise SkipTest(reason)
-    with patch_target_facts(capability=capability, num_sm=148, is_hip=False):
+    with patch_target_facts(capability=capability, num_sm=num_sm, is_hip=False):
         return kernel._bind_isolated(args)
+
+
+def with_index_type(
+    kernel: Kernel[object], index_dtype: torch.dtype = torch.int32
+) -> Kernel[object]:
+    """``kernel``'s function, configs and settings with ``index_dtype`` for
+    the type of its indices.
+
+    A kernel whose settings name no index type takes the environment's
+    (``HELION_INDEX_DTYPE``). A test whose expectation follows the index
+    type of its bind, what a bind with 32-bit row indices is offered for
+    one, binds the kernel this returns, so that it holds under either
+    setting of the environment."""
+    return type(kernel)(
+        kernel.fn,
+        configs=list(kernel.configs),
+        settings=dataclasses.replace(kernel.settings, index_dtype=index_dtype),
+        key=kernel._key_fn,
+    )
+
+
+def cpu_bind_in_outer_trace(
+    kernel: Kernel[object], args: Sequence[object]
+) -> BoundKernel[object]:
+    """Bind inside a foreign FakeTensor trace without specializing its example hints."""
+    with FakeTensorMode(allow_non_fake_inputs=True) as mode, cpu_target():
+        wrapped = tuple(
+            mode.from_tensor(t) if isinstance(t, torch.Tensor) else t for t in args
+        )
+        return kernel._bind_isolated(wrapped)
+
+
+def whole_refusal(limit: str) -> str:
+    """A ``pytest.raises`` pattern for a native block-scaled plan declined at
+    ``limit`` and nothing else: "proof declined: ", the limit's whole text,
+    then the end of the refusal or the location that ``helion.exc`` appends
+    ("\\nWhile processing:\\n"). A refusal with another reason, or with one
+    more, fails it, and so does a text that says more or less than the one
+    written in the test, in front or behind, on the same line or on a new
+    one: what a limit tells a kernel it may write is part of what such a
+    test holds."""
+    return re.escape(f"proof declined: {limit}") + r"(\nWhile processing:\n|$)"
 
 
 def roll_loops(code: str, target: str = "roffset_1") -> list[ast.For]:
@@ -229,6 +414,19 @@ def exact_division_redo_branches(tree: ast.AST) -> list[ast.If]:
 
 
 @contextmanager
+def held_proof_given() -> Generator[None, None, None]:
+    """Inside, a bind is held wherever its reach is proven: the held proof
+    (``cute_mma._held_bind_proven``) answers as the reach proof does.
+
+    No bind is held under 64-bit row indices, where a key does not hold the
+    caller, so a test of what a held bind is planned under them binds and
+    renders its kernel in here; the same bind outside is one that takes
+    nothing that is added."""
+    with patch.object(cute_mma, "_held_bind_proven", cute_mma._index_reach_proven):
+        yield
+
+
+@contextmanager
 def mock_cuda_unavailable() -> Generator[None, None, None]:
     """Model CPU code generation without filling process-wide device caches.
 
@@ -238,16 +436,37 @@ def mock_cuda_unavailable() -> Generator[None, None, None]:
     so source-generation tests stay runnable in Triton-only installations.
     """
     with (
+        ExitStack() as cleanup,
         patch(
             "helion._compiler.cute.backend.CuteBackend.validate_environment",
             side_effect=require_cute_codegen,
         ),
         patch("torch.cuda.is_available", return_value=False),
+        patch("helion._compat._target_device_capability", return_value=None),
         patch("helion._compat._supports_maxnreg", return_value=False),
         patch("helion._compat._supports_tensor_descriptor", return_value=False),
         patch("helion._compat._is_hip", return_value=False),
         patch("helion.language.loops.use_tileir_tunables", return_value=False),
         patch("helion.autotuner.config_spec.num_compute_units", return_value=128),
+    ):
+        # Inductor caches this probe even when the device is mocked. A real
+        # native test in the same worker must rediscover its available GPU.
+        has_triton.cache_clear()
+        cleanup.callback(has_triton.cache_clear)
+        yield
+
+
+@contextmanager
+def without_unrolled_masked_row_seeds() -> Generator[None, None, None]:
+    """Seed families without the unrolled masked row's
+    (``unrolled_masked_row_seed_configs``), which ``postprocess_seed_configs``
+    appends after every other: for a test that pins an older family as the
+    last of a kernel's seeds.  Also a decorator; the family's own tests pin
+    its seeds after the others (``test/test_cute_unrolled_masked_rows.py``).
+    """
+    with patch(
+        "helion._compiler.cute.autotune.heuristics.unrolled_masked_row_seed_configs",
+        return_value=[],
     ):
         yield
 
@@ -298,6 +517,7 @@ def forbid_cuda_work(*, forbid_native: bool = True) -> Generator[None, None, Non
         assert torch.cuda.is_initialized() == initialized
 
 
+@host_dispatch_mode
 class RejectNativeCuda(TorchDispatchMode):
     """Stop direct ATen dispatch before it can reach a live CUDA context."""
 
@@ -345,6 +565,16 @@ class RejectNativeCuda(TorchDispatchMode):
             ):
                 raise AssertionError("CUDA result forbidden by dispatch guard")
         return result
+
+
+@contextmanager
+def cpu_pid_codegen() -> Generator[None, None, None]:
+    """Run standalone PID mapping expressions with CuTe's scheduling types."""
+    with (
+        cpu_target(),
+        CompileEnvironment(torch.device("cpu"), Settings(backend="cute")),
+    ):
+        yield
 
 
 @contextmanager
@@ -400,6 +630,124 @@ def cuda_fake(backend: object, tensor: torch.Tensor) -> torch.Tensor:
     return FakeTensor(tensor.fake_mode, meta, torch.device("cuda:0"))
 
 
+class HostStorage(torch.Tensor):
+    """A CPU tensor that reports ``cuda:0``: the launch validators then read
+    its real byte range and layout without a GPU."""
+
+    @property
+    def device(self) -> torch.device:  # pyrefly: ignore[bad-override]
+        return torch.device("cuda", 0)
+
+
+def grouped_raw_launch_kernel(
+    plans: list[dict[str, object]], arg_count: int
+) -> SimpleNamespace:
+    """A stand-in for the compiled kernel of a rendered grouped worklist: its
+    launch plans, and no Constexpr parameter among its ``arg_count``."""
+    return SimpleNamespace(
+        _helion_cute_wrapper_plans=plans,
+        _helion_cute_param_constexpr=(False,) * arg_count,
+    )
+
+
+def marshal_grouped_raw_launch(
+    plans: list[dict[str, object]],
+    args: Sequence[torch.Tensor],
+    *,
+    host_schedule: tuple[int, int, int] | None = None,
+) -> object:
+    """Marshal a raw launch of a rendered grouped worklist from CPU tensors.
+
+    ``args`` are in the launcher's argument order (the plans' ``*_idx``
+    entries). Runs the stage of a launch that builds its arguments
+    (``launcher._build_cute_schema_and_args``): the launcher's operand
+    validation and its alias guard, as a relaunch with new tensors would run
+    them, with a stand-in for the compiled kernel
+    (``grouped_raw_launch_kernel``) and for the TensorMap workspace; raises
+    what that stage would raise. What a launch asks ahead of that stage is
+    not asked here: the element type of a layout that a plan names
+    (``launcher._validate_held_layouts``), which
+    ``helion._testing.cute_launcher.marshalled_launch`` runs.
+
+    ``host_schedule``: for a kernel whose schedule the host builds (a static
+    layout, a host worklist). The launcher makes that schedule's tensors on
+    the device, so the launch takes a stand-in of the given reach instead:
+    the rows and the columns of the output that the schedule reaches and the
+    first row of its last group, which the launch holds the output to. The
+    stand-in runs what the launcher validates before it builds a schedule
+    (the tensors' device, the fixed TensorMaps of a host worklist) and
+    skips the build: it reads no value of the layout, so it refuses nothing
+    of what the launcher refuses while it builds (groups out of order,
+    sizes off the tile, a tail the kernel was not specialized for), and it
+    has none of the schedule's tensors, so what is returned lacks them. It
+    is for what the launch validates of its operands and its output.
+    """
+    from ..runtime.cute import launch_caches
+    from ..runtime.cute import launcher
+
+    kernel = grouped_raw_launch_kernel(plans, len(args))
+    workspace = torch.empty((1, 3, 128), dtype=torch.uint8).as_subclass(HostStorage)
+    host = tuple(tensor.as_subclass(HostStorage) for tensor in args)
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(
+                launcher,
+                "_get_cute_launcher_imports",
+                return_value=(
+                    None,
+                    lambda typ, address, space, assumed_align: address,
+                    None,
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                launcher,
+                "_tcgen05_grouped_dynamic_tensormap_workspace",
+                return_value=workspace,
+            )
+        )
+        if host_schedule is not None:
+            (grouped,) = launcher._tcgen05_grouped_static_plans(kernel)
+            layout = launcher._tcgen05_grouped_static_layout_arg(grouped, host)
+            rows, columns, last_start = host_schedule
+            schedule = launch_caches.GroupedStaticMetadataCacheEntry(
+                layout_ref=weakref.ref(layout),
+                n_sizes_ref=None,
+                k_sizes_ref=None,
+                has_m_tail=False,
+                has_n_tail=False,
+                result=launch_caches.GroupedStaticMetadataResult(
+                    problem_sizes=None,
+                    starts=None,
+                    total_clusters=1,
+                    destination_rows=rows,
+                    destination_columns=columns,
+                    destination_last_start=last_start,
+                ),
+            )
+
+            def build(
+                cute_kernel: object,
+                plan: dict[str, object],
+                launched: tuple[object, ...],
+            ) -> object:
+                # (the launcher's own first steps)
+                launcher._validate_tcgen05_grouped_tensor_devices(
+                    launcher._tcgen05_grouped_static_layout_arg(plan, launched),
+                    launched,
+                )
+                launcher._validate_tcgen05_grouped_fixed_tensormaps(
+                    cute_kernel, plan, launched
+                )
+                return schedule
+
+            stack.enter_context(
+                patch.object(launcher, "_build_tcgen05_grouped_static_metadata", build)
+            )
+        return launcher._build_cute_schema_and_args(kernel, host, (1, 1, 8))
+
+
 def full_tile_launch_plan(
     prefix: str = "n = input_tensor.numel(); flat = input_tensor.view(-1)",
     *,
@@ -431,7 +779,12 @@ def full_tile_launch_plan(
 
 @contextmanager
 def cuda_metadata_trace() -> Generator[None, None, None]:
-    """Real static converter, with only the traced device replaced by CUDA."""
+    """Real static converter, with only the traced device replaced by CUDA.
+
+    The trace also gives a lowering's rounding of a Python number the CPU as
+    the default device, for a node with such a number and a float16 or
+    bfloat16 tensor among its arguments (``lowering_context`` below).
+    """
     old_init = CompileEnvironment.__init__
     old_convert = CompileEnvironment._to_fake_tensor
     old_threads = torch.get_num_threads()
@@ -445,6 +798,7 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
         *,
         index_dtype: torch.dtype | None = None,
         is_distributed: bool = False,
+        wide_empty_grid: bool = False,
     ) -> None:
         assert device.type in ("cpu", "cuda")
         old_init(
@@ -453,6 +807,7 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
             settings,
             index_dtype=index_dtype,
             is_distributed=is_distributed,
+            wide_empty_grid=wide_empty_grid,
         )
 
     def convert(
@@ -462,6 +817,32 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
         assert isinstance(result, FakeTensor) and result.fake_mode is env.fake_mode
         result.fake_device = torch.device("cuda:0")
         return result
+
+    old_context = Backend.inductor_lowering_context
+
+    def lowering_context(
+        backend: Backend, node: torch.fx.Node
+    ) -> AbstractContextManager[object]:
+        # A lowering rounds a number beside a float16 or bfloat16 tensor on
+        # the host, ``torch.tensor(value, dtype).item()``, on the default
+        # device, which is the kernel's: Inductor's ``promote_constants``
+        # for a comparison, and ``create_fp16_to_fp32_fallback_lowering``
+        # for the operations it computes in float32 (a remainder,
+        # ``torch.fmod``, ``torch.copysign``).  Here that is a CUDA device
+        # the process must not initialize, for which fake-tensor mode keeps
+        # no value: ``item()`` was an unbacked symbol (``zuf0``), and such a
+        # kernel did not bind.  The host rounds on the CPU, as
+        # ``MetalBackend.inductor_lowering_context`` has it for MPS; the
+        # number is the one a CUDA device rounds to.
+        leaves = tree_leaves((node.args, node.kwargs))
+        if any(isinstance(leaf, (int, float)) for leaf in leaves) and any(
+            isinstance(leaf, torch.fx.Node)
+            and isinstance(val := leaf.meta.get("val"), torch.Tensor)
+            and val.dtype in (torch.float16, torch.bfloat16)
+            for leaf in leaves
+        ):
+            return torch.device("cpu")
+        return old_context(backend, node)
 
     try:
         with ExitStack() as stack:
@@ -482,6 +863,9 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
             )
             stack.enter_context(
                 patch.object(CompileEnvironment, "_to_fake_tensor", convert)
+            )
+            stack.enter_context(
+                patch.object(Backend, "inductor_lowering_context", lowering_context)
             )
             stack.enter_context(mock_cuda_unavailable())
             stack.enter_context(
@@ -620,3 +1004,42 @@ def run_cpu_reference(
     context.func_mode = CpuRefMode()
     with context:
         return fn(*args)
+
+
+@contextmanager
+def full_slice_target() -> Generator[None, None, None]:
+    """The B200 capability, SM count and HIP flag with a 128 KiB reduction
+    SMEM budget (the tcgen05 SMEM capacity stays unmodelled)."""
+    with patch_target_facts(
+        capability=(10, 0),
+        num_sm=148,
+        is_hip=False,
+        reduction_smem_budget_bytes=128 * 1024,
+    ):
+        yield
+
+
+def epilogue_role(code: str) -> str:
+    """Slice rendered CuTe tcgen05 kernel source from the epilogue role's C tile."""
+    start = code.index("tcgen05_gC = cute.local_tile(")
+    return code[start:]
+
+
+def bind_full_slice_matmul(
+    function: Callable[..., object],
+    args: tuple[torch.Tensor, ...],
+    *,
+    enabled: bool = True,
+    fission: bool = False,
+    static_shapes: bool = True,
+    backend: str = "cute",
+) -> BoundKernel[Any]:
+    kernel = helion.kernel(
+        backend=backend,
+        static_shapes=static_shapes,
+        autotune_effort="none",
+        cute_full_slice_matmul_tiling=enabled,
+        cute_region_fission=fission,
+    )(function)
+    with full_slice_target():
+        return kernel._bind_isolated(args)

@@ -486,6 +486,23 @@ class TestTotalSearchSpaceSize(unittest.TestCase):
         self.assertEqual(report.to_dict()["total_search_space_size"], "unknown")
 
 
+class TestReductionLoopCardinality(unittest.TestCase):
+    def test_reduction_loop_reports_cardinality(self) -> None:
+        """A reduction loop must not make the whole report unavailable."""
+        from helion._compiler.triton.backend import TritonBackend
+        from helion.autotuner.config_spec import ConfigSpec
+        from helion.autotuner.config_spec import ReductionLoopSpec
+
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.reduction_loops.append(ReductionLoopSpec(block_id=0, size_hint=4096))
+        # Regression: both of these raised NotImplementedError.
+        self.assertEqual(spec.reduction_loops.cardinality(spec), 10)
+        report = analyze_search_space(spec, kernel_name="k")
+        self.assertIsNotNone(report.total_search_space_size)
+        dim = next(d for d in report.dimensions if d.name == "reduction_loops")
+        self.assertEqual(dim.cardinality, 10)
+
+
 class TestRestrictionReasons(unittest.TestCase):
     def _spec(self) -> object:
         from helion._compiler.triton.backend import TritonBackend
@@ -694,6 +711,7 @@ def _fake_search(settings: Settings, autotune: Callable[[], Config]) -> BaseSear
     search.kernel.is_cacheable.return_value = False
     search.benchmark_provider = Mock()
     search.benchmark_provider.compile_deadline_cascade.return_value = None
+    search.benchmark_provider.prelude_failure_cascade.return_value = None
     search._prepare = Mock()
     search._search_space_tracker = SearchSpaceTracker(
         _report(dimensions=[_dim("num_warps", 6, [1, 2, 4, 8, 16, 32])])
@@ -744,6 +762,55 @@ class TestReportOnSearchFailure(unittest.TestCase):
         self.assertEqual(joined.count("Autotune Search Space Analysis"), 1)
         self.assertIn("Autotuning complete", joined)
         self.assertNotIn("Outcome:", joined)
+
+    def test_successful_search_names_the_jobs_that_raised_in_the_worker(self) -> None:
+        config = Config(block_sizes=[32], num_warps=4)
+        search = _fake_search(Settings(), lambda: config)
+        with self.assertLogs(search.log._logger, level="INFO") as captured:
+            search.autotune()
+        self.assertNotIn("raised an exception", "\n".join(captured.output))
+
+        search = _fake_search(Settings(), lambda: config)
+        search._autotune_metrics.num_worker_job_exceptions = 3
+        with self.assertLogs(search.log._logger, level="WARNING") as captured:
+            search.autotune()
+        self.assertIn(
+            "3 benchmark jobs raised an exception past their candidate's "
+            "compile and first call. The warnings above quote each different "
+            "error of a re-timing and, up to a limit, of a candidate; the "
+            "debug log has every job's.",
+            "\n".join(captured.output),
+        )
+
+        search = _fake_search(Settings(), lambda: config)
+        search._autotune_metrics.num_worker_job_exceptions = 12
+        search._autotune_metrics.num_isolated_rebenchmark_exceptions = 11
+        with self.assertLogs(search.log._logger, level="WARNING") as captured:
+            search.autotune()
+        self.assertIn(
+            "12 benchmark jobs raised an exception past their candidate's "
+            "compile and first call, 11 of them re-timings, which gave no "
+            "reading. The warnings above quote",
+            "\n".join(captured.output),
+        )
+
+        # ``autotune_ignore_errors`` silences the jobs' warnings, not the
+        # count, which is logged either way like the other failure counts;
+        # the line then points at no warnings.
+        search = _fake_search(Settings(autotune_ignore_errors=True), lambda: config)
+        search._autotune_metrics.num_worker_job_exceptions = 12
+        search._autotune_metrics.num_isolated_rebenchmark_exceptions = 11
+        with self.assertLogs(search.log._logger, level="WARNING") as captured:
+            search.autotune()
+        joined = "\n".join(captured.output)
+        self.assertIn(
+            "12 benchmark jobs raised an exception past their candidate's "
+            "compile and first call, 11 of them re-timings, which gave no "
+            "reading. autotune_ignore_errors silenced their warnings; the "
+            "debug log has every job's error.",
+            joined,
+        )
+        self.assertNotIn("The warnings above", joined)
 
     def test_failed_search_saves_report_with_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as d:

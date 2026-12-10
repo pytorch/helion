@@ -139,6 +139,21 @@ def _flat_cumsum_reverse(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _flat_scan(x: torch.Tensor, combine: hl.constexpr) -> torch.Tensor:
+    # One scan a kernel, of elements loaded at the tile and stored at it: the
+    # form in which a scan of unsigned elements across warps compiles.
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if combine == "maximum":
+            out[tile] = hl.associative_scan(torch.maximum, x[tile], dim=0)
+        elif combine == "minimum":
+            out[tile] = hl.associative_scan(torch.minimum, x[tile], dim=0)
+        else:
+            out[tile] = hl.associative_scan(torch.add, x[tile], dim=0)
+    return out
+
+
 _reverse_scan_then_row_sums = helion.kernel(
     reverse_scan_then_row_sums, backend="cute", static_shapes=True
 )
@@ -295,6 +310,31 @@ def test_scan_sharing_a_lane_loop_with_a_row_reduction(
     assert _SERIAL_RESCAN in code
     torch.testing.assert_close(out, _flipped_cumsum(x, 1, 128), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(total, x.sum(1), rtol=1e-4, atol=1e-4)
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.uint32])
+@pytest.mark.parametrize("combine", ["maximum", "minimum", "sum"])
+def test_a_scan_of_unsigned_elements_across_warps(
+    combine: str, dtype: torch.dtype
+) -> None:
+    # Four warps exchange their totals through shared memory: what a warp
+    # reads back is the unsigned value, so the values with the high bit set
+    # order above the others, and a running sum wraps in its element type.
+    generator = torch.Generator().manual_seed(0)
+    high = 2 ** (8 * dtype.itemsize)
+    x = torch.randint(0, high, (1000,), generator=generator).to(dtype).to(DEVICE)
+    folds = {
+        "maximum": lambda chunk: chunk.cummax(0).values,
+        "minimum": lambda chunk: chunk.cummin(0).values,
+        "sum": lambda chunk: chunk.cumsum(0) % high,
+    }
+    expected = torch.cat(
+        [folds[combine](chunk) for chunk in torch.split(x.to(torch.int64), 128)]
+    )
+    code, out = _run(_flat_scan, (x, combine), block_sizes=[128], num_threads=[128])
+    assert "scan_smem" in code
+    assert torch.equal(out, expected.to(dtype))
 
 
 @skipIfNotCUDA()

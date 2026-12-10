@@ -338,11 +338,14 @@ def decompose_rand(
     *,
     seed: int | torch.SymInt | torch.Tensor,
     offsets: torch.Tensor | None = None,
+    sampler: Callable[
+        [int | torch.SymInt | torch.Tensor, torch.Tensor], torch.Tensor
+    ] = _philox_rand_from_seed_and_offset,
 ) -> torch.Tensor:
     if offsets is None:
         env = CompileEnvironment.current()
         offsets = _explicit_offset_from_shape(shape, device=env.device)
-    return _philox_rand_from_seed_and_offset(seed, offsets)
+    return sampler(seed, offsets)
 
 
 def decompose_rand4x(
@@ -629,31 +632,35 @@ def _random_rewrite_nodes(graph: torch.fx.Graph) -> list[Node]:
     )
 
 
+def _trace_explicit_rand(
+    graph: torch.fx.Graph,
+    node: Node,
+    sampler: Callable[
+        [int | torch.SymInt | torch.Tensor, torch.Tensor], torch.Tensor
+    ] = _philox_rand_from_seed_and_offset,
+) -> Node:
+    descriptors, shape_desc = _shape_rewrite_desc(node.args[0])
+    seed_desc = _add_rewrite_desc(descriptors, node.args[1])
+    offsets_arg = node.args[3]
+    offsets_desc = (
+        _add_rewrite_desc(descriptors, offsets_arg) if offsets_arg is not None else None
+    )
+
+    def helper(*flat_args: object) -> torch.Tensor:
+        shape = [_resolve_shape_desc(flat_args, desc) for desc in shape_desc]
+        seed = _resolve_seed_desc(flat_args, seed_desc)
+        offsets = _resolve_offsets_desc(flat_args, offsets_desc)
+        return decompose_rand(shape, seed=seed, offsets=offsets, sampler=sampler)
+
+    replacement = _trace_rewrite_subgraph(graph, node, helper, descriptors)
+    assert isinstance(replacement, Node)
+    return replacement
+
+
 def rewrite_implicit_random_ops(graph: torch.fx.Graph) -> None:
     for node in _random_rewrite_nodes(graph):
         if node.target is rand:
-            shape_arg = node.args[0]
-            descriptors, shape_desc = _shape_rewrite_desc(shape_arg)
-            seed_desc = _add_rewrite_desc(descriptors, node.args[1])
-            offsets_arg = node.args[3]
-            offsets_desc: _ArgDesc | None = (
-                _add_rewrite_desc(descriptors, offsets_arg)
-                if offsets_arg is not None
-                else None
-            )
-
-            def helper(
-                *flat_args: object,
-                shape_desc: tuple[_ArgDesc, ...] = tuple(shape_desc),
-                seed_desc: _ArgDesc = seed_desc,
-                offsets_desc: _ArgDesc | None = offsets_desc,
-            ) -> torch.Tensor:
-                shape = [_resolve_shape_desc(flat_args, desc) for desc in shape_desc]
-                seed = _resolve_seed_desc(flat_args, seed_desc)
-                offsets = _resolve_offsets_desc(flat_args, offsets_desc)
-                return decompose_rand(shape, seed=seed, offsets=offsets)
-
-            replacement = _trace_rewrite_subgraph(graph, node, helper, descriptors)
+            replacement = _trace_explicit_rand(graph, node)
         elif node.target is rand4x:
             descriptors: list[_ArgDesc] = []
             seed_desc = _add_rewrite_desc(descriptors, node.args[0])

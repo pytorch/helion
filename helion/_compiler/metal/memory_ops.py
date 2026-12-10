@@ -17,6 +17,7 @@ from ... import exc
 from ...language import _decorators
 from ...language.memory_ops import load
 from ...language.memory_ops import store
+from ...language.tile_ops import tile_index
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
@@ -102,7 +103,7 @@ def _position_lane_offset(
             f"{lanes.get(i, index)} * "
             f"{state.device_function.tensor_stride(tensor, i).name}"
             for i, index in enumerate(per_dim.dim_index_exprs)
-            if not env.known_equal(tensor.size(i), 1)
+            if lanes.get(i, index) != "0" and not env.known_equal(tensor.size(i), 1)
         )
     )
 
@@ -209,10 +210,44 @@ def _(state: CodegenState) -> ast.AST | None:
                 state, tensor, [*subscript], value, extra_mask, lanes, masks
             )
         strategy = device_fn.get_indexing_strategy(indexing_idx)
-        return strategy.codegen_store(
-            state, tensor, [*subscript], value, extra_mask, None
+        # A store of an MPP group's tile carries the tile's view
+        # (``mpp_matmul.tile_store_keyword``).
+        return mpp_matmul.tile_store_keyword(
+            state,
+            strategy.codegen_store(
+                state, tensor, [*subscript], value, extra_mask, None
+            ),
         )
     raise exc.BackendUnsupported("metal", f"store target type: {type(tensor)}")
+
+
+def _tile_index_load(
+    state: CodegenState, subscript: list[object], extra_mask: ast.AST | None
+) -> ast.AST | None:
+    """A load of a ``tile.index`` value (``tile_m.index[:, None]`` in a
+    causal mask), or None for any other load.  No tensor holds the index:
+    its value is the ``tile_index`` op's own, the index variable read as the
+    signed index dtype (``loop_ops``), and since a thread holds one index
+    per tile dim, new axes and full slices leave that value as it is."""
+    node = state.fx_node.args[0] if state.fx_node is not None else None
+    if not (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is tile_index
+    ):
+        return None
+    if not all(idx is None or idx == slice(None) for idx in subscript):
+        raise exc.BackendUnsupported(
+            "metal", "a tile.index subscript other than new axes and ':'"
+        )
+    value = state.ast_arg(0)
+    if extra_mask is None:
+        return value
+    return expr_from_string(
+        CompileEnvironment.current().backend.where_expr("{mask}", "{value}", "0"),
+        mask=extra_mask,
+        value=value,
+    )
 
 
 @_decorators.codegen(load, "metal")
@@ -232,6 +267,9 @@ def _(state: CodegenState) -> ast.AST | FactoredValue:
     assert isinstance(eviction_policy, (type(None), ast.AST))
 
     if isinstance(tensor, torch.Tensor):
+        index = _tile_index_load(state, [*subscript], extra_mask)
+        if index is not None:
+            return index
         if mpp_matmul.fenced(state.fx_node):
             state.add_statement(statement_from_string(f"{mpp_matmul.FENCE}()"))
         device_fn = state.device_function

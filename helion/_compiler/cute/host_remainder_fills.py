@@ -15,8 +15,13 @@ Admission (built on the zero-fill coverage proof): a host statement after
 the last device loop ``name[...] = <int or float constant>`` whose slices are
 the ``_remainder_fill`` shape (full ranges except one ``-r`` / ``-r:``
 dimension); every device access to the tensor is a complete tile store with
-that remainder (no loads, no masked, conditional, atomic or view stores); no
-host statement between the launch and the fill reads or rebinds the name; the
+that remainder (no loads, no masked, conditional, atomic or view stores), no
+other host tensor of the kernel may alias it and the kernel holds no opaque
+inline assembly; the tensor has static sizes and strides and is contiguous
+in every call; the fill is
+the statement that directly follows the launch; every grid of the kernel
+launches a program in every call
+(:meth:`HostFillElision.every_grid_launches`); the
 tensor is a kernel argument of rank <= 4; the kernel body has no early return
 and no grid barrier.  The host body is read through the constexpr branches
 the specialization fixes (:attr:`HostFillElision.body`): a fill under ``if
@@ -40,16 +45,19 @@ from ..device_ir import ReductionLoopGraphInfo
 from ..type_info import TensorType
 from ._ast_pass_utils import body_end_follows_all_tiles
 from .host_zero_fills import HostFillElision
-from .host_zero_fills import _assigns
 from .host_zero_fills import _combine_coverages
 from .host_zero_fills import _is_load
 from .host_zero_fills import _Range
-from .host_zero_fills import _reads
 from .host_zero_fills import _remainder_fill
 from .host_zero_fills import walk_proven_fills
+from .register_loads import has_opaque_inline_asm
+from .register_loads import host_storage_is_exclusive
+from .register_loads import host_storages_may_alias
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from torch.fx import Node
 
     from ...runtime.config import Config
     from ..compile_environment import CompileEnvironment
@@ -121,6 +129,9 @@ def prove_host_remainder_fills(
         for node in nodes
     ) or any(isinstance(node, ast.Name) and node.id == FILL_HELPER for node in nodes):
         return []
+    # A launch without programs runs no thread, so no fill.
+    if not analysis.every_grid_launches():
+        return []
     last_device_loop = analysis.last_device_loop
     result: list[RemainderFill] = []
     seen: set[str] = set()
@@ -130,6 +141,11 @@ def prove_host_remainder_fills(
         if found is None:
             continue
         name, value = found
+        # Only the statement that directly follows the launch: anything in
+        # between could read the row through another name, store to it, or
+        # leave the function before the fill.
+        if position != last_device_loop + 1:
+            continue
         if name in seen:
             continue
         seen.add(name)
@@ -150,6 +166,7 @@ def prove_host_remainder_fills(
         if not tensors:
             continue
         coverages: list[tuple[int | _Range, ...] | None] = []
+        stores: list[Node] = []
         admitted = True
         for tensor in tensors:
             for user in tensor.users:
@@ -163,6 +180,7 @@ def prove_host_remainder_fills(
                     admitted = False
                     break
                 coverages.append(analysis.store_coverage(user, tensor, fake))
+                stores.append(user)
             if not admitted:
                 break
         if not admitted or not coverages or None in coverages:
@@ -174,8 +192,30 @@ def prove_host_remainder_fills(
             continue
         if not _remainder_fill(statement, name, remainders):
             continue
-        between = analysis.body[last_device_loop + 1 : position]
-        if any(_reads(other, name) or _assigns(other, name) for other in between):
+        # Nothing else in the kernel may touch the output's storage: a view
+        # of the unwritten rows read in the loop would see the fill early.
+        # Whatever the access (a load, a packed load, a call), no other host
+        # tensor of the kernel may alias the output, and assembly could hide
+        # one more.
+        if (
+            any(
+                other is not fake and host_storages_may_alias(env, other, fake)
+                for other in analysis.host_tensors
+            )
+            or has_opaque_inline_asm(analysis.graphs)
+            or not host_storage_is_exclusive(fake, stores, env, analysis.graphs)
+        ):
+            continue
+        # The proof takes the fill's elements to be none of the stores': a
+        # dense layout, in every call.  A tensor a host branch picks has the
+        # layout of the run, not of its fake.
+        if (
+            env.tensor_has_runtime_layout(fake)
+            or not env.traced_strides_hold(fake)
+            or not all(isinstance(size, int) for size in fake.shape)
+            or not all(isinstance(stride, int) for stride in fake.stride())
+            or not fake.is_contiguous()
+        ):
             continue
         dim = next(index for index, remainder in enumerate(remainders) if remainder)
         result.append(

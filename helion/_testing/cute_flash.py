@@ -58,17 +58,33 @@ __all__ = [
     "APPROX_GATE_DIVISION",
     "PLAIN_GATE_DIVISION",
     "bind_flash_kernel",
+    "causal_stateful_spec",
     "compile_and_run",
     "compile_and_source",
     "compiled_source",
+    "dense_resident_spec",
     "flash_config_spec",
     "frozen_overrides",
     "gated_attention_match",
+    "local_tma_kv160_config",
     "memoized_flash_fragments",
     "render_flash_config",
     "seeds_per_codegen_branch",
     "shared_flash_generation",
 ]
+
+
+def local_tma_kv160_config() -> dict[str, object]:
+    """A persistent local-TMA config with a partial KV tile at 256 keys."""
+    return {
+        "block_sizes": [1, 128, 128],
+        "cute_flash_pipeline_family": "fa4_local_tma",
+        "cute_flash_persistent": True,
+        "cute_flash_kv_tile_n": 160,
+        "cute_flash_kv_order": "descending",
+        "cute_flash_softmax_disc": False,
+    }
+
 
 # A fused gated-attention body's gate division: the ``/`` of the plain path
 # (``div.full.f32``, or the IEEE divide under ``cute_exact_division``), and
@@ -176,6 +192,59 @@ def flash_config_spec(
         fast_math=fast_math,
     )
     return spec
+
+
+def _resident_flash_spec(
+    head_dim: int,
+    num_kv: int,
+    dtype: torch.dtype,
+    *,
+    is_causal: bool,
+    causal_resident_compatible: bool = False,
+    fast_math: bool = False,
+) -> ConfigSpec:
+    """Build the resident attention search for the same SM103 target on any host."""
+    spec = ConfigSpec(
+        backend=CuteBackend(),
+        target_device_capability=(10, 3),
+        device=torch.device("cpu"),
+        num_sm=152,
+    )
+    for block_id, size_hint in enumerate((1, 128, 128)):
+        spec.block_sizes.append(BlockSizeSpec(block_id=block_id, size_hint=size_hint))
+    enable_cute_flash_search(
+        spec,
+        head_dim=head_dim,
+        num_kv=num_kv,
+        dtype=dtype,
+        block_size_targets={0: 1, 1: 128, 2: 128},
+        is_causal=is_causal,
+        standard_dense_output=not is_causal,
+        standard_causal_output=is_causal,
+        causal_resident_compatible=causal_resident_compatible,
+        fast_math=fast_math,
+    )
+    return spec
+
+
+def dense_resident_spec(
+    head_dim: int,
+    num_kv: int,
+    dtype: torch.dtype = torch.float16,
+    *,
+    fast_math: bool = False,
+) -> ConfigSpec:
+    return _resident_flash_spec(
+        head_dim, num_kv, dtype, is_causal=False, fast_math=fast_math
+    )
+
+
+def causal_stateful_spec(
+    head_dim: int, num_kv: int, dtype: torch.dtype, proof: bool = True
+) -> ConfigSpec:
+    return _resident_flash_spec(
+        head_dim, num_kv, dtype, is_causal=True, causal_resident_compatible=proof
+    )
 
 
 def _freeze(value: object) -> object:

@@ -46,6 +46,7 @@ from ...ast_read_writes import HELION_FENCE_BARRIER_ATTR
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_LANE_ORDERED_ATTR
 from ...ast_read_writes import ReadWrites
+from ...compile_environment import CompileEnvironment
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import exposed_reads
@@ -116,6 +117,11 @@ class LaneScope:
     # (``address_maps.AddressMaps``: the range of a lane variable bounds the
     # elements a thread's lanes cover).
     counts: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    # A backend can prove that a structurally pinned peer has only its
+    # recorded tensor effects, guarding any distinct arguments at launch.
+    repeat_read_proof: (
+        Callable[[ast.AST, frozenset[str], frozenset[str], frozenset[str]], bool] | None
+    ) = None
 
 
 @dataclasses.dataclass
@@ -311,9 +317,32 @@ def _assigns_a_collective_reduce(node: ast.AST) -> bool:
 def _is_movable_iterator(node: ast.expr) -> bool:
     return (
         isinstance(node, ast.Call)
-        and ast.unparse(node.func) in _RANGE_CALLS
+        and (
+            ast.unparse(node.func) in _RANGE_CALLS
+            or ast.unparse(node.func) in _backend_range_calls()
+        )
         and all(_calls_are_movable(arg) for arg in [*node.args, *node.keywords])
     )
+
+
+def _iterates_device_range(node: ast.AST) -> bool:
+    """Whether ``node`` is a loop over a backend device-loop iterator
+    (``device_range_calls``): a loop of the tile program that runs whole,
+    whatever lane loop it is placed in.  False for every loop on a backend
+    that names no such iterator."""
+    return (
+        isinstance(node, ast.For)
+        and isinstance(node.iter, ast.Call)
+        and ast.unparse(node.iter.func) in _backend_range_calls()
+    )
+
+
+def _backend_range_calls() -> frozenset[str]:
+    """The current backend's device-loop iterators (``device_range_calls``);
+    none outside a compile (the passes' own unit tests)."""
+    if not CompileEnvironment.has_current():
+        return frozenset()
+    return CompileEnvironment.current().backend.device_range_calls
 
 
 def _is_movable(

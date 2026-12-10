@@ -84,6 +84,7 @@ from .cute_flash_bwd_flex import _render_hooks
 from .cute_flash_bwd_flex import additive_bias_region
 from .cute_flash_bwd_flex import flex_bwd_bindings
 from .cute_flash_bwd_flex import flex_bwd_exp2_emu
+from .cute_flash_bwd_flex import flex_bwd_tail_clear
 from .cute_flash_bwd_flex import flex_bwd_wrapper_plan
 from .state import cute_codegen_state
 
@@ -114,6 +115,15 @@ _TMEM_DK = 384
 _TMEM_DQ = 64
 
 _WAIT = "_helion_flash_rt.mbar_spin_wait({ptr}, {phase}, 10000000)"
+# A wait on a barrier the peer CTA's threads arrive on to publish shared
+# memory the leader's 2-CTA MMA reads (``ds_smem_full``, ``ds_cl_leader``) or
+# that the relay forwards (``ds_cl_full``): cluster scope, then the acquire of
+# the released shared memory (``device.sync``, "cluster-scope handoff of
+# shared memory"); a CTA-scoped wait does not synchronize with a peer CTA's
+# arrival.
+_WAIT_CLUSTER = "_helion_flash_rt.mbar_wait_shared_cluster({ptr}, {phase})"
+# The barriers the leader's MMA warp waits on with ``_WAIT_CLUSTER``.
+_PEER_PUBLISHED = ("fbwd_ds_smem_full_ptr", "fbwd_ds_cl_leader_ptr")
 _COMMIT = (
     "with cute.arch.elect_one():\n"
     "{ind}    cute_tcgen05_flash.commit({ptr}, fbwd_mcast, cute_tcgen05_flash.CtaGroup.TWO)"
@@ -209,13 +219,11 @@ def _q_blocks(plan: FlexBwdPlan) -> int:
 
 def _bits_words(plan: FlexBwdPlan) -> int:
     """Words of one membership bitmap: one bit per Q block of a head plus a
-    sentinel bit for the blocks past the sequence. A BlockMask built for a
-    longer Q than the kernel's (legal in FlexAttention) lists blocks beyond
-    ``_q_blocks``; every bitmap index is clamped to the sentinel
-    (``_bit_index``), so such entries never touch the mbarrier words that
-    follow the bitmaps in the shared storage. They still walk as steps: the
-    TMA loads of their Q / dO zero-fill and their dQ store is clipped, as in
-    the 1-CTA kernel."""
+    sentinel bit. ``match_flex_attention_bwd`` declines index tables listing
+    more Q blocks than the sequence has (a BlockMask built for a longer Q),
+    so no index passes ``_q_blocks``; the clamp to the sentinel
+    (``_bit_index``) is a guard that keeps any such index off the mbarrier
+    words that follow the bitmaps in the shared storage."""
     return (_q_blocks(plan) + 1 + 31) // 32
 
 
@@ -580,6 +588,9 @@ def _compute_block_2cta(
             ind, h=h, hook_cols=hook_cols, pre_scaled=pre_scaled, has_grad=has_grad
         )
 
+    # P (and, after the Jacobian, dS) = 0 past the sequences on the steps
+    # whose tile reaches past them.
+    tail_clear = flex_bwd_tail_clear(plan)
     p_spec = FbwdPSpec(
         hook_cols=hook_cols,
         p_scale=p_scale,
@@ -590,7 +601,14 @@ def _compute_block_2cta(
     )
 
     def p_pass(hook: FlexHookCode | None, ind: str) -> str:
-        return fbwd_p_pass(hook, ind, p_spec, h=h, lse_prescaled=plan.lse_prescaled)
+        return fbwd_p_pass(
+            hook,
+            ind,
+            p_spec,
+            h=h,
+            lse_prescaled=plan.lse_prescaled,
+            tail=tail_clear,
+        )
 
     p_body = fbwd_p_passes(p_pass, masked=masked, unmasked=None if bias_fold else plain)
     jac_lines = hook_jacobian_lines(
@@ -740,10 +758,12 @@ def _compute_block_2cta(
             cute.arch.sync_warp()
             with cute.arch.elect_one():
                 _helion_flash_rt.mbarrier_arrive(fbwd_ds_tmem_full_ptr, cutlass.Int32(0))
-            cute.arch.fence_view_async_shared()
             # The group holding the peer's Q half publishes the exchange
-            # buffer once all of its lanes wrote it.
+            # buffer once all of its lanes wrote it (the bulk copy reads it
+            # through the async proxy); the other group's dS stores are
+            # released by its deferred ds_smem_full publish.
             if fbwd_rank != {h}:
+                cute.arch.fence_view_async_shared()
                 _helion_flash_rt.named_barrier_wait_unaligned({3 + h}, 128)
 {FBWD_2CTA_SEND}
 """
@@ -764,8 +784,12 @@ def _compute_block_2cta(
 {s_read_arrive}            cute.arch.cp_async_wait_group(0)
             _helion_flash_rt.named_barrier_wait_unaligned({3 + h}, 128)
             if fbwd_i > 0:
+                # Only the group whose dS the leader reads from this CTA's
+                # sdS releases it; the exchange group's stores take the relay.
+                if fbwd_rank == {h}:
+                    _helion_flash_rt.fence_release_shared_cluster()
                 with cute.arch.elect_one():
-                    _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+                    _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
             {pin_line}
 {tile_lines}{stage_next}            if fbwd_absent != 0:
 {textwrap.indent(step_math(True), "    ")}            else:
@@ -773,8 +797,10 @@ def _compute_block_2cta(
             fbwd_gstep = fbwd_gstep + 1
         if fbwd_steps > 0:
             _helion_flash_rt.named_barrier_wait_unaligned({3 + h}, 128)
+            if fbwd_rank == {h}:
+                _helion_flash_rt.fence_release_shared_cluster()
             with cute.arch.elect_one():
-                _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+                _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
 """
     # The last step's deferred ds_smem_full arrive closes every chunk (the
     # leader's tail dQ waits for it before the chunk barrier).
@@ -966,7 +992,8 @@ def emit_flash_bwd_flex_2cta_device_body(
         return ind + _COMMIT.format(ind=ind, ptr=ptr) + "\n"
 
     def wait(ind: str, ptr: str, phase: str) -> str:
-        return f"{ind}{_WAIT.format(ptr=ptr, phase=phase)}\n{ind}{phase} ^= 1\n"
+        form = _WAIT_CLUSTER if ptr in _PEER_PUBLISHED else _WAIT
+        return f"{ind}{form.format(ptr=ptr, phase=phase)}\n{ind}{phase} ^= 1\n"
 
     i12, i16 = " " * 12, " " * 16
     # The MMA schedule of the dense 2-CTA kernel: S(i+1), dK(i), dP(i+1),
@@ -1168,10 +1195,11 @@ def emit_flash_bwd_flex_2cta_device_body(
         if fbwd_steps > 0:
             fbwd_rphase = cutlass.Int32(0)
             for fbwd_i in cutlass.range(fbwd_steps, unroll=1):
-                {_WAIT.format(ptr="fbwd_ds_cl_full_ptr", phase="fbwd_rphase")}
+                {_WAIT_CLUSTER.format(ptr="fbwd_ds_cl_full_ptr", phase="fbwd_rphase")}
                 fbwd_rphase ^= 1
+                _helion_flash_rt.fence_release_shared_cluster()
                 with cute.arch.elect_one():
-                    _helion_flash_rt.mbarrier_arrive(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
+                    _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
     if warp_idx == 13:
 {tma_steps}{fbwd_tmem_warp(mma_region)}    if warp_idx < 4:
         {setmaxreg(regs_reduce)}
@@ -1210,8 +1238,8 @@ def _walk_stride(plan: FlexBwdPlan, args: dict[str, TensorArg]) -> int:
     """Entries of one CTA's region of the walk scratch: both tiles' lists of
     every q head of the group end to end (the step table's bound of the
     merged walk, ``2 * max_steps``), over the wider of the kernel's Q blocks
-    and the index tables' (a BlockMask built for a longer Q lists blocks past
-    the sequence; they walk as steps that touch no valid row)."""
+    and the index tables' (equal, as ``match_flex_attention_bwd`` declines
+    wider tables; the ``max`` is a guard)."""
     walk = plan.walk
     width = max(
         _q_blocks(plan),

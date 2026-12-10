@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING
 from typing import NamedTuple
 
 from ..ast_extension import _STATEMENT_LIST_FIELDS
+from ..ast_read_writes import binding_names
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
 from .reduce_call import GROUPED_REDUCE_HELPERS
@@ -116,17 +117,12 @@ def _compares_end(body: list[ast.stmt], end: int) -> bool:
     )
 
 
-def peelable(
-    loop: ast.For,
-    constexpr_values: Mapping[str, int],
-    *,
-    warp_reduces_keep_whole: bool = True,
-    needs: Callable[[list[ast.stmt], int], bool] = _compares_end,
-) -> _Split | None:
-    """Where to split ``loop``, or ``None``: a static ``range`` whose step
-    does not divide it, with no early exit and no call that keeps the loop
-    whole (``_keeps_loop_whole``), whose body ``needs`` the split given its
-    end."""
+def static_range(
+    loop: ast.For, constexpr_values: Mapping[str, int]
+) -> tuple[int, int, int] | None:
+    """``(start, end, step)`` of ``loop`` when it runs a plain name over
+    ``range(start, end, step)`` without an ``else``, its start and its
+    positive step static and its end a literal, or ``None``."""
     call = loop.iter
     if (
         loop.orelse
@@ -140,22 +136,43 @@ def peelable(
     start, step = (static_int(call.args[i], constexpr_values) for i in (0, 2))
     # The body compares against a literal end (a name for it never matches).
     end = static_int(call.args[1], {})
-    if (
-        start is None
-        or end is None
-        or step is None
-        or step <= 0
-        or end - start <= step
-        or (end - start) % step == 0
-    ):
+    if start is None or end is None or step is None or step <= 0:
         return None
-    for node in ast.walk(ast.Module(body=loop.body, type_ignores=[])):
-        if isinstance(node, (ast.Break, ast.Continue, ast.Return)):
-            return None
-        if isinstance(node, ast.Call) and _keeps_loop_whole(
-            node, warp_reduces_keep_whole=warp_reduces_keep_whole
-        ):
-            return None
+    return start, end, step
+
+
+def stays_whole(body: list[ast.stmt], *, warp_reduces_keep_whole: bool = True) -> bool:
+    """Whether a loop with ``body`` cannot run as two copies: it holds an
+    early exit or a call that keeps it whole (``_keeps_loop_whole``)."""
+    return any(
+        isinstance(node, (ast.Break, ast.Continue, ast.Return))
+        or (
+            isinstance(node, ast.Call)
+            and _keeps_loop_whole(node, warp_reduces_keep_whole=warp_reduces_keep_whole)
+        )
+        for node in ast.walk(ast.Module(body=body, type_ignores=[]))
+    )
+
+
+def peelable(
+    loop: ast.For,
+    constexpr_values: Mapping[str, int],
+    *,
+    warp_reduces_keep_whole: bool = True,
+    needs: Callable[[list[ast.stmt], int], bool] = _compares_end,
+) -> _Split | None:
+    """Where to split ``loop``, or ``None``: a static ``range``
+    (``static_range``) whose step does not divide it, with no early exit and
+    no call that keeps the loop whole (``stays_whole``), whose body ``needs``
+    the split given its end."""
+    bounds = static_range(loop, constexpr_values)
+    if bounds is None:
+        return None
+    start, end, step = bounds
+    if end - start <= step or (end - start) % step == 0:
+        return None
+    if stays_whole(loop.body, warp_reduces_keep_whole=warp_reduces_keep_whole):
+        return None
     if not needs(loop.body, end):
         return None
     return _Split(start, end, end - (end - start) % step, step)
@@ -189,10 +206,33 @@ def peel_partial_chunks(
     constexpr_values: Mapping[str, int],
     *,
     keep_whole: KeepWhole | None = None,
+    opaque_names: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Split every qualifying loop of ``body``, nested ones included;
     ``keep_whole(previous, loop)`` names the loops, at any depth, to leave
     whole with the loops nested in them, given the statement before each."""
+    if constexpr_values:
+        # The copied ranges have literal boundaries computed from the start
+        # and step. Neither incoming value may be replaced by a device binding.
+        root = ast.Module(body=body, type_ignores=[])
+        bound = binding_names(root) | opaque_names
+        for node in ast.walk(root):
+            if isinstance(node, ast.arg):
+                bound.add(node.arg)
+            elif isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                bound.add(node.name)
+            elif isinstance(node, ast.alias):
+                bound.add(node.asname or node.name.split(".", 1)[0])
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                if node.name is not None:
+                    bound.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+                bound.add(node.rest)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                bound.update(node.names)
+        constexpr_values = {k: v for k, v in constexpr_values.items() if k not in bound}
     return _peel(body, constexpr_values, keep_whole)[0]
 
 

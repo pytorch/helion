@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._inductor.decomposition import select_decomp_table
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from test.cute_population_contracts import _target
@@ -22,6 +24,7 @@ from helion._compat import supports_tensor_descriptor
 from helion._compat import use_tileir_tunables
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.backend import validate_thread_axis_accesses
+from helion._compiler.cute.bounded_gather import integer_bounds
 from helion._testing import DEVICE
 from helion._testing import HALF_DTYPE
 from helion._testing import RefEagerTestBase
@@ -43,6 +46,8 @@ from helion._testing import xfailIfPallas
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_fragment_models import _simulate_fragment_warp_reduction
+from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 
 _LARGE_BF16_SHAPE = (51200, 51200)
@@ -98,8 +103,30 @@ def _computed_tile_coordinates(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return prefix, reused
 
 
+def _gathered_rows(table: torch.Tensor, rows: hl.Tile) -> torch.Tensor:
+    """``table[rows, :]`` read with an index written in a helper function: ``rows.index[:, None]`` traces through
+    dispatch, as a full ``aten.slice`` of the tile index and an ``unsqueeze``."""
+    r = rows.index[:, None]
+    c = hl.arange(table.size(1))[None, :]
+    return hl.load(table, [r, c])
+
+
 @onlyBackends(["triton", "cute"])
 class TestIndexing(RefEagerTestBase, TestCase):
+    def test_host_row_index_writes_the_selected_row_each_call(self) -> None:
+        @helion.kernel(static_shapes=False, config=helion.Config(block_sizes=[]))
+        def update(x: torch.Tensor, at: int) -> torch.Tensor:
+            row = x[at]
+            for tile in hl.tile(row.size(0), block_size=4):
+                row[tile] += 3
+            return x
+
+        for at in (0, 2, -1):
+            x = torch.arange(24, dtype=torch.int32, device=DEVICE).reshape(3, 8)
+            expected = x.clone()
+            expected[at] += 3
+            torch.testing.assert_close(update(x, at), expected)
+
     @skipIfRefEager(
         "Test is block size dependent which is not supported in ref eager mode"
     )
@@ -184,6 +211,40 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 expected[start:stop, 0, 3] = x1[start:stop] - x1[start:stop].mean()
             _, result = code_and_output(tile_meta_1d, (x1, begin, end), block_sizes=[8])
             torch.testing.assert_close(result, expected[:, 0])
+
+    @skipUnlessBackends(["triton"])
+    @skipIfRefEager("eager has no uint64 arange implementation")
+    @patch("triton.knobs.runtime.debug", True)
+    @patch.dict("os.environ", {"TRITON_DEBUG": "1"})
+    def test_affine_iota_keeps_wider_values_and_unsigned_strides(self) -> None:
+        @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[4]))
+        def make(out: torch.Tensor, start: hl.constexpr, step: hl.constexpr):
+            for tile in hl.tile(4):
+                out[tile] = torch.ops.prims.iota.default(
+                    4,
+                    start=start,
+                    step=step,
+                    dtype=out.dtype,
+                    device=out.device,
+                    requires_grad=False,
+                )
+            return out
+
+        for dtype, start, step in (
+            (torch.int64, 2**31 - 1, 1),
+            (torch.int64, 0, 2**30),
+            (torch.uint64, 0, 2**30),
+            (torch.uint64, 6, -2),
+            (torch.uint64, -2, 1),
+            (torch.uint32, 2**31 + 1, 1),
+            (torch.uint32, 6, -2),
+            (torch.uint32, -2, 1),
+        ):
+            out = torch.empty(4, device=DEVICE, dtype=dtype)
+            expected = [start + step * i for i in range(4)]
+            if dtype in (torch.uint32, torch.uint64):
+                expected = [v % (torch.iinfo(dtype).max + 1) for v in expected]
+            self.assertEqual(make(out, start, step).tolist(), expected)
 
     def test_arange(self):
         @helion.kernel
@@ -2701,6 +2762,23 @@ class TestIndexing(RefEagerTestBase, TestCase):
             expected[:, -2] = expected[:, -1] + 1.0
             torch.testing.assert_close(kernel(x), expected)
 
+    def test_negative_indexing_dynamic_leading_dim(self):
+        """A negative index into a dynamic dim whose stride is not 1 counts
+        back from its size: the offset scales the whole index."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            (cols,) = x.shape[1:]
+            for tile_c in hl.tile(cols):
+                x[-2, tile_c] = x[-1, tile_c] + 1.0
+            return x
+
+        for shape in ([64, 128], [33, 50]):
+            x = torch.randn(shape, device=DEVICE)
+            expected = x.clone()
+            expected[-2] = expected[-1] + 1.0
+            torch.testing.assert_close(kernel(x), expected)
+
     def test_negative_indexing_multidim(self):
         """Test negative indexing on multiple dimensions: x[-1, -1]"""
 
@@ -3887,6 +3965,20 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected = x_data * expanded_scale
 
         torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
+
+    def test_tile_index_subscript_in_a_helper_function(self):
+        # The full slice of ``_gathered_rows`` lowers as a no-op view; Inductor's slice lowering returned a view the
+        # Triton device code could not hold (InductorLoweringError).
+        @helion.kernel(static_shapes=True)
+        def gather(table: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(table)
+            for rows in hl.tile(table.size(0)):
+                out[rows, :] = _gathered_rows(table, rows)
+            return out
+
+        table = torch.randn((64, 16), device=DEVICE, dtype=torch.float32)
+        _, result = code_and_output(gather, (table,), block_size=[16])
+        torch.testing.assert_close(result, table, rtol=0, atol=0)
 
     def test_tile_index_floor_div_block_larger_than_dim(self):
         """Test tile.index // divisor when block_size > actual dimension.
@@ -5224,100 +5316,6 @@ def _broadcast_coordinate_pad_3d(x: torch.Tensor, width: int):
     return out
 
 
-def _execute_pointwise_thread_program(source, inputs):
-    """Execute the actual scalar program for every launched CTA/thread on CPU."""
-    import itertools
-    import operator
-    from types import SimpleNamespace
-
-    writes = {}
-
-    class Pointer:
-        def __init__(self, tensor, offset=0):
-            self.tensor, self.offset = tensor, int(offset)
-
-        def __add__(self, offset):
-            return Pointer(self.tensor, self.offset + int(offset))
-
-        def load(self):
-            storage = self.tensor.as_strided(
-                (self.tensor.untyped_storage().nbytes() // self.tensor.element_size(),),
-                (1,),
-                storage_offset=0,
-            )
-            offset = self.tensor.storage_offset() + self.offset
-            assert 0 <= offset < storage.numel()
-            return storage[offset].item()
-
-        def store(self, value):
-            storage = self.tensor.as_strided(
-                (self.tensor.untyped_storage().nbytes() // self.tensor.element_size(),),
-                (1,),
-                storage_offset=0,
-            )
-            offset = self.tensor.storage_offset() + self.offset
-            assert 0 <= offset < storage.numel()
-            key = (self.tensor.untyped_storage().data_ptr(), offset)
-            writes[key] = writes.get(key, 0) + 1
-            storage[offset] = value
-
-    current = {"block": (0, 0, 0), "thread": (0, 0, 0)}
-    launches = []
-
-    def launcher(function, grid, *arguments, block):
-        launches.append(block)
-        args = [
-            SimpleNamespace(
-                iterator=Pointer(arg), layout=SimpleNamespace(stride=arg.stride())
-            )
-            if isinstance(arg, torch.Tensor)
-            else arg
-            for arg in arguments
-        ]
-        for cta in itertools.product(*(range(size) for size in grid)):
-            current["block"] = (*cta, *((0,) * (3 - len(cta))))
-            for thread in itertools.product(*(range(size) for size in block)):
-                current["thread"] = thread
-                function(*args)
-
-    tree = ast.parse(source)
-    body = []
-    for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue
-        if isinstance(node, ast.FunctionDef):
-            node.decorator_list = []
-        body.append(node)
-    namespace = {
-        "torch": torch,
-        "operator": operator,
-        "_cute_python_mod": operator.mod,
-        "cutlass": SimpleNamespace(Int32=int, Int64=int, Float32=float, Boolean=bool),
-        "cute": SimpleNamespace(
-            arch=SimpleNamespace(
-                block_idx=lambda: current["block"], thread_idx=lambda: current["thread"]
-            )
-        ),
-        "_default_cute_launcher": launcher,
-        "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),
-    }
-    exec(
-        compile(
-            ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
-            "<pointwise-thread-model>",
-            "exec",
-        ),
-        namespace,
-    )
-    wrapper = next(
-        node.name for node in reversed(body) if isinstance(node, ast.FunctionDef)
-    )
-    result = namespace[wrapper](*inputs)
-    assert len(writes) == result.numel()
-    assert set(writes.values()) == {1}, "duplicate or missing output ownership"
-    return result, launches
-
-
 @skipUnlessBackends(["cute"])
 @pytest.mark.parametrize(
     "shape,width,tiles",
@@ -5348,7 +5346,7 @@ def test_cute_broadcast_coordinates_generated_values(shape, width, tiles, revers
     # (and so no thread axis) is allocated for them.
     assert not any(block.reduction for block in bound.env.block_sizes)
     validate_thread_axis_accesses(ast.parse(source).body)
-    actual, launches = _execute_pointwise_thread_program(source, inputs)
+    actual, launches = execute_pointwise_thread_program(source, inputs)
     expected = torch.full((*shape[:-1], width), -7.0)
     expected[..., : shape[-1]] = inputs[0] + 1
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -5524,7 +5522,7 @@ def test_backed_singleton_slice_binding_cache(widths, block):
             bound_by_width[width] = bound
             config = bound.config_spec.default_config()
             config.config["block_sizes"] = [block]
-            actual, _ = _execute_pointwise_thread_program(bound.to_code(config), (x,))
+            actual, _ = execute_pointwise_thread_program(bound.to_code(config), (x,))
             torch.testing.assert_close(actual, x + 1, rtol=0, atol=0)
             torch.testing.assert_close(storage, before, rtol=0, atol=0)
         if widths[0] == 1:
@@ -5664,7 +5662,7 @@ def test_cute_nested_broadcast_coordinates_values(shape, flat, reverse, static_s
         source = bound.to_code(config)
     # The outer tiles' broadcast coordinates allocate no reduction dim.
     assert not any(block.reduction for block in bound.env.block_sizes)
-    actual, launches = _execute_pointwise_thread_program(source, inputs)
+    actual, launches = execute_pointwise_thread_program(source, inputs)
     expected = (values[..., None, None] * table[column]).sum(2)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert all(len(block) == 3 and math.prod(block) <= 1024 for block in launches)
@@ -5676,7 +5674,7 @@ def test_cute_nested_pointwise_outer_index_values():
     with mock_cuda_unavailable(), _target(), forbid_native_compile():
         bound = cpu_bind(_broadcast_axis_nested, inputs)
         source = bound.to_code(helion.Config(block_sizes=[2, 8]))
-    actual, _ = _execute_pointwise_thread_program(source, inputs)
+    actual, _ = execute_pointwise_thread_program(source, inputs)
     torch.testing.assert_close(
         actual, inputs[0] + torch.arange(3)[:, None], rtol=0, atol=0
     )
@@ -6287,6 +6285,21 @@ def _bounded_gather_codegen(kernel, args):
     return bound, source
 
 
+def _wide_divisor() -> torch.Tensor:
+    """A 0-dim int64 divisor int32 cannot hold (it wraps to 1)."""
+    return torch.full((), 4294967297, dtype=torch.int64)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _clamped_index_gather(x: torch.Tensor, low: hl.constexpr, high: hl.constexpr):
+    """Gathers each row at ``lane + 3`` clamped into ``[low, high]``."""
+    out = torch.empty_like(x)
+    for row in hl.grid(x.size(0)):
+        index = (hl.arange(x.size(1)).long() + 3).clamp(low, high)
+        out[row, :] = torch.gather(x[row, :], -1, index)
+    return out
+
+
 @onlyBackends(["cute"])
 class TestCuteBoundedGatherCPU(TestCase):
     def test_logical_exchange_maps_and_exact_float_payloads(self):
@@ -6339,8 +6352,6 @@ class TestCuteBoundedGatherCPU(TestCase):
                 )
 
     def test_all_exchange_index_range_proofs(self):
-        from helion._compiler.cute.bounded_gather import integer_bounds
-
         graph = torch.fx.Graph()
         fake = torch.empty(1024, dtype=torch.int64)
 
@@ -6482,8 +6493,6 @@ class TestCuteBoundedGatherCPU(TestCase):
                 _bounded_gather_codegen(_bounded_gather_bad, (torch.ones(2, 17), mode))
 
     def test_integer_range_wrap_and_modulo_proofs(self):
-        from helion._compiler.cute.bounded_gather import integer_bounds
-
         for dtype in (torch.int32, torch.int64):
             graph = torch.fx.Graph()
             raw = graph.placeholder("raw")
@@ -6499,6 +6508,75 @@ class TestCuteBoundedGatherCPU(TestCase):
             shift = graph.call_function(torch.ops.aten.sub.Scalar, (modulo, 1))
             shift.meta["val"] = torch.empty(17, dtype=dtype)
             self.assertEqual(integer_bounds(shift), (-1, 15))
+
+    @pytest.mark.cpu_only
+    def test_integer_range_clamp_alpha_and_wrapping_scalar_proofs(self):
+        """The forms tracing with the decompositions leaves: clamp_min /
+        clamp_max for a clamp (``hi`` wins when ``hi < lo``, as in
+        torch.clamp; an unknown value keeps its dtype's range, int16 too),
+        sub.Scalar with its alpha positional, add.Tensor with a keyword
+        alpha; and a divisor int32 cannot hold, a Python int or a
+        0-dim int64 tensor, which eager wraps (int32 q // 4294967297 divides
+        by 1), so it proves nothing (a clamp above it keeps the dtype's
+        range)."""
+        int32_max = torch.iinfo(torch.int32).max
+        cases = [
+            (lambda q, kv, raw: (q - kv).clamp(0, 255), (0, 255)),
+            (lambda q, kv, raw: (q - kv).clamp(0, -1), (-1, -1)),
+            (lambda q, kv, raw: raw.clamp(min=3), (3, int32_max)),
+            (lambda q, kv, raw: raw.to(torch.int16).clamp(min=3), (3, 32767)),
+            (lambda q, kv, raw: q.clamp(max=100), (0, 100)),
+            (lambda q, kv, raw: torch.clamp(q - kv, q, kv), (0, 4095)),
+            (lambda q, kv, raw: torch.ops.aten.sub.Scalar(q, 1, 3), (-3, 4092)),
+            (lambda q, kv, raw: torch.add(q, kv, alpha=-1), (-4095, 4095)),
+            (lambda q, kv, raw: kv // 64, (0, 63)),
+            (
+                lambda q, kv, raw: torch.div(q, 4294967297, rounding_mode="floor"),
+                None,
+            ),
+            (lambda q, kv, raw: q // _wide_divisor(), None),
+            # 128 wraps to -128 in int8, so the remainder is not in [0, 127].
+            (lambda q, kv, raw: raw.to(torch.int8) % 128, None),
+            # Unproved, the quotient keeps int32's range under the clamp.
+            (
+                lambda q, kv, raw: (q // _wide_divisor()).clamp(min=0),
+                (0, int32_max),
+            ),
+        ]
+        for fn, expected in cases:
+            # Three distinct 1-D tensors: make_fx gives one placeholder to a
+            # tensor passed twice, and a 0-dim int32 operand would let the
+            # 0-dim int64 divisor promote the result.
+            gm = make_fx(fn, decomposition_table=select_decomp_table())(
+                *(torch.full((4,), i, dtype=torch.int32) for i in range(3))
+            )
+            q, kv, _ = gm.graph.find_nodes(op="placeholder")
+            index = gm.graph.output_node().args[0]
+            with self.subTest(index=index.format_node()):
+                self.assertEqual(
+                    integer_bounds(
+                        index, captured_bounds={q: (0, 4095), kv: (0, 4095)}
+                    ),
+                    expected,
+                )
+
+    @pytest.mark.cpu_only
+    def test_clamped_index_takes_the_bounded_gather(self):
+        """A gather index clamped into the row is proved bounded, also with
+        hi < lo, where the clamp gives hi everywhere: the gather takes the
+        bounded-gather fragment."""
+        from test.test_atomic_ops import _simulate_register_load_program
+
+        x = torch.arange(128).reshape(2, 64).int()
+        for low, high in ((0, 63), (0, 2), (5, 2)):
+            with self.subTest(low=low, high=high):
+                _bound, code = _bounded_gather_codegen(
+                    _clamped_index_gather, (x, low, high)
+                )
+                out = torch.empty_like(x)
+                _simulate_register_load_program(code, x, 128, host_tensors={"out": out})
+                index = (torch.arange(64) + 3).clamp(low, high)
+                torch.testing.assert_close(out, x[:, index], rtol=0, atol=0)
 
     def test_strided_inputs_and_empty_or_unproved_domains(self):
         from test.test_atomic_ops import _simulate_register_load_program
@@ -7230,7 +7308,6 @@ class TestCuteInlineAsmGatherCPU(TestCase):
 
         import sympy
 
-        from helion._compiler.cute.bounded_gather import integer_bounds
         from helion._compiler.cute.computed_fragment import _fragment_logical_shape
         from helion.language import creation_ops
         from helion.language import inline_asm_ops
@@ -7446,8 +7523,6 @@ def _bounded_gather_mixed_scan(x: torch.Tensor, unsafe: hl.constexpr):
 @onlyBackends(["cute"])
 class TestCuteGatherWarpScanCPU(TestCase):
     def test_explicit_options_and_wide_generated_model(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         for dtype in (torch.int32, torch.int64):
             for reverse in (False, True):
                 with self.subTest(dtype=dtype, reverse=reverse):
@@ -7584,8 +7659,6 @@ class TestCuteGatherWarpScanCPU(TestCase):
                         )
 
     def test_mixed_phases_execute_and_keep_publication(self):
-        from test.test_cute_computed_fragment import _simulate_fragment_warp_reduction
-
         x = (torch.arange(130).reshape(2, 65) % 11 - 5).int()
         with mock_cuda_unavailable(), _target(), forbid_native_compile():
             bound = cpu_bind(_bounded_gather_mixed_scan, (x, False))

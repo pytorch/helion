@@ -80,6 +80,25 @@ def _carrier(bound):
         return cluster_carrier(bound.env, bound.host_function.device_ir)
 
 
+def test_the_cluster_kernel_refuses_a_mixed_tile_order():
+    # The generator makes its rank and both tile coordinates of the block
+    # index itself and returns its kernel ahead of the kernel definition
+    # passes: under ``cute_mixed_tile_order`` it would run in the linear order
+    # without a word.
+    bound, _args = _bind()
+    carrier = _carrier(bound)
+    assert carrier is not None
+    config = bound.config_spec.normalized_config(
+        helion.Config.from_dict(dict(carrier.config) | {"cute_mixed_tile_order": True})
+    )
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match="whole-kernel generator split_k_cluster emits",
+    ):
+        bound.to_code(config)
+    assert "block_idx" in bound.to_code(bound.config_spec.normalized_config(carrier))
+
+
 @pytest.mark.parametrize("shape", ((32, 4096, 64), (64, 16384, 128), (128, 32768, 256)))
 @pytest.mark.parametrize("bias", (False, True))
 def test_original_family_normal_set_config_preserves_allocating_host(shape, bias):

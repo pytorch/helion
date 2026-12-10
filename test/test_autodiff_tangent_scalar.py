@@ -17,6 +17,7 @@ from helion._compiler.compile_environment import FixedBlockSizeSource
 from helion._compiler.device_ir import RootGraphInfo
 from helion._testing import cpu_render_target
 from helion._testing import matchesBackends
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.autodiff_shapes import ALIAS_SHAPE_CASES
 from helion._testing.autodiff_shapes import alias_shape_backward
@@ -35,12 +36,15 @@ from helion.runtime.ref_mode import RefMode
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from helion.runtime.kernel import BoundKernel
+
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["triton", "cute"])]
 
 
 # Each named case has a distinct coupled shape/dataflow proof; the rationale
 # and complete list live beside ALIAS_SHAPE_CASES, rather than a product grid.
 @pytest.mark.parametrize("case", ALIAS_SHAPE_CASES)
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_alias_branches_preserve_compatible_physical_ranks(case: str) -> None:
     forward, inputs, blocks = alias_shape_case(case, "cpu")
     outputs = forward(*inputs)
@@ -135,6 +139,7 @@ def test_local_expand_rejects_tiled_singleton_reduction_input() -> None:
 
 @pytest.mark.parametrize("dim", [1, 2])
 @pytest.mark.parametrize("operation", ["sum", "mean", "scaled_mean", "negated_sum"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_scalar_tangent_arithmetic_keeps_the_existing_broadcast_axis(
     dim: int, operation: str
 ) -> None:
@@ -173,6 +178,7 @@ def test_scalar_tangent_arithmetic_keeps_the_existing_broadcast_axis(
         "leading-view-roundtrip",
     ],
 )
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_multi_axis_tangent_scalar_views_preserve_gradient_values(
     operation: str, axes: tuple[int, int], view_dim: int | None
 ) -> None:
@@ -274,6 +280,7 @@ def _render_backward(
 
 
 @pytest.mark.parametrize("dim,cast_kind", [(1, "aten"), (2, "prims")])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_dtype_cast_preserves_the_tangent_broadcast_axis(
     dim: int, cast_kind: str
 ) -> None:
@@ -294,6 +301,7 @@ def test_dtype_cast_preserves_the_tangent_broadcast_axis(
         "scalar_middle_views",
     ],
 )
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_mixed_outputs_do_not_prebroadcast_the_full_rank_tangent(identity: str) -> None:
     def forward(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         full = 2 * x
@@ -374,6 +382,7 @@ def test_mixed_outputs_do_not_prebroadcast_the_full_rank_tangent(identity: str) 
         "unpaired_transpose",
     ],
 )
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_inverse_views_restore_existing_padding(case: str) -> None:
     if case in ("vector_endpoint", "vector_scalar_endpoint", "identity_view"):
         shape, blocks = (128,), [16]
@@ -444,6 +453,7 @@ def test_inverse_views_restore_existing_padding(case: str) -> None:
         "incompatible_axes",
     ],
 )
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_inverse_views_join_compatible_tangent_branches(case: str) -> None:
     if case in ("vector", "view"):
         shape, blocks = (128,), [16]
@@ -529,6 +539,7 @@ def test_inverse_views_join_compatible_tangent_branches(case: str) -> None:
         "later_arbitrary",
     ],
 )
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nonlinear_primal_and_tangent_views_share_shapes(case: str) -> None:
     # Each named graph covers a distinct shape effect; this is not a knob product.
     shape = (
@@ -638,6 +649,7 @@ def test_nonlinear_primal_and_tangent_views_share_shapes(case: str) -> None:
         bound.to_code(helion.Config(block_sizes=blocks))
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_local_expand_uses_literal_singleton_iteration_load() -> None:
     forward, inputs, blocks = alias_shape_case("literal_singleton_expand", "cpu")
     _graph, _converter, module, source = alias_shape_backward(
@@ -841,6 +853,7 @@ def _autodiff_semantic_operands(x: torch.Tensor, y: torch.Tensor, pruned: hl.con
     return out
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_autodiff_refuses_pruned_required_tensor():
     with cpu_render_target():
         bound = cpu_bind(
@@ -854,7 +867,9 @@ def test_autodiff_refuses_pruned_required_tensor():
         )
         assert power.args == (1.0, None)
         assert not power.meta["lowering"].input_names
-        analyzer = GraphAnalyzer(copy.deepcopy(root.graph), all_graphs=ir.graphs)
+        analyzer = GraphAnalyzer(
+            copy.deepcopy(root.graph), all_graphs=ir.graphs, device=bound.env.device
+        )
         # This was already unsupported: the extractor emitted pow(1,None)
         # and failed only when the extracted module executed.
         with pytest.raises(
@@ -865,6 +880,7 @@ def test_autodiff_refuses_pruned_required_tensor():
         assert str(root.graph) == before
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_autodiff_preserves_optional_tensor_none():
     with cpu_render_target():
         bound = cpu_bind(
@@ -889,7 +905,9 @@ def test_autodiff_preserves_optional_tensor_none():
         clamp.target = torch.ops.aten.clamp.Tensor
         clamp.args = (*clamp.args[:2], None)
         clamp.kwargs = {}
-        analyzer = GraphAnalyzer(extraction_graph, all_graphs=ir.graphs)
+        analyzer = GraphAnalyzer(
+            extraction_graph, all_graphs=ir.graphs, device=bound.env.device
+        )
         graph, mappings, _, _ = analyzer.extract_computation_graph()
         clamp = next(n for n in graph.nodes if n.target is torch.ops.aten.clamp.Tensor)
         assert clamp.args[2] is None
@@ -920,6 +938,7 @@ def _scan_pruned_tensor(x: torch.Tensor):
     return out
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_scan_combine_refuses_pruned_required_tensor():
     with cpu_render_target():
         bound = cpu_bind(_scan_pruned_tensor, (torch.empty(8, 16),))
@@ -931,18 +950,65 @@ def test_scan_combine_refuses_pruned_required_tensor():
             if node.target is torch.ops.aten.pow.Scalar
         )
         assert power.args == (1.0, None)
-        root = next(info for info in ir.graphs if isinstance(info, RootGraphInfo))
-        analyzer = GraphAnalyzer(
-            root.graph,
-            all_graphs=ir.graphs,
-            config_block_sizes={
-                block.block_id: int(block.block_size_source.value)
-                for block in bound.env.block_sizes
-                if isinstance(block.block_size_source, FixedBlockSizeSource)
-            },
-        )
+        analyzer = _fixed_block_analyzer(bound)
         with pytest.raises(
             helion.exc.AutodiffNotSupported,
             match="required Tensor argument exponent was pruned",
         ):
             analyzer.extract_computation_graph()
+
+
+def _fixed_block_analyzer(bound: BoundKernel) -> GraphAnalyzer:
+    ir = bound.host_function.device_ir
+    root = next(info for info in ir.graphs if isinstance(info, RootGraphInfo))
+    return GraphAnalyzer(
+        root.graph,
+        all_graphs=ir.graphs,
+        device=bound.env.device,
+        config_block_sizes={
+            block.block_id: int(block.block_size_source.value)
+            for block in bound.env.block_sizes
+            if isinstance(block.block_size_source, FixedBlockSizeSource)
+        },
+    )
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _scan_without_carry(x: torch.Tensor):
+    out = torch.empty_like(x)
+    for rows in hl.tile(x.size(0), block_size=8):
+        for columns in hl.tile(x.size(1), block_size=4):
+            out[rows, columns] = torch.sin(x[rows, columns])
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _scan_with_carry_and_full(x: torch.Tensor):
+    out = torch.empty((x.size(0),), dtype=x.dtype, device=x.device)
+    for rows in hl.tile(x.size(0), block_size=8):
+        total = hl.zeros([rows], dtype=x.dtype)
+        for columns in hl.tile(x.size(1), block_size=4):
+            scale = hl.full([rows, columns], 2.0, dtype=x.dtype)
+            total = total + torch.sum(scale * x[rows, columns], dim=1)
+        out[rows] = total
+    return out
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize("kernel", [_scan_without_carry, _scan_with_carry_and_full])
+def test_synthesized_scan_tensors_use_analyzer_device(kernel):
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (torch.empty(8, 16),))
+        analyzer = _fixed_block_analyzer(bound)
+        graph, _, _, _ = analyzer.extract_computation_graph()
+    graphs = [graph, *(combine.graph for combine in analyzer.scan_combines)]
+    devices = [
+        node.kwargs["device"]
+        for g in graphs
+        for node in g.nodes
+        if node.op == "call_function" and "device" in node.kwargs
+    ]
+    devices += [spec.device for spec in analyzer.init_specs]
+    assert analyzer.scan_combines
+    assert devices
+    assert all(device == bound.env.device for device in devices), devices

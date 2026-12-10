@@ -6,8 +6,6 @@ import pytest
 import torch
 
 from .cute_population_contracts import _target
-from .test_cute_grouped_fp32_output import _grouped_fp32_output
-from .test_cute_grouped_grid_multiplier import _config
 import helion
 from helion import exc
 from helion._compiler.cute.tcgen05_config import repair
@@ -16,6 +14,8 @@ from helion._compiler.cute.tcgen05_constants import (
 )
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_grouped_configs import grid_multiplier_config as _config
+from helion._testing.cute_grouped_gemm import _grouped_fp32_output
 
 pytestmark = pytest.mark.cpu_only
 
@@ -99,6 +99,15 @@ def test_static_registers_reject_conflicting_consumer_ceiling() -> None:
         bound = cpu_bind(_grouped_fp32_output, args)
         config = dict(_config(2).config)
         config[REGISTER_REALLOCATION] = False
-        config["tcgen05_consumer_regs"] = 240
+        # The default budgets are inert without the reallocation, as a full
+        # config materializes them (240 for a grouped mode, 256 for a dense
+        # kernel); any other ceiling asks for a reallocation that is not
+        # emitted.
+        for inert in (240, 256):
+            normalized = bound.config_spec.normalized_config(
+                helion.Config.from_dict(config | {"tcgen05_consumer_regs": inert})
+            )
+            assert "tcgen05_consumer_regs" not in normalized.config
+        config["tcgen05_consumer_regs"] = 232
         with pytest.raises(exc.InvalidConfig, match="requires warp register"):
             bound.config_spec.normalized_config(helion.Config.from_dict(config))

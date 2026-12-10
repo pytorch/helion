@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import unittest
 
 import torch
+from torch._inductor.codecache import PyCodeCache
 
 import helion
 from helion._compat import get_tensor_descriptor_fn_name
+from helion._compat import supports_block_ptr
 from helion._compat import supports_host_tensor_descriptor
 from helion._compat import use_tileir_tunables
 from helion._testing import DEVICE
@@ -24,7 +28,10 @@ from helion._testing import skipIfXPU
 from helion._testing import skipUnlessHostTensorDescriptor
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing.row_iota_kernels import onehot_row_update
+from helion.autotuner.aot_compile import _standalone_call_key
+from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
+from helion.runtime.kernel import OutputCodeOptions
 
 
 @onlyBackends(["triton"])
@@ -49,6 +56,27 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, x + 1)
         self.assertIn("_helion_tensor_descriptor(", code)
         self.assertNotIn(get_tensor_descriptor_fn_name(), code)
+        # A Triton import can have a Helion-prefixed local alias. Package
+        # the actual descriptor wrapper and execute its public dispatcher.
+        if not self._in_ref_eager_mode:
+            with TemporaryDirectory() as directory:
+                path = generate_standalone_file(
+                    "add_one",
+                    [code],
+                    "",
+                    Path(directory),
+                    dispatch_keys=[_standalone_call_key((x,))],
+                )
+                exported = PyCodeCache.load(path.read_text())
+                torch.testing.assert_close(exported.add_one(x), result)
+            self_contained = add_one.bind((x,)).to_code(
+                helion.Config(
+                    indexing="tensor_descriptor", host_tensor_descriptors=True
+                ),
+                options=OutputCodeOptions(allow_helion_deps=False),
+            )
+            generated = PyCodeCache.load(self_contained)
+            torch.testing.assert_close(generated.add_one(x), result)
 
         @helion.kernel(autotune_effort="none", static_shapes=False)
         def add_one_transposed(x: torch.Tensor) -> torch.Tensor:
@@ -68,6 +96,34 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         self.assertIn("_helion_tensor_descriptor(", transposed_code)
         self.assertIn("tl.permute", transposed_code)
         self.assertNotIn(get_tensor_descriptor_fn_name(), transposed_code)
+
+    @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
+    @skipIfTileIR("tileir does not take host_tensor_descriptors")
+    def test_device_function_does_not_shadow_the_host_descriptor(self):
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def tensor_descriptor(_triton_tensor_descriptor: torch.Tensor) -> torch.Tensor:
+            _triton_tensor_descriptor_ = torch.empty_like(_triton_tensor_descriptor)
+
+            def result() -> torch.Tensor:
+                return _triton_tensor_descriptor_
+
+            for tile in hl.tile(_triton_tensor_descriptor.size(), block_size=[16, 16]):
+                _triton_tensor_descriptor_[tile] = _triton_tensor_descriptor[tile] + 1
+            return result()
+
+        x = torch.randn((32, 64), device=DEVICE)
+        code, result = code_and_output(
+            tensor_descriptor,
+            (x,),
+            indexing="tensor_descriptor",
+            host_tensor_descriptors=True,
+        )
+        torch.testing.assert_close(result, x + 1)
+        self.assertIn("_triton_tensor_descriptor__(", code)
+        # The private function can keep the same name on a pointer kernel,
+        # where no host descriptor has to be constructed.
+        _, pointer_result = code_and_output(tensor_descriptor, (x,), indexing="pointer")
+        torch.testing.assert_close(pointer_result, x + 1)
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_packed_fp4_base(self):
@@ -90,6 +146,46 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result.view(torch.uint8), raw)
         self.assertIn(".view(torch.uint8)", code)
         self.assertIn("_helion_tensor_descriptor(", code)
+
+    @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
+    @skipIfRefEager("Test checks generated code")
+    @skipIfTileIR("tileir does not take host_tensor_descriptors")
+    def test_whole_tiles_short_of_dim_keep_tensor_descriptors(self):
+        def make_add_one_head(indexing: str):
+            @helion.kernel(
+                autotune_effort="none",
+                static_shapes=True,
+                config=helion.Config(
+                    block_sizes=[16, 16],
+                    indexing=indexing,
+                    host_tensor_descriptors=indexing == "tensor_descriptor",
+                ),
+            )
+            def add_one_head(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+                for tile_m, tile_n in hl.tile([x.size(0) // 2, x.size(1)]):
+                    out[tile_m, tile_n] = x[tile_m, tile_n] + 1
+                return out
+
+            return add_one_head
+
+        # Whole tiles over the first half of 64 rows: no tile reaches past the
+        # loop's end, so the store keeps its tensor descriptor (or block
+        # pointer).  Over the first half of 40 rows the last tile (rows 16..31)
+        # is partial: a descriptor store would write rows 20..31, so it falls
+        # back to masked pointers.
+        cases = [("tensor_descriptor", "_helion_tensor_descriptor(")]
+        if supports_block_ptr():
+            cases.append(("block_ptr", "tl.make_block_ptr("))
+        for indexing, call in cases:
+            add_one_head = make_add_one_head(indexing)
+            for rows, blocked in ((64, 2), (40, 1)):
+                x = torch.randn([rows, 32], device=DEVICE)
+                out = torch.zeros_like(x)
+                code, result = code_and_output(add_one_head, (x, out))
+                expected = torch.zeros_like(x)
+                expected[: rows // 2] = x[: rows // 2] + 1
+                torch.testing.assert_close(result, expected)
+                self.assertEqual(code.count(call), blocked, (indexing, rows))
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     @skipIfRefEager("Test checks bound kernel specialization cache")
@@ -422,8 +518,12 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         )
 
         torch.testing.assert_close(result, x)
-        self.assertEqual(code.count("_helion_tensor_descriptor("), 1)
-        self.assertTrue(
+        # The generated code's descriptor call and the layout guards of its
+        # bind: in reference mode ``code`` is the kernel's own source, which
+        # has no such call, and the bind has no layout guard.
+        calls = code.count("_helion_tensor_descriptor(")
+        self.assertTrueIfInNormalMode(calls == 1, f"{calls} descriptor calls")
+        self.assertTrueIfInNormalMode(
             any(
                 guard.has_derived_block_extent
                 for guard in copy_scaled_tiles.bind(
@@ -453,7 +553,35 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         )
 
         torch.testing.assert_close(result, x[0, 16:32])
-        self.assertEqual(code.count("_helion_tensor_descriptor("), 1)
+        calls = code.count("_helion_tensor_descriptor(")
+        self.assertTrueIfInNormalMode(calls == 1, f"{calls} descriptor calls")
+
+    @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
+    def test_host_tensor_descriptor_contiguous_index_reduction_operand(self):
+        # A reduction relies on the load's masked lanes reading 0, which TMA's
+        # zero fill keeps.
+        @helion.kernel(autotune_effort="none", static_shapes=True)
+        def row_sums(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for row in hl.tile(x.size(0), block_size=1):
+                acc = hl.zeros([32], dtype=torch.float32)
+                for tile_k in hl.tile(x.size(1) // 32, block_size=1):
+                    index = tile_k.begin * 32 + hl.arange(32)
+                    acc = acc + x[row.begin, index]
+                out[row.begin] = acc.sum(0)
+            return out
+
+        x = torch.randn([4, 128], device=DEVICE)
+        code, result = code_and_output(
+            row_sums,
+            (x,),
+            indexing=["tensor_descriptor", "pointer"],
+            host_tensor_descriptors=True,
+        )
+
+        torch.testing.assert_close(result, x.sum(1), rtol=1e-4, atol=1e-4)
+        calls = code.count("_helion_tensor_descriptor(")
+        self.assertTrueIfInNormalMode(calls == 1, f"{calls} descriptor calls")
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_non_power_of_two_index_falls_back(self):
@@ -596,6 +724,81 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
             pointer_copy_view(unaligned), unaligned.view(16, 128)
         )
         self.assertIs(pointer_bound, pointer_copy_view.bind((unaligned,)))
+
+    @skipIfRefEager("Test checks generated code and bound kernel specialization")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfTileIR("TileIR loads a view past its input's base through pointers")
+    def test_tensor_descriptor_on_view_past_input_base(self):
+        """A view starting a multiple of 16 bytes past its input shares the
+        input's alignment guard and loads through a tensor descriptor; a view
+        4 bytes past does not.  An input with a misaligned base binds another
+        kernel, which loads the view and the input through pointers; one at a
+        storage offset another, which loads only the view through pointers."""
+
+        @helion.kernel(
+            config=helion.Config(block_sizes=[16, 16], indexing="tensor_descriptor"),
+            static_shapes=True,
+        )
+        def add_view(x: torch.Tensor, start: hl.constexpr) -> torch.Tensor:
+            view = x.view(-1)[start : start + 32 * 64].view(32, 64)
+            out = torch.empty_like(view)
+            for tile in hl.tile(view.size()):
+                out[tile] = view[tile] + x[tile]
+            return out
+
+        def add(x: torch.Tensor, start: int) -> int:
+            code, result = code_and_output(add_view, (x, start))
+            view = x.view(-1)[start : start + 32 * 64].view(32, 64)
+            torch.testing.assert_close(result, view + x[:32])
+            return code.count(get_tensor_descriptor_fn_name())
+
+        x = torch.randn(33, 64, device=DEVICE)
+        # The store and the load of ``x`` go through descriptors; of the views,
+        # only the 16-byte offset one does.
+        direct = add(x, 1)
+        self.assertEqual(add(x, 4), direct + 1)
+        bound = add_view.bind((x, 4))
+        storage = torch.randn(34 * 64, device=DEVICE)
+        for offset, descriptors in ((1, direct - 1), (4, direct)):
+            owner = storage[offset : offset + x.numel()].view(33, 64)
+            self.assertEqual(add(owner, 4), descriptors)
+            self.assertIsNot(bound, add_view.bind((owner, 4)))
+
+    @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
+    @skipIfRefEager("Test checks bound kernel specialization cache")
+    def test_host_tensor_descriptor_view_alignment_dynamic_shapes(self):
+        # With dynamic shapes the input's storage offset stays symbolic; a view
+        # at that same offset still starts at the input's guarded base.
+        @helion.kernel(
+            autotune_effort="none",
+            static_shapes=False,
+            config=helion.Config(
+                block_sizes=[16, 16],
+                indexing="tensor_descriptor",
+                host_tensor_descriptors=True,
+            ),
+        )
+        def copy_view(x: torch.Tensor) -> torch.Tensor:
+            hl.specialize(x.size())
+            hl.specialize(x.stride())
+            view = x.view(16, 128)
+            out = torch.empty_like(view)
+            for tile in hl.tile(view.size()):
+                out[tile] = view[tile]
+            return out
+
+        aligned = torch.randn([32, 64], device=DEVICE)
+        storage = torch.randn(32 * 64 + 1, device=DEVICE)
+        unaligned = storage[1:].view(32, 64)
+
+        aligned_code, aligned_result = code_and_output(copy_view, (aligned,))
+        torch.testing.assert_close(aligned_result, aligned.view(16, 128))
+        self.assertIn("_helion_tensor_descriptor(view", aligned_code)
+
+        unaligned_code, unaligned_result = code_and_output(copy_view, (unaligned,))
+        torch.testing.assert_close(unaligned_result, unaligned.view(16, 128))
+        self.assertNotIn("_helion_tensor_descriptor(view", unaligned_code)
+        self.assertIsNot(copy_view.bind((aligned,)), copy_view.bind((unaligned,)))
 
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     @skipIfRefEager("Test checks keyed dispatch specialization")
@@ -820,6 +1023,32 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
         # Should contain both tensor descriptor and permute operations
         self.assertIn(get_tensor_descriptor_fn_name(), code)
         self.assertIn("tl.permute", code)
+
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    def test_permuted_view_leading_batch_dim(self):
+        """A permuted view's leading descriptor dim (block 1) lies outside the
+        box's tile dims, so it needs no 16-byte extent."""
+
+        @helion.kernel(autotune_effort="none")
+        def kernel_split_rows(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            rows, splits, width = out.size(1), out.size(0), x.size(1) // out.size(0)
+            # (split, row, column) view of (row, split * width).
+            xs = x.view(rows, splits, width).permute(1, 0, 2)
+            for tile_s, tile_r, tile_c in hl.tile([splits, rows, width]):
+                out[tile_s, tile_r, tile_c] = xs[tile_s, tile_r, tile_c] * 2
+            return out
+
+        x = torch.randn([16, 512], device=DEVICE, dtype=HALF_DTYPE)
+        out = torch.empty([2, 16, 256], device=DEVICE, dtype=HALF_DTYPE)
+        code, result = code_and_output(
+            kernel_split_rows,
+            (x, out),
+            indexing="tensor_descriptor",
+            block_sizes=[1, 16, 64],
+        )
+        torch.testing.assert_close(result, x.view(16, 2, 256).permute(1, 0, 2) * 2)
+        self.assertIn(get_tensor_descriptor_fn_name(), code)
+        self.assertNotIn("tl.load(", code)
 
     @skipUnlessTensorDescriptor("Tensor descriptor support is required")
     def test_matrix_transpose_case(self):

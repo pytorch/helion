@@ -15,6 +15,7 @@ import itertools
 from typing import TYPE_CHECKING
 
 from ..ast_read_writes import ReadWrites
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import flatten_addition
 from ._ast_pass_utils import same_expr as _same
 from .scalar_recipe import _clone
@@ -237,19 +238,11 @@ class _Normalize(ast.NodeTransformer):
             and not node.keywords
         ):
             return node.args[0]
-        comparisons = {
-            "operator.lt": ast.Lt,
-            "operator.le": ast.LtE,
-            "operator.gt": ast.Gt,
-            "operator.ge": ast.GtE,
-            "operator.eq": ast.Eq,
-            "operator.ne": ast.NotEq,
-        }
-        if name in comparisons and len(node.args) == 2 and not node.keywords:
+        if name in COMPARISON_CALLS and len(node.args) == 2 and not node.keywords:
             return self.visit_Compare(
                 ast.Compare(
                     left=node.args[0],
-                    ops=[comparisons[name]()],
+                    ops=[COMPARISON_CALLS[name]()],
                     comparators=[node.args[1]],
                 )
             )
@@ -408,7 +401,12 @@ def _direct_load(
     return *pointer, predicate
 
 
-def _integer_recipe(value: ast.expr, tensors: Mapping[str, GatherTensorFacts]) -> bool:
+def _integer_recipe(
+    value: ast.expr,
+    tensors: Mapping[str, GatherTensorFacts],
+    constants: Mapping[str, int],
+    groups: int,
+) -> bool:
     """Admit exact integer/boolean replay without floating-point contraction."""
     integer_calls = {
         "cutlass.Int32",
@@ -422,12 +420,7 @@ def _integer_recipe(value: ast.expr, tensors: Mapping[str, GatherTensorFacts]) -
         "operator.xor",
         "operator.lshift",
         "operator.rshift",
-        "operator.lt",
-        "operator.le",
-        "operator.gt",
-        "operator.ge",
-        "operator.eq",
-        "operator.ne",
+        *COMPARISON_CALLS,
         "operator.neg",
         "operator.pos",
         "operator.invert",
@@ -474,6 +467,19 @@ def _integer_recipe(value: ast.expr, tensors: Mapping[str, GatherTensorFacts]) -
                 pointer = _pointer_indices(node.func.value, tensors)
                 if pointer is None or tensors[pointer[0]].dtype != "cutlass.Int32":
                     return False
+            elif (
+                ast.unparse(node.func) == "cutlass.Int64"
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(group := node.args[0], ast.BinOp)
+                and isinstance(group.op, ast.Mod)
+                and _same(group.left, _expr("cutlass.Int32(cute.arch.block_idx()[0])"))
+                and _integer_constant(group.right, constants) == groups
+            ):
+                # The grid widens its decoded Int32 group before pointer math.
+                # Keep that exact cast when replaying the row; unrelated wide
+                # metadata arithmetic remains outside the integer proof.
+                continue
             elif ast.unparse(node.func) not in integer_calls:
                 return False
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Pow)):
@@ -891,7 +897,7 @@ def analyze_gathered_mma_region(
         for node in ast.walk(row_key)
     ):
         return None
-    if not _integer_recipe(row, tensors):
+    if not _integer_recipe(row, tensors, constants, e_size):
         return None
     if _read_names(row) - (
         set(tensors)
@@ -1033,7 +1039,9 @@ def analyze_gathered_mma_region(
         if len(row_predicates) > 1
         else row_predicates[0]
     )
-    if not _integer_recipe(row_predicate, tensors) or _read_names(row_predicate) - (
+    if not _integer_recipe(row_predicate, tensors, constants, e_size) or _read_names(
+        row_predicate
+    ) - (
         set(tensors)
         | set(constants)
         | _read_names(m_range[1])

@@ -11,7 +11,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
-import os
 import random
 import re
 from typing import TYPE_CHECKING
@@ -22,7 +21,6 @@ import pytest
 import torch
 
 from test.cute_population_contracts import tcgen05_mma_support
-from test.test_cute_mma_dag import _COMPILED_PATH
 from test.test_cute_mma_dag import _KDA_INEXACT
 from test.test_cute_mma_dag import _KDA_SCALED
 from test.test_cute_mma_dag import _M4_ARGS
@@ -86,12 +84,19 @@ from helion._compiler.cute import cute_mma_dag_tcgen05_regions as regions
 from helion._compiler.cute.autotune.mma_dag_surface import enable_cute_mma_dag_search
 from helion._testing import DEVICE
 from helion._testing import import_example
+from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_mma_dag import DETERMINISM_LAUNCHES
 from helion._testing.cute_mma_dag import LAUNCHES
 from helion._testing.cute_mma_dag import assert_close
+from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag import run_cute
 from helion._testing.cute_mma_dag import run_triton
 from helion._testing.cute_mma_dag import tensors
+from helion._testing.cute_mma_dag_views import pair_load_columns
+from helion._testing.cute_mma_dag_views import transposed_grad_seed_dx
+from helion._testing.cute_mma_dag_views import transposed_gram_wy
+from helion._testing.cute_mma_dag_views import transposed_seed_fwd
+from helion._testing.cute_mma_dag_views import transposed_u_delta
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -104,12 +109,11 @@ if TYPE_CHECKING:
     from helion.autotuner.config_spec import ConfigSpec
     from helion.runtime.kernel import BoundKernel
 
+_COMPILED_PATH = compiled_path_mark()
+
 pytestmark = [
     pytest.mark.cpu_only,
-    pytest.mark.skipif(
-        os.environ.get("HELION_INTERPRET") == "1",
-        reason="codegen pins and search-surface checks need the compiled path",
-    ),
+    skipIfRefEagerMark("codegen pins and search-surface checks need the compiled path"),
     # The B200 model with tcgen05 MMA support, CUDA hidden, the inputs traced
     # as ``cuda:0`` tensors of a 148-SM device, and the reduction SMEM budget.
     pytest.mark.cpu_render(
@@ -621,6 +625,65 @@ def test_renders_the_seeded_row_rescaled_forward() -> None:
             "cute.arch.barrier()"
         )[0]
     )
+
+
+def _assert_pairs_step_a_column(
+    code: str, count: int, *, readonly: bool = True, stride_bytes: int = 128
+) -> None:
+    """``count`` pairs, prefetched (``readonly``) or loaded on demand, each
+    loading its second element a column (``stride_bytes``) past its first,
+    not the next element (the next row's)."""
+    pairs = pair_load_columns(code, readonly=readonly)
+    assert len(pairs) == count, pairs
+    assert all(hi == lo + 1 and stride == stride_bytes for lo, hi, stride in pairs), (
+        pairs
+    )
+
+
+def test_a_seed_over_transposed_storage_loads_each_pair_by_column() -> None:
+    # The h0 seed's pairs (``transposed_seed_fwd``), before their store to
+    # tensor memory.
+    body = _kernel_body(
+        _source(transposed_seed_fwd(), _config(64, 64, warps=8, stages=2))
+    )
+    seed = body.split("for md_i in cutlass.range(", 1)[0]
+    _assert_pairs_step_a_column(seed, 16)
+    assert f"{WARP_RT}.ldg_b32(" not in seed
+
+
+def test_a_gram_seed_over_transposed_storage_loads_each_pair_by_column() -> None:
+    # The anchored WY transform's carries seeded from a transposed gram
+    # (``transposed_gram_wy``) on the regions emitter, before the first
+    # accumulator read.
+    body = _kernel_body(
+        _source(transposed_gram_wy(), _config(32, 64, warps=4, stages=1))
+    )
+    seed = body[: body.index(f"{P}.tcgen05_ld(")]
+    _assert_pairs_step_a_column(seed, 32)
+    assert f"{WARP_RT}.ldg_b32(" not in seed
+
+
+def test_a_derived_value_over_transposed_storage_loads_each_pair_by_column() -> None:
+    # The delta pass's ``u - w @ h`` over a transposed u
+    # (``transposed_u_delta``): the iteration's prefetch loads u's pairs
+    # singly.
+    body = _kernel_body(_source(transposed_u_delta(), _config(32, warps=4, stages=4)))
+    loop = body.split("for md_i in cutlass.range(", 1)[1]
+    _assert_pairs_step_a_column(loop, 8)
+
+
+def test_a_root_derived_value_over_transposed_storage_loads_each_pair_by_column() -> (
+    None
+):
+    # The seed ``acc += 2.0 * grad_out * s`` is derived at the root, outside
+    # any iteration's prefetch: over a transposed grad_out
+    # (``transposed_grad_seed_dx``, columns 512 bytes apart) its pairs load
+    # on demand.
+    body = _kernel_body(
+        _source(transposed_grad_seed_dx(), _config(64, 64, 64, warps=4, stages=2))
+    )
+    seed = body.split("for md_i in cutlass.range(", 1)[0]
+    _assert_pairs_step_a_column(seed, 16, readonly=False, stride_bytes=512)
 
 
 def test_renders_the_scalar_decay_forward_with_an_in_place_pass() -> None:

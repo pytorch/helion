@@ -502,7 +502,45 @@ def _store_coverage(
         # for this row): a store under it that does not index its tile then
         # runs zero times, and nothing proves the rows it would have written.
         return None
+    device_ir = host.device_ir
+    root_axes = {
+        block_id
+        for root_id, axes in zip(
+            device_ir.root_ids, device_ir.grid_block_ids, strict=True
+        )
+        if graphs[root_id].graph is info.graph
+        for block_id in axes
+    }
+    if any(
+        not _block_runs_a_tile(host, env, block_id)
+        for block_id in (allowed | root_axes).difference(block_ids)
+    ):
+        # A loop the store does not index, whole-extent or of the grid, may
+        # run no tile (an input without rows, a grid with a negative step or
+        # a begin at its end): the store then runs zero times too.  A store
+        # that indexes the loop's tile needs no such proof, as the dimension
+        # it covers is as empty as the loop.
+        return None
     return tuple(coverage)
+
+
+def _block_runs_a_tile(
+    host: HostFunction, env: CompileEnvironment, block_id: int
+) -> bool:
+    """Whether the loop of ``block_id`` runs a tile in every call the binding
+    serves: it starts at 0 with a step of 1 and has a static extent of at
+    least 1.
+
+    Only a static extent says so: a binding with dynamic shapes serves sizes
+    of 0 and 1 with the code of the size it was bound at.  A loop with
+    another begin or step (``DeviceIR.noncanonical_task_origin_block_ids``),
+    a positive literal step included, is not counted here and is taken to
+    run none."""
+    return (
+        block_id not in host.device_ir.noncanonical_task_origin_block_ids
+        and isinstance(extent := env.block_sizes[block_id].size, int)
+        and extent >= 1
+    )
 
 
 def _remainder_fill(statement: ast.AST, name: str, remainders: tuple[int, ...]) -> bool:
@@ -663,6 +701,19 @@ class HostFillElision:
             self.config,
         )
 
+    def every_grid_launches(self) -> bool:
+        """Whether every root grid launches a program in every call the
+        binding serves (:func:`_block_runs_a_tile` of each axis).
+
+        A launch without programs runs no thread, so a fill a proof moved
+        into the kernel is not made.  The zero-fill proof asks the same of
+        the loops a covering store does not index (``_store_coverage``)."""
+        return all(
+            _block_runs_a_tile(self.host, self.env, block_id)
+            for block_ids in self.host.device_ir.grid_block_ids
+            for block_id in block_ids
+        )
+
     def host_statements_after_device_loops(self) -> range:
         """Positions (in ``body``) of the host statements after the last
         device loop."""
@@ -789,6 +840,7 @@ def walk_proven_fills(
     body: Sequence[ast.AST],
     proven: Mapping[SourceLocation, _F],
     replace: Callable[[ast.AST, _F], Sequence[ast.AST]],
+    same: Callable[[ast.AST, _F], bool] | None = None,
 ) -> list[ast.AST]:
     """``body`` with every proven fill replaced by ``replace(statement, fill)``.
 
@@ -800,6 +852,11 @@ def walk_proven_fills(
     fills (``host_remainder_fills``) and the zero fills share this traversal so
     the matching rule stays in step with ``fold_constexpr_branches`` in one
     place.
+
+    A rewrite that has to find its statement gives ``same``, which stands for
+    the comparison of the texts: codegen rewrites the text of a statement
+    that names a constexpr argument or a closure variable, and a rewrite that
+    only skips such a statement can go by the text.
     """
     result: list[ast.AST] = []
     for statement in body:
@@ -808,15 +865,21 @@ def walk_proven_fills(
             if isinstance(statement, ExtendedAST)
             else None
         )
-        if fill is not None and ast.unparse(statement) == fill.statement:
+        if fill is not None and (
+            ast.unparse(statement) == fill.statement
+            if same is None
+            else same(statement, fill)
+        ):
             result.extend(replace(statement, fill))
             continue
         if isinstance(statement, ast.If):
             statement.body = cast(
-                "list[ast.stmt]", walk_proven_fills(statement.body, proven, replace)
+                "list[ast.stmt]",
+                walk_proven_fills(statement.body, proven, replace, same),
             ) or [ast.Pass()]
             statement.orelse = cast(
-                "list[ast.stmt]", walk_proven_fills(statement.orelse, proven, replace)
+                "list[ast.stmt]",
+                walk_proven_fills(statement.orelse, proven, replace, same),
             )
         result.append(statement)
     return result

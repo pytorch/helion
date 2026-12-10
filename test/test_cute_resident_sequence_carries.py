@@ -8,15 +8,14 @@ from typing import cast
 import numpy as np
 import pytest
 
-from test.test_cute_resident_sequence import _execute
-from test.test_cute_resident_sequence import _indent
-from test.test_cute_resident_sequence import _reduce
-
 from helion import exc
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from helion._compiler.cute.resident_reductions import ResidentPassContext
 from helion._compiler.cute.resident_sequence import SequenceRegion
 from helion._compiler.cute.resident_sequence import materialize_resident_sequences
+from helion._testing.cute_resident_sequence import _execute
+from helion._testing.cute_resident_sequence import _indent
+from helion._testing.cute_resident_sequence import _reduce
 
 pytestmark = pytest.mark.cpu_only
 

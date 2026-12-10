@@ -52,6 +52,7 @@ def _cute_resident_sums(
                 )
     else:
         warps: cutlass.Constexpr = threads // 32
+        group: cutlass.Constexpr = 1 << (warps - 1).bit_length()
         tid = cutlass.Int32(cute.arch.thread_idx()[0])
         shared = cutlass.utils.SmemAllocator().allocate_tensor(
             cutlass.Float32, cute.make_layout(cute.size(values) * warps)
@@ -65,8 +66,16 @@ def _cute_resident_sums(
             # Every warp independently combines the published warp partials.
             # Repeating the same contiguous subgroup across a warp broadcasts
             # the result to every feature lane with one shared load per lane.
-            value = shared[index * warps + tid % warps]
-            value = cute.arch.warp_reduction_sum(value, threads_in_group=warps)
+            if cutlass.const_expr(group == warps):
+                value = shared[index * warps + tid % warps]
+            else:
+                # A warp count that is no power of two: the subgroup is the
+                # next power of two, and its threads past the warps bring the
+                # identity.
+                member = tid % group
+                value = shared[index * warps + (member if member < warps else 0)]
+                value = value if member < warps else cutlass.Float32(0)
+            value = cute.arch.warp_reduction_sum(value, threads_in_group=group)
             # Keep the original positive-zero identity of the shared combine.
             result[index] = cutlass.Float32(0) + value
         # Every reader finishes before the next row group reuses this array.
@@ -95,6 +104,7 @@ def _cute_resident_sums_disjoint(
                 )
     else:
         warps: cutlass.Constexpr = threads // 32
+        group: cutlass.Constexpr = 1 << (warps - 1).bit_length()
         tid = cutlass.Int32(cute.arch.thread_idx()[0])
         shared = cute.make_tensor(
             scratch.iterator + slot * cute.size(values) * warps,
@@ -109,8 +119,16 @@ def _cute_resident_sums_disjoint(
             # Every warp independently combines the published warp partials.
             # Repeating the same contiguous subgroup across a warp broadcasts
             # the result to every feature lane with one shared load per lane.
-            value = shared[index * warps + tid % warps]
-            value = cute.arch.warp_reduction_sum(value, threads_in_group=warps)
+            if cutlass.const_expr(group == warps):
+                value = shared[index * warps + tid % warps]
+            else:
+                # A warp count that is no power of two: the subgroup is the
+                # next power of two, and its threads past the warps bring the
+                # identity.
+                member = tid % group
+                value = shared[index * warps + (member if member < warps else 0)]
+                value = value if member < warps else cutlass.Float32(0)
+            value = cute.arch.warp_reduction_sum(value, threads_in_group=group)
             # Keep the original positive-zero identity of the shared combine.
             result[index] = cutlass.Float32(0) + value
     return result

@@ -49,6 +49,7 @@ from .cute_flash_bwd_common import fbwd_dq_reduce_partitions
 from .cute_flash_bwd_common import fbwd_p_passes
 from .cute_flash_bwd_common import fbwd_p_sub_loop
 from .cute_flash_bwd_common import fbwd_tmem_warp
+from .cute_flash_bwd_common import fbwd_zero_past_lines
 from .cute_flash_bwd_common import indent_lines
 from .cute_flash_bwd_common import merge_blocks
 from .cute_flash_bwd_common import reg_split_counts
@@ -63,6 +64,7 @@ from .cute_flash_bwd_flex import flex_bwd_exp2_emu
 from .cute_flash_bwd_flex import flex_bwd_hook_plan
 from .cute_flash_bwd_flex import flex_bwd_pair_split_p
 from .cute_flash_bwd_flex import flex_bwd_pair_table_steps
+from .cute_flash_bwd_flex import flex_bwd_tail_clear
 from .cute_flash_bwd_flex import flex_bwd_wrapper_plan
 from .flash_score_mod import render_flex_hook
 from .flex_bwd_match import flex_bwd_tmem_plan
@@ -204,6 +206,18 @@ _MCAST_COMMIT = (
     "cute_tcgen05_flash.commit({ptr}, fbwd_mcast, cute_tcgen05_flash.CtaGroup.TWO)"
 )
 _WAIT = "_helion_flash_rt.mbar_spin_wait({ptr}, {phase}, 10000000)"
+# The P and dS stages (``p_full``, ``ds_full``, ``dsq_full``) reach the
+# leader's pair MMA from both CTAs: every compute thread releases its stores at
+# cluster scope and arrives (the barriers count every thread of both CTAs),
+# and the MMA warp waits at cluster scope and acquires them (``device.sync``,
+# "cluster-scope handoff of shared memory"); the CTA-scoped
+# ``mbarrier_arrive`` / ``mbar_spin_wait`` do not order the peer's stores for
+# the leader:
+#     _helion_flash_rt.fence_release_shared_cluster()
+#     _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_p_full_ptr, cutlass.Int32(0))
+#     ...
+#     _helion_flash_rt.mbar_wait_shared_cluster(fbwd_p_full_ptr, fbwd_pf_phase)
+_WAIT_CLUSTER = "_helion_flash_rt.mbar_wait_shared_cluster({ptr}, {phase})"
 
 
 def _gemm(
@@ -377,8 +391,17 @@ def _pair_compute_block(
         )
     )
 
+    # P = 0 past the sequences (dS = P (dP - delta) follows) on the steps
+    # whose tile reaches past them (the dQ clusters in their own frame); the
+    # thread's 32 columns start at ``fbwd_c0``.
+    tail_clear = flex_bwd_tail_clear(plan, q_frame=dq_role)
+
     def p_pass(hook: FlexHookCode | None, ind: str) -> str:
-        return lse_load.format(ind=ind) + fbwd_p_sub_loop(ind, hook, p_spec)
+        return (
+            lse_load.format(ind=ind)
+            + fbwd_p_sub_loop(ind, hook, p_spec)
+            + fbwd_zero_past_lines(ind, "tLDrS", "fbwd_c0", tail_clear)
+        )
 
     p_passes = fbwd_p_passes(
         p_pass, masked=masked, unmasked=None if bias_fold else plain
@@ -392,7 +415,7 @@ def _pair_compute_block(
             f"                fbwd_cchunk = cute.logical_divide(tLDcS_h, {hook_cols})[None, fbwd_sub]\n"
             + indent_lines(jac.chunk_body, 16)
             + f"                fbwd_ds_sub = cute.make_tensor(tLDrdP.iterator + fbwd_sub * {hook_cols}, cute.make_layout({hook_cols}))\n"
-            f"                _helion_flash_rt.fbwd_mul_pairs_packed(fbwd_ds_sub, fbwd_spre, fbwd_sub * {hook_cols}, {hook_cols})\n"
+            f"                _helion_flash_rt.fbwd_mul_jacobian_packed(fbwd_ds_sub, fbwd_spre, tLDrS, fbwd_sub * {hook_cols}, {hook_cols})\n"
         )
     spre_alloc = (
         "            fbwd_spre = cute.make_rmem_tensor(tLDcS_h.shape, cutlass.Float32)\n"
@@ -534,10 +557,8 @@ def _pair_compute_block(
             "            if fbwd_i > 0:\n"
             + p_wait
             + "            cute.autovec_copy(fbwd_p_flat, fbwd_sP_v[fbwd_crow, None, fbwd_cc])\n"
-            "            cute.arch.fence_view_async_shared()\n"
-            "            cute.arch.sync_warp()\n"
-            "            with cute.arch.elect_one():\n"
-            "                _helion_flash_rt.mbarrier_arrive(fbwd_p_full_ptr, cutlass.Int32(0))\n"
+            "            _helion_flash_rt.fence_release_shared_cluster()\n"
+            "            _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_p_full_ptr, cutlass.Int32(0))\n"
         )
     epilogue = ""
     zero_store = "        pass\n"
@@ -709,10 +730,8 @@ def _pair_compute_block(
 {jac_lines}            fbwd_ds_bf = cute.make_rmem_tensor(tLDrdP.layout, {io_dtype})
             fbwd_ds_bf.store(tLDrdP.load().to({io_dtype}))
             fbwd_ds_flat = cute.make_tensor(fbwd_ds_bf.iterator, cute.make_layout(32))
-{ds_store}            cute.arch.fence_view_async_shared()
-            cute.arch.sync_warp()
-            with cute.arch.elect_one():
-                _helion_flash_rt.mbarrier_arrive({ds_full}, cutlass.Int32(0))
+{ds_store}            _helion_flash_rt.fence_release_shared_cluster()
+            _helion_flash_rt.mbar_arrive_relaxed_cluster({ds_full}, cutlass.Int32(0))
 """
     if dq_role:
         tail = ""
@@ -870,7 +889,7 @@ def _dkdv_role(
                     with cute.arch.elect_one():
                         {_MCAST_COMMIT.format(ptr="fbwd_stq_full_ptr + fbwd_bn")}
                     fbwd_qe.release()
-                {_WAIT.format(ptr="fbwd_p_full_ptr", phase="fbwd_pf_phase")}
+                {_WAIT_CLUSTER.format(ptr="fbwd_p_full_ptr", phase="fbwd_pf_phase")}
                 fbwd_pf_phase ^= 1
                 fbwd_dhe = fbwd_do_cons.wait_and_advance()
                 {dv_gemm}
@@ -878,7 +897,7 @@ def _dkdv_role(
                 with cute.arch.elect_one():
                     {_MCAST_COMMIT.format(ptr="fbwd_pv_done_ptr")}
                 fbwd_dhe.release()
-                {_WAIT.format(ptr="fbwd_ds_full_ptr", phase="fbwd_dsf_phase")}
+                {_WAIT_CLUSTER.format(ptr="fbwd_ds_full_ptr", phase="fbwd_dsf_phase")}
                 fbwd_dsf_phase ^= 1
                 fbwd_qte = fbwd_qt_cons.wait_and_advance()
                 {dk_gemm}
@@ -1044,7 +1063,7 @@ def _dq_role(
     )
     # dQ(j): dS(j) staged by both CTAs, K^T(j) from its ring stage; the
     # commit releases the dS staging to the compute warps.
-    dq_block = f"""                {_WAIT.format(ptr="fbwd_dsq_full_ptr", phase="fbwd_j & 1")}
+    dq_block = f"""                {_WAIT_CLUSTER.format(ptr="fbwd_dsq_full_ptr", phase="fbwd_j & 1")}
                 fbwd_kte = fbwd_kt2_cons.wait_and_advance()
                 {dq_gemm}
                 fbwd_dq_zero = cutlass.Boolean(False)
@@ -1464,12 +1483,12 @@ def emit_flash_bwd_flex_pair_device_body(
     fbwd_dqq_full_ptr = storage.dqq_full_mbar.data_ptr()
     fbwd_tmem_dealloc_ptr = storage.tmem_dealloc_mbar.data_ptr()
     if tidx == 0:
-        cute.arch.mbarrier_init(fbwd_p_full_ptr, 16)
-        cute.arch.mbarrier_init(fbwd_ds_full_ptr, 16)
+        cute.arch.mbarrier_init(fbwd_p_full_ptr, 16 * 32)
+        cute.arch.mbarrier_init(fbwd_ds_full_ptr, 16 * 32)
         cute.arch.mbarrier_init(fbwd_sdsfree_ptr, 1)
         cute.arch.mbarrier_init(fbwd_pv_done_ptr, 1)
         cute.arch.mbarrier_init(fbwd_dv_done_ptr, 1)
-        cute.arch.mbarrier_init(fbwd_dsq_full_ptr, 16)
+        cute.arch.mbarrier_init(fbwd_dsq_full_ptr, 16 * 32)
         cute.arch.mbarrier_init(fbwd_dqq_full_ptr, 1)
         for fbwd_bi in cutlass.range_constexpr(2):
             cute.arch.mbarrier_init(fbwd_stq_full_ptr + fbwd_bi, 1)

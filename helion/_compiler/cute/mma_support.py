@@ -189,8 +189,9 @@ def cute_fp32_dot_uses_tf32() -> bool:
 
     Helion's default ``settings.dot_precision`` maps to ``"tf32"`` (matching
     triton's ``tl.dot`` default), which permits the tcgen05 tf32 MMA path for
-    fp32 inputs. ``"ieee"``/``"tf32x3"`` keep fp32 matmuls on the exact SIMT /
-    universal-FMA lowerings.
+    fp32 inputs. ``"ieee"`` keeps fp32 matmuls on the exact SIMT /
+    universal-FMA lowerings, and so does ``"tf32x3"`` outside the
+    register-MMA DAG (``cute_fp32_dot_uses_3xtf32``).
     """
     from ..compile_environment import CompileEnvironment
 
@@ -198,3 +199,18 @@ def cute_fp32_dot_uses_tf32() -> bool:
         return False
     env = CompileEnvironment.current()
     return env.backend.map_dot_precision(env.settings.dot_precision) == "tf32"
+
+
+def cute_fp32_dot_uses_3xtf32() -> bool:
+    """Whether the dot precision is 3xTF32 (``"tf32x3"``, which ``"high"``
+    maps to).  The register-MMA DAG then computes fp32 dots as Triton's
+    ``input_precision="tf32x3"`` does: three tf32 MMAs over each operand's
+    rounded tf32 head and its remainder.  As there, a non-finite operand
+    element can turn a product NaN (its remainder is not finite).  The other
+    CuTe lowerings keep fp32 dots exact under it."""
+    from ..compile_environment import CompileEnvironment
+
+    if not CompileEnvironment.has_current():
+        return False
+    env = CompileEnvironment.current()
+    return env.backend.map_dot_precision(env.settings.dot_precision) == "tf32x3"

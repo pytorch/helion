@@ -228,4 +228,12 @@ def _helion_native_grouped_rna(offsets, a_packed, b_grouped, bias, out, tcgen05_
 
 _helion_native_grouped_rna._helion_cute_wrapper_plans = []
 _helion_native_grouped_rna._helion_cute_disable_bake_tensor_shapes = True
+# The kernel has no wrapper plan to name them: the element types that its
+# copies and its shared memory are written for, by the launch's argument.
+_helion_native_grouped_rna._helion_cute_compiled_dtypes = {{
+    1: "cutlass.Float32",
+    2: "cutlass.Float32",
+    3: "cutlass.Float32",
+    4: "cutlass.Float32",
+}}
 """

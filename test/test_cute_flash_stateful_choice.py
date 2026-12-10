@@ -24,16 +24,13 @@ from helion._compiler.cute.attention_plan import AttentionScoreModifier
 from helion._compiler.cute.attention_plan import causal_score_plan
 from helion._compiler.cute.autotune.flash_surface import _cute_flash_autotune_fragments
 from helion._compiler.cute.autotune.flash_surface import _resolve_cute_flash_config
-from helion._compiler.cute.autotune.flash_surface import enable_cute_flash_search
 from helion._compiler.cute.autotune.heuristics.cute import CuteFlashAttentionHeuristic
-from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.flash_tuning import FlashTuningPolicy
 from helion._compiler.cute.mma_support import CuteMmaSupport
 from helion._testing import cpu_render_target
 from helion._testing import import_example
+from helion._testing.cute_flash import causal_stateful_spec as _spec
 from helion.autotuner.config_generation import ConfigGeneration
-from helion.autotuner.config_spec import BlockSizeSpec
-from helion.autotuner.config_spec import ConfigSpec
 from helion.exc import InvalidConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -258,30 +255,6 @@ def test_stateful_rechecks_proof_and_rejects_other_semantics() -> None:
         pytest.raises(InvalidConfig, match="PTX"),
     ):
         _resolve()
-
-
-def _spec(
-    head_dim: int, num_kv: int, dtype: torch.dtype, proof: bool = True
-) -> ConfigSpec:
-    spec = ConfigSpec(
-        backend=CuteBackend(),
-        target_device_capability=(10, 3),
-        device=torch.device("cpu"),
-        num_sm=152,
-    )
-    for index, target in enumerate((1, 128, 128)):
-        spec.block_sizes.append(BlockSizeSpec(block_id=index, size_hint=target))
-    enable_cute_flash_search(
-        spec,
-        head_dim=head_dim,
-        num_kv=num_kv,
-        dtype=dtype,
-        block_size_targets={0: 1, 1: 128, 2: 128},
-        is_causal=True,
-        standard_causal_output=True,
-        causal_resident_compatible=proof,
-    )
-    return spec
 
 
 @pytest.mark.parametrize("head_dim", (64, 128))

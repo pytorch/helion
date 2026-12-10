@@ -503,9 +503,9 @@ def test_finalize_shared_reduce_groups_leaves_other_shapes_alone() -> None:
 def test_finalize_shared_reduce_groups_resizes_the_vloop_sink_fragment() -> None:
     # The V-loop sink's fragment combine keeps the emitted count of the
     # per-lane reduces it replaces and is resized with them: the one launched
-    # group of four warps then folds its warp partials in the serial form's
-    # order, as the resized per-lane reduce does, where the emitted count
-    # would have taken the butterfly tree.
+    # group of four warps then folds its warp partials as the serial form
+    # does, like the resized per-lane reduce, where the emitted count would
+    # have taken the two-stage form's tree with its identity lanes.
     emitted = (
         f"lane = {RUNTIME_LANE}\n"
         "lane_in_group = lane % 128\n"
@@ -664,9 +664,10 @@ def test_capped_row_keeps_one_warp_vector_loads(
 
 
 def test_mismatched_vector_width_keeps_one_warp_of_chunked_packets() -> None:
-    # 64 threads would give each thread 16 elements, not one V=8 vector: the
-    # lane loop keeps one warp, and its 32 elements per thread are four V=8
-    # packets 256 elements apart.
+    # 64 threads would give each thread 16 elements, not one V=8 vector, and
+    # one warp holds the row as whole vectors: the lane loop keeps one warp,
+    # and its 32 elements per thread are four V=8 packets 256 elements apart,
+    # folded by the warp's shuffles alone.
     bound, _arguments = _bind_rms_norm(256, 1024, torch.bfloat16)
     code = bound.to_code(_row_config(bound, reduction_threads=64, vec=8))
     assert "block=(32, 1, 1)" in code
@@ -692,8 +693,8 @@ def test_reduction_tile_heuristic_seeds_multiwarp_vector_row(
     spec = bound.config_spec
     assert CuteReductionTileHeuristic in get_heuristics("cute")
     seeds = CuteReductionTileHeuristic.get_seed_configs(bound.env, host.device_ir)
-    # The narrow chunk, the 16-byte one-vector row, the 32-byte row on SM100
-    # and the two-packet rolled row.
+    # The narrow chunk, the 16-byte one-vector row, the 32-byte row on SM100,
+    # the two-packet rolled row and its one-packet form.
     assert seeds is not None and len(seeds) >= 3
     primary, alternate = seeds[:2]
     assert primary == CuteReductionTileHeuristic.get_seed_config(
@@ -720,14 +721,17 @@ def test_reduction_tile_heuristic_seeds_multiwarp_vector_row(
             == "register_prefetch"
         )
     # The warp-per-row, rows-per-CTA seeds (``warp_rows_seed_configs``) close
-    # the list; the two-packet rolled row precedes them.
+    # the list; the two-packet rolled row and its one-packet form precede them.
     warp_rows = CuteReductionTileHeuristic.warp_rows_seed_configs(
         bound.env, host.device_ir
     )
     assert seeds[len(seeds) - len(warp_rows) :] == warp_rows
-    rolled = seeds[len(seeds) - len(warp_rows) - 1]
+    rolled, one_packet = seeds[len(seeds) - len(warp_rows) - 2 :][:2]
     assert rolled == CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
         bound.env, host.device_ir
+    )
+    assert one_packet == CuteReductionTileHeuristic.one_packet_rolled_row_seed_config(
+        bound.env, rolled
     )
     assert rolled.reduction_loops == [1024]
     assert rolled.num_threads[threads_index] == 1024 // (2 * vec)
@@ -751,10 +755,9 @@ def test_reduction_tile_heuristic_seeds_multiwarp_vector_row(
     _assert_reduces_once_per_reduction(code, reductions=1, group_span=threads)
 
 
-@pytest.mark.parametrize("width", [1000, 128, 2048])
+@pytest.mark.parametrize("width", [1000, 128])
 def test_reduction_tile_heuristic_skips_rows_without_the_layout(width: int) -> None:
-    # 1000: masked (non power-of-two) row; 128: 16 threads is below one warp;
-    # 2048: wider than the persistent thread budget (rolled instead).
+    # 1000: masked (non power-of-two) row; 128: 16 threads is below one warp.
     bound, _arguments = _bind_rms_norm(256, width, torch.bfloat16)
     host = bound.host_function
     assert host is not None
@@ -766,25 +769,107 @@ def test_reduction_tile_heuristic_skips_rows_without_the_layout(width: int) -> N
     )
     seeds = CuteReductionTileHeuristic.get_seed_configs(bound.env, host.device_ir)
     expected = [CuteReductionTileHeuristic.get_seed_config(bound.env, host.device_ir)]
-    rolled = CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
-        bound.env, host.device_ir
+    # 1000 is not a whole number of 16-element thread slices; 128 gives 8
+    # threads.
+    assert (
+        CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
+            bound.env, host.device_ir
+        )
+        is None
     )
-    if width == 2048:
-        # Two whole 1024-wide chunks: 64 threads x two V8 packets per trip.
-        assert rolled is not None
-        reduction = _reduction_block_id(bound)
-        threads_index = bound.config_spec.num_threads.valid_block_ids().index(reduction)
-        assert rolled.reduction_loops == [1024]
-        assert rolled.num_threads[threads_index] == 64
-        expected.append(rolled)
-    else:
-        # 1000 is not a whole number of 16-element thread slices; 128 gives
-        # 8 threads.
-        assert rolled is None
     expected.extend(
         CuteReductionTileHeuristic.warp_rows_seed_configs(bound.env, host.device_ir)
     )
     assert seeds == expected
+
+
+def test_a_row_past_the_thread_budget_seeds_its_vector_rows_then_rolls() -> None:
+    # 2048 elements pass the persistent thread budget, but 256 threads of one
+    # 16-byte packet (128 of a 32-byte one) cover them, a row the
+    # normalization keeps persistent; the rolled rows follow: two whole
+    # 1024-wide chunks, 64 threads x two V8 packets per trip.
+    bound, _arguments = _bind_rms_norm(256, 2048, torch.bfloat16)
+    host = bound.host_function
+    assert host is not None
+    spec = bound.config_spec
+    threads_index = spec.num_threads.valid_block_ids().index(_reduction_block_id(bound))
+    vector, wide = (
+        CuteReductionTileHeuristic.multiwarp_vector_row_seed_config(
+            bound.env, host.device_ir, packet_bytes=packet_bytes
+        )
+        for packet_bytes in (16, 32)
+    )
+    assert vector is not None and wide is not None
+    for seed, threads in ((vector, 256), (wide, 128)):
+        assert seed.num_threads[threads_index] == threads
+        assert spec.normalized_config(seed).reduction_loops == [None]
+    rolled = CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
+        bound.env, host.device_ir
+    )
+    assert rolled is not None
+    assert rolled.reduction_loops == [1024]
+    assert rolled.num_threads[threads_index] == 64
+    one_packet = CuteReductionTileHeuristic.one_packet_rolled_row_seed_config(
+        bound.env, rolled
+    )
+    assert one_packet is not None
+    assert CuteReductionTileHeuristic.get_seed_configs(bound.env, host.device_ir) == [
+        CuteReductionTileHeuristic.get_seed_config(bound.env, host.device_ir),
+        vector,
+        wide,
+        rolled,
+        one_packet,
+        *CuteReductionTileHeuristic.warp_rows_seed_configs(bound.env, host.device_ir),
+    ]
+
+
+def test_reduction_tile_heuristic_seeds_the_rolled_row_as_one_packet() -> None:
+    # Rows of 768 fp32 elements (not a power of two, so no persistent vector
+    # row): the two-packet rolled row is 96 threads loading two 16-byte
+    # packets each, 384 elements apart, and its one-packet form has each
+    # thread load one 32-byte packet (V8) of a single run over the row, with
+    # the threads, chunk and register reloads unchanged.
+    arguments = (torch.empty((256, 768)), torch.empty(768))
+    kernel = _example_kernel(rms_norm_fwd.fn)
+    bound = cpu_bind(kernel, arguments)
+    host = bound.host_function
+    assert host is not None
+    spec = bound.config_spec
+    seeds = CuteReductionTileHeuristic.get_seed_configs(bound.env, host.device_ir)
+    assert seeds is not None
+    rolled = CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
+        bound.env, host.device_ir
+    )
+    assert rolled is not None
+    one_packet = seeds[seeds.index(rolled) + 1]
+    reduction = _reduction_block_id(bound)
+    vec_index = spec.cute_vector_widths.valid_block_ids().index(reduction)
+    widths = list(cast("list[int]", rolled.config["cute_vector_widths"]))
+    assert widths[vec_index] == 4
+    widths[vec_index] = 8
+    assert one_packet.config == rolled.config | {"cute_vector_widths": widths}
+    assert rolled.num_threads[spec.num_threads.valid_block_ids().index(reduction)] == 96
+    assert one_packet in spec.compiler_seed_configs
+    generation = ConfigGeneration(spec)
+    assert generation.canonicalize_flat(generation.flatten(one_packet))[1] in [
+        config for _flat, config in generation.seed_flat_config_pairs()
+    ]
+    wide = "ir.VectorType.get([8], cutlass.Uint32.mlir_type)"
+    narrow = "ir.VectorType.get([4], cutlass.Uint32.mlir_type)"
+    code = bound.to_code(spec.normalized_config(one_packet))
+    assert "block=(96, 1, 1)" in code
+    assert wide in code and narrow not in code, code
+    two_packets = bound.to_code(spec.normalized_config(rolled))
+    assert narrow in two_packets and wide not in two_packets, two_packets
+    # sm_90 loads no 32-byte packet: the rolled row keeps its two packets.
+    older = cpu_bind(kernel, arguments, capability=(9, 0))
+    older_host = older.host_function
+    assert older_host is not None
+    older_seeds = CuteReductionTileHeuristic.get_seed_configs(
+        older.env, older_host.device_ir
+    )
+    assert older_seeds is not None
+    assert rolled in older_seeds and one_packet not in older_seeds
 
 
 def test_reduction_tile_heuristic_requires_static_extent() -> None:

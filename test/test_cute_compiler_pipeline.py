@@ -139,6 +139,52 @@ def test_opt2_composes_with_existing_options(bound):
     assert "--apply-controls control.txt" in parsed.options[PtxasOptions].value
 
 
+@pytest.fixture(scope="module")
+def bound_o2():
+    with cpu_target():
+        kernel = helion.kernel(
+            _sequential_loops,
+            backend="cute",
+            static_shapes=True,
+            cute_ptxas_opt_level=2,
+        )
+        yield cpu_bind(kernel, (torch.empty(33),))
+
+
+def test_ptxas_opt_level_joins_the_ptxas_options(bound_o2):
+    # Keep SDK-specific integration imports out of ordinary codegen collection.
+    from cutlass.base_dsl.compiler import PtxasOptions
+    from cutlass.base_dsl.compiler import _parse_compile_options_from_str
+
+    # Settings.cute_ptxas_opt_level is ptxas's -O level, ahead of the ptxas
+    # options a config adds; a kernel without it launches as before
+    # (test_default_and_opt2_change_only_launch_options).
+    for extra, expected in (
+        ({}, ["-O2"]),
+        (
+            {"advanced_controls_file": "control.txt"},
+            ["-O2", "--apply-controls control.txt"],
+        ),
+    ):
+        code = ast.parse(bound_o2.to_code(_config(**extra)))
+        (option,) = [
+            ast.literal_eval(keyword.value)
+            for node in ast.walk(code)
+            if isinstance(node, ast.Call)
+            for keyword in node.keywords
+            if keyword.arg == "cute_compile_options"
+        ]
+        ptxas = _parse_compile_options_from_str(option).options[PtxasOptions].value
+        assert ptxas.startswith("-O2")
+        assert all(part in ptxas for part in expected)
+
+
+@pytest.mark.parametrize("value", [4, -1, True, "2", 2.0])
+def test_invalid_ptxas_opt_level_is_rejected(value):
+    with pytest.raises(ValueError, match="cute_ptxas_opt_level"):
+        helion.Settings(cute_ptxas_opt_level=value)
+
+
 @pytest.mark.parametrize(
     ("captured_options", "expected_default", "expected_opt2"),
     [("", 3, 2), ("opt-level=1", 1, 1), ("use-loop-invariant-pass=false", 3, 2)],
@@ -174,7 +220,9 @@ def test_sdk_captured_override_preserves_unrelated_options(
 
 
 def test_pipeline_changes_disk_key_without_changing_kernel():
-    kernel = SimpleNamespace(_helion_cute_source_hash="same-source")
+    kernel = SimpleNamespace(
+        __name__="cute_kernel", _helion_cute_source_hash="same-source"
+    )
     keys = [
         disk_cache_key(kernel, (), (32, 1, 1), (), None, option)
         for option in (None, "--opt-level 2")

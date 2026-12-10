@@ -286,16 +286,16 @@ def _match_bwd_inner_graph(
     assert dq_dot is not None and dk_dot is not None
 
     # Q and dO tile loads feed the permutes of qk/dp.
-    q_load = host_tensor_load(
-        typing.cast("torch.fx.Node", qk_dot.args[1]).args[0], index_len=2
-    )
+    q_tile = typing.cast("torch.fx.Node", qk_dot.args[1]).args[0]
+    q_load = host_tensor_load(q_tile, index_len=2)
     dp_permute = dp_dot.args[1]
     if not (
         isinstance(dp_permute, torch.fx.Node)
         and dp_permute.target is torch.ops.aten.permute.default
     ):
         return None
-    do_load = host_tensor_load(dp_permute.args[0], index_len=2)
+    do_tile = dp_permute.args[0]
+    do_load = host_tensor_load(do_tile, index_len=2)
     if q_load is None or do_load is None:
         return None
     q_name, _ = q_load
@@ -384,7 +384,11 @@ def _match_bwd_inner_graph(
         return None
 
     # dV dot consumes convert(p_t) and do_i; dK dot consumes ds and q_i;
-    # dQ dot consumes permute(ds).
+    # dQ dot consumes permute(ds) and k_j (its classification, above). Q and
+    # dO are named by the tiles the qk and dp dots transpose, and the fused
+    # body computes dK and dV from those tensors, so the accumulating dots
+    # must take the same tiles: with another operand the kernel computes
+    # something else.
     dv_a = dv_dot.args[0]
     if not (
         isinstance(dv_a, torch.fx.Node)
@@ -393,7 +397,9 @@ def _match_bwd_inner_graph(
         and dv_a.args[1] == io_dtype
     ):
         return None
-    if dk_dot.args[0] is not ds_node:
+    if strip_new_var(dv_dot.args[1]) is not do_tile:
+        return None
+    if dk_dot.args[0] is not ds_node or strip_new_var(dk_dot.args[1]) is not q_tile:
         return None
     if not _is_permute_of(dq_dot.args[0], ds_node):
         return None
@@ -481,10 +487,11 @@ def _match_bwd_root_graph(
         return None
     k_name, k_block = k_load
     v_name, _ = v_load
+    # The fused body accumulates dV and dK from zero.
     for acc in (dv_full, dk_full):
         if not (isinstance(acc, torch.fx.Node) and acc.target is full):
             return None
-        if acc.args[2] is not torch.float32:
+        if acc.args[2] is not torch.float32 or acc.args[1] != 0:
             return None
 
     # Loop bound arithmetic:
@@ -1396,8 +1403,17 @@ def _flash_bwd_2cta_wg_compute_block(
 {s_read_arrive}            cute.arch.cp_async_wait_group(0)
             _helion_flash_rt.named_barrier_wait_unaligned({3 + h}, 128)
             if fbwd_i > 0:
+                # The group's dS stores of step i - 1 reach the leader's
+                # 2-CTA dQ MMA through a cluster-scope release (after the
+                # group barrier, so it covers every lane's stores) and a
+                # relaxed cluster arrival; a CTA-scoped release does not
+                # order them for the peer CTA (device.sync).  The group
+                # that wrote the exchange staging instead (its stores reach
+                # the leader through the relay) arrives without one.
+                if fbwd_rank == {h}:
+                    _helion_flash_rt.fence_release_shared_cluster()
                 with cute.arch.elect_one():
-                    _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+                    _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
             # Next iteration's LSE (threads 0-63) / Delta (64-127) go into the
             # free parity slot via cp.async: its last readers were iteration
             # i-1 and every thread of the group has passed the barrier above
@@ -1449,19 +1465,22 @@ def _flash_bwd_2cta_wg_compute_block(
             cute.arch.fence_view_async_tmem_store()
             with cute.arch.elect_one():
                 _helion_flash_rt.mbarrier_arrive(fbwd_ds_tmem_full_ptr, cutlass.Int32(0))
-            cute.arch.fence_view_async_shared()
             # The group that wrote the exchange staging publishes it to the
-            # peer once all of its lanes are done (group-local barrier); the
-            # other group's smem writes are certified by its deferred
-            # ds_smem_full arrive after next iteration's barrier.
+            # peer once all of its lanes are done (group-local barrier; the
+            # bulk copy reads it through the async proxy); the other group's
+            # smem writes are released, for the async proxy too, by its
+            # deferred ds_smem_full publish after next iteration's barrier.
             if fbwd_rank != {h}:
+                cute.arch.fence_view_async_shared()
                 _helion_flash_rt.named_barrier_wait_unaligned({3 + h}, 128)
 {FBWD_2CTA_SEND}
             fbwd_phase ^= 1
             fbwd_m_tile = fbwd_m_tile_nxt
         _helion_flash_rt.named_barrier_wait_unaligned({3 + h}, 128)
+        if fbwd_rank == {h}:
+            _helion_flash_rt.fence_release_shared_cluster()
         with cute.arch.elect_one():
-            _helion_flash_rt.mbarrier_arrive(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
+            _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_smem_full_ptr, cutlass.Int32(0))
 {epilogue_2}""",
         plan,
         persistent,
@@ -1543,10 +1562,11 @@ def emit_flash_bwd_2cta_device_body(
     # chain (inside its ``if fbwd_is_leader:``), the reduce warps' drain loop.
     relay_region = _fbwd2_persistent_tiles(
         """        for fbwd_i in cutlass.range(fbwd_steps, unroll=1):
-            _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_full_ptr, fbwd_rphase, 10000000)
+            _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_cl_full_ptr, fbwd_rphase)
             fbwd_rphase ^= 1
+            _helion_flash_rt.fence_release_shared_cluster()
             with cute.arch.elect_one():
-                _helion_flash_rt.mbarrier_arrive(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
+                _helion_flash_rt.mbar_arrive_relaxed_cluster(fbwd_ds_cl_leader_ptr, cutlass.Int32(0))
 """,
         plan,
         persistent,
@@ -1639,9 +1659,9 @@ def emit_flash_bwd_2cta_device_body(
                 _helion_flash_ptx.gemm_ptx_dyn_qk(fbwd_dp_addr, fbwd_st_v, fbwd_v_base, tSrV[None, None, None, 0].layout, fbwd_st_dot, fbwd_dot_base, tSrDOt[None, None, None, 0].layout, "helion_fbwd_ss_idesc", zero_init=True, cta_group=2)
                 with cute.arch.elect_one():
                     cute_tcgen05_flash.commit(fbwd_dp_full_ptr, fbwd_mcast, cute_tcgen05_flash.CtaGroup.TWO)
-                _helion_flash_rt.mbar_spin_wait(fbwd_ds_smem_full_ptr, fbwd_dss_phase, 10000000)
+                _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_smem_full_ptr, fbwd_dss_phase)
                 fbwd_dss_phase ^= 1
-                _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase, 10000000)
+                _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase)
                 fbwd_dcl_phase ^= 1
                 _helion_flash_ptx.gemm_ptx_dyn_qk(fbwd_dqa_addr, fbwd_st_dsmn, fbwd_dsmn_base, tDQrDS[None, None, None, 0].layout, fbwd_st_kt, fbwd_kt_base, tDQrKt[None, None, None, 0].layout, "helion_fbwd_dq_idesc", zero_init=True, cta_group=2)
                 with cute.arch.elect_one():
@@ -1668,9 +1688,9 @@ def emit_flash_bwd_2cta_device_body(
             if fbwd_steps > 1:
                 _helion_flash_rt.mbar_spin_wait(fbwd_dq_empty_ptr, fbwd_dqe_phase, 10000000)
                 fbwd_dqe_phase ^= 1
-            _helion_flash_rt.mbar_spin_wait(fbwd_ds_smem_full_ptr, fbwd_dss_phase, 10000000)
+            _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_smem_full_ptr, fbwd_dss_phase)
             fbwd_dss_phase ^= 1
-            _helion_flash_rt.mbar_spin_wait(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase, 10000000)
+            _helion_flash_rt.mbar_wait_shared_cluster(fbwd_ds_cl_leader_ptr, fbwd_dcl_phase)
             fbwd_dcl_phase ^= 1
             _helion_flash_ptx.gemm_ptx_dyn_qk(fbwd_dqa_addr, fbwd_st_dsmn, fbwd_dsmn_base, tDQrDS[None, None, None, 0].layout, fbwd_st_kt, fbwd_kt_base, tDQrKt[None, None, None, 0].layout, "helion_fbwd_dq_idesc", zero_init=True, cta_group=2)
             with cute.arch.elect_one():

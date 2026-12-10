@@ -297,7 +297,7 @@ def _rewrite(
     match: tuple[
         torch.fx.Node, torch.fx.Node, torch.fx.Node, torch.fx.Node, torch.fx.Node
     ],
-) -> None:
+) -> torch.fx.Node:
     f_lo, f_hi, split, source, final = match
     source_val = _tensor_val(source)
     f_val = _tensor_val(f_lo)
@@ -323,19 +323,22 @@ def _rewrite(
         inputs = list(node.all_input_nodes)
         graph.erase_node(node)
         dead.extend(inputs)
+    return fused
 
 
-def elide_split_join_roundtrips(graph: torch.fx.Graph) -> int:
-    """Rewrite every ``join(f(lo), f(hi))`` over one split; returns the count."""
-    changed = 0
+def elide_split_join_roundtrips(
+    graph: torch.fx.Graph,
+) -> dict[torch.fx.Node, torch.fx.Node]:
+    """Rewrite every ``join(f(lo), f(hi))`` over one split; return each
+    round trip's final view with the node that replaces it."""
+    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     for node in list(graph.nodes):
         if node.op != "call_function" or node.target is not view_ops.join:
             continue
         match = _match(node)
         if match is None:
             continue
-        _rewrite(graph, match)
-        changed += 1
-    if changed:
+        replaced[match[4]] = _rewrite(graph, match)
+    if replaced:
         graph.lint()
-    return changed
+    return replaced

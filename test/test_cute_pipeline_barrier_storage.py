@@ -17,6 +17,7 @@ from helion._testing.cute_aux import aux_config as _config
 from helion._testing.cute_aux import cpu_codegen
 from helion._testing.cute_aux import rank_two_code
 from helion._testing.cute_aux import rank_two_inputs
+from helion.exc import InvalidConfig
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -75,7 +76,7 @@ def _assert_full_empty_storage(code: str) -> dict[str, int]:
     )
     accepted = ab_acc_constructors | {
         f"cutlass.pipeline.{kind}.create"
-        for kind in ("PipelineAsync", "PipelineTmaAsync")
+        for kind in ("PipelineAsync", "PipelineTmaAsync", "PipelineClcFetchAsync")
     }
     pipelines = {}
     seen_ab_acc = False
@@ -152,7 +153,11 @@ def test_clc_full_empty_allocations(wait_mode: str, sched_stages: int) -> None:
     with cpu_codegen():
         code = _plain_matmul._bind_isolated(args).to_code(config)
     pipelines = _assert_full_empty_storage(code)
-    assert pipelines["tcgen05_sched_pipeline_mbars"] == sched_stages
+    # Direct multicast CLC (`wait_mode="normal"`) defaults to at least 2
+    # PipelineClcFetchAsync stages so the scheduler overlaps Tile 1+ without
+    # stalling on epilogue.
+    expected_stages = max(2, sched_stages) if wait_mode == "normal" else sched_stages
+    assert pipelines["tcgen05_sched_pipeline_mbars"] == expected_stages
     assert pipelines["tcgen05_ab_pipeline_mbars"] == 2
 
 
@@ -225,3 +230,35 @@ def test_existing_grouped_cap_boundary_is_preserved() -> None:
 
     assert footprint(8) == 227 * 1024
     assert footprint(51) > 227 * 1024
+
+
+def test_the_grouped_worklist_keeps_its_one_and_two_stage_mailbox() -> None:
+    """The one-CTA grouped N,M worklist's staged mailbox runs the one and two
+    stages its runtime tests cover: four are refused, and the search's repair
+    drops them."""
+    with cpu_codegen():
+        split_sizes = torch.tensor(
+            (0, 1, 127, 224, 256, 449, 0, 991), dtype=torch.int32
+        )
+        args = (
+            torch.empty((2048, 128), dtype=torch.bfloat16),
+            torch.empty((8, 224, 128), dtype=torch.bfloat16),
+            split_sizes,
+        )
+        one_cta = {
+            **_selected_config(64, source_m_tile=16).config,
+            "tcgen05_cluster_m": 1,
+        }
+        _device_split_sizes_kernel.reset()
+        spec = _device_split_sizes_kernel.bind(args).config_spec
+        two = {**one_cta, "tcgen05_sched_stage_count": 2}
+        spec.normalize(two, _fix_invalid=False)
+        assert two["tcgen05_sched_stage_count"] == 2
+        four = {**one_cta, "tcgen05_sched_stage_count": 4}
+        with pytest.raises(
+            InvalidConfig,
+            match="tcgen05_sched_stage_count > 2 is not supported by the grouped N,M",
+        ):
+            spec.normalize(dict(four), _fix_invalid=False)
+        spec.normalize(four, _fix_invalid=True)
+        assert "tcgen05_sched_stage_count" not in four

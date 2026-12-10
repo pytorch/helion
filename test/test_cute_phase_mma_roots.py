@@ -29,8 +29,6 @@ import torch
 from test._cute_se_bwd_chains import se_bwd_da_chain
 from test._cute_se_bwd_chains import se_bwd_dx_chain
 from test.cute_population_contracts import with_flat_min_blocks_default
-from test.test_cute_full_slice_matmul import _bind
-from test.test_cute_materialized_fission import _sources
 
 import helion
 from helion._compiler.cute.autotune.heuristics.cute import CuteCollectiveMatmulHeuristic
@@ -48,6 +46,8 @@ from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._testing import cpu_render_target
 from helion._testing import import_example
+from helion._testing.cute_codegen import bind_full_slice_matmul as _bind
+from helion._testing.cute_codegen import stage_sources as _sources
 from helion._testing.cute_structural_kernels import _se_args
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
@@ -174,7 +174,7 @@ def test_barrier_phases_plan_one_tcgen05_triple_per_gemm(bind: object) -> None:
     } <= keys
     assert "tcgen05_materialized_pdl" not in keys
     # Explicit configs still validate the full coordinate set.
-    assert surface.optional_fragments(state)["tcgen05_cluster_m"].choices == (1, 2)  # type: ignore[attr-defined]
+    assert surface.optional_fragments(state)["tcgen05_cluster_m"].choices == (1, 2, 4)  # type: ignore[attr-defined]
 
 
 def test_phase_seeds_round_trip_and_render_three_launches() -> None:
@@ -269,10 +269,12 @@ def test_single_gemm_barrier_chain_plans_per_phase() -> None:
     assert state.materialized_matmul_block_ids == ((2, 3, 4),)
     assert state.materialized_matmul_region_indices == (1,)
     assert state.materialized_matmul_shapes == ((256, 192, 128),)
+    # A plain GEMM launch may also take the CLC region schedule.
     assert surface.region_pid_type_choices(state) == (
         "inherit",
         "persistent_blocked",
         "persistent_interleaved",
+        "persistent_clc",
     )
     # The matmul-free phase is its own flat launch: its SIMT layout knobs
     # stay on the surface while the GEMM axes keep their auto layout.
@@ -948,7 +950,8 @@ def test_region_pid_types_fail_closed() -> None:
     assert "tcgen05_region_pid_types" not in repaired.config
     assert repaired.config["tcgen05_cluster_m"] == 1
     assert repaired.config["tcgen05_cta_group"] == "auto"
-    # The knob has one subject, the two-CTA region schedule.
+    # The knob's subjects are the complete region schedules, two-CTA and
+    # one-CTA.
     # A malformed list is a schema error under both normalization modes.
     for malformed in (["persistent_blocked"], ["persistent_blocked", "flat"]):
         with pytest.raises(helion.exc.InvalidConfig, match="tcgen05_region_pid_types"):
@@ -960,16 +963,22 @@ def test_region_pid_types_fail_closed() -> None:
                     tcgen05_region_pid_types=malformed,
                 ),
             )
-    for overrides in (
-        {"tcgen05_cta_group": "auto"},
-        {"tcgen05_cluster_m": 1},
-        {"tcgen05_cluster_n": 2},
+    # A config that names neither complete schedule is refused strictly and
+    # repaired to one CTA.  Where the repair drops the CTA pair before the
+    # knob is judged (``tcgen05_cluster_m=1`` beside ``"two"``), the whole
+    # 128x128 tiles keep their persistent launches on the one-CTA region
+    # schedule; a cluster beside ``"auto"`` names no schedule, so the knob
+    # leaves with it.
+    for overrides, one_cta in (
+        ({"tcgen05_cta_group": "auto"}, False),
+        ({"tcgen05_cluster_m": 1}, True),
+        ({"tcgen05_cluster_n": 2}, False),
     ):
         config = _two_cta_chain_config(bound, ["persistent_blocked"] * 2, **overrides)
         with pytest.raises(helion.exc.InvalidConfig):
             _strict(bound, config)
         repaired = _repaired(bound, config)
-        assert "tcgen05_region_pid_types" not in repaired.config
+        assert ("tcgen05_region_pid_types" in repaired.config) == one_cta
         assert repaired.config["tcgen05_cluster_m"] == 1
         assert repaired.config["tcgen05_cluster_n"] == 1
         assert repaired.config["tcgen05_cta_group"] == "auto"

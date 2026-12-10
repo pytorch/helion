@@ -1,0 +1,994 @@
+"""CPU checks of members loops on the tcgen05 pipeline (the member-interleaved
+virtual concat, ``cute_mma._mma_member_chains``).
+
+A members loop runs G GEMMs over one A tile in one K loop, the form
+helion.inductor emits for horizontally fused matmuls that read a common input.
+It lowers as one GEMM whose B stage stacks the G members' tiles: one MMA of
+N = G * bn, one accumulator, each member's store draining its own columns.
+Members past one MMA, and members over their own A operands under one shared
+B (the swap-AB decode form), run member-major tiles: each tile is one
+member's, named by the persistent scheduler's leading axis.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+
+import pytest
+import torch
+
+import helion
+from helion._compiler.cute.tcgen05_config import smem
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion.autotuner.config_generation import ConfigGeneration
+import helion.language as hl
+from helion.runtime.cute.launch_descriptor import _compiled_dtypes
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+    return y0, y1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members3(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y2 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc2 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+            acc2 = torch.addmm(acc2, xa, w2[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+        y2[tile_m, tile_n] = acc2.to(x.dtype)
+    return y0, y1, y2
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_relu(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = torch.relu(acc1).to(x.dtype)
+    return y0, y1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_kn(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(1)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_k, tile_n])
+            acc1 = torch.addmm(acc1, xa, w1[tile_k, tile_n])
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+    return y0, y1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members5_kn(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    w4: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    m, k = x.size()
+    n = w0.size(1)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y2 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y3 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y4 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc2 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc3 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc4 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_k, tile_n])
+            acc1 = torch.addmm(acc1, xa, w1[tile_k, tile_n])
+            acc2 = torch.addmm(acc2, xa, w2[tile_k, tile_n])
+            acc3 = torch.addmm(acc3, xa, w3[tile_k, tile_n])
+            acc4 = torch.addmm(acc4, xa, w4[tile_k, tile_n])
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+        y2[tile_m, tile_n] = acc2.to(x.dtype)
+        y3[tile_m, tile_n] = acc3.to(x.dtype)
+        y4[tile_m, tile_n] = acc4.to(x.dtype)
+    return y0, y1, y2, y3, y4
+
+
+def _kn_args(
+    m: int = 8192, n: int = 1024, k: int = 4096, *, members: int = 2
+) -> tuple[torch.Tensor, ...]:
+    x = torch.empty(m, k, dtype=torch.bfloat16)
+    return (x, *(torch.empty(k, n, dtype=torch.bfloat16) for _ in range(members)))
+
+
+def _args(members: int, m: int = 8192, n: int = 1024, k: int = 4096):
+    x = torch.empty(m, k, dtype=torch.bfloat16)
+    return (x, *(torch.empty(n, k, dtype=torch.bfloat16) for _ in range(members)))
+
+
+def _pair_config(bn: int, *, cluster_m: int = 2) -> helion.Config:
+    return helion.Config(
+        block_sizes=[256 if cluster_m == 2 else 128, bn, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=cluster_m,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=4,
+        tcgen05_acc_stages=1,
+        tcgen05_c_stages=2,
+        l2_groupings=[1],
+    )
+
+
+def test_members_loop_searches_one_stacked_mma() -> None:
+    # Two members cap the tile N at 128 (one 256-column MMA), three at 64.
+    with gb300_target(), forbid_cuda_work():
+        for kernel, members, cap in ((members2, 2, 128), (members3, 3, 64)):
+            spec = kernel._bind_isolated(_args(members)).config_spec
+            assert spec.tcgen05.search_enabled
+            assert spec.block_sizes.block_id_lookup(1).max_size <= cap, members
+
+
+def test_members_loop_renders_the_stacked_b_stage() -> None:
+    # G = 2 on a CTA pair: one 256x256 MMA over the two members' 128-row
+    # tiles, each CTA loading half of each member's rows into its view of
+    # the stacked ring; each member's store drains its own columns of the
+    # accumulator into its own output, the last one releasing the stage.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2._bind_isolated(_args(2))
+        code = bound.to_code(_pair_config(128))
+    assert "CtaGroup.TWO, (256, 256)" in code
+    assert (
+        "tcgen05_member_sB_m1 = cute.make_tensor(cute.recast_ptr(smem_b + 1 * 64 * "
+        "sB_layout.outer.stride[0][0]"
+    ) in code
+    assert code.count("cute.copy(tma_atom_b_m0, tma_gB_m0[") >= 2
+    assert code.count("cute.copy(tma_atom_b_m1, tma_gB_m1[") >= 2
+    assert "cute.copy(tma_atom_b, " not in code
+    assert code.count("tcgen05_member_thr_mma.partition_C(") == 2
+    assert code.count("tcgen05_acc_pipeline.consumer_release(") == 1
+    assert "'rhs_member_idxs': [1, 2]" in code
+
+
+def test_members_loop_renders_one_cta_and_three_members() -> None:
+    with gb300_target(), forbid_cuda_work():
+        bound = members3._bind_isolated(_args(3))
+        code = bound.to_code(_pair_config(64, cluster_m=1))
+    assert "CtaGroup.ONE, (128, 192)" in code
+    for g in range(3):
+        assert f"cute.copy(tma_atom_b_m{g}, tma_gB_m{g}[" in code
+    # one CTA: member g's subtiles follow member g - 1's
+    assert "cutlass.Int32(2 * tcgen05_subtile_count_2 + _tcgen05_subtile)" in code
+
+
+def test_members_loop_refuses_what_it_does_not_render() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # an epilogue beyond the store of the accumulator: not a members
+        # loop the stacked MMA renders, so it keeps its lowering
+        bound = members2_relu._bind_isolated(_args(2))
+        assert not bound.config_spec.tcgen05.search_enabled
+        # a stacked N past one MMA
+        bound = members2._bind_isolated(_args(2))
+        with pytest.raises(helion.exc.InvalidConfig, match="differs in"):
+            bound.to_code(_pair_config(256))
+
+
+def test_n_major_members_stack_whole_swizzle_atoms() -> None:
+    # N-major B: each CTA's share of a member is one 64-column SW128 atom,
+    # the outermost mode of a stage, so its view only takes the stacked
+    # stage stride.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2_kn._bind_isolated(_kn_args())
+        code = bound.to_code(_pair_config(128))
+        assert (
+            "cute.recast_ptr(smem_b + 1 * 4096, sB_layout.inner, "
+            "dtype=cutlass.BFloat16), cute.make_layout("
+            "tcgen05_member_sB_layout.outer.shape, stride=("
+            "*tcgen05_member_sB_layout.outer.stride[:-1], "
+            "sB_layout.outer.stride[-1])))"
+        ) in code
+        # a 32-column share would split a swizzle atom between members
+        with pytest.raises(helion.exc.InvalidConfig, match="differs in"):
+            bound.to_code(_pair_config(64))
+
+
+def test_members_loop_search_stays_in_its_envelope() -> None:
+    # Every seed and sampled config of a members loop renders the members
+    # lowering: the stacked MMA, or member-major tiles where the
+    # ``tcgen05_member_major`` knob asks for them (both forms are offered:
+    # fresh outputs, a grid over (m, n)). The space keeps the TMA-store
+    # epilogue and the persistent producer, and the repair caps the member
+    # tile and the pair's rows.
+    with gb300_target(), forbid_cuda_work():
+        bound = members3._bind_isolated(_args(3))
+        spec = bound.config_spec
+        assert spec.tcgen05.member_major_offered
+        seeds = spec.autotune_seed_configs()
+        # (the stacked tiles fill the SMs: no member-major seed)
+        assert [
+            (seed.config["block_sizes"], seed.config["tcgen05_member_major"])
+            for seed in seeds
+        ] == [([256, 64, 64], False), ([128, 64, 64], False)]
+        generation = ConfigGeneration(spec)
+        state = random.getstate()
+        random.seed(0)
+        try:
+            samples = [generation.unflatten(generation.random_flat()) for _ in range(6)]
+        finally:
+            random.setstate(state)
+        for config in [*seeds, *samples]:
+            code = bound.to_code(config)
+            assert "tma_atom_b_m2" in code
+            assert ("tcgen05_member_idx" in code) == (
+                config.config.get("tcgen05_member_major") is True
+            )
+
+
+def test_narrow_members_seed_their_deepest_ring() -> None:
+    # Two 32-row members stack a 64-column MMA: the one-CTA seed's ring is
+    # as deep as the validation admits (past the six stages a wide tile
+    # fits), where a narrow tile streams its K.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2._bind_isolated(_args(2, n=32))
+        seeds = bound.config_spec.autotune_seed_configs()
+        stages = smem.max_ab_stages_that_fit(
+            bound.config_spec.tcgen05, bm=128, bn=32, bk=64, cluster_m=1
+        )
+        assert stages > 6
+        assert seeds[-1].config["block_sizes"] == [128, 32, 64]
+        assert seeds[-1].config["tcgen05_ab_stages"] == stages
+        for seed in seeds:
+            assert "tma_atom_b_m1" in bound.to_code(seed)
+
+
+def test_small_launches_seed_narrow_member_tiles() -> None:
+    # A decode-sized M (the search's M bound is 64 rows) seeds a whole
+    # 64-row one-CTA tile, or the pair where M is not a multiple of 64; a
+    # launch whose widest tiles leave SMs idle seeds narrower member tiles,
+    # the pair's at 64 columns or more, and member-major tiles too where
+    # the stacked tiles still leave SMs idle (counting a member-major
+    # seed's tiles one member's each). Every seed renders its form.
+    with gb300_target(), forbid_cuda_work():
+        for (m, n), expected, member_major_too in (
+            ((64, 1024), [([64, 32, 64], 1)], True),
+            ((56, 14336), [([256, 128, 64], 2)], False),
+            ((256, 1024), [([256, 64, 64], 2), ([128, 32, 64], 1)], True),
+        ):
+            bound = members2._bind_isolated(_args(2, m=m, n=n, k=1024))
+            seeds = bound.config_spec.autotune_seed_configs()
+            assert [
+                (
+                    seed.config["block_sizes"],
+                    seed.config["tcgen05_cluster_m"],
+                    seed.config["tcgen05_member_major"],
+                )
+                for seed in seeds
+            ] == [
+                (*tile, member_major)
+                for member_major in ((False, True) if member_major_too else (False,))
+                for tile in expected
+            ]
+            for seed in seeds:
+                assert ("tcgen05_member_idx" in bound.to_code(seed)) == (
+                    seed.config["tcgen05_member_major"]
+                )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_into(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    y0: torch.Tensor,
+    y1: torch.Tensor,
+) -> None:
+    m, k = x.size()
+    n = w0.size(0)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_reads_its_output(
+    w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n, k = w0.size()
+    y0 = torch.ones([8192, k], dtype=w0.dtype, device=w0.device)
+    y1 = torch.empty_like(y0)
+    for tile_m, tile_n in hl.tile([8192, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = y0[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc0.to(w0.dtype)
+        y1[tile_m, tile_n] = acc1.to(w0.dtype)
+    return y0, y1
+
+
+def test_member_major_knob_picks_the_form_where_both_are_admissible() -> None:
+    # Two members stack into one MMA, and their fresh outputs and (m, n)
+    # grid admit member-major tiles too: ``tcgen05_member_major`` picks the
+    # form. Outputs a caller passes in admit no member-major tiles (another
+    # member's CTA could write them), nor an output the members read, so the
+    # knob is not offered there and an explicit True is refused.
+    config = _pair_config(32, cluster_m=1).config
+    with gb300_target(), forbid_cuda_work():
+        args = _args(2, m=128, n=1024, k=1024)
+        bound = members2._bind_isolated(args)
+        assert bound.config_spec.tcgen05.member_major_offered
+        for member_major in (False, True):
+            code = bound.to_code(
+                helion.Config(**{**config, "tcgen05_member_major": member_major})
+            )
+            assert ("tcgen05_member_idx" in code) == member_major
+        outputs = [torch.empty(128, 1024, dtype=torch.bfloat16) for _ in range(2)]
+        into = members2_into._bind_isolated((*args, *outputs))
+        assert not into.config_spec.tcgen05.member_major_offered
+        assert "tma_atom_b_m1" in into.to_code(helion.Config(**config))
+        with pytest.raises(helion.exc.InvalidConfig, match="tcgen05_member_major"):
+            into.to_code(helion.Config(**{**config, "tcgen05_member_major": True}))
+        # An output read as the shared A: member 1's tile could read the rows
+        # member 0's tile has stored. The stacked form reads both members' A
+        # rows in the CTA that stores them.
+        weights = [torch.empty(128, 128, dtype=torch.bfloat16) for _ in range(2)]
+        aliased = members2_reads_its_output._bind_isolated(tuple(weights))
+        assert not aliased.config_spec.tcgen05.member_major_offered
+        assert "tma_atom_b_m1" in aliased.to_code(
+            helion.Config(**_pair_config(128, cluster_m=1).config)
+        )
+
+
+def test_members_loop_output_edges_run_on_the_pair() -> None:
+    # The one-CTA persistent launch runs whole tiles only; the pair's TMA
+    # loads and stores clip an output edge, so the repair moves a members
+    # loop with edges onto it.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2._bind_isolated(_args(2, m=8000, n=1000))
+        spec = bound.config_spec
+        config = dict(_pair_config(128, cluster_m=1).config)
+        spec.normalize(config, _fix_invalid=True)
+        assert config["tcgen05_cluster_m"] == 2
+        assert config["block_sizes"][0] == 256
+        assert "tma_atom_b_m1" in bound.to_code(helion.Config(**config))
+        # Member-major tiles (the ``tcgen05_member_major`` knob) are plain
+        # GEMM tiles: they narrow to whole tiles instead, within the search's
+        # bounds (128 rows here: an 8000-row loop's tiles would not).
+        bound = members2._bind_isolated(_args(2, m=8064, n=1056))
+        spec = bound.config_spec
+        for member_major, expected in (
+            (False, ([256, 128, 64], 2)),
+            (True, ([128, 32, 64], 1)),
+        ):
+            config = {
+                **_pair_config(128, cluster_m=1).config,
+                "tcgen05_member_major": member_major,
+            }
+            spec.normalize(config, _fix_invalid=True)
+            assert (config["block_sizes"], config["tcgen05_cluster_m"]) == expected
+            code = bound.to_code(helion.Config(**config))
+            assert ("tcgen05_member_idx" in code) == member_major
+        # An 8000-row loop has no whole 128-row tile, and the M bound keeps
+        # it off 64-row ones: its member-major tiles run on the pair too.
+        bound = members2._bind_isolated(_args(2, m=8000, n=1056))
+        config = {
+            **_pair_config(128, cluster_m=1).config,
+            "tcgen05_member_major": True,
+        }
+        bound.config_spec.normalize(config, _fix_invalid=True)
+        assert (config["block_sizes"], config["tcgen05_cluster_m"]) == (
+            [256, 128, 64],
+            2,
+        )
+        assert "tcgen05_member_idx" in bound.to_code(helion.Config(**config))
+
+
+def test_members_loop_config_without_pid_type_takes_the_default() -> None:
+    # A config that omits pid_type takes the default allowed pid type, which is
+    # persistent because both flat and xyz are disallowed for members loops.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2._bind_isolated(_args(2))
+        code = bound.to_code(
+            helion.Config(block_sizes=[256, 128, 64], tcgen05_cluster_m=2)
+        )
+    assert "tma_atom_b_m1" in code
+
+
+def test_members_loop_refuses_layout_overrides() -> None:
+    # The member views and atoms take the default layouts: an override
+    # would put the stacked ring and the member descriptors on different
+    # swizzles.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2._bind_isolated(_args(2))
+        config = {
+            **_pair_config(128).config,
+            "tcgen05_layout_overrides_smem_swizzle_b": 0,
+        }
+        with pytest.raises(
+            helion.exc.InvalidConfig, match="tcgen05_layout_overrides_smem_swizzle_b"
+        ):
+            bound.to_code(helion.Config(**config))
+
+
+@helion.kernel(
+    backend="cute", static_shapes=True, autotune_effort="none", dot_precision="ieee"
+)
+def members2_ieee(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+    return y0, y1
+
+
+def test_members_loop_without_tensor_maps_keeps_its_lowering() -> None:
+    # Members load every operand through TMA. A member whose 8194-byte rows
+    # no TensorMap addresses, and an fp32 loop that does not take tf32, keep
+    # the lowering a members loop had before: one MMA per chain.
+    with gb300_target(), forbid_cuda_work():
+        x, w0, _ = _args(2)
+        w1 = torch.empty(1024, 4097, dtype=torch.bfloat16)[:, :4096]
+        bound = members2._bind_isolated((x, w0, w1))
+        assert not bound.config_spec.tcgen05.search_enabled
+        assert "tma_atom_b_m1" not in bound.to_code(bound.config_spec.default_config())
+        args = (
+            torch.empty(512, 256, dtype=torch.float32),
+            *(torch.empty(256, 256, dtype=torch.float32) for _ in range(2)),
+        )
+        bound = members2_ieee._bind_isolated(args)
+        assert "tma_atom_b_m1" not in bound.to_code(bound.config_spec.default_config())
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_seeded(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.full([tile_m, tile_n], 1.0, dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_n, tile_k].T)
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+    return y0, y1
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members3_kn(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(1)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y2 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc2 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_k, tile_n])
+            acc1 = torch.addmm(acc1, xa, w1[tile_k, tile_n])
+            acc2 = torch.addmm(acc2, xa, w2[tile_k, tile_n])
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+        y2[tile_m, tile_n] = acc2.to(x.dtype)
+    return y0, y1, y2
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_mixed(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc0 = torch.addmm(acc0, xa, w0[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, xa, w1[tile_k, tile_n])
+        y0[tile_m, tile_n] = acc0.to(x.dtype)
+        y1[tile_m, tile_n] = acc1.to(x.dtype)
+    return y0, y1
+
+
+def test_members_loops_the_stacked_mma_does_not_render_keep_their_lowering() -> None:
+    # A member with its own accumulator seed (the stacked MMA starts every
+    # member's columns at zero), members whose B differ in majorness (not
+    # one GEMM), and three N-major members over an output edge (their
+    # 64-column tile runs on one CTA only, which runs whole tiles) are not
+    # members loops; nor is a flat launch, the only pid type where K tails
+    # keep the search off the persistent pipeline.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2_mixed._bind_isolated(_args(2))
+        assert not bound.config_spec.tcgen05.search_enabled
+        assert "tma_atom_b_m1" not in bound.to_code(bound.config_spec.default_config())
+        bound = members2_seeded._bind_isolated(_args(2))
+        assert not bound.config_spec.tcgen05.search_enabled
+        assert "tma_atom_b_m1" not in bound.to_code(bound.config_spec.default_config())
+        x = torch.empty(500, 512, dtype=torch.bfloat16)
+        ws = [torch.empty(512, 488, dtype=torch.bfloat16) for _ in range(3)]
+        bound = members3_kn._bind_isolated((x, *ws))
+        assert bound.config_spec.tcgen05.member_count <= 1
+        assert "tma_atom_b_m1" not in bound.to_code(bound.config_spec.default_config())
+        bound = members2._bind_isolated(_args(2))
+        code = bound.to_code(helion.Config(block_sizes=[64, 64, 64], pid_type="flat"))
+        assert "tma_atom_b_m1" not in code
+
+
+def test_members_b_tensors_are_held_to_the_compiled_dtype() -> None:
+    # The launcher compares every tensor a tcgen05 operand plan names with
+    # the plan's element type, the members' B tensors included.
+    plan = {
+        "kind": "tcgen05_ab_tma",
+        "input_dtype": "cutlass.BFloat16",
+        "lhs_idx": 0,
+        "rhs_idx": 1,
+        "rhs_member_idxs": [1, 2],
+    }
+    assert dict(_compiled_dtypes([plan], None))[2] == ("cutlass.BFloat16",)
+
+
+def test_members_past_one_mma_run_member_major_tiles() -> None:
+    # Five N-major members take 5 x 64 = 320 columns at their narrowest, past
+    # one MMA: each tile is one member's, the scheduler's leading axis
+    # naming it, so the launch walks (member, m, n) as a bmm's (batch, m, n)
+    # and the tile's member alone loads its B and stores its output.
+    with gb300_target(), forbid_cuda_work():
+        bound = members5_kn._bind_isolated(_kn_args(n=512, k=512, members=5))
+        spec = bound.config_spec
+        assert spec.tcgen05.member_major
+        code = bound.to_code(_pair_config(256))
+        assert "PersistentTileSchedulerParams((5 * 2, " in code
+        assert "tcgen05_member_idx = virtual_pid % num_blocks_0" in code
+        assert re.search(
+            r"if tcgen05_member_idx == cutlass\.Int32\(4\):\n\s+"
+            r"cute\.copy\(tma_atom_b_m4, ",
+            code,
+        )
+        # the member's store waits for and releases the accumulator itself
+        store = re.search(
+            r"y4\[tile_m, tile_n\] = acc4\.to\(x\.dtype\)\n"
+            r"(\s+)if tcgen05_member_idx == cutlass\.Int32\(4\):\n(.*?)\n\1\S",
+            code,
+            re.DOTALL,
+        )
+        assert store is not None
+        assert "tcgen05_acc_pipeline.consumer_wait" in store.group(2)
+        assert "tcgen05_acc_pipeline.consumer_release" in store.group(2)
+        generation = ConfigGeneration(spec)
+        state = random.getstate()
+        random.seed(0)
+        try:
+            samples = [generation.unflatten(generation.random_flat()) for _ in range(4)]
+        finally:
+            random.setstate(state)
+        for config in [*spec.autotune_seed_configs(), *samples]:
+            assert "if tcgen05_member_idx == cutlass.Int32(1):" in bound.to_code(config)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_t_into(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    y0t: torch.Tensor,
+    y1t: torch.Tensor,
+) -> None:
+    m, k = x.size()
+    n = w0.size(0)
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc0 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        acc1 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xt = x[tile_m, tile_k].T
+            acc0 = torch.addmm(acc0, w0[tile_n, tile_k], xt)
+            acc1 = torch.addmm(acc1, w1[tile_n, tile_k], xt)
+        y0t[tile_n, tile_m] = acc0.to(x.dtype)
+        y1t[tile_n, tile_m] = acc1.to(x.dtype)
+
+
+def test_member_major_outputs_must_be_the_kernels_own() -> None:
+    # Member-major tiles store each member from its own CTA: outputs a
+    # caller passes in could overlap (the source orders the stores within a
+    # tile), so such a loop keeps its lowering.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty(32, 1024, dtype=torch.bfloat16)
+        ws = [torch.empty(512, 1024, dtype=torch.bfloat16) for _ in range(2)]
+        ys = [torch.empty(512, 32, dtype=torch.bfloat16) for _ in range(2)]
+        bound = members2_t_into._bind_isolated((x, *ws, *ys))
+        assert not bound.config_spec.tcgen05.member_major
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05_member_idx" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_t_into_views(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    out0: torch.Tensor,
+    out1: torch.Tensor,
+) -> None:
+    m, k = x.size()
+    n = w0.size(0)
+    y0t = out0.view(n, m)
+    y1t = out1.view(n, m)
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc0 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        acc1 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xt = x[tile_m, tile_k].T
+            acc0 = torch.addmm(acc0, w0[tile_n, tile_k], xt)
+            acc1 = torch.addmm(acc1, w1[tile_n, tile_k], xt)
+        y0t[tile_n, tile_m] = acc0.to(x.dtype)
+        y1t[tile_n, tile_m] = acc1.to(x.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_t_mn(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0t = torch.empty([n, m], dtype=x.dtype, device=x.device)
+    y1t = torch.empty([n, m], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc0 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        acc1 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xt = x[tile_m, tile_k].T
+            acc0 = torch.addmm(acc0, w0[tile_n, tile_k], xt)
+            acc1 = torch.addmm(acc1, w1[tile_n, tile_k], xt)
+        y0t[tile_n, tile_m] = acc0.to(x.dtype)
+        y1t[tile_n, tile_m] = acc1.to(x.dtype)
+
+
+def test_member_major_needs_disjoint_outputs_and_an_mn_grid() -> None:
+    # Views of the caller's tensors prove no disjointness (only recorded
+    # factory allocations do), and a swap-AB loop whose grid walks (m, n) of
+    # the output rather than the MMA's (m, n) gets no member axis: both keep
+    # their lowering.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty(32, 1024, dtype=torch.bfloat16)
+        ws = [torch.empty(512, 1024, dtype=torch.bfloat16) for _ in range(2)]
+        outs = [torch.empty(32, 512, dtype=torch.bfloat16) for _ in range(2)]
+        for bound in (
+            members2_t_into_views._bind_isolated((x, *ws, *outs)),
+            members2_t_mn._bind_isolated((x, *ws)),
+        ):
+            assert not bound.config_spec.tcgen05.member_major
+            code = bound.to_code(bound.config_spec.default_config())
+            assert "tcgen05_member_idx" not in code
+
+
+def test_member_a_tensors_are_held_to_the_compiled_dtype() -> None:
+    plan = {
+        "kind": "tcgen05_ab_tma",
+        "input_dtype": "cutlass.BFloat16",
+        "lhs_idx": 1,
+        "rhs_idx": 0,
+        "lhs_member_idxs": [1, 2],
+    }
+    assert dict(_compiled_dtypes([plan], None))[2] == ("cutlass.BFloat16",)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def members2_t(
+    x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w0.size(0)
+    y0t = torch.empty([n, m], dtype=x.dtype, device=x.device)
+    y1t = torch.empty([n, m], dtype=x.dtype, device=x.device)
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc0 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        acc1 = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xt = x[tile_m, tile_k].T
+            acc0 = torch.addmm(acc0, w0[tile_n, tile_k], xt)
+            acc1 = torch.addmm(acc1, w1[tile_n, tile_k], xt)
+        y0t[tile_n, tile_m] = acc0.to(x.dtype)
+        y1t[tile_n, tile_m] = acc1.to(x.dtype)
+    return y0t, y1t
+
+
+def test_the_member_axis_exists_only_where_member_major_tiles_run() -> None:
+    # A member whose base is off 16 bytes (only the binding knows it) keeps
+    # the loop's lowering, and its grid gets no member axis: the fallback
+    # runs the root's own tiles, not G copies of them.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty(32, 1024, dtype=torch.bfloat16)
+        w0 = torch.empty(512, 1024, dtype=torch.bfloat16)
+        shifted = torch.empty(512 * 1024 + 1, dtype=torch.bfloat16)[1:]
+        bound = members2_t._bind_isolated((x, w0, shifted.view(512, 1024)))
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05_member_idx" not in code
+        bound = members2_t._bind_isolated((x, w0, torch.empty_like(w0)))
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05_member_idx" in code
+
+
+def test_members_loop_with_side_effect_declines_tcgen05() -> None:
+    # A side effect beside the member stores (such as a relaxed atomic) would
+    # run once per CTA under member-major tiles (G times per source tile), so
+    # the loop is not admitted as a members loop.
+    @helion.kernel
+    def members2_atomic(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor, counter: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = w0.size(0)
+        y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc0 = hl.zeros([tm, tn], dtype=torch.float32)
+            acc1 = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a = x[tm, tk]
+                acc0 = torch.addmm(acc0, a, w0[tn, tk].T)
+                acc1 = torch.addmm(acc1, a, w1[tn, tk].T)
+            hl.atomic_add(counter, [], 1, sem="relaxed")
+            y0[tm, tn] = acc0.to(x.dtype)
+            y1[tm, tn] = acc1.to(x.dtype)
+        return y0, y1
+
+    with gb300_target(), forbid_cuda_work():
+        x, w0, w1 = _args(2, m=64, n=1024, k=512)
+        counter = torch.empty((), dtype=torch.int32)
+        bound = members2_atomic._bind_isolated((x, w0, w1, counter))
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[64, 32, 64],
+                pid_type="persistent_interleaved",
+            )
+        )
+    assert bound.config_spec.tcgen05.member_count == 1
+    assert "tma_atom_b_m1" not in code
+    assert "tcgen05_member_idx" not in code
+
+
+def test_members_loop_rank3_sliced_store_declines_tcgen05() -> None:
+    # Storing into one plane of a rank-3 output (`out_g[0, tm, tn]`) does not
+    # match the 2-D zero-offset output tile axes and must decline admission
+    # rather than reaching store codegen and failing.
+    @helion.kernel
+    def members2_plane(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = w0.size(0)
+        y0 = torch.empty([1, m, n], dtype=x.dtype, device=x.device)
+        y1 = torch.empty([1, m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc0 = hl.zeros([tm, tn], dtype=torch.float32)
+            acc1 = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a = x[tm, tk]
+                acc0 = torch.addmm(acc0, a, w0[tn, tk].T)
+                acc1 = torch.addmm(acc1, a, w1[tn, tk].T)
+            y0[0, tm, tn] = acc0.to(x.dtype)
+            y1[0, tm, tn] = acc1.to(x.dtype)
+        return y0, y1
+
+    with gb300_target(), forbid_cuda_work():
+        bound = members2_plane._bind_isolated(_args(2, m=512, n=512, k=512))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert bound.config_spec.tcgen05.member_count == 1
+    assert "tma_atom_b_m1" not in code
+
+
+def test_small_members_loop_without_pid_type_disallows_xyz() -> None:
+    # On a small grid (32 * 512 = 16384 < 65535), xyz would otherwise stay
+    # allowed as allowed_pid_types[0] and fail strict normalization when a
+    # config omits pid_type.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty(32, 1024, dtype=torch.bfloat16)
+        w0 = torch.empty(512, 1024, dtype=torch.bfloat16)
+        w1 = torch.empty(512, 1024, dtype=torch.bfloat16)
+        bound = members2_t._bind_isolated((x, w0, w1))
+        assert "xyz" not in bound.config_spec.allowed_pid_types
+        assert "flat" not in bound.config_spec.allowed_pid_types
+        code = bound.to_code(helion.Config(block_sizes=[128, 32, 64]))
+    assert "tma_atom_a_m1" in code
+
+
+def test_members_loop_narrow_n_below_floor_keeps_valid_bounds() -> None:
+    # Two K-major members with N=16 have max_search_n=16 < member_floor=32;
+    # the search surface must skip the stacked tcgen05 candidate rather than
+    # recording an inverted [32, 16] N range.
+    with gb300_target(), forbid_cuda_work():
+        bound = members2._bind_isolated(_args(2, m=512, n=16, k=512))
+        spec = bound.config_spec
+        assert all(bs.min_size <= bs.max_size for bs in spec.block_sizes)
+        default_cfg = spec.default_config()
+        spec.normalize(dict(default_cfg.config), _fix_invalid=False)
+        for seed in spec.compiler_seed_configs:
+            spec.normalize(dict(seed.config), _fix_invalid=False)
+
+
+def test_members_loop_integer_output_declines_without_type_error() -> None:
+    # Non-floating output dtypes decline admission cleanly instead of crashing
+    # inside torch.finfo(dtype).
+    @helion.kernel
+    def members2_int32(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = w0.size(0)
+        y0 = torch.empty([m, n], dtype=torch.int32, device=x.device)
+        y1 = torch.empty([m, n], dtype=torch.int32, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc0 = hl.zeros([tm, tn], dtype=torch.float32)
+            acc1 = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a = x[tm, tk]
+                acc0 = torch.addmm(acc0, a, w0[tn, tk].T)
+                acc1 = torch.addmm(acc1, a, w1[tn, tk].T)
+            y0[tm, tn] = acc0.to(torch.int32)
+            y1[tm, tn] = acc1.to(torch.int32)
+        return y0, y1
+
+    with gb300_target(), forbid_cuda_work():
+        bound = members2_int32._bind_isolated(_args(2, m=512, n=512, k=512))
+        assert bound.config_spec.tcgen05.member_count == 1
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[128, 64, 64],
+                pid_type="persistent_interleaved",
+            )
+        )
+    assert "tma_atom_b_m1" not in code
+
+
+def test_members_loop_extra_mask_store_declines_tcgen05() -> None:
+    # A member store with extra_mask is not rendered by the member-interleaved
+    # epilogue and must decline admission so it keeps the generic lowering.
+    @helion.kernel
+    def members2_masked(
+        x: torch.Tensor, w0: torch.Tensor, w1: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, k = x.size()
+        n = w0.size(0)
+        y0 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        y1 = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc0 = hl.zeros([tm, tn], dtype=torch.float32)
+            acc1 = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                a = x[tm, tk]
+                acc0 = torch.addmm(acc0, a, w0[tn, tk].T)
+                acc1 = torch.addmm(acc1, a, w1[tn, tk].T)
+            hl.store(
+                y0,
+                [tm, tn],
+                acc0.to(x.dtype),
+                extra_mask=(tn.index < n - 8)[None, :],
+            )
+            y1[tm, tn] = acc1.to(x.dtype)
+        return y0, y1
+
+    with gb300_target(), forbid_cuda_work():
+        bound = members2_masked._bind_isolated(_args(2, m=512, n=512, k=512))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert bound.config_spec.tcgen05.member_count == 1
+    assert "tma_atom_b_m1" not in code
+
+
+def test_members_loop_prices_single_shared_c_ring() -> None:
+    """A members loop's stores share one C ring in smem.default_layout_smem_bytes."""
+    with gb300_target(), forbid_cuda_work():
+        args2 = _args(2, m=512, n=512, k=512)
+        bound2 = members2._bind_isolated(args2)
+    st2 = bound2.config_spec._cute_tcgen05_config
+    assert st2.member_count == 2
+    smem_off = smem.default_layout_smem_bytes(
+        st2,
+        bm=256,
+        bn=256,
+        bk=64,
+        cluster_m=2,
+        ab_stages=5,
+        c_stages=2,
+        stage_rows=False,
+        shared_fanout=False,
+    )
+    smem_shared = smem.default_layout_smem_bytes(
+        st2,
+        bm=256,
+        bn=256,
+        bk=64,
+        cluster_m=2,
+        ab_stages=5,
+        c_stages=2,
+        stage_rows=False,
+        shared_fanout=True,
+    )
+    assert smem_off is not None and smem_shared is not None
+    assert smem_off == smem_shared

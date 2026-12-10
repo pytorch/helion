@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from .. import exc
 from .base_search import BaseSearch
 from .benchmark_provider import LocalBenchmarkProvider
-from .benchmark_provider import _MultiShapeAutotuneArgs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -71,12 +71,15 @@ class FiniteSearch(BaseSearch):
         best_config = None
         best_time = float("inf")
         for result in self.benchmark_batch(self.configs, desc="Benchmarking"):
-            if result.perf < best_time:
+            # (a failed config reads inf or NaN; -inf is no timing either,
+            # and the comparison alone would take it for the fastest)
+            if math.isfinite(result.perf) and result.perf < best_time:
                 best_time = result.perf
                 best_config = result.config
-        if best_config is None and isinstance(self.args, _MultiShapeAutotuneArgs):
+        if best_config is None:
+            # None of the given configs ran: the error of every search that
+            # ends so, which ``BoundKernel.autotune`` asks the backend about.
             raise exc.NoConfigFound
-        assert best_config is not None
         return best_config
 
 

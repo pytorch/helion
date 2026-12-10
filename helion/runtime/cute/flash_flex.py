@@ -24,28 +24,85 @@ import weakref
 import torch
 from torch.utils.weak import WeakIdKeyDictionary
 
+from ..triton.launcher import stream_queue
+from .stream_capture import stream_capturing
+
 # Cached per ``kv_num_blocks`` tensor behind the four tables' storage pointers
-# and version counters; rebuilt (never cached) while the current stream is
-# capturing a CUDA graph so a replay recomputes it from the tables it reads,
-# exactly like ``document_tile_bounds`` / ``row_bound_work_table``. Inference
-# tensors carry no version counter and are never cached.
+# and version counters, for the very tensors it was built from
+# (``_same_tables``), one set of tables per CUDA stream; rebuilt (never
+# cached) while the current stream is capturing a CUDA graph so a replay
+# recomputes it from the tables it reads, exactly like
+# ``document_tile_bounds`` / ``row_bound_work_table``. Inference tensors carry
+# no version counter and are never cached.
+#
+# Per stream: the tables are built by device operations on the current stream
+# of the mask tensors' device, and the launch that asked for them runs on that
+# stream, after them.  A launch on another stream is not ordered after them,
+# so it gets tables of its own, built on its stream, as it gets a workspace of
+# its own (``flex_split_workspace``); the host read of the flag bits is on
+# the stream that wrote them for the same reason.  A stream is its queue here
+# and in the workspace keys (the launcher's ``stream_queue``): CUDA's
+# per-thread default stream is one handle for a queue of its own in every host
+# thread, and each thread on it gets tables and workspaces of its own.
 _FLEX_ITEM_TABLE_CACHE: WeakIdKeyDictionary = WeakIdKeyDictionary()
 # The last lookup of ``_flex_item_tables``: the launch's three host calls (the
 # item order, the words, the flags) ask for the same tables with the same
 # geometry back to back, and a steady workload asks again on the next call.
 # Weak references to the four tables (an identity test, never a dead id
-# reuse), their version counters and the geometry decide; a miss falls back
-# to the keyed cache below.  Cleared by ``_flex_item_tables`` itself when the
-# tables are rebuilt uncached (inference tensors, graph capture).
+# reuse), their version counters, the geometry and the stream decide; a miss
+# falls back to the keyed cache below.  Tables that are rebuilt on every call
+# (inference tensors, graph capture) are not recorded here, and a capture is
+# not served what was.
 _FLEX_LAST_LOOKUP: list[
-    tuple[tuple[weakref.ref, ...], tuple[int, ...], tuple[object, ...], object] | None
+    tuple[
+        tuple[weakref.ref, ...],
+        tuple[int, ...],
+        tuple[object, ...],
+        object,
+        object,
+    ]
+    | None
 ] = [None]
+
+
+def _table_refs(tables: tuple[torch.Tensor, ...]) -> tuple[weakref.ref, ...]:
+    """Weak references to the three mask tables beside the key tensor of a
+    keyed table cache's entry (``_same_tables``)."""
+    _part_cnt, part_idx, full_cnt, full_idx = tables
+    return (weakref.ref(part_idx), weakref.ref(full_cnt), weakref.ref(full_idx))
+
+
+def _same_tables(
+    refs: tuple[weakref.ref, ...], tables: tuple[torch.Tensor, ...]
+) -> bool:
+    """Whether ``tables`` are the very tensors that an entry of a keyed table
+    cache was built from (``refs``, of the three beside its key tensor).
+
+    The entry's key knows those three by address and version counter, which
+    do not say what a tensor holds.  A tensor that is gone, or that ``set_``
+    has moved to another storage, leaves its address to the allocator, and
+    the tensor that gets it starts at version zero as well.  A view of
+    another layout has the table's address, shape and counter and other
+    elements.  A second storage over the same memory (``torch.from_numpy``
+    twice) counts its own versions.  The entry would be served for tables
+    of other contents.  So any other tensor than the one that the entry was
+    built from, a view or a ``detach()`` of it included, gets tables of its
+    own, as it does from the last lookup: built on the calling stream, and
+    kept for it.  (A write that reaches a table's memory past its version
+    counter, through another storage or outside Torch, is not seen, as by
+    any cache behind the counters.)"""
+    part_idx, full_cnt, full_idx = refs
+    return (
+        part_idx() is tables[1] and full_cnt() is tables[2] and full_idx() is tables[3]
+    )
 
 
 # Split-KV workspaces per (device, stream, items, splits, head dim): the
 # partial buffers are never cleared (every split writes its rows before any
-# merge reads them) and the counters reset themselves (the last arriver
-# zeroes its counter), so one allocation serves every launch on a stream.
+# merge reads them), the arrival counters reset themselves (the last arriver
+# zeroes its counter) and the tail split's other banks keep what a launch
+# wrote (generations that only count up, ranks that carry their generation),
+# so one allocation serves every launch on a stream.
 _FLEX_SPLIT_WORKSPACE_CACHE: dict[tuple[object, ...], torch.Tensor] = {}
 
 # The 2-CTA flex backward's walk scratch per (device, stream, CTAs, stride):
@@ -75,9 +132,14 @@ def flex_bwd_walk_scratch(
         return torch.empty(ctas * stride, dtype=torch.int32, device=like.device)
 
     if like.is_cuda:
-        if torch.cuda.is_current_stream_capturing():
-            return build()
-        stream = torch._C._cuda_getCurrentRawStream(like.device.index)
+        # The stream of the key is the one that is asked: the current stream
+        # of ``like``'s device, which need not be the thread's current device.
+        index = like.device.index
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            if stream_capturing(index, stream):
+                return build()
+            stream = stream_queue(stream)
     else:
         stream = None
     key = (like.device, stream, ctas, stride)
@@ -135,20 +197,26 @@ def flex_split_workspace(
     unnormalized (128, head_dim_v) output tiles, then as many (128, 2)
     row-statistics tiles (row max, row sum), then ``items * 2 * 4`` arrival
     counters (per item, 128-row stage and 32-row warp group; int32 bits in
-    fp32 slots, the device recasts them), zero between launches. One tensor,
-    so a launch pays one host lookup and one kernel argument.
+    fp32 slots, the device recasts them), zero between launches, and the
+    tail split's ``banks - 1`` further banks of that size (its generation
+    words and arrival ranks, which are not). One tensor, so a launch pays
+    one host lookup and one kernel argument.
 
     Re-entrancy: the buffer is cached per device and CUDA stream, so
     launches on one stream (ordered) share it and launches on different
     streams get their own; two concurrent launches of the kernel on the
     SAME stream are impossible, and a launch on another stream never sees
-    another stream's buffer. Under CUDA-graph capture the buffer is
+    another stream's buffer. (A stream is its queue, ``stream_queue``: on
+    CUDA's per-thread default stream every host thread has its own.) Under
+    CUDA-graph capture the buffer is
     allocated inside the capture (the graph's private pool; the counters'
     zeroing becomes a memset node) and is not cached. The partial region
     holds no state across launches (uninitialized memory is only ever read
     after the writing split's release), the counters do (each returns to
     zero before its launch ends; the tail split's generation words, a
-    second bank, only ever count up and are compared for a change).
+    second bank, only ever count up and are compared for a change, and its
+    arrival ranks, the banks after that, are never reset: a rank carries
+    the generation of the launch that wrote it and is read under that one).
     """
     partial_elems, stat_elems, counter_elems = flex_split_workspace_elems(
         items, splits, head_dim_v, banks
@@ -165,11 +233,16 @@ def flex_split_workspace(
         return workspace
 
     if like.is_cuda:
-        if torch.cuda.is_current_stream_capturing():
-            return build()
         # The raw stream handle: the Stream object constructor costs 2.5 us
-        # per launch; this is the accessor inductor's wrappers use.
-        stream = torch._C._cuda_getCurrentRawStream(like.device.index)
+        # per launch; this is the accessor inductor's wrappers use.  The
+        # stream of the key is the one that is asked: the current stream of
+        # ``like``'s device, which need not be the thread's current device.
+        index = like.device.index
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            if stream_capturing(index, stream):
+                return build()
+            stream = stream_queue(stream)
     else:
         stream = None
     key = (like.device, stream, items, splits, head_dim_v, banks)
@@ -415,10 +488,11 @@ class _FlexItemTables:
 
 def _flex_tables_uncached(tables: tuple[torch.Tensor, ...]) -> bool:
     """Whether the tables are rebuilt on every call: inference tensors
-    (no version counter) and a CUDA-graph capture (the replay must recompute
-    them from the tables it reads)."""
+    (no version counter) and a CUDA-graph capture on the current stream of
+    the tables' device (the replay must recompute them from the tables it
+    reads)."""
     return any(table.is_inference() for table in tables) or (
-        tables[0].is_cuda and torch.cuda.is_current_stream_capturing()
+        tables[0].is_cuda and stream_capturing(tables[0].device.index)
     )
 
 
@@ -437,8 +511,9 @@ def _flex_last_lookup(
     tables: tuple[torch.Tensor, ...], geometry: tuple[object, ...]
 ) -> tuple[tuple[int, ...], _FlexItemTables] | None:
     """The last lookup's entry when it is these very tables (identity),
-    unchanged (versions) and this geometry, outside a graph capture; the
-    launch's three host calls (order, words, flags) take it back to back."""
+    unchanged (versions), this geometry and the stream that built the entry,
+    outside a graph capture; the launch's three host calls (order, words,
+    flags) take it back to back."""
     last = _FLEX_LAST_LOOKUP[0]
     if last is None or last[2] != geometry:
         return None
@@ -453,8 +528,15 @@ def _flex_last_lookup(
     versions = _flex_table_versions(tables)
     if versions is None or versions != last[1]:
         return None
-    if tables[0].is_cuda and torch.cuda.is_current_stream_capturing():
-        return None
+    if tables[0].is_cuda:
+        index = tables[0].device.index
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            if stream_capturing(index, stream):
+                return None
+            stream = stream_queue(stream)
+        if stream != last[4]:
+            return None
     return versions, cast("_FlexItemTables", last[3])
 
 
@@ -471,9 +553,10 @@ def _flex_item_tables(
     num_kv: int,
     group: int = 0,
 ) -> _FlexItemTables:
-    """``_build_flex_item_tables`` cached per ``part_cnt`` tensor behind the
-    four tables' pointers and version counters (rebuilt on every call under
-    CUDA-graph capture and for inference tensors, without the flag bits)."""
+    """``_build_flex_item_tables`` cached per ``part_cnt`` tensor and CUDA
+    stream behind the four tables' pointers and version counters (rebuilt on
+    every call under CUDA-graph capture and for inference tensors, without
+    the flag bits)."""
     tables = (part_cnt, part_idx, full_cnt, full_idx)
     # The last lookup, before anything else: four identity tests, four version
     # reads and the geometry (a graph capture is checked first: its replay
@@ -505,33 +588,43 @@ def _flex_item_tables(
         "num_kv": num_kv,
         "group": group,
     }
-    if _flex_tables_uncached(tables):
-        return _FlexItemTables(*_build_flex_item_tables(*tables, **kwargs))
+    if part_cnt.is_cuda:
+        # The stream of the key is the one that is asked: the current stream
+        # of the tables' device, which need not be the thread's current device.
+        index = part_cnt.device.index
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            if stream_capturing(index, stream):
+                return _FlexItemTables(*_build_flex_item_tables(*tables, **kwargs))
+            stream = stream_queue(stream)
+    else:
+        stream = None
     key = (
         tuple(sorted(kwargs.items())),
         tuple((table.data_ptr(), table._version) for table in tables),
     )
-    # One entry per geometry under the tables' version (the item order's
-    # launch group differs from the words table's call): a single slot
-    # thrashed between the two calls of one launch and rebuilt both tables
-    # every call.
-    cached: tuple[object, dict[object, _FlexItemTables]] | None = (
-        _FLEX_ITEM_TABLE_CACHE.get(part_cnt)
-    )
-    if cached is None or cached[0] != key[1]:
-        cached = (key[1], {})
+    # One entry per stream and geometry under the tables' version (the item
+    # order's launch group differs from the words table's call): a single
+    # slot thrashed between the two calls of one launch and rebuilt both
+    # tables every call.
+    cached: (
+        tuple[object, dict[object, _FlexItemTables], tuple[weakref.ref, ...]] | None
+    ) = _FLEX_ITEM_TABLE_CACHE.get(part_cnt)
+    if cached is None or cached[0] != key[1] or not _same_tables(cached[2], tables):
+        cached = (key[1], {}, _table_refs(tables))
         _FLEX_ITEM_TABLE_CACHE[part_cnt] = cached
-    built = cached[1].get(key[0])
+    built = cached[1].get((stream, key[0]))
     if built is None:
         built = _FlexItemTables(
             *_build_flex_item_tables(*tables, flag_bits=True, **kwargs)
         )
-        cached[1][key[0]] = built
+        cached[1][(stream, key[0])] = built
     _FLEX_LAST_LOOKUP[0] = (
         tuple(weakref.ref(table) for table in tables),
         versions,
         geometry,
         built,
+        stream,
     )
     return built
 
@@ -602,8 +695,9 @@ def flex_item_table(
     ``(bh, pair)`` from it.  The order changes nothing numerically: every item
     computes exactly the rows it owns.
 
-    Cached per ``part_cnt`` tensor behind the four tables' pointers and
-    version counters; rebuilt on every call under CUDA-graph capture.
+    Cached per ``part_cnt`` tensor and CUDA stream behind the four tables'
+    pointers and version counters; rebuilt on every call under CUDA-graph
+    capture.
     """
     return _flex_item_tables(
         part_cnt,
@@ -619,8 +713,8 @@ def flex_item_table(
     ).order
 
 
-# The backward's derived KV-side lists, cached per ``part_cnt`` tensor like the
-# forward's item tables.
+# The backward's derived KV-side lists, cached per ``part_cnt`` tensor and CUDA
+# stream like the forward's item tables.
 _FLEX_BWD_KV_TABLE_CACHE: WeakIdKeyDictionary = WeakIdKeyDictionary()
 
 
@@ -669,25 +763,40 @@ def flex_bwd_kv_tables(
     ``q_num_blocks`` / ``q_indices`` and full variants). Cached the way the
     forward's item tables are (``_FLEX_ITEM_TABLE_CACHE``): a weak entry per
     ``part_cnt`` tensor identity whose key is every table's ``data_ptr`` and
-    ``_version`` plus the block counts, so a BlockMask rebuilt in place or a
-    new mask reusing the storage misses; rebuilt on every call under
-    CUDA-graph capture (the lists must live in the graph's pool) and for
-    inference tensors (no version counter)."""
+    ``_version`` plus the block counts, served for the very tensors it was
+    built from (``_same_tables``), so a BlockMask rebuilt in place or a new
+    mask at a freed address misses, with one set of lists for each CUDA
+    stream that asked (the stream whose launches read them runs the build
+    first); rebuilt on every call under CUDA-graph capture (the lists must
+    live in the graph's pool) and for inference tensors (no version
+    counter)."""
     tables = (part_cnt, part_idx, full_cnt, full_idx)
     kwargs = {"q_blocks": q_blocks, "kv_blocks": kv_blocks}
-    if any(table.is_inference() for table in tables) or (
-        part_cnt.is_cuda and torch.cuda.is_current_stream_capturing()
-    ):
+    if any(table.is_inference() for table in tables):
         return _build_flex_bwd_kv_tables(*tables, **kwargs)
+    if part_cnt.is_cuda:
+        # The stream of the key is the one that is asked: the current stream
+        # of the tables' device, which need not be the thread's current device.
+        index = part_cnt.device.index
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            if stream_capturing(index, stream):
+                return _build_flex_bwd_kv_tables(*tables, **kwargs)
+            stream = stream_queue(stream)
+    else:
+        stream = None
     key = (
         tuple(sorted(kwargs.items())),
         tuple((table.data_ptr(), table._version) for table in tables),
     )
     cached = _FLEX_BWD_KV_TABLE_CACHE.get(part_cnt)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    built = _build_flex_bwd_kv_tables(*tables, **kwargs)
-    _FLEX_BWD_KV_TABLE_CACHE[part_cnt] = (key, built)
+    if cached is None or cached[0] != key or not _same_tables(cached[2], tables):
+        cached = (key, {}, _table_refs(tables))
+        _FLEX_BWD_KV_TABLE_CACHE[part_cnt] = cached
+    built = cached[1].get(stream)
+    if built is None:
+        built = _build_flex_bwd_kv_tables(*tables, **kwargs)
+        cached[1][stream] = built
     return built
 
 
