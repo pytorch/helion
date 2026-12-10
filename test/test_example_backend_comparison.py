@@ -38,6 +38,22 @@ def test_catalog_covers_example_kernel_modules():
     assert all(len(shapes) == 3 for _, shapes in cases.CHECKS.values())
 
 
+def test_extra_workloads_follow_the_three_of_checks():
+    assert set(cases.EXTRA_CHECKS) <= set(cases.CHECKS)
+    for module, extra in cases.EXTRA_CHECKS.items():
+        assert cases.shape_count(module) == 3 + len(extra)
+    assert cases.shape_count("add") == 3
+    assert cases.shape_count("linear.example_kda") == len(cases.LINEAR_SHAPES)
+
+
+def test_live_example_kernels_are_found_under_the_examples_package():
+    from helion._testing import import_example
+
+    module = import_example("add")
+    found = baselines.live_example_kernels()
+    assert found["examples.add.add"] is module.add
+
+
 def test_collection_restores_example_recorder():
     import helion._testing as testing
 

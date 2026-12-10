@@ -140,6 +140,28 @@ CHECKS = {
     "xsa": ("check", [(1, 4, 256, 64), (2, 8, 1024, 64), (2, 16, 2048, 128)]),
 }
 
+# Workload indices past the three of ``CHECKS``, for modules whose three
+# sizes are launch-bound or miss a serving regime (the arguments of the same
+# check function).
+#
+# paged_attention: (query_lens, seq_lens[, num_heads, num_kv_heads]). Index 3
+# and 4 are the example's own batches; the rest are compute-bound serving
+# shapes: decode at a long context, whole and chunked prefill, a decode-heavy
+# mixed batch, and two other head layouts (eight query heads per KV head, and
+# no grouping).
+EXTRA_CHECKS = {
+    "paged_attention": [
+        ([1, 1, 1, 128, 512, 2048, 333, 1], [4096, 1023, 77, 512, 1024, 2048, 1000, 3]),
+        ([1] * 32, [1024 + 7 * i for i in range(32)]),
+        ([1] * 256, [4096 - 5 * i for i in range(256)]),
+        ([2048] * 4, [2048] * 4),
+        ([512] * 8, [4096] * 8),
+        ([1] * 64 + [1024] * 2, [512 + 120 * i for i in range(64)] + [1024, 3072]),
+        ([1] * 64, [2048 + 3 * i for i in range(64)], 64, 8),
+        ([1024] * 4, [1024] * 4, 16, 16),
+    ],
+}
+
 CUSTOM = [
     "concatenate",
     "cross_entropy",
@@ -204,7 +226,9 @@ COMPILE_RECURRENT_MAX_T = 512
 
 def shape_count(module: str) -> int:
     """Number of workload indices collect() accepts for a module."""
-    return len(LINEAR_SHAPES) if module in LINEAR else 3
+    if module in LINEAR:
+        return len(LINEAR_SHAPES)
+    return 3 + len(EXTRA_CHECKS.get(module, ()))
 
 
 def rand(
@@ -375,8 +399,11 @@ def collect(module: str, shape_index: int) -> list[Case]:
         i = shape_index
         if module in CHECKS:
             fn, shapes = CHECKS[module]
-            shape = shapes[i]
+            shape = [*shapes, *EXTRA_CHECKS.get(module, ())][i]
             description = f"{fn}{shape}"
+            if len(description) > 160:
+                # (A batch of hundreds of sequences lists every length.)
+                description = description[:157] + "..."
             extra = (
                 {"dtype": torch.bfloat16}
                 if module
