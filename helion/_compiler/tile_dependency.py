@@ -5545,12 +5545,12 @@ class TileDependencyGraph:
     ) -> int | None:
         """Elements a store tile writes along ``dim`` from a multiple of their
         count, or None if unknown."""
-        return _inband_extent(self.task_families, store, dim, block_size)
+        return _inband_extent(store, dim, block_size)
 
     def inband_row(self, store: TileAccess, block_size: Callable[[int], int]) -> int:
         """Consecutive elements each store tile writes along its value's last
         axis, lane after lane, aligned to their count."""
-        return _inband_row(self.task_families, store, block_size)
+        return _inband_row(store, block_size)
 
     def scatter_position(self, allocation_id: int) -> int | None:
         """The data-dependent row subscript of an inband scatter store, else None."""
@@ -9102,14 +9102,12 @@ LAMPORT_KEYS: dict[torch.dtype, int] = {
 
 
 def _inband_extent(
-    task_families: tuple[TaskFamily, ...],
     store: TileAccess,
     dim: int,
     block_size: Callable[[int], int],
 ) -> int | None:
     """``TileDependencyGraph.inband_extent``: the span's elements under
     ``block_size``, if every task's starts at a multiple of them."""
-    del task_families
     extent = _concrete_integer(store.tensor_shape[dim], description="inband shape")
     span = store.spans[dim]
     if span is None:
@@ -9126,7 +9124,6 @@ def _inband_extent(
 
 
 def _inband_row(
-    task_families: tuple[TaskFamily, ...],
     store: TileAccess,
     block_size: Callable[[int], int],
 ) -> int:
@@ -9136,7 +9133,7 @@ def _inband_row(
     if store.lane_axes[dim:] != (-1,):
         return 1
     row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-    extent = _inband_extent(task_families, store, dim, block_size) or 1
+    extent = _inband_extent(store, dim, block_size) or 1
     stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
     return extent if stride == 1 and row % extent == 0 else 1
 
@@ -9144,7 +9141,6 @@ def _inband_row(
 def _lamport_failure(
     accesses: list[TileAccess],
     read_in_full: bool,
-    task_families: tuple[TaskFamily, ...],
     fixed_block_size: Callable[[int], int | None],
 ) -> str | None:
     """Why an inband allocation's words cannot travel as Lamport words, else None.
@@ -9178,7 +9174,7 @@ def _lamport_failure(
         return lanes if size is None else size
 
     dim = len(store.tensor_shape) - 1
-    if _inband_row(task_families, store, block_size) % lanes and (
+    if _inband_row(store, block_size) % lanes and (
         # A config moves some axis to tiles of whole words, unless the
         # tensor's last dim is strided or no multiple of a word.
         not moved
@@ -9619,7 +9615,6 @@ def build_tile_dependency_graph(
         allocation_id: _lamport_failure(
             accesses_by_allocation[allocation_id],
             allocation_id in read_in_full_ids,
-            task_families,
             fixed_block_size,
         )
         for allocation_id in inband_allocation_ids
