@@ -328,8 +328,16 @@ class MmaDagSeedPlanner:
             MmaDagSeed(MMA_DAG_WARP, sizes, warps, stages, exchange)
             for sizes, warps, stages, exchange in mma_dag_seed_variants(facts, ladder)
         ]
+        # ... and the programs with a loop the lookahead runs ahead
+        # (``region_ahead_loops``: an online softmax, whose scores and
+        # weights are two dots an iteration): paged attention at 4 x 2048
+        # 0.343 ms against the warp mode's 0.594, the dense loop under a
+        # key limit 0.136 against 0.284.
         tensor_memory_first = facts.tcgen05 is not None and (
-            not facts.tcgen05.regions or facts.tcgen05.tf32 or streaming_regions(facts)
+            not facts.tcgen05.regions
+            or facts.tcgen05.tf32
+            or streaming_regions(facts)
+            or bool(facts.tcgen05.ahead_loops)
         )
         if (
             tensor_memory_first
@@ -601,7 +609,41 @@ class MmaDagSeedPlanner:
         epilogue) and three where the tile runs one CTA per SM
         (``tcgen05_lookahead_stages``: nothing else overlaps the refill)."""
         facts = self.facts
-        if facts.tcgen05 is None or facts.tcgen05.lookahead_loop < 0:
+        if facts.tcgen05 is None:
+            return
+        if facts.tcgen05.lookahead_loop < 0:
+            # The other schedule of the knob (``region_ahead_loops``: the
+            # leading dot issued with the previous iteration's last batch,
+            # one commit an iteration instead of two) leads its tiles: every
+            # tensor-memory seed runs it where the tile admits it (paged
+            # attention 2-6 % ahead of program order on every workload),
+            # program order right behind.
+            if not facts.tcgen05.ahead_loops:
+                return
+            for at in reversed(range(len(ranked))):
+                seed = ranked[at]
+                if seed.mode != MMA_DAG_TCGEN05 or seed.lookahead is not None:
+                    continue
+                stages = max(seed.stages, 2)
+                if (
+                    mma_dag_config_reason(
+                        facts,
+                        seed.sizes,
+                        seed.warps,
+                        stages,
+                        MMA_DAG_TCGEN05,
+                        epilogue=seed.epilogue or MMA_DAG_EPILOGUE_ROW,
+                        lookahead=MMA_DAG_LOOKAHEAD_ON,
+                    )
+                    is not None
+                ):
+                    continue
+                ranked.insert(
+                    at,
+                    dataclasses.replace(
+                        seed, stages=stages, lookahead=MMA_DAG_LOOKAHEAD_ON
+                    ),
+                )
             return
         subjects = {
             self.index(ranked, top),
