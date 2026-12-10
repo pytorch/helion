@@ -348,3 +348,43 @@ def test_staged_transposed_store_and_flat_shuffle_cuda() -> None:
     dst133 = torch.zeros(133, device=DEVICE, dtype=torch.float32)
     _shifted_partial(src128, dst133)
     torch.testing.assert_close(dst133[8:133], src128[:125], rtol=0, atol=0)
+
+
+def test_staged_load_scaled_extra_mask_matches_eager() -> None:
+    """Execution check for a staged transposed load guarded by ``1 + 2*tile_x < 58``
+    on both multi-CTA and single-CTA tile shapes."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def scaled_mask_transpose(x: torch.Tensor, out: torch.Tensor) -> None:
+        n, h, w = out.size()
+        for tile_z, tile_y, tile_x in hl.tile([n, h, w]):
+            mask = (1 + 2 * tile_x.index) < 58
+            val = hl.load(x, [tile_z, tile_y, tile_x], extra_mask=mask)
+            out[tile_z, tile_y, tile_x] = val
+
+    torch.manual_seed(0)
+    x = torch.randn(4, 58, 64, device=DEVICE, dtype=torch.bfloat16).transpose(1, 2)
+    ref = torch.where(
+        (1 + 2 * torch.arange(58, device=DEVICE)) < 58,
+        x,
+        torch.zeros_like(x),
+    )
+    for bs in ([1, 32, 32], [1, 32, 64]):
+        out = torch.empty(4, 64, 58, device=DEVICE, dtype=torch.bfloat16)
+        bound = scaled_mask_transpose.bind((x, out))
+        cfg = bound.config_spec.normalized_config(
+            helion.Config.from_dict(
+                {
+                    "block_sizes": bs,
+                    "num_threads": [1, 8, 16],
+                    "cute_vector_widths": [1, 1, 2],
+                    "cute_staged_load": True,
+                }
+            )
+        )
+        code = bound.to_code(cfg)
+        assert "_cta_image = cute.arch.alloc_smem(" in code
+        assert "< 29" in code
+        fn = bound.compile_config(cfg)
+        fn(x, out)
+        torch.testing.assert_close(out, ref, atol=0.0, rtol=0.0)

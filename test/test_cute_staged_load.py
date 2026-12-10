@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -25,7 +26,11 @@ from helion._compiler.cute.address_maps import thread_symbol
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
 )
+from helion._compiler.cute.staged_loads import _match_axis_bound
 from helion._compiler.cute.staged_loads import _thread_index_subscripted_only
+from helion._compiler.cute.staged_stores import _Affine
+from helion._compiler.cute.staged_stores import _Grid
+from helion._compiler.cute.staged_stores import _Symbol
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
@@ -974,3 +979,102 @@ def test_store_staging_requires_at_least_8_byte_flush_packets() -> None:
             else:
                 assert "_cta_store = " not in code
                 assert code.count("cute.arch.sync_threads()") == 1
+
+
+def test_match_axis_bound_scaled_symbolic_and_cta_constant() -> None:
+    """``_match_axis_bound`` matches ``m * axis - offset < 0`` (``m >= 2``) as
+    ``axis < ceil(offset / m)`` for both symbolic and CTA-constant axes so
+    sibling strided vector sub-lanes agree on the same canonical bound, and
+    declines masks whose implied bound varies across threads."""
+    pid_sym = _Symbol(
+        name="pid_x",
+        definition=ast.parse("cute.arch.block_idx()[0]", mode="eval").body,
+        inputs={},
+        position=0,
+    )
+    grid = _Grid({"pid_x": pid_sym}, {}, (4, 1, 1))
+    axis_sym = _Affine(
+        const=np.arange(8, dtype=np.int64),
+        symbols=(("pid_x", 8),),
+    )
+    # 2 * axis + 1 < 58  <=>  2 * axis - 57 < 0  <=>  axis < ceil(57 / 2) = 29.
+    diff_sym = _Affine(
+        const=2 * np.arange(8, dtype=np.int64) - 57,
+        symbols=(("pid_x", 16),),
+    )
+    assert _match_axis_bound(diff_sym, axis_sym, (8,), grid) == 29
+
+    # 3 * axis < 58  <=>  3 * axis - 58 < 0  <=>  axis < ceil(58 / 3) = 20.
+    diff_sym3 = _Affine(
+        const=3 * np.arange(8, dtype=np.int64) - 58,
+        symbols=(("pid_x", 24),),
+    )
+    assert _match_axis_bound(diff_sym3, axis_sym, (8,), grid) == 20
+
+    # Non-constant implied limit across threads must be declined.
+    bad_diff = _Affine(
+        const=2 * np.arange(8, dtype=np.int64)
+        - np.array([55, 57, 57, 57, 57, 57, 57, 57], dtype=np.int64),
+        symbols=(("pid_x", 16),),
+    )
+    assert _match_axis_bound(bad_diff, axis_sym, (8,), grid) is None
+
+    # CTA-constant (single-CTA) even and odd vector sub-lanes for 2*col + 1 < 58
+    # must both resolve to canonical bound 29 (not 30 vs 29).
+    single_cta = _Grid({"pid_x": pid_sym}, {}, (1, 1, 1))
+    for sublane in (0, 1):
+        axis_const = _Affine(
+            const=2 * np.arange(16, dtype=np.int64) + sublane,
+            symbols=(("pid_x", 32),),
+        )
+        diff_const = _Affine(
+            const=2 * (2 * np.arange(16, dtype=np.int64) + sublane) - 57,
+            symbols=(("pid_x", 64),),
+        )
+        assert _match_axis_bound(diff_const, axis_const, (16,), single_cta) == 29
+
+    # Single-CTA non-linear mask (diff = axis // 2 - 14) must stay declined.
+    non_mult_axis = _Affine(const=np.arange(16, dtype=np.int64), symbols=())
+    non_mult_diff = _Affine(const=np.arange(16, dtype=np.int64) // 2 - 14, symbols=())
+    assert _match_axis_bound(non_mult_diff, non_mult_axis, (16,), single_cta) is None
+
+    # Single-element tile (a_max == a_min) retains exact offset matching.
+    one_elem = _Grid({}, {}, (1, 1, 1))
+    axis_one = _Affine(const=np.array([5], dtype=np.int64), symbols=())
+    diff_one = _Affine(const=np.array([-53], dtype=np.int64), symbols=())
+    assert _match_axis_bound(diff_one, axis_one, (1,), one_elem) == 58
+
+
+def test_staged_load_with_scaled_extra_mask_stages_and_renders() -> None:
+    """A transposed load guarded by a scaled extra_mask (``1 + 2*tile_x < 58``)
+    stages through shared memory on both multi-CTA and single-CTA tile shapes
+    with canonical bound ``< 29``."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def scaled_mask_transpose(x: torch.Tensor, out: torch.Tensor) -> None:
+        n, h, w = out.size()
+        for tile_z, tile_y, tile_x in hl.tile([n, h, w]):
+            mask = (1 + 2 * tile_x.index) < 58
+            val = hl.load(x, [tile_z, tile_y, tile_x], extra_mask=mask)
+            out[tile_z, tile_y, tile_x] = val
+
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        x = torch.empty(4, 58, 64, dtype=torch.bfloat16).transpose(1, 2)
+        out = torch.empty(4, 64, 58, dtype=torch.bfloat16)
+        bound = cpu_bind(scaled_mask_transpose, (x, out))
+        for bs, nt, vw in (
+            ([1, 32, 32], [1, 8, 16], [1, 1, 2]),
+            ([1, 32, 64], [1, 8, 16], [1, 1, 2]),
+        ):
+            cfg = helion.Config.from_dict(
+                {
+                    "block_sizes": bs,
+                    "num_threads": nt,
+                    "cute_vector_widths": vw,
+                    "cute_staged_load": True,
+                }
+            )
+            code = bound.to_code(bound.config_spec.normalized_config(cfg))
+            assert "_cta_image = cute.arch.alloc_smem(" in code
+            assert "cute.arch.sync_threads()" in code
+            assert "< 29" in code
