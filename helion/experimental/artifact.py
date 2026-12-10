@@ -415,6 +415,12 @@ class FrozenKernel:
     ) -> None:
         self.__signature__ = signature
         self._arity = len(signature.parameters)
+        self._defaults = tuple(
+            parameter.default
+            for parameter in signature.parameters.values()
+            if parameter.default is not inspect.Parameter.empty
+        )
+        self._required_arity = self._arity - len(self._defaults)
         self._variants = variants
         self._default_dtype = runtime["default_dtype"]
         self._default_device = runtime["default_device"]
@@ -428,13 +434,15 @@ class FrozenKernel:
             self._default_device != str(torch.get_default_device())
         ):
             raise ValueError("Artifact tensor-factory defaults have changed")
-        if kwargs or len(args) != self._arity:
+        if kwargs or not self._required_arity <= len(args) <= self._arity:
             try:
                 bound = self.__signature__.bind(*args, **kwargs)
             except TypeError as error:
                 raise ValueError(str(error)) from error
             bound.apply_defaults()
             args = tuple(bound.arguments.values())
+        elif len(args) < self._arity:
+            args += self._defaults[len(args) - self._required_arity :]
         inputs = _InputKey().value(args)
         match = self._variants.get(inputs)
         if match is None:
