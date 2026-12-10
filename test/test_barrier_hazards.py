@@ -492,6 +492,35 @@ def _stores_reshaped_pairs_of_a_tile(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _stores_a_block_of_lanes_after_its_loop(
+    x: torch.Tensor, w: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty([x.size(0), 16], device=x.device)
+    block = hl.register_block_size(64, 64)
+    for g in hl.grid(x.size(0)):
+        acc = hl.zeros([block], dtype=torch.float32)
+        for tile in hl.tile(48, block_size=block):
+            acc = acc + w[g, tile]
+        # Past the loop no tile mask is in scope: all 64 lanes store, the
+        # last 16 where other threads then read.
+        x[g, hl.arange(block)] = acc
+        out[g, :] = x[g, hl.arange(16) + 48]
+    return out
+
+
+def _stores_a_block_of_lanes_beside_its_loop(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 16], device=x.device)
+    ids = torch.empty([48], device=x.device)
+    block = hl.register_block_size(64, 64)
+    for tile in hl.tile(48, block_size=block):
+        ids[tile] = tile.index.to(ids.dtype)
+    # A root without a loop over the block: all 64 lanes store.
+    for g in hl.grid(x.size(0)):
+        x[g, hl.arange(block)] = hl.zeros([block], dtype=x.dtype)
+        out[g, :] = x[g, hl.arange(16) + 48]
+    return out
+
+
 def _stores_tiles_spread_over_a_block(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     out = torch.empty([x.size(0), 28], device=x.device)
     block = hl.register_block_size(64, 64)
@@ -650,6 +679,16 @@ def _stores_a_tile_shifted_down(x: torch.Tensor) -> torch.Tensor:
             # tensor's end only: lanes 48 to 55 land on 40 to 47.
             x[g, tile.index + (-8)] = hl.zeros([tile.block_size], dtype=x.dtype)
         out[g, :] = x[g, 40 + hl.arange(8)]
+    return out
+
+
+def _stores_a_run_past_its_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 16], device=x.device)
+    for g in hl.grid(x.size(0)):
+        for tile in hl.tile(48, block_size=32):
+            run = tile.begin + hl.arange(tile.block_size)
+            x[g, run] = y[g, run] + 1
+        out[g, :] = x[g, hl.arange(16) + 48]
     return out
 
 
@@ -982,6 +1021,19 @@ def _tma_code(fn: object, indexing: list[str]) -> str:
             (torch.randn(8, 128),),
         ),
         (_reads_through_a_bool, "tl.store(x", "tl.load(x", ()),
+        # A block's lanes outside a loop over the block take no tile mask.
+        (
+            _stores_a_block_of_lanes_after_its_loop,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 64), torch.randn(4, 64)),
+        ),
+        (
+            _stores_a_block_of_lanes_beside_its_loop,
+            "tl.store(x",
+            "tl.load(x",
+            (torch.randn(4, 64),),
+        ),
         # An index the device's integers wrap, a remainder inside a quotient.
         (_reads_where_its_index_wraps, "tl.store(x", "tl.load(x", ()),
         (_reads_a_digit_inside_a_quotient, "tl.store(x", "tl.load(x", ()),
@@ -1376,6 +1428,37 @@ def test_a_barrier_drains_tma_stores_after_writes_alone() -> None:
         _stores_its_tile_while_counting, ["pointer", "pointer", "tensor_descriptor"]
     )
     assert counted.index("async_store_drain") < counted.index("x_desc.store"), counted
+
+
+@skipUnlessTritonBarriers
+def test_a_run_through_a_descriptor_stores_its_whole_box() -> None:
+    # A descriptor's box stores every lane of the loop's partial second tile
+    # (rows 32 to 63, no tile mask): the read of rows 48 to 63 after the loop
+    # drains the store and waits for it.
+    bound = _bind(_stores_a_run_past_its_loop, (torch.randn(4, 64),) * 2)
+    default = bound.config_spec.default_config()
+    with (
+        patch(
+            "helion._compiler.device_function._selects_tma_access", return_value=True
+        ),
+        patch(
+            "helion._compiler.indexing_strategy."
+            "TensorDescriptorIndexingStrategy.is_supported",
+            return_value=True,
+        ),
+        cpu_render_target(),
+    ):
+        code = bound.to_code(
+            helion.Config(
+                **{
+                    **default.config,
+                    "indexing": ["tensor_descriptor"] * len(default.indexing),
+                }
+            )
+        )
+    store = code.index("x_desc.store")
+    assert store < code.index("async_store_drain", store), code
+    assert store < code.index(_BARRIER, store), code
 
 
 @skipUnlessTritonBarriers

@@ -280,6 +280,27 @@ def _divides_a_tile_of_a_loop_over_no_columns(
             out[g, :] = t.index // 2
 
 
+def _divides_lanes_past_their_loop(x: torch.Tensor, out: torch.Tensor) -> None:
+    block = hl.register_block_size(16, 16)
+    for g in hl.grid(out.size(0)):
+        acc = hl.zeros([block], dtype=torch.int32)
+        for t in hl.tile(12, block_size=block):
+            acc = acc + x[t]
+        lanes = hl.arange(block)
+        # Past the loop no tile mask is in scope: lanes 12 and up run too.
+        out[g, lanes] = (11 - lanes) // 4 + acc
+
+
+def _divides_lanes_beside_their_loop(x: torch.Tensor, out: torch.Tensor) -> None:
+    block = hl.register_block_size(16, 16)
+    for t in hl.tile(12, block_size=block):
+        x[t] = t.index
+    for g in hl.grid(out.size(0)):
+        lanes = hl.arange(block)
+        # A root without a loop over the block runs every lane.
+        out[g, lanes] = (11 - lanes) // 4
+
+
 def _ints(*shape: int) -> torch.Tensor:
     return torch.zeros(shape, dtype=torch.int32)
 
@@ -296,6 +317,8 @@ def _ints(*shape: int) -> torch.Tensor:
         (_takes_the_absolute_value_of_a_product, (_ints(4096, 16),), {}),
         (_doubles_a_one_iteration_grid_index, (_ints(4, 16),), {}),
         (_divides_a_minimum_of_a_one_iteration_index, (_ints(4, 16),), {}),
+        (_divides_lanes_past_their_loop, (_ints(12), _ints(4, 16)), {}),
+        (_divides_lanes_beside_their_loop, (_ints(12), _ints(4, 16)), {}),
         (
             _multiplies_two_sizes,
             (_ints(4, 16), torch.zeros(8)),

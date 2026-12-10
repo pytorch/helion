@@ -96,6 +96,32 @@ def inband_view_kernel(
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
+def inband_broadcast_run_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """An inband exchange whose store's index is a run of 64 broadcast to the
+    tile's block (``broadcast``) or the tile's own indices: codegen masks the
+    last tile's lanes past the 100 elements either way."""
+    peers = remote_views(symm, group_name)
+    out = torch.zeros_like(symm)
+    for tile in hl.tile(symm.size(0), block_size=64):
+        if form == "broadcast":
+            run = hl.zeros([tile.block_size], dtype=torch.int32) + tile.begin
+            symm[run + hl.arange(64)] = x[tile]
+        else:
+            symm[tile] = x[tile]
+    for tile in hl.tile(symm.size(0), block_size=64):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for r in hl.static_range(len(peers)):
+            acc = acc + peers[r][tile]
+        out[tile] = acc
+    return out
+
+
+@helion.kernel(autotune_effort="none", static_shapes=True)
 def inband_lanes_kernel(
     symm: torch.Tensor,
     x: torch.Tensor,
@@ -579,6 +605,24 @@ class TestInbandCodegen(TestCase):
             digests.append(digest[1])
         self.assertNotEqual(*waits)
         self.assertNotEqual(*digests)
+
+    @parametrize("form", ("broadcast", "tile"))
+    def test_a_masked_run_fills_no_tile(self, form: str) -> None:
+        """A store whose run of lanes codegen masks past the loop's end
+        (a run broadcast to the tile's block) writes no whole tile (R1);
+        the tile's own indices clip there."""
+        group = fake_world(2, inband_broadcast_run_kernel)
+        args = (torch.zeros(100), torch.zeros(100), group, form)
+        with (
+            cuda_metadata_trace(),
+            self.assertLogs(tile_dependency.log, "INFO") as logs,
+        ):
+            cpu_bind(inband_broadcast_run_kernel, args)
+        (line,) = [line for line in logs.output if "peers/symm" in line]
+        if form == "broadcast":
+            self.assertIn("use peer_counter (R1:", line)
+        else:
+            self.assertIn("use inband", line)
 
     @parametrize("form", ("plain", "rotated", "transposed", "rotated_load"))
     def test_words_pack_only_lanes_in_order(self, form: str) -> None:
