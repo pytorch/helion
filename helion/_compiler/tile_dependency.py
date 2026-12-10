@@ -6787,14 +6787,7 @@ class _Evaluator:
             return Range(sympy.Integer(0), sympy.Integer(0), 1, "data")
         if name == "_get_symnode":
             return self.scalar(val)
-        if target in (
-            tile_ops.tile_begin,
-            tile_ops.tile_index,
-            tile_ops.tile_end,
-            tile_ops.tile_id,
-            tile_ops.tile_block_size,
-            tile_ops.tile_count,
-        ):
+        if target in _tile_functions()[0] or target is tile_ops.tile_block_size:
             block_id = self.env.resolve_block_id(
                 cast("torch.fx.Node", node.args[0]).meta.get("val")
             )
@@ -7173,14 +7166,12 @@ def _dimension(evaluator: _Evaluator, entry: object, size: sympy.Expr) -> Range:
     if isinstance(value, int) and value < 0:
         # pyrefly: ignore [unsupported-operation]
         return Range.at(size + value)
-    if isinstance(value, torch.SymInt):
-        block_id = evaluator.env.get_block_id(value)
-        if (
-            block_id is not None
-            and evaluator.env.block_sizes[block_id].var._sympy_() == value._sympy_()
-        ):
-            # A tile used as an index is its lanes, not its begin.
-            return evaluator.tile_index(block_id)
+    if (
+        isinstance(value, torch.SymInt)
+        and (block_id := _tile_of(evaluator.env, value)) is not None
+    ):
+        # A tile used as an index is its lanes, not its begin.
+        return evaluator.tile_index(block_id)
     result = evaluator.value(entry)
     if result.kind == "data":
         return Range(sympy.Integer(0), size, 1, "data", result.axes)
