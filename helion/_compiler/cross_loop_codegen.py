@@ -3933,14 +3933,18 @@ def emit_cross_loop_schedule(
             for key, arg in device_function._tensor_descriptor_args.items()
         }
 
-    def publishes_to_peers(root: int) -> bool:
-        """Whether ``root`` publishes to other ranks (a peer edge, the done
-        slot or a keyed peer counter)."""
-        return bool(peer_publications(root)) or any(
-            producer.producer_root == root
-            for plan in peer_counter_plans
-            for producer in plan.producers
-        )
+    # The roots that publish to other ranks (a peer edge, the done slot or a
+    # keyed peer counter: peer state exists whenever one does), and every root
+    # a peer edge, the done slot or a keyed peer counter touches.
+    peer_publishers = {
+        *done_roots,
+        *(producer for producer, _consumer in peer_edges),
+        *(p.producer_root for plan in peer_counter_plans for p in plan.producers),
+    }
+    peer_roots = peer_publishers | {
+        *(consumer for _producer, consumer in peer_edges),
+        *(c.consumer_root for plan in peer_counter_plans for c in plan.consumers),
+    }
 
     def peer_key_word(plan: ReadinessCounterPlan, key: str) -> str:
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
@@ -4643,18 +4647,6 @@ def emit_cross_loop_schedule(
         for access in dependency_graph.accesses
         if dependency_graph.is_inband(access) and access.kind != "store"
     }
-    # Claim groups (``_claim_groups``) among consecutive guarded roots of
-    # claimed dispatch that only synchronize on this rank, each group one claim
-    # counter (its first root's, which claims its tasks itself): a single-wave
-    # root may join a group behind a claimed one.
-    peer_counter_roots = {
-        endpoint
-        for plan in peer_counter_plans
-        for endpoint in (
-            *(producer.producer_root for producer in plan.producers),
-            *(consumer.consumer_root for consumer in plan.consumers),
-        )
-    }
     # A trigger between loops (``hl.pdl_launch_dependents()``) runs at the
     # block of its root (or the first resident one after it), a code prefetch
     # (``hl.prefetch_code()``) at its root's.
@@ -4671,6 +4663,10 @@ def emit_cross_loop_schedule(
         pdl_trigger_root,
         *CompileEnvironment.current().prefetch_code_sites,
     }
+    # Claim groups (``_claim_groups``) among consecutive guarded roots of
+    # claimed dispatch that only synchronize on this rank, each group one claim
+    # counter (its first root's, which claims its tasks itself): a single-wave
+    # root may join a group behind a claimed one.
     claim_runs: list[list[int]] = [[]]
     for root in static_pipeline_plan.resident_roots:
         if root in between_roots and claim_runs[-1]:
@@ -4680,9 +4676,7 @@ def emit_cross_loop_schedule(
             dispatch_mode == "claimed"
             and root in guarded_extents
             and root not in deferred_releases
-            and not any(root in edge for edge in peer_edges)
-            and root not in done_roots
-            and root not in peer_counter_roots
+            and root not in peer_roots
             and root not in inband_consumer_roots
             and (peer is None or root not in peer.scatter_roots)
         ):
@@ -5785,7 +5779,7 @@ def emit_cross_loop_schedule(
         write_guard = _write_guard(tile_body)
         transitive = (
             root in superseding_roots
-            or publishes_to_peers(root)
+            or root in peer_publishers
             or any(
                 plan.continuation_consumer is not None
                 for plan, _consumer in (
@@ -6972,13 +6966,7 @@ def emit_cross_loop_schedule(
             and not claimed
             and root not in claim_group_of
             and root not in ws_roots
-            and not publishes_to_peers(root)
-            and not any(consumer == root for _producer, consumer in peer_edges)
-            and not any(
-                root == consumer.consumer_root
-                for plan in peer_counter_plans
-                for consumer in plan.consumers
-            )
+            and root not in peer_roots
         )
 
         def before_task_loop(covered: frozenset[int] | None) -> bool:
