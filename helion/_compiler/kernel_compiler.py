@@ -208,7 +208,11 @@ class KernelCompiler:
                 continue
             # Re-enter the loop's AST node so BaseWarning's
             # "While processing:" trailer carries its source location.
-            with candidate.node:
+            # The assert narrows the node to ExtendedAST for the type
+            # checker, matching ast_extension.NodeVisitor.visit.
+            node = candidate.node
+            assert isinstance(node, ast_extension.ExtendedAST)
+            with node:
                 warning(exc.NestedTileUnderGridCollapse())
 
     @contextlib.contextmanager

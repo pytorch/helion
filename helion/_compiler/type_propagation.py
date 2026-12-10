@@ -51,6 +51,7 @@ from .type_info import BarrierResultType
 from .type_info import CallableType
 from .type_info import CollectionType
 from .type_info import DictType
+from .type_info import IterType
 from .type_info import LiteralType
 from .type_info import NestedFunctionType
 from .type_info import NoType
@@ -2155,11 +2156,17 @@ class TypePropagation(ast.NodeVisitor):
         root_id = CompileEnvironment.current().typing_root_id
         if root_id is None:
             return
-        inner = iter_type.inner  # IterType of the hl.tile() call
+        assert isinstance(iter_type, IterType)
+        inner = iter_type.inner  # TypeInfo of the hl.tile() call variable
         if isinstance(inner, SequenceType):
-            block_ids = frozenset(x.block_id for x in inner.unpack())
+            block_ids = frozenset(
+                x.block_id for x in inner.unpack() if isinstance(x, TileIndexType)
+            )
         else:
+            assert isinstance(inner, TileIndexType)
             block_ids = frozenset({inner.block_id})
+        if not block_ids:
+            return
         from .host_function import CollapseCandidate
         from .host_function import HostFunction
 
