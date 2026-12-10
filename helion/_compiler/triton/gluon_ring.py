@@ -2411,9 +2411,20 @@ class RingLowering:
                 f"a thread beside workers of {regs}"
             )
         roles = [role for role, _ in slices]
-        _move_prefetch_code(
+        if _move_prefetch_code(
             body, partitions, workers, roles.index("mma") if "mma" in roles else None
-        )
+        ):
+            # The moved call is inline assembly, which names no module, and
+            # calls a function that only the compiler hook defines: the
+            # source imports the module that installs the hook, for every
+            # process that loads it without rendering it (a benchmark
+            # worker, a saved source run on its own).
+            # (the line a source gets that reads the module's name)
+            df.codegen.ensure_module_statements(
+                CompileEnvironment.current().backend.library_imports[
+                    "helion_prefetch_code"
+                ]
+            )
         setup = []
         for c, groups in ((channels[i], g) for i, g in channel_groups.items()):
             # Every group (and poller) of a channel arrives on each full phase.
@@ -3692,23 +3703,27 @@ def _move_prefetch_code(
     partitions: list[ast.FunctionDef],
     workers: list[tuple[int, bool]],
     mma: int | None,
-) -> None:
+) -> bool:
     """Move the code prefetches into the MMA partition (``mma``), idle until
     operands land: each where its slice kept it (the entry one at its start, one
     between roots at its spot), by the partition's warps, on the CTAs the call
-    counts (``DeviceFunction.prefetch_code_statement``)."""
+    counts (``DeviceFunction.prefetch_code_statement``). Whether the partition
+    calls a prefetch now."""
     if mma is None:
-        return
+        return False
+    moved = []
 
     def here(call: ast.Call) -> ast.stmt:
         # Imported here: importing prefetch_code installs its compiler hook.
         from ...runtime.triton.prefetch_code import prefetch_code_here
 
         rank = ast.unparse(call.args[0])
+        moved.append(call)
         return statement_from_string(prefetch_code_here(workers[mma][0], rank))
 
     body.body = _rewrite_prefetch_code(body.body, lambda call: None)
     partitions[mma].body = _rewrite_prefetch_code(partitions[mma].body, here)
+    return bool(moved)
 
 
 def _rewrite_prefetch_code(

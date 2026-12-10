@@ -215,6 +215,78 @@ def _two_pairs(x: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor) -> torch.Ten
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def scale_prefetch_wx(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(0)
+    y = torch.empty_like(x)
+    out = torch.empty([n, m], dtype=torch.float32, device=x.device)
+    for tile_r, tile_c in hl.tile([m, k]):
+        y[tile_r, tile_c] = x[tile_r, tile_c] * 2
+    hl.prefetch_code()
+    for tile_n, tile_m in hl.tile([n, m]):
+        acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(w[tile_n, tile_k], y[tile_m, tile_k].T, acc=acc)
+        out[tile_n, tile_m] = acc
+    return out
+
+
+class TestMovedCodePrefetch(TestCase):
+    @skipIfRefEager("inspects generated code")
+    def test_ring_source_imports_the_module_of_the_hook_it_compiles_under(
+        self,
+    ) -> None:
+        # The ring moves the code prefetch into its MMA partition as inline
+        # assembly that calls a function only the compiler hook of
+        # ``prefetch_code`` defines. A process that loads the source without
+        # rendering it (a benchmark worker, a saved source) gets the hook
+        # from the source's own import.
+        imported = (
+            "from helion.runtime.triton import prefetch_code as helion_prefetch_code"
+        )
+        bf16 = torch.bfloat16
+        args = (torch.empty(64, 1024, dtype=bf16), torch.empty(1024, 1024, dtype=bf16))
+        with gluon_cpu_codegen():
+            bound = scale_prefetch_wx.bind(args)
+            code = bound.to_triton_code(helion.Config(**gluon_tail_ring_config(bound)))
+            plain = scale_then_wx.bind(args)
+            without = plain.to_triton_code(
+                helion.Config(**gluon_tail_ring_config(plain))
+            )
+        self.assertIn("call.uni helion_prefetch_code_fn_", code)
+        self.assertNotIn("helion_prefetch_code.prefetch_code(", code)
+        self.assertEqual(code.splitlines().count(imported), 1)
+        # A ring without a code prefetch compiles without the hook.
+        self.assertNotIn("prefetch_code", without)
+
+
+class TestDependencyFreeExport(TestCase):
+    @skipIfRefEager("generates code")
+    def test_export_without_helion_is_refused(self) -> None:
+        # Triton's dependency-free module drops Helion's imports, which a
+        # Gluon source traces through: refused before any code is
+        # generated, where it used to give a module that does not load.
+        args = (
+            torch.empty(256, 256, dtype=torch.bfloat16),
+            torch.empty(256, 256, dtype=torch.bfloat16),
+        )
+        with gluon_cpu_codegen():
+            bound = dot_mm.bind(args)
+            config = bound.config_spec.default_config()
+            with (
+                patch("helion.runtime.kernel.generate_ast") as generate_ast,
+                self.assertRaisesRegex(
+                    NotImplementedError, "'gluon' backend does not support"
+                ),
+            ):
+                bound.to_code(
+                    config, options=helion.OutputCodeOptions(allow_helion_deps=False)
+                )
+            generate_ast.assert_not_called()
+            self.assertIn("_helion_gluon", bound.to_code(config))
+
+
 class TestAccumulatorRings(TestCase):
     @skipIfRefEager("inspects the ring producer's generated coordinates")
     def test_nested_k_tile_keeps_its_ring(self) -> None:
