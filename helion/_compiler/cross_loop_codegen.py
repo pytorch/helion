@@ -1098,10 +1098,10 @@ def _token_waits(
         syncs = [s for s in run if "bar.warp.sync" in _asm_text(s)]
         if not syncs or not any(isinstance(s, ast.While) for s in run):
             return None
-        covers = [roles[name].covers for name in _stored_names(syncs)]
-        if None in covers:
-            return None
-        covered = frozenset().union(*cast("list[frozenset[int]]", covers))
+        # Each candidate is a covering wait's (``_covering``).
+        covered = frozenset().union(
+            *(cast("frozenset[int]", roles[n].covers) for n in _stored_names(syncs))
+        )
         if not _threadable(covered, rest, allocations, descriptors):
             return None
         (token,) = _stored_names(syncs[-1:])
@@ -6277,11 +6277,10 @@ def emit_cross_loop_schedule(
     ) -> bool:
         """Whether one vector can render the producer's arrivals: a total
         single-piece key map over a single-piece task order."""
-        keys = readiness_producer.incidence.keys_by_item
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
         execution = static_pipeline_plan.execution_orders[root].tasks_by_ordinal
         return (
-            keys is not None
-            and len(keys.pieces) == 1
+            len(keys.pieces) == 1
             and len(execution.pieces) == 1
             and keys.is_total_function()
         )
@@ -6296,13 +6295,12 @@ def emit_cross_loop_schedule(
         inner = guarded_extents[root].inner_tasks
         execution = static_pipeline_plan.execution_orders[root]
         task_count = execution.task_count
-        count = readiness_producer.incidence.count_by_key
-        bounds = None if count is None else count.value_bounds()
-        keys = readiness_producer.incidence.keys_by_item
+        count = cast("CoordinateRelation", readiness_producer.incidence.count_by_key)
+        bounds = count.value_bounds()
+        keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
         if (
             bounds is None
             or bounds[0] != bounds[1]
-            or keys is None
             or task_count % inner
             or not isinstance(keys.target_domain.size, int)
         ):
@@ -6337,7 +6335,9 @@ def emit_cross_loop_schedule(
     ) -> list[ast.stmt]:
         """One vector add of the root's guard-skipped arrivals on the plan's
         keys: per key in closed form by one worker (lane 0, after its waits),
-        else over each worker's skipped tasks in chunks of up to 128."""
+        else over each worker's skipped tasks in chunks of up to 128.  Every
+        cluster's workers arrive: a guarded root is no replicated producer (C2)."""
+        assert root not in replicated_producers
         segment_begin = static_pipeline_plan.static_base(root)
         keys = cast("CoordinateRelation", readiness_producer.incidence.keys_by_item)
         # A skipped task writes nothing: its arrivals release only where the
@@ -6352,7 +6352,7 @@ def emit_cross_loop_schedule(
                     ast.If,
                     test=expr_from_string(
                         _both(
-                            _both(f"({root_lane(root)}) == 0", first_cluster(root)),
+                            f"({root_lane(root)}) == 0",
                             f"({per_key}) > 0",
                         )
                     ),
@@ -6380,8 +6380,6 @@ def emit_cross_loop_schedule(
             trusted_total_point_map=True,
         )
         mask = f"{tasks} < {segment_end}"
-        if first_cluster(root) != "True":
-            mask = f"({mask}) & ({first_cluster(root)})"
         return [
             create(
                 ast.For,
@@ -6462,16 +6460,10 @@ def emit_cross_loop_schedule(
         ] = []
         lanes = 0
         for plan, producer in counters:
-            try:
-                size = plan.readiness_key_domain.size
-            except ValueError:
-                return None
+            # Every counter's size is concrete (its state offset is).
+            size = plan.readiness_key_domain.size
             last = producer.incidence.items_by_key.last_ordinal_by_source(order)
-            if (
-                plan.continuation_consumer is not None
-                or not isinstance(size, int)
-                or last is None
-            ):
+            if plan.continuation_consumer is not None or last is None:
                 return None
             held.append((plan, producer, lanes, last))
             lanes += size
@@ -6514,9 +6506,7 @@ def emit_cross_loop_schedule(
         positions past it: the largest lag last(key(p)) - p over the root's
         task order, bounded symbolically (``n // d`` rewritten as
         ``(n - n mod d) / d`` so the ordinal cancels)."""
-        keys = producer.incidence.keys_by_item
-        if keys is None:
-            return False
+        keys = cast("CoordinateRelation", producer.incidence.keys_by_item)
         execution = static_pipeline_plan.execution_orders[root]
         by_ordinal = execution.tasks_by_ordinal.then(keys)
         lasts = None if by_ordinal is None else by_ordinal.then(last)
