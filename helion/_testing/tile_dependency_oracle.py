@@ -880,6 +880,8 @@ def task_bytes(
     """Per task, the sorted bytes of the allocation the access touches, and
     whether they are exact (not a data-dependent superset)."""
     node = _access_node(access)
+    if (group := _flat_group_bytes().get(node.target)) is not None:
+        return _flat_bytes(node, points, layout, evaluator, group)
     index = node.args[1]
     if not isinstance(index, (list, tuple)):
         index = [index]
@@ -950,6 +952,45 @@ def task_bytes(
             np.unique((addresses[:, None] * layout.itemsize + lanes).reshape(-1))
         )
     return result, exact
+
+
+def _flat_group_bytes() -> dict[object, int]:
+    """The packed loads, by the bytes of the group an offset counts (from the
+    tensor's first element)."""
+    from ..language import quantized_ops
+
+    return {
+        quantized_ops.load_bfloat16_x16_to_float16: 32,
+        quantized_ops.load_float4_e2m1fn_x16_to_float16: 8,
+    }
+
+
+def _flat_bytes(
+    node: torch.fx.Node,
+    points: Points,
+    layout: Layout,
+    evaluator: _Evaluator,
+    group: int,
+) -> tuple[list[np.ndarray], bool]:
+    """``task_bytes`` of a packed load: each offset's group of ``group``
+    bytes, where its lane and its mask (if any) hold."""
+    try:
+        values, valid = _full(evaluator.value(node.args[1]))
+        mask = node.args[2] if len(node.args) > 2 else None
+        if mask is not None:
+            kept, lanes = _full(evaluator.value(mask))
+            values, valid, kept, lanes = np.broadcast_arrays(values, valid, kept, lanes)
+            valid = valid & kept.astype(bool) & lanes
+    except _DataDependent:
+        whole = math.prod(layout.shape) * layout.itemsize
+        span = np.arange(whole, dtype=np.int64) + layout.offset * layout.itemsize
+        return [span] * points.count, False
+    lanes = np.arange(group, dtype=np.int64)
+    result = []
+    for task in range(points.count):
+        starts = layout.offset * layout.itemsize + group * values[task][valid[task]]
+        result.append(np.unique((starts[:, None] + lanes).reshape(-1)))
+    return result, True
 
 
 def _factor(

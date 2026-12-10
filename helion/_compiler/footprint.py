@@ -802,8 +802,24 @@ def _dimension(evaluator: _Evaluator, entry: object, size: sympy.Expr) -> Range:
 def footprint(access: TileAccess, domain: CoordinateDomain) -> Footprint:
     """Per dimension of ``access``'s view, the indices one task of ``domain``
     may touch (raises ``Unsupported``).  Indexing in bounds is the language's
-    contract, so each range is clipped to its dimension."""
+    contract, so each range is clipped to its dimension.  Only loads, stores
+    and atomics index their tensor; a packed load reads anywhere in it (its
+    offsets count 16-value groups of all of it)."""
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+    from .loop_dependency_checker import flat_offset_loads
+
     node = _access_node(access)
+    if node.target in flat_offset_loads():
+        return Footprint(
+            tuple(
+                Range(sympy.Integer(0), sympy.sympify(size), 1, "bounded")
+                for size in access.tensor_shape
+            ),
+            False,
+        )
+    if node.target not in (memory_ops.load, memory_ops.store, *ATOMIC_OPS):
+        raise Unsupported(f"{node.target} indexes no dimension")
     index = node.args[1] if len(node.args) > 1 else None
     if isinstance(index, torch.fx.Node):
         index = [index]
