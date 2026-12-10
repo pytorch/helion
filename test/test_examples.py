@@ -1238,17 +1238,17 @@ class TestExamples(RefEagerTestBase, TestCase):
         self,
         blocks: list[int],
         lens: tuple[list[int], list[int]] = (
-            [1, 5, 40, 3, 1],
-            [40, 37, 200, 3, 130],
+            [1, 5, 40, 3, 1, 4],
+            [40, 37, 200, 3, 130, 70],
         ),
         reserved_pages: int = 0,
         mod: typing.Any = None,
         **config: object,
     ):
         """The example (or ``mod``, a variant of it) on a small mixed batch
-        -- decodes with context, a prefill longer than a query tile, a
-        ragged prefill and a sequence shorter than a page -- at one config
-        instead of its listed ones."""
+        -- decodes with context, a prefill longer than a query tile, ragged
+        prefills (one of sixteen query rows, one of twenty) and a sequence
+        shorter than a page -- at one config instead of its listed ones."""
         if mod is None:
             mod = import_path(EXAMPLES_DIR / "paged_attention.py")
         kernel = mod.paged_attention_kernel
@@ -1359,6 +1359,36 @@ class TestExamples(RefEagerTestBase, TestCase):
         # ... and in program order, at two pages a full tile and one a
         # boundary tile.
         self._check_paged_attention([16, 1, 2], cute_mma_dag_lookahead="off")
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_few_row_tiles(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # 128-row tiles: the tiles of at most sixteen live rows (the decodes,
+        # the three- and four-token sequences) issue 64-row MMAs, the one of
+        # twenty rows 128-row ones; a decode's accumulator is rescaled only
+        # where its maximum moved.
+        bound, config = self._check_paged_attention([32, 2, 2])
+        self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+        source = bound.to_code(config)
+        self.assertIn("if md_few else", source)
+        self.assertIn("cute.arch.vote_any_sync(md_lrow and", source)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan((10, 0), reason="tensor-memory MMA is Blackwell's")
+    def test_paged_attention_heads_first(self):
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 MMA-DAG currently admits only major architecture 10")
+        # The KV heads first in the launch order, in both modes.
+        _bound, config = self._check_paged_attention([32, 2, 2], loop_orders=[[1, 0]])
+        self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
+        self.assertEqual(config.config["loop_orders"], [[1, 0]])
+        _bound, config = self._check_paged_attention([4, 2, 2], loop_orders=[[1, 0]])
+        self.assertEqual(config.config["cute_mma_dag"], "warp")
+        self.assertEqual(config.config["loop_orders"], [[1, 0]])
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("failure on XPU")

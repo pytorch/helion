@@ -2337,15 +2337,40 @@ def _normalize_mma_dag_phase_owned_fields(
         config[MMA_DAG_LOADS_KEY] = projected[MMA_DAG_LOADS_KEY]
 
 
+def _keeps_root_order(facts: CuteMmaDagFacts, config: dict[str, object]) -> bool:
+    """Whether the launch keeps the configured order of its root grid dims
+    (``loop_orders``: which dim a flat program id runs through first).
+
+    The order is the order CTAs start in.  A paged-attention batch folds
+    its sequences into one grid dim and its KV heads into the other, and a
+    tile's trips vary by sequence: with the heads first, the heads of one
+    query tile start together -- a long decode's chains at the launch's
+    start instead of one head after every other tile of the head before
+    it (the example's mixed batch, B200: 0.143 -> 0.115 ms).  Only the
+    programs the owner alone runs take the knob, at one tile per CTA: a
+    persistent or clustered launch walks its tiles itself."""
+    return bool(
+        facts.owner_only
+        and not config.get(MMA_DAG_PERSISTENT_KEY)
+        and config.get(MMA_DAG_CLUSTER_KEY, 1) == 1
+    )
+
+
 def _normalize_mma_dag_owned_fields(
     config_spec: ConfigSpec, config: dict[str, object]
 ) -> None:
     """Pin layout knobs only for a launch whose body MMA-DAG replaces."""
     facts = config_spec.cute_mma_dag_facts
     assert facts is not None
-    if "loop_orders" in config:
+    orders = config.get("loop_orders")
+    if isinstance(orders, list):
+        # (Only the root grid's order reaches the kernel: the owner renders
+        # its device loops itself.)
+        root = facts.root_grid_blocks()
+        keeps = _keeps_root_order(facts, config)
         config["loop_orders"] = [
-            item._fill_missing() for item in config_spec.loop_orders
+            order if keeps and set(item.block_ids) <= root else item._fill_missing()
+            for item, order in zip(config_spec.loop_orders, orders, strict=True)
         ]
     if "l2_groupings" in config:
         config["l2_groupings"] = [1 for _ in config_spec.l2_groupings]

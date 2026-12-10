@@ -2887,6 +2887,14 @@ class CuteMmaDagFacts:
             axis.configured[0] for axis in self.axes if axis.configured is not None
         )
 
+    def root_grid_blocks(self) -> set[int]:
+        """The blocks of the root grid's dims: the tiles and the leading
+        coordinates a flat program id decodes (``loop_orders`` orders
+        them)."""
+        return {
+            axis.block_id for axis in self.axes if axis.kind in (AXIS_ROOT, AXIS_LEAD)
+        }
+
     def cluster_of(self, sizes: Mapping[int, object]) -> int:
         """The cluster size ``sizes`` encodes: the split axis's extent over
         its per-CTA size (1 without a split)."""

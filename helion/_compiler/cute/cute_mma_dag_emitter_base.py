@@ -81,6 +81,18 @@ _IDENTIFIER = r"(?<![\w.])[A-Za-z_]\w*"
 # (``prefetch_level``): a pass over a tile with a decay per element has one
 # site per packet element, far more than the serial chain's few scalars.
 MMA_DAG_MAX_PREFETCH = 16
+# Elements of a scalar reduction one thread walks alone
+# (``define_scalar_reductions``): past them a warp's lanes share the sum.
+SCALAR_REDUCTION_WALK = 2
+# Bits of one term of such a sum, by the recipe's dtype (the sign included);
+# a recipe of another dtype keeps the walk.
+_SCALAR_TERM_BITS = {
+    torch.bool: 1,
+    torch.int8: 8,
+    torch.uint8: 9,
+    torch.int16: 16,
+    torch.int32: 32,
+}
 # Module roots an address expression may name (``cutlass.Int64(...)``).
 _MODULES = frozenset({"cutlass", "cute"})
 # Side-load dtypes loaded widened to fp32 (``ldg_*_as_f32``): the raw fp32
@@ -1871,21 +1883,81 @@ class MmaDagEmitterBase:
 
     def define_scalar_reductions(self) -> None:
         """The uniform scalars that sum a one-dim recipe
-        (``MmaDagProgram.scalar_reductions``): every thread walks the
-        elements once, ahead of the bases that index with the sum."""
+        (``MmaDagProgram.scalar_reductions``), ahead of the bases that index
+        with the sum.
+
+        A warp shares the elements: lane ``l`` adds up the elements ``32 *
+        round + l`` of ``ceil(extent / 32)`` rounds, and butterfly shuffles
+        add the lanes' partial sums once, 16 bits at a time (32 such limbs
+        cannot overflow a register, and the top one carries the sign), so
+        every thread holds the exact total.  A thread walking the elements
+        alone waits out one global load an element -- the rank of a query
+        block among the per-sequence block starts of a paged-attention
+        batch, per CTA: at 1024 one-tile sequences 3.09 ms a launch against
+        0.37 for Triton's vector sum (B200).  The limbs' sums are marked
+        warp-uniform: the compiler cannot see through the shuffles that the
+        loop bounds and predicates computed from the total are the same in
+        every lane, and would render every branch on them divergent."""
         for node, extent in self.program.scalar_reductions.items():
             if node in self.scalar_vars:
                 continue
             dtype = self.env.backend.dtype_str(node.meta["val"].dtype)
-            total = self.df.new_var("md_sum")
-            self.emit(f"{total} = {dtype}(0)")
             index = self.df.new_var("md_e")
-            with self.nest(f"for {index} in cutlass.range({extent}):"):
+            recipe = cast("Node", node.args[0])
+            bits = _SCALAR_TERM_BITS.get(recipe.meta["val"].dtype)
+            if extent <= SCALAR_REDUCTION_WALK or bits is None:
+                total = self.df.new_var("md_sum")
+                self.emit(f"{total} = {dtype}(0)")
+                with self.nest(f"for {index} in cutlass.range({extent}):"):
+                    self.evaluator.push()
+                    term = self.evaluator.evaluate(recipe, (index,))
+                    self.evaluator.pop()
+                    self.emit(f"{total} = {total} + {dtype}({term})")
+                self.scalar_vars[node] = total
+                continue
+            rounds = -(-extent // 32)
+            partial = self.bind("md_ep", "cutlass.Int64(0)")
+            turn = self.df.new_var("md_er")
+            with self.nest(f"for {turn} in cutlass.range({rounds}):"):
+                self.emit(f"{index} = {turn} * 32 + md_lane")
+                inside = None
+                if extent % 32:
+                    # The lanes past the last element evaluate it again (its
+                    # loads stay inside the recipe's tensors) and add zero.
+                    inside = self.bind("md_ein", f"{index} < {extent}")
+                    self.emit(
+                        f"{index} = {index} if {inside} else cutlass.Int32({extent - 1})"
+                    )
                 self.evaluator.push()
-                term = self.evaluator.evaluate(cast("Node", node.args[0]), (index,))
+                term = self.evaluator.evaluate(recipe, (index,))
                 self.evaluator.pop()
-                self.emit(f"{total} = {total} + {dtype}({term})")
-            self.scalar_vars[node] = total
+                value = f"cutlass.Int64({term})"
+                if inside is not None:
+                    value = f"({value} if {inside} else cutlass.Int64(0))"
+                self.emit(f"{partial} = {partial} + {value}")
+            # A lane's partial sum has ``bits`` bits for a term and those
+            # of the round count; the last limb is the signed rest.
+            limbs = -(-(bits + rounds.bit_length()) // 16)
+            terms = []
+            for limb in range(limbs):
+                shifted = f"({partial} >> cutlass.Int64({16 * limb}))"
+                if limb < limbs - 1:
+                    shifted = f"({shifted} & cutlass.Int64(65535))"
+                part = self.bind("md_el", f"cutlass.Int32({shifted})")
+                for offset in (16, 8, 4, 2, 1):
+                    self.emit(
+                        f"{part} = {part} + cutlass.Int32("
+                        f"cute.arch.shuffle_sync_bfly({part}, offset={offset}))"
+                    )
+                self.emit(f"{part} = cute.arch.make_warp_uniform({part})")
+                terms.append(
+                    f"cutlass.Int64({part}) * cutlass.Int64({1 << (16 * limb)})"
+                    if limb
+                    else f"cutlass.Int64({part})"
+                )
+            self.scalar_vars[node] = self.bind(
+                "md_sum", f"{dtype}({' + '.join(terms)})"
+            )
 
     def row_index(self, part: RowPart, row: str, values: dict[int, str]) -> str:
         """The index tile row ``row`` reads along folded dim ``part``, or
@@ -2297,8 +2369,11 @@ class MmaDagEmitterBase:
         for loop in self.program.loops:
             if loop.step is None:
                 continue
-            # A tile loop over a runtime range: its trips from zero.  An
-            # empty range is no trip however far its end lies below its
+            # A tile loop over a runtime range: its trips from zero (one
+            # count for the CTA, which the compiler cannot tell from the
+            # loads behind the bounds: marked, so that the loop and the
+            # tests against the count stay uniform branches).
+            # An empty range is no trip however far its end lies below its
             # begin, and the count is narrowed only where it fits: the
             # loop's index and the coordinates behind it are Int32, so a
             # range of 2**31 tiles or more has no count (-1), and the
@@ -2329,9 +2404,9 @@ class MmaDagEmitterBase:
             )
             trips = self.trip_var(loop)
             self.emit(
-                f"{trips} = cutlass.Int32("
+                f"{trips} = cute.arch.make_warp_uniform(cutlass.Int32("
                 f"{count} if {count} <= cutlass.Int64({2**31 - 1}) "
-                "else cutlass.Int64(-1))"
+                "else cutlass.Int64(-1)))"
             )
 
     def emit_trip_guards(self, steps: Sequence[Step]) -> None:

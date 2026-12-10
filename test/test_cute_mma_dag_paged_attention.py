@@ -278,6 +278,105 @@ def test_tensor_memory_source() -> None:
     assert "md_whole = " in source and "if not md_whole:" in source
 
 
+def test_issuing_warp_and_few_row_tiles() -> None:
+    source = _source(block_sizes=[32, 4, 4])
+    # Rows fill the warps in order: the last warp issues, beside the first
+    # warp's softmax in a tile of few rows.  Warp 0 is named once, as one of
+    # the four issuers of the ring refill.
+    assert "if md_warp == 3:" in source
+    assert source.count("if md_warp == 0:") == 1
+    # The refill of the full-pages loop: the issuing warp expects the bytes
+    # and every warp's elected thread issues the boxes of one page (two of
+    # the value tile, two of the next iteration's key tile).
+    refill = source.split("mbarrier_arrive_expect_tx(md_full0")[-1]
+    refill = refill.split("md_rk0 = md_rk0 + 1")[0]
+    assert refill.count("cp_async_bulk_tensor_shared_cta_global(") == 16
+    for warp in range(4):
+        (mine,) = re.findall(
+            rf"if md_warp == {warp}:\n((?:\s+(?:_helion|if md_i).*\n)+)", refill
+        )
+        assert mine.count("cp_async_bulk_tensor_shared_cta_global(") == 4
+    # A tile of at most sixteen live rows issues 64-row MMAs (rows 0-15 sit
+    # in the same tensor-memory lanes either way).
+    assert "md_few = cute.arch.make_warp_uniform(" in source
+    assert (
+        len(
+            re.findall(
+                r"md_idesc\d = cutlass\.Int32\(.*m_dim=64.*\) if md_few "
+                r"else cutlass\.Int32\(.*m_dim=128",
+                source,
+            )
+        )
+        == 4
+    )
+    # The accumulator's rescale runs only where some live row of the warp
+    # has a scale other than 1.0 (both loops).
+    assert (
+        len(
+            re.findall(
+                r"if cute\.arch\.vote_any_sync\(md_lrow and md_vv\d+ != "
+                r"cutlass\.Float32\(1\.0\)\):",
+                source,
+            )
+        )
+        == 2
+    )
+    # The CTA's flags and trip counts are marked warp-uniform: computed from
+    # loads, they would make every branch on them a divergent one.
+    for name in ("md_live", "md_guard", "md_whole", "md_trips0", "md_trips1"):
+        assert f"{name} = cute.arch.make_warp_uniform(" in source
+
+
+def test_rank_sum_is_shared_by_the_lanes() -> None:
+    # Three sequences (four padded): the lanes past the last element add
+    # zero, and one limb pair carries a 32-bit term's partial sums.
+    source = _source(block_sizes=[32, 4, 4])
+    assert "for md_er in cutlass.range(1):" in source
+    assert "md_e = md_e if md_ein else cutlass.Int32(3)" in source
+    assert source.count("cute.arch.shuffle_sync_bfly(md_el") == 5 * 3
+    assert "md_sum = cutlass.Int64(" in source
+    # Forty sequences (64 padded): two rounds of 32 lanes, no partial one.
+    module = import_path(EXAMPLES_DIR / "paged_attention.py")
+    args = paged_batch([1] * 40, [40] * 40, **_HEADS)
+    with cpu_target():
+        bound = cpu_bind(module.paged_attention_kernel, kernel_arguments(module, args))
+        many = bound.to_code(helion.Config(block_sizes=[1, 4, 4]))
+    assert "for md_er in cutlass.range(2):" in many and "md_ein" not in many
+    # ... in the warp mode too (the sum is the shared emitter's).
+    assert "tcgen05" not in many
+
+
+def test_root_order_is_kept() -> None:
+    # The order of the root grid's dims in the flat program id is the order
+    # CTAs start in: the launch keeps a configured one (the KV heads first:
+    # the heads of one query tile start together).
+    assert _normalized(block_sizes=[32, 4, 4], loop_orders=[[1, 0]])["loop_orders"] == [
+        [1, 0]
+    ]
+    source = _source(block_sizes=[32, 4, 4], loop_orders=[[1, 0]])
+    assert (
+        "num_blocks_0 = (cutlass.Int64(32) + _BLOCK_SIZE_4 - 1) // _BLOCK_SIZE_4"
+        in source
+    )
+    assert "num_blocks_0 = cutlass.Int64(grid_length)" in _source(
+        block_sizes=[32, 4, 4]
+    )
+    bound = _bound()
+    with cpu_target(), bound.env:
+        seeds = CuteMmaDagHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+    assert seeds
+    # The first seed of each mode again with the heads first, behind it.
+    assert "loop_orders" not in seeds[0].config
+    assert seeds[1].config["loop_orders"] == [[1, 0]]
+    assert {
+        key: value for key, value in seeds[1].config.items() if key != "loop_orders"
+    } == dict(seeds[0].config)
+    warp = [seed for seed in seeds if seed.config["cute_mma_dag"] == "warp"]
+    assert warp[1].config["loop_orders"] == [[1, 0]]
+
+
 def test_tile_mask_of_the_page_loops() -> None:
     # ``hl.arange(pages)`` is the tile of its page loop: Helion masks the
     # slots of a last tile at or past the range's end.  A page tile takes
@@ -342,8 +441,8 @@ def test_tile_mask_of_the_page_loops() -> None:
     guarded = source.split("\n    if md_guard:\n")[1]
     for trips in ("md_trips0", "md_trips1"):
         assert (
-            f"{trips} = cutlass.Int32(" in source
-            and "<= cutlass.Int64(2147483647) else cutlass.Int64(-1))" in source
+            f"{trips} = cute.arch.make_warp_uniform(cutlass.Int32(" in source
+            and "<= cutlass.Int64(2147483647) else cutlass.Int64(-1)))" in source
         )
         assert source.count(f"if {trips} < 0:") == 1
         (stop,) = re.findall(rf"\n        if {trips} < 0:\n            (.*)\n", guarded)

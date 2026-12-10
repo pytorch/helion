@@ -196,6 +196,9 @@ class MmaDagSeed:
     loads: str = MMA_DAG_LOADS_TMA
     slot_release: str = MMA_DAG_SLOT_RELEASE_BARRIER
     unroll: int = 1
+    # The root grid's fixed dims run first in the flat program id
+    # (``fixed_first_orders``).
+    fixed_first: bool = False
 
     @property
     def tile(self) -> Tile:
@@ -210,6 +213,30 @@ class MmaDagSeed:
             and self.exchange == other.exchange
             and self.pass_warps == other.pass_warps
         )
+
+
+def fixed_first_orders(
+    facts: CuteMmaDagFacts, spec: ConfigSpec
+) -> list[list[int]] | None:
+    """``loop_orders`` with every root grid's dims of fixed extent ahead of
+    its dims of runtime extent (the first dim of an order is the one a flat
+    program id runs through first), for a program whose launch keeps the
+    configured order (``CuteMmaDagFacts.owner_only``: one tile per CTA).
+    None where that is the default order."""
+    if not facts.owner_only:
+        return None
+    root = facts.root_grid_blocks()
+    dynamic = {axis.block_id for axis in facts.axes if axis.dynamic}
+    orders = []
+    changed = False
+    for item in spec.loop_orders:
+        default = item._fill_missing()
+        order = default
+        if set(item.block_ids) <= root:
+            order = sorted(default, key=lambda at: item.block_ids[at] in dynamic)
+        changed = changed or order != default
+        orders.append(order)
+    return orders if changed else None
 
 
 def wide_epilogue_rows(facts: CuteMmaDagFacts, sizes: Mapping[int, object]) -> bool:
@@ -280,6 +307,7 @@ class MmaDagSeedPlanner:
         self.hinted_twin(ranked)
         self.occupancy_twin(ranked)
         self.lane_twins(ranked)
+        self.order_twins(ranked)
         return ranked
 
     def tile_seeds(self) -> tuple[list[MmaDagSeed], list[MmaDagSeed]]:
@@ -600,6 +628,24 @@ class MmaDagSeedPlanner:
                 ),
             )
             at += 1
+
+    def order_twins(self, ranked: list[MmaDagSeed]) -> None:
+        """The other order of the root grid's dims in the flat program id
+        (``loop_orders``), where the launch keeps it: the first seed of
+        each mode again with the fixed dims first, right behind it.  The
+        order is the order CTAs start in: with the KV heads first, the
+        heads of a paged-attention query tile start together, and a long
+        decode's chains at the launch's start (the example's mixed batch at
+        [32, 4, 4], B200: 0.143 -> 0.116 ms; 64 decodes beside two
+        prefills 0.362 -> 0.332); a batch of equal prefills reads 1-3 %
+        better with the sequences first (4 x 2048: 0.278 against 0.285)."""
+        if fixed_first_orders(self.facts, self.spec) is None:
+            return
+        firsts: dict[str, int] = {}
+        for at, seed in enumerate(ranked):
+            firsts.setdefault(seed.mode, at)
+        for at in sorted(firsts.values(), reverse=True):
+            ranked.insert(at + 1, dataclasses.replace(ranked[at], fixed_first=True))
 
     def lookahead_twins(self, ranked: list[MmaDagSeed], top: MmaDagSeed) -> None:
         """The lookahead schedule (``cute_mma_dag_lookahead='on'``: the
@@ -1000,6 +1046,10 @@ class MmaDagSeedPlanner:
                 MMA_DAG_LOADS_KEY: seed.loads,
                 MMA_DAG_DERIVED_KEY: seed.derived,
             }
+            if seed.fixed_first:
+                orders = fixed_first_orders(facts, spec)
+                assert orders is not None
+                config["loop_orders"] = orders
             if seed.slot_release != MMA_DAG_SLOT_RELEASE_BARRIER:
                 config[MMA_DAG_SLOT_RELEASE_KEY] = seed.slot_release
             if seed.unroll != 1:
