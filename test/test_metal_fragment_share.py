@@ -31,6 +31,10 @@ from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
 from helion._testing.metal_fragment import grouped_scale_args
 from helion._testing.metal_fragment import grouped_scale_attention_2d
+from helion._testing.metal_fragment import n_packed_args
+from helion._testing.metal_fragment import n_packed_mm
+from helion._testing.metal_fragment import packed_kv_args
+from helion._testing.metal_fragment import packed_kv_attention
 from helion._testing.metal_fragment import two_shared_rhs
 from helion._testing.metal_fragment import views_epilogue
 import helion.language as hl
@@ -299,6 +303,67 @@ class TestFragmentShare(TestCase):
         spec = grouped_scale_attention_2d.bind(args).config_spec
         self.assertTrue(kernel_facts(spec).fragment_sharing)
         self.assertIn(METAL_FRAGMENT_SHARE, spec._flat_fields())
+
+    def test_value_columns(self) -> None:
+        """Keys and values packed along the head dim (``packed_kv_attention``),
+        64 query rows over 4 SIMD groups: the scores' rhs, ``k^T``, packed
+        along its K, is built in row runs, a thread's 32 head-dim elements of
+        one key written eight at a time; P @ V's, ``v``, packed along its N,
+        in column runs (``_share_runs``), a thread's 32 head-dim elements of
+        one key at their tile rows, a store each, its SIMD group's threads at
+        consecutive keys, so a run reads its four words, scale and zero point
+        once where a row run, 32 keys at one head-dim element, reads a word,
+        a scale and a zero point per key."""
+        args, _ = packed_kv_args(64, 256)
+        msl = render_msl(packed_kv_attention, args, _share([64, 32], 4))
+        thread = "(_frag_sg * 32 + _frag_lane)"
+        for line in (
+            f"const short _frag_br = {thread} / 4;",
+            f"const short _frag_bk = ({thread} % 4) * 32;",
+            f"const short _frag_br = ({thread} / 32) * 32;",
+            f"const short _frag_bk = {thread} % 32;",
+        ):
+            self.assertEqual(msl.count(line), 1, line)
+        stores = re.findall(
+            r"\*reinterpret_cast<threadgroup ushort\*>\(&_frag_share\[\(_frag_phase\) "
+            r"\* 5120 \+ \(_frag_br \+ (\d+)\) \* 40 \+ _frag_bk\]\) = _sv\[(\d)\];",
+            msl,
+        )
+        self.assertEqual([int(r) for r, _ in stores], list(range(32)))
+        self.assertEqual([int(j) for _, j in stores], [j % 8 for j in range(32)])
+        self.assertEqual(
+            len(re.findall(r"threadgroup vec<ushort, 8>\*>\(&_frag_share\[", msl)), 4
+        )
+
+    def test_column_pipelined(self) -> None:
+        """A K loop loading a tile ahead (``range_num_stages=2``) whose one
+        shared rhs, a 4-bit weight packed along N (``n_packed_mm``), is built
+        in column runs (a thread's 16 N positions at one K position, two
+        words and a scale): the first tile before the loop, the next one in
+        the loop into the other tile, each a store per element, the column
+        run's thread names declared once before the loop and once in it."""
+        args, _ = n_packed_args(100, 256, 128)
+        msl = render_msl(
+            n_packed_mm, args, _share([64, 64, 32], 4, range_num_stages=[2])
+        )
+        start = msl.index("for (int offset_2")
+        before, loop = msl[:start], msl[start:]
+        thread = "(_frag_sg * 32 + _frag_lane)"
+        for part in (before, loop):
+            self.assertEqual(
+                part.count(f"const short _frag_br = ({thread} / 32) * 16;"), 1
+            )
+            self.assertEqual(part.count(f"const short _frag_bk = {thread} % 32;"), 1)
+        at = r"\*reinterpret_cast<threadgroup half\*>\(&_frag_share\[\({}\) \* 2560 \+ \(_frag_br \+ (\d+)\) \* 40 \+ _frag_bk\]\)"
+        self.assertEqual(
+            [int(r) for r in re.findall(at.format("_frag_phase"), before)],
+            list(range(16)),
+        )
+        self.assertEqual(
+            [int(r) for r in re.findall(at.format(r"_frag_phase \^ 1"), loop)],
+            list(range(16)),
+        )
+        self.assertEqual(loop.count("threadgroup_barrier("), 1)
 
     def test_invariant_rhs(self) -> None:
         """A shared rhs its loop doesn't change, over a ``:`` K: hoisting on,

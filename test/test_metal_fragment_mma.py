@@ -65,9 +65,13 @@ from helion._testing.metal_fragment import matmul_softmax_fast
 from helion._testing.metal_fragment import mixed_computed_rhs
 from helion._testing.metal_fragment import mixed_dot
 from helion._testing.metal_fragment import mixed_pv_attention
+from helion._testing.metal_fragment import n_packed_args
+from helion._testing.metal_fragment import n_packed_mm
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import online_rescale_ref
+from helion._testing.metal_fragment import packed_kv_args
+from helion._testing.metal_fragment import packed_kv_attention
 from helion._testing.metal_fragment import row_lse
 from helion._testing.metal_fragment import seeded_rhs
 from helion._testing.metal_fragment import swiglu_reference
@@ -212,6 +216,10 @@ def _partner_epilogue(test: unittest.TestCase) -> None:
             err = (out.cpu().double() - ref).abs().max() / ref.abs().max()
             test.assertLess(err.item(), 2e-3)
 
+
+#: ``packed_kv_attention``'s values built in column runs when shared, at 64
+#: rows over 4 SIMD groups (``fragment_mma._share_runs``).
+_VALUE_COLUMNS = "const short _frag_br = ((_frag_sg * 32 + _frag_lane) / 32) * 32;"
 
 #: ``two_range_attention``'s configs on the GPU: over 1 and 2 SIMD groups,
 #: and staged, loaded a tile ahead or not.
@@ -1895,6 +1903,54 @@ class TestFragmentNax(unittest.TestCase):
                     self.assertLess(err, 2e-2)
                     outs.append((o.cpu(), lse.cpu()))
                 torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)
+
+    def test_packed_kv_shared(self) -> None:
+        """``packed_kv_attention``, its values built in column runs and its
+        keys in row runs when shared (``fragment_mma._share_runs``): 64 and
+        80 query rows (three SIMD groups without rows in the second row tile)
+        over 4 SIMD groups, 256 keys and 200 (a key tail), against float64,
+        and equal to the same tiles unshared."""
+        for rows, keys in ((64, 256), (80, 200)):
+            with self.subTest(rows=rows, keys=keys):
+                args, ref = packed_kv_args(rows, keys, DEVICE)
+                outs = []
+                for share in (True, False):
+                    config = fragment_config(
+                        [64, 32], metal_fragment_row_split=4, metal_fragment_share=share
+                    )
+                    out, msl = _run(packed_kv_attention, args, config)
+                    self._assert_nax(msl)
+                    self.assertEqual("_frag_share[" in msl, share)
+                    self.assertEqual(_VALUE_COLUMNS in msl, share)
+                    self._close(out, ref, tol=2e-2)
+                    outs.append(out.cpu())
+                torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)
+
+    def test_n_packed_shared(self) -> None:
+        """``n_packed_mm``, a 4-bit weight packed along N shared in column
+        runs, with its K loop loading a tile ahead and not, over 100 rows (an
+        M tail) and 4 SIMD groups, against float64 with the weight rounded
+        to half, and equal to the same tiles unshared."""
+        args, ref = n_packed_args(100, 256, 128, DEVICE)
+        plain, _ = _run(
+            n_packed_mm, args, fragment_config([64, 64, 32], metal_fragment_row_split=4)
+        )
+        self._close(plain, ref, tol=2e-3)
+        for stages in (1, 2):
+            with self.subTest(stages=stages):
+                config = fragment_config(
+                    [64, 64, 32],
+                    metal_fragment_row_split=4,
+                    metal_fragment_share=True,
+                    range_num_stages=[stages],
+                )
+                out, msl = _run(n_packed_mm, args, config)
+                self.assertIn("% 32;", msl)
+                self.assertIn("/ 32) * 16;", msl)
+                # Loading a tile ahead, the loop builds the next tile.
+                self.assertEqual("(_frag_phase ^ 1)" in msl, stages == 2)
+                self._close(out, ref, tol=2e-3)
+                torch.testing.assert_close(out.cpu(), plain.cpu(), atol=0, rtol=0)
 
     def test_matmul2d_copy_repro(self) -> None:
         """The standalone MSL of ``matmul2d_copy_repro`` with the copies at

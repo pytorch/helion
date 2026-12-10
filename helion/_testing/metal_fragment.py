@@ -885,6 +885,131 @@ def grouped_scale_attention_2d(
     return o, lse
 
 
+def _pack_nibbles(codes: torch.Tensor) -> torch.Tensor:
+    """4-bit ``codes`` [rows, n] packed eight to an int32 word along their
+    last dim, code ``j`` in nibble ``j % 8`` of word ``j // 8``."""
+    rows, n = codes.shape
+    shifts = (torch.arange(8) * 4).repeat(n // 8)
+    words = (codes << shifts).view(rows, n // 8, 8).sum(-1)
+    return torch.where(words >= 2**31, words - 2**32, words).to(torch.int32)
+
+
+def _packed_dequant(
+    words: torch.Tensor, params: torch.Tensor, tile_n: hl.Tile, d: int
+) -> torch.Tensor:
+    """Each key of ``tile_n``'s ``d`` head-dim elements, 4-bit codes packed
+    eight to an int32 word along the head dim (element ``e`` is nibble ``e %
+    8`` of word ``e // 8``), each 32 elements with a scale and a zero point
+    (``params[key, 2 g]`` and ``params[key, 2 g + 1]``): ``(code + zero) *
+    scale`` in bfloat, as the 4-bit KV cache decodes them."""
+    e = hl.arange(d)
+    c = ((words[tile_n, e // 8] >> ((e % 8) * 4)) & 15).to(F32)
+    scale = params[tile_n, (e // 32) * 2].to(F32)
+    zero = params[tile_n, (e // 32) * 2 + 1].to(F32)
+    return ((c + zero) * scale).to(torch.bfloat16)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def packed_kv_attention(
+    q: torch.Tensor,
+    kc: torch.Tensor,
+    kp: torch.Tensor,
+    vc: torch.Tensor,
+    vp: torch.Tensor,
+) -> torch.Tensor:
+    """One head's ``softmax(q k^T) v`` over keys and values packed along the
+    head dim (:func:`_packed_dequant`): the scores' rhs, ``k^T``, packed along
+    its K, and P @ V's, ``v``, along its N."""
+    m, d = q.size()
+    n = kc.size(0)
+    hl.specialize(d)
+    out = torch.empty([m, d], dtype=F32, device=q.device)
+    for tile_m in hl.tile(m):
+        m_i = hl.full([tile_m], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_m], dtype=F32)
+        acc = hl.zeros([tile_m, d], dtype=F32)
+        qt = q[tile_m, :]
+        for tile_n in hl.tile(n):
+            kd = _packed_dequant(kc, kp, tile_n, d)
+            vd = _packed_dequant(vc, vp, tile_n, d)
+            s = hl.dot(qt, kd.T, out_dtype=F32)
+            m_ij = torch.maximum(m_i, torch.amax(s, -1))
+            p = torch.exp(s - m_ij[:, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.addmm(acc * alpha[:, None], p.to(q.dtype), vd)
+            m_i = m_ij
+        out[tile_m, :] = acc / l_i[:, None]
+    return out
+
+
+def packed_kv_args(
+    rows: int, keys: int, device: torch.device | str | None = None
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    """:func:`packed_kv_attention`'s arguments for ``rows`` bfloat queries and
+    ``keys`` keys at head dim 128 (scores scaled by 1/16, as q is), on
+    ``device`` (the CPU's when None), and its float64 reference over the
+    values the kernel decodes."""
+    gen = torch.Generator().manual_seed(0)
+    d = 128
+    q = (torch.randn(rows, d, generator=gen) / 16).to(torch.bfloat16)
+
+    def packed() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        codes = torch.randint(0, 16, (keys, d), generator=gen, dtype=torch.int64)
+        words = _pack_nibbles(codes)
+        scale = torch.rand(keys, d // 32, generator=gen) * 0.2 + 0.05
+        zero = -torch.rand(keys, d // 32, generator=gen) * 8
+        params = torch.stack([scale, zero], -1).flatten(-2).to(torch.bfloat16)
+        sp, zp = (params.float()[:, i::2].repeat_interleave(32, -1) for i in (0, 1))
+        values = ((codes.float() + zp) * sp).to(torch.bfloat16).double()
+        return words, params, values
+
+    kc, kp, kv = packed()
+    vc, vp, vv = packed()
+    ref = torch.softmax(q.double() @ kv.T, -1) @ vv
+    tensors = [q, kc, kp, vc, vp]
+    if device is not None:
+        tensors = [t.to(device) for t in tensors]
+    return tuple(tensors), ref
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def n_packed_mm(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """``x @ W`` for a half x and a 4-bit W packed along N: ``W[k, n]`` is
+    nibble ``n % 8`` of the int32 ``w[k, n // 8]`` times the half ``s[k, n //
+    32]``, rounded to half."""
+    m, k = x.size()
+    n = w.size(1) * 8
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            e = tile_n.index
+            c = ((w[tile_k, e // 8] >> ((e % 8) * 4)) & 15).to(F32)
+            wk = (c * s[tile_k, e // 32].to(F32)).to(torch.float16)
+            acc = torch.addmm(acc, x[tile_m, tile_k], wk)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+def n_packed_args(
+    m: int, k: int, n: int, device: torch.device | str | None = None
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    """:func:`n_packed_mm`'s arguments, on ``device`` (the CPU's when None),
+    and its float64 reference with W rounded to half."""
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn(m, k, generator=gen).half()
+    codes = torch.randint(0, 16, (k, n), generator=gen, dtype=torch.int64)
+    w = _pack_nibbles(codes)
+    s = (torch.rand(k, n // 32, generator=gen) * 0.2 + 0.05).half()
+    weight = (codes.float() * s.float().repeat_interleave(32, -1)).half().double()
+    ref = x.double() @ weight
+    tensors = [x, w, s]
+    if device is not None:
+        tensors = [t.to(device) for t in tensors]
+    return tuple(tensors), ref
+
+
 def grouped_scale_args(
     keys: int,
     kind: str,

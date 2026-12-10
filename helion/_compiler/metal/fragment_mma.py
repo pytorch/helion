@@ -89,6 +89,7 @@ from ._constants import SIMD_WIDTH
 from .affine_fold import Affine
 from .affine_fold import Fact
 from .affine_fold import evaluate
+from .affine_fold import fold
 from .affine_fold import render
 from .backend import static_extent
 from .bit_windows import Code
@@ -101,6 +102,7 @@ from .lane_fold import INSIDE_LOAD
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
 from .mpp_matmul import ACC_SEED
+from .mpp_matmul import BIND
 from .mpp_matmul import FRAG_A
 from .mpp_matmul import FRAG_B
 from .mpp_matmul import FRAG_HOIST
@@ -2170,9 +2172,11 @@ def emit_fragment_run(
     # shared side it builds a tile ahead (``prefetch_loads``).
     vector_early = state.vector_early.get(stmt, {})
     pipe = state.share_pipes.get(stmt)
-    row_runs = None if share is None else _row_runs(share, sides[1][2], n_steps)
-    if pipe is not None:
-        row_runs = None
+    row_runs = (
+        None
+        if share is None or pipe is not None
+        else _share_runs(sides[1][0], share, sides[1][2], n_steps, facts, tables, state)
+    )
     # A shared side built in row runs at its own K tile: its words, scale and
     # bias loads, then its build (:func:`_share_row_writes`).
     row_build: tuple[list[str], list[str]] | None = None
@@ -2407,10 +2411,11 @@ class _Run:
     #: or None, and the facts its positions fold over.
     vectors: list[_VectorView | None] = dataclasses.field(default_factory=list)
     facts: dict[str, Fact] = dataclasses.field(default_factory=dict)
-    #: A shared B side built in row runs (:func:`_row_runs`): a thread's run
-    #: length and the threads per tile row, or None; and the lines that load
-    #: and build its K tile (:func:`_pipe_row_build`).
-    row_runs: tuple[int, int] | None = None
+    #: A shared B side built in row runs (:func:`_share_runs`): a thread's
+    #: run length, the threads per tile row (per K position for column runs)
+    #: and whether the runs are columns, or None; and the lines that load and
+    #: build its K tile (:func:`_pipe_row_build`).
+    row_runs: tuple[int, int, bool] | None = None
     row_build: tuple[list[str], list[str]] | None = None
     #: The registers a K loop loaded a side's fours into a tile early, by
     #: ``(side, step, first element)``, and its shared side's build a tile
@@ -2678,27 +2683,218 @@ def _share_writes(run: _Run, pad: str, state: EmitState) -> list[str]:
 _BUILD_ROW = "_frag_br"
 _BUILD_K = "_frag_bk"
 _ROW_DECLS = (f"_e_k = {_BUILD_K} + _fi", f"_e_n = {_BUILD_ROW}")
+#: A column run's (:func:`_row_runs` with ``columns``).
+_COLUMN_DECLS = (f"_e_k = {_BUILD_K}", f"_e_n = {_BUILD_ROW} + _fi")
+
+
+def _run_facts(
+    facts: dict[str, Fact], rows: tuple[int, int, bool], count: int, n_steps: int
+) -> dict[str, Fact]:
+    """``facts`` with a run's thread names (:func:`_row_thread`)."""
+    length, _, columns = rows
+    n, k = 8 * count, ATOM_NAX.depth * n_steps
+    out = dict(facts)
+    if columns:
+        out[_BUILD_ROW] = Fact(length, 0, n - length)
+        out[_BUILD_K] = Fact(1, 0, k - 1)
+    else:
+        out[_BUILD_ROW] = Fact(1, 0, n - 1)
+        out[_BUILD_K] = Fact(length, 0, k - length)
+    return out
+
+
+def _share_runs(
+    loop: ast.For,
+    share: _Share,
+    count: int,
+    n_steps: int,
+    facts: dict[str, Fact],
+    tables: int,
+    state: EmitState,
+) -> tuple[int, int, bool] | None:
+    """A shared B side's runs (:func:`_row_runs`): along K, or, where its
+    elements split into runs either way, along N where a run there reads
+    fewer distinct addresses than a row run and at most half as many
+    (:func:`_distinct_loads`), which pays for its store per element.
+    Attention's values, packed along the head dim (N), in 32-element runs:
+    a column run of 32 head-dim elements of one key reads six addresses
+    (four words, a scale and a zero point), a row run of 32 keys at one
+    head-dim element 96.  The probe leaves the kernel's tables
+    (``metal_tabulate_max_entries``) as they were."""
+    rows = _row_runs(share, count, n_steps)
+    cols = _row_runs(share, count, n_steps, columns=True)
+    if rows is None or cols is None:
+        # Built by fragment without row runs (:func:`_share_writes`).
+        return rows
+    saved = dict(state.tables)
+
+    def loads(runs: tuple[int, int, bool]) -> int:
+        decls = _COLUMN_DECLS if runs[2] else _ROW_DECLS
+        run_facts = _run_facts(facts, runs, count, n_steps)
+        return _distinct_loads(
+            [
+                element_body(loop, decls, 0, i, run_facts, tables, state)
+                for i in range(runs[0])
+            ]
+        )
+
+    by_cols, by_rows = loads(cols), loads(rows)
+    columns = by_cols < by_rows and 2 * by_cols <= by_rows
+    state.tables.clear()
+    state.tables.update(saved)
+    return cols if columns else rows
+
+
+class _InRange(ast.NodeTransformer):
+    """An element's statements as they run in range, for
+    :func:`_distinct_loads`: a select on tile masks alone (``mask_*``, the
+    names tile strategies give them) whose other arm reads only the kernel's
+    names (``free``) and constants as its taken side, the masked load's or
+    clamped index's in-range one; and each arithmetic expression of the
+    kernel's names and constants alone (``offset * stride``) as one name, by
+    its text, the same name in every element (``names``, shared by them).
+    Any other select stays, so a load it indexes counts once per element."""
+
+    def __init__(self, free: set[str], names: dict[str, str]) -> None:
+        self.free = free
+        self.names = names
+
+    def _invariant(self, node: ast.AST) -> bool:
+        return not any(isinstance(n, ast.Call) for n in ast.walk(node)) and all(
+            n.id in self.free for n in ast.walk(node) if isinstance(n, ast.Name)
+        )
+
+    def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+        if _tile_masks(node.test) and self._invariant(node.orelse):
+            return self.visit(node.body)
+        return self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        if self._invariant(node) and any(
+            isinstance(n, ast.Name) for n in ast.walk(node)
+        ):
+            text = ast.unparse(node)
+            name = self.names.setdefault(text, f"_inv{len(self.names)}")
+            return ast.Name(name, ast.Load())
+        return self.generic_visit(node)
+
+
+def _tile_masks(test: ast.expr) -> bool:
+    """Whether ``test`` is a tile mask (``mask_*``, as tile strategies name
+    them) or an ``&`` or ``and`` of tile masks: no negation, no comparison."""
+    if isinstance(test, ast.Name):
+        return test.id.startswith("mask_")
+    if isinstance(test, ast.BinOp) and isinstance(test.op, ast.BitAnd):
+        return _tile_masks(test.left) and _tile_masks(test.right)
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return all(map(_tile_masks, test.values))
+    return False
+
+
+def _distinct_loads(elements: list[ElementBody]) -> int:
+    """The loads the elements make that read distinct addresses: by tensor
+    and index, the index affine over the element's names as
+    :func:`affine_fold.fold` folds them, in range (:class:`_InRange`), with
+    the kernel's other names (offsets, strides, extents) free; each load
+    whose index does not fold counts once for each element."""
+    seen: set[tuple[str, Affine]] = set()
+    opaque = 0
+    names: dict[str, str] = {}
+    for body, env, facts in elements:
+        env = dict(env)
+        facts = dict(facts)
+        assigned = {
+            n.id
+            for stmt in body
+            for n in ast.walk(stmt)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        }
+        bound = {
+            ast.literal_eval(stmt.value.args[0])
+            for stmt in body
+            if isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and call_name(stmt.value) == BIND
+        }
+        tensors = {
+            load.args[0].left.id
+            for stmt in body
+            for node in ast.walk(stmt)
+            if isinstance(node, ast.Call)
+            and (load := tl_load(node)) is not None
+            and load.args
+            and isinstance(load.args[0], ast.BinOp)
+            and isinstance(load.args[0].left, ast.Name)
+        }
+        free = (
+            {n.id for stmt in body for n in ast.walk(stmt) if isinstance(n, ast.Name)}
+            - assigned
+            - bound
+            - tensors
+            - set(env)
+            - {_BUILD_ROW, _BUILD_K}
+        )
+        in_range = _InRange(free, names)
+        stmts = [in_range.visit(copy.deepcopy(stmt)) for stmt in body]
+        for name in free | set(names.values()):
+            facts.setdefault(name, Fact(1, 0, None))
+        for stmt in fold(stmts, env, facts):
+            for node in ast.walk(stmt):
+                load = tl_load(node) if isinstance(node, ast.Call) else None
+                if load is None or not load.args:
+                    continue
+                ptr = load.args[0]
+                index = (
+                    evaluate(ptr.right, env, facts)
+                    if isinstance(ptr, ast.BinOp)
+                    and isinstance(ptr.op, ast.Add)
+                    and isinstance(ptr.left, ast.Name)
+                    else None
+                )
+                if index is None:
+                    opaque += 1
+                else:
+                    assert isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)
+                    seen.add((ptr.left.id, index))
+    return len(seen) + opaque
+
+
 #: Elements a row-run build writes at a time, the widest that divides its
 #: run.
 _ROW_VECTORS = (8, 4)
 
 
-def _row_runs(share: _Share, count: int, n_steps: int) -> tuple[int, int] | None:
+def _row_runs(
+    share: _Share, count: int, n_steps: int, columns: bool = False
+) -> tuple[int, int, bool] | None:
     """A shared B side's row runs (:func:`_share_row_writes`): each of the
     building SIMD groups' threads builds ``length`` adjacent K positions of
     one tile row, ``threads_per_row`` threads to a row, where the tile's
     elements split so (into whole runs of a multiple of 4 that tile its
     rows); None otherwise.  ``count`` is the side's 8-column units (the
-    tile's rows, N), ``n_steps`` its 32-deep K steps."""
+    tile's rows, N), ``n_steps`` its 32-deep K steps.  With ``columns``, a
+    thread's run is ``length`` adjacent tile rows (N positions) at one K
+    position instead, consecutive threads at consecutive K positions, the
+    runs of one K position ``k`` threads apart, and the second value the
+    runs to a K position: for a weight whose packed codes run along N,
+    attention's values, whose words hold adjacent head-dim elements of one
+    key."""
     _, _, split, _ = share
     threads = SIMD_WIDTH * split
     n, k = 8 * count, ATOM_NAX.depth * n_steps
     if (n * k) % threads:
         return None
     length = n * k // threads
-    if length % _ROW_VECTORS[-1] or k % length:
+    if length % _ROW_VECTORS[-1]:
         return None
-    return length, k // length
+    if columns:
+        # n * k = length * threads, so n // length = threads // k exactly.
+        if threads % k:
+            return None
+        return length, n // length, True
+    if k % length:
+        return None
+    return length, k // length, False
 
 
 def _share_row_writes(run: _Run, pad: str, state: EmitState) -> list[str]:
@@ -2707,7 +2903,8 @@ def _share_row_writes(run: _Run, pad: str, state: EmitState) -> list[str]:
     scale and bias once, computes its run of adjacent K positions of one tile
     row (``_e_n``), the elements as each SIMD group would compute them for
     itself, and writes them into the tile eight (or four) at a time, a
-    vector store each (:func:`_pipe_row_build`).  MLX's
+    vector store each (:func:`_pipe_row_build`); or, in column runs, its run
+    of adjacent tile rows at one K position, a store each.  MLX's
     ``QuantizedBlockLoader`` gives a thread its run of a row the same way.
     The barrier after orders the reads (:func:`_share_reads`) after the
     writes."""
@@ -3862,7 +4059,7 @@ def _pipe_row_build(
     value: ast.expr | None,
     count: int,
     n_steps: int,
-    rows: tuple[int, int],
+    rows: tuple[int, int, bool],
     facts: dict[str, Fact],
     tables: int,
     frag_type: str,
@@ -3877,25 +4074,25 @@ def _pipe_row_build(
     guard: str | None = None,
     subs: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """A shared B side's K tile at K offset ``value`` built in row runs
-    (:func:`_share_row_writes`) as two parts: the lines that load its
+    """A shared B side's K tile at K offset ``value`` built in row (or
+    column) runs (:func:`_share_row_writes`) as two parts: the lines that load its
     packed codes' words (``bit_windows``, a run's array window) and its
     other loads (a run's scale and bias, :func:`_hoist_loads`) into
     registers, and the lines that build the run's elements from those and
-    write them into the tile ``phase`` picks, eight (or four) at a time.  At
+    write them into the tile ``phase`` picks, eight (or four) at a time, or
+    one at a time down a column run's tile rows.  At
     the loop's own K tile ``k`` and ``value`` are None; ``subs`` are the
     side's substitutions (a chained side's, :func:`_chain_subs`); ``guard``
     puts the loads under a test (:func:`_guarded_fetch`)."""
-    length, _ = rows
+    length, _, columns = rows
     shifted = loop
     if value is not None:
         assert k is not None
         shifted = _substituted(loop, {k: value})
-    row_facts = dict(facts)
-    row_facts[_BUILD_ROW] = Fact(1, 0, 8 * count - 1)
-    row_facts[_BUILD_K] = Fact(length, 0, ATOM_NAX.depth * n_steps - length)
+    decls = _COLUMN_DECLS if columns else _ROW_DECLS
+    row_facts = _run_facts(facts, rows, count, n_steps)
     elements = [
-        element_body(shifted, _ROW_DECLS, 0, i, row_facts, tables, state)
+        element_body(shifted, decls, 0, i, row_facts, tables, state)
         for i in range(length)
     ]
     windowed, window_lines = code_windows(elements, state, expr, True)
@@ -3938,19 +4135,29 @@ def _pipe_row_build(
             lines = [
                 f"{inner}{{",
                 f"{inner}    constexpr short _fi = {i};",
-                *(f"{inner}    int {decl};" for decl in _ROW_DECLS),
+                *(f"{inner}    int {decl};" for decl in decls),
             ]
             with state.isolated_scope():
                 emit_body(bodies[i], lines, len(inner) + 4, state, subs or {})
             build += [*lines, f"{inner}}}"]
-        build += [
-            (
+        if columns:
+            # Adjacent tile rows: a store each.
+            storage = nax_storage(frag_type)
+            build += [
+                (
+                    f"{inner}*reinterpret_cast<threadgroup {storage}*>(&{buf}"
+                    f"[({phase}) * {size} + ({_BUILD_ROW} + {first + j}) * {pitch}"
+                    f" + {_BUILD_K}]) = _sv[{j}];"
+                )
+                for j in range(vec)
+            ]
+        else:
+            build.append(
                 f"{inner}*reinterpret_cast<threadgroup {vector}*>(&{buf}"
                 f"[({phase}) * {size} + {_BUILD_ROW} * {pitch} + {_BUILD_K}"
                 f" + {first}]) = _sv;"
-            ),
-            f"{pad}}}",
-        ]
+            )
+        build.append(f"{pad}}}")
     state.put, state.put_type = saved
     return fetch, build
 
@@ -4010,10 +4217,16 @@ def _live_rows(
     return f"{expr(origin)}{state.row_base} < {expr(extent)}"
 
 
-def _row_thread(split: int, rows: tuple[int, int], pad: str) -> list[str]:
+def _row_thread(split: int, rows: tuple[int, int, bool], pad: str) -> list[str]:
     """A row-run build's thread names (:data:`_BUILD_ROW`, :data:`_BUILD_K`)."""
-    length, per_row = rows
+    length, per_row, columns = rows
     thread = LANE if split == 1 else f"({SIMDGROUP} * {SIMD_WIDTH} + {LANE})"
+    if columns:
+        k = SIMD_WIDTH * split // per_row
+        return [
+            f"{pad}const short {_BUILD_ROW} = ({thread} / {k}) * {length};",
+            f"{pad}const short {_BUILD_K} = {thread} % {k};",
+        ]
     return [
         f"{pad}const short {_BUILD_ROW} = {thread} / {per_row};",
         f"{pad}const short {_BUILD_K} = ({thread} % {per_row}) * {length};",
@@ -4117,7 +4330,13 @@ def prefetch_loads(
         piped = atom.nax and simdgroups == 1
         elem_type = ast.literal_eval(stmt.iter.args[7])
         share = _side_share(sides[1][0]) if piped and shared_runs == 1 else None
-        rows = None if share is None else _row_runs(share, sides[1][2], n_steps)
+        rows = (
+            None
+            if share is None
+            else _share_runs(
+                sides[1][0], share, sides[1][2], n_steps, facts, tables, state
+            )
+        )
         live_rows = _live_rows(sides[0][0], state, expr) if rows is not None else None
         if live_rows is None:
             rows = None
