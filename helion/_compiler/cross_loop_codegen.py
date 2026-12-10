@@ -4388,11 +4388,6 @@ def emit_cross_loop_schedule(
                 readiness_consumer.consumer_root, []
             ).append((plan, readiness_consumer))
     # A skipped task must not owe a per-task publication or reorder body PIDs.
-    written_allocations = {
-        access.allocation_id
-        for access in dependency_graph.accesses
-        if access.kind == "store"
-    }
     dependency_kinds = {
         dependency.dependency_id: dependency.kind
         for edge in dependency_graph.edges
@@ -4409,17 +4404,6 @@ def emit_cross_loop_schedule(
     # The allocation of each access (the device IR's view), and of each tensor
     # argument, for placing waits by what statements touch.
     access_allocations = _access_allocations()
-    # The allocations the kernel's host tensors' accesses touch, by whether any
-    # access writes them.
-    accessed_allocations = {
-        written: frozenset(
-            allocation
-            for access_id, allocation in access_allocations.items()
-            if (access := dependency_graph.accesses[access_id]).tensor_name is not None
-            and (access.allocation_id in written_allocations) == written
-        )
-        for written in (False, True)
-    }
     # The allocations each root accesses in order with another root (its side of
     # every dependency it produces): its completion must follow those accesses.
     ordered_allocations: dict[int, set[int]] = {}
@@ -4579,8 +4563,7 @@ def emit_cross_loop_schedule(
             block_size=block_sizes[axis_order[-1]],
             inner_tasks=math.prod(cast("list[int]", inner_counts)),
             variant_names=frozenset({owner.shared_pid_var, strategy.virtual_pid_var}),
-            read_only=accessed_allocations[False] - accessed_allocations[True]
-            | settled_allocations(root),
+            read_only=read_only | settled_allocations(root),
             allocations=argument_allocations,
             # A replicated slab is every CTA's: a task may skip or hoist its
             # receives.
