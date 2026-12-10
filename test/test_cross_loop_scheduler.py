@@ -43,9 +43,11 @@ from helion._compiler.tile_dependency import DenseTaskOrder
 from helion._compiler.tile_dependency import DependencyObligation
 from helion._compiler.tile_dependency import Incidence
 from helion._compiler.tile_dependency import KeyPartition
+from helion._compiler.tile_dependency import Span
 from helion._compiler.tile_dependency import TileAccess
 from helion._compiler.tile_dependency import TileDependencyGraph
 from helion._compiler.tile_dependency import _CoordinateRelationPiece
+from helion._compiler.tile_dependency import block_symbol
 from helion._compiler.tile_dependency import build_tile_dependency_graph
 from helion._compiler.tile_dependency import coordinate_axis_symbol
 from helion._compiler.tile_dependency import instantiate_coordinate_domains
@@ -589,10 +591,11 @@ def test_a_transitive_barrier_elides_only_a_later_read() -> None:
 def _writes_the_two_halves(x: torch.Tensor) -> torch.Tensor:
     (n,) = x.size()
     out = torch.empty_like(x)
-    for tile in hl.tile(n // 2, block_size=16):
-        out[tile] = x[tile] + 1
-    for tile in hl.tile(n // 2, block_size=16):
-        upper = n // 2 + tile.begin + hl.arange(16)
+    for tile in hl.tile(n // 32, block_size=1):
+        lower = tile.begin * 32 + hl.arange(16)
+        out[lower] = hl.load(x, [lower]) + 1
+    for tile in hl.tile(n // 32, block_size=1):
+        upper = tile.begin * 32 + 16 + hl.arange(16)
         out[upper] = hl.load(x, [upper]) * 2
     return out
 
@@ -601,8 +604,9 @@ def _writes_the_two_halves(x: torch.Tensor) -> torch.Tensor:
 @skipIfTileIR("TileIR does not support barrier operations")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
 def test_a_dependency_with_an_empty_relation_orders_nothing() -> None:
-    """The loops write the two halves of ``out``: their write-after-write
-    dependency's relation is empty, so neither waits on the other."""
+    """The loops write the two halves of each 32-element block of ``out``:
+    the roots' regions overlap, but their write-after-write dependency's
+    relation is empty, so neither waits on the other."""
     config = helion.Config(pid_type="persistent_blocked", cross_loop_pipeline="static")
     with cuda_metadata_trace():
         kernel = helion.kernel(_writes_the_two_halves, static_shapes=True)
@@ -1591,6 +1595,15 @@ def _access(
         layout_is_injective=True,
         subscript_is_full_slice=(False,),
         subscript_static_extents=(),
+        spans=(
+            Span(
+                block_id,
+                block_symbol(block_id),
+                sympy.Integer(0),
+                sympy.Integer(128),
+                block_symbol(block_id),
+            ),
+        ),
     )
 
 

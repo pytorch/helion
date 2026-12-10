@@ -138,8 +138,8 @@ from .compile_environment import LoopSpecBlockSizeSource
 from .host_function import HostFunction
 from .loop_dependency_checker import accesses_apart
 from .tile_dependency import TileDependencyKind
-from .tile_dependency import _access_interval_expression
 from .tile_dependency import coordinate_axis_symbol
+from .tile_dependency import task_interval
 
 if TYPE_CHECKING:
     import ast
@@ -1220,10 +1220,8 @@ def _access_elements(
         return expr.xreplace(subs) if subs else expr
 
     intervals: list[tuple[sympy.Expr, sympy.Expr] | None] = []
-    for position in range(len(access.subscript_dims)):
-        interval = _access_interval_expression(
-            access, position=position, domain=domains[access.root]
-        )
+    for dim in range(len(access.tensor_shape)):
+        interval = task_interval(access, dim, domains[access.root])
         bounds = None if interval is None else tuple(map(resolved, interval))
         intervals.append(
             None
@@ -1242,7 +1240,7 @@ def _access_elements(
     )
     if None in intervals:
         raise transport.refusal(
-            f"C2: the {kind}'s interval of subscript {intervals.index(None)} is unknown"
+            f"C2: the {kind}'s interval of dimension {intervals.index(None)} is unknown"
         )
     if tensor_strides is None or storage_offset is None:
         raise transport.refusal(
@@ -1261,13 +1259,12 @@ def _access_elements(
         # On the host whatever the default device.
         storage = torch.tensor([storage_offset], device="cpu")
         slab = torch.tensor([0], device="cpu")
-        for position, interval in enumerate(intervals):
+        for dim, interval in enumerate(intervals):
             assert interval is not None
             begin, end = (int(sympy.sympify(e).subs(coordinates)) for e in interval)
             index = torch.arange(begin, end, device="cpu")
-            dim = access.subscript_dims[position]
-            relative = index - begin if ranges[position] else index
+            relative = index - begin if ranges[dim] else index
             storage = (storage[:, None] + index * tensor_strides[dim]).flatten()
-            slab = (slab[:, None] + relative * strides[position]).flatten()
+            slab = (slab[:, None] + relative * strides[dim]).flatten()
         out.append((storage, slab))
     return out

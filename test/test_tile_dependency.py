@@ -22,6 +22,7 @@ from helion._compiler.tile_dependency import DenseTaskOrder
 from helion._compiler.tile_dependency import ExecutionSite
 from helion._compiler.tile_dependency import Incidence
 from helion._compiler.tile_dependency import KeyPartition
+from helion._compiler.tile_dependency import Span
 from helion._compiler.tile_dependency import TaskAxis
 from helion._compiler.tile_dependency import TaskFamily
 from helion._compiler.tile_dependency import TileAccess
@@ -32,6 +33,7 @@ from helion._compiler.tile_dependency import _CoordinateRelationPiece
 from helion._compiler.tile_dependency import _interval_hull
 from helion._compiler.tile_dependency import _simplify_logical_expression
 from helion._compiler.tile_dependency import allocation_regions_may_overlap
+from helion._compiler.tile_dependency import block_symbol
 from helion._compiler.tile_dependency import build_tile_dependency_graph
 from helion._compiler.tile_dependency import coarser_incidence
 from helion._compiler.tile_dependency import coordinate_axis_symbol
@@ -86,6 +88,19 @@ def scalar_and_nonaffine_subscripts(x: torch.Tensor) -> torch.Tensor:
     hl.barrier()
     for tile in hl.tile(n, block_size=1):
         out[tile] = y[tile.begin + 1]
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def new_axis_store(x: torch.Tensor) -> torch.Tensor:
+    _m, n = x.size()
+    y = torch.zeros_like(x)
+    out = x.new_empty([32, 32])
+    for tile_m, tile_n in hl.tile([32, n], block_size=[16, 16]):
+        y[None, tile_m, tile_n] = x[tile_m, tile_n][None, :, :]
+    hl.barrier()
+    for tile in hl.tile(32, block_size=16):
+        out[tile, :] = y[tile, hl.arange(32) + 32]
     return out
 
 
@@ -237,12 +252,7 @@ def _access(
     shape: tuple[int, ...] = (128,),
     strides: tuple[int, ...] = (1,),
     block_ids: tuple[int | None, ...] = (0,),
-    scales: tuple[int, ...] = (1,),
-    offsets: tuple[int | None, ...] = (0,),
-    scalar: tuple[bool, ...] | None = None,
-    full_slice: tuple[bool, ...] | None = None,
-    static_extents: tuple[int | None, ...] | None = None,
-    dense_spans: tuple[tuple[int, int, int] | None, ...] | None = None,
+    extents: tuple[int, ...] | None = None,
     masked: bool = False,
     tensor_name: str = "tmp",
     storage_offset: int = 0,
@@ -251,6 +261,10 @@ def _access(
     atomic: bool = False,
     injective: bool = True,
 ) -> TileAccess:
+    """An access whose task indexes one tile of ``block_ids[d]`` (None: an
+    unknown index) at dimension d, the tiles clipped at ``extents[d]`` (the
+    dimension's size by default)."""
+    ends = extents or shape
     return TileAccess(
         access_id=access_id,
         memory_op_index=access_id,
@@ -264,17 +278,23 @@ def _access(
         storage_offset=storage_offset,
         subscript_dims=tuple(range(len(block_ids))),
         subscript_affine_block_ids=block_ids,
-        subscript_index_scales=scales,
-        subscript_offsets=offsets,
-        subscript_is_scalar=scalar or tuple(False for _ in block_ids),
+        subscript_index_scales=(1,) * len(block_ids),
+        subscript_offsets=tuple(0 if b is not None else None for b in block_ids),
+        subscript_is_scalar=(False,) * len(block_ids),
         has_explicit_mask=masked,
-        subscript_is_full_slice=full_slice or tuple(False for _ in block_ids),
-        subscript_static_extents=static_extents or (),
-        subscript_dense_spans=dense_spans or (),
+        subscript_is_full_slice=(False,) * len(block_ids),
         layout_is_symbolically_exact=layout_is_static,
         owner_rank=owner_rank,
         is_atomic=atomic,
         layout_is_injective=injective,
+        spans=tuple(
+            None
+            if block is None
+            else Span(
+                block, block_symbol(block), sympy.Integer(0), end, block_symbol(block)
+            )
+            for block, end in zip(block_ids, ends, strict=True)
+        ),
     )
 
 
@@ -1060,6 +1080,28 @@ class TestTileDependency(TestCase):
             ],
         )
 
+    @onlyOn(["cuda", "xpu"])
+    @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
+    def test_a_new_axis_indexes_no_dimension(self) -> None:
+        x = torch.empty(128, 64, device=DEVICE)
+        bound = new_axis_store.bind((x,))
+        host = bound.host_function
+        assert host is not None
+        with bound.env, host:
+            accesses = DeviceIRAnalysis.build(host.device_ir, bound.env).tile_accesses(
+                host.device_ir, bound.env, host
+            )
+            graph = build_tile_dependency_graph(
+                accesses, device_ir=host.device_ir, root_phases=(0, 0)
+            )
+        # y[None, tile_m, tile_n] writes rows [0, 32) by columns [0, 64): the
+        # entries after the new axis name dimensions 0 and 1, so root 1's read
+        # of columns [32, 64) reads it.
+        self.assertIn(
+            (0, 1, "y"),
+            [(e.producer_root, e.consumer_root, *e.tensor_names) for e in graph.edges],
+        )
+
     @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
     def test_shifted_inner_loop_has_no_incidence(self) -> None:
         x = torch.empty(64, device=DEVICE)
@@ -1144,11 +1186,32 @@ class TestTileDependency(TestCase):
                 shape=(16, 16),
                 strides=(16, 1),
                 block_ids=block_ids,
-                scales=(1, 1),
-                offsets=(0, 0),
             )
             region = _access_region(access, family)
             self.assertEqual(region.coordinates_are_exact, exact)
+
+    def test_a_clipped_run_of_whole_tiles_is_exact(self) -> None:
+        # One tile of 8 rows of a 16-row tensor: each task's run is clipped at
+        # the dimension (its loop's tile count is free), the union at the tiles.
+        access = dataclasses.replace(
+            _access(
+                0,
+                root=0,
+                kind="store",
+                shape=(16, 4),
+                strides=(4, 1),
+                block_ids=(10, None),
+            ),
+            spans=(
+                Span(10, sympy.Integer(8), sympy.Integer(0), sympy.Integer(16), 8),
+                Span(None, sympy.Integer(4), sympy.Integer(0)),
+            ),
+        )
+        region = _access_region(access, TaskFamily((TaskAxis(10, 8),)))
+        self.assertEqual(
+            (region.coordinate_bounds, region.coordinates_are_exact),
+            (((0, 8), (0, 4)), True),
+        )
 
     def test_source_phase_boundary_satisfies_allocation_dependency(self) -> None:
         plan = build_tile_dependency_graph(
@@ -1256,6 +1319,7 @@ class TestTileDependency(TestCase):
                     kind="load",
                     shape=(96,),
                     block_ids=(20,),
+                    extents=(64,),
                 ),
                 _access(
                     2,
@@ -1263,6 +1327,7 @@ class TestTileDependency(TestCase):
                     kind="store",
                     shape=(96,),
                     block_ids=(20,),
+                    extents=(64,),
                 ),
                 _access(
                     3,
