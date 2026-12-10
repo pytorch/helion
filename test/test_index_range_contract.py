@@ -172,7 +172,7 @@ class _Contract:
     def concrete(self, expression: sympy.Expr, values: _Values) -> np.ndarray:
         env: dict[sympy.Symbol, object] = {}
         names = {
-            f"block_{info.symbol().name}": info.block_id
+            td.block_symbol(info.block_id).name: info.block_id
             for info in CompileEnvironment.current().block_sizes
         }
         for symbol in sympy.sympify(expression).free_symbols:
