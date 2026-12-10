@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import unittest
 from unittest.mock import Mock
@@ -20,8 +21,12 @@ from helion._compiler.metal.lane_vectors import VECTOR_ALIGNED
 from helion._compiler.metal.lane_vectors import VECTOR_BF16_BITS
 from helion._compiler.metal.lane_vectors import VECTOR_LOADS
 from helion._compiler.metal.lane_vectors import VECTOR_STORE
+from helion._compiler.metal.lane_vectors import vector_straight_runs
 from helion._compiler.metal.mpp_matmul import ROUND
+from helion._compiler.metal.msl_ast_walker import EmitState
+from helion._compiler.metal.msl_ast_walker import _emit_stmts
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import RUN_QUANT_CONFIG
 from helion._testing.metal import lane_add_int_rows
 from helion._testing.metal import lane_copy
 from helion._testing.metal import lane_copy_of_a_helper_name
@@ -29,6 +34,9 @@ from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
 from helion._testing.metal import lane_scale_rows_into
 from helion._testing.metal import render_msl
+from helion._testing.metal import run_kept_quads
+from helion._testing.metal import run_quant_groups
+from helion._testing.metal import run_triple_groups
 import helion.language as hl
 from helion.runtime import capture_metal_launches
 
@@ -138,12 +146,45 @@ def _overlapping_rows() -> tuple[torch.Tensor, ...]:
     return x, torch.randn(1000).half(), torch.empty(8, 1000).half(), alias
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def run_triple_groups_in_place(x4: torch.Tensor) -> torch.Tensor:
+    """run_triple_groups into x4 itself: each step stores where a later
+    step's load reads the buffer, so the loads can't move ahead."""
+    m, ng, _, per = x4.shape
+    for tm, tg in hl.tile([m, ng], block_size=[1, None]):
+        for v in hl.static_range(per):
+            x4[tm, tg, :, v] = x4[tm, tg, :, v] * 3
+    return x4
+
+
+#: Eight groups a step: 26 overhang the last step, which masks them.
+RUNS_8 = helion.Config(block_sizes=[8], num_warps=8)
+
+
+def _body(msl: str) -> str:
+    return msl[msl.index("kernel void") :]
+
+
 def _calls(msl: str, name: str) -> int:
     """The calls of preamble helper ``name`` in the kernel's body."""
     return len(re.findall(rf"\b{name}\(", msl[msl.index("kernel void") :]))
 
 
 class TestLaneVectors(unittest.TestCase):
+    def test_each_version_declares_its_cooperative_aliases(self) -> None:
+        """An alignment version's copies each bind the same cooperative alias:
+        each copy declares it, since one copy's declaration is out of scope
+        in the other and after the ``if``."""
+        body = ast.parse("if aligned:\n    acc2 = acc\nelse:\n    acc2 = acc\n").body
+        state = EmitState(coop={"acc": "acc"})
+        parts: list[str] = []
+        _emit_stmts(body, parts, indent=0, state=state)
+        self.assertEqual(
+            [p.strip() for p in parts if "auto&" in p],
+            ["thread auto& acc2 = acc;"] * 2,
+        )
+        self.assertEqual(state.coop, {"acc": "acc"})
+
     def test_run_temporaries_keep_off_buffer_names(self) -> None:
         x = torch.empty(7, dtype=torch.float32)
         msl = render_msl(
@@ -377,6 +418,122 @@ class TestLaneVectors(unittest.TestCase):
         self.assertEqual(len(sources), 2)
         self.assertIn("_helion_vstore4", sources[0])
         self.assertNotIn("_helion_vstore4", sources[1])
+
+    def test_straight_runs(self) -> None:
+        """A thread's eight static_range steps over consecutive elements
+        under its tile's mask: two runs of loads and two of stores, each one
+        vector access in the version that the buffers' alignment picks, the
+        vectors registers rather than per-thread arrays; the other version
+        keeps every step's own access."""
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                x4 = torch.randn(8, 26, 32, 8).to(dtype)
+                body = _body(render_msl(run_triple_groups, (x4,), RUNS_8))
+                self.assertEqual(_calls(body, "_helion_vrun4_at"), 2)
+                self.assertEqual(_calls(body, "_helion_vstore_run4"), 2)
+                self.assertIn(
+                    "if ((_helion_valigned4(out, 0) && _helion_valigned4(x4, 0))) {",
+                    body,
+                )
+                self.assertIn("auto load = load_run[0];", body)
+                self.assertNotRegex(body, r"\w+ \w+_run\[4\];")
+                self.assertEqual(len(re.findall(r"_helion_masked\(x4\[", body)), 8)
+
+    def test_quant_runs(self) -> None:
+        """Both group passes versioned, each pass's two load runs ahead of
+        its code stores, and the two code store runs side by side."""
+        x4 = torch.randn(4, 26, 32, 8).bfloat16()
+        body = _body(render_msl(run_quant_groups, (x4,), RUN_QUANT_CONFIG))
+        self.assertEqual(_calls(body, "_helion_vrun4_at"), 4)
+        self.assertEqual(_calls(body, "_helion_vstore_run4"), 2)
+        self.assertIn("if (_helion_valigned4(x4, 0)) {", body)
+        self.assertIn(
+            "if ((_helion_valigned4(x4, 0) && _helion_valigned4(xq, 0))) {", body
+        )
+        lines = [line.strip() for line in body.splitlines()]
+        loads = [i for i, line in enumerate(lines) if "_helion_vrun4_at(" in line]
+        stores = [i for i, line in enumerate(lines) if "_helion_vstore_run4(" in line]
+        self.assertEqual(stores[1], stores[0] + 1)
+        # The code pass's loads both come before its first code is taken.
+        first_code = next(i for i, line in enumerate(lines) if "xq_v0 = " in line)
+        self.assertLess(loads[3], first_code)
+
+    def test_runs_under_their_own_masks(self) -> None:
+        """Four steps whose masks differ: the loads move as one vector where
+        all four masks hold, the stores as one where all four do; each
+        element alone otherwise."""
+        x4 = torch.randn(8, 26, 32, 4).bfloat16()
+        keep = torch.ones(8, 26, 32, 4, dtype=torch.uint8)
+        body = _body(render_msl(run_kept_quads, (x4, keep), RUNS_8))
+        self.assertEqual(_calls(body, "_helion_vrun4"), 1)
+        self.assertEqual(_calls(body, "_helion_vstore_run4"), 1)
+        (call,) = re.findall(r"_helion_vrun4\((.*)\);", body)
+        masks = [m.strip() for m in call.split(", ")[2:6]]
+        self.assertEqual(len(set(masks)), 4, call)
+
+    def test_in_place_runs_keep_their_steps(self) -> None:
+        """x4 is stored where it is loaded: a run would load later steps'
+        elements before earlier steps store them."""
+        x4 = torch.randn(8, 26, 32, 8).bfloat16()
+        body = _body(render_msl(run_triple_groups_in_place, (x4,), RUNS_8))
+        for helper in ("_helion_vrun4", "_helion_vstore_run4", "_helion_valigned4"):
+            self.assertNotIn(helper, body)
+
+    def test_runs_off_a_vector_keep_their_steps(self) -> None:
+        """Runs of six elements: a thread's run starts six elements after
+        the last, so no vector of its run is aligned wherever the buffer is."""
+        x4 = torch.randn(8, 26, 32, 6).bfloat16()
+        body = _body(render_msl(run_triple_groups, (x4,), RUNS_8))
+        for helper in ("_helion_vrun4", "_helion_vstore_run4", "_helion_valigned4"):
+            self.assertNotIn(helper, body)
+
+    def _straight(self, src: str) -> str:
+        """vector_straight_runs over *src*'s statements, x and out float
+        buffers apart, x only read: the result's source."""
+        stmts = ast.parse(src).body
+        return ast.unparse(
+            vector_straight_runs(
+                stmts,
+                {"x": "float", "out": "float", "idx": "int"},
+                frozenset({"x", "out", "idx"}),
+                frozenset({"x"}),
+                frozenset({"x"}),
+                reserved=set(),
+            )
+        )
+
+    def test_run_below_its_base_names_its_values(self) -> None:
+        """Steps at row - 4 .. row - 1: the store run's values are named by
+        their place in it, valid names whatever the steps' signs."""
+        src = "\n".join(
+            [f"v{i} = tl.load(x + (4 * row - {4 - i}), m, 0)" for i in range(4)]
+            + [f"tl.store(out + (4 * row - {4 - i}), v{i}, m)" for i in range(4)]
+        )
+        out = self._straight(src)
+        self.assertIn("_helion_vstore_run4(out, 4 * row + -4, m, m, m, m, ", out)
+        self.assertRegex(out, r"out_v3 = v3")
+
+    def test_run_stays_after_a_store_its_index_reads(self) -> None:
+        """A run whose offset reads idx[0], or whose mask loads idx, doesn't
+        move ahead of a store to idx: its vector load stays after it."""
+        for offset, mask in (
+            ("4 * idx[0] + {i}", "m"),
+            ("4 * row + {i}", "tl.load(idx + 0, None) != 0"),
+        ):
+            with self.subTest(offset=offset, mask=mask):
+                src = "\n".join(
+                    ["tl.store(idx + 0, 1, None)"]
+                    + [
+                        f"v{i} = tl.load(x + ({offset.format(i=i)}), {mask}, 0)"
+                        for i in range(4)
+                    ]
+                    + [f"tl.store(out + (4 * row + {i}), v{i}, m)" for i in range(4)]
+                )
+                out = self._straight(src)
+                self.assertIn("_helion_vrun4_at(", out)
+                self.assertLess(
+                    out.index("tl.store(idx + 0"), out.index("_helion_vrun4_at(")
+                )
 
 
 if __name__ == "__main__":
