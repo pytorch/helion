@@ -5,6 +5,7 @@ import copy
 import functools
 from itertools import starmap
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import NamedTuple
 from typing import cast
 
@@ -370,6 +371,47 @@ def opaque_access_target(node: Node) -> list[Node] | None:
     return inputs or None
 
 
+class MemoryEffect(NamedTuple):
+    """One access of an op (``memory_effects``): the argument it reaches memory
+    through (``target``: a tensor's node, else device pointers, which may name
+    any storage: a stack tensor's ``(tensor_like, dev_ptrs)`` or an opaque op's
+    input of no tensor, ``target_tensor`` None); whether it reads, writes, or
+    is an atomic, which reads and then writes; and whether an opaque op makes
+    it, which may touch any element of what it reaches, not an indexed one."""
+
+    target: Argument
+    kind: Literal["read", "write", "atomic"]
+    opaque: bool = False
+
+
+def memory_effects(node: Node) -> list[MemoryEffect]:
+    """What ``node`` does to memory, the one classification every analysis of
+    the device IR takes its accesses from: a load or packed load
+    (``flat_offset_loads``) reads its tensor, a store writes it, an atomic
+    updates it, and an opaque op (``opaque_access_target``) reads, then writes,
+    every input it is given; nothing for any other node."""
+    from ..language import memory_ops
+
+    if node.op != "call_function":
+        return []
+    if node.target is memory_ops.load or node.target in flat_offset_loads():
+        return [MemoryEffect(node.args[0], "read")]
+    if (target := memory_write_target(node)) is not None:
+        kind = "write" if node.target is memory_ops.store else "atomic"
+        return [MemoryEffect(target, kind)]
+    inputs = opaque_access_target(node) or []
+    return [
+        MemoryEffect(arg, kind, True) for kind in ("read", "write") for arg in inputs
+    ]
+
+
+def target_tensor(target: object) -> torch.Tensor | None:
+    """The (fake) tensor a ``MemoryEffect``'s target names, None for device
+    pointers."""
+    value = target.meta.get("val") if isinstance(target, Node) else None
+    return value if isinstance(value, torch.Tensor) else None
+
+
 def graph_memory_access_storage_ids(
     graphs: list[GraphInfo], graph_id: int
 ) -> tuple[set[int], set[int]]:
@@ -483,13 +525,6 @@ def _child_graph_ids(graphs: Sequence[GraphInfo], node: Node) -> list[int] | Non
         assert isinstance(body_info, WhileLoopGraphInfo)
         return [body_info.cond_graph_id, node.args[1]]
     return None
-
-
-def _pointer_storages(target: object) -> set[int]:
-    """What an access of a memory op's ``target`` reaches beyond the storages
-    it names: ``_THROUGH_POINTERS`` (any storage) through device pointers
-    (``reaches_through_pointers``), else nothing."""
-    return {_THROUGH_POINTERS} if reaches_through_pointers(target) else set()
 
 
 def _non_overlapping(target: object) -> bool:
@@ -1197,44 +1232,24 @@ def _op_accesses(
     atomics: bool,
     tensors: dict[int, torch.Tensor],
 ) -> tuple[_Pending, bool] | None:
-    """The accesses of an op that is no control flow (None for one that
-    accesses no memory, or an atomic without ``atomics``), and whether it is
-    an opaque op (``opaque_access_target``): a load reads its tensor (a packed
-    load anywhere in it), a store writes it, and a snippet reads and writes
-    every tensor it is given; one given device pointers reaches any storage."""
-    from ..language import memory_ops
-
-    def storages(target: object) -> dict[int, None]:
-        found = _storage_tensors(graphs, graph_id, target)
-        tensors.update(found)
-        return dict.fromkeys([*found, *_pointer_storages(target)])
-
-    if node.op != "call_function":
+    """The accesses of an op (``memory_effects``; None for one that accesses no
+    memory, or an atomic without ``atomics``), and whether it is an opaque op:
+    each reaches the storages its target names (a stack tensor its tensors'),
+    and through device pointers any (``_THROUGH_POINTERS``)."""
+    effects = memory_effects(node)
+    if not effects or (effects[0].kind == "atomic" and not atomics):
         return None
     accesses = _Pending()
-    if node.target is memory_ops.load or node.target in flat_offset_loads():
-        accesses.add(node, "read", storages(node.args[0]))
-    elif (target := memory_write_target(node)) is not None:
-        if node.target is not memory_ops.store and not atomics:
-            return None
-        kind = "write" if node.target is memory_ops.store else "atomic"
-        accesses.add(node, kind, storages(target))
-    elif (inputs := opaque_access_target(node)) is not None:
-        accessed = dict.fromkeys(
-            storage
-            for arg in inputs
-            for storage in (
-                storages(arg)
-                if isinstance(arg.meta.get("val"), torch.Tensor)
-                else (_THROUGH_POINTERS,)
-            )
+    for target, kind, _opaque in effects:
+        pointers = target_tensor(target) is None
+        found = (
+            _storage_tensors(graphs, graph_id, target)
+            if not pointers or reaches_through_pointers(target)
+            else {}
         )
-        accesses.add(node, "read", accessed)
-        accesses.add(node, "write", accessed)
-        return accesses, True
-    else:
-        return None
-    return accesses, False
+        tensors.update(found)
+        accesses.add(node, kind, [*found, *([_THROUGH_POINTERS] if pointers else [])])
+    return accesses, effects[0].opaque
 
 
 class _IntraLoopRawBarrierMarker:

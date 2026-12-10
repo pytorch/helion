@@ -5,7 +5,6 @@ from itertools import starmap
 import logging
 import operator
 from typing import TYPE_CHECKING
-from typing import Literal
 from typing import cast
 
 import sympy
@@ -268,13 +267,11 @@ def check_pre_wait_loops(
     if not env.pdl_pre_wait_loops:
         return
     from ..language import memory_ops
-    from ..language.atomic_ops import ATOMIC_OPS
     from ..language.reduce_ops import _reduce
     from ..language.scan_ops import _associative_scan
-    from .loop_dependency_checker import flat_offset_loads
+    from .loop_dependency_checker import memory_effects
     from .tile_dependency import owner_roots_by_graph_id
 
-    reads = {memory_ops.load, *flat_offset_loads()}
     # A reduction's or scan's combine function runs in the roots calling it.
     callers = {
         node.args[0]: info.graph_id
@@ -292,10 +289,10 @@ def check_pre_wait_loops(
         for node in info.graph.nodes:
             if node.op != "call_function" or node.target is memory_ops.prefetch:
                 continue
-            if node.target in reads:
-                what = "it loads a tensor"
-            elif node.target is memory_ops.store or node.target in ATOMIC_OPS:
-                what = "it writes a tensor"
+            effects = memory_effects(node)
+            if effects and not effects[0].opaque:
+                read = effects[0].kind == "read"
+                what = "it loads a tensor" if read else "it writes a tensor"
             elif is_effectful_void_op(node) or _may_access_memory_unseen(
                 node, host.compiler_state
             ):
@@ -315,41 +312,15 @@ def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
     return None
 
 
-def tile_access_targets(
-    node: torch.fx.Node,
-) -> list[tuple[torch.Tensor | None, Literal["load", "store"]]]:
-    """The tensor and kind of each tile access of ``node``, as the barrier walk
-    classifies its accesses (``loop_dependency_checker._op_accesses``): a load
-    or packed load reads its tensor, a store or atomic writes it, and an opaque
-    op (``opaque_access_target``) reads and writes every input it is given
-    (None: a pointer).  ``TILE_ACCESS_META`` lists the accesses in this order,
-    one per owner root of each."""
-    from ..language import memory_ops
-    from ..language.atomic_ops import ATOMIC_OPS
-    from .loop_dependency_checker import flat_offset_loads
-    from .loop_dependency_checker import opaque_access_target
-
-    if node.op != "call_function":
-        return []
-    if node.target is memory_ops.load or node.target in flat_offset_loads():
-        return [(_accessed_tensor_fake(node), "load")]
-    if node.target is memory_ops.store or node.target in ATOMIC_OPS:
-        return [(_accessed_tensor_fake(node), "store")]
-    return [
-        (
-            value if isinstance(value := arg.meta.get("val"), torch.Tensor) else None,
-            kind,
-        )
-        for arg in opaque_access_target(node) or ()
-        for kind in ("load", "store")
-    ]
-
-
 def tile_access_tensor(node: torch.fx.Node, access_id: int) -> torch.Tensor | None:
-    """The tensor of ``node``'s tile access ``access_id`` (``tile_access_targets``;
-    None: a pointer)."""
-    ids, targets = node.meta[TILE_ACCESS_META], tile_access_targets(node)
-    return targets[ids.index(access_id) * len(targets) // len(ids)][0]
+    """The tensor of ``node``'s tile access ``access_id``: ``TILE_ACCESS_META``
+    lists one per owner root of each of its ``memory_effects`` in turn (None:
+    device pointers)."""
+    from .loop_dependency_checker import memory_effects
+    from .loop_dependency_checker import target_tensor
+
+    ids, effects = node.meta[TILE_ACCESS_META], memory_effects(node)
+    return target_tensor(effects[ids.index(access_id) * len(effects) // len(ids)][0])
 
 
 _CONJUNCTIONS = (
@@ -1863,13 +1834,14 @@ class DeviceIRAnalysis:
     ) -> tuple[TileAccess, ...]:
         """Record allocation-coordinate accesses used for cross-root scheduling."""
         from ..language import memory_ops
-        from ..language.atomic_ops import ATOMIC_OPS
         from ..language.reduce_ops import _reduce
         from ..language.scan_ops import _associative_scan
         from .cross_loop_codegen import _launch_writes
         from .device_ir import codegen_node_order
         from .device_ir import memory_op_slots
         from .loop_dependency_checker import flat_offset_loads
+        from .loop_dependency_checker import memory_effects
+        from .loop_dependency_checker import target_tensor
         from .tile_dependency import Span
         from .tile_dependency import TileAccess
         from .tile_dependency import kernel_evaluator
@@ -1946,7 +1918,8 @@ class DeviceIRAnalysis:
                     if node.op != "call_function":
                         continue
                     reads = node.all_input_nodes
-                    if node.target is memory_ops.load or node.target in flat_loads:
+                    effects = memory_effects(node)
+                    if effects and effects[0].kind == "read" and not effects[0].opaque:
                         if graph_id != top or not loaded.isdisjoint(reads):
                             return False
                         loaded.add(node)
@@ -1976,7 +1949,7 @@ class DeviceIRAnalysis:
         # every kind (program order).
         positions: dict[torch.fx.Node, int] = {}
         for _graph_id, node in codegen_node_order(device_ir.graphs, device_ir.root_ids):
-            if tile_access_targets(node):
+            if memory_effects(node):
                 positions.setdefault(node, len(positions))
 
         # Tensor arguments that overlap at run time are one allocation
@@ -2025,17 +1998,9 @@ class DeviceIRAnalysis:
                 if node.op != "call_function":
                     continue
                 is_flat_load = node.target in flat_loads
-                is_atomic = node.target in ATOMIC_OPS
-                # No memory op: an opaque op's accesses (``tile_access_targets``)
-                # have no place, it may reach anywhere in an allocation it is
-                # given through its pointer.
-                opaque = not (
-                    is_flat_load
-                    or is_atomic
-                    or node.target in (memory_ops.load, memory_ops.store)
-                )
+                effects = memory_effects(node)
                 if (
-                    (opaque or is_flat_load)
+                    (not effects or effects[0].opaque or is_flat_load)
                     and env.process_group_name is not None
                     and _may_access_memory_unseen(node, host.compiler_state)
                 ):
@@ -2046,8 +2011,11 @@ class DeviceIRAnalysis:
                     )
                 owner_roots = owners_of(graph_analysis.graph_id)
                 first_access = len(accesses)
-                for fake, kind in tile_access_targets(node):
-                    is_load = kind == "load"
+                for target, kind, opaque in effects:
+                    is_load, is_atomic = kind == "read", kind == "atomic"
+                    # An opaque op may reach anywhere in an allocation it is
+                    # given, through its pointer: its accesses have no place.
+                    fake = target_tensor(target)
                     if fake is not None:
                         # An SSA copy stands for its source; an ambiguous join is unknown.
                         fake = host.compiler_state.ssa_source(fake)
@@ -2157,7 +2125,9 @@ class DeviceIRAnalysis:
                                 allocation_id=allocation_id,
                                 owner_rank=owner_rank,
                                 dtype=fake.dtype if fake is not None else None,
-                                kind=kind,
+                                # An atomic as a write: it orders every hazard
+                                # its read would, and commuting ones too.
+                                kind="load" if is_load else "store",
                                 tensor_name=origin.root_rw_name() if origin else None,
                                 tensor_shape=tensor_shape,
                                 tensor_strides=tensor_strides,

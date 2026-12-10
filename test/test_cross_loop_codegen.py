@@ -1849,7 +1849,7 @@ def _snippet_then_read(x: torch.Tensor, snippet: hl.constexpr) -> torch.Tensor:
 class TestOpaqueWritesAcrossRoots(TestCase):
     def test_a_later_root_waits_for_a_snippet_write(self) -> None:
         """A snippet may read and write every tensor it is given, anywhere
-        (``tile_access_targets``): the second root depends on the first for
+        (``memory_effects``): the second root depends on the first for
         ``tmp`` as on a store, and with the snippet spins before it reads it
         (a whole-root wait), not as a continuation of the writer's task."""
         x = torch.randn(256)
