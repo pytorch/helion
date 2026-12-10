@@ -3073,12 +3073,15 @@ class MmaDagPlan:
         ``stages - 1`` nested iterations go out, overlapping the epilogue
         instead of being waited on right after they are issued.  A loop
         qualifies when it has exactly one nested loop, an innermost one
-        with a ring at more than one stage, followed by at least one step,
-        whose bounds name no loop's index (the prologue evaluates them
-        ahead of the iteration), and no shared tile its own steps read
-        (operands, derived tiles, exchange tiles, staging) overlaps the
-        nested loop's frame: the prologue rewrites that frame while the
-        epilogue runs."""
+        with a ring at more than one stage, whose bounds name no loop's
+        index (the prologue evaluates them ahead of the iteration), and no
+        shared tile its own steps read (operands, derived tiles, exchange
+        tiles, staging) overlaps the nested loop's frame: the prologue
+        rewrites that frame while the steps after the nested loop run.
+        With no step after the nested loop (a per-block epilogue folded
+        into the nested loop) the prologue goes out at the end of the
+        iteration instead (``emit_outer_iteration``), so the ring still
+        spans the outer iterations."""
         program = self.program
         if self.stages < 2:
             return {}
@@ -3101,11 +3104,8 @@ class MmaDagPlan:
                 for bound in (inner.begin, inner.end)
             ):
                 continue
-            position = loop.steps.index(inner)
-            if not any(
-                not isinstance(step, Loop) for step in loop.steps[position + 1 :]
-            ):
-                continue
+            # (No step after the nested loop: the prologue goes out at the end
+            # of the iteration, ``emit_outer_iteration``.)
             # The nested frame's extent: every tile of the nested loop.
             inner_ranges = [
                 (spec.offset, spec.offset + spec.bytes * spec.slots)
