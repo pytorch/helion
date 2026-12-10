@@ -476,6 +476,10 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     target = env.config_spec.target_device_capability
     if target is None or target[0] != 10:
         return None
+    if program.warp_only:
+        # (``MmaDagProgram.warp_only``: forms neither tensor-memory renderer
+        # implements.)
+        return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
         # with a fused epilogue) runs on the warp emitter: neither

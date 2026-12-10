@@ -2421,6 +2421,14 @@ class CuteBackend(Backend):
                 ]
             except (KeyError, IndexError):
                 return True
+        for block_id in facts.configured_blocks:
+            # The blocks the configured rdims are multiples of.
+            try:
+                sizes[block_id] = block_sizes[
+                    config_spec.block_sizes.block_id_to_index(block_id)
+                ]
+            except (KeyError, IndexError):
+                return True
         if (
             apply_mma_dag_cluster(
                 facts,

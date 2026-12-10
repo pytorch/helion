@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import itertools
 import math
+from pathlib import Path
+import tempfile
 import typing
 import unittest
 from unittest.mock import patch
@@ -48,6 +50,10 @@ from helion._testing import skipIfXPU
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
+from helion._testing.paged_attention_batch import PARTIAL_FULL_TILES
+from helion._testing.paged_attention_batch import example_variant
+from helion._testing.paged_attention_batch import kernel_arguments
+from helion._testing.paged_attention_batch import paged_batch
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
 from helion.runtime.settings import is_pallas_interpret
@@ -1227,6 +1233,113 @@ class TestExamples(RefEagerTestBase, TestCase):
         ):
             torch.testing.assert_close(got, ref, atol=1e-1, rtol=1e-1)
         return mod
+
+    def _check_paged_attention(
+        self,
+        blocks: list[int],
+        lens: tuple[list[int], list[int]] = (
+            [1, 5, 40, 3, 1],
+            [40, 37, 200, 3, 130],
+        ),
+        reserved_pages: int = 0,
+        mod: typing.Any = None,
+        **config: object,
+    ):
+        """The example (or ``mod``, a variant of it) on a small mixed batch
+        -- decodes with context, a prefill longer than a query tile, a
+        ragged prefill and a sequence shorter than a page -- at one config
+        instead of its listed ones."""
+        if mod is None:
+            mod = import_path(EXAMPLES_DIR / "paged_attention.py")
+        kernel = mod.paged_attention_kernel
+        kernel.reset()
+        self.addCleanup(kernel.reset)
+        self.addCleanup(setattr, kernel, "configs", kernel.configs)
+        kernel.configs = [helion.Config(block_sizes=blocks, **config)]
+        args = paged_batch(
+            *lens,
+            num_heads=8,
+            num_kv_heads=2,
+            head_dim=64,
+            dtype=HALF_DTYPE,
+            device=DEVICE,
+            reserved_pages=reserved_pages,
+        )
+        result = mod.paged_attention(*args)
+        expected = mod.paged_attention_reference(*args)
+        torch.testing.assert_close(
+            result.float(), expected.float(), atol=2e-2, rtol=2e-2
+        )
+        bound = kernel.bind(kernel_arguments(mod, args))
+        return bound, bound.config_spec.normalized_config(kernel.configs[0])
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention(self):
+        # Four query rows a token: a tile of four tokens.  On cute the folded
+        # rows are the MMA dataflow owner's (sixteen-row fragments here).
+        # Page 0 is no sequence's and holds NaN; the padding of the block
+        # table names it, and its keys and values reach no output.
+        _bound, config = self._check_paged_attention([4, 2, 2], reserved_pages=1)
+        if _get_backend() == "cute":
+            self.assertEqual(config.config["cute_mma_dag"], "warp")
+
+    # TileIR's assembler rejects the kernel at sixteen tokens a tile
+    # ("tileiras failed with error code 5 ... failed to compile Tile IR
+    # program"); at four tokens a tile and at one it compiles, so those
+    # tests run there.
+    @onlyBackends(["triton", "cute"])
+    @skipIfTileIR("tileiras fails to compile sixteen tokens a tile")
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_slots_past_a_range(self):
+        # The last sequence has the most pages, three: its last tile of two
+        # ends one slot past the block table, which is not read.
+        self._check_paged_attention([16, 2, 2], lens=([1, 1, 16], [16, 16, 33]))
+        # With the NaN page: the first query tile of the second sequence
+        # sees one page of its four.  The other slot of its tile of two lies
+        # past the boundary loop's range, so its page id is not read and
+        # its keys and values are zero, like those of the slots past a
+        # sequence's last page.
+        self._check_paged_attention(
+            [16, 2, 2], lens=([1, 64], [16, 64]), reserved_pages=1
+        )
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfTileIR("tileiras fails to compile sixteen tokens a tile")
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_padding_query_block(self):
+        # Seventeen decodes at sixteen tokens a tile: the sixteenth
+        # sequence owns a second, padding query block (its guard is false:
+        # no loop of it runs), whose full-pages range is three pages at two
+        # a tile.
+        padded = ([1] * 17, [40] * 15 + [48, 40])
+        self._check_paged_attention([16, 2, 2], lens=padded)
+        if _get_backend() == "cute":
+            self._check_paged_attention([16, 2, 2], lens=padded, cute_mma_dag="warp")
+
+    def _check_partial_full_tiles(self, *configs: list[int]):
+        """The example with a full-pages loop over a range that is no whole
+        number of tiles (the variant masks the scores of the slots past
+        it), with NaN in page 0: those slots are the loop's tile mask
+        alone, so their page ids are not read and their rows are zero."""
+        with tempfile.TemporaryDirectory() as directory:
+            mod = example_variant(Path(directory), "partial", *PARTIAL_FULL_TILES)
+            for blocks in configs:
+                self._check_paged_attention(blocks, reserved_pages=1, mod=mod)
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfTileIR("tileiras fails to compile sixteen tokens a tile")
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_partial_full_tiles(self):
+        # Sixteen and 32 tokens a tile: 64 and 128 fragment rows on cute.
+        self._check_partial_full_tiles([16, 2, 2], [32, 2, 4])
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_partial_full_tiles_of_few_tokens(self):
+        # Four tokens and one a tile, four pages a full tile: the warp
+        # mode's tiles on cute.
+        self._check_partial_full_tiles([4, 2, 2], [1, 4, 4])
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfXPU("failure on XPU")

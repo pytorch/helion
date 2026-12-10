@@ -42,6 +42,7 @@ from .cute_mma_dag import Axis
 from .cute_mma_dag import Loop
 from .cute_mma_dag import MmaDagPlan
 from .cute_mma_dag import Operand
+from .cute_mma_dag import RowPart
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_pointwise
 from .cute_mma_dag import _node_inputs
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
     from .cute_mma_dag import MmaDagProgram
+    from .cute_mma_dag import Step
 
 _RUNTIME = "_helion_mma_dag"
 # The tcgen05 runtime (mbarriers, bulk tensor copies) the warp mode's TMA
@@ -219,6 +221,15 @@ class _Evaluator:
             return self.evaluate(cast("Node", node.args[0]), coords)
         if node in self.program.aliases:
             return self.evaluate(self.program.aliases[node], coords)
+        if node in self.program.scalar_reductions:
+            # (Summed once at CTA entry, ``define_scalar_reductions``.)
+            return em.scalar_vars[node]
+        if node in self.program.repeats:
+            # ``x.repeat_interleave(G)``: element ``r`` is ``x[r // G]``.
+            source, repeat = self.program.repeats[node]
+            return self.evaluate(source, (f"(({coords[0]}) // {repeat})",))
+        if node in self.program.reduction_loads:
+            return em.reduction_load(node, coords)
         if self.skip_round is not None and node is self.skip_round:
             # The rounding of this convert belongs to the consumer's pack:
             # its input's fp32 value, memoized under the ordinary keys.
@@ -1769,12 +1780,26 @@ class MmaDagEmitterBase:
         for symbol in expr.free_symbols:
             symbol = cast("sympy.Symbol", symbol)
             if symbol in self.program.index_values:
-                value = _IndexEvaluator(self, values).expression(
-                    self.program.index_values[symbol]
-                )
+                node = self.program.index_values[symbol]
+                # (A scalar reduction, or an invariant recipe bound with the
+                # bases: its register.)
+                value = self.scalar_vars.get(node) or _IndexEvaluator(
+                    self, values
+                ).expression(node)
                 replacements[symbol] = sympy.Symbol(f"({value})", integer=True)
             elif symbol in self.program.index_loads:
                 access = self.program.index_loads[symbol]
+                register = self.scalar_vars.get(access.node)
+                if (
+                    register is not None
+                    and access.dtype == torch.int32
+                    and not access.loops
+                ):
+                    # The CTA read this lookup with its scalars: its
+                    # register (a predicate that loads its limit again
+                    # holds the page-id read behind it for a second load).
+                    replacements[symbol] = sympy.Symbol(register, integer=True)
+                    continue
                 address = self.iteration_base_expr(access, values)
                 suffix = "s32" if access.dtype == torch.int32 else "s64"
                 replacements[symbol] = sympy.Symbol(
@@ -1820,6 +1845,120 @@ class MmaDagEmitterBase:
             # Out-of-range window values beyond Int32 are not guarded here.
             load = f"cutlass.Int32({_RUNTIME}.ldg_s64({base}))"
         self.scalar_vars[access.node] = self.bind("md_scalar", load)
+
+    def reduction_load(self, node: Node, coords: Coords) -> str:
+        """Element ``coords[0]`` of a one-dim load a scalar reduction's
+        recipe reads (``MmaDagProgram.reduction_loads``): zero where the
+        load's mask is false."""
+        from .fx_matcher import _host_tensor_ref
+
+        ref = _host_tensor_ref(node.args[0])
+        assert ref is not None
+        name = self.df.tensor_arg(ref.fake, prefer_name=ref.name).name
+        self.df.placeholder_args.add(name)
+        dtype = ref.fake.dtype
+        address = (
+            f"{name}.iterator.toint() + cutlass.Int64({coords[0]}) * {dtype.itemsize}"
+        )
+        mask = self.program.reduction_loads[node]
+        if mask is None:
+            suffix = "s32" if dtype == torch.int32 else "s64"
+            return self.bind("md_v", f"{_RUNTIME}.ldg_{suffix}({address})")
+        if dtype != torch.int32:
+            raise _decline("a masked recipe load reads int32 elements")
+        pred = self.bind("md_ok", self.pred_int(self.evaluator.evaluate(mask, coords)))
+        return self.bind("md_v", self.scalar_load(address, dtype, pred))
+
+    def define_scalar_reductions(self) -> None:
+        """The uniform scalars that sum a one-dim recipe
+        (``MmaDagProgram.scalar_reductions``): every thread walks the
+        elements once, ahead of the bases that index with the sum."""
+        for node, extent in self.program.scalar_reductions.items():
+            if node in self.scalar_vars:
+                continue
+            dtype = self.env.backend.dtype_str(node.meta["val"].dtype)
+            total = self.df.new_var("md_sum")
+            self.emit(f"{total} = {dtype}(0)")
+            index = self.df.new_var("md_e")
+            with self.nest(f"for {index} in cutlass.range({extent}):"):
+                self.evaluator.push()
+                term = self.evaluator.evaluate(cast("Node", node.args[0]), (index,))
+                self.evaluator.pop()
+                self.emit(f"{total} = {total} + {dtype}({term})")
+            self.scalar_vars[node] = total
+
+    def row_index(self, part: RowPart, row: str, values: dict[int, str]) -> str:
+        """The index tile row ``row`` reads along folded dim ``part``, or
+        for a table part the table slot holding it."""
+        index = f"({row})" if part.divisor == 1 else f"(({row}) // {part.divisor})"
+        if part.wraps:
+            index = f"({index} % {part.extent})"
+        terms = [index]
+        if part.base != 0:
+            terms.insert(0, self.uniform(part.base, values))
+        if part.lead is not None:
+            terms.insert(0, self.axis_base(part.lead))
+        return " + ".join(terms)
+
+    def row_offset(
+        self,
+        access: Access,
+        row: str,
+        values: dict[int, str] | None = None,
+        pred: str | None = None,
+    ) -> str:
+        """Byte offset of tile row ``row`` of a row-mapped access past its
+        base at the loop values ``values`` (the current ones when omitted):
+        each folded dim's index times its stride, a table part's index read
+        from its table (under ``pred`` where the row may not exist, so no
+        slot past the source's is read)."""
+        row_map = access.row_map
+        assert row_map is not None
+        if values is None:
+            values = self.values
+        es = access.dtype.itemsize
+        terms = []
+        for part in row_map.parts:
+            index = self.row_index(part, row, values)
+            if part.table is not None:
+                table = part.table
+                name = self.df.tensor_arg(table.fake, prefer_name=table.name).name
+                self.df.placeholder_args.add(name)
+                slot = (
+                    f"{name}.iterator.toint() + cutlass.Int64({index})"
+                    f" * {table.dtype.itemsize}"
+                )
+                if table.dtype == torch.int32:
+                    index = self.scalar_load(slot, table.dtype, pred, readonly=True)
+                elif pred is None:
+                    index = f"{_RUNTIME}.ldg_s64({slot})"
+                else:
+                    # (Not a row limit: the matcher keeps a table read
+                    # under one to int32.  A row the fragment pads.)
+                    raise _decline(
+                        "a table slot read under a row predicate holds int32 indices"
+                    )
+            terms.append(f"cutlass.Int64({index}) * {part.stride * es}")
+        return " + ".join(terms)
+
+    def row_limits_guard(
+        self, access: Access, row: str, values: dict[int, str] | None = None
+    ) -> str | None:
+        """The DSL Boolean saying tile row ``row`` of a row-mapped access
+        lies below its limits (None: it has none)."""
+        row_map = access.row_map
+        assert row_map is not None
+        if values is None:
+            values = self.values
+        terms = []
+        for limit in row_map.limits:
+            index = (
+                f"({row})" if limit.divisor == 1 else f"(({row}) // {limit.divisor})"
+            )
+            if limit.base != 0:
+                index = f"{self.uniform(limit.base, values)} + {index}"
+            terms.append(f"({index} < {self.uniform(limit.limit, values)})")
+        return " and ".join(terms) if terms else None
 
     def window_guard(self, access: Access, position: int, coord: str) -> str | None:
         """The DSL Boolean saying tile-local ``coord`` of value dim
@@ -1932,6 +2071,10 @@ class MmaDagEmitterBase:
             terms.append(
                 cast("str", self.window_guard(access, position, coords[position]))
             )
+        if access.row_map is not None:
+            guard = self.row_limits_guard(access, coords[access.tile_positions[0]])
+            if guard is not None:
+                terms.append(guard)
         return " and ".join(terms) if terms else None
 
     def axis_of_dim(self, node: Node, position: int) -> Axis | None:
@@ -1940,7 +2083,22 @@ class MmaDagEmitterBase:
         size = _shape(node)[position]
         block_id = self.env.resolve_block_id(size)
         if block_id is None:
-            return None
+            # A multiple of a block size the config sets
+            # (``Axis.configured``), or a size the kernel specialized.
+            extent = self.plan.static_extent(size)
+            return next(
+                (
+                    axis
+                    for axis in self.program.axes
+                    if axis.kind == AXIS_RDIM
+                    and axis.extent == extent
+                    and (
+                        axis.configured is not None
+                        or not isinstance(size, torch.SymInt)
+                    )
+                ),
+                None,
+            )
         block_id = self.env.canonical_block_id(block_id)
         return next(
             (axis for axis in self.program.axes if axis.block_id == block_id), None
@@ -1997,13 +2155,34 @@ class MmaDagEmitterBase:
             if dependency is not None:
                 visit(dependency)
             value = self.program.index_values.get(symbol)
-            if value is not None:
+            if value is not None and value not in self.program.scalar_reductions:
                 for node in _node_inputs(value):
                     node = self.program.resolve(node)
                     for child in self.program.index_exprs[node].free_symbols:
                         assert isinstance(child, sympy.Symbol)
                         visit_index(child)
 
+        # The block sizes the program reads by name (a stepped loop's step,
+        # the multiples the configured rdims are sized by): their constants.
+        named: list[int] = []
+        for loop in self.program.loops:
+            if loop.step is not None:
+                for symbol in loop.step.free_symbols:
+                    block_id = self.env.get_block_id(symbol)
+                    if block_id is not None:
+                        named.append(block_id)
+        for axis in self.program.axes:
+            if axis.configured is not None:
+                named.append(axis.configured[0])
+        for block_id in dict.fromkeys(named):
+            # (The loop that would define it is the owner's: no tile
+            # strategy renders its constant.)
+            name = self.df.block_size_var(block_id)
+            if name is not None:
+                self.df.constexpr_arg_with_host_def(
+                    name, self.env.block_sizes[block_id].from_config(self.df.config)
+                )
+        self.define_scalar_reductions()
         for access in sorted(
             self.program.accesses, key=lambda access: access.node not in scalar_nodes
         ):
@@ -2068,6 +2247,84 @@ class MmaDagEmitterBase:
                     self.scalar_vars[value] = self.bind(
                         "md_bound", f"{dtype}({result})"
                     )
+        for node in self.program.index_values.values():
+            # The invariant index recipes the row maps and bases read: one
+            # register each instead of the recipe inlined at every use.
+            if node in self.scalar_vars or self.program.index_value_loops.get(node):
+                # (A value reading a lookup declared in a loop is rendered
+                # per use, inside that loop.)
+                continue
+            try:
+                recipe = _IndexEvaluator(self, {}).expression(node)
+            except KeyError:
+                # (A recipe reading a loop index is rendered per use.)
+                continue
+            self.scalar_vars[node] = self.bind("md_iv", recipe)
+        for loop in self.program.loops:
+            if loop.step is None:
+                continue
+            # A tile loop over a runtime range: its trips from zero.  An
+            # empty range is no trip however far its end lies below its
+            # begin, and the count is narrowed only where it fits: the
+            # loop's index and the coordinates behind it are Int32, so a
+            # range of 2**31 tiles or more has no count (-1), and the
+            # kernel stops where the loop is to run (``emit_trip_guards``).
+            # The count is the quotient plus one for a remainder: no sum
+            # that could pass Int64.
+            begin, end = self.bound(loop.begin), self.bound(loop.end)
+            step = self.df.sympy_expr(loop.step)
+            span = self.bind("md_tc", f"cutlass.Int64({end}) - cutlass.Int64({begin})")
+            # (A difference that wrapped -- a range past 2**63 -- is not
+            # positive behind a begin below its end: no count either.)
+            whole = f"{span} % {step} == cutlass.Int64(0)"
+            if loop.whole_trips:
+                # The matcher proved the range whole and left the loop's
+                # tiles without a tile mask (``Loop.whole_trips``): a range
+                # that is not has no count.
+                rounded = f"{span} // {step} if {whole} else cutlass.Int64(-1)"
+            else:
+                rounded = (
+                    f"{span} // {step} + (cutlass.Int64(0) if {whole} "
+                    "else cutlass.Int64(1))"
+                )
+            count = self.bind(
+                "md_tc",
+                f"(({rounded}) if {span} > cutlass.Int64(0) else cutlass.Int64(-1)) "
+                f"if cutlass.Int64({end}) > cutlass.Int64({begin}) "
+                "else cutlass.Int64(0)",
+            )
+            trips = self.trip_var(loop)
+            self.emit(
+                f"{trips} = cutlass.Int32("
+                f"{count} if {count} <= cutlass.Int64({2**31 - 1}) "
+                "else cutlass.Int64(-1))"
+            )
+
+    def emit_trip_guards(self, steps: Sequence[Step]) -> None:
+        """Stop the kernel where a tile loop over a runtime range among
+        ``steps`` -- the steps of a region that is about to run -- has no
+        trip count: its range holds more tiles than its Int32 index counts,
+        like a nested range of the ordinary lowering whose bounds do not
+        fit (``int32_range_guard``), or it is not the whole number of tiles
+        the matcher proved it to be (``Loop.whole_trips``: the proof takes
+        the kernel's integers exactly, and an input whose arithmetic
+        overflows can break it).
+
+        The counts are computed with the CTA's scalars, ahead of the root
+        guard; the stop comes with the region, behind the guard and inside
+        the enclosing loops.  A CTA that does not reach a loop computed its
+        bounds from values the kernel does not use there (a padding query
+        block of ``examples/paged_attention.py``)."""
+        for step in steps:
+            if not isinstance(step, Loop) or step.step is None:
+                continue
+            with self.nest(f"if {self.trip_var(step)} < 0:"):
+                self.emit(
+                    self.env.backend.device_error_stmt(
+                        "a tile loop over a runtime range has at most 2**31 - 1 "
+                        "trips, whole ones where its range was proved whole"
+                    )
+                )
 
     def iteration_base(self, access: Access, values: dict[int, str] | str) -> str:
         """The access base for the iterations whose loop indices are
@@ -2109,6 +2366,13 @@ class MmaDagEmitterBase:
         term spelled out (no lane base bound)."""
         terms = [base]
         es = access.dtype.itemsize
+        if access.row_map is not None:
+            # The folded rows, then the contiguous columns.
+            rows, cols = access.tile_positions
+            terms.append(self.row_offset(access, coords[rows]))
+            if coords[cols] != "0":
+                terms.append(f"cutlass.Int64({coords[cols]}) * {es}")
+            return " + ".join(terms)
         for position, axis in enumerate(access.dims):
             if axis.kind == AXIS_LEAD:
                 continue
@@ -2420,7 +2684,7 @@ class MmaDagEmitterBase:
         that does not fold addresses spells every term out.)"""
         base = self.iter_vars[access.node]
         es = access.dtype.itemsize
-        if access.grouped:
+        if access.grouped or access.row_map is not None:
             return self.plain_address(access, base, coords)
         if not self.fold_addresses:
             terms = [base]
@@ -2579,11 +2843,25 @@ class MmaDagEmitterBase:
         am, an, j = evaluator.reg
         # Warp grids are interned per fragment shape (``self.layouts``), so
         # identity here is shape equality: every fragment of the vector's
-        # family shape shares the one ``_Layout`` object.
-        if (
-            self.vec_layouts[vslot] is self.slot_layouts[frag_slot]
-            and (vec.orient == "rows") == along_rows
-        ):
+        # family shape shares the one ``_Layout`` object.  A fragment of
+        # another shape whose warp grid gives every lane the same rows (a
+        # row vector) or columns (a column vector) holds its elements where
+        # the vector's registers are as well: the softmax row scale of an
+        # ``[M, N]`` score fragment read beside the ``[M, D]`` accumulator,
+        # both split over the warps along ``M`` alone, needs no relayout
+        # (two CTA barriers an iteration).
+        vec_layout = self.vec_layouts[vslot]
+        frag_layout = self.slot_layouts[frag_slot]
+        same_lanes = vec_layout is frag_layout or (
+            vec_layout is not None
+            and (vec_layout.wm, vec_layout.wn) == (frag_layout.wm, frag_layout.wn)
+            and (
+                vec_layout.wtm == frag_layout.wtm
+                if along_rows
+                else vec_layout.wtn == frag_layout.wtn
+            )
+        )
+        if same_lanes and (vec.orient == "rows") == along_rows:
             if along_rows:
                 return self.vreg(vslot, am, j // 2)
             return self.vreg(vslot, an, j & 1)
@@ -2633,7 +2911,8 @@ class MmaDagEmitterBase:
         """Whether a grid loop retains an Int64 tensor endpoint."""
         if loop is None:
             loop = self.program.loops[0]
-        if loop.axes:
+        if loop.axes or loop.step is not None:
+            # (A stepped loop counts its trips from zero in Int32.)
             return False
         for value in (loop.begin, loop.end):
             if isinstance(value, torch.fx.Node):
@@ -2658,6 +2937,8 @@ class MmaDagEmitterBase:
         loop when omitted)."""
         if loop is None:
             loop = self.program.loops[0]
+        if loop.step is not None:
+            return "0", self.trip_var(loop), None
         if not loop.axes:
             return self.bound(loop.begin), self.bound(loop.end), loop.static_trip
         if loop.tile_end is not None:
@@ -2898,9 +3179,22 @@ def _scalar_nodes(
         seen.add(node)
         if node.target is _tracing_ops._get_symnode:
             return
+        if isinstance(node.meta.get("val"), torch.SymInt) and node not in cast(
+            "dict[Node, None]",
+            program.uniform_values,  # pyrefly: ignore[missing-attribute]
+        ):
+            # A size computed from block sizes (``pages * page_size``, the
+            # extent of an ``hl.arange`` or a view): a shape, not a value.
+            return
+        if node in cast("dict[Node, object]", program.repeats):  # pyrefly: ignore[missing-attribute]
+            # (``x.repeat_interleave(G)`` reads ``x``; its views' shapes are
+            # no values.)
+            visit(cast("tuple[Node, int]", program.repeats[node])[0])  # pyrefly: ignore[missing-attribute]
+            return
         if (
             node.target is not memory_ops.load
             and node.target is not torch.ops.aten.full.default
+            and node.target is not torch.ops.prims.iota.default
             and _tile_index_position(node) is None
         ):
             # A ``tile.index`` value and a constant fill are leaves (their
