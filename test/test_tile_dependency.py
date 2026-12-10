@@ -2047,6 +2047,40 @@ class TestTileDependency(TestCase):
         for unknown in (Identity(2), sympy.I):
             self.assertIsNone(_monotonicity(unknown * (5 - x), x))
 
+    def test_only_an_emptying_clip_bounds_the_source_box(self) -> None:
+        """A one-element range clipped empty where its clip wins
+        (``[Max(c, b), b + 1)``, ``[b, Min(c, b + 1))``) keeps the source
+        points where it does not; a Min begin, ``[Min(c, b), b + 1)``, is
+        never empty and keeps every pair, as enumeration finds them."""
+        x = coordinate_axis_symbol(0)
+        source = CoordinateDomain.scalar(8, axis=0, kind="site")
+        target = CoordinateDomain.scalar(16, axis=1, kind="site")
+        for begin, end in (
+            (sympy.Max(3, x), x + 1),
+            (x, sympy.Min(3, x + 1)),
+            (sympy.Min(3, x), x + 1),
+            (sympy.Min(5, 2 * x), 2 * x + 1),
+        ):
+            relation = CoordinateRelation(
+                source,
+                target,
+                (_CoordinateRelationPiece(((0, 0, 8, 1),), ((1, begin, end, 1),)),),
+            )
+            pairs = {
+                (v, t)
+                for piece in relation.pieces
+                for ((_s, low, high, step),) in [piece.source_bounds_items]
+                for ((_t, first, stop, _),) in [piece.target_ranges]
+                for v in range(int(low), int(high), step)
+                for t in range(int(first.xreplace({x: v})), int(stop.xreplace({x: v})))
+            }
+            truth = {
+                (v, t)
+                for v in range(8)
+                for t in range(int(begin.xreplace({x: v})), int(end.xreplace({x: v})))
+            }
+            self.assertEqual(pairs, truth, (begin, end))
+
     def test_interval_hull_needs_provable_overlap(self) -> None:
         n = sympy.Symbol("n", integer=True, positive=True)
         m = sympy.Symbol("m", integer=True, positive=True)
