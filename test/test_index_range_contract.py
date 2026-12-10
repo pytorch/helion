@@ -14,7 +14,11 @@ every loop (``tile_dependency_oracle``), and:
   a loop issued earlier, any values of the loops it varies, two iterations of
   its loop differing on the loop's coordinates while it is still running;
 - every division the sign proofs lower plainly (``_can_simplify_div``) divides
-  nonnegative values by one positive integer, in every lane.
+  nonnegative values by one positive integer, in every lane;
+- every span of a memory op (``memory_op_spans``, the tile-dependency
+  analysis's ``TileAccess.spans``) contains the in-bounds indices each task
+  takes along its dimension and, for an access without an explicit mask, is
+  exactly them.
 """
 
 from __future__ import annotations
@@ -287,6 +291,64 @@ class _Contract:
                     return
         self.checked["apart"] += 1
 
+    def spans(self, node: torch.fx.Node, spans: tuple, graphs: list) -> None:
+        from helion.language import memory_ops
+
+        self.setup(graphs)
+        values = self.values(node)
+        index = (
+            node.args[1] if isinstance(node.args[1], (list, tuple)) else [node.args[1]]
+        )
+        index = [entry for entry in index if entry is not None]
+        fake = node.args[0].meta["val"]
+        exact = (
+            node.target in (memory_ops.load, memory_ops.store)
+            and oracle._explicit_mask(node) is None
+        )
+        count = self.points.count
+        for dim, span in enumerate(spans):
+            if span is None:
+                continue
+            entry = index[dim] if dim < len(index) else slice(None)
+            size = oracle.integer(fake.size(dim), self.hints)
+            found = oracle._entry_values(values, entry, size)
+            if found is None:
+                self.fail(f"{node.name} dim {dim}: {span} of a data index")
+                continue
+            actual, lanes = oracle._full(found)
+            lanes = (lanes & (actual >= 0) & (actual < size)).reshape(count, -1)
+            actual = actual.reshape(count, -1)
+
+            def per_task(expression: object) -> np.ndarray:
+                found = self.concrete(sympy.sympify(expression), values)
+                return np.broadcast_to(found, (count,)).astype(np.int64)
+
+            lo = per_task(span.offset)
+            if span.axis is not None:
+                if span.axis not in self.counts:
+                    self.fail(f"{node.name} dim {dim}: {span} moves with no loop")
+                    continue
+                lo = lo + self.points.coordinates[span.axis] * per_task(span.size)
+            hi = lo + per_task(span.size)
+            if span.end is not None:
+                hi = np.minimum(hi, per_task(span.end))
+            for task in range(count):
+                seen = np.unique(actual[task][lanes[task]])
+                if seen.size and (seen[0] < lo[task] or seen[-1] >= hi[task]):
+                    self.fail(
+                        f"{node.name} dim {dim}: {span} at {task} is [{lo[task]}, "
+                        f"{hi[task]}) but takes {seen[:4]}..{seen[-1]}"
+                    )
+                    break
+                want = np.arange(max(lo[task], 0), min(hi[task], size))
+                if exact and not np.isin(want, seen).all():
+                    self.fail(
+                        f"{node.name} dim {dim}: {span} at {task} is [{lo[task]}, "
+                        f"{hi[task]}) but misses {want[~np.isin(want, seen)][:4]}"
+                    )
+                    break
+            self.checked["spans"] += 1
+
     def division(self, node: torch.fx.Node) -> None:
         self.setup(DeviceFunction.current().codegen.codegen_graphs)
         values = self.values(node)
@@ -362,7 +424,18 @@ def _contract(kernel, args, config=None, megakernel=False) -> _Checked:
     """Lower ``kernel`` for ``args`` (block sizes 16 unless ``config``; 1 for
     "rows") and check every claim at each call ``_calls`` gives the binding
     serves; ``megakernel``: roots a cross-loop schedule orders."""
-    with cuda_metadata_trace() if megakernel else cpu_render_target():
+    spans: dict[torch.fx.Node, tuple] = {}
+    memory_op_spans = td.memory_op_spans
+
+    def spans_hook(evaluator, node, shape):
+        found = memory_op_spans(evaluator, node, shape)
+        spans[node] = found[0]
+        return found
+
+    with (
+        cuda_metadata_trace() if megakernel else cpu_render_target(),
+        mock.patch.object(td, "memory_op_spans", spans_hook),
+    ):
         bound = cpu_bind(kernel, args)
         default = bound.config_spec.default_config().config
         block = 1 if config == "rows" else 16
@@ -422,6 +495,11 @@ def _contract(kernel, args, config=None, megakernel=False) -> _Checked:
             ),
         ):
             bound.to_code(merged)
+        with bound.env, bound.host_function:
+            graphs = bound.host_function.device_ir.graphs
+            for node, found in spans.items():
+                if any(info.graph is node.graph for info in graphs):
+                    checked("spans", lambda c, n=node, f=found: c.spans(n, f, graphs))
         return _Checked(
             {
                 label: contract
@@ -520,6 +598,32 @@ def _divides_a_grid_from_the_minimum(out: torch.Tensor) -> None:
         for i in hl.grid(-(2**31) + 16, 2**31 - 2**28, 2**28):
             # i + 2**31 - 16 wraps from iteration 8 on.
             out[g, lanes] = (lanes * 0 + i + 2**31 - 16) // 3
+
+
+def _span_forms(out: torch.Tensor, flat: torch.Tensor) -> None:
+    # Spans of every form: a new axis and a trailing dim, a dense run of two
+    # tiles, halves, a tile id, a tile from 7, a tile clipped at 100 in 128.
+    for t in hl.tile(100, block_size=16):
+        out[None, 0, t] = hl.zeros([t, 4], dtype=torch.int32)[None, :, :] + 1
+        flat[0, t.begin * 2 + hl.arange(32)] = t.id
+        flat[1, t.index // 2] = t.id
+        flat[2, (t.index + 1) // 2] = t.id
+        flat[3, t.id] = t.id
+    hl.barrier()
+    for t in hl.tile(7, 100, block_size=16):
+        out[1, t, :] = (t.index * 0)[:, None]
+    hl.barrier()
+    for g in hl.grid(8):
+        out[2, g + 3, 1] = g
+
+
+def _one_tile_rows(out: torch.Tensor) -> None:
+    # One tile of 8 rows of 16: its loop keeps its coordinate.
+    for t in hl.tile(8, block_size=8):
+        out[t, :] = t.index[:, None]
+    hl.barrier()
+    for t in hl.tile(16, block_size=16):
+        out[t, 0] = t.index
 
 
 def _ints(*shape: int) -> torch.Tensor:
@@ -656,6 +760,12 @@ _ADVERSARIAL = {
         (torch.randn(64),),
         None,
     ),
+    "span_forms": (
+        _static(_span_forms),
+        (_ints(3, 128, 4), _ints(4, 256)),
+        None,
+    ),
+    "one_tile_rows": (_static(_one_tile_rows), (_ints(16, 4),), None),
     **_hazard_cases(),
     **_sign_cases(),
 }
