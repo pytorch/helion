@@ -1188,6 +1188,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                     self.device_function.set_pid(
                         ForEachProgramID(
                             self.device_function.new_var("pid_shared", dce=False),
+                            pre_wait=CompileEnvironment.current().pdl_pre_wait_roots,
                         )
                     )
                     self.device_function.body.extend(

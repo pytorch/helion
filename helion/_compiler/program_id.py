@@ -776,13 +776,10 @@ class ForEachProgramID(ProgramIDs):
     barrier_after_root: set[int] = dataclasses.field(default_factory=set)
     # A non-persistent launch's shared pid initialization.
     pid_init: ast.stmt | None = None
-
-    @property
-    def pre_wait(self) -> int:
-        """The first cases are pre-wait loops (``pdl_pre_wait_roots``): they run
-        at entry, before the grid wait (``codegen_pre_wait``), and the launch's
-        program ids start past theirs."""
-        return CompileEnvironment.current().pdl_pre_wait_roots
+    # The first cases are pre-wait loops (the kernel's ``pdl_pre_wait_roots``):
+    # they run at entry, before the grid wait (``codegen_pre_wait``), and the
+    # launch's program ids start past theirs.
+    pre_wait: int = 0
 
     def past_pre_wait(self, pid: str) -> str:
         """The shared pid of the launch's ``pid``-th program id."""
