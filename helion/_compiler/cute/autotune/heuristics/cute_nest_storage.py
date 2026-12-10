@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from .....language import _tracing_ops
+from .....language.atomic_ops import atomic_add as language_atomic_add
 from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
 from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
@@ -79,23 +80,30 @@ class HostTensorAccesses:
         return [name for graph, name, _node in self.stores if graph == graph_id]
 
 
-def host_tensor_accesses(device_ir: DeviceIR) -> HostTensorAccesses | None:
+def host_tensor_accesses(
+    device_ir: DeviceIR, *, include_atomic_add: bool = False
+) -> HostTensorAccesses | None:
     """The loads and stores of ``device_ir``'s graphs by host tensor;
     ``None`` when a store writes anything else, or an access names no
     traced tensor.  A load of a value (a tile's index vector) reads no
     memory."""
+    write_targets: tuple[object, ...] = (
+        (language_store, language_atomic_add)
+        if include_atomic_add
+        else (language_store,)
+    )
     tensors: dict[str, torch.Tensor] = {}
     loaded: set[str] = set()
     stores: list[tuple[int, str, torch.fx.Node]] = []
     for info in device_ir.graphs:
         for node in info.graph.nodes:
-            if node.target not in (language_load, language_store):
+            if node.target is not language_load and node.target not in write_targets:
                 continue
             tensor = node.args[0]
             if not isinstance(tensor, torch.fx.Node):
                 return None
             if tensor.target is not _tracing_ops._host_tensor:
-                if node.target is language_store:
+                if node.target in write_targets:
                     return None
                 continue
             name, fake = tensor.args[0], tensor.meta.get("val")

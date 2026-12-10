@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import BlockSizeTileStrategy
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopOrGridState
+    from ..tile_strategy import DeviceLoopState
     from ..tile_strategy import LoopDimInfo
     from ..tile_strategy import PerThreadFlattenedTileStrategy
     from ..tile_strategy import PerThreadNDTileStrategy
@@ -9086,6 +9087,96 @@ def _cute_value_reaches_beyond_matmul_epilogue(
     return False
 
 
+def _cute_raw_barrier_hoist_loop(
+    state: CodegenState,
+    flushed: tuple[torch.Tensor | None, ...],
+) -> DeviceLoopState | None:
+    """When a read-after-write CTA barrier sits directly inside a non-reduction
+    device loop (``ForLoopGraphInfo``, excluding ``ReductionLoopGraphInfo``)
+    that writes nothing aliasing ``flushed``, return that loop so the barrier
+    can be hoisted into ``outer_prefix`` (once before the loop) instead of
+    running inside the loop's lane body on every iteration.
+
+    Rolled reduction sweeps (``ReductionLoopGraphInfo``) are excluded: their
+    workspace reloads pair with ``fuse_two_pass_loads`` /
+    ``cute_scratch_forwarding``, which forwards a first sweep's packet store
+    into a later sweep's per-lane scalar loads before ``drop_scratch_stores``
+    removes the workspace.  Hoisting the barrier out of the rolled sweep turns
+    the workspace reload into a packet load and bypasses scratch forwarding.
+    """
+    from ..device_function import tensor_pairs_with_proven_disjoint_storage
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import ReductionLoopGraphInfo
+    from ..loop_dependency_checker import _THROUGH_POINTERS
+    from ..loop_dependency_checker import graph_accesses
+    from ..tile_strategy import DeviceLoopState
+
+    if state.fx_node is None or not flushed:
+        return None
+    graphs = state.codegen.codegen_graphs
+    loop_info = next(
+        (
+            info
+            for info in graphs
+            if isinstance(info, ForLoopGraphInfo)
+            and not isinstance(info, ReductionLoopGraphInfo)
+            and info.graph is state.fx_node.graph
+        ),
+        None,
+    )
+    if loop_info is None or not loop_info.block_ids:
+        return None
+    active = state.codegen.active_device_loops.get(loop_info.block_ids[0])
+    if not active:
+        return None
+    device_loop = active[-1]
+    if not isinstance(device_loop, DeviceLoopState) or list(
+        device_loop.block_ids
+    ) != list(loop_info.block_ids):
+        return None
+    writes_tensors: dict[int, torch.Tensor] = {}
+    writes = graph_accesses(
+        graphs, loop_info.graph_id, atomics=True, tensors=writes_tensors
+    ).writes()
+    written_tensors: list[torch.Tensor] = []
+    for storage_id in writes.storages():
+        if storage_id == _THROUGH_POINTERS or storage_id not in writes_tensors:
+            return None
+        written_tensors.append(writes_tensors[storage_id])
+    loaded = state.proxy_arg(0)
+    flushed_tensors = [tensor for tensor in flushed if isinstance(tensor, torch.Tensor)]
+    if isinstance(loaded, torch.Tensor) and all(
+        loaded is not t for t in flushed_tensors
+    ):
+        flushed_tensors.append(loaded)
+    if not flushed_tensors:
+        return None
+    if written_tensors:
+        # Written tensors in the loop may not have been visited by codegen yet,
+        # so calling ``tensor_arg(t)`` here would register them out of order;
+        # synthetic keys check the bound runtime disjointness facts without
+        # mutating ``device_function.arguments``.
+        tensors_by_name: dict[str, torch.Tensor] = {}
+        fnames: list[str] = []
+        for idx, t in enumerate(flushed_tensors):
+            k = f"_f{idx}"
+            tensors_by_name[k] = t
+            fnames.append(k)
+        wnames: list[str] = []
+        for idx, t in enumerate(written_tensors):
+            k = f"_w{idx}"
+            tensors_by_name[k] = t
+            wnames.append(k)
+        disjoint = tensor_pairs_with_proven_disjoint_storage(
+            CompileEnvironment.current(), tensors_by_name
+        )
+        for wn in wnames:
+            for fn in fnames:
+                if frozenset((wn, fn)) not in disjoint:
+                    return None
+    return device_loop
+
+
 @_decorators.codegen(load, "cute")
 def _(state: CodegenState) -> object:
     # A store that may reach this load, earlier in the same loop body or in an
@@ -9104,18 +9195,47 @@ def _(state: CodegenState) -> object:
         barrier = statement_from_string("cute.arch.sync_threads()")
         loaded = state.proxy_arg(0)
         flushed = state.fx_node.meta[INTRA_LOOP_RAW_BARRIER_FLUSHES_META]
+        flushed_names: frozenset[str] | None = None
         if isinstance(loaded, torch.Tensor) and not any(
             tensor is None for tensor in flushed
         ):
             # The tensor whose stores it orders
             # (``HELION_RAW_BARRIER_TENSORS_ATTR``); one that flushes a store
             # through device pointers orders stores no tensor names.
+            flushed_names = frozenset({state.device_function.tensor_arg(loaded).name})
             setattr(
                 barrier,
                 HELION_RAW_BARRIER_TENSORS_ATTR,
-                frozenset({state.device_function.tensor_arg(loaded).name}),
+                flushed_names,
             )
-        state.add_statement(barrier)
+        hoist_target = (
+            _cute_raw_barrier_hoist_loop(state, flushed)
+            if flushed_names is not None
+            else None
+        )
+        if hoist_target is not None:
+            assert flushed_names is not None
+            existing_barrier = next(
+                (
+                    stmt
+                    for stmt in hoist_target.outer_prefix
+                    if getattr(stmt, HELION_RAW_BARRIER_TENSORS_ATTR, None) is not None
+                ),
+                None,
+            )
+            if existing_barrier is not None:
+                prior_flushed = getattr(
+                    existing_barrier, HELION_RAW_BARRIER_TENSORS_ATTR
+                )
+                setattr(
+                    existing_barrier,
+                    HELION_RAW_BARRIER_TENSORS_ATTR,
+                    prior_flushed | flushed_names,
+                )
+            else:
+                hoist_target.outer_prefix.insert(0, barrier)
+        else:
+            state.add_statement(barrier)
 
     # Every load without an explicit eviction policy owns a
     # load_eviction_policies slot (``_load_needs_eviction_tunable``), whichever

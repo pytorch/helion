@@ -620,11 +620,19 @@ def _finalize_shared_reduce_groups(s: _DeviceBodyState) -> None:
 def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
     from ..early_sweep_loads import copy_early_sweep_loads
     from ..early_sweep_loads import drop_unused_early_loads
+    from ..fuse_rolled_sweeps import fuse_independent_rolled_sweeps
     from ..fuse_two_pass_loads import fuse_two_pass_loads
 
     ctx = s.ctx
     exact_thread_block_dims = ctx.exact_thread_block_dims
     assert exact_thread_block_dims is not None
+    # Skip fusion when ``cute_independent_reduction`` is enabled:
+    # ``split_rolled_vector_sums`` splits a single-accumulator sweep whose
+    # zero initializer sits immediately before the loop.
+    if not _independent_reduction(s):
+        s.kernel_body = fuse_independent_rolled_sweeps(
+            s.kernel_body, rename_groups=ctx.rename_groups
+        )
     # A later sweep's load of an operand no reduction reads goes in the first
     # sweep too, where the fuser below caches it; a copy it does not cache is
     # removed again after it.
