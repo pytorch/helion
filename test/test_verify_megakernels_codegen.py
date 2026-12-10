@@ -45,6 +45,10 @@ if _get_backend() != "triton":
 
 pytestmark = [
     pytest.mark.cpu_only,
+    pytest.mark.skipif(
+        torch.version.cuda is None,
+        reason="the verify megakernels require CUDA-built PyTorch",
+    ),
     skipIfRefEagerMark("inspects generated code, which ref mode does not build"),
 ]
 
