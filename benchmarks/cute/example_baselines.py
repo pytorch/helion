@@ -150,12 +150,16 @@ def live_example_kernels() -> dict[str, Any]:
     import gc
 
     import helion
+    from helion._testing import EXAMPLES_PACKAGE
 
+    # ``import_example`` names the modules ``helion._testing.examples.<name>``;
+    # the kernels keep the ``examples.<name>.<function>`` keys of the records.
+    prefix = f"{EXAMPLES_PACKAGE}."
     # Some examples build their kernels in zero-argument cached factories
     # (``@functools.cache def _foo_kernel() -> helion.Kernel``); construct
     # those first so they can be pinned before the first call.
     for name, module in list(sys.modules.items()):
-        if not name.startswith("examples.") or module is None:
+        if not name.startswith(prefix) or module is None:
             continue
         for obj in list(vars(module).values()):
             wrapped = getattr(obj, "__wrapped__", None)
@@ -176,8 +180,9 @@ def live_example_kernels() -> dict[str, Any]:
         # dereferences it for the __class__ lookup and raises ReferenceError.
         if isinstance(obj, weakref.ProxyTypes):
             continue
-        if isinstance(obj, helion.Kernel) and obj.fn.__module__.startswith("examples."):
-            base = f"{obj.fn.__module__}.{obj.fn.__name__}"
+        if isinstance(obj, helion.Kernel) and obj.fn.__module__.startswith(prefix):
+            module_name = obj.fn.__module__[len(prefix) :]
+            base = f"examples.{module_name}.{obj.fn.__name__}"
             key = base
             index = 1
             while key in found and found[key] is not obj:
