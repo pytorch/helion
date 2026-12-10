@@ -1552,6 +1552,7 @@ class TestTaggedShares(CommonTestCase):
 
 @onlyBackends(["triton"])
 @skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("bounded waits are generated code, which ref mode does not run")
 class TestBoundedWait(TestCase, MultiProcessTestCase):
     """``wait_deadline_s``: an armed wait that outlives its deadline writes the
     device's record and traps; a late peer within it, or any delay while
@@ -1619,12 +1620,19 @@ class TestBoundedWait(TestCase, MultiProcessTestCase):
             store.wait(["recorded"], timedelta(seconds=60))
             os._exit(0)
         start = time.monotonic()
-        with self.assertRaises(RuntimeError):
-            launch()
-            torch.cuda.synchronize()
-        self.assertLess(time.monotonic() - start, self.DEADLINE + 3)
-        record = helion.runtime.read_wait_record(self.device)
-        store.set("recorded", "1")
+        try:
+            with self.assertRaises(RuntimeError):
+                launch()
+                torch.cuda.synchronize()
+            elapsed = time.monotonic() - start
+            record = helion.runtime.read_wait_record(self.device)
+        finally:
+            # Rank 1 waits for this, whatever rank 0 found.
+            store.set("recorded", "1")
+        # A trap, not a hang: on a loaded machine the error reaches the host
+        # seconds past the deadline (5.6 s in a full suite run). The record's
+        # elapsed_ms below checks the deadline itself.
+        self.assertLess(elapsed, self.DEADLINE + 30)
         assert record is not None
         self.assertEqual(record["kind"], 5)
         self.assertRegex(str(record["where"]), r"^distributed_kernels\.py:\d+$")

@@ -386,7 +386,7 @@ class TestPdl(RefEagerTestBase, TestCase):
         self.assertEqual(statements[-1], "tl.extra.cuda.gdc_launch_dependents()")
         self.assertEqual(code.count("gdc_launch_dependents()"), 1)
 
-    @onlyOn(["cuda", "xpu"])
+    @skipIfNotCUDA()
     @skipIfRefEager("PDL codegen is unavailable in ref mode")
     @skipIfCudaCapabilityLessThan((9, 0), reason="PDL needs sm90")
     @skipIfTileIR("checks PTX that TileIR does not emit")
@@ -418,7 +418,7 @@ class TestPdl(RefEagerTestBase, TestCase):
                 self.assertEqual(code.count("for pre_wait_pid in"), 1)
                 self.assertNotIn("tile_dependency_root_0", code)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("PDL codegen is unavailable in ref mode")
     def test_ops_do_nothing_before_sm90(self) -> None:
         @helion.kernel(static_shapes=True, autotune_effort="none")
