@@ -65,7 +65,7 @@ from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.device_ir import _root_loop_begin_and_step
 from .._compiler.device_ir import _root_phases
 from .._compiler.device_ir import control_flow_parent_ids
-from .._compiler.device_ir_analysis import tile_access_tensor
+from .._compiler.device_ir_analysis import tile_access_effect
 from .._compiler.host_function import HostFunction
 from .._compiler.loop_dependency_checker import memory_effects
 from .._compiler.loop_dependency_checker import target_tensor
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     import helion
+    from helion._compiler.loop_dependency_checker import MemoryEffect
     from helion.runtime.kernel import BoundKernel
 
 _MAX_TASKS = 1 << 16
@@ -633,6 +634,7 @@ class _Evaluator:
         return _Value((value.values - info.min) % span + info.min, value.mask)
 
     def _node(self, node: torch.fx.Node) -> _Value:
+        from ..language import _tracing_ops
         from ..language import memory_ops
         from ..language import tile_ops
 
@@ -653,7 +655,8 @@ class _Evaluator:
         if target is memory_ops.load and not _reads_memory(node.args[0]):
             # A device value's subscript (``tile.index[:, None]``) is a view.
             return self._subscript(node.args[0], node.args[1])
-        if target is memory_ops.load or base_name in _DATA:
+        if target in (memory_ops.load, _tracing_ops._host_tensor) or base_name in _DATA:
+            # A host tensor as a value is a coordinate its op loads.
             raise _DataDependent(node.name)
         if name == "_get_symnode":
             return self.scalar(val)
@@ -839,16 +842,18 @@ def _access_node(access: td.TileAccess) -> torch.fx.Node:
     return list(graph.nodes)[access.graph_node_index]
 
 
-def _access_tensor(access: td.TileAccess) -> torch.Tensor | None:
-    """The tensor the access names (an SSA copy's source), None if unknown: an
-    opaque op's input by the access's id."""
+def _access_effect(access: td.TileAccess) -> MemoryEffect:
+    """The memory effect of its op the access is (by its id, of several)."""
     node = _access_node(access)
-    effect = memory_effects(node)[0]
-    fake = (
-        tile_access_tensor(node, access.access_id)
-        if effect.opaque
-        else target_tensor(effect.target)
+    effects = memory_effects(node)
+    return (
+        effects[0] if len(effects) == 1 else tile_access_effect(node, access.access_id)
     )
+
+
+def _access_tensor(access: td.TileAccess) -> torch.Tensor | None:
+    """The tensor the access names (an SSA copy's source), None if unknown."""
+    fake = target_tensor(_access_effect(access).target)
     return (
         None if fake is None else HostFunction.current().compiler_state.ssa_source(fake)
     )
@@ -985,9 +990,14 @@ def task_bytes(
     node = _access_node(access)
     if (group := _flat_group_bytes().get(node.target)) is not None:
         return _flat_bytes(node, points, layout, evaluator, group)
-    if memory_effects(node)[0].opaque:
+    reach = _access_effect(access).reach
+    if reach == "opaque":
         # Through the pointer it is given, any byte of the allocation.
         return [np.arange(layout.storage_bytes, dtype=np.int64)] * points.count, False
+    if reach == "coordinate":
+        # The one element of the rank-zero tensor the subscript loads.
+        element = layout.offset * layout.itemsize + np.arange(layout.itemsize)
+        return [element.astype(np.int64)] * points.count, True
     index = node.args[1]
     if not isinstance(index, (list, tuple)):
         index = [index]

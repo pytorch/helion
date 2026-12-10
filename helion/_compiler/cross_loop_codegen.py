@@ -721,15 +721,17 @@ def _allocation(tensor: torch.Tensor) -> int:
 
 def _access_allocations() -> dict[int, int]:
     """The allocation (``_allocation``) of each tile access of the device IR
-    that names a tensor (``tile_access_tensor``)."""
-    from .device_ir_analysis import tile_access_tensor
+    that names a tensor (``tile_access_effect``)."""
+    from .device_ir_analysis import tile_access_effect
+    from .loop_dependency_checker import target_tensor
 
     return {
         access_id: _allocation(tensor)
         for info in HostFunction.current().device_ir.graphs
         for node in info.graph.nodes
         for access_id in node.meta.get(TILE_ACCESS_META, ())
-        if (tensor := tile_access_tensor(node, access_id)) is not None
+        if (tensor := target_tensor(tile_access_effect(node, access_id).target))
+        is not None
     }
 
 

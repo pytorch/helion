@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from .device_ir import GraphInfo
     from .host_function import CompilerState
     from .host_function import HostFunction
+    from .loop_dependency_checker import MemoryEffect
     from .tile_dependency import TileAccess
 
 
@@ -290,7 +291,7 @@ def check_pre_wait_loops(
             if node.op != "call_function" or node.target is memory_ops.prefetch:
                 continue
             effects = memory_effects(node)
-            if effects and not effects[0].opaque:
+            if effects and effects[0].reach != "opaque":
                 read = effects[0].kind == "read"
                 what = "it loads a tensor" if read else "it writes a tensor"
             elif is_effectful_void_op(node) or _may_access_memory_unseen(
@@ -312,15 +313,13 @@ def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
     return None
 
 
-def tile_access_tensor(node: torch.fx.Node, access_id: int) -> torch.Tensor | None:
-    """The tensor of ``node``'s tile access ``access_id``: ``TILE_ACCESS_META``
-    lists one per owner root of each of its ``memory_effects`` in turn (None:
-    device pointers)."""
+def tile_access_effect(node: torch.fx.Node, access_id: int) -> MemoryEffect:
+    """The one of ``node``'s ``memory_effects`` its tile access ``access_id``
+    is: ``TILE_ACCESS_META`` lists one per owner root of each in turn."""
     from .loop_dependency_checker import memory_effects
-    from .loop_dependency_checker import target_tensor
 
     ids, effects = node.meta[TILE_ACCESS_META], memory_effects(node)
-    return target_tensor(effects[ids.index(access_id) * len(effects) // len(ids)][0])
+    return effects[ids.index(access_id) * len(effects) // len(ids)]
 
 
 _CONJUNCTIONS = (
@@ -1919,7 +1918,13 @@ class DeviceIRAnalysis:
                         continue
                     reads = node.all_input_nodes
                     effects = memory_effects(node)
-                    if effects and effects[0].kind == "read" and not effects[0].opaque:
+                    if any(e.reach == "coordinate" for e in effects):
+                        return False  # a loaded coordinate steers its op
+                    if (
+                        effects
+                        and effects[0].kind == "read"
+                        and effects[0].reach != "opaque"
+                    ):
                         if graph_id != top or not loaded.isdisjoint(reads):
                             return False
                         loaded.add(node)
@@ -2000,7 +2005,7 @@ class DeviceIRAnalysis:
                 is_flat_load = node.target in flat_loads
                 effects = memory_effects(node)
                 if (
-                    (not effects or effects[0].opaque or is_flat_load)
+                    (not effects or effects[0].reach == "opaque" or is_flat_load)
                     and env.process_group_name is not None
                     and _may_access_memory_unseen(node, host.compiler_state)
                 ):
@@ -2011,10 +2016,12 @@ class DeviceIRAnalysis:
                     )
                 owner_roots = owners_of(graph_analysis.graph_id)
                 first_access = len(accesses)
-                for target, kind, opaque in effects:
+                for target, kind, reach in effects:
                     is_load, is_atomic = kind == "read", kind == "atomic"
-                    # An opaque op may reach anywhere in an allocation it is
-                    # given, through its pointer: its accesses have no place.
+                    # Only the op's own subscript places an access: an opaque
+                    # op may reach anywhere in an allocation it is given,
+                    # through its pointer, and a coordinate is read whole.
+                    indexed = reach == "indexed"
                     fake = target_tensor(target)
                     if fake is not None:
                         # An SSA copy stands for its source; an ambiguous join is unknown.
@@ -2070,7 +2077,7 @@ class DeviceIRAnalysis:
                             symbolic_layout_value(value) for value in raw_layout
                         )
                         layout_is_symbolically_exact = (
-                            not opaque
+                            indexed
                             and placed
                             and not any(map(_has_unbacked, symbolic_layout))
                         )
@@ -2091,11 +2098,12 @@ class DeviceIRAnalysis:
                             storage_offset = env.shape_env.simplify(
                                 storage_offset - sympy.sympify(base)
                             )
-                        with host.lent_device_ir(device_ir):
-                            spans, data_dims = memory_op_spans(
-                                evaluator, node, [*map(_to_sympy, fake.size())]
-                            )
-                        lane_axes, point_dims = memory_op_lanes(node, fake.ndim)
+                        if reach != "coordinate":
+                            with host.lent_device_ir(device_ir):
+                                spans, data_dims = memory_op_spans(
+                                    evaluator, node, [*map(_to_sympy, fake.size())]
+                                )
+                            lane_axes, point_dims = memory_op_lanes(node, fake.ndim)
 
                     if allocation_id < 0 and env.process_group_name is not None:
                         # A barrier cannot order an unknown access against other ranks.
@@ -2104,7 +2112,8 @@ class DeviceIRAnalysis:
                             "unavailable"
                         )
                     has_explicit_mask = (
-                        not (opaque or is_atomic)
+                        indexed
+                        and not is_atomic
                         and len(node.args) > (2 if is_load else 3)
                         and node.args[2 if is_load else 3] is not None
                     )
@@ -2118,7 +2127,7 @@ class DeviceIRAnalysis:
                         accesses.append(
                             TileAccess(
                                 access_id=len(accesses),
-                                memory_op_index=slots.get(node, -1),
+                                memory_op_index=slots.get(node, -1) if indexed else -1,
                                 program_index=positions.get(node, -1),
                                 graph_id=graph_analysis.graph_id,
                                 root=owner_root,

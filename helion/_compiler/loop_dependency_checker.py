@@ -24,7 +24,6 @@ from .tile_dependency import kernel_evaluator
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from torch.fx.node import Argument
@@ -32,7 +31,6 @@ if TYPE_CHECKING:
     from .backend import Backend
     from .device_ir import DeviceIR
     from .device_ir import GraphInfo
-    from .host_function import HostFunction
     from .inductor_lowering import CodegenState
     from .tile_dependency import CoordinateDomain
     from .tile_dependency import Range
@@ -376,33 +374,54 @@ class MemoryEffect(NamedTuple):
     through (``target``: a tensor's node, else device pointers, which may name
     any storage: a stack tensor's ``(tensor_like, dev_ptrs)`` or an opaque op's
     input of no tensor, ``target_tensor`` None); whether it reads, writes, or
-    is an atomic, which reads and then writes; and whether an opaque op makes
-    it, which may touch any element of what it reaches, not an indexed one."""
+    is an atomic, which reads and then writes; and how it reaches its elements
+    (``reach``): those the op's own subscript indexes (``"indexed"``; a packed
+    load's flat offsets), the one element of a rank-zero tensor the subscript
+    loads as a coordinate (``"coordinate"``), or any, through the pointer an
+    opaque op is given (``"opaque"``)."""
 
     target: Argument
     kind: Literal["read", "write", "atomic"]
-    opaque: bool = False
+    reach: Literal["indexed", "coordinate", "opaque"] = "indexed"
 
 
 def memory_effects(node: Node) -> list[MemoryEffect]:
     """What ``node`` does to memory, the one classification every analysis of
     the device IR takes its accesses from: a load or packed load
     (``flat_offset_loads``) reads its tensor, a store writes it, an atomic
-    updates it, and an opaque op (``opaque_access_target``) reads, then writes,
-    every input it is given; nothing for any other node."""
+    updates it, each first, then reads every rank-zero host tensor its
+    subscript takes as a coordinate (which the generated code loads); an
+    opaque op (``opaque_access_target``) reads, then writes, every input it is
+    given; nothing for any other node."""
     from ..language import memory_ops
+    from .host_function import HostFunction
 
     if node.op != "call_function":
         return []
-    if node.target is memory_ops.load or node.target in flat_offset_loads():
+    if node.target in flat_offset_loads():
         return [MemoryEffect(node.args[0], "read")]
-    if (target := memory_write_target(node)) is not None:
+    if node.target is memory_ops.load:
+        effects = [MemoryEffect(node.args[0], "read")]
+    elif (target := memory_write_target(node)) is not None:
         kind = "write" if node.target is memory_ops.store else "atomic"
-        return [MemoryEffect(target, kind)]
-    inputs = opaque_access_target(node) or []
-    return [
-        MemoryEffect(arg, kind, True) for kind in ("read", "write") for arg in inputs
-    ]
+        effects = [MemoryEffect(target, kind)]
+    else:
+        inputs = opaque_access_target(node) or []
+        return [
+            MemoryEffect(arg, kind, "opaque")
+            for kind in ("read", "write")
+            for arg in inputs
+        ]
+    index, host = node.args[1], HostFunction.current()
+    for entry in index if isinstance(index, (list, tuple)) else ():
+        value = entry.meta.get("val") if isinstance(entry, Node) else None
+        if (
+            isinstance(value, torch.Tensor)
+            and value.ndim == 0
+            and value in host.tensor_to_origin
+        ):
+            effects.append(MemoryEffect(entry, "read", "coordinate"))
+    return effects
 
 
 def target_tensor(target: object) -> torch.Tensor | None:
@@ -421,22 +440,6 @@ def graph_memory_access_storage_ids(
     reads = {a.storage for a in accesses if a.kind != "write"}
     writes = {a.storage for a in accesses if a.kind != "read"}
     return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
-
-
-def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
-    """Rank-zero host tensors an indexed memory operation loads as coordinates."""
-    from ..language import _MEMORY_OPS
-
-    if node.target in _MEMORY_OPS:
-        indices = node.args[1]
-        for index in indices if isinstance(indices, (tuple, list)) else ():
-            value = index.meta.get("val") if isinstance(index, Node) else None
-            if (
-                isinstance(value, torch.Tensor)
-                and value.ndim == 0
-                and value in host.tensor_to_origin
-            ):
-                yield value
 
 
 def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
@@ -484,8 +487,6 @@ def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
                 reads.update(ids)
             if access.kind != "read":
                 writes.update(ids)
-            for value in implicit_index_reads(access.node, host):
-                reads.update(input_roots(value))
         # Distinct storage wrappers can overlap external bytes without
         # participating in the eager specialization's storage partition.
         # Apply that conservative pin only to a loop containing a rewritten
@@ -748,6 +749,9 @@ class _Access(NamedTuple):
     loop: tuple[int, ...] = ()
     stale: bool = False
     finished: bool = False
+    # How it reaches its elements (``MemoryEffect.reach``): only the op's own
+    # subscript (``"indexed"``) places them for ``_apart``.
+    reach: str = "indexed"
 
 
 class _Pending:
@@ -771,9 +775,13 @@ class _Pending:
     def clear(self) -> None:
         self.accesses.clear()
 
-    def add(self, node: Node, kind: str, storages: Iterable[int]) -> None:
+    def add(
+        self, node: Node, kind: str, storages: Iterable[int], reach: str = "indexed"
+    ) -> None:
         self.accesses.update(
-            dict.fromkeys(_Access(node, kind, storage) for storage in storages)
+            dict.fromkeys(
+                _Access(node, kind, storage, reach=reach) for storage in storages
+            )
         )
 
     def without(self, other: _Pending) -> _Pending:
@@ -888,8 +896,11 @@ def _meets(earlier: _Access, later: _Access, *, reads: bool, proofs: _Proofs) ->
         return False
     if later.kind == "write" and not reads:
         return False
-    if earlier.node is later.node and _keeps_threads(
-        later.node, proofs.moving, proofs.varying(earlier.loop)
+    indexed = earlier.reach == later.reach == "indexed"
+    if (
+        indexed
+        and earlier.node is later.node
+        and _keeps_threads(later.node, proofs.moving, proofs.varying(earlier.loop))
     ):
         # The same store in an earlier iteration: each element from the same
         # thread, after its earlier copy (``RESTORES_ITSELF_META``).
@@ -905,7 +916,8 @@ def _meets(earlier: _Access, later: _Access, *, reads: bool, proofs: _Proofs) ->
     ):
         return False
     if (
-        earlier.kind == "read"
+        indexed
+        and earlier.kind == "read"
         and not earlier.stale
         and later.kind == "write"
         and _writes_back(earlier.node, later.node)
@@ -1087,6 +1099,8 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
     first, second = earlier.node, later.node
     varying = proofs.varying(earlier.loop)
     target = first.args[0]
+    if earlier.reach != "indexed" or later.reach != "indexed":
+        return False  # only the op's own subscript places its elements
     if not isinstance(target, Node) or not isinstance(second.args[0], Node):
         return False
     group = first.meta.get("epilogue_subtile_group_id")
@@ -1232,15 +1246,15 @@ def _op_accesses(
     atomics: bool,
     tensors: dict[int, torch.Tensor],
 ) -> tuple[_Pending, bool] | None:
-    """The accesses of an op (``memory_effects``; None for one that accesses no
-    memory, or an atomic without ``atomics``), and whether it is an opaque op:
-    each reaches the storages its target names (a stack tensor its tensors'),
-    and through device pointers any (``_THROUGH_POINTERS``)."""
-    effects = memory_effects(node)
-    if not effects or (effects[0].kind == "atomic" and not atomics):
+    """The accesses of an op (``memory_effects``, but an atomic update without
+    ``atomics``; None for none), and whether it is an opaque op: each reaches
+    the storages its target names (a stack tensor its tensors'), and through
+    device pointers any (``_THROUGH_POINTERS``)."""
+    effects = [e for e in memory_effects(node) if atomics or e.kind != "atomic"]
+    if not effects:
         return None
     accesses = _Pending()
-    for target, kind, _opaque in effects:
+    for target, kind, reach in effects:
         pointers = target_tensor(target) is None
         found = (
             _storage_tensors(graphs, graph_id, target)
@@ -1248,8 +1262,9 @@ def _op_accesses(
             else {}
         )
         tensors.update(found)
-        accesses.add(node, kind, [*found, *([_THROUGH_POINTERS] if pointers else [])])
-    return accesses, effects[0].opaque
+        storages = [*found, *([_THROUGH_POINTERS] if pointers else [])]
+        accesses.add(node, kind, storages, reach)
+    return accesses, effects[0].reach == "opaque"
 
 
 class _IntraLoopRawBarrierMarker:
@@ -1324,6 +1339,7 @@ class _IntraLoopRawBarrierMarker:
             and any(
                 earlier.node is node
                 and earlier.stale
+                and earlier.reach == later.reach == "indexed"
                 and not self.proofs.apart(earlier, later)
                 for earlier in pending.accesses
                 for later in accesses.accesses
@@ -1335,6 +1351,7 @@ class _IntraLoopRawBarrierMarker:
     def run_graph(
         self, graph_id: int, start: _Pending, *, divergent: bool = False
     ) -> _Pending:
+        from ..language import memory_ops
         from ..language._tracing_ops import _for_loop
         from ..language._tracing_ops import _for_loop_step
         from ..language._tracing_ops import _if
@@ -1354,12 +1371,18 @@ class _IntraLoopRawBarrierMarker:
             )
             if found is not None:
                 accesses, opaque = found
-                # Only a snippet's codegen can place a barrier before it, and
-                # with ``flat_loads`` a packed load's.
+                # Where the op's codegen places the barrier: a load's, and a
+                # snippet's; with ``flat_loads`` a packed load's, with
+                # ``reads`` a store's and with ``atomics`` an atomic's (else
+                # only a coordinate it loads meets, and waits for the next).
                 markable = (
                     node.target in (inline_triton, triton_kernel)
                     if opaque
-                    else self.flat_loads or node.target not in flat_offset_loads()
+                    else self.flat_loads
+                    if node.target in flat_offset_loads()
+                    else self.reads
+                    if node.target is memory_ops.store
+                    else self.atomics or node.target is memory_ops.load
                 )
                 self._access(
                     node, accesses, pending, divergent=divergent, markable=markable
