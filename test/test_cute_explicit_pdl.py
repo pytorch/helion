@@ -190,6 +190,7 @@ def test_native_seed_screen_matches_generator_registry() -> None:
         "split_k_cluster": {"cute_split_k_schedule": "cluster8_k4"},
         "split_k_workspace": {"cute_split_k_workspace": True},
         "compact_carry_rows": {COMPACT_ROWS_KEY: True},
+        "ragged_k_sm100": {"cute_ragged_k_sm100_mode": "tma"},
         "ragged_k_gemm": {"cute_ragged_k_gemm": True},
         "companion_pipeline": {"cross_loop_pipeline": "companion"},
     }

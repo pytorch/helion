@@ -1923,6 +1923,11 @@ class ConfigSpec:
         # The reason that lowering refuses a contraction it proved, as a
         # sentence for the error of a config that asks for it.
         self.cute_ragged_k_gemm_refusal: str | None = None
+        # SM100 persistent CLC / K-gather ragged-K facts (the backend's
+        # ``RaggedKSm100Facts``, read through ``ragged_k_sm100_facts_of``).
+        self.cute_ragged_k_sm100_facts: object | None = None
+        # The reason the SM100 persistent lowering refuses a proved contraction.
+        self.cute_ragged_k_sm100_refusal: str | None = None
         # A producer loop and the consumer loop that reads its rows, bound as
         # kernels of their own (the backend's ``CompanionState``, read through
         # its ``companion_state_of``): ``cross_loop_pipeline="companion"``.

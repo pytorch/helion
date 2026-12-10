@@ -362,6 +362,16 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
         ),
     ),
     KernelGenerator(
+        "ragged_k_sm100",
+        applies=lambda func, config, transforms: (
+            config.get("cute_ragged_k_sm100_mode", "off") != "off"
+        ),
+        generate=_plain_generator("ragged_k_sm100_codegen", "generate_ragged_k_sm100"),
+        transform_policy=_complete_kernel_only(
+            "SM100 ragged-K grouped GEMM requires complete ordinary codegen"
+        ),
+    ),
+    KernelGenerator(
         "ragged_k_gemm",
         applies=lambda func, config, transforms: bool(
             config.get("cute_ragged_k_gemm", False)

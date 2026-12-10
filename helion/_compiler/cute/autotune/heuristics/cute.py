@@ -111,6 +111,8 @@ from ...mma_support import cute_fp32_dot_uses_tf32
 from ...packed_matmul import contraction_axis_for_fact
 from ...pair_lane_math import has_pairable_exps_or_divisions
 from ...pdl_release import CUTE_PDL_SPREAD_KEY
+from ...ragged_k_gemm_config import ragged_k_facts_of
+from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fit_reduction_threads
 from ...reduction_lanes import walks_live_lanes
@@ -3601,6 +3603,17 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        # SM100-only ragged-K binds (where the legacy template ragged-K
+        # lowering does not apply, e.g. direct per-group ``hl.tile(start, end)``
+        # MoE wgrad, allocated outputs, or unpadded offsets) are seeded by
+        # ``CuteRaggedKGemmHeuristic``; emitting 100+ slow scalar collective
+        # seeds at higher priority would bury the SM100 seeds past the
+        # autotuner's initial population cap.
+        if (
+            ragged_k_sm100_facts_of(env.config_spec) is not None
+            and ragged_k_facts_of(env.config_spec) is None
+        ):
+            return False
         # Eligibility is cheap; get_seed_configs performs the placement and
         # lowering proofs once when the registry requests the candidates.
         return bool(env.config_spec.matmul_facts)

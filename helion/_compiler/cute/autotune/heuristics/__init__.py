@@ -41,6 +41,9 @@ from ...grouped_row_union import (
 from ...grouped_row_union import SCHEDULE_KEY as GROUPED_ROW_UNION_SCHEDULE_KEY
 from ...grouped_row_union import STARTUP_PREFILL_KEY
 from ...grouped_row_union import TRANSPOSED_SCHEDULE
+from ...ragged_k_gemm_config import RAGGED_K_SM100_MODE_KEY
+from ...ragged_k_gemm_config import ragged_k_facts_of
+from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...split_k_cluster_config import FINALIZER_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
@@ -850,6 +853,21 @@ def postprocess_seed_configs(
             for seed in configs
             if seed.config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
             == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        ]
+    # On SM100 persistent ragged-K binds without the legacy template path,
+    # drop non-SM100 fallback seeds once SM100 seeds exist so seed 0 and the
+    # initial population stay on the SM100 persistent lowering.
+    if (
+        ragged_k_sm100_facts_of(env.config_spec) is not None
+        and ragged_k_facts_of(env.config_spec) is None
+        and any(
+            seed.config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off" for seed in configs
+        )
+    ):
+        configs = [
+            seed
+            for seed in configs
+            if seed.config.get(RAGGED_K_SM100_MODE_KEY, "off") != "off"
         ]
     return configs
 
