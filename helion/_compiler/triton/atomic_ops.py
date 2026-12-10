@@ -29,6 +29,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
+from ..indexing_strategy import PointerIndexingStrategy
 from ..indexing_strategy import SubscriptIndexing
 from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
 
@@ -134,8 +135,14 @@ def _codegen_common(
             epilogue_subtile_group_id
         ]
     strategy = device_fn.get_atomic_indexing_strategy(indexing_idx)
+    # (A value without the one-element dims it has beyond the target
+    # elements', as for a store.)
+    value = SubscriptIndexing.drop_surplus_dims(
+        state, value_exprs[0], state.proxy_arg(2), target, index, value=True
+    )
+    assert value is not None
     return _sync_after_acquire(
-        state, strategy.codegen_atomic(op, state, target, index, value_exprs[0], sem)
+        state, strategy.codegen_atomic(op, state, target, index, value, sem)
     )
 
 
@@ -208,18 +215,22 @@ def _(state: CodegenState) -> ast.AST:
         # such lanes in bounds without piling them onto a few addresses.
         fn = state.device_function
         terms = []
-        for i, index in enumerate(indices.dim_index_exprs):
+        for i, dim_index in enumerate(indices.dim_index_exprs):
             if CompileEnvironment.current().known_equal(target.size(i), 1):
                 continue
             size = fn.tensor_size(target, i).name
             stride = fn.tensor_stride(target, i).name
             terms.append(
-                f"tl.minimum(tl.where({index} < {size}, {index}, {index} - {size}),"
-                f" {size} - 1) * {stride}"
+                f"tl.minimum(tl.where({dim_index} < {size}, {dim_index},"
+                f" {dim_index} - {size}), {size} - 1) * {stride}"
             )
         if terms:
             indices = indices._replace(index_expr=expr_from_string(" + ".join(terms)))
     offset = indices.broadcast_offset(state, output_size)
+    if output_size and PointerIndexingStrategy.scalar_pointer(indices):
+        # Every block-indexed dim has one element (``out[row, :]`` on an
+        # [N, 1] tensor): the pointer takes the operands' dims below.
+        offset = PointerIndexingStrategy.block_offset(state, output_size, offset)
 
     exp_ast, val_ast = _to_ast_values([exp_expr, val_expr])
     # Triton's CAS neither broadcasts nor converts cmp and val to the
@@ -229,6 +240,27 @@ def _(state: CodegenState) -> ast.AST:
     shape = state.tile_strategy.shape_str(output_size)
 
     def as_operand(proxy: object, value: ast.AST) -> ast.AST:
+        env = CompileEnvironment.current()
+        one_element = (
+            isinstance(proxy, torch.Tensor)
+            and proxy.ndim > 0
+            and all(env.known_equal(size, 1) for size in proxy.shape)
+        )
+        if one_element:
+            # An operand of one element (a load over one-element dims keeps
+            # them) is a scalar, which the broadcast below gives the
+            # pointer's dims.  Triton may hold it as one already, and takes
+            # no subscript of it: a reduction over every dim stays a scalar
+            # under ``keepdim`` (``maybe_reshape_reduction``).
+            value = expr_from_string("tl.reshape({value}, [])", value=value)
+        else:
+            # Without the one-element dims it has beyond the target
+            # elements' (``x[tile] * w[row, :, :]``)
+            fitted = SubscriptIndexing.drop_surplus_dims(
+                state, value, proxy, target, index, value=True
+            )
+            assert fitted is not None
+            value = fitted
         if not output_size:
             # A literal Triton already types like the target needs no cast
             if (
@@ -239,10 +271,18 @@ def _(state: CodegenState) -> ast.AST:
             ) or (isinstance(proxy, float) and target.dtype == torch.float32):
                 return value
             return expr_from_string(f"tl.cast({{value}}, {dtype})", value=value)
-        rank = proxy.ndim if isinstance(proxy, torch.Tensor) else 0
-        if 0 < rank < len(output_size):
+        # Physical dims, as the fit above: the tiles of a flattened loop
+        # are one dim of the operand and of the pointer.
+        compact = state.tile_strategy.compact_shape
+        dims_out = len(compact(output_size))
+        rank = (
+            min(len(compact(proxy.shape)), dims_out)
+            if isinstance(proxy, torch.Tensor) and not one_element
+            else 0
+        )
+        if 0 < rank < dims_out:
             # Broadcasting aligns trailing dims
-            dims = ["None"] * (len(output_size) - rank) + [":"] * rank
+            dims = ["None"] * (dims_out - rank) + [":"] * rank
             value = expr_from_string(f"{{value}}[{', '.join(dims)}]", value=value)
         return expr_from_string(
             f"tl.broadcast_to(tl.cast({{value}}, {dtype}), {shape})", value=value

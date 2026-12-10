@@ -292,6 +292,18 @@ def _ref_layout_indices(
     return indices
 
 
+def _ref_drop_surplus_dims(operand: torch.Tensor, rank: int) -> torch.Tensor:
+    """``operand`` (the mask or the value of a store) without the leading
+    one-element dims it has beyond ``rank``, the dims of the index tensors:
+    PyTorch drops them where it broadcasts to the stored elements
+    (``flags[row, :, :] > 0`` beside ``out[tile]``; every dim beside a 0-d
+    index tensor, ``out[rows[i]]``, or beside none, ``out[row]``)."""
+    surplus = operand.ndim - rank
+    if surplus > 0 and all(size == 1 for size in operand.shape[:surplus]):
+        return operand.reshape(operand.shape[surplus:])
+    return operand
+
+
 # TODO(joydddd): Add support for stack tensor in ref mode.
 @_decorators.ref(store)
 def _(
@@ -319,7 +331,19 @@ def _(
     indices = _ref_layout_indices(tensor, index, indices)
 
     if extra_mask is not None:
-        mask = extra_mask.to(torch.bool)
+        # The index tensors are indexed with the mask below, and so is a
+        # tensor value: the mask takes the index tensors' dims (none where
+        # the subscript has no index tensor), the value those and the dims
+        # the subscript leaves alone.  (Beside no index tensor, a mask of
+        # several elements is not one of the stored element: the value
+        # stays as it is.)
+        rank = max(
+            (idx.ndim for idx in indices if isinstance(idx, torch.Tensor)), default=0
+        )
+        mask = _ref_drop_surplus_dims(extra_mask.to(torch.bool), rank)
+        if isinstance(value, torch.Tensor) and (rank or mask.numel() == 1):
+            rest = tensor.ndim - len(indices)
+            value = _ref_drop_surplus_dims(value, rank + rest)
 
         # Check bounds for tensor indices
         for i, idx in enumerate(indices):

@@ -1681,14 +1681,18 @@ class PointerIndexingStrategy(IndexingStrategy):
                 extra = ", other=0"
         name = state.device_function.tensor_arg(fake_tensor).name
         offset_ast = indexing.index_expr
-        if indexing.has_mask() and not indexing.block_shaped_offset:
+        output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
+        if not indexing.block_shaped_offset and (
+            indexing.has_mask() or (output_size and not indexing.needs_broadcast())
+        ):
             # The size-1 dimensions dropped every block shaped term from the
-            # offset, and Triton cannot mask a scalar pointer. Add a block shaped
-            # zero to restore the shape without changing the offset.
+            # offset. Triton cannot mask a scalar pointer, and an unmasked load
+            # through one has rank 0 where the value has the output's dims (a
+            # later subscript or reshape of it fails). Add a block shaped zero
+            # to restore the shape without changing the offset; a load that
+            # broadcasts takes its shape from the broadcast below.
             env = CompileEnvironment.current()
-            shape_str = state.tile_strategy.shape_str(
-                SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
-            )
+            shape_str = state.tile_strategy.shape_str(output_size)
             offset_ast = expr_from_string(
                 f"{{offset}} + {env.backend.zeros_expr(shape_str, env.index_type())}",
                 offset=offset_ast,
@@ -1727,7 +1731,6 @@ class PointerIndexingStrategy(IndexingStrategy):
         )
         # If any dimensions need broadcasting from size-1 to block_size, apply broadcast_to
         if indexing.needs_broadcast():
-            output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
             shape_str = state.tile_strategy.shape_str(output_size)
             backend = CompileEnvironment.current().backend
             broadcast = backend.broadcast_to_expr("{load_expr}", shape_str)
@@ -1765,33 +1768,12 @@ class PointerIndexingStrategy(IndexingStrategy):
         name = state.device_function.tensor_arg(fake_tensor).name
         output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
 
-        # Check if the pointer is effectively scalar but the value has dimensions.
-        # This happens when all block-indexed dimensions have size 1 in the target tensor.
-        # In this case, we need to reshape the value to scalar to match the pointer.
-        backend = CompileEnvironment.current().backend
-        needs_squeeze = bool(output_size)
-        if (
-            not needs_squeeze
-            and state.fx_node is not None
-            and len(state.fx_node.args) > 2
-        ):
-            value_node = state.fx_node.args[2]
-            if isinstance(value_node, torch.fx.Node):
-                val_meta = value_node.meta.get("val")
-                needs_squeeze = isinstance(val_meta, torch.Tensor) and val_meta.ndim > 0
-        # A pointer broadcast to a wider tile keeps the value's shape instead.
-        if (
-            not indexing.block_shaped_offset
-            and not indexing.needs_broadcast()
-            and not isinstance(value, ast.Constant)
-            and needs_squeeze
-        ):
-            value = expr_from_string(backend.reshape_expr("{value}", "[]"), value=value)
+        offset, value = self._store_operands(state, indexing, output_size, value)
 
         extra = ", cache_modifier={cm}" if cache_modifier is not None else ""
         store_placeholders: dict[str, ast.AST] = {
             "value": value,
-            "offset": indexing.broadcast_offset(state, output_size),
+            "offset": offset,
             "mask": indexing.mask_expr,
         }
         if cache_modifier is not None:
@@ -1821,13 +1803,82 @@ class PointerIndexingStrategy(IndexingStrategy):
         )
         name = state.device_function.tensor_arg(fake_tensor).name
         output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
+        # (An atomic through a scalar pointer takes a scalar value, like a
+        # store: ``hl.atomic_add(out, [row, :], table[row, :])`` over a
+        # one-element dim.)
+        offset, value = self._store_operands(state, indexing, output_size, value)
         return expr_from_string(
             f"tl.{op}({name} + {{offset}}, {{value}}, mask={{mask}}, sem={{sem}})",
-            offset=indexing.broadcast_offset(state, output_size),
+            offset=offset,
             value=value,
             mask=indexing.mask_expr,
             sem=sem,
         )
+
+    @staticmethod
+    def scalar_pointer(indexing: SubscriptIndexing) -> bool:
+        """Whether ``indexing``'s pointer is a scalar: every block-indexed
+        dim has size one in the tensor (their terms are dropped from the
+        offset) and no wider tile is broadcast onto them."""
+        return not indexing.block_shaped_offset and not indexing.needs_broadcast()
+
+    @staticmethod
+    def block_offset(
+        state: CodegenState,
+        output_size: list[int | torch.SymInt],
+        offset: ast.AST,
+    ) -> ast.AST:
+        """A scalar ``offset`` with the dims of ``output_size`` (a block
+        shaped zero added, like a load's)."""
+        env = CompileEnvironment.current()
+        shape_str = state.tile_strategy.shape_str(output_size)
+        return expr_from_string(
+            f"{{offset}} + {env.backend.zeros_expr(shape_str, env.index_type())}",
+            offset=offset,
+        )
+
+    @classmethod
+    def _store_operands(
+        cls,
+        state: CodegenState,
+        indexing: SubscriptIndexing,
+        output_size: list[int | torch.SymInt],
+        value: ast.AST,
+    ) -> tuple[ast.AST, ast.AST]:
+        """The offset and the value of a store or an atomic through
+        ``indexing``, whose value and mask have no more dims than the output
+        (``drop_surplus_dims``).  Triton takes neither a block value nor a
+        block mask through a scalar pointer.  Without a mask the value is
+        reshaped to a scalar (``_scalar_pointer_value``).  With one, a
+        pointer whose output has dims takes them (a mask read over the
+        one-element dim has it: ``extra_mask=table[row, :] > 0``), and a
+        pointer at one element (``out[row, 0]``) stays a scalar, like its
+        value and its mask."""
+        offset = indexing.broadcast_offset(state, output_size)
+        if output_size and indexing.has_mask() and cls.scalar_pointer(indexing):
+            return cls.block_offset(state, output_size, offset), value
+        return offset, cls._scalar_pointer_value(state, indexing, output_size, value)
+
+    @staticmethod
+    def _scalar_pointer_value(
+        state: CodegenState,
+        indexing: SubscriptIndexing,
+        output_size: list[int | torch.SymInt],
+        value: ast.AST,
+    ) -> ast.AST:
+        """``value`` as a store or an atomic writes it through ``indexing``:
+        reshaped to a scalar where the pointer is effectively scalar but the
+        value has the output's dims, which happens when every block-indexed
+        dim has size one in the target tensor.  A pointer broadcast to a
+        wider tile keeps the value's shape instead."""
+        if (
+            PointerIndexingStrategy.scalar_pointer(indexing)
+            and not isinstance(value, ast.Constant)
+            and output_size
+        ):
+            backend = CompileEnvironment.current().backend
+            return expr_from_string(backend.reshape_expr("{value}", "[]"), value=value)
+        return value
 
 
 class BlockPtrIndexingStrategy(IndexingStrategy):
@@ -2699,6 +2750,57 @@ class SubscriptIndexing(NamedTuple):
         indices = torch.fx.node.map_arg(node.args[1], lambda index: index.meta["val"])
         return SubscriptIndexing.compute_shape(
             target.meta["val"], cast("list[object]", indices)
+        )
+
+    @staticmethod
+    def drop_surplus_dims(
+        state: CodegenState,
+        operand: ast.AST | None,
+        proxy: object,
+        tensor: torch.Tensor,
+        index: list[object] | tuple[object, ...],
+        *,
+        value: bool = False,
+    ) -> ast.AST | None:
+        """``operand`` (a stored value, an ``extra_mask``, an operand of an
+        atomic; ``proxy`` is its traced value) without the leading
+        one-element dims it has beyond the dims of ``tensor[index]``.
+        PyTorch drops them where it broadcasts an operand to the indexed
+        elements; Triton raises the rank of neither a pointer nor a tile's
+        mask to an operand's.  A value read over one-element dims has them:
+        ``flags[row, :, :] > 0`` is ``[1, 1]``, beside a subscript of one
+        dim.
+
+        The dims compared are the physical ones: the tiles of a flattened
+        loop are one dim of the pointer, so two one-element dims are one
+        more than the elements of ``out[tile_m, tile_n]`` have.  A
+        ``value`` at one element (``out[row, 0]``) becomes a scalar whatever
+        its dims, as a store always made it: no block value goes through a
+        scalar pointer.  A mask keeps a dim that is not one element (the
+        mask is not this subscript's)."""
+        if operand is None or not isinstance(proxy, torch.Tensor) or not proxy.ndim:
+            return operand
+        output_size = SubscriptIndexing.compute_shape(tensor, [*index], state)
+        if value and not output_size:
+            return expr_from_string(
+                CompileEnvironment.current().backend.reshape_expr("{operand}", "[]"),
+                operand=operand,
+            )
+        dims = state.tile_strategy.compact_shape(proxy.shape)
+        surplus = len(dims) - len(state.tile_strategy.compact_shape(output_size))
+        env = CompileEnvironment.current()
+        if surplus <= 0 or not all(
+            # One logical dim each, of one element.  (Its size decides, not
+            # a block id: ``resolve_block_id`` gives a literal 1 the id of
+            # any reduction dim of that size, which the tensor-descriptor
+            # check allocates for a one-element slice.)
+            dim.user_indices == [position] and env.known_equal(proxy.shape[position], 1)
+            for position, dim in enumerate(dims[:surplus])
+        ):
+            return operand
+        shape = state.tile_strategy.shape_str([*proxy.shape[surplus:]])
+        return expr_from_string(
+            env.backend.reshape_expr("{operand}", shape), operand=operand
         )
 
     @staticmethod

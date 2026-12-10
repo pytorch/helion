@@ -898,6 +898,361 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected[0, 0] = x[0, 0]
         torch.testing.assert_close(out, expected)
 
+    def test_unmasked_load_one_element_dim_keeps_rank(self):
+        """An unmasked load whose only block index covers one element, beside
+        a scalar index, has that index's dim: a ``:`` over a size-1 dim, a
+        one-element slice and a one-element range can be subscripted and
+        reshaped (the Triton pointer is scalar once the dim's term drops)."""
+
+        @helion.kernel(static_shapes=True)
+        def window_rows(table: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0), block_size=1):
+                row = tile.begin
+                cols = hl.arange(x.size(1))[None, :]
+                whole = table[row, :]
+                piece = table[row, 0:1]
+                ranged = hl.load(table, [row, hl.arange(table.size(1))])
+                keep = (
+                    (cols < whole[:, None])
+                    & (cols >= piece[:, None] - 3)
+                    & (cols != ranged.reshape(1, 1) - 1)
+                )
+                out[row, :] = torch.sum(torch.where(keep, x[row, :][None, :], 0.0), 0)
+            return out
+
+        table = torch.arange(5, 9, device=DEVICE, dtype=torch.int32)[:, None]
+        x = torch.randn(4, 16, device=DEVICE)
+        _, out = code_and_output(window_rows, (table, x))
+        cols = torch.arange(16, device=DEVICE)[None, :]
+        keep = (cols < table) & (cols >= table - 3) & (cols != table - 1)
+        torch.testing.assert_close(out, torch.where(keep, x, 0.0))
+
+    @onlyBackends(["triton"])
+    def test_atomic_of_one_element_load_through_scalar_pointer(self):
+        """A load over a one-element dim beside a scalar index keeps that
+        dim; an atomic at the same subscript has a scalar pointer and takes
+        the value as a scalar, as a store does."""
+
+        @helion.kernel(static_shapes=True)
+        def add_rows(out: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                hl.atomic_add(out, [row, slice(None)], table[row, :])
+            return out
+
+        table = torch.arange(8, device=DEVICE, dtype=torch.float32)[:, None]
+        out = torch.ones(8, 1, device=DEVICE)
+        _, result = code_and_output(add_rows, (out, table))
+        torch.testing.assert_close(result, table + 1)
+
+    @onlyBackends(["triton"])
+    def test_mask_of_one_element_load_through_scalar_pointer(self):
+        """A mask computed from a load over one-element dims has those dims.
+        Triton takes no block mask through a scalar pointer and does not
+        broadcast a pointer to a mask of more dims: a store or a load whose
+        output has dims gets a pointer and a mask with them, one at an
+        element a scalar mask."""
+
+        @helion.kernel(static_shapes=True)
+        def store_rows(out: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out,
+                    [row, slice(None)],
+                    table[row, :] + 1,
+                    extra_mask=table[row, :] > 3,
+                )
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def store_elements(out: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                hl.store(out, [row, 0], 1, extra_mask=table[row, :] > 3)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def store_under_deep_mask(
+            out: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            for tile in hl.tile(flags.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out,
+                    [row, slice(None)],
+                    flags[row, :, 0] + 1,
+                    extra_mask=flags[row, :, :] > 3,
+                )
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def load_elements(out: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                out[row, 0] = hl.load(table, [row, 0], extra_mask=table[row, :] > 3)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def store_at_loaded_rows(
+            out: torch.Tensor, rows: torch.Tensor, table: torch.Tensor
+        ) -> torch.Tensor:
+            # (The reference store has a 0-d index tensor here.)
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out,
+                    [rows[row], 0],
+                    table[row, :] + 1,
+                    extra_mask=table[row, :] > 3,
+                )
+            return out
+
+        def zeros() -> torch.Tensor:
+            return torch.zeros(8, 1, device=DEVICE, dtype=torch.int32)
+
+        table = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        code, result = code_and_output(store_rows, (zeros(), table))
+        torch.testing.assert_close(result, torch.where(table > 3, table + 1, 0))
+        self.assertIn("tl.store(out + (offset_0 * 1 + tl.zeros([1], tl.int32)),", code)
+        code, result = code_and_output(store_elements, (zeros(), table))
+        torch.testing.assert_close(result, (table > 3).to(torch.int32))
+        self.assertIn("tl.store(out + offset_0 * 1, 1, tl.reshape(", code)
+        # A mask of two one-element dims over an output of one.
+        _, result = code_and_output(
+            store_under_deep_mask, (zeros(), table[:, :, None].clone())
+        )
+        torch.testing.assert_close(result, torch.where(table > 3, table + 1, 0))
+        _, result = code_and_output(load_elements, (zeros(), table))
+        torch.testing.assert_close(result, torch.where(table > 3, table, 0))
+        rows = torch.tensor([7, 5, 3, 1, 6, 4, 2, 0], device=DEVICE)
+        _, result = code_and_output(store_at_loaded_rows, (zeros(), rows, table))
+        expected = zeros()
+        expected[rows[4:], 0] = table[4:, 0] + 1
+        torch.testing.assert_close(result, expected)
+
+    @onlyBackends(["triton"])
+    def test_cas_of_one_element_load_through_scalar_pointer(self):
+        """Triton's compare-and-swap takes operands of the pointer's shape:
+        operands read over a one-element dim are scalars at one element, and
+        the pointer of a subscript over the dim has it."""
+
+        @helion.kernel(static_shapes=True)
+        def swap_elements(out: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                hl.atomic_cas(out, [row, 0], 0, table[row, :])
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def swap_rows(out: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(table.size(0), block_size=1):
+                row = tile.begin
+                hl.atomic_cas(out, [row, slice(None)], table[row, :], 7)
+            return out
+
+        table = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None]
+        out = torch.zeros(8, 1, device=DEVICE, dtype=torch.int32)
+        _, result = code_and_output(swap_elements, (out, table))
+        torch.testing.assert_close(result, table)
+        _, result = code_and_output(swap_rows, (table.clone(), table))
+        torch.testing.assert_close(result, torch.full_like(table, 7))
+
+    @onlyBackends(["triton"])
+    def test_cas_of_one_element_reduction(self):
+        """Triton leaves a reduction over every dim a scalar under
+        ``keepdim``, whatever dims its value has: a compare-and-swap
+        broadcasts the one element to its pointer and puts no dim in front
+        of it."""
+
+        @helion.kernel(static_shapes=True)
+        def swap_sums(out: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size()):
+                total = src[tile_m.begin, :].sum(0, keepdim=True)
+                hl.atomic_cas(out, [tile_m, tile_n], 0, total)
+            return out
+
+        src = torch.ones(32, 4, device=DEVICE, dtype=torch.int32)
+        out = torch.zeros(32, 8, device=DEVICE, dtype=torch.int32)
+        _, result = code_and_output(swap_sums, (out, src), block_sizes=[16, 8])
+        torch.testing.assert_close(result, torch.full_like(result, 4))
+
+    @onlyBackends(["triton"])
+    def test_one_element_operands_through_block_pointer(self):
+        """A mask or a value read over one-element dims can have more dims
+        than the elements a tile indexes (``flags[tile.begin, :, :]`` beside
+        ``out[tile]``).  PyTorch drops such leading dims where it broadcasts
+        to the elements; Triton raises the rank of neither a block pointer
+        nor a tile's mask, so the operand is reshaped."""
+
+        @helion.kernel(static_shapes=True)
+        def store_tiles(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(out.size(0), block_size=16):
+                first = tile.begin
+                hl.store(
+                    out,
+                    [tile],
+                    flags[first, :, :] + 1,
+                    extra_mask=flags[first, :, :] > 3,
+                )
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def load_tiles(
+            out: torch.Tensor, src: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            for tile in hl.tile(out.size(0), block_size=16):
+                out[tile] = hl.load(src, [tile], extra_mask=flags[tile.begin, :, :] > 3)
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def atomic_tiles(
+            out: torch.Tensor, swapped: torch.Tensor, flags: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(out.size(0), block_size=16):
+                first = tile.begin
+                hl.atomic_add(out, [tile], flags[first, :, :])
+                hl.atomic_cas(swapped, [tile], flags[first, :, :], 7)
+            return out, swapped
+
+        @helion.kernel(static_shapes=True)
+        def store_rows(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            # Two output dims, three one-element dims.
+            for tile in hl.tile(out.size(0), block_size=16):
+                first = tile.begin
+                hl.store(
+                    out,
+                    [tile, slice(None)],
+                    flags[first, :, :, None] + 1,
+                    extra_mask=flags[first, :, :, None] > 3,
+                )
+            return out
+
+        def zeros(*shape: int) -> torch.Tensor:
+            return torch.zeros(*shape, device=DEVICE, dtype=torch.int32)
+
+        flags = torch.arange(32, device=DEVICE, dtype=torch.int32)[:, None, None]
+        first = torch.arange(32, device=DEVICE, dtype=torch.int32) // 16 * 16
+        code, result = code_and_output(store_tiles, (zeros(32), flags))
+        torch.testing.assert_close(result, torch.where(first > 3, first + 1, 0))
+        # The pointer keeps the tile's one dim.
+        self.assertIn("tl.store(out + indices_0 * 1, tl.reshape(", code)
+        src = torch.arange(32, device=DEVICE, dtype=torch.int32) + 100
+        _, result = code_and_output(load_tiles, (zeros(32), src, flags))
+        torch.testing.assert_close(result, torch.where(first > 3, src, 0))
+        _, (added, swapped) = code_and_output(
+            atomic_tiles, (zeros(32), first.clone(), flags)
+        )
+        torch.testing.assert_close(added, first)
+        torch.testing.assert_close(swapped, torch.full_like(first, 7))
+        _, result = code_and_output(store_rows, (zeros(32, 4), flags))
+        expected = torch.where(first > 3, first + 1, 0)[:, None].expand(32, 4)
+        torch.testing.assert_close(result, expected)
+
+    @onlyBackends(["triton"])
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    def test_one_element_mask_beside_tensor_descriptor(self):
+        """The tensor-descriptor check allocates a reduction dim for every
+        slice it inspects, one of size one for ``src[:, tile]`` on a
+        ``[1, N]`` tensor, and a literal 1 then resolves to that dim's
+        block: a mask's dims of one element are dropped all the same."""
+
+        @helion.kernel(static_shapes=True)
+        def store_beside_descriptor(
+            out: torch.Tensor,
+            wide: torch.Tensor,
+            src: torch.Tensor,
+            flags: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tile in hl.tile(out.size(0)):
+                wide[:, tile] = src[:, tile] + 1
+                hl.store(out, [tile], 1, extra_mask=flags[1, :, :] > 3)
+            return out, wide
+
+        src = torch.arange(32, device=DEVICE, dtype=torch.float32)[None, :]
+        flags = torch.tensor([0, 5], device=DEVICE, dtype=torch.int32)[:, None, None]
+        code, (result, wide) = code_and_output(
+            store_beside_descriptor,
+            (
+                torch.zeros(32, device=DEVICE, dtype=torch.int32),
+                torch.zeros_like(src),
+                src,
+                flags,
+            ),
+            block_size=16,
+            indexing="tensor_descriptor",
+        )
+        torch.testing.assert_close(result, torch.ones_like(result))
+        torch.testing.assert_close(wide, src + 1)
+        self.assertIn("tl.store(out + indices_0 * 1, 1, tl.reshape(", code)
+
+    @onlyBackends(["triton"])
+    def test_one_element_operands_through_flattened_tiles(self):
+        """The tiles of a flattened loop are one dim of the pointer, so a
+        mask or a value of two one-element dims has one more dim than the
+        elements of ``out[tile_m, tile_n]``, of two dims though they are."""
+        flat = helion.Config(block_sizes=[4, 8], flatten_loops=[True])
+
+        @helion.kernel(static_shapes=True, config=flat)
+        def store_flat(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size()):
+                hl.store(
+                    out,
+                    [tile_m, tile_n],
+                    flags[1, :, :] + 1,
+                    extra_mask=flags[1, :, :] > 3,
+                )
+            return out
+
+        @helion.kernel(static_shapes=True, config=flat)
+        def load_flat(
+            out: torch.Tensor, src: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size()):
+                out[tile_m, tile_n] = hl.load(
+                    src, [tile_m, tile_n], extra_mask=flags[1, :, :] > 3
+                )
+            return out
+
+        @helion.kernel(static_shapes=True, config=flat)
+        def atomic_flat(
+            out: torch.Tensor,
+            swapped: torch.Tensor,
+            swapped_too: torch.Tensor,
+            flags: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            for tile_m, tile_n in hl.tile(out.size()):
+                hl.atomic_add(out, [tile_m, tile_n], flags[1, :, :])
+                hl.atomic_cas(swapped, [tile_m, tile_n], 0, flags[1, :, :])
+                # An operand of one dim has as many as the flattened
+                # pointer: it takes no dim in front.
+                hl.atomic_cas(swapped_too, [tile_m, tile_n], 0, flags[1, :, 0])
+            return out, swapped, swapped_too
+
+        def zeros() -> torch.Tensor:
+            return torch.zeros(8, 16, device=DEVICE, dtype=torch.int32)
+
+        src = torch.arange(128, device=DEVICE, dtype=torch.int32).reshape(8, 16)
+        for flag in (5, 2):
+            flags = torch.tensor([0, flag], device=DEVICE, dtype=torch.int32)
+            flags = flags[:, None, None]
+            code, result = code_and_output(store_flat, (zeros(), flags))
+            torch.testing.assert_close(
+                result, torch.full_like(src, flag + 1 if flag > 3 else 0)
+            )
+            # One dim for the eight by sixteen elements: the value and the
+            # mask keep one of their two.
+            self.assertIn(", [1]), tl.reshape(", code)
+            self.assertNotIn(", [1, 1])", code)
+            _, result = code_and_output(load_flat, (zeros(), src, flags))
+            torch.testing.assert_close(result, src if flag > 3 else zeros())
+            _, results = code_and_output(
+                atomic_flat, (zeros(), zeros(), zeros(), flags)
+            )
+            for result in results:
+                torch.testing.assert_close(result, torch.full_like(src, flag))
+
     @skipIfTileIR("TileIR does not support block_ptr indexing")
     @skipIfRefEager("test checks generated Triton code")
     def test_mask_store_falls_back_to_pointer(self):
