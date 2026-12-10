@@ -47,7 +47,6 @@ from .compile_environment import _to_sympy
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .lane_loop_context import LaneLoopContext
-from .loop_dependency_checker import reaches_through_pointers
 from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from .source_location import SyntheticLocation
@@ -1427,28 +1426,26 @@ class DeviceFunction:
     def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
         """Drop ``fence.proxy.async.global`` from each drain or wait whose
         covers (``SyncRole.covers``) miss every allocation the async proxy
-        orders: those this kernel both writes and reaches through a TMA
-        descriptor.  Every other access is generic, or never conflicts with
-        a write, so such a sync orders no cross-proxy pair.  Unknown keeps
-        every fence: a store through a stack tensor's device pointers, or a
-        written or TMA-accessed tensor behind an ambiguous SSA join.  (Tensor
-        arguments that overlap at run time are one allocation,
-        ``_allocation``.)  Descriptors exist only once every root is emitted,
-        hence this late pass."""
+        orders: those this kernel both writes (``_launch_writes``) and reaches
+        through a TMA descriptor.  Every other access is generic, or never
+        conflicts with a write, so such a sync orders no cross-proxy pair.
+        Unknown keeps every fence: a write that may reach any allocation, or a
+        TMA-accessed tensor behind an ambiguous SSA join.  (Tensor arguments
+        that overlap at run time are one allocation, ``_allocation``.)
+        Descriptors exist only once every root is emitted, hence this late
+        pass."""
         if not self.uses_async_proxy_global:
             return
         from .cross_loop_codegen import _allocation
-        from .cross_loop_codegen import _written_targets
+        from .cross_loop_codegen import _launch_writes
 
-        targets = _written_targets()
-        if any(reaches_through_pointers(t) for t in targets):
-            return  # device pointers may name any allocation
+        written_ids = _launch_writes()
+        if written_ids is None:
+            return  # a write may name any allocation
         state = HostFunction.current().compiler_state
-        written = [t.meta["val"] for t in targets]
         described = self.described_tensors()
-        if any(state.ssa_source(t) is None for t in (*written, *described)):
+        if any(state.ssa_source(t) is None for t in described):
             return  # an ambiguous SSA join: unknown allocation
-        written_ids = {_allocation(t) for t in written}
         described_ids = {_allocation(t) for t in described}
         proxied = described_ids & written_ids
         scoped: set[str] = set()

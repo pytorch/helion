@@ -63,10 +63,10 @@ from ..cross_loop_codegen import _argument_allocations
 from ..cross_loop_codegen import _effect_kind
 from ..cross_loop_codegen import _is_load
 from ..cross_loop_codegen import _is_tl_call
+from ..cross_loop_codegen import _launch_writes
 from ..cross_loop_codegen import _may_write
 from ..cross_loop_codegen import _named_allocations
 from ..cross_loop_codegen import _stored_names
-from ..cross_loop_codegen import _written_allocations
 from ..cross_loop_codegen import peer_state
 from ..cross_loop_dsmem import CLUSTER_FLAG
 from ..cross_loop_dsmem import cluster_entry
@@ -1970,7 +1970,8 @@ class RingLowering:
         (``_waits_order_roots``), else None (a plain load)."""
         allocation = _allocation(tensor)
         if (roots := _roots()) is None:
-            return None if allocation in _written_allocations() else _UNGATED
+            written = _launch_writes()
+            return None if written is None or allocation in written else _UNGATED
         writers = roots.get(allocation, (set(), set()))[0]
         graph = HostFunction.current().device_ir.tile_dependency_graph
         own = {graph.accesses[i].root for i in node.meta[TILE_ACCESS_META]}  # pyrefly: ignore [missing-attribute]
@@ -4190,9 +4191,13 @@ def _with_skips(
 
 
 def _written_tensors(body: list[ast.stmt], device_function: DeviceFunction) -> set[str]:
-    """Tensor arguments the kernel writes (device IR) or hands to impure asm."""
+    """Tensor arguments the kernel writes (device IR, ``_launch_writes``: all of
+    them for a write that may reach any) or hands to impure asm."""
     storage = _argument_allocations(device_function)
-    written = _written_allocations()
+    launch_writes = _launch_writes()
+    if launch_writes is None:
+        return set(storage)
+    written = set(launch_writes)
     for call in (n for s in body for n in ast.walk(s) if isinstance(n, ast.Call)):
         # Outlined helpers' stores are in the device IR.
         if not isinstance(call.func, ast.Attribute):

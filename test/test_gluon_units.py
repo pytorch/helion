@@ -3204,6 +3204,48 @@ class TestReadOnlyPrologues(TestCase):
             self.assertEqual(fill > wait, written, code)
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _snippet_then_mm(
+    x: torch.Tensor, w: torch.Tensor, write: hl.constexpr
+) -> torch.Tensor:
+    """With ``write``, an ``hl.inline_triton`` snippet stores into ``w`` (given
+    its pointer) ahead of the K loop whose dot reads ``w``."""
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        if write:
+            hl.inline_triton(
+                "tl.store({0} + {1}, {2})",
+                args=(w, tile_n.index, x[tile_m.begin, tile_n]),
+                output_like=None,
+            )
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+class TestOpaqueWrites(TestCase):
+    @skipIfRefEager("checks generated code")
+    def test_a_snippet_write_keeps_its_tensor_off_the_ungated_ring(self) -> None:
+        """A snippet may write every tensor it is given
+        (``opaque_access_target``): a ring producer streaming ``w`` ungated
+        would race the body's store into it, so ``w`` stays a plain load
+        (``_launch_writes``) behind a proxy fence; unwritten, it streams on
+        the ring."""
+        x = torch.empty([256, 1024], dtype=torch.bfloat16)
+        w = torch.empty([1024, 256], dtype=torch.bfloat16)
+        config = helion.Config(**_RING, block_sizes=[128, 128, 64], num_warps=4)
+        for write in (False, True):
+            with gluon_cpu_codegen():
+                code = _snippet_then_mm.bind((x, w, write)).to_triton_code(config)
+            self.assertIn("ring_put(", code)
+            self.assertEqual("w_ring_desc" in code, not write, code)
+            self.assertEqual("fence.proxy.async.global" in code, write, code)
+
+
 class TestBodyPipeline(TestCase):
     @skipIfRefEager("checks generated code")
     def test_range_num_stages_beside_tensor_descriptors(self) -> None:
