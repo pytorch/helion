@@ -4579,7 +4579,11 @@ class FXToHelionConverter:
         )
 
         body: list[ast.stmt] = [
-            parse_stmt(f"{g} = torch.empty_like({g.removeprefix('grad_')})")
+            parse_stmt(
+                f"{g} = torch."
+                f"{'zeros_like' if g.removeprefix('grad_') in self.forward_whole_inputs else 'empty_like'}"
+                f"({g.removeprefix('grad_')})"
+            )
             for g in output_grad_names
         ]
 

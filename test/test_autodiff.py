@@ -1545,12 +1545,15 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                     t = torch.randn(n, device=DEVICE)
                     grad_out = torch.randn_like(x)
                     kernel(x, t)
-                    grad_x, _ = helion.experimental.backward(kernel, grad_out, x, t)
+                    grad_x, grad_t = helion.experimental.backward(
+                        kernel, grad_out, x, t
+                    )
                     x_ref = x.clone().requires_grad_(True)
                     ((x_ref.unsqueeze(1) > t[None, :]).sum(1) * x_ref).backward(
                         grad_out
                     )
                     torch.testing.assert_close(grad_x, x_ref.grad)
+                    torch.testing.assert_close(grad_t, torch.zeros_like(t))
 
     def test_grid_indexed_input(self):
         @helion.kernel(autotune_effort="none")
@@ -1577,6 +1580,24 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             helion.exc.AutodiffNotSupported, "which the forward loads whole"
         ):
             helion.experimental.backward(kernel, torch.ones_like(x), x, w)
+
+    def test_2d_whole_loaded_input_is_rejected(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.shape):
+                out[tile_m, tile_n] = (
+                    x[tile_m, tile_n].unsqueeze(2) > t[None, None, :]
+                ).sum(2) * x[tile_m, tile_n]
+            return out
+
+        x = torch.randn(32, 32, device=DEVICE)
+        t = torch.randn(32, device=DEVICE)
+        kernel(x, t)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "which the forward loads whole"
+        ):
+            helion.experimental.backward(kernel, torch.ones_like(x), x, t)
 
     def test_softmax_3d_last_dim(self):
         @helion.kernel(autotune_effort="none")
