@@ -227,6 +227,21 @@ def _(state: CodegenState) -> ast.AST:
         if terms:
             indices = indices._replace(index_expr=expr_from_string(" + ".join(terms)))
     offset = indices.broadcast_offset(state, output_size)
+    if (
+        output_size
+        and not indices.block_shaped_offset
+        and not indices.needs_broadcast()
+    ):
+        # Every block-indexed dim has one element (``out[row, :]`` on an
+        # [N, 1] tensor), so no term of the offset has the region's dims and
+        # the pointer is a scalar.  The operands are broadcast to those dims
+        # below, and Triton's CAS wants the pointer's shape of them: a block
+        # shaped zero gives it the dims, as for a masked load.
+        env = CompileEnvironment.current()
+        zeros = env.backend.zeros_expr(
+            state.tile_strategy.shape_str(output_size), env.index_type()
+        )
+        offset = expr_from_string(f"{{offset}} + {zeros}", offset=offset)
 
     exp_ast, val_ast = _to_ast_values([exp_expr, val_expr])
     # One rounding of float scalars for a float tensor: the float rounding,

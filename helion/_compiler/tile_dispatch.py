@@ -12,6 +12,7 @@ from torch.utils._pytree import tree_leaves
 from .. import exc
 from .._utils import next_power_of_2
 from . import active_blocks
+from .ast_extension import expr_from_string
 from .compile_environment import CompileEnvironment
 from .compile_environment import _symint_sympy_expr
 from .compile_environment import _to_sympy
@@ -40,6 +41,7 @@ from .tile_strategy import host_grid_axes
 from .variable_origin import TensorSizeOrigin
 
 if TYPE_CHECKING:
+    import ast
     from collections.abc import Callable
     from collections.abc import ItemsView
     from collections.abc import Iterable
@@ -646,6 +648,22 @@ class TileStrategyDispatch:
     def shape_dims(self, shape: ShapeLike) -> list[str]:
         compacted_shapes = self.compact_shape(shape)
         return [s.size_str for s in compacted_shapes]
+
+    def one_element_block(
+        self, value: ast.AST, dims: ShapeLike, shape: ShapeLike
+    ) -> ast.AST | None:
+        """``value``, typed with one element (``dims``: one dim or more, each
+        the literal 1), as a block of the dims ``shape``: for a lowering
+        that would subscript the value by its typed dims.  None for a value
+        typed otherwise, and where the backend's code holds the typed dims
+        (``Backend.one_element_block_expr``).
+        """
+        if not dims or not all(isinstance(size, int) and size == 1 for size in dims):
+            return None
+        text = CompileEnvironment.current().backend.one_element_block_expr(
+            "{value}", self.shape_str(shape)
+        )
+        return None if text is None else expr_from_string(text, value=value)
 
     def physical_dims(self, shape: ShapeLike) -> list[list[int]]:
         """The logical dims of ``shape`` that each physical dimension holds.

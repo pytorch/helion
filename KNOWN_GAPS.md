@@ -3369,9 +3369,14 @@ these labelled lines.
 
 - Area: compiled kernels, Triton backend, the pointer lowering: an unmasked
   load whose subscript holds only scalars, `None`s and slices of one
-  element (`x[3, None]`, `x[row, None, None]`, `x[3:4]`), a consumer whose
-  code reads the load's rank, and a `bool` mask of one element that the
-  code holds as a block, at a pointer of fewer dims.
+  element (`x[3, None]`, `x[row, None, None]`, `x[3:4]`), the value that
+  an atomic other than `hl.atomic_cas` returns through such a subscript
+  (`hl.atomic_add(out, [row, slice(None)], 1)` on an `[N, 1]` tensor), a
+  consumer whose code reads the rank of either or takes its rank from
+  it (`torch.where`, `hl.join`), a block of one element beside tiles that
+  `flatten_loops` made one dim (a pointwise operand, a stored value, a
+  mask, an index tensor), and a `bool` mask of one element that the code
+  holds as a block, at a pointer of fewer dims.
 - What is wrong: such a load is typed with its dims of one element, and in
   Triton's code it is a scalar: no entry of the subscript gives the offset
   a shape (a masked load gets a block shaped zero for it). A consumer whose
@@ -3396,6 +3401,61 @@ these labelled lines.
   statement, a twin that fails). CuTe's code does not take this path: it
   stores the example above as eager does at blocks of [8, 4], [2, 2] and
   [1, 1] (its code run thread by thread on the CPU).
+
+  The value of an atomic through such a subscript is a scalar the same
+  way and fails in the same consumers (`w[tile_m, tile_n] + old` with
+  `old = hl.atomic_max(rows, [3, slice(None)], -1.0)` on an 8 x 1
+  tensor); `hl.atomic_cas` gives its pointer the region's dims, and its
+  value has them. A subscript and an `unsqueeze` that the kernel writes
+  are no such consumers (`old[None, :]`, `x[3, None].unsqueeze(0)`):
+  they take the scalar and give a block of the result's dims
+  (`TileStrategyDispatch.one_element_block`). The counts above are from
+  before that; their table was not compiled again. A second table, on a
+  B200 with those two: nine values of one element (five scalars of one
+  dim, among them an atomic's value and a `keepdim` sum of a 1-D tile,
+  which is a scalar as well; two scalars of two dims; an `hl.full`
+  block of each rank), 45 consumers and `flatten_loops` on and off, 732
+  cells, each compared with reference mode. 267 fail in Triton's
+  compilation (353 on origin/main), 435 have reference mode's result,
+  and Helion refuses 30 (an integer subscript of a value, a value of one
+  dim stored to two tiles). The scalars fail as a pointwise operand of
+  fewer dims than the result, in `expand` to another rank and as an
+  operand of `hl.atomic_cas` at tiles (the error above), in `view` and
+  in a sum, a mean, an `amax` and a `squeeze` along one of two dims
+  ("'dtype' object has no attribute 'numel'"), in a `cumsum` and in
+  `torch.stack` behind the value's dim ("invalid axis"), in `sort` and
+  `topk` ("list index out of range") and in `permute`; outside the
+  table, as an index tensor (`table[ids[3, None], tile]`, the error
+  above). A block of the value's dims, which the subscript gives and
+  `hl.full` builds, is one dim too many beside tiles that
+  `flatten_loops` made one, as a pointwise operand, a stored value and
+  a mask ("Expected pointer argument to have shape ..."):
+  `w[tile_m, tile_n] + x[3, None][None, :]` compiles at blocks of
+  [4, 4] and fails with the two tiles flattened, as
+  `w[tile_m, tile_n] + hl.full([1, 1], 2.0)` does on origin/main. So
+  does such a block as an index tensor under a subscript: with
+  `row = hl.full([1, 1], 0, dtype=torch.int64) + ids[3]`,
+  `table[row, cols[tile_m, tile_n], :]` compiles at blocks of [4, 4]
+  and fails with the tiles flattened.
+
+  Two consumers give a wrong result without an error. They take the
+  result's rank from their operands as the code holds them, so a scalar
+  that is typed with the leading dims loses them, and an op along such
+  a dim runs along the next one. On a B200, on origin/main as here,
+  with `x` of 1 to 8 and tiles of four:
+
+  ```python
+  kept = torch.where(x[tile] > 0, x[tile], x[1, None, None] * 0)
+  out[tile] = torch.cumsum(kept, 0)
+  ```
+
+  `kept` is typed `[1, 4]` and is `[4]` in the code: the cumsum along
+  dim 0 gives 1, 3, 6, 10 and 5, 11, 18, 26 where eager gives 1 to 8.
+  With an `hl.full([1, 1], 0.0)` block in the scalar's place the result
+  is eager's. `hl.join(x[1, None], x[2, None])` is typed `[1, 2]` and
+  is `[2]` in the code: `torch.cumsum` of it along dim 0, summed over
+  that dim and stored, gives `x[1]` and `x[1] + x[2]` where eager gives
+  `x[1]` and `x[2]`.
 
   The operands of one element. An assignment in eager drops the leading
   dims of one element that a value has beyond its target's, and a mask
@@ -3464,6 +3524,27 @@ these labelled lines.
   code, compile today because Triton splats a scalar: a reshape of every
   operand that is typed with one element would fail them, and none
   leaves the mask of `hl.full` a block of more dims than its pointer.
+
+  The correction in the consumers was built as well: each lowering that
+  reads such a value's rank reshapes it to no dims, which Triton takes
+  of a scalar and of a block alike, and broadcasts that to the dims it
+  needs. It took a rule in each of them (the subscript and `unsqueeze`,
+  `view`, `expand`, the pointwise operands, `torch.where`, the reshape
+  of a pointwise reduction, scans, `permute`, `torch.stack`, `sort`,
+  `topk`, `gather`, `hl.join`, index tensors, the operands of stores,
+  atomics, `hl.atomic_cas` and masks, a stack tensor's mask and the
+  value of a tensor descriptor), changed the code of kernels that
+  compile today, and in three reviews in a row failed kernels that
+  origin/main gets right, where `flatten_loops` makes tiles one dim or
+  where another operand holds another rank than its type has:
+  `torch.cumsum(torch.where(x[tile] > 0, x[tile], hl.full([1, 1],
+  0.0)), 0)` summed along the tile, and `table[ids[3, None, None],
+  cols[tile_m, tile_n]]` and `hl.join(w[tile_m, tile_n],
+  x[3, None, None])` ended under `flatten_loops` in "Expected pointer
+  argument to have shape ...". Its rule for a block pointer runs only
+  under a Triton older than the 3.9 these tables were compiled with.
+  The subscript and the `unsqueeze` stand alone: they have one operand,
+  and their result's dims are all of one element.
 - Pinned by: none.
 
 ## and-or-of-symbolic-numbers-in-device-code

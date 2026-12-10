@@ -2420,6 +2420,127 @@ class TestRefEagerMisc(TestCase):
         torch.testing.assert_close(out, torch.where(x > 0, x, 0.0), rtol=0, atol=0)
         torch.testing.assert_close(out2, torch.where(w > 0, w, 0.0), rtol=0, atol=0)
 
+    def test_masked_store_value_with_leading_dims_of_one_element(self):
+        """A masked ``hl.store`` takes a value that has dims of one element
+        ahead of the stored elements' without them, as it takes its mask and
+        as compiled code takes the value: a value read over dims of one
+        element has them (``flags[row, :, :] + 1``).  The value is indexed
+        with the mask, and the store raised ``shape mismatch`` on such a
+        value.  The dims that a short subscript leaves alone stay the
+        value's."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_tiles(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(out.size(0), block_size=4):
+                first = tile.begin
+                hl.store(
+                    out,
+                    [tile],
+                    flags[first, :, :] + 1,
+                    extra_mask=flags[first, :, :] > 3,
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_at_loaded_rows(
+            out: torch.Tensor, rows: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            # A 0-d index tensor beside a mask and a value of one dim.
+            for tile in hl.tile(rows.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out,
+                    [rows[row]],
+                    flags[row, :, 0] + 1,
+                    extra_mask=flags[row, :, 0] > 3,
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_at_rows(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            # No index tensor: the value of two dims of one element is one
+            # element, under a 0-d mask.
+            for tile in hl.tile(out.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out, [row], flags[row, :, :] + 1, extra_mask=flags[row, 0, 0] > 3
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_rows(
+            out: torch.Tensor, src: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            # Tiles of one row: the value's leading dim is a row of the
+            # stored elements, and stays.
+            for tile in hl.tile(out.size(0), block_size=1):
+                hl.store(out, [tile], src[tile, :] + 1, extra_mask=keep[tile] > 0)
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_row_under_wide_mask(
+            out: torch.Tensor, src: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            # No index tensor and a mask of two elements, which then are the
+            # stored elements' dim: the value's row dim stays.
+            for _ in hl.grid(1):
+                hl.store(out, [0], src[:, :], extra_mask=keep[:] > 0)
+            return out
+
+        with assert_ref_eager_mode():
+            flags = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None, None]
+            first = torch.arange(8, device=DEVICE, dtype=torch.int32) // 4 * 4
+            zeros = torch.zeros(8, device=DEVICE, dtype=torch.int32)
+            torch.testing.assert_close(
+                store_tiles(zeros.clone(), flags), torch.where(first > 3, first + 1, 0)
+            )
+            rows = torch.tensor([7, 5, 3, 1, 6, 4, 2, 0], device=DEVICE)
+            expected = zeros.clone()
+            expected[rows[4:]] = flags[4:, 0, 0] + 1
+            torch.testing.assert_close(
+                store_at_loaded_rows(zeros.clone(), rows, flags), expected
+            )
+            rows = torch.arange(8, device=DEVICE, dtype=torch.int32)
+            torch.testing.assert_close(
+                store_at_rows(zeros.clone(), flags), torch.where(rows > 3, rows + 1, 0)
+            )
+            src = torch.arange(32, device=DEVICE, dtype=torch.int32).reshape(8, 4)
+            keep = torch.tensor([1, 0, 1, 1, 0, 0, 1, 0], device=DEVICE)
+            torch.testing.assert_close(
+                store_rows(torch.zeros_like(src), src, keep),
+                torch.where(keep[:, None] > 0, src + 1, 0),
+            )
+            src = torch.tensor([[7, 0]], device=DEVICE, dtype=torch.int32)
+            keep = torch.tensor([1, 0], device=DEVICE)
+            torch.testing.assert_close(
+                store_row_under_wide_mask(torch.zeros_like(src), src, keep), src
+            )
+
+    def test_load_mask_with_leading_dims_of_one_element(self):
+        """A masked ``hl.load`` takes a mask that has dims of one element
+        ahead of the loaded elements' without them, as the store takes its
+        mask and as compiled code takes this one: the value has the
+        elements' dims.  With the mask's dims it was ``[1, 4]`` beside a
+        tile of four, and its sum over the first dim the four elements."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def sum_tiles(
+            out: torch.Tensor, x: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            for tile in hl.tile(out.size(0), block_size=4):
+                first = tile.begin
+                kept = hl.load(x, [tile], extra_mask=flags[first, :, :] > 3)
+                out[tile] = kept.sum(0)
+            return out
+
+        with assert_ref_eager_mode():
+            x = torch.arange(1, 9, device=DEVICE, dtype=torch.int32)
+            flags = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None, None]
+            result = sum_tiles(torch.zeros_like(x), x, flags)
+            # The first tile's mask does not hold; the second sums 5..8.
+            expected = torch.tensor([0, 0, 0, 0, 26, 26, 26, 26], device=DEVICE)
+            torch.testing.assert_close(result, expected.to(torch.int32))
+
     @pytest.mark.cpu_only
     def test_store_through_none_refuses_a_value_of_too_few_dims(self):
         """A ``None`` of the index adds a dim of one element to the elements
