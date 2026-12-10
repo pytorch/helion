@@ -21,6 +21,8 @@ from helion._compiler.cute.memory_ops import _cute_tile_packet_is_aligned
 from helion._compiler.cute.memory_ops import (
     register_persistent_vec_alignment_specializations,
 )
+from helion._testing import DEVICE
+from helion._testing import skipIfNotCUDA
 from helion._testing.binding_state import with_binding_state
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -379,3 +381,95 @@ def test_grid_lane_flush_uses_packet_from_deferred_hoist(enabled: bool) -> None:
         ).to_code(config)
     assert ("_cute_signed_bitfield_to_bf16_packed(" in code) is enabled
     assert ("_tile_store_vals_0_0 = []" in code) is not enabled
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _high_nibble_to_bf16_row(packed: torch.Tensor) -> torch.Tensor:
+    """``_high_nibble_to_bf16`` into a one-row output: the store has its lane
+    coordinate second, the load has only the one."""
+    out = torch.empty([1, packed.numel()], dtype=torch.bfloat16, device=packed.device)
+    for tile in hl.tile(packed.numel()):
+        out[0, tile] = (packed[tile] >> 4).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _first_column_high_nibble_to_bf16_row(packed: torch.Tensor) -> torch.Tensor:
+    """The same of the first column of a column-major ``packed``: the load
+    has its lane coordinate first, the store second."""
+    n = packed.size(0)
+    out = torch.empty([1, n], dtype=torch.bfloat16, device=packed.device)
+    for tile in hl.tile(n):
+        out[0, tile] = (packed[tile, 0] >> 4).to(torch.bfloat16)
+    return out
+
+
+def _packet_flush_config() -> helion.Config:
+    return helion.Config(
+        block_sizes=[1024],
+        num_threads=[128],
+        cute_vector_widths=[8],
+        cute_lane_layouts=["blocked"],
+        cute_signed_bitfield_bf16=True,
+    )
+
+
+# A load whose lane coordinate is not at the store's position, 1: its only
+# coordinate, or the first of a column-major view (the shape is transposed).
+_OTHER_LANE_POSITIONS = [
+    pytest.param(_high_nibble_to_bf16_row, (4096,), False, id="rank_1_load"),
+    pytest.param(
+        _first_column_high_nibble_to_bf16_row,
+        (4, 4096),
+        True,
+        id="column_major_load",
+    ),
+]
+
+
+@pytest.mark.parametrize(("kernel", "shape", "transposed"), _OTHER_LANE_POSITIONS)
+def test_deferred_hoist_records_the_lane_position_of_its_own_load(
+    kernel: helion.Kernel, shape: tuple[int, ...], transposed: bool
+) -> None:
+    """The grid emits the hoist after the store was admitted too, when the lane
+    context holds the store's lane position.
+
+    The packet's record takes the position of its own load
+    (``signed_bitfield.record_signed_byte_packet``) and the flush finds the
+    packet through the store's own.  The record used to read the context's
+    position: past the one coordinate of the rank-1 load, which raised, and
+    at the constant coordinate of the column-major load, which is no store's
+    lane coordinate, so that store converted each lane on its own.
+    """
+    packed = torch.empty(shape, dtype=torch.int8)
+    if transposed:
+        packed = packed.t()
+    with mock_cuda_unavailable():
+        code = cpu_bind(kernel, (packed,)).to_code(_packet_flush_config())
+    assert (
+        "_cute_store_u16_vec(out.iterator"
+        " + cutlass.Int32(0) * cutlass.Int32(out.layout.stride[0])"
+        " + cutlass.Int32(lane_base_0) * cutlass.Int32(out.layout.stride[1]),"
+        " _cute_signed_bitfield_to_bf16_packed("
+    ) in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(("kernel", "shape", "transposed"), _OTHER_LANE_POSITIONS)
+def test_packet_flush_of_a_load_at_another_lane_position_matches_reference(
+    kernel: helion.Kernel, shape: tuple[int, ...], transposed: bool
+) -> None:
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("signed-byte BF16 packets are restricted to sm_100a")
+    # The flush converts the load's whole packet: its lanes are the store's.
+    packed = torch.randint(-128, 128, shape, dtype=torch.int8, device=DEVICE)
+    if transposed:
+        packed = packed.t()
+    config = _packet_flush_config()
+    bound = kernel.bind((packed,))
+    code = bound.to_code(config)
+    assert "_cute_signed_bitfield_to_bf16_packed(" in code, code
+    out = bound.compile_config(config)(packed)
+    expected = (packed.reshape(4096, -1)[:, 0] >> 4).to(torch.bfloat16)
+    torch.testing.assert_close(out[0], expected, rtol=0, atol=0)

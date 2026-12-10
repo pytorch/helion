@@ -195,7 +195,7 @@ def sequence_reduction_expr(
         or total > 1024
         or total % threads
         or not linear
-        or emitter._lane_reduce_cluster_n() != 1
+        or emitter._lane_reduce_cluster_n(state) != 1
         or any(size != sizes.get(dimension, 1) for dimension, size in enumerate(launch))
     ):
         raise exc.BackendUnsupported(

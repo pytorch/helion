@@ -8,8 +8,8 @@ kernel's stores provably cover everything but that remainder and the kernel
 never reads the tensor, the fill commutes with the kernel's own work, so the
 kernel writes it: every thread of every CTA stores its share of the region
 at the end of the body (:func:`_cute_remainder_fill`) and the host statement
-is dropped. The value is exact (a constant representable in the dtype), so
-numerics are unchanged.
+is dropped. The value is exact (a finite constant representable in the
+dtype), so numerics are unchanged.
 
 Admission (built on the zero-fill coverage proof): a host statement after
 the last device loop ``name[...] = <int or float constant>`` whose slices are
@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -109,6 +110,10 @@ def _exact_in_dtype(value: float, dtype: torch.dtype) -> bool:
     if dtype not in _DTYPES:
         return False
     if not dtype.is_floating_point and type(value) is not int:
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        # ``1e309`` is infinity, which the device call's ``value=`` cannot
+        # spell: its literal reads ``inf``, a name of nothing.
         return False
     try:
         converted = torch.tensor(value, dtype=dtype).item()

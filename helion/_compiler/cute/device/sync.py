@@ -32,6 +32,7 @@ from typing import cast
 import cutlass
 from cutlass import Float32
 from cutlass import Int32
+from cutlass import Int64
 from cutlass._mlir.dialects import llvm
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import T
@@ -213,6 +214,40 @@ def store_shared_remote_f32(
         ],
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [$0], $1, [$2];",
         "r,f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+    )
+
+
+@dsl_user_op
+def store_shared_remote_i64(
+    val: Int64,
+    smem_ptr: cute.Pointer,
+    mbar_ptr: cute.Pointer,
+    peer_cta_rank_in_cluster: Int32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """Store one i64 into another CTA's SMEM and complete the mbarrier tx
+    (eight bytes).  ``smem_ptr`` must be 8-byte aligned (allocate the
+    receive buffer as ``Int64`` slots)."""
+
+    remote_smem_ptr_i32 = _set_block_rank(
+        smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip
+    ).ir_value()
+    remote_mbar_ptr_i32 = _set_block_rank(
+        mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip
+    ).ir_value()
+    llvm.inline_asm(
+        None,
+        [
+            remote_smem_ptr_i32,
+            Int64(val).ir_value(loc=loc, ip=ip),
+            remote_mbar_ptr_i32,
+        ],
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.s64 [$0], $1, [$2];",
+        "r,l,r",
         has_side_effects=True,
         is_align_stack=False,
     )

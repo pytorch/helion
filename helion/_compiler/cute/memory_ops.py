@@ -1137,8 +1137,9 @@ def _cute_register_unroll_vec_hoist(
         return None
     scope, definitions = proof
     _cute_relocate_above_vloop(scope, definitions.moved)
-    # Looped reductions expose their reduction index directly in the last
-    # position, so replacing that component is sufficient.
+    # The proof holds only where the last coordinate is the reduction index
+    # (a site that has it elsewhere, as the rows of a column-major view do,
+    # keeps its scalar loads), so replacing that component is sufficient.
     emitter = LanePacketEmitter(context)
     base_ptr_expr = emitter.base_pointer(tensor_name, index_exprs, len(index_exprs) - 1)
     # A mask predicates the whole packet.  Outer terms such as the row mask
@@ -4925,6 +4926,7 @@ def _(state: CodegenState) -> ast.AST:
                     site.index_exprs,
                     site.mask_expr,
                     site=store_site,
+                    lane_pos=lane_axis_pos,
                 )
                 base_ptr_override: str | None = None
                 if flat_rows is None and site.index_exprs[
@@ -5078,6 +5080,7 @@ def _(state: CodegenState) -> ast.AST:
                         ast.unparse(value),
                         flush_mask,
                         tensor.dtype,
+                        lane_axis_pos=vec_ctx.lane_axis_pos,
                     )
                 if append_stmt is not None:
                     state.add_statement(append_stmt)
@@ -5524,7 +5527,7 @@ def _cute_component_lane_extent(
         or strategy.mma_mode
         or block_id not in strategy.block_ids
         or block_id in strategy.inactive_block_ids
-        or strategy.lane_context(block_id).cluster_n > 1
+        or strategy.lane_cluster_n(block_id) > 1
     ):
         return None
     lane_var = strategy._lane_var_by_block.get(block_id)
@@ -6295,7 +6298,7 @@ def _cute_lane_base_is_vec_aligned(
         return False
     if strategy._elements_per_thread_for_block(block_id) % vec_width != 0:
         return False
-    cluster_n = strategy.lane_context(block_id).cluster_n
+    cluster_n = strategy.lane_cluster_n(block_id)
     if cluster_n > 1 and (static_block // cluster_n) % vec_width != 0:
         return False
     return _cute_tile_begins_at_multiple(owner, block_id, vec_width)
@@ -7545,6 +7548,9 @@ class CuteVectorAccess(NamedTuple):
 
     ``mode`` is ``"unroll"`` (per-element scalar bitcast inside a constexpr
     V-loop) on a reduction lane loop or ``"tile_unroll"`` on a tile lane loop.
+    ``lane_axis_pos`` is the ``index_exprs`` position of the lane coordinate,
+    on the tensor's stride-1 dim: the last one for a row-major tensor, an
+    earlier one for a column-major view or ahead of a unit dim.
     ``flat_rows`` is set when a flattened multi-dim tile's packet must be
     addressed at the tensor element its lane base decodes to rather than by
     the flat lane base (``_cute_flat_row_packet``): the emitters take the
@@ -7554,6 +7560,7 @@ class CuteVectorAccess(NamedTuple):
     vec_width: int
     block_id: int
     mode: str
+    lane_axis_pos: int
     flat_rows: FlatRowPacket | None = None
     # True when a 1-D tile store uses a flat-row shifted index
     # (``match_cute_flat_row_tile_index``) whose shift terms are V-multiples.
@@ -8010,7 +8017,7 @@ def _cute_vector_load_ctx(
             # first element (``_cute_register_unroll_vec_hoist``); a packet
             # store runs under its guard.
             return None
-        return CuteVectorAccess(vec_width, inner_block_id, "unroll")
+        return CuteVectorAccess(vec_width, inner_block_id, "unroll", lane_axis_pos)
     # CuTe N-D tile strategy with lane loops: vec is set up per-block in
     # ``PerThreadNDTileStrategy.__init__`` when the autotuner picks
     # ``cute_vector_widths[block_id]`` > 1 and EPT is divisible by V.  The
@@ -8196,7 +8203,12 @@ def _cute_vector_load_ctx(
         # position 0.
         context.lane_axis_pos = lane_axis_pos
         return CuteVectorAccess(
-            vec_width, inner_block_id, "tile_unroll", flat_rows, flat_row_shifted
+            vec_width,
+            inner_block_id,
+            "tile_unroll",
+            lane_axis_pos,
+            flat_rows,
+            flat_row_shifted,
         )
     return None
 
@@ -8330,6 +8342,21 @@ def _cute_scalar_load_through_pointer(
     return f"({pointer}).load()"
 
 
+def cute_first_unit_stride_dim(tensor: torch.Tensor) -> int | None:
+    """The first dim of ``tensor`` with a plain ``int`` stride of 1 (a
+    symbolic stride is not specialized here), or None: the dim along which
+    ``_cute_sinkable_tile_wrapper`` takes a tile access as a packet.  A seed
+    that counts on that packet asks for the same dim."""
+    return next(
+        (
+            dim
+            for dim in range(tensor.ndim)
+            if isinstance(tensor.stride(dim), int) and tensor.stride(dim) == 1
+        ),
+        None,
+    )
+
+
 def _cute_sinkable_tile_wrapper(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -8374,15 +8401,7 @@ def _cute_sinkable_tile_wrapper(
         or "None" in index_exprs
     ):
         return None
-    # A plain ``int`` stride of 1: a symbolic stride is not specialized here.
-    stride1_dim = next(
-        (
-            dim
-            for dim in range(tensor.ndim)
-            if isinstance(tensor.stride(dim), int) and tensor.stride(dim) == 1
-        ),
-        None,
-    )
+    stride1_dim = cute_first_unit_stride_dim(tensor)
     if stride1_dim is None:
         return None
     tensor_dim = 0

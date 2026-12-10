@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.zero_fill_kernels import ZERO_FILL_KERNEL_PREFIX
 from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import stage_sources
 from helion.autotuner import PowerOfTwoFragment
 import helion.language as hl
 
@@ -33,11 +36,12 @@ def _host_code(
     *args: object,
     backend: str = "cute",
     overrides: dict[str, object] | None = None,
+    static_shapes: bool = True,
 ) -> str:
     kernel = helion.kernel(
         fn,
         backend=backend,
-        static_shapes=True,
+        static_shapes=static_shapes,
         autotune_effort="full",
         ignore_warnings=[helion.exc.TensorOperationInWrapper],
     )
@@ -405,6 +409,117 @@ def _store_under_partial_loop_not_indexing_it(
     return out
 
 
+def _store_under_an_unindexed_grid_axis(x: torch.Tensor, repeats: int) -> torch.Tensor:
+    # The stores cover ``out`` whenever they run, and with ``repeats == 0``
+    # the launcher starts no CTA.
+    out = torch.zeros_like(x)
+    for tile, _repeat in hl.tile([x.size(0), repeats]):
+        out[tile] = x[tile] * 2
+    return out
+
+
+def _store_under_an_unindexed_inner_loop(x: torch.Tensor, repeats: int) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for tile in hl.tile(x.size(0)):
+        for _repeat in hl.tile(repeats):
+            out[tile] = x[tile] * 2
+    return out
+
+
+def _store_under_a_root_grid_stepping_forward(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for _index in hl.grid(0, 4, 2):
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] * 2
+    return out
+
+
+def _store_under_a_root_grid_of_an_argument_step(
+    x: torch.Tensor, step: int
+) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for _index in hl.grid(0, 4, step):
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] * 2
+    return out
+
+
+def _prefix_rows_under_an_unindexed_grid_axis(
+    x: torch.Tensor, repeats: int
+) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for tile_m, tile_n, _repeat in hl.tile([x.size(0) - 1, x.size(1), repeats]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * 2
+    out[-1, :] = 0
+    return out
+
+
+def _phases_under_an_unindexed_grid_axis(x: torch.Tensor, repeats: int) -> torch.Tensor:
+    tmp = torch.zeros_like(x)
+    out = torch.empty_like(x)
+    for tile, _repeat in hl.tile([x.size(0), repeats]):
+        tmp[tile] = x[tile] * 2
+    hl.barrier()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = tmp[tile]
+    return out
+
+
+def _prefix_rows_loaded_before_the_host_fill(x: torch.Tensor) -> torch.Tensor:
+    # The second phase loads the last row, which the host writes only after
+    # the kernel.
+    tmp = torch.zeros_like(x)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0) - 1):
+        tmp[tile] = x[tile] * 2
+    hl.barrier()
+    for tile in hl.tile(x.size(0)):
+        out[tile] = tmp[tile]
+    tmp[-1] = 0
+    return out
+
+
+def _prefix_rows_loaded_through_a_join(
+    x: torch.Tensor, flag: int
+) -> tuple[torch.Tensor, ...]:
+    # The kernel loads the last row through ``alias``, which is ``out`` on
+    # one branch: the fake tensor of the join has a storage of its own, and
+    # only its origins say what it may be.
+    out = torch.ones_like(x)
+    if flag:
+        alias = out
+    else:
+        alias = x
+    seen = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0) - 1):
+        for tile_n in hl.tile(x.size(1)):
+            out[tile_m, tile_n] = x[tile_m, tile_n] * 2
+            seen[tile_m, tile_n] = x[tile_m, tile_n] + alias[x.size(0) - 1, tile_n]
+    out[-1, :] = 0
+    return out, seen
+
+
+def _prefix_rows_of_an_overlapping_view(x: torch.Tensor) -> torch.Tensor:
+    # With strides (1, 64) the stored ``out[0, 1]`` and the remainder's
+    # ``out[64, 0]`` are one address.
+    buffer = torch.ones([x.size(0) + 64], dtype=x.dtype, device=x.device)
+    out = buffer.as_strided((x.size(0), x.size(1)), (1, 64))
+    for tile_m in hl.tile(x.size(0) - 1):
+        for tile_n in hl.tile(x.size(1)):
+            out[tile_m, tile_n] = x[tile_m, tile_n] * 2
+    out[-1, :] = 0
+    return out
+
+
+def _prefix_rows_ahead_of_an_infinite_fill(x: torch.Tensor) -> torch.Tensor:
+    # ``1e309`` is infinity, a constant that reads ``inf`` in generated code.
+    out = torch.empty([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([x.size(0), x.size(1)]):
+        out[tile_m, tile_n] = x[tile_m, tile_n] + 1
+    out[-1, :] = 1e309
+    return out
+
+
 def _host_chained_ranges(x: torch.Tensor, split: int) -> torch.Tensor:
     # Host integer bounds chain the same way.
     out = torch.zeros_like(x)
@@ -661,6 +776,55 @@ def test_tile_id_workspace_in_ordered_phase_launches_drops_the_fill() -> None:
     assert "tmp = torch.zeros(" not in code
 
 
+@pytest.mark.parametrize(
+    ("k", "allocation"),
+    [(1024, "tmp = torch.empty(("), (100, "tmp = torch.zeros((")],
+)
+def test_ordered_phase_launches_fill_the_shared_workspace_once(
+    k: int, allocation: str
+) -> None:
+    # ``cute_pdl`` launches a kernel's surviving zero fills as fill kernels
+    # (host_zero_fill_launches).  Each ordered-phase stage is generated from
+    # the whole host prelude and judges ``tmp``'s fill against its own root:
+    # the summing stage only loads ``tmp``, so the fill survives there, and a
+    # fill kernel launched by that stage would zero the partial products the
+    # stage before it stored.  The workspace and its fill are the wrapper's:
+    # ``empty`` when the K tiles cover every slot (k = 1024), the memset when
+    # they do not (k = 100), and no stage fills it again.
+    a = torch.empty((128, k), dtype=torch.float32)
+    b = torch.empty((k, 256), dtype=torch.float32)
+    code = _host_code(
+        _split_k_workspace, a, b, overrides={"pid_type": "flat", "cute_pdl": True}
+    )
+    stages = stage_sources(code)
+    assert len(stages) == 2
+    # The wrapper's source holds the stage modules as literals.
+    assert ZERO_FILL_KERNEL_PREFIX not in code
+    assert code.count("tmp = torch.") == 1
+    assert allocation in code
+    for index, stage in enumerate(stages):
+        definitions = {
+            node.name: node
+            for node in ast.parse(stage).body
+            if isinstance(node, ast.FunctionDef)
+        }
+        host = definitions[f"_split_k_workspace__region_{index}"]
+        launches = [
+            ast.unparse(statement)
+            for statement in host.body
+            if "_launcher(" in ast.unparse(statement)
+        ]
+        kernel = f"_helion__split_k_workspace__region_{index}"
+        assert len(launches) == 1 and launches[0].startswith(f"_launcher({kernel},")
+        # Without a fill kernel ahead of it the stage's kernel waits for its
+        # predecessor before anything else: no late wait below operand loads.
+        assert f"{kernel}._helion_cute_use_pdl = True" in stage
+        assert (
+            ast.unparse(definitions[kernel].body[0])
+            == "cute.arch.griddepcontrol_wait()"
+        )
+
+
 @pytest.mark.parametrize("fn", [_scalar_tile_end_store, _scalar_tile_begin_store])
 def test_scalar_tile_begin_end_stores_keep_the_fill(fn: Callable[..., object]) -> None:
     # ``tile.end`` / ``tile.begin`` resolve to the tile's block id through
@@ -806,6 +970,121 @@ def test_stores_chaining_in_two_dimensions_keep_the_fill() -> None:
     assert "out = torch.zeros_like(y)" in code
     code = _host_code(_chain_in_one_of_two_inner_dimensions, offsets, y)
     assert "out = torch.empty_like(y)" in code
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [_store_under_an_unindexed_grid_axis, _store_under_an_unindexed_inner_loop],
+)
+def test_store_under_a_loop_of_an_argument_extent_keeps_the_fill(
+    fn: Callable[..., object],
+) -> None:
+    # ``repeats`` is an ``int`` argument.  At 0 the grid has no CTA (or the
+    # inner loop no tile) and nothing is stored: the zeros are the result.
+    code = _host_code(fn, torch.empty(64), 3)
+    assert "out = torch.zeros_like(x)" in code
+
+
+@pytest.mark.parametrize(
+    ("fn", "arguments"),
+    [
+        (_store_under_a_root_grid_stepping_forward, ()),
+        (_store_under_a_root_grid_of_an_argument_step, (2,)),
+    ],
+)
+def test_store_under_a_stepped_root_grid_it_does_not_index(
+    fn: Callable[..., object], arguments: tuple[int, ...]
+) -> None:
+    # A root counts as running a tile only when it starts at 0 with a step
+    # of 1 (``_block_runs_a_tile``): a literal step of 2 over ``[0, 4)`` is
+    # not counted, and an ``int`` argument may be negative.
+    code = _host_code(fn, torch.empty(64), *arguments)
+    assert "out = torch.zeros_like(x)" in code
+
+
+def test_prefix_rows_under_a_grid_that_may_be_empty_keep_both_fills() -> None:
+    # Neither proof holds for a store that may not run: the zeros stay, and
+    # the host keeps the fill of the last row (host_remainder_fills).
+    code = _host_code(
+        _prefix_rows_under_an_unindexed_grid_axis, torch.empty((65, 32)), 3
+    )
+    assert "out = torch.zeros_like(x)" in code
+    assert "out[-1, :] = 0" in code
+    assert "_cute_remainder_fill(" not in code
+
+
+def test_ordered_phase_launches_keep_the_fill_of_a_phase_that_may_not_run() -> None:
+    # No stage of a ``cute_pdl`` bundle fills the shared workspace, so the
+    # wrapper's proof decides alone.  With ``repeats == 0`` the storing phase
+    # launches no CTA and the loading phase reads the zeros.
+    code = _host_code(
+        _phases_under_an_unindexed_grid_axis,
+        torch.empty(64),
+        3,
+        overrides={"pid_type": "flat", "cute_pdl": True},
+    )
+    assert len(stage_sources(code)) == 2
+    assert ZERO_FILL_KERNEL_PREFIX not in code
+    assert code.count("tmp = torch.") == 1
+    assert "tmp = torch.zeros_like(x)" in code
+
+
+def test_prefix_rows_loaded_by_a_later_phase_keep_the_fill() -> None:
+    # The barrier orders the stores of the first rows before the loads, but
+    # the host fills the last row after the kernel: the second phase reads
+    # the factory's zeros there.
+    code = _host_code(_prefix_rows_loaded_before_the_host_fill, torch.empty(65))
+    assert "tmp = torch.zeros_like(x)" in code
+    assert "tmp[-1] = 0" in code
+
+
+@pytest.mark.parametrize(
+    ("rows", "static_shapes"),
+    [(1, True), (65, False)],
+    ids=["no row to store", "a dynamic row count"],
+)
+def test_host_keeps_the_remainder_fill_of_a_launch_that_may_be_empty(
+    rows: int, static_shapes: bool
+) -> None:
+    # A grid without a tile launches no CTA, and a fill moved into the kernel
+    # would not run: for an ``x`` of one row the host's fill is the only
+    # write of ``out``, and a dynamic row count is a symbol also where it is
+    # 1.  The zeros still go: the stores and the host's fill cover ``out``.
+    code = _host_code(
+        _prefix_rows_with_host_fill,
+        torch.empty((rows, 32)),
+        static_shapes=static_shapes,
+    )
+    assert "out = torch.empty_like(x)" in code
+    assert "out[-1, :] = 0" in code
+    assert "_cute_remainder_fill(" not in code
+
+
+@pytest.mark.parametrize(
+    ("fn", "arguments"),
+    [
+        (_prefix_rows_loaded_through_a_join, (torch.empty((65, 32)), 1)),
+        (_prefix_rows_of_an_overlapping_view, (torch.empty((65, 2)),)),
+    ],
+)
+def test_host_keeps_the_remainder_fill_of_rows_reached_otherwise(
+    fn: Callable[..., object], arguments: tuple[object, ...]
+) -> None:
+    # A fill moved into the kernel runs beside what the kernel does: a load
+    # of the last row through a name that one branch binds to ``out``, and a
+    # store to an address the remainder shares in a view the wrapper lays
+    # out over itself.
+    code = _host_code(fn, *arguments)
+    assert "out[-1, :] = 0" in code
+    assert "_cute_remainder_fill(" not in code
+
+
+def test_host_keeps_an_infinite_remainder_fill() -> None:
+    # The device call spells the fill value as its literal, and infinity has
+    # none: ``value=inf`` names nothing in the generated module.
+    code = _host_code(_prefix_rows_ahead_of_an_infinite_fill, torch.empty((64, 32)))
+    assert "out[-1, :] = 1e309" in code
+    assert "_cute_remainder_fill(" not in code
 
 
 def test_chained_ranges_triton_host_code_is_unchanged() -> None:

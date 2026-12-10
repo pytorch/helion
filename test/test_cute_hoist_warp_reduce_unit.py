@@ -296,6 +296,17 @@ def test_cluster_reduce_placement_counts_any_range_spelling(
         validate_cluster_reduce_placement(body.body, {"N": 1})
 
 
+def test_cluster_reduce_placement_refuses_a_while() -> None:
+    """A device ``while`` repeats its body a number of times only the run
+    knows, so a cluster reduce inside one is refused like one in a ``for``
+    of several trips."""
+    body = ast.parse(
+        "while again:\n    x = _cute_grouped_reduce_cluster(y)\n    again = x < 0\n"
+    )
+    with pytest.raises(exc.BackendUnsupported, match="exactly once per kernel"):
+        validate_cluster_reduce_placement(body.body, None)
+
+
 if __name__ == "__main__":
     import unittest
 

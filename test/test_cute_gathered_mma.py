@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import itertools
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -13,7 +15,16 @@ from helion._compiler.cute.collective_matmul import _region_write_roots
 from helion._compiler.cute.gathered_mma import GatherTensorFacts
 from helion._compiler.cute.gathered_mma import _expanded
 from helion._compiler.cute.gathered_mma import analyze_gathered_mma_region
+from helion._compiler.cute.gathered_mma_codegen import _hoist_group_metadata_loads
+from helion._compiler.cute.gathered_mma_codegen import _row_limit
 from helion._testing import import_example
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import load_generated_module
+import helion.language as hl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 moe_matmul_ogs = import_example("moe_matmul_ogs").moe_matmul_ogs
 
@@ -277,6 +288,339 @@ def test_known_tensor_shape_metadata_is_integer() -> None:
         "if active and row_mask and column_mask and starts.shape[0] > 0:",
     )
     assert analyze(source) is not None
+
+
+# The next group's count, as the fixture writes it and as the region expands it.
+_NEXT_COUNT = "(lengths.iterator + cutlass.Int32(group + 1) * cutlass.Int32(lengths.layout.stride[0])).load()"
+_EXPANDED_NEXT_COUNT = _NEXT_COUNT.replace(
+    "group", "cutlass.Int32(cute.arch.block_idx()[0]) % groups"
+)
+_SITE = SimpleNamespace(m_index="m")
+_STORE_TEST = "if active and row_mask and column_mask:"
+
+
+def _hoist(plan):
+    counter = itertools.count()
+    statements, region = _hoist_group_metadata_loads(
+        plan,
+        _SITE,
+        SimpleNamespace(new_var=lambda name: f"{name}_{next(counter)}"),
+    )
+    return [ast.unparse(ast.fix_missing_locations(item)) for item in statements], region
+
+
+@pytest.mark.parametrize(
+    ("term", "bound_ahead"),
+    [
+        # A masked load: the last group has no next one.
+        pytest.param(
+            f"m + ({_NEXT_COUNT} if group + 1 < groups else cutlass.Int32(0)) >= 0",
+            False,
+            id="group_mask",
+        ),
+        # The address is free of the row, the mask is not.
+        pytest.param(
+            f"m + ({_NEXT_COUNT} if m < 3 else cutlass.Int32(0)) >= 0",
+            False,
+            id="row_mask",
+        ),
+        # No guard: CuTe evaluates both operands of a runtime ``or``, and the
+        # operand behind the literal that cannot end one.
+        pytest.param(f"m + {_NEXT_COUNT} >= 0", True, id="unguarded"),
+        pytest.param(f"(m < 3 or m + {_NEXT_COUNT} >= 0)", True, id="runtime_or"),
+        pytest.param(f"(False or m + {_NEXT_COUNT} >= 0)", True, id="literal_or"),
+        # Issued in every row beside its masked twin: one local serves both.
+        pytest.param(
+            f"m + ({_NEXT_COUNT} if group + 1 < groups else cutlass.Int32(0)) + {_NEXT_COUNT} >= 0",
+            True,
+            id="masked_and_unguarded",
+        ),
+    ],
+)
+def test_metadata_load_is_bound_ahead_only_where_every_row_issues_it(
+    term: str, bound_ahead: bool
+) -> None:
+    plan = analyze(SOURCE.replace(_STORE_TEST, f"{_STORE_TEST[:-1]} and {term}:"))
+    assert plan is not None
+    statements, region = _hoist(plan)
+    # The kernel's own registers hold the group's offset and count.
+    assert statements[:2] == [
+        "gathered_group_meta_0 = begin",
+        "gathered_group_meta_1 = count",
+    ]
+    # A load of the pipeline's own waits for the M loop to have a row, as
+    # the kernel's does.
+    fresh = (
+        f"gathered_group_meta_2 = {_EXPANDED_NEXT_COUNT}"
+        " if 0 < cutlass.Int32(maximum) else cutlass.Int32(0)"
+    )
+    assert statements[2:] == [fresh] * bound_ahead
+    predicate = ast.unparse(region.row_predicate)
+    assert (_EXPANDED_NEXT_COUNT in predicate) != bound_ahead
+    assert ("gathered_group_meta_2" in predicate) == bound_ahead
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # A trace-time ``False`` ends the inner ``and`` in the kernel. The
+        # scatter's flat conjunction would evaluate what stands behind it: a
+        # load, a division.
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and (False and m + {_NEXT_COUNT} >= 0):",
+            id="literal_and",
+        ),
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and (False and m < 128 // maximum):",
+            id="division",
+        ),
+        # CuTe's numbers have no unary plus: tracing one raises.
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and (False and operator.pos(m) > 0):",
+            id="untraceable",
+        ),
+        # An operand that may be a trace-time bool.
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and (groups > 99 or m + {_NEXT_COUNT} >= 0):",
+            id="constant_or",
+        ),
+        pytest.param(
+            "if position < index_length",
+            "if groups > 0 and position < index_length",
+            id="row_recipe",
+        ),
+        # No integers: CuTe decides an identity test at trace time, and so a
+        # comparison of a runtime value with what is no number.
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and (m is m or m + {_NEXT_COUNT} >= 0):",
+            id="identity",
+        ),
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and ((m,) != () or m + {_NEXT_COUNT} >= 0):",
+            id="tuples",
+        ),
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and (m != right.shape or m + {_NEXT_COUNT} >= 0):",
+            id="shape",
+        ),
+        pytest.param(
+            _STORE_TEST,
+            f"{_STORE_TEST[:-1]} and (m != right or m + {_NEXT_COUNT} >= 0):",
+            id="tensor",
+        ),
+    ],
+)
+def test_guard_the_replay_cannot_keep_rejects(old: str, new: str) -> None:
+    assert old in SOURCE
+    assert analyze(SOURCE.replace(old, new)) is None
+
+
+def _limit(old: str, new: str) -> tuple[list[str], str]:
+    """The pipeline's bindings and its row limit for ``SOURCE`` with ``old``
+    replaced by ``new``."""
+    facts = {}
+
+    def capture(tensors, constants, arguments):
+        facts.update(constants=constants, thread_dims=arguments["thread_dims"])
+        return {}
+
+    assert old in SOURCE
+    plan = analyze(SOURCE.replace(old, new), updates=capture)
+    assert plan is not None
+    statements, region = _hoist(plan)
+    return statements, ast.unparse(_row_limit(region, _SITE, **facts))
+
+
+def test_row_limit_computes_nothing_for_an_empty_loop() -> None:
+    # The row limit is evaluated once ahead of the pipeline, whether or not
+    # the M loop has a row.
+    extent = "cutlass.Int32(maximum)"
+    has_row = f" if 0 < {extent} else "
+    count = "count = (lengths.iterator + cutlass.Int32(group) * cutlass.Int32(lengths.layout.stride[0])).load()"
+    # The kernel's own register bounds the rows.
+    statements, text = _limit(count, count)
+    assert text == f"cutlass.min({extent}, gathered_group_meta_1)"
+    # A count behind a mask stays under it, so it cannot bound the rows.
+    statements, text = _limit(count, f"{count} if group < groups else cutlass.Int32(0)")
+    assert statements == ["gathered_group_meta_0 = begin"]
+    assert text == extent
+    # The kernel divides in no row of an empty loop, where the divisor may
+    # be zero: the extent itself, a register of the kernel, or a local the
+    # pipeline loads, which is zero then.
+    first = "(lengths.iterator + cutlass.Int32(0) * cutlass.Int32(lengths.layout.stride[0])).load()"
+    for divisor, bounds in (
+        # ``maximum`` now occurs in the recipe, so it bounds the rows as well.
+        ("maximum", f"cutlass.min(cutlass.min({extent}, 128 // maximum), maximum)"),
+        ("begin", f"cutlass.min({extent}, 128 // gathered_group_meta_0)"),
+        (first, f"cutlass.min({extent}, 128 // gathered_group_meta_1)"),
+    ):
+        statements, text = _limit(
+            "active = m < count", f"active = m < 128 // {divisor}"
+        )
+        assert text == (
+            f"cutlass.Int32(cutlass.max(0, {bounds})){has_row}cutlass.Int32(0)"
+        )
+    assert statements == [
+        "gathered_group_meta_0 = begin",
+        f"gathered_group_meta_1 = {first}{has_row}cutlass.Int32(0)",
+    ]
+
+
+def test_guarded_row_limit_has_one_type_for_a_wide_bound(tmp_path: Path) -> None:
+    # A literal past Int32 makes a bound an Int64 to CuTe, which refuses a
+    # conditional expression whose branches differ in type
+    # (TYPE_CONDITIONAL_BRANCH_MISMATCH).  The limit behind ``0 < extent`` is
+    # an Int32 on both branches, whatever its bounds are: compiled here as
+    # the pipeline uses it, through the DSL.
+    cutlass = pytest.importorskip("cutlass")
+    cute = pytest.importorskip("cutlass.cute")
+    from cutlass.cute.runtime import from_dlpack
+
+    statements, text = _limit(
+        "active = m < count", "active = m < count + 4294967296 - 4294967296"
+    )
+    assert statements == [
+        "gathered_group_meta_0 = begin",
+        "gathered_group_meta_1 = count",
+    ]
+    assert "gathered_group_meta_1 + 4294967296 - 4294967296" in text
+    source = f"""
+import cutlass
+import cutlass.cute as cute
+
+
+@cute.kernel
+def limited(lengths, maximum):
+    gathered_group_meta_1 = (lengths.iterator + cutlass.Int32(0)).load()
+    live_rows = cutlass.max(0, {text})
+    row = cutlass.Int32(cute.arch.thread_idx()[0])
+    if row < live_rows:
+        (lengths.iterator + row).store(cutlass.Int32(1))
+
+
+@cute.jit
+def launch(lengths: cute.Tensor, maximum: cutlass.Int32) -> None:
+    limited(lengths, maximum).launch(grid=(1, 1, 1), block=(32, 1, 1))
+"""
+    path = tmp_path / "limited.py"
+    path.write_text(source)
+    # An offline compile for the SDK's sm100a target, which probes no device
+    # and keeps no cache entry.
+    with cpu_target(forbid_native=False):
+        cute.compile(
+            load_generated_module(path).launch,
+            from_dlpack(torch.zeros(32, dtype=torch.int32)),
+            cutlass.Int32(16),
+            no_jit_engine=True,
+            no_cache=True,
+        )
+
+
+_LAST_START = "(starts.iterator + cutlass.Int32(groups) * cutlass.Int32(starts.layout.stride[0])).load()"
+
+
+@pytest.mark.parametrize(
+    ("guarded", "term", "admitted"),
+    [
+        # The nested test replays values the kernel computes in every row, a
+        # register the kernel loaded ahead of the loop, a division that is
+        # defined for every operand.
+        pytest.param("limit = count + 1", "m < limit", True, id="no_load"),
+        pytest.param("limit = last + 1", "m < limit", True, id="register"),
+        pytest.param("limit = 128 // groups", "m < limit", True, id="constant_divisor"),
+        # A load under the outer ``if``, by a statement of its own or in the
+        # nested test: the scatter's conjunction would issue it for every
+        # group. A division by zero for the last group likewise.
+        pytest.param(
+            f"following = {_NEXT_COUNT}", "m + following >= 0", False, id="statement"
+        ),
+        pytest.param(
+            "limit = count + 1", f"m + {_NEXT_COUNT} >= limit", False, id="nested_test"
+        ),
+        pytest.param(
+            "limit = 128 // (groups - group - 1)", "m < limit", False, id="division"
+        ),
+        # To CuTe this divisor is an Int64 of minus one.
+        pytest.param(
+            "limit = (-9223372036854775808 + (groups - group - 1)) // 0xffffffffffffffff",
+            "m < limit",
+            False,
+            id="wide_divisor",
+        ),
+    ],
+)
+def test_nested_if_of_the_row_loop_keeps_its_guard(
+    guarded: str, term: str, admitted: bool
+) -> None:
+    store = f"            {_STORE_TEST}\n                (result"
+    assert store in SOURCE
+    plan = analyze(
+        SOURCE.replace(
+            "if count != 0:", f"last = {_LAST_START}\nif count != 0:"
+        ).replace(
+            store,
+            "            if group + 1 < groups:\n"
+            f"                {guarded}\n"
+            f"                {_STORE_TEST[:-1]} and {term}:\n"
+            "                    (result",
+        )
+    )
+    assert (plan is not None) == admitted
+    if plan is not None:
+        assert "+ 1 < groups" in ast.unparse(plan.row_predicate)
+        # The nested test issues no load: the kernel's registers hold them.
+        statements, region = _hoist(plan)
+        assert all(" = " in item and ".load()" not in item for item in statements)
+        assert ".load()" not in ast.unparse(region.row_predicate)
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner"),
+    [
+        pytest.param("if groups > 0:", _STORE_TEST, id="outer"),
+        pytest.param(_STORE_TEST, "if groups > 0:", id="innermost"),
+    ],
+)
+def test_trace_time_test_of_a_nested_if_is_admitted(outer: str, inner: str) -> None:
+    # CuTe traces the body of an ``if`` whatever its test is, as the
+    # scatter's conjunction evaluates the nested test; the loads of the
+    # store test are those of the row recipe.
+    store = f"            {_STORE_TEST}\n                (result"
+    assert store in SOURCE
+    plan = analyze(
+        SOURCE.replace(
+            store,
+            f"            {outer}\n                {inner}\n                    (result",
+        )
+    )
+    assert plan is not None
+    assert "groups > 0" in ast.unparse(plan.row_predicate)
+
+
+def test_load_for_the_store_address_under_a_nested_if_is_admitted() -> None:
+    # The scatter stores at the producer's row and never replays the address.
+    row = "(indices.iterator + cutlass.Int32(position) * cutlass.Int32(indices.layout.stride[0])).load() if position < index_length else cutlass.Int32(0)"
+    store = f"            {_STORE_TEST}\n                (result.iterator + cutlass.Int32(row)"
+    assert store in SOURCE
+    assert (
+        analyze(
+            SOURCE.replace(
+                store,
+                "            if group + 1 < groups:\n"
+                f"                again = {row}\n"
+                f"                {_STORE_TEST}\n"
+                "                    (result.iterator + cutlass.Int32(again)",
+            )
+        )
+        is not None
+    )
 
 
 def test_small_integer_dag_preserves_values() -> None:
@@ -587,6 +931,176 @@ def test_other_collective_envelopes_remain_on_existing_path(updates) -> None:
     assert analyze(site_updates=updates) is None
 
 
+def _moe_matmul_ogs_masked_next_count(
+    A: torch.Tensor,
+    W: torch.Tensor,
+    expert_token_counts: torch.Tensor,
+    expert_token_offsets: torch.Tensor,
+    sorted_to_orig_token_idx: torch.Tensor,
+    max_T_per_expert: int,
+) -> torch.Tensor:
+    """``moe_matmul_ogs`` reading its group's offset and count inside the tile
+    loop, and storing only the rows below the next group's count as well.  The
+    last group has no next one: its read is a masked load, and it stores
+    nothing."""
+    T, K = A.shape
+    E, _, N = W.shape
+    C = torch.zeros(T, N, dtype=A.dtype, device=A.device)
+    for e_idx in hl.grid(E):
+        for tile_t, tile_n in hl.tile([max_T_per_expert, N]):
+            start = expert_token_offsets[e_idx]
+            num_tokens = expert_token_counts[e_idx]
+            next_count = hl.load(
+                expert_token_counts, [e_idx + 1], extra_mask=e_idx + 1 < E
+            )
+            local_token_offsets = tile_t.index
+            token_valid = local_token_offsets < num_tokens
+            local_token_offsets_valid = torch.where(token_valid, local_token_offsets, 0)
+            expert_sorted_token_indices = start + local_token_offsets_valid
+            expert_orig_token_indices = sorted_to_orig_token_idx[
+                expert_sorted_token_indices.squeeze(0)
+            ]
+            acc = hl.zeros([tile_t, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(K):
+                A_frag = A[expert_orig_token_indices, tile_k]
+                W_frag = W[e_idx, tile_k, tile_n]
+                acc = torch.addmm(acc, A_frag, W_frag)
+            block_T, block_N = acc.size()
+            keep = token_valid & (local_token_offsets < next_count)
+            hl.store(
+                C,
+                [expert_orig_token_indices, tile_n],
+                acc.to(C.dtype),
+                extra_mask=keep.view(block_T, 1).expand(block_T, block_N),
+            )
+    return C
+
+
+def _moe_matmul_ogs_next_count_under_if(
+    A: torch.Tensor,
+    W: torch.Tensor,
+    expert_token_counts: torch.Tensor,
+    expert_token_offsets: torch.Tensor,
+    sorted_to_orig_token_idx: torch.Tensor,
+    max_T_per_expert: int,
+) -> torch.Tensor:
+    """``moe_matmul_ogs`` with its store, and a plain read of the next group's
+    count for the store mask, under ``if e_idx + 1 < E:``."""
+    T, K = A.shape
+    E, _, N = W.shape
+    C = torch.zeros(T, N, dtype=A.dtype, device=A.device)
+    for e_idx in hl.grid(E):
+        start = expert_token_offsets[e_idx]
+        num_tokens = expert_token_counts[e_idx]
+        if num_tokens != 0:
+            for tile_t, tile_n in hl.tile([max_T_per_expert, N]):
+                local_token_offsets = tile_t.index
+                token_valid = local_token_offsets < num_tokens
+                local_token_offsets_valid = torch.where(
+                    token_valid, local_token_offsets, 0
+                )
+                expert_sorted_token_indices = start + local_token_offsets_valid
+                expert_orig_token_indices = sorted_to_orig_token_idx[
+                    expert_sorted_token_indices.squeeze(0)
+                ]
+                acc = hl.zeros([tile_t, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(K):
+                    A_frag = A[expert_orig_token_indices, tile_k]
+                    W_frag = W[e_idx, tile_k, tile_n]
+                    acc = torch.addmm(acc, A_frag, W_frag)
+                block_T, block_N = acc.size()
+                if e_idx + 1 < E:
+                    next_count = expert_token_counts[e_idx + 1]
+                    keep = token_valid & (local_token_offsets + next_count >= 0)
+                    hl.store(
+                        C,
+                        [expert_orig_token_indices, tile_n],
+                        acc.to(C.dtype),
+                        extra_mask=keep.view(block_T, 1).expand(block_T, block_N),
+                    )
+    return C
+
+
+def _gathered_code(fn) -> str:
+    """The pinned gathered pipeline of ``fn``, bound on CPU."""
+    rows, k, n, groups = 256, 128, 128, 4
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=False, autotune_effort="none"
+    )
+    bound = cpu_bind(
+        kernel,
+        (
+            torch.empty((rows, k), dtype=torch.float16),
+            torch.empty((groups, k, n), dtype=torch.float16),
+            torch.empty(groups, dtype=torch.int32),
+            torch.empty(groups + 1, dtype=torch.int32),
+            torch.empty(rows, dtype=torch.int32),
+            rows // groups + 32,
+        ),
+    )
+    return bound.to_code(
+        helion.Config(
+            block_sizes=[128, 32, 64],
+            num_threads=[4, 32, 1],
+            cute_vector_widths=[1, 1, 1, 1],
+            cute_collective_mma=True,
+            cute_collective_compute="tma_gather",
+            cute_gathered_mma_n=128,
+            cute_gathered_mma_stages=2,
+        )
+    )
+
+
+def test_group_metadata_loads_are_bound_only_where_the_kernel_issues_them() -> None:
+    source = _gathered_code(_moe_matmul_ogs_masked_next_count)
+    kernel = source[
+        source.index("@cute.kernel") : source.index("_helion_cute_wrapper_plans")
+    ]
+    lines = [line.strip() for line in kernel.splitlines()]
+    group = "cutlass.Int64(cutlass.Int32(cute.arch.block_idx()[0]) % cutlass.Int32(E))"
+
+    def load(tensor: str, index: str) -> str:
+        return (
+            f"({tensor}.iterator + cutlass.Int32({index})"
+            f" * cutlass.Int32({tensor}.layout.stride[0])).load()"
+        )
+
+    # The kernel reads its group's offset and count in every row of the tile
+    # loop, which has no row when ``max_T_per_expert`` is zero: each is bound
+    # once ahead of the pipeline, behind that condition.
+    has_row = (
+        " if 0 < cutlass.Int32(cutlass.Int32(max_T_per_expert)) else cutlass.Int32(0)"
+    )
+    assert [line for line in lines if line.startswith("gathered_group_meta")] == [
+        f"gathered_group_meta = {load('expert_token_offsets', group)}{has_row}",
+        f"gathered_group_meta_1 = {load('expert_token_counts', group)}{has_row}",
+    ]
+    # The next group's count is a masked load, one element past the end for
+    # the last group without its mask: it stays in the scatter's predicate,
+    # under the mask, and is not bound ahead of the pipeline.
+    next_count = load("expert_token_counts", f"1 + {group}")
+    assert kernel.count(next_count) == 1
+    predicate = next(
+        line
+        for line in lines
+        if line.startswith("if (operator.lt(gathered_logical_row")
+    )
+    assert f"{next_count} if 1 + {group} < E else cutlass.Int32(0)" in predicate
+    live = next(line for line in lines if line.startswith("gathered_live_rows = "))
+    assert ".load()" not in live
+    ast.parse(source)
+
+
+def test_group_metadata_load_under_an_if_of_the_tile_loop_refuses_the_pipeline() -> (
+    None
+):
+    # The scatter of the pipeline tests one conjunction, whose operands CuTe
+    # all evaluates: it would read the next group's count for the last group
+    # too, outside the ``if`` that keeps the read in bounds.
+    with pytest.raises(helion.exc.BackendUnsupported, match="unproved gathered"):
+        _gathered_code(_moe_matmul_ogs_next_count_under_if)
+
+
 def _routing(
     rows: int, groups: int, variant: int
 ) -> tuple[list[int], list[int], list[int]]:
@@ -630,6 +1144,8 @@ def _check_pipeline(
     *,
     padded: bool,
     static: bool = False,
+    fn=moe_matmul_ogs.fn,
+    below_next_count: bool = False,
 ) -> None:
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100-family TMA gather required")
@@ -651,7 +1167,7 @@ def _check_pipeline(
     maximum = max(routing[0]) + 17
     args = (a, b, *metadata, maximum)
     kernel = helion.kernel(
-        moe_matmul_ogs.fn,
+        fn,
         backend="cute",
         static_shapes=static,
         autotune_effort="none",
@@ -674,6 +1190,8 @@ def _check_pipeline(
         counts, starts, indices = routing
         for group, count in enumerate(counts):
             count = min(count, max(0, limit))
+            if below_next_count:
+                count = min(count, counts[group + 1] if group + 1 < groups else 0)
             if count == 0:
                 continue
             chosen = torch.tensor(
@@ -759,3 +1277,20 @@ def test_static_shapes_with_mutated_routing_and_replacement_pointers(
 ) -> None:
     shape = (385, 78, 70, 4) if padded else (256, 128, 128, 4)
     _check_pipeline(shape, dtype, 128, 3, padded=padded, static=True)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_group_metadata_read_in_the_tile_loop_and_behind_a_mask() -> None:
+    # The pipeline binds the group's offset and count where the tile loop has
+    # a row and keeps the next group's count under its mask. The stored rows
+    # depend on all three.
+    _check_pipeline(
+        (256, 128, 128, 4),
+        torch.float16,
+        128,
+        2,
+        padded=False,
+        fn=_moe_matmul_ogs_masked_next_count,
+        below_next_count=True,
+    )

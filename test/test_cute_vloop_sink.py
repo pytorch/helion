@@ -34,13 +34,16 @@ import torch
 import helion
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.autotuner_heuristics import compiler_seed_specialization_facts
+from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
 from helion._compiler.cute import device_state
 from helion._compiler.cute import kernel_generators
 from helion._compiler.cute import sink_vector_loops
 from helion._compiler.cute.autotune.heuristics.cute import CuteColumnReductionHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CuteRegisterTileHeuristic
 from helion._compiler.cute.autotune.heuristics.cute import (
     CuteSplitColumnReductionHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute import CuteStridedReductionHeuristic
 from helion._compiler.cute.autotune.search_surface import CUTE_EVICTION_POLICIES
 from helion._compiler.cute.cache_hint_forms import L1_PRIORITY_QUALIFIERS
 from helion._compiler.cute.cache_policy_loads import CachePolicy
@@ -2161,6 +2164,106 @@ def test_strided_reduction_heuristic_widens_the_narrow_seed_on_a_tiny_grid(
     assert ([4], threads, [chunk]) in seeds, seeds
 
 
+def test_strided_reduction_heuristic_seeds_a_grid_with_an_empty_axis(
+    cpu_only: None,
+) -> None:
+    """A batch of no images launches no CTA at any tile width, so it is not
+    short of CTAs: no narrow seed joins the three measured shapes, which
+    are the seeds of a batch large enough to need none.  The narrow shape
+    must not divide by the grid's CTAs there: the ranked pass skips a
+    heuristic whose builder raises, which would leave the kernel without
+    its strided seeds.  Where the rows are empty too, no seed fits, and the
+    builder returns none rather than raising."""
+    spec = cpu_bind(
+        _spatial_mean, (torch.empty(0, 3136, 144, dtype=torch.bfloat16),)
+    ).config_spec
+    assert "cute_strided_reduction" in spec.autotuner_heuristics
+    assert _sunk_seeds(
+        spec, "block_sizes", "reduction_threads", "reduction_loops", "cute_lane_unroll"
+    ) == [
+        ([1, 128], 8, [128], 8),
+        ([1, 256], 8, [64], 8),
+        ([1, 128], 16, [128], 4),
+    ]
+    bound = cpu_bind(_spatial_mean, (torch.empty(0, 0, 144, dtype=torch.bfloat16),))
+    assert bound.host_function is not None
+    with bound.env:
+        assert (
+            CuteStridedReductionHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+            == []
+        )
+
+
+def _spatial_sum_of_a_count(x: torch.Tensor, n: int) -> torch.Tensor:
+    """The column sums of the first ``n`` images of an ``[N, H*W, C]``
+    input: a grid axis that an argument sizes."""
+    out = torch.empty([n, x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_n, tile_c in hl.tile([n, x.size(2)]):
+        out[tile_n, tile_c] = torch.sum(x[tile_n, :, tile_c], 1)
+    return out
+
+
+def test_strided_reduction_heuristic_seeds_a_binding_made_at_a_count_of_zero(
+    cpu_only: None,
+) -> None:
+    """A grid axis sized by an ``int`` argument is keyed by the argument's
+    type, so the binding made at a count of 0 serves the calls with a grid
+    as well.  It has the strided seeds, which the narrow shape's division
+    by no CTAs used to cost it."""
+    kernel = helion.kernel(
+        _spatial_sum_of_a_count,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    x = torch.empty(4, 2048, 768)
+    with cpu_render_target(
+        fake_device_sm_count=148, num_sm=148, reduction_smem_budget_bytes=232448
+    ):
+        bound = kernel.bind((x, 0))
+        assert kernel.bind((x, 1)) is bound
+    spec = bound.config_spec
+    assert "cute_strided_reduction" in spec.autotuner_heuristics
+    assert _sunk_seeds(spec, "block_sizes")
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_on_a_registered_block(x: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` with its tile on a registered block size, whose size
+    hint an empty extent does not replace."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    block = hl.register_block_size(256)
+    for tile_c in hl.tile(x.size(1), block_size=block):
+        out[tile_c] = torch.sum(x[:, tile_c].float(), 0)
+    return out
+
+
+def test_reduction_seed_builders_return_on_an_empty_tile_axis(cpu_only: None) -> None:
+    """A tile axis of no columns has no fragment to give a thread, so the
+    register tile declines the kernel (512 rows, which it takes of a tile
+    with columns), and the strided reduction, whose match asks the register
+    tile first, finds no seed that fits.  Both builders return rather than
+    raise, which the ranked pass would hide by skipping the heuristic.  The
+    strided seeds are sized by the size hint, which a registered block size
+    keeps over an empty extent: there the register tile declines the empty
+    tile all the same, and the strided seeds are planted."""
+    x = torch.empty_strided((512, 0), (8, 1), dtype=torch.bfloat16)
+    bound = cpu_bind(_column_sum, (x,))
+    assert bound.host_function is not None
+    device_ir = bound.host_function.device_ir
+    with bound.env:
+        assert not CuteRegisterTileHeuristic.is_eligible(bound.env, device_ir)
+        assert (
+            CuteStridedReductionHeuristic.get_seed_configs(bound.env, device_ir) == []
+        )
+    spec = cpu_bind(_column_sum_on_a_registered_block, (x,)).config_spec
+    assert "cute_register_tile" not in spec.autotuner_heuristics
+    assert "cute_strided_reduction" in spec.autotuner_heuristics
+    assert _sunk_seeds(spec, "block_sizes")
+
+
 def test_strided_reduction_heuristic_seeds_a_short_reduction_in_one_chunk(
     cpu_only: None,
 ) -> None:
@@ -2548,6 +2651,344 @@ def test_strided_reduction_heuristic_skips_rows_without_a_vector(
     """Rows of an odd number of bf16 elements align no 2-element vector."""
     bound = cpu_bind(_column_sum, (torch.empty(2048, 1025, dtype=torch.bfloat16),))
     assert "cute_strided_reduction" not in bound.config_spec.autotuner_heuristics
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_of_a_plane(x: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of the first plane of a ``[rows, columns, planes]``
+    input."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c, 0], 0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_behind_a_dim(x: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of a ``[rows, 1, columns]`` input."""
+    out = torch.empty([x.size(2)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(2)):
+        out[tile_c] = torch.sum(x[:, 0, tile_c], 0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_of_one_column(x: torch.Tensor) -> torch.Tensor:
+    """The sum of the one column of a ``[rows, 1]`` input, for each of 768
+    outputs: the tile indexes a dim of one element."""
+    out = torch.empty([768], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(768):
+        out[tile_c] = torch.sum(x[:, tile_c], 0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_of_a_buffer(x: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of a tensor that the kernel allocates."""
+    buffer = torch.zeros_like(x)
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(buffer[:, tile_c], 0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_scaled_by_a_row(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of ``x`` times the one row of a ``[1, columns]``
+    ``scale``, which is loaded outside the row loop."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c] * scale[:, tile_c], 0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_with_a_gather(
+    x: torch.Tensor, flat: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """``_column_sum`` of ``x`` plus the same elements of ``flat``, which
+    are gathered by a flat index along the tile."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        index = (rows[:] * x.size(1))[:, None] + tile_c.index[None, :]
+        out[tile_c] = torch.sum(x[:, tile_c] + hl.load(flat, [index]).float(), 0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_where(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` of the elements of ``x`` that the bool ``keep``
+    marks."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(torch.where(keep[:, tile_c], x[:, tile_c], 0.0), 0)
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=False,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _any_positive_in_a_column(flat: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Whether a column of ``x + y`` holds a positive element, ``x`` being
+    2048 rows of 768 columns that the host code views in ``flat`` from its
+    second element on, 772 elements apart."""
+    x = flat.as_strided((2048, 768), (772, 1), 1)
+    out = torch.empty([768], dtype=torch.bool, device=flat.device)
+    for tile_c in hl.tile(768):
+        out[tile_c] = torch.any(x[:, tile_c] + y[:, tile_c] > 0, 0)
+    return out
+
+
+def _column_sum_on_narrow_blocks(x: torch.Tensor) -> torch.Tensor:
+    """``_column_sum`` with its tile on blocks of at most 8 columns."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    block = hl.register_block_size(8)
+    for tile_c in hl.tile(x.size(1), block_size=block):
+        out[tile_c] = torch.sum(x[:, tile_c], 0)
+    return out
+
+
+def _unpacked_column_sum(
+    view: str,
+) -> tuple[helion.Kernel, tuple[torch.Tensor, ...]]:
+    """An fp32 column sum over 2048 rows that are a multiple of the 16-byte
+    packet apart, none of whose loads in the row loop codegen takes as
+    16-byte packets."""
+    if view == "unfold_windows":
+        # Strides (772, 1, 1): the second dim of unit stride moves each load
+        # by one element.
+        x = torch.empty(2048, 772).unfold(1, 2, 1)[:, :768]
+        return _column_sum_of_a_plane, (x,)
+    if view == "unit_stride_dim_ahead":
+        # Strides (768, 1, 1): codegen takes packets along the first dim of
+        # unit stride, which the load indexes with 0, not along the tile's.
+        return _column_sum_behind_a_dim, (torch.empty(2048, 768, 1).transpose(1, 2),)
+    if view == "one_element_tile_dim":
+        # The tile's index into a dim of one element is rendered as 0.
+        return _column_sum_of_one_column, (torch.empty_strided((2048, 1), (4, 1)),)
+    if view == "odd_base":
+        # The base is four bytes into the allocation.
+        return _column_sum, (torch.empty(2048, 772)[:, 1:769],)
+    if view == "half_packet_base":
+        # Eight bytes in: an 8-byte packet would load, which is not seeded.
+        return _column_sum, (torch.empty(2048, 772)[:, 2:770],)
+    assert view == "one_row_operand"
+    # The aligned operand's one-row slice is no loop: its packets do not
+    # sink the tile's vector loop, and the slab from an odd column has none.
+    x = torch.empty(2048, 772)[:, 1:769]
+    return _column_sum_scaled_by_a_row, (x, torch.empty(1, 768))
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "unfold_windows",
+        "unit_stride_dim_ahead",
+        "one_element_tile_dim",
+        "odd_base",
+        "half_packet_base",
+        "one_row_operand",
+    ],
+)
+def test_strided_reduction_heuristic_skips_a_load_codegen_takes_no_packet_of(
+    cpu_only: None, view: str
+) -> None:
+    """The seeds lay the tile out as packets, so they are for a load that
+    codegen takes as packets (``_cute_sinkable_tile_wrapper``).  These
+    inputs used to get them on their row stride alone, and each seed then
+    rendered the code of its config without ``cute_vloop_sink``."""
+    kernel, args = _unpacked_column_sum(view)
+    bound = cpu_bind(kernel, args)
+    assert "cute_strided_reduction" not in bound.config_spec.autotuner_heuristics
+    # The narrow seed these inputs got: codegen sinks none of its loads.
+    code = bound.to_code(
+        bound.config_spec.normalized_config(
+            helion.Config(**_ONE_TILE_COLUMN_SUM, cute_vloop_sink=True)
+        )
+    )
+    assert "_vsink" not in code
+    assert ".load()" in code
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int32])
+def test_strided_reduction_heuristic_keeps_the_seeds_another_load_sinks(
+    cpu_only: None, dtype: torch.dtype
+) -> None:
+    """A seed is for a kernel that has a packet load of the tile's columns
+    at the seed's width, whichever load it is: with the first input a view
+    from an odd column on, the loads of the second, which need not be one
+    the heuristic matches (int32), still sink."""
+    x = torch.empty(256, 784, 132)[..., 1:129]
+    y = torch.empty(256, 784, 128, dtype=dtype)
+    bound, seeds = _bind_with_sink_seeds(_spatial_mean_of_sum, (x, y))
+    spec = bound.config_spec
+    assert "cute_strided_reduction" in spec.autotuner_heuristics
+    code = bound.to_code(spec.normalized_config(helion.Config(**seeds[0])))
+    assert "_vsink_vec" in code, code
+
+
+def test_strided_reduction_heuristic_keeps_the_seeds_a_bool_load_sinks(
+    cpu_only: None,
+) -> None:
+    """A bool load of the tile's columns is a packet load too: the seed's
+    four bytes load as one packed integer.  With the fp32 input a view from
+    an odd column on, the seeds stay for the mask's loads, which the first
+    seed renders as packets; with the mask a view from an odd byte on as
+    well, no load is a packet's and the kernel gets no seed."""
+    x = torch.empty(2048, 772)[:, 1:769]
+    keep = torch.empty(2048, 768, dtype=torch.bool)
+    bound, seeds = _bind_with_sink_seeds(_column_sum_where, (x, keep))
+    spec = bound.config_spec
+    assert "cute_strided_reduction" in spec.autotuner_heuristics
+    code = bound.to_code(spec.normalized_config(helion.Config(**seeds[0])))
+    assert re.search(
+        r"_vsink_vec\w* = cute\.arch\.load\([^\n]*, cutlass\.Uint32\)\n", code
+    ), code
+    odd = torch.empty(2048, 772, dtype=torch.bool)[:, 1:769]
+    unpacked = cpu_bind(_column_sum_where, (x, odd)).config_spec
+    assert "cute_strided_reduction" not in unpacked.autotuner_heuristics
+
+
+def test_strided_reduction_heuristic_reads_a_symbolic_stride_by_its_residue(
+    cpu_only: None,
+) -> None:
+    """Codegen proves a packet's layout from the residues that the binding
+    keys of its inputs, and the seeds are asked on the same residues, taken
+    from the example inputs.  ``y`` has dynamic columns, so its row stride
+    is a symbol, and no exact input metadata is keyed to give that symbol a
+    value: at 780 columns its rows are a whole number of 16-byte packets
+    apart and the seeds stay for its loads, beside a slab from an odd
+    column on; at 782 they are not, and no load is a packet's."""
+    flat = torch.empty(2048 * 772 + 8)
+    y = torch.empty(2048, 780)
+    setattr(y, HELION_STATIC_DIMS_ATTR, frozenset({0}))
+    bound, seeds = _bind_with_sink_seeds(_any_positive_in_a_column, (flat, y))
+    assert "input_tensor_metadata" not in bound.env.compiler_fact_specialization_facts
+    spec = bound.config_spec
+    assert "cute_strided_reduction" in spec.autotuner_heuristics
+    code = bound.to_code(spec.normalized_config(helion.Config(**seeds[0])))
+    assert "_vsink_vec" in code, code
+    y = torch.empty(2048, 782)
+    setattr(y, HELION_STATIC_DIMS_ATTR, frozenset({0}))
+    unpacked = cpu_bind(_any_positive_in_a_column, (flat, y)).config_spec
+    assert "cute_strided_reduction" not in unpacked.autotuner_heuristics
+
+
+@pytest.mark.parametrize(
+    "order", [(114, 132), (132, 114)], ids=["fewer-sms-first", "more-sms-first"]
+)
+def test_strided_reduction_binds_apart_by_the_sm_count(
+    cpu_only: None, order: tuple[int, int]
+) -> None:
+    """Blocks of at most 8 columns are below every measured shape, so only
+    the narrow seed can fit, and the SM count sizes it: 8192 fp32 columns
+    get it on 132 SMs, at 8 columns, and none on 114, at 16.  The binding
+    is keyed on the count with or without the seed, so in either order the
+    second device binds for itself, and each device gets its binding
+    again."""
+    kernel = helion.kernel(
+        _column_sum_on_narrow_blocks,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    args = (torch.empty(2048, 8192),)
+    bounds = {}
+    for num_sm in order:
+        with cpu_render_target(
+            fake_device_sm_count=num_sm,
+            num_sm=num_sm,
+            reduction_smem_budget_bytes=232448,
+        ):
+            bounds[num_sm] = kernel.bind(args)
+            assert kernel.bind(args) is bounds[num_sm]
+    assert bounds[114] is not bounds[132]
+    name = CuteStridedReductionHeuristic.name
+    assert name not in bounds[114].config_spec.autotuner_heuristics
+    assert name in bounds[132].config_spec.autotuner_heuristics
+    for bound in bounds.values():
+        assert "device_num_sm" in [
+            extractor.fact
+            for extractor in bound._compiler_seed_specialization_extractors
+        ]
+
+
+def test_strided_reduction_heuristic_keeps_the_twins_whose_packets_load(
+    cpu_only: None,
+) -> None:
+    """Each seed is asked at its own packet: a bf16 view that starts 4
+    bytes into a packet (the third of 832 columns, 13 lines a row) loses
+    the 16-byte seeds, none of which loaded a packet, and keeps the
+    line-per-warp twins, whose 4-byte packets load."""
+    x = torch.empty(8, 196, 832, dtype=torch.bfloat16)[..., 2:770]
+    bound, seeds = _bind_with_sink_seeds(_spatial_mean, (x,))
+    spec = bound.config_spec
+    assert "cute_strided_reduction" in spec.autotuner_heuristics
+    *_, tile = spec.block_sizes.valid_block_ids()
+    widths = spec.cute_vector_widths.valid_block_ids()
+    for seed in seeds:
+        packets = seed["cute_vector_widths"]
+        assert isinstance(packets, list)
+        assert dict(zip(widths, packets, strict=True))[tile] == 2, seed
+    # Both twins: the 16-thread shape's rows and the one-chunk seed's.
+    assert [seed["reduction_loops"] for seed in seeds] == [[128], [256]]
+    code = bound.to_code(spec.normalized_config(helion.Config(**seeds[0])))
+    assert "_cute_load_v4b_if(" in code, code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_with_a_window(
+    x: torch.Tensor, y: torch.Tensor, start: int
+) -> torch.Tensor:
+    """``_column_sum`` of ``x`` plus the rows of ``y`` from ``start`` on: a
+    slice whose bounds the trace holds as nodes."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        window = hl.load(y, [slice(start, start + x.size(0)), tile_c])
+        out[tile_c] = torch.sum(x[:, tile_c] + window, 0)
+    return out
+
+
+def test_strided_reduction_heuristic_keeps_the_seeds_beside_a_traced_slice(
+    cpu_only: None,
+) -> None:
+    """A slice whose bounds are traced has no extent to compute before the
+    seeds are made: it is taken for a loop, and the kernel keeps its seeds
+    on that load, beside a slab from an odd column on, which is no packet
+    load."""
+    args = (torch.empty(2048, 772)[:, 1:769], torch.empty(2064, 768), 7)
+    bound = cpu_bind(_column_sum_with_a_window, args)
+    assert "cute_strided_reduction" in bound.config_spec.autotuner_heuristics
+
+
+def test_strided_reduction_heuristic_keeps_the_seeds_beside_a_gather(
+    cpu_only: None,
+) -> None:
+    """Codegen takes a gather along the tile as packets by proofs of its
+    own, which the heuristic does not repeat: a kernel with a load that it
+    does not read keeps the seeds it had, here beside a slab from an odd
+    column on, which is no packet load."""
+    args = (
+        torch.empty(2048, 772)[:, 1:769],
+        torch.empty(2048 * 768, dtype=torch.int32),
+        torch.arange(2048),
+    )
+    bound = cpu_bind(_column_sum_with_a_gather, args)
+    assert "cute_strided_reduction" in bound.config_spec.autotuner_heuristics
+
+
+def test_strided_reduction_heuristic_seeds_a_tensor_the_kernel_allocates(
+    cpu_only: None,
+) -> None:
+    """The base pointer of a tensor that is no kernel argument is proven
+    through the host function, which the seed heuristics do not have
+    current (``get_seed_configs`` enters it): without it the proof raises,
+    and the kernel would lose its seeds."""
+    bound = cpu_bind(_column_sum_of_a_buffer, (torch.empty(2048, 768),))
+    assert "cute_strided_reduction" in bound.config_spec.autotuner_heuristics
 
 
 def test_strided_reduction_heuristic_skips_a_contiguous_row(cpu_only: None) -> None:
@@ -4908,6 +5349,21 @@ class TestCuteVloopSink(TestCase):
                 pooled, y.mean(1).to(x.dtype), atol=1e-2, rtol=1e-2
             )
 
+    def test_an_empty_batch_runs_the_first_strided_seed(self) -> None:
+        """A batch of no images keeps the strided seeds, and the first one
+        runs: it launches nothing and returns no rows."""
+        x = torch.randn(0, 784, 120, device=DEVICE, dtype=torch.bfloat16)
+        bound = _spatial_mean.bind((x,))
+        spec = bound.config_spec
+        seed = next(
+            spec.normalized_config(helion.Config(**seed.config))
+            for seed in spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        )
+        bound.set_config(seed)
+        self.assertIn("_vsink_vec", bound.to_code(seed))
+        self.assertEqual(bound(x).shape, (0, 120))
+
     def test_a_column_sum_over_4_byte_aligned_rows(self) -> None:
         """The heuristic's first seed for rows of 1026 bf16 elements: 2-element
         packets on 128 vector threads, the last 256-column tile jagged."""
@@ -4922,6 +5378,21 @@ class TestCuteVloopSink(TestCase):
         bound.set_config(seed)
         self.assertIn("_cute_load_v4b_if(", bound.to_code(seed))
         torch.testing.assert_close(bound(x), x.float().sum(0), atol=1e-2, rtol=1e-3)
+
+    def test_a_column_sum_of_a_view_from_an_odd_column_gets_no_packet_seeds(
+        self,
+    ) -> None:
+        """The heuristic reads the base pointer on the device: of two
+        views of one fp32 tensor with 772-column rows, the one from the
+        first column on gets its seeds and the one from the second, which
+        starts 4 bytes into a packet, gets none."""
+        backing = torch.randn(2048, 772, device=DEVICE)
+        aligned = _column_sum.bind((backing[:, :768],))
+        self.assertIn(
+            "cute_strided_reduction", aligned.config_spec.autotuner_heuristics
+        )
+        odd = _column_sum.bind((backing[:, 1:769],))
+        self.assertNotIn("cute_strided_reduction", odd.config_spec.autotuner_heuristics)
 
     def _check_hoist(
         self,

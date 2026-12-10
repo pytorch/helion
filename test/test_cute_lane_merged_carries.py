@@ -22,7 +22,9 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
+from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfRefEager
+from helion._testing.cluster_split_kernels import copy_then_carry_sum
 import helion.language as hl
 
 
@@ -276,6 +278,24 @@ class TestCuteLaneMergedCarries(TestCase):
                     out = bound.compile_config(config)(x, beta)
                     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
+    @skipIfCudaCapabilityLessThan((9, 0))
+    def test_cluster_split_sum_carry_adds_every_cta(self) -> None:
+        """One tile of bn divided over a cluster of two CTAs
+        (``cute_cluster_n``): each thread leaves the loop with the partial
+        of its own CTA's 2048 columns, and acc.sum(-1) adds both CTAs'
+        (test_cute_lane_merged_carry_cluster.py reads the source)."""
+        x = torch.randint(-4, 5, (8, 4096), device=DEVICE).float()
+        y = torch.randint(-4, 5, (8, 4096), device=DEVICE).float()
+        config = helion.Config(
+            block_sizes=[4096, 1],
+            num_threads=[64, 1],
+            cute_vector_widths=[4, 1],
+            cute_lane_layouts=["strided", "blocked"],
+            cute_cluster_n=2,
+        )
+        out = carry_sum.bind((x, y)).compile_config(config)(x, y)
+        torch.testing.assert_close(out, (x - y).sum(-1), atol=0, rtol=0)
+
     def test_masked_sum_carry_matches_eager(self) -> None:
         """acc = acc + exp(x), whose padded lanes would add exp(0): summed
         through the mask before acc.sum(-1), with and without a partial tile
@@ -375,3 +395,29 @@ class TestCuteLaneMergedCarries(TestCase):
         bound = carry_outer_masked_max.bind((x,))
         out = bound.compile_config(helion.Config(block_sizes=[16, 4, 16]))(x)
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+    @skipIfCudaCapabilityLessThan((9, 0))
+    def test_carry_of_a_loop_beside_a_cluster_split_loop_sums_whole_rows(self) -> None:
+        """A copy loop over bn that a cluster of two CTAs splits
+        (``cute_cluster_n``), then a carry folded in a loop over bn and bk,
+        one tile of each.  That loop is another strategy's and is not split:
+        every CTA folds the whole row, and acc.sum(-1) within the CTA is the
+        row's sum.  Sliced through the lane context the two loops share, it
+        left each CTA the sum of its own 512 columns
+        (test_cute_lane_cluster_split.py reads the source)."""
+        x = torch.randint(-4, 5, (8, 1024), device=DEVICE).float()
+        z = torch.randn(8, 8, device=DEVICE)
+        config = helion.Config(
+            block_sizes=[1024, 8, 1],
+            num_threads=[64, 1, 1],
+            cute_vector_widths=[4, 1, 1],
+            cute_lane_layouts=["strided", "blocked", "blocked"],
+            cute_cluster_n=2,
+        )
+        kernel = helion.kernel(copy_then_carry_sum, static_shapes=True)
+        bound = kernel.bind((x, z))
+        self.assertIn("_helion_cute_cluster_shape = (1, 2, 1)", bound.to_code(config))
+        out, x_copy, z_copy = bound.compile_config(config)(x, z)
+        torch.testing.assert_close(out, x.sum(-1), atol=0, rtol=0)
+        torch.testing.assert_close(x_copy, x, atol=0, rtol=0)
+        torch.testing.assert_close(z_copy, z, atol=0, rtol=0)

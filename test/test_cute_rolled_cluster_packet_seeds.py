@@ -15,10 +15,12 @@ from test.test_cute_full_chunk_row_seeds import normalize_rows
 
 import helion
 from helion._compiler.autotuner_heuristics import compiler_seed_specialization_facts
+from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
 from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
     CuteRolledClusterPacketHeuristic,
 )
 from helion._compiler.cute.prefetch_reduction_packets import _containers
+from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
@@ -364,3 +366,208 @@ def test_seed_cache_facts_are_local_to_the_fired_family() -> None:
     assert compiler_seed_specialization_facts(
         "cute", (CuteRolledClusterPacketHeuristic.name,)
     ) == frozenset({"device_num_sm", "input_tensor_metadata"})
+
+
+def _registered(bound: BoundKernel) -> frozenset[str]:
+    """The facts the family asks the binding's key for before it seeds."""
+    with bound.env:
+        return CuteRolledClusterPacketHeuristic.register_facts(
+            bound.env, bound.host_function.device_ir
+        )
+
+
+def _key_facts(bound: BoundKernel) -> list[str]:
+    """The compiler facts in the key of ``bound``."""
+    return [
+        extractor.fact for extractor in bound._compiler_seed_specialization_extractors
+    ]
+
+
+@pytest.mark.parametrize(
+    "order", [(114, 132), (132, 114)], ids=["fewer-sms-first", "more-sms-first"]
+)
+def test_a_device_of_more_sms_binds_again_and_gets_the_seeds(
+    order: tuple[int, int],
+) -> None:
+    """120 rows fit the SMs of a 132-SM device and not of a 114-SM one.  The
+    binding is keyed on the SM count with or without the seeds, so in either
+    order the second device binds for itself, and each device gets its
+    binding again."""
+    kernel = helion.kernel(
+        _fused_rows, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    args = (
+        torch.empty((120, 7168), dtype=torch.bfloat16),
+        torch.empty((120, 7168), dtype=torch.bfloat16),
+        torch.empty(7168, dtype=torch.bfloat16),
+    )
+    bounds = {}
+    for num_sm in order:
+        # The CPU arguments stand for a device's: ``Kernel.bind`` keys them
+        # on that device's SM count (a CPU tensor's key has none).
+        with cpu_render_target(
+            fake_device_sm_count=num_sm,
+            num_sm=num_sm,
+            reduction_smem_budget_bytes=232448,
+        ):
+            bounds[num_sm] = kernel.bind(args)
+            assert kernel.bind(args) is bounds[num_sm]
+    assert bounds[114] is not bounds[132]
+    clusters = {
+        num_sm: [
+            seed.config["cute_cluster_n"]
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.config.get("cute_cluster_n", 1) != 1
+        ]
+        for num_sm, bound in bounds.items()
+    }
+    name = CuteRolledClusterPacketHeuristic.name
+    assert name not in bounds[114].config_spec.autotuner_heuristics
+    assert clusters[114] == []
+    assert name in bounds[132].config_spec.autotuner_heuristics
+    assert len(clusters[132]) == 10
+    for bound in bounds.values():
+        assert "device_num_sm" in _key_facts(bound)
+
+
+def _variant_rows(x: torch.Tensor, i: int) -> torch.Tensor:
+    """Each row scaled to unit RMS: of ``x`` where ``i`` is 1, and of its
+    even columns where ``i`` is 0, which are no contiguous rows for the
+    packets to read."""
+    source = (x[:, ::2], x)[hl.specialize(i)]
+    out = torch.empty_like(source)
+    for rows in hl.tile(source.size(0)):
+        value = source[rows, :].to(torch.float32)
+        scale = torch.rsqrt(torch.mean(value * value, -1) + 1e-6)
+        out[rows, :] = (value * scale[:, None]).to(x.dtype)
+    return out
+
+
+def test_a_later_variant_of_a_signature_keys_on_the_sm_count() -> None:
+    """The count joins the key whichever binding of a signature registers
+    it.  The ``i=0`` variant, bound first, registers none; the ``i=1``
+    variant, bound next on 114 SMs, whose 120 rows do not fit, does.  A
+    132-SM device then binds ``i=1`` for itself, with the cluster seeds."""
+    name = CuteRolledClusterPacketHeuristic.name
+    kernel = helion.kernel(
+        _variant_rows, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    x = torch.empty((120, 7168), dtype=torch.bfloat16)
+    bounds = []
+    for i, num_sm in ((0, 114), (1, 114), (1, 132)):
+        with cpu_render_target(
+            fake_device_sm_count=num_sm,
+            num_sm=num_sm,
+            reduction_smem_budget_bytes=232448,
+        ):
+            bounds.append(kernel.bind((x, i)))
+    first, fewer, more = bounds
+    assert _registered(first) == frozenset()
+    assert _registered(fewer) == {"device_num_sm"}
+    assert name not in fewer.config_spec.autotuner_heuristics
+    assert more is not fewer
+    assert name in more.config_spec.autotuner_heuristics
+    assert (
+        sum(
+            seed.config.get("cute_cluster_n", 1) != 1
+            for seed in more.config_spec.compiler_seed_configs
+        )
+        == 10
+    )
+
+
+def test_a_row_keys_on_the_sm_count_by_the_gates_before_its_seeds() -> None:
+    """The count is registered by the two gates the seed lists start with:
+    149 rows, which get the seeds on a device of 149 SMs, are keyed on a
+    device of 148, and so is a row no SM count seeds (no chunk of 1024 fp16
+    elements fills the vectors of 128 threads).  A row the packets cannot
+    read (fp64, a strided row, a symbolic extent) is not, nor is any row
+    with the heuristics disabled.  Only the SM count is asked for."""
+    name = CuteRolledClusterPacketHeuristic.name
+    for bound in (bind(149, 7168, torch.bfloat16), bind(4, 1024, torch.float16)):
+        assert name not in bound.config_spec.autotuner_heuristics
+        assert _registered(bound) == {"device_num_sm"}
+        assert "device_num_sm" in _key_facts(bound)
+    fired = bind(4, 7168, torch.bfloat16)
+    assert name in fired.config_spec.autotuner_heuristics
+    assert _registered(fired) == {"device_num_sm"}
+    assert "device_num_sm" in _key_facts(fired)
+    unseeded = helion.kernel(
+        normalize_rows,
+        backend="cute",
+        static_shapes=True,
+        disable_autotuner_heuristics=True,
+    )._bind_isolated(
+        (
+            torch.empty((149, 7168), dtype=torch.bfloat16),
+            torch.empty(7168, dtype=torch.bfloat16),
+        )
+    )
+    for bound in (
+        unseeded,
+        bind(149, 7168, torch.float64),
+        bind(149, 7168, torch.bfloat16, layout="strided"),
+        bind(149, 7168, torch.bfloat16, static=False),
+    ):
+        assert name not in bound.config_spec.autotuner_heuristics
+        assert _registered(bound) == frozenset()
+        assert "device_num_sm" not in _key_facts(bound)
+
+
+def _viewed_rows(flat: torch.Tensor) -> torch.Tensor:
+    """Each of 149 rows of 7168 elements, viewed at a literal width in a
+    flat input, scaled to unit RMS."""
+    x = flat.as_strided((149, 7168), (7168, 1), 0)
+    out = torch.empty_like(x)
+    for rows in hl.tile(149):
+        value = x[rows, :].to(torch.float32)
+        scale = torch.rsqrt(torch.mean(value * value, -1) + 1e-6)
+        out[rows, :] = (value * scale[:, None]).to(x.dtype)
+    return out
+
+
+def test_a_dynamic_row_of_literal_width_keys_on_the_sm_count() -> None:
+    """A dynamic binding passes the gates where its trace has a literal
+    width, strides and offset on the row's loads.  Rows that the host code
+    views at a literal width bind through ``Kernel.bind``: 149 of them
+    bound on 148 SMs bind again on 170, with the seeds, and each device
+    gets its binding again.  The torch.compile lowering keeps the static
+    dims of its example inputs literal and binds in isolation; that binding
+    registers the count as well."""
+    name = CuteRolledClusterPacketHeuristic.name
+    kernel = helion.kernel(
+        _viewed_rows,
+        backend="cute",
+        static_shapes=False,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    flat = (torch.empty(149 * 7168, dtype=torch.bfloat16),)
+    bounds = {}
+    for num_sm in (148, 170):
+        with cpu_render_target(
+            fake_device_sm_count=num_sm,
+            num_sm=num_sm,
+            reduction_smem_budget_bytes=232448,
+        ):
+            bounds[num_sm] = kernel.bind(flat)
+            assert kernel.bind(flat) is bounds[num_sm]
+    assert bounds[148] is not bounds[170]
+    assert name not in bounds[148].config_spec.autotuner_heuristics
+    assert name in bounds[170].config_spec.autotuner_heuristics
+    for bound in bounds.values():
+        assert _registered(bound) == {"device_num_sm"}
+        assert "device_num_sm" in _key_facts(bound)
+
+    args = (
+        torch.empty((149, 7168), dtype=torch.bfloat16),
+        torch.empty(7168, dtype=torch.bfloat16),
+    )
+    for tensor in args:
+        setattr(tensor, HELION_STATIC_DIMS_ATTR, frozenset(range(tensor.ndim)))
+    lowered = helion.kernel(
+        normalize_rows, backend="cute", static_shapes=False
+    )._bind_isolated(args)
+    assert name not in lowered.config_spec.autotuner_heuristics
+    assert _registered(lowered) == {"device_num_sm"}
+    assert "device_num_sm" in _key_facts(lowered)

@@ -1,14 +1,17 @@
 """CPU tests: ``cute_defer_tile_reduce`` keeps a carried tile sum's per-thread
-accumulators through the device loop and combines the threads once after it;
-the pass declines every other use of the accumulators, the results or the
-carries, and a tile with one thread, which has nothing to combine; the
-autotuner offers the knob where the pass can move every tile reduction of
-such a loop, in a kernel without a matmul, with witnesses on seeds that walk
-several tiles with several threads of several rows each."""
+accumulators through the device loop and combines the threads once after it,
+keeping the carry of a loop that ran no tile where its bounds are runtime
+values; the pass declines every other use of the accumulators, the results
+or the carries, a tile with one thread, which has nothing to combine, and a
+loop whose range does not say whether it runs a tile; the autotuner offers
+the knob where the pass can move every tile reduction of such a loop, in a
+kernel without a matmul, with witnesses on seeds that walk several tiles
+with several threads of several rows each."""
 
 from __future__ import annotations
 
 import ast
+import re
 import textwrap
 from typing import TYPE_CHECKING
 
@@ -31,6 +34,8 @@ from helion._testing.cute_vloop_sink_kernels import col_reduce_max_dynamic
 from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_dynamic
 from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_static
 from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_static
+from helion._testing.split_reduction_kernels import SPLIT_CONFIG
+from helion._testing.split_reduction_kernels import bounded_column_sums
 from helion._testing.split_reduction_kernels import cross_thread_combines
 from helion._testing.split_reduction_kernels import split_column_sums
 import helion.language as hl
@@ -78,7 +83,9 @@ def test_a_sunk_column_sum_combines_once_after_the_row_loop() -> None:
     assert reset in before and reset not in loop
     assert "sum_1_lane_acc_frag[vec_lane_1] = sum_1_lane_acc_frag[vec_lane_1] +" in loop
     assert "col_acc_frag[" not in loop
-    assert "col_acc_frag[vec_lane_1] = col_acc_copy + sum_1" in after
+    # The rows are static, so the loop runs a tile in every call: the add is
+    # the plain one.
+    assert "col_acc_frag[vec_lane_1] = col_acc_copy + sum_1\n" in after
     # An explicit False is the code without the knob.
     assert _code(col_reduce_sum_static, (x,), **_ONE_WARP, **{_KNOB: False}) == off
 
@@ -110,6 +117,49 @@ def test_the_combine_leaves_the_loop_in_every_lane_layout(
     assert cross_thread_combines(_code(kernel, args, **config, **{_KNOB: True})) == (
         0,
         combines,
+    )
+
+
+@pytest.mark.parametrize(
+    ("layout", "combine"),
+    [
+        ({}, "_cute_grouped_reduce_warp("),
+        (
+            {
+                "block_sizes": [1, 32, 512],
+                "num_threads": [1, 4, 128],
+                "cute_lane_unroll": 4,
+            },
+            # One shared-memory round for the vector's lanes, as for a loop
+            # of static bounds.
+            "_cute_grouped_reduce_shared_two_stage_fragment(",
+        ),
+        (
+            {"cute_vloop_sink": False, "cute_lane_unroll": 1},
+            "_cute_grouped_reduce_warp(",
+        ),
+    ],
+    ids=["one_warp", "shared_memory", "unsunk"],
+)
+def test_a_loop_of_a_runtime_bound_keeps_the_carry_when_it_runs_no_tile(
+    layout: dict[str, object], combine: str
+) -> None:
+    # ``limit`` is a runtime value, and a call may pass 0: the row loop then
+    # runs no tile, and its carry (-0.0 here) has to stay as it is, where
+    # adding the combined +0.0 would make it +0.0.
+    x = torch.empty(8, 600, 64, dtype=torch.bfloat16)
+    on = _code(bounded_column_sums, (x, 600), **{**SPLIT_CONFIG, **layout, _KNOB: True})
+    assert cross_thread_combines(on) == (0, 1)
+    before, loop = on.split("for tile_offset_2 in range(", 1)
+    loop, after = loop.split(combine, 1)
+    # The loop's own test of its bounds, taken once ahead of it.
+    test = "tile_ran = cutlass.Int32(cutlass.Int32(limit)) > cutlass.Int32(0)\n"
+    assert before.count(test) == 1 and "tile_ran" not in loop
+    # The carried add alone reads it, to keep the carry: the combine before
+    # it runs whether or not the loop did.
+    (add,) = [line.strip() for line in after.splitlines() if "tile_ran" in line]
+    assert re.fullmatch(
+        r"(acc|acc_frag\[vec_lane_1\]) = (\w+) \+ sum_1 if tile_ran else \2", add
     )
 
 
@@ -189,9 +239,16 @@ def _nest(
     return body
 
 
+# The nest's static constexprs, as the device function holds them.
+_CONSTEXPRS = {"_BLOCK_SIZE_2": 128, "_ROWS": 2384}
+
+
 def _deferred(body: list[ast.AST]) -> str:
     return "\n".join(
-        ast.unparse(stmt) for stmt in defer_tile_reductions(body, _RENAMES)
+        ast.unparse(stmt)
+        for stmt in defer_tile_reductions(
+            body, _RENAMES, constexpr_values=_CONSTEXPRS, new_var=lambda name: name
+        )
     )
 
 
@@ -218,9 +275,145 @@ def test_the_pass_moves_the_resets_the_combine_and_the_carried_add() -> None:
     )
 
 
+_COMBINE = (
+    "sum_1 = cutlass.Float32("
+    "cute.arch.warp_reduction_sum(sum_1_lane_acc, threads_in_group=32))"
+)
+# The nest's carried add: its sum, and the carry the sum reads.
+_ADD = ("dot_copy_0 + sum_1", "dot_copy_0")
+
+
+# A row loop whose range has a bound that is no static int32, the loop's test
+# of that range, and the carried add's sum with the carry it keeps.  One case
+# per form the range takes (which bound, how many arguments, what the bound
+# holds) and per form of the add (its casts, the carry read directly).
+@pytest.mark.parametrize(
+    ("changes", "ran", "add"),
+    [
+        (
+            {"cutlass.Int32(2384)": "cutlass.Int32(cutlass.Int32(rows))"},
+            "cutlass.Int32(cutlass.Int32(rows)) > cutlass.Int32(0)",
+            _ADD,
+        ),
+        (
+            {"range(cutlass.Int32(0)": "range(cutlass.Int64(begin)"},
+            "cutlass.Int32(2384) > cutlass.Int64(begin)",
+            _ADD,
+        ),
+        (
+            {
+                "range(cutlass.Int32(0), cutlass.Int32(2384), cutlass.Int32(128))": (
+                    "range(cutlass.Int64(rows))"
+                )
+            },
+            "cutlass.Int64(rows) > 0",
+            _ADD,
+        ),
+        (
+            {"2384), cutlass.Int32(128)": "rows), _BLOCK_SIZE_2"},
+            "cutlass.Int32(rows) > cutlass.Int32(0)",
+            _ADD,
+        ),
+        # A bound the range computes from a name the loop binds: the test
+        # stands ahead of the loop, where the loop takes it.
+        (
+            {"cutlass.Int32(2384)": "cutlass.Int32(rows + scale)"},
+            "cutlass.Int32(rows + scale) > cutlass.Int32(0)",
+            _ADD,
+        ),
+        # A plain read of a scalar is no call: the test reads it right
+        # before the loop does.
+        (
+            {"cutlass.Int32(2384)": "cutlass.Int32((n_t)[0])"},
+            "cutlass.Int32(n_t[0]) > cutlass.Int32(0)",
+            _ADD,
+        ),
+        # A literal no int32 holds is no static bound: the cast narrows it,
+        # to 0 here, and the test compares it as the loop does.
+        (
+            {"cutlass.Int32(2384)": "cutlass.Int32(4294967296)"},
+            "cutlass.Int32(4294967296) > cutlass.Int32(0)",
+            _ADD,
+        ),
+        # The kept carry stands under the casts the sum stands under.
+        (
+            {
+                "2384": "rows",
+                _ADD[0]: "cutlass.Float32(sum_1 + cutlass.Float32(dot_copy_0))",
+            },
+            "cutlass.Int32(rows) > cutlass.Int32(0)",
+            (
+                "cutlass.Float32(sum_1 + cutlass.Float32(dot_copy_0))",
+                "cutlass.Float32(cutlass.Float32(dot_copy_0))",
+            ),
+        ),
+        (
+            {
+                "2384": "rows",
+                "dot_copy = dot\n    dot_copy_0 = dot_copy\n    v_16 = dot_copy_0": (
+                    "v_16 = dot"
+                ),
+            },
+            "cutlass.Int32(rows) > cutlass.Int32(0)",
+            ("dot + sum_1", "dot"),
+        ),
+    ],
+    ids=[
+        "end",
+        "begin",
+        "end_alone",
+        "constexpr_step",
+        "bound_computed_and_bound_in_the_loop",
+        "scalar_read",
+        "literal_past_int32",
+        "casts",
+        "carry_read_directly",
+    ],
+)
+def test_the_moved_add_keeps_the_carry_where_the_loop_may_run_no_tile(
+    changes: dict[str, str], ran: str, add: tuple[str, str]
+) -> None:
+    text = _NEST
+    for old, new in changes.items():
+        assert old in text
+        text = text.replace(old, new)
+    lines = _deferred(_nest(text)).splitlines()
+    # Ahead of the loop, the reset and the loop's test of its bounds; after
+    # it the combine as it was, run whether or not the loop ran a tile, and
+    # the add that keeps the carry of a loop that ran none.
+    at = next(i for i, line in enumerate(lines) if line.startswith("for "))
+    assert lines[at - 2 : at] == [
+        "sum_1_lane_acc = cutlass.Float32(0)",
+        f"tile_ran = {ran}",
+    ]
+    assert _COMBINE in lines[at:]
+    assert lines[-2:] == [
+        f"v_16 = {add[0]} if tile_ran else {add[1]}",
+        "out[0] = dot",
+    ]
+
+
+# A static constexpr and a negated literal are static bounds as a literal
+# is: the loop runs a tile in every call, and the add is the plain one.
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("cutlass.Int32(2384)", "cutlass.Int32(_ROWS)"),
+        ("range(cutlass.Int32(0)", "range(cutlass.Int32(-8)"),
+    ],
+    ids=["constexpr", "negative_begin"],
+)
+def test_static_bounds_that_run_a_tile_keep_the_plain_add(old: str, new: str) -> None:
+    assert old in _NEST
+    assert _deferred(_nest(_NEST.replace(old, new))) == _deferred(_nest()).replace(
+        old, new
+    )
+
+
 # One mutation of the nest per rule of the pass: each alone must keep the
 # combine in the loop (the last one the finalizer of a tile with one thread,
-# which combines nothing).
+# which combines nothing; the ten before it loops that run no tile, and
+# ranges that do not say whether theirs runs one).
 @pytest.mark.parametrize(
     ("old", "new"),
     [
@@ -262,6 +455,21 @@ def test_the_pass_moves_the_resets_the_combine_and_the_carried_add() -> None:
         ("v_16 = dot_copy_0 + sum_1", "v_16 = cutlass.Float64(dot_copy_0) + sum_1"),
         ("scale = cutlass.Float32(2.0)", "if v > 0:\n        break"),
         ("out[0] = dot", "else:\n    pass\nout[0] = dot"),
+        ("cutlass.Int32(2384)", "cutlass.Int32(0)"),
+        ("cutlass.Int32(2384)", "cutlass.Int32(-8)"),
+        ("cutlass.Int32(128)", "cutlass.Int32(step)"),
+        ("cutlass.Int32(128)", "cutlass.Int32(-128)"),
+        ("cutlass.Int32(2384)", "rows"),
+        ("cutlass.Int32(2384)", "cutlass.Uint64(rows)"),
+        ("cutlass.Int32(2384)", "cutlass.Int32(take_rows())"),
+        ("cutlass.Int32(2384)", "cutlass.Int32(n.load())"),
+        # The cast narrows the literal to -2**31 and the negation makes it
+        # 2**31: no int32, though the literal's negation is one.
+        (
+            "range(cutlass.Int32(0)",
+            "range(-cutlass.Int64(cutlass.Int32(2147483648))",
+        ),
+        ("in range(cutlass.Int32(0)", "in cutlass.range(cutlass.Int32(0)"),
         (
             "cute.arch.warp_reduction_sum(sum_1_lane_acc, threads_in_group=32)",
             "sum_1_lane_acc",
@@ -285,6 +493,16 @@ def test_the_pass_moves_the_resets_the_combine_and_the_carried_add() -> None:
         "carry_in_another_dtype",
         "break",
         "else",
+        "no_tile",
+        "no_tile_below_zero",
+        "step_of_unknown_sign",
+        "negative_step",
+        "bound_without_a_cast",
+        "bound_under_an_unsigned_cast",
+        "bound_with_an_unproven_call",
+        "bound_that_loads",
+        "negated_literal_past_int32",
+        "another_iterator",
         "one_thread_on_the_tile",
     ],
 )

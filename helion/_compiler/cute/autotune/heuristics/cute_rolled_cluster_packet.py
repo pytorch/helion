@@ -19,6 +19,7 @@ from .cute import _seq_config_list
 
 if TYPE_CHECKING:
     from .....autotuner.config_spec import ReductionLoopSpec
+    from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
 
@@ -50,7 +51,9 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
     CACHE_SPECIALIZATION_FACTS = frozenset({"device_num_sm", "input_tensor_metadata"})
 
     @classmethod
-    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    def _rows(cls, env: CompileEnvironment, device_ir: DeviceIR) -> int | None:
+        """The row count of a kernel that passes every gate of ``is_eligible``
+        other than the SM count."""
         spec = env.config_spec
         if (
             env.backend_name != "cute"
@@ -63,7 +66,7 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
             or spec.max_reduction_threads < 128
             or not spec.reduction_loops[0].allow_full_extent
         ):
-            return False
+            return None
         reduction = spec.reduction_loops[0]
         # Fixed outer tiles can leave a row block without a static size as the
         # sole tunable block (a jagged tile, a loop over data-dependent bounds,
@@ -77,12 +80,72 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
             or not isinstance(extent, (int, sympy.Integer))
             or int(extent) <= 32
         ):
+            return None
+        return row_extent
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        row_extent = cls._rows(env, device_ir)
+        if row_extent is None:
             return False
         # Runtime registers this heuristic, so keep the metadata import lazy.
         from .....runtime import get_num_sm
 
         num_sm = get_num_sm(env.device)
         return num_sm > 0 and row_extent <= num_sm
+
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The SM count, for every kernel whose rows the packets could read.
+
+        The seeds fire only where the rows fit the device's SMs
+        (``is_eligible``), and ``CACHE_SPECIALIZATION_FACTS`` keys only a
+        binding they fired for.  A binding made where the rows outnumber the
+        SMs would otherwise serve a device of the same capability with SMs
+        enough for them, which gets the seeds when it binds for itself.
+
+        So this returns the count for every kernel that passes the two gates
+        both seed lists start with: ``is_eligible``'s other than the SM count
+        (``_rows``) and the row's loads (``_row_loads``).  Their later gates
+        (the alignment of the strides, the register budget, the thread and
+        chunk domains, each config's strict round trip) are not asked here,
+        so it is returned for more kernels than the count decides for: a row
+        whose every seed those decline has it as well.
+
+        Only the count is returned.  The family's other fact,
+        ``input_tensor_metadata``, stays with the bindings it fires for:
+        this hook keys no binding on its exact input shapes.  A static
+        binding's key holds them already.  A dynamic binding passes the two
+        gates where the row tile and the reduction have static extents and
+        the trace has, on each load of the row, a literal width, literal
+        strides and a literal storage offset (a 2-D source's leading extent
+        may stay symbolic): rows that host code views at a literal width,
+        say, in a binding ``Kernel.bind`` caches like any other, or inputs
+        whose static dims the torch.compile lowering keeps literal
+        (``HELION_STATIC_DIMS_ATTR``), in a binding made in isolation.
+        With the heuristics disabled nothing seeds, and nothing is returned.
+        """
+        if (
+            env.settings.disable_autotuner_heuristics
+            or cls._rows(env, device_ir) is None
+            or cls._row_loads(env, device_ir) is None
+        ):
+            return frozenset()
+        return frozenset({"device_num_sm"})
+
+    @classmethod
+    def _row_loads(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, tuple[torch.dtype, int, tuple[int, ...]]] | None:
+        """The row's extent and what ``_load_metadata`` reads off its loads,
+        for a kernel that passes ``_rows``; ``None`` where the packets cannot
+        read them."""
+        reduction = env.config_spec.reduction_loops[0]
+        size = int(env.specialize_expr(env.block_sizes[reduction.block_id].numel))
+        metadata = cls._load_metadata(device_ir, reduction.block_id, size)
+        return None if metadata is None else (size, metadata)
 
     @classmethod
     def get_seed_config(
@@ -164,11 +227,10 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
         max_threads = spec.max_reduction_threads
         assert max_threads is not None
         reduction = cast("ReductionLoopSpec", spec.reduction_loops[0])
-        size = int(env.specialize_expr(env.block_sizes[reduction.block_id].numel))
-        metadata = cls._load_metadata(device_ir, reduction.block_id, size)
-        if metadata is None:
+        loads = cls._row_loads(env, device_ir)
+        if loads is None:
             return []
-        dtype, load_sites, alignments = metadata
+        size, (dtype, load_sites, alignments) = loads
         vector = 4 if dtype == torch.float32 else 8
         if any(offset % vector for offset in alignments):
             return []
@@ -329,11 +391,10 @@ class CuteRolledClusterPacketHeuristic(AutotunerHeuristic):
         if spec.max_reduction_threads is None or spec.max_reduction_threads < 512:
             return []
         reduction = cast("ReductionLoopSpec", spec.reduction_loops[0])
-        size = int(env.specialize_expr(env.block_sizes[reduction.block_id].numel))
-        metadata = cls._load_metadata(device_ir, reduction.block_id, size)
-        if metadata is None:
+        loads = cls._row_loads(env, device_ir)
+        if loads is None:
             return []
-        dtype, load_sites, alignments = metadata
+        size, (dtype, load_sites, alignments) = loads
         threads, vector = 512, 4
         chunk = 1 << (size - 1).bit_length()
         if (

@@ -21,7 +21,10 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import code_and_output
+from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
+from helion._testing.cluster_split_kernels import row_cumsum
+from helion._testing.cluster_split_kernels import row_cumsum_in_place
 from helion._testing.cute_reverse_scan_kernels import reverse_scan_then_centering
 from helion._testing.cute_reverse_scan_kernels import (
     reverse_scan_then_centering_with_totals,
@@ -470,3 +473,36 @@ def test_reverse_scan_lane_loop_around_an_in_place_update_with_totals() -> None:
     torch.testing.assert_close(out, _flipped_cumsum(x, 1, 128), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(centered, expected, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(totals, expected_totals, rtol=1e-4, atol=1e-4)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+def test_serial_scan_across_a_cluster_split() -> None:
+    # A row in one tile divided over a cluster of two CTAs
+    # (``cute_cluster_n``) has only the serial fallback, which reads the
+    # whole row again from memory in each CTA.  Into a new tensor that is
+    # the row's prefix sums.  Stored over the row, a CTA would read columns
+    # its peer has stored to, and the config is refused
+    # (test_cute_lane_cluster_split.py reads the source).
+    config = {
+        "block_sizes": [1, 256],
+        "num_threads": [1, 64],
+        "cute_vector_widths": [1, 1],
+        "cute_lane_layouts": ["blocked", "strided"],
+        "cute_cluster_n": 2,
+    }
+    x = torch.randint(-4, 5, (4, 256), device=DEVICE).float()
+    code, out = code_and_output(
+        helion.kernel(row_cumsum, backend="cute", static_shapes=True), (x,), **config
+    )
+    assert "_helion_cute_cluster_shape = (1, 2, 1)" in code
+    assert _SERIAL_RESCAN in code
+    torch.testing.assert_close(out, x.cumsum(1), atol=0, rtol=0)
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="reads again from a tensor the kernel"
+    ):
+        code_and_output(
+            helion.kernel(row_cumsum_in_place, backend="cute", static_shapes=True),
+            (x.clone(),),
+            **config,
+        )

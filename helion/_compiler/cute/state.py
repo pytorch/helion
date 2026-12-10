@@ -245,6 +245,14 @@ class CuteCodegenState:
     table_mask_values: dict[tuple[torch.fx.Node, int, int], str] = dataclasses.field(
         default_factory=dict
     )
+    # What is known at compile time of the (begin, end, step) of each range
+    # of a nested ND loop, None for a runtime operand, by the loop's region
+    # instance and the range's offset variable: what decides, once the body
+    # is rendered, whether a counter that no gather widened can run its
+    # range (``_check_unwidened_range``).
+    known_device_ranges: dict[
+        int, dict[str, tuple[int | None, int | None, int | None]]
+    ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
     # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
     # emptied when the host wrapper does not bake the tensor layouts
@@ -809,6 +817,17 @@ class CuteLaneState:
     # warp reduce takes a raw thread-index expression), so the lane
     # variable is the primary key.
     lane_fold_reduce_sites: dict[str, set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    # The sums after a device loop that read a carry which folded the lanes
+    # of that loop's own blocks (``cute/lane_merged_carries.py``): each with
+    # those blocks (canonical ids) and the thread-block-cluster width that
+    # loop divided each by (``lane_cluster_split.loop_cluster_n``).  A thread
+    # holds the sum of the lanes it ran in the loop, so the sum adds across
+    # that width.  The width is the one of the carry's own loop: a loop of
+    # another strategy over the same block may be split where this one is
+    # not.
+    lane_merged_carry_sums: dict[Node, dict[int, int]] = dataclasses.field(
         default_factory=dict
     )
     resident_reduction_layouts: dict[str, ResidentReductionLayout] = dataclasses.field(

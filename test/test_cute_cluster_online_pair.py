@@ -129,6 +129,20 @@ def rowsum_kernel(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def int_rowsum_kernel(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.int64, device=x.device)
+    block_size_m = hl.register_block_size(m)
+    block_size_n = hl.register_block_size(n)
+    for tile_m in hl.tile(m, block_size=block_size_m):
+        acc = hl.zeros([tile_m], dtype=torch.int64)
+        for tile_n in hl.tile(n, block_size=block_size_n):
+            acc = acc + x[tile_m, tile_n].to(torch.int64).sum(dim=1)
+        out[tile_m] = acc
+    return out
+
+
 @onlyBackends(["cute"])
 class TestCuteClusterOnlinePair(TestCase):
     def test_pair_rewrite_fires_bf16_cl2(self) -> None:
@@ -450,6 +464,27 @@ class TestCuteClusterOnlinePair(TestCase):
         torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-2)
         self.assertIn("_cute_grouped_reduce_cluster(", code)
         self.assertNotIn("_cute_grouped_reduce_cluster_online_pair(", code)
+
+    @skipIfRefEager("checks the generated code")
+    def test_single_site_exchanges_int64_partials(self) -> None:
+        """The lane reduce's cluster exchange carries an int64 accumulator
+        in its own type, eight bytes a partial: the split sum is exact, with
+        values that need more than 32 bits."""
+        x = torch.randint(
+            -(2**31), 2**31 - 1, (64, 32768), device=DEVICE, dtype=torch.int32
+        )
+        code, out = code_and_output(
+            int_rowsum_kernel,
+            (x,),
+            block_sizes=[1, 32768],
+            num_threads=[0, 256],
+            cute_vector_widths=[1, 8],
+            cute_lane_layouts=["blocked", "strided"],
+            cute_cluster_n=2,
+        )
+        self.assertTrue(torch.equal(out, x.to(torch.int64).sum(dim=1)))
+        self.assertIn("strided_reduce_result = _cute_grouped_reduce_cluster(", code)
+        self.assertIn("cute.arch.alloc_smem(cutlass.Int64, 16)", code)
 
 
 if __name__ == "__main__":
