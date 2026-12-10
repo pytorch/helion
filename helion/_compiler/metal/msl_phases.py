@@ -18,6 +18,7 @@ from .lane_fold import tl_load
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
 #: The MSL namespace of the phase helpers; a kernel that names it gets
@@ -291,6 +292,7 @@ def vector_coherent_loads(
     body_stmts: list[ast.stmt],
     coherent: Mapping[str, str],
     constants: Mapping[str, object],
+    params: Iterable[str],
 ) -> list[ast.stmt]:
     """Read each run of four lane loads ``x__lane<k>`` from consecutive
     elements of a coherent alias (``coherent``: alias -> element type) as one
@@ -303,8 +305,11 @@ def vector_coherent_loads(
     such load as its own intrinsic, never merged into a vector load the way
     it merges plain ones; a lane-blocked tile then reads one element per
     load.  ``constants`` are the kernel's module constants (block sizes),
-    which the index arithmetic may name.
+    which the index arithmetic may name, and ``params`` its parameters.  A
+    vector takes the name ``x__vec<k>`` unless the kernel has a name of that
+    spelling, then one with ``_`` appended until no name has it.
     """
+    taken = names_in(body_stmts) | set(constants) | set(params)
 
     def linear(
         expr: ast.expr, env: dict[str, object], depth: int = 0
@@ -428,6 +433,9 @@ def vector_coherent_loads(
         ):
             return None
         vector = f"{name}__vec{lane}"
+        while vector in taken:
+            vector += "_"
+        taken.add(vector)
         args: list[ast.expr] = [ast.Name(id=alias, ctx=ast.Load()), index]
         if masks[0] is not None:
             # The fill value is the same for all four (``lane_load``).

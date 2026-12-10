@@ -41,6 +41,7 @@ code's ``lo``, read clamped and unclamped: the facts prove that no code's
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 from fractions import Fraction
 import itertools
@@ -236,6 +237,8 @@ class _Finder:
         value = self.affine(node)
         if value is not None:
             return value
+        if (resolved := self._resolved(node)) is not node:
+            return self(resolved)
         if isinstance(node, ast.Name):
             return self.values.get(node.id)
         if isinstance(node, ast.Subscript) and _broadcast(node):
@@ -250,6 +253,32 @@ class _Finder:
         if isinstance(node, (ast.Compare, ast.BoolOp)):
             return self.truth(node)
         return None
+
+    def _resolved(self, node: ast.expr) -> ast.expr:
+        """*node* with each condition nested in it that holds everywhere, or
+        nowhere (:meth:`truth`), replaced by its branch: a masked load's
+        address moves only its masked positions
+        (``msl_ast_walker.select_masked_loads``), ``(m ? n : 0) * w + k``;
+        *node* itself where none is known or nested."""
+        if isinstance(node, ast.IfExp) or not any(
+            isinstance(n, ast.IfExp) for n in ast.walk(node)
+        ):
+            return node
+        known = False
+        truth = self.truth
+
+        class Resolve(ast.NodeTransformer):
+            def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+                nonlocal known
+                self.generic_visit(node)
+                test = truth(node.test)
+                if test is None:
+                    return node
+                known = True
+                return node.body if test else node.orelse
+
+        resolved = Resolve().visit(copy.deepcopy(node))
+        return resolved if known else node
 
     def truth(self, node: ast.expr) -> bool | None:
         """Whether a condition holds at every position the facts allow

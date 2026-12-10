@@ -158,6 +158,21 @@ METAL_MPP_STAGE_BUFFERS_CHOICES = (1, 2)
 #: shapes; a 16 x 8 or 32 x 4 layout over the same grid gained nothing.
 METAL_FLAT_THREADGROUP = "metal_flat_threadgroup"
 
+#: How a persistent reduction's ``:`` dim that its threads walk in lanes
+#: (``MetalPersistentReductionStrategy.serialize_lanes``) deals its positions:
+#: True gives each thread a block of consecutive positions, ``t * E`` to
+#: ``t * E + E - 1`` of its ``E`` lanes; False, the default and the meaning
+#: of a config without the key, positions ``t``, ``t + threads``, ... as
+#: before the key, so each lane's loads across the threads are consecutive.
+#: Blocked, a thread's own elements are consecutive, which Metal loads
+#: together where their addresses show it (a masked load keeps the positions
+#: its mask doesn't bound, ``msl_ast_walker.select_masked_loads``).  On an
+#: M4 Max, a one-token attention over a 128-wide head, each key's dot
+#: product across a SIMD group's lanes (4 per thread), ran 1.2x as fast
+#: blocked in a Llama 3.1 8B forward over 4096 cached tokens; strided loads
+#: along a masked key ran as fast as blocked ones without the kept positions.
+METAL_BLOCKED_SLICES = "metal_blocked_slices"
+
 #: The most lanes per thread ``metal_lane_walk`` keeps a row in, at the
 #: config's threadgroup budget: past it the row rolls, as a vocabulary-wide
 #: one (202048 elements, 198 lanes on 1024 threads) does.  Each lane holds
@@ -284,6 +299,11 @@ class MetalKernelFacts:
     #: (``MetalPersistentReductionStrategy.fold_lanes``), since bind can't
     #: tell the twins yet (``backend._lane_walk_rows``).
     lane_walk_rows: frozenset[int] = frozenset()
+    #: The kernel's reduction dims, which a persistent strategy walks in
+    #: lanes when its threads are fewer than its positions:
+    #: ``metal_blocked_slices`` deals those lanes, and changes nothing where
+    #: none walks.
+    slice_reductions: frozenset[int] = frozenset()
 
 
 def op_dim(size: int, extent: int | None, edge: int = 8) -> int:
@@ -402,6 +422,11 @@ def metal_mpp_stage_buffers(config: Mapping[str, object]) -> int:
 def metal_flat_threadgroup(config: Mapping[str, object]) -> bool:
     """The config's ``metal_flat_threadgroup``, False when it has none."""
     return config.get(METAL_FLAT_THREADGROUP, False) is True
+
+
+def metal_blocked_slices(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_blocked_slices``, False when it has none."""
+    return config.get(METAL_BLOCKED_SLICES, False) is True
 
 
 def metal_lane_walk(config: Mapping[str, object]) -> bool:
@@ -906,6 +931,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_MPP_STAGE_NIBBLES,
             METAL_MPP_STAGE_BUFFERS,
             METAL_FLAT_THREADGROUP,
+            METAL_BLOCKED_SLICES,
         }
     )
 
@@ -921,7 +947,8 @@ class MetalSearchSurface(BackendSearchSurface):
         shared on the 16x16 atom; ``metal_barrier`` where an
         ``hl.barrier()`` separates two roots; ``metal_lane_walk`` where
         a reduction's row is wider than its threads and narrow enough to
-        walk in lanes (:func:`lane_walk_blocks`); and
+        walk in lanes (:func:`lane_walk_blocks`); ``metal_blocked_slices``
+        where a reduction dim may be walked in lanes; and
         ``metal_mpp_stage_nibbles`` and ``metal_flat_threadgroup`` where an
         MPP matmul's operand is the 4-bit view of signed codes beside an int8
         operand."""
@@ -930,6 +957,8 @@ class MetalSearchSurface(BackendSearchSurface):
             fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
         if lane_walk_blocks(config_spec):
             fields[METAL_LANE_WALK] = EnumFragment((False, True))
+        if kernel_facts(config_spec).slice_reductions:
+            fields[METAL_BLOCKED_SLICES] = EnumFragment((False, True))
         if kernel_facts(config_spec).nibble_matmuls:
             fields[METAL_MPP_STAGE_NIBBLES] = EnumFragment(
                 METAL_MPP_STAGE_NIBBLES_CHOICES
@@ -969,13 +998,16 @@ class MetalSearchSurface(BackendSearchSurface):
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
         """The default config leaves ``metal_matmul``, ``metal_barrier``,
         ``metal_tabulate_max_entries``, ``metal_lane_walk``,
-        ``metal_mpp_stage_nibbles``, ``metal_flat_threadgroup`` and unstaged
-        ``range_num_stages`` out, as before they were searched: a config
-        without them means MPP, a per-tile barrier where one applies, no
-        tables, rolled wide rows, 4-bit views read in place, the layout's
-        own threadgroup and no prefetch."""
+        ``metal_mpp_stage_nibbles``, ``metal_flat_threadgroup``,
+        ``metal_blocked_slices`` and unstaged ``range_num_stages`` out, as
+        before they were searched: a config without them means MPP, a
+        per-tile barrier where one applies, no tables, rolled wide rows,
+        4-bit views read in place, the layout's own threadgroup, strided
+        slice lanes and no prefetch."""
         if not metal_lane_walk(config.config):
             config.config.pop(METAL_LANE_WALK, None)
+        if not metal_blocked_slices(config.config):
+            config.config.pop(METAL_BLOCKED_SLICES, None)
         if metal_mpp_stage_nibbles(config.config) == 0:
             config.config.pop(METAL_MPP_STAGE_NIBBLES, None)
         if metal_mpp_stage_buffers(config.config) == 1:
@@ -1198,6 +1230,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_SHARE,
             METAL_LANE_WALK,
             METAL_FLAT_THREADGROUP,
+            METAL_BLOCKED_SLICES,
         ):
             value = config.get(key)
             if value is not None and not isinstance(value, bool):
@@ -1283,6 +1316,10 @@ class MetalSearchSurface(BackendSearchSurface):
             # The key changes nothing where no row it keeps holds a None:
             # one config, not two, per rolled form.
             del config[METAL_LANE_WALK]
+        if METAL_BLOCKED_SLICES in config and not _deals_slices(config_spec, config):
+            # No reduction dim stays persistent to deal: the key changes
+            # nothing, so one config, not two.
+            del config[METAL_BLOCKED_SLICES]
         if fix_invalid:
             _fit_share(config_spec, config)
             _fit_row_split(config_spec, config)
@@ -1303,6 +1340,22 @@ class MetalSearchSurface(BackendSearchSurface):
             # the counts read are the ones codegen reads: flat, whole, and
             # past the clamp of bounded blocks and fit_threads.
             config["num_warps"] = 1
+
+
+def _deals_slices(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    """Whether a reduction dim of *config* may stay persistent, whose lanes
+    ``metal_blocked_slices`` deals: one ``reduction_loops`` doesn't roll."""
+    loops = config.get("reduction_loops")
+    rolled = {
+        spec.block_id
+        for spec, loop in zip(
+            config_spec.reduction_loops,
+            loops if isinstance(loops, list) else [],
+            strict=False,
+        )
+        if loop is not None
+    }
+    return any(b not in rolled for b in kernel_facts(config_spec).slice_reductions)
 
 
 def _walks_lanes(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:

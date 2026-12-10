@@ -9462,8 +9462,9 @@ class TestMppSinkStaging(unittest.TestCase):
 class TestMppColonSlices(unittest.TestCase):
     """A ':' slice as an op's M or N, and operands staged over a ':' K
     outside every loop.  A slice holds position ``e`` on thread ``e % T``
-    and slice lane ``e / T`` (a tile holds element ``e`` on thread ``e / L``
-    and lane ``e % L``), so the element loop binds those."""
+    and slice lane ``e / T``, or under ``metal_blocked_slices`` on thread
+    ``e / L`` and lane ``e % L`` as a tile holds its elements, so the
+    element loop binds those."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -9549,8 +9550,8 @@ class TestMppColonSlices(unittest.TestCase):
         )
 
     def test_colon_n(self) -> None:
-        """A ':' N on threads and slice lanes, on threads only, and on one
-        thread's slice lanes, with an N tail."""
+        """A ':' N on threads and slice lanes, strided and blocked, on
+        threads only, and on one thread's slice lanes, with an N tail."""
         p = torch.randn(48, 72, device=DEVICE, dtype=torch.bfloat16)
         for n in (128, 72):
             v = torch.randn(72, n, device=DEVICE, dtype=torch.bfloat16)
@@ -9562,6 +9563,22 @@ class TestMppColonSlices(unittest.TestCase):
                 re.escape("uint3((_e_n % 16)"),
                 r"slice_lane_\d+ = \(_e_n / 16\)",
                 n=n,
+            )
+            lanes = -(-n // 16)
+            self._check(
+                colon_n_kloop,
+                (p, v),
+                helion.Config(
+                    block_sizes=[32, 32],
+                    num_threads=[8, 8],
+                    num_warps=32,
+                    metal_blocked_slices=True,
+                ),
+                _mm(p, v),
+                re.escape(f"uint3((_e_n / {lanes})"),
+                rf"slice_lane_\d+ = \(_e_n % {lanes}\)",
+                n=n,
+                blocked=True,
             )
             self._check(
                 colon_n_kloop,
