@@ -1491,6 +1491,45 @@ class TestStructuralFingerprint(unittest.TestCase):
             default_only_b.cache_fingerprint_hash(),
         )
 
+    @pytest.mark.cpu_only
+    def test_cache_fingerprint_tracks_ordered_lead_seeds(self):
+        """The seeds the compiler ranks first are part of its seed policy:
+        a winner found under one ranking is not reused under another."""
+
+        def make_spec(*lead: Config) -> ConfigSpec:
+            spec = ConfigSpec(backend=TritonBackend())
+            spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=64))
+            spec.compiler_seed_configs = [seed_a, seed_b]
+            spec.autotuner_lead_seeds = list(lead)
+            return spec
+
+        seed_a = Config(block_sizes=[64], num_warps=4)
+        seed_b = Config(block_sizes=[128], num_warps=8)
+        unranked = make_spec()
+        hashes = {
+            make_spec(*lead).cache_fingerprint_hash()
+            for lead in ((), (seed_a,), (seed_b,), (seed_a, seed_b), (seed_b, seed_a))
+        }
+        self.assertEqual(len(hashes), 5)
+        self.assertEqual(
+            make_spec(seed_a).cache_fingerprint_hash(),
+            make_spec(
+                Config.from_dict({"num_warps": 4, "block_sizes": [64]})
+            ).cache_fingerprint_hash(),
+        )
+        # A spec without lead seeds keeps its key, and the old layout's
+        # identity (warm-base decoding) does not name them.
+        self.assertEqual(
+            unranked.cache_fingerprint_hash(),
+            unranked._cache_fingerprint_from_structural_hash(
+                unranked.structural_fingerprint_hash()
+            ),
+        )
+        self.assertEqual(
+            make_spec(seed_b).projected_cache_fingerprint_hash(),
+            unranked.projected_cache_fingerprint_hash(),
+        )
+
     def test_cache_fingerprint_without_compiler_configs_is_byte_compatible(self):
         spec = ConfigSpec(backend=TritonBackend())
         spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=64))
