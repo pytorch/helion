@@ -1726,6 +1726,24 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
     from .emitters.memory_access import _cute_resolve_subscript
 
     if input_node.target is not load:
+        from .warp_gather import can_gather_warp_registers
+
+        if isinstance(ctx.cg, GenerateAST) and can_gather_warp_registers(ctx.cg, node):
+            value = _env_arg(ctx, input_node)
+            index = _env_arg(ctx, index_node)
+            if isinstance(value, ast.expr) and isinstance(index, ast.expr):
+                # A later launch pass can discard apparently unused axes.
+                ctx.cg.device_function.cute_state.lanes.register_gather_x_warp = True
+                # Converge the collective here, even when a later consumer
+                # chooses its value under a per-lane predicate.
+                return ctx.cg.lift(
+                    expr_from_string(
+                        "cute.arch.shuffle_sync({value}, cutlass.Int32({index}), mask=0xffffffff, mask_and_clamp=31)",
+                        value=value,
+                        index=index,
+                    ),
+                    prefix="warp_gather",
+                )
         raise exc.BackendUnsupported("cute", "torch.gather input")
     unsupported = "torch.gather source must be an unmasked rectangular load; materialize the source and gather outside the kernel"
     tensor_node, indices, extra_mask, _ = input_node.args

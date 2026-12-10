@@ -1008,6 +1008,8 @@ class CuteLaneState:
     shared_reduce_launch_block: tuple[int, int, int] | None = None
     # A warp-local fragment consumes, but does not set, the final CTA dimensions.
     shared_fragment_uses_warps: bool = False
+    # A computed matrix gather uses the x coordinate as the hardware lane.
+    register_gather_x_warp: bool = False
     # Minimum x threads required by the warp-partitioned row sums in this
     # kernel. Zero means that no row-sum partition was emitted.
     warp_row_threads: int = 0

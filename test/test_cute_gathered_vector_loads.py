@@ -1,15 +1,19 @@
-"""CPU codegen coverage for CuTe vector loads with a gathered row coordinate."""
+"""CPU codegen coverage for CuTe vector loads with a gathered row coordinate,
+and for gathers of computed values across the lanes of a warp."""
 
 from __future__ import annotations
 
 import ast
+import functools
 import math
+from typing import cast
 
 import numpy as np
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute.handler_ops import may_be_signed_integer_extremum
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing import skipIfNotCUDA
@@ -792,3 +796,322 @@ def test_cuda_gathered_rows_stored_beside_their_sum_match_eager() -> None:
     out, sums = kernel(ids, table)
     torch.testing.assert_close(out, table[ids])
     torch.testing.assert_close(sums, table[ids].float().sum(-1), rtol=1e-4, atol=1e-3)
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
+def _gather_computed_warp(
+    x: torch.Tensor, row_width: hl.constexpr, mode: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty((x.size(0), x.size(1)), dtype=x.dtype, device=x.device)
+    begin = 32 if mode == "offset" else 0
+    width = cast("int", row_width)
+    for lane, row in hl.tile(
+        [begin, 0], [begin + width, x.size(0)], block_size=[width, None]
+    ):
+        v = x[row, lane.index - begin] ^ 0x12345678
+        if mode == "unbounded":
+            ix = v.to(torch.int64)
+        else:
+            hop = 32 if mode == "out_of_range" else 13
+            ix = ((lane.index ^ hop)[None, :]).expand_as(v).to(torch.int64)
+        if mode == "nested":
+            if (row.begin // 4) % 2 == 0:
+                shuffled = torch.gather(v, 1, ix)
+            else:
+                shuffled = v
+        else:
+            shuffled = torch.gather(v, 1, ix)
+        if mode == "masked_consumer":
+            shuffled = torch.where(v > 0, shuffled, 0)
+        if mode == "broadcast":
+            # The singleton result takes lane zero's selected bit pattern.
+            ix0 = hl.zeros([row, 1], dtype=torch.int64)
+            shuffled = torch.gather(shuffled + 0, 1, ix0).expand_as(shuffled)
+        out[row, lane.index - begin] = shuffled
+    return out
+
+
+@pytest.mark.parametrize("rows", [1, 4])
+def test_computed_warp_gather_uses_per_lane_registers(rows: int) -> None:
+    x = torch.empty(9, 32, dtype=torch.int32)
+    code = _generate(_gather_computed_warp, (x, 32, "broadcast"), block_sizes=[rows])
+    assert code.count("cute.arch.shuffle_sync(") == 2
+    assert "mask_and_clamp=31" in code
+
+
+@pytest.mark.parametrize(
+    ("width", "mode"),
+    [
+        (16, "permutation"),
+        (32, "offset"),
+        (32, "unbounded"),
+        (32, "out_of_range"),
+        (32, "nested"),
+    ],
+)
+def test_unproved_computed_register_gather_is_refused(width: int, mode: str) -> None:
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _generate(
+            _gather_computed_warp,
+            (torch.empty(9, width, dtype=torch.int32), width, mode),
+            block_sizes=[4],
+        )
+
+
+def test_register_gather_requires_a_lane_tile_from_zero() -> None:
+    # Over [32, 64) the lane's tile index is no position in the 32 lanes.
+    @helion.kernel(backend="cute", static_shapes=True, ref_mode=helion.RefMode.OFF)
+    def upper_half(x: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros_like(x)
+        for lane, row in hl.tile([32, 0], [64, x.size(0)], block_size=[32, 4]):
+            v = x[row, lane] ^ 0x12345678
+            ix = (lane.index ^ 13)[None, :].expand_as(v).to(torch.int64)
+            out[row, lane] = torch.gather(v, 1, ix)
+        return out
+
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _generate(upper_half, (torch.empty(9, 64, dtype=torch.int32),))
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
+def _gather_fp32_by_lane_index(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    # Two tiles of 32 let the lane's index be expanded along either dim.
+    for lane, row in hl.tile([32, x.size(0)], block_size=[32, 32]):
+        v = x[row, lane] * 2.0
+        index = lane.index.to(torch.int64)
+        if form == "lane":
+            ix = index[None, :]
+        elif form == "row_subscript":
+            ix = index[:, None]
+        else:
+            ix = index.unsqueeze(-1)
+        out[row, lane] = torch.gather(v, 1, ix.expand_as(v))
+    return out
+
+
+@pytest.mark.parametrize("form", ["lane", "row_subscript", "row_unsqueeze"])
+def test_computed_fp32_gather_follows_the_dim_of_the_lane_index(form: str) -> None:
+    # Expanded along the row dim, the lane's index selects v[r, r] for row r
+    # in eager; a shuffle by the lane's own index would read v[r, c].
+    x = torch.empty(32, 32, dtype=torch.float32)
+    if form != "lane":
+        with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+            _generate(_gather_fp32_by_lane_index, (x, form))
+        return
+    code = _generate(_gather_fp32_by_lane_index, (x, form))
+    assert code.count("cute.arch.shuffle_sync(") == 1
+
+
+def test_register_gather_requires_one_element_per_physical_x_lane() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, ref_mode=helion.RefMode.OFF)
+    def split_warp(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((x.size(0), 32), device=x.device, dtype=x.dtype)
+        width = hl.register_block_size(1, 32)
+        for lane, row in hl.tile([32, x.size(0)], block_size=[width, 4]):
+            v = x[row, lane] ^ 0x12345678
+            ix = (lane.index ^ 13)[None, :].expand_as(v).to(torch.int64)
+            out[row, lane] = torch.gather(v, 1, ix)
+        return out
+
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _generate(
+            split_warp,
+            (torch.empty(9, 32, dtype=torch.int32),),
+            block_sizes=[32],
+            num_threads=[16],
+        )
+
+
+def test_register_gather_declines_warp_uniform_writes() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, ref_mode=helion.RefMode.OFF)
+    def repeated_row(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for lane, row in hl.tile([32, x.size(0)], block_size=[32, 4]):
+            v = x[row][:, None] + hl.full([row, lane], 1, dtype=torch.int32)
+            ix = hl.zeros([row, 1], dtype=torch.int64)
+            chosen = torch.gather(v, 1, ix)
+            out[row] = chosen.reshape(row.block_size)
+        return out
+
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _generate(repeated_row, (torch.empty(12, dtype=torch.int32),), block_sizes=[])
+
+
+def test_register_gather_declines_a_warp_uniform_atomic() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, ref_mode=helion.RefMode.OFF)
+    def count_rows(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for lane, row in hl.tile([32, x.size(0)], block_size=[32, 4]):
+            v = x[row, lane] ^ 0x12345678
+            ix = (lane.index ^ 3)[None, :].expand_as(v).to(torch.int64)
+            out[row, lane] = torch.gather(v, 1, ix)
+            hl.atomic_add(counts, [row], 1)
+        return out
+
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _generate(
+            count_rows,
+            (
+                torch.empty(12, 32, dtype=torch.int32),
+                torch.zeros(12, dtype=torch.int32),
+            ),
+            block_sizes=[],
+        )
+
+
+def _gather_wide(x: torch.Tensor) -> torch.Tensor:
+    table = torch.arange(4 * 512, dtype=torch.int32, device=x.device).reshape(4, 512)
+    out = torch.empty((4, 32), dtype=x.dtype, device=x.device)
+    for lane, row in hl.tile([32, 4], block_size=[32, 4]):
+        v = table[row, lane.index * 16] + 1
+        ix = (lane.index ^ 13)[None, :].expand_as(v).to(torch.int64)
+        out[row, lane] = torch.gather(v, 1, ix)
+    return out
+
+
+@functools.cache
+def _render_gather_wide(index_dtype: torch.dtype) -> str:
+    kernel = helion.kernel(
+        _gather_wide,
+        backend="cute",
+        static_shapes=True,
+        ref_mode=helion.RefMode.OFF,
+        index_dtype=index_dtype,
+    )
+    args = (torch.empty(1, 32, dtype=torch.int32),)
+    return _generate(kernel, args, block_sizes=[])
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.int32,
+        torch.int64,
+        torch.int8,
+        torch.uint8,
+        torch.int16,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+    ],
+    ids=str,
+)
+def test_computed_register_gather_refuses_an_unsigned_32_or_64_bit_index_type(
+    dtype: torch.dtype,
+) -> None:
+    # The gathered values come from the column lane * 16 of a table that the
+    # kernel allocates, wider than its input. An 8- or 16-bit index type
+    # gives that column an Int32 coordinate, as int32 does, and the kernel
+    # compiles to its int32 code. Under uint32 and uint64 the coordinates
+    # are unsigned, and the kernel keeps the refusal it had before this
+    # gather existed.
+    if dtype in (torch.uint32, torch.uint64):
+        with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+            _render_gather_wide(dtype)
+        return
+    code = _render_gather_wide(dtype)
+    assert code.count("cute.arch.shuffle_sync(") == 1
+    if dtype not in (torch.int32, torch.int64):
+        assert code == _render_gather_wide(torch.int32)
+
+
+def test_computed_warp_gather_precedes_a_masked_consumer() -> None:
+    x = torch.empty(9, 32, dtype=torch.int32)
+    source = _generate(
+        _gather_computed_warp, (x, 32, "masked_consumer"), block_sizes=[4]
+    )
+    device = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+    # A partially masked consumer must not predicate participation in shfl.sync.
+    calls = [
+        stmt
+        for stmt in device.body
+        if isinstance(stmt, ast.Assign)
+        and isinstance(stmt.value, ast.Call)
+        and ast.unparse(stmt.value.func) == "cute.arch.shuffle_sync"
+    ]
+    assert len(calls) == 1
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
+def _warp_gather_beside_an_integer_extremum(
+    x: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for lane, row in hl.tile([32, x.size(0)], block_size=[32, None]):
+        v = x[row, lane]
+        ix = (lane.index ^ 13)[None, :].expand_as(v).to(torch.int64)
+        if form == "unkeyed_chain":
+            # Form 2 of KNOWN_GAPS.md, ptxas-signed-extrema-chains.
+            inner = torch.maximum(-v, -(v * 2))
+            moved = inner + (v - v)
+            out[row, lane] = torch.gather(torch.maximum(moved, -(v + 1)), 1, ix)
+        else:
+            # The peak of a block scale, combined with another lane's peak.
+            peak = v & 32767
+            out[row, lane] = torch.maximum(peak, torch.gather(peak, 1, ix))
+    return out
+
+
+@pytest.mark.parametrize("form", ["unkeyed_chain", "lane_peak"])
+def test_computed_warp_gather_compiles_beside_a_signed_integer_extremum(
+    form: str,
+) -> None:
+    """Unlike the bounded gathers that a tile's index makes provable
+    (``fragment_context._fragment_logical_shape``), a gather from warp
+    registers is not refused in a kernel that may take a signed-integer
+    extremum: ported kernels combine Int32 maxima across lanes with it
+    ("lane_peak").  It also compiles the gather of a chain that the backend
+    does not key ("unkeyed_chain"), which reads the chain's wrong elements
+    (KNOWN_GAPS.md, ptxas-signed-extrema-chains)."""
+    x = torch.empty(9, 32, dtype=torch.int32)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_warp_gather_beside_an_integer_extremum, (x, form))
+        assert any(
+            may_be_signed_integer_extremum(node)
+            for graph in bound.host_function.device_ir.graphs
+            for node in graph.graph.nodes
+        )
+        code = bound.to_code(helion.Config(block_sizes=[4]))
+    assert code.count("cute.arch.shuffle_sync(") == 1
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("mode", ["permutation", "broadcast"])
+def test_computed_warp_gather_keeps_row_lane_and_bits(mode: str) -> None:
+    # Distinct Int32 words, so that each gathered word names its source lane
+    # and row (INT32_MIN and a NaN pattern among the inputs; the kernel XORs
+    # them before the shuffle). There are two full four-row blocks and a
+    # final block with one live row.
+    x = torch.arange(9 * 32, device=DEVICE, dtype=torch.int32).reshape(9, 32)
+    x[1, 3] = -2147483648
+    x[8, 11] = 0x7FC12345
+    indices = torch.arange(32, device=DEVICE) ^ 13
+    wanted = (x ^ 0x12345678)[:, indices]
+    if mode == "broadcast":
+        wanted = wanted[:, :1].expand_as(wanted)
+    bound = _gather_computed_warp.bind((x, 32, mode))
+    config = helion.Config(block_sizes=[4])
+    assert "cute.arch.shuffle_sync(" in bound.to_code(config)
+    bound.set_config(config)
+    assert torch.equal(bound(x, 32, mode), wanted)
