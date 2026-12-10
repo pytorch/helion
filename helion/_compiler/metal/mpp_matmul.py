@@ -787,6 +787,9 @@ class MppPlan:
     #: threadgroup tiles (``metal_fragment_stage``,
     #: ``fragment_mma.tile_side``).
     stage: bool = False
+    #: How many of a K loop's shared runs load a tile early
+    #: (``metal_fragment_prefetch``, ``fragment_mma.SharePrefetch``).
+    prefetch: int = 0
     #: How an MPP op stages a 4-bit view (``metal_mpp_stage_nibbles``,
     #: :func:`stages_nibbles`): 0 reads the view in place, 1 stages its codes
     #: as int8, 2 its bytes as they are, 3 its codes as int8 in an even-odd K

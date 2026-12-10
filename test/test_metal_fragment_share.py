@@ -17,7 +17,9 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import fragment_mma
 from helion._compiler.metal.fragment_mma import MMA_FENCE
+from helion._compiler.metal.search_surface import METAL_FRAGMENT_PREFETCH
 from helion._compiler.metal.search_surface import METAL_FRAGMENT_SHARE
 from helion._compiler.metal.search_surface import kernel_facts
 from helion._testing import TestCase
@@ -78,6 +80,79 @@ def nested_shared_run(
                 )
         out[tile_m, tile_n] = acc
     return out, side
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def banked_kv_attention(
+    q: torch.Tensor,
+    kc: torch.Tensor,
+    kp: torch.Tensor,
+    vc: torch.Tensor,
+    vp: torch.Tensor,
+    banks: torch.Tensor,
+) -> torch.Tensor:
+    """``packed_kv_attention`` over keys and values in banks, each key
+    tile's bank read in the key loop (``banks[tile]``): a value the loop
+    body assigns, which a shared run's loads read."""
+    m, d = q.size()
+    n = kc.size(1)
+    hl.specialize(d)
+    out = torch.empty([m, d], dtype=torch.float32, device=q.device)
+    for tile_m in hl.tile(m):
+        m_i = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_m, d], dtype=torch.float32)
+        qt = q[tile_m, :]
+        for tile_n in hl.tile(n, block_size=32):
+            bank = banks[tile_n.begin // 32]
+            e = hl.arange(d)
+            ck = ((kc[bank, tile_n, e // 8] >> ((e % 8) * 4)) & 15).to(torch.float32)
+            kd = (ck * kp[bank, tile_n, (e // 32) * 2].to(torch.float32)).to(
+                torch.bfloat16
+            )
+            cv = ((vc[bank, tile_n, e // 8] >> ((e % 8) * 4)) & 15).to(torch.float32)
+            vd = (cv * vp[bank, tile_n, (e // 32) * 2].to(torch.float32)).to(
+                torch.bfloat16
+            )
+            s = hl.dot(qt, kd.T, out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(s, -1))
+            p = torch.exp(s - m_ij[:, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.addmm(acc * alpha[:, None], p.to(q.dtype), vd)
+            m_i = m_ij
+        out[tile_m, :] = acc / l_i[:, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def two_schedules(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    w: torch.Tensor,
+    z: torch.Tensor,
+    u: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A K loop holding a view-by-view matmul over its K, which loads its
+    views a tile ahead under ``range_num_stages=2``, and two ``:`` K
+    products of shared computed rhs stored per K tile, whose loads can go a
+    tile early under ``metal_fragment_prefetch``: two schedules, one next-
+    tile offset."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    o1 = torch.empty([k // 64, m, n], dtype=torch.float32, device=x.device)
+    o2 = torch.empty([k // 64, m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+            a = hl.dot(w[tile_m, :], z[:, tile_n] * 2, out_dtype=torch.float32)
+            b = hl.dot(w[tile_m, :], u[:, tile_n] * 4, out_dtype=torch.float32)
+            o1[tile_k.id, tile_m, tile_n] = a
+            o2[tile_k.id, tile_m, tile_n] = b
+        out[tile_m, tile_n] = acc
+    return out, o1, o2
 
 
 def _share(block_sizes: list[int], split: int, **knobs: object) -> helion.Config:
@@ -334,6 +409,128 @@ class TestFragmentShare(TestCase):
         self.assertEqual(
             len(re.findall(r"threadgroup vec<ushort, 8>\*>\(&_frag_share\[", msl)), 4
         )
+
+    def test_prefetch(self) -> None:
+        """``packed_kv_attention`` over 200 keys (a key tail, which clamps the
+        keys' word, scale and zero point loads and masks the values'): a
+        run's loads the same in every element of its run are loaded once
+        (``_hoist_loads``), and under ``metal_fragment_prefetch=2``, the
+        loop holding two shared runs, which keeps either from building a
+        tile ahead, a tile early into registers (``SharePrefetch``):
+        declared before the loop, loaded for the first tile under the test
+        that the loop runs, and in the loop for the next tile, after each
+        run's build, under the next-tile test.  No build reads the codes or
+        their scales from memory."""
+        args, _ = packed_kv_args(64, 200)
+        msl = render_msl(
+            packed_kv_attention, args, _share([64, 32], 4, metal_fragment_prefetch=2)
+        )
+        start = msl.index("for (int offset_")
+        before, loop = msl[:start], msl[start:]
+        regs = sorted(set(re.findall(r"\b(_frag_rp\d+_\d+)\b", msl)))
+        self.assertEqual(len(regs), 12)
+        for reg in regs:
+            self.assertEqual(
+                len(re.findall(rf"\n\s*(?:int|bfloat) {reg} = 0;", before)), 1
+            )
+            self.assertEqual(len(re.findall(rf"\n\s*{reg} = \w+\[", before)), 1, reg)
+            self.assertEqual(len(re.findall(rf"\n\s*{reg} = \w+\[", loop)), 1, reg)
+        self.assertEqual(before.count("const int _frag_rp"), 2)
+        fetches = [m.start() for m in re.finditer(r"if \(offset_\d+ \+ \w+ < ", loop)]
+        self.assertEqual(len(fetches), 2)
+        for t in ("kc", "kp", "vc", "vp"):
+            self.assertNotRegex(loop, rf"auto \w+ = (?:_helion_masked\()?{t}\[")
+        # One run, the first in the loop body; none without the key, whose
+        # runs load once per run at their build.
+        one = render_msl(
+            packed_kv_attention, args, _share([64, 32], 4, metal_fragment_prefetch=1)
+        )
+        self.assertEqual(len(set(re.findall(r"\b_frag_rp\d+_\d+\b", one))), 6)
+        plain = render_msl(packed_kv_attention, args, _share([64, 32], 4))
+        self.assertNotIn("_frag_rp", plain)
+        self.assertEqual(len(set(re.findall(r"\b_frag_pf\d+\b", plain))), 12)
+        # The search offers the key beside sharing, for a loop of two shared
+        # runs, and drops it without sharing; a weight's one shared run in
+        # its loop gets none.
+        spec = packed_kv_attention.bind(args).config_spec
+        self.assertTrue(kernel_facts(spec).fragment_prefetch)
+        self.assertIn(METAL_FRAGMENT_PREFETCH, spec._flat_fields())
+        config = fragment_config(
+            [64, 32], metal_fragment_row_split=4, metal_fragment_prefetch=1
+        )
+        spec.normalize(config, _fix_invalid=True)
+        self.assertNotIn(METAL_FRAGMENT_PREFETCH, config.config)
+        weight = affine_mm_f16.bind(affine_args(4, 32, 100, 256, 512)).config_spec
+        self.assertFalse(kernel_facts(weight).fragment_prefetch)
+        self.assertNotIn(METAL_FRAGMENT_PREFETCH, weight._flat_fields())
+        # A repair that drops sharing late (too few rows for the row split)
+        # drops the key too, so normalizing twice gives one config.
+        late = fragment_config(
+            [16, 32],
+            metal_fragment_row_split=4,
+            metal_fragment_share=True,
+            metal_fragment_prefetch=1,
+        )
+        spec.normalize(late, _fix_invalid=True)
+        self.assertNotIn(METAL_FRAGMENT_SHARE, late.config)
+        self.assertNotIn(METAL_FRAGMENT_PREFETCH, late.config)
+
+    def test_two_schedules(self) -> None:
+        """A K loop whose view-by-view matmul loads its views a tile ahead,
+        four elements at a time (``range_num_stages=2``), and one of whose
+        two shared runs loads a tile early (``metal_fragment_prefetch=1``,
+        ``two_schedules``): both schedules emit their registers, and the
+        loop declares the next tile's offset once."""
+        args = (
+            torch.randn(64, 128, dtype=torch.float16),
+            torch.randn(128, 64, dtype=torch.float16),
+            torch.randn(64, 32, dtype=torch.float16),
+            torch.randn(32, 64, dtype=torch.float16),
+            torch.randn(32, 64, dtype=torch.float16),
+        )
+        config = _share(
+            [64, 64, 64], 4, range_num_stages=[2], metal_fragment_prefetch=1
+        )
+        msl = render_msl(two_schedules, args, config)
+        self.assertRegex(msl, r"\b_early_v\d+\b")
+        self.assertRegex(msl, r"\b_frag_rp\d+_\d+\b")
+        self.assertEqual(msl.count("const int _frag_kn"), 1)
+
+    def test_prefetch_refusals(self) -> None:
+        """A shared run whose loads read a value the loop body assigns (each
+        key tile's bank, ``banked_kv_attention``) keeps them at its build:
+        loaded a tile early they would read this tile's bank.  And a loop
+        that may descend gets none (``fragment_mma._descends``): no kernel
+        found shares its runs in one (a descending grid's ``:`` K matmuls
+        with carried accumulators, and its products per step, lower on
+        other paths), so the check is tested on the rendered steps."""
+        args = (
+            torch.randn(64, 128).to(torch.bfloat16),
+            torch.randint(0, 2**31 - 1, (2, 256, 16), dtype=torch.int32),
+            torch.rand(2, 256, 8).to(torch.bfloat16),
+            torch.randint(0, 2**31 - 1, (2, 256, 16), dtype=torch.int32),
+            torch.rand(2, 256, 8).to(torch.bfloat16),
+            torch.tensor([1, 0, 1, 0, 1, 0, 1, 0], dtype=torch.int32),
+        )
+        config = _share([64], 4, metal_fragment_prefetch=2)
+        msl = render_msl(banked_kv_attention, args, config)
+        self.assertIn("_frag_share[", msl)
+        self.assertNotIn("_frag_rp", msl)
+        # The runs still load each address once, at their builds, at the
+        # tile's bank.
+        self.assertRegex(msl, r"const auto _frag_pf\d+ = kc\[\(*bank \* ")
+        # A loop whose rendered step may be negative (a descending grid's
+        # ``(-1)``) gets no prefetch, whose tests assume an ascending one.
+        for step, descends in (
+            ("(-1)", True),
+            ("-2", True),
+            ("(n - m)", True),
+            ("_BLOCK_SIZE_4", False),
+            ("(32)", False),
+            ("1", False),
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(fragment_mma._descends(step), descends)
 
     def test_column_pipelined(self) -> None:
         """A K loop loading a tile ahead (``range_num_stages=2``) whose one

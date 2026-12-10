@@ -56,6 +56,7 @@ from ._constants import INDEX_32_GLOBAL
 from ._constants import MAX_DIRECT_BUFFER_SLOTS
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import NO_FP_CONTRACTION_GLOBAL
+from ._constants import PREFETCH_GLOBAL
 from ._constants import SIMD_WIDTH
 from .buffer_overlap import lane_arg_relations
 from .c10_helpers import c10_source
@@ -1457,6 +1458,7 @@ def _generate_msl_kernel(
         row_base=row_base,
         row_split=row_split,
         nax=nax,
+        prefetch_runs=int(cast("int", fn_globals.get(PREFETCH_GLOBAL, 0))),
         slot_types={
             name[len(SLOT_TYPE_GLOBAL_PREFIX) :]: cast("str", kind)
             for name, kind in fn_globals.items()

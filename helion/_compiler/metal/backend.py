@@ -3,6 +3,7 @@ helion/_compiler/backend.py."""
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -34,6 +35,7 @@ from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import NO_FP_CONTRACTION_GLOBAL
+from ._constants import PREFETCH_GLOBAL
 from ._constants import SIMD_WIDTH
 from .lane_fold import BF16_CAST
 from .lane_fold import BF16_TRUNC
@@ -296,6 +298,25 @@ def _widen_k(config: Config, block: int) -> bool:
     size = env.block_sizes[block].from_config(config)
     extent = static_extent(env.block_sizes[block].size)
     return isinstance(size, int) and extent is not None and extent % size == 0
+
+
+def _shared_loop(plan: MppPlan) -> bool:
+    """Whether a for loop's body (its own graph, not a branch in it) holds
+    more than one matmul whose computed rhs can be shared
+    (``fragment_mma.can_share``): attention's two, whose loads
+    ``metal_fragment_prefetch`` issues a tile early."""
+    from ...language import _tracing_ops
+    from .fragment_mma import can_share
+
+    assert plan.graphs is not None
+    owners = collections.Counter(
+        plan.graphs.owner(g.matmul) for g in plan.by_matmul.values() if can_share(g)
+    )
+    return any(
+        n > 1 and _tracing_ops.is_for_loop_target(loop.target)
+        for loop, n in owners.items()
+        if loop is not None
+    )
 
 
 def _share_rows(plan: MppPlan) -> tuple[int, int | None] | None:
@@ -1554,6 +1575,7 @@ class MetalBackend(Backend):
                     for side in (0, 1)
                 ),
                 fragment_sharing=any(can_share(g) for g in plan.by_matmul.values()),
+                fragment_prefetch=_shared_loop(plan),
                 fragment_share_rows=_share_rows(plan),
                 fragment_share_tiles=tuple(
                     (g.n_block, None if whole_k(g) else g.k_block)
@@ -1825,6 +1847,7 @@ class MetalBackend(Backend):
         from .search_surface import matmul_choices
         from .search_surface import metal_barrier
         from .search_surface import metal_fragment_hoist
+        from .search_surface import metal_fragment_prefetch
         from .search_surface import metal_fragment_row_split
         from .search_surface import metal_fragment_share
         from .search_surface import metal_fragment_stage
@@ -1962,6 +1985,8 @@ class MetalBackend(Backend):
                     "metal_fragment_share shares the rhs among the SIMD groups "
                     "that split the rows: it needs metal_fragment_row_split > 1"
                 )
+        if metal_fragment_prefetch(config) and self.mpp_plan.by_matmul:
+            self.mpp_plan.prefetch = metal_fragment_prefetch(config)
         if metal_fragment_stage(config) and self.mpp_plan.by_matmul:
             if split > 1:
                 raise metal_unsupported(
@@ -2680,6 +2705,10 @@ class MetalBackend(Backend):
         ):
             DeviceFunction.current().codegen.ensure_module_statements(
                 f"{INDEX_32_GLOBAL} = True"
+            )
+        if self.mpp_plan is not None and self.mpp_plan.prefetch:
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{PREFETCH_GLOBAL} = {self.mpp_plan.prefetch}"
             )
         dims = self._launch_dims()
         if self._uniform_rule() and self._uniform_extent is not None:

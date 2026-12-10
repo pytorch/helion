@@ -1909,7 +1909,8 @@ class TestFragmentNax(unittest.TestCase):
         keys in row runs when shared (``fragment_mma._share_runs``): 64 and
         80 query rows (three SIMD groups without rows in the second row tile)
         over 4 SIMD groups, 256 keys and 200 (a key tail), against float64,
-        and equal to the same tiles unshared."""
+        and equal to the same tiles unshared, and to the shared tiles with
+        one and both runs loading a tile early (``metal_fragment_prefetch``)."""
         for rows, keys in ((64, 256), (80, 200)):
             with self.subTest(rows=rows, keys=keys):
                 args, ref = packed_kv_args(rows, keys, DEVICE)
@@ -1925,6 +1926,17 @@ class TestFragmentNax(unittest.TestCase):
                     self._close(out, ref, tol=2e-2)
                     outs.append(out.cpu())
                 torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)
+                # Loading a tile early moves loads, not values.
+                for prefetch in (1, 2):
+                    config = fragment_config(
+                        [64, 32],
+                        metal_fragment_row_split=4,
+                        metal_fragment_share=True,
+                        metal_fragment_prefetch=prefetch,
+                    )
+                    out, msl = _run(packed_kv_attention, args, config)
+                    self.assertIn("_frag_rp", msl)
+                    torch.testing.assert_close(out.cpu(), outs[0], atol=0, rtol=0)
 
     def test_n_packed_shared(self) -> None:
         """``n_packed_mm``, a 4-bit weight packed along N shared in column

@@ -60,6 +60,7 @@ run the same code beside it, so every barrier is reached by all of them.
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import dataclasses
 from fractions import Fraction
@@ -2177,6 +2178,7 @@ def emit_fragment_run(
         if share is None or pipe is not None
         else _share_runs(sides[1][0], share, sides[1][2], n_steps, facts, tables, state)
     )
+    prefetched = state.share_prefetch.get(stmt)
     # A shared side built in row runs at its own K tile: its words, scale and
     # bias loads, then its build (:func:`_share_row_writes`).
     row_build: tuple[list[str], list[str]] | None = None
@@ -2199,7 +2201,20 @@ def emit_fragment_run(
             emit_body,
             expr,
             subs=subs[1],
+            prefix=None if prefetched is None else prefetched.prefix,
         )
+        if prefetched is not None:
+            # This tile's loads are in the registers; the next tile's go
+            # in once this tile is built.
+            row_build = (
+                [],
+                [
+                    *row_build[1],
+                    f"if ({prefetched.ahead}) {{",
+                    *(f"    {line}" for line in prefetched.fetch),
+                    "}",
+                ],
+            )
     if atom.nax and not by_fragment:
         for side, (loop, _, count, _) in enumerate(sides):
             if not loop.body or side in early_sides:
@@ -3979,6 +3994,24 @@ class SharePipe:
     ahead: list[str] = dataclasses.field(default_factory=list)
 
 
+@dataclasses.dataclass(frozen=True)
+class SharePrefetch:
+    """A shared side built in runs at its own K tile from registers loaded
+    the tile before (``prefetch_loads``): where its K loop has more than one
+    shared run, which keeps any from building a tile ahead (:class:`SharePipe`),
+    the loads of a run's codes' words, scales and biases still issue a tile
+    early, before the loop for the first tile and, after each tile's build,
+    for the next one under the loop's next-tile test, so their latency
+    overlaps the tile's MMAs instead of stalling its build."""
+
+    #: The registers' prefix (``_pipe_row_build``'s ``prefix``).
+    prefix: str
+    #: The test that a next tile exists, and the next tile's loads into the
+    #: registers.
+    ahead: str
+    fetch: tuple[str, ...]
+
+
 #: The K offset of the tile a K loop loads ahead (:func:`prefetch_loads`):
 #: the next tile's, or this one's at the last tile, whose loads stay inside
 #: the operands.
@@ -4002,14 +4035,24 @@ def _substituted(node: _Node, names: Mapping[str, ast.expr]) -> _Node:
 
 def _hoist_loads(
     elements: list[ElementBody], names: Callable[[], str]
-) -> tuple[list[list[ast.stmt]], dict[tuple[str, Affine], str]]:
-    """The elements' statements with each unmasked load whose index is
-    affine over their facts read from a register instead, one register per
-    distinct load, and those registers by load: a row run's scale and bias,
-    which every element of the run reads."""
-    loads: dict[tuple[str, Affine], str] = {}
+) -> tuple[list[list[ast.stmt]], dict[tuple[str, Affine | str], tuple[str, ast.expr]]]:
+    """The elements' statements with each unmasked load whose index is the
+    same in every element that reads it read from a register instead, one
+    register per distinct load, and those registers by load with their
+    index: a run's codes' words and its scale and bias, which several or all
+    of its elements read.  An index is compared by its affine value over the
+    elements' facts, or else, as a key tile past its loop's end clamps or
+    masks it (``mask ? index : offset``), by its text with each name the
+    element binds or assigns before the load written as its value
+    (:func:`_inline_index`): the register then loads at that expression."""
+    loads: dict[tuple[str, Affine | str], tuple[str, ast.expr]] = {}
     bodies: list[list[ast.stmt]] = []
     for body, env, facts in elements:
+        defs: dict[str, ast.expr] = {}
+        assigned = collections.Counter(
+            name for stmt in body for n in ast.walk(stmt) for name in assigned_names(n)
+        )
+        rebound = {name for name, count in assigned.items() if count > 1}
 
         class Rewrite(ast.NodeTransformer):
             def __init__(
@@ -4017,10 +4060,14 @@ def _hoist_loads(
                 unstable: set[str],
                 env: Mapping[str, object],
                 facts: dict[str, Fact],
+                defs: Mapping[str, ast.expr],
+                rebound: set[str],
             ) -> None:
                 self.unstable = unstable
                 self.env = env
                 self.facts = facts
+                self.defs = defs
+                self.rebound = rebound
 
             def visit_Call(self, node: ast.Call) -> ast.AST:
                 load = tl_load(node)
@@ -4037,20 +4084,132 @@ def _hoist_loads(
                     )
                 ):
                     index = evaluate(ptr.right, self.env, dict(self.facts))
+                    key: tuple[str, Affine | str] | None = None
+                    at: ast.expr | None = None
                     if index is not None:
-                        key = (ptr.left.id, index)
+                        key, at = (ptr.left.id, index), render(index)
+                    else:
+                        at = _inline_index(
+                            ptr.right, self.defs, self.env, self.unstable | self.rebound
+                        )
+                        if at is not None:
+                            key = (ptr.left.id, ast.unparse(at))
+                    if key is not None and at is not None:
                         if key not in loads:
-                            loads[key] = names()
-                        return ast.Name(loads[key], ast.Load())
+                            loads[key] = (names(), at)
+                        return ast.Name(loads[key][0], ast.Load())
                 return self.generic_visit(node)
 
-        bodies.append(
-            [
-                Rewrite(unstable, env, facts).visit(copy.deepcopy(stmt))
-                for stmt, unstable in zip(body, _assigned_from(body), strict=True)
-            ]
-        )
+        out: list[ast.stmt] = []
+        for stmt, unstable in zip(body, _assigned_from(body), strict=True):
+            rewrite = Rewrite(unstable, env, facts, defs, rebound)
+            out.append(rewrite.visit(copy.deepcopy(stmt)))
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                defs[stmt.targets[0].id] = stmt.value
+            elif (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and call_name(stmt.value) == BIND
+            ):
+                defs[ast.literal_eval(stmt.value.args[0])] = stmt.value.args[1]
+        bodies.append(out)
     return bodies, loads
+
+
+#: The most nodes :func:`_inline_index` writes out for one index.
+_INLINE_NODES = 256
+
+
+def _inline_index(
+    index: ast.expr,
+    defs: Mapping[str, ast.expr],
+    env: Mapping[str, object],
+    unstable: set[str],
+) -> ast.expr | None:
+    """``index`` with each name the element binds or assigns before it
+    (``defs``) written as its value: a name with an affine value as that
+    value (``env``, rendered), another as its definition, inlined in turn,
+    a ``uint3`` component as that component; other names (the kernel's and
+    the run's thread names) kept.  None where it reads a name the element
+    assigns again (``unstable``: at the load or after it, or more than
+    once), whose value at the load ``env`` and ``defs`` don't hold, or a
+    name through its own definition, or where a load or a call other than
+    an arithmetic one feeds it, or past :data:`_INLINE_NODES` nodes."""
+    budget = [_INLINE_NODES]
+    expanding: set[str] = set()
+
+    class Inline(ast.NodeTransformer):
+        def generic_visit(self, node: ast.AST) -> ast.AST:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _NotInlined
+            return super().generic_visit(node)
+
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            budget[0] -= 1
+            if budget[0] < 0 or node.id in unstable or node.id in expanding:
+                raise _NotInlined
+            value = env.get(node.id)
+            if isinstance(value, Affine):
+                return render(value)
+            if node.id in defs:
+                expanding.add(node.id)
+                out = self.visit(copy.deepcopy(defs[node.id]))
+                expanding.discard(node.id)
+                return out
+            return node
+
+        def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+            budget[0] -= 1
+            if (
+                budget[0] >= 0
+                and isinstance(node.value, ast.Name)
+                and node.value.id not in unstable
+                and node.value.id not in expanding
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, int)
+            ):
+                name = node.value.id
+                vector = env.get(name)
+                if isinstance(vector, tuple) and 0 <= node.slice.value < len(vector):
+                    part = vector[node.slice.value]
+                    if isinstance(part, Affine):
+                        return render(part)
+                value = defs.get(name)
+                if (
+                    isinstance(value, ast.Call)
+                    and call_name(value) == "uint3"
+                    and node.slice.value < len(value.args)
+                ):
+                    expanding.add(name)
+                    out = self.visit(copy.deepcopy(value.args[node.slice.value]))
+                    expanding.discard(name)
+                    return out
+            raise _NotInlined
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if tl_load(node) is not None or ast.unparse(node.func) not in _INLINE_CALLS:
+                raise _NotInlined
+            return self.generic_visit(node)
+
+    try:
+        return cast("ast.expr", Inline().visit(copy.deepcopy(index)))
+    except _NotInlined:
+        return None
+
+
+class _NotInlined(Exception):
+    """An index :func:`_inline_index` can't write out."""
+
+
+#: Calls an inlined index may hold (:func:`_inline_index`).
+_INLINE_CALLS = frozenset(
+    {"static_cast", "c10.metal.floor_divide", "c10.metal.remainder"}
+)
 
 
 def _pipe_row_build(
@@ -4073,6 +4232,8 @@ def _pipe_row_build(
     expr: Callable[[ast.expr], str],
     guard: str | None = None,
     subs: dict[str, str] | None = None,
+    prefix: str | None = None,
+    loads_out: list[tuple[str, str, ast.expr]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """A shared B side's K tile at K offset ``value`` built in row (or
     column) runs (:func:`_share_row_writes`) as two parts: the lines that load its
@@ -4083,7 +4244,10 @@ def _pipe_row_build(
     one at a time down a column run's tile rows.  At
     the loop's own K tile ``k`` and ``value`` are None; ``subs`` are the
     side's substitutions (a chained side's, :func:`_chain_subs`); ``guard``
-    puts the loads under a test (:func:`_guarded_fetch`)."""
+    puts the loads under a test (:func:`_guarded_fetch`); ``prefix`` names
+    the registers ``prefix0``, ``prefix1``, ... in the order the elements
+    first read them (:class:`SharePrefetch`), and ``loads_out`` gains each
+    register's ``(register, tensor, index)``."""
     length, _, columns = rows
     shifted = loop
     if value is not None:
@@ -4101,7 +4265,12 @@ def _pipe_row_build(
         for body, (_, env, element_facts) in zip(windowed, elements, strict=True)
     ]
 
+    count_names = [0]
+
     def name() -> str:
+        if prefix is not None:
+            count_names[0] += 1
+            return f"{prefix}{count_names[0] - 1}"
         state.early_count += 1
         return f"_frag_pf{state.early_count - 1}"
 
@@ -4113,12 +4282,15 @@ def _pipe_row_build(
         bodies = [[_substituted(stmt, values) for stmt in body] for body in bodies]
     fetch = [f"{pad}{line}" for line in window_lines]
     fetch += [
-        f"{pad}const auto {reg} = {tensor}[{expr(render(index))}];"
-        for (tensor, index), reg in loads.items()
+        f"{pad}const auto {reg} = {tensor}[{expr(at)}];"
+        for (tensor, _), (reg, at) in loads.items()
     ]
+    if loads_out is not None:
+        loads_out += [(reg, tensor, at) for (tensor, _), (reg, at) in loads.items()]
     if guard is not None:
         types = {
-            reg: state.tensor_types.get(tensor) for (tensor, _), reg in loads.items()
+            reg: state.tensor_types.get(tensor)
+            for (tensor, _), (reg, _) in loads.items()
         }
         fetch = _guarded_fetch(fetch, guard, types, pad)
     buf, pitch, _, size = share
@@ -4233,6 +4405,168 @@ def _row_thread(split: int, rows: tuple[int, int, bool], pad: str) -> list[str]:
     ]
 
 
+def _descends(step: str) -> bool:
+    """Whether a loop's rendered ``step`` may be negative: anything but a
+    name (a block size) or a positive integer, in parentheses or not."""
+    text = step.strip()
+    while text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    if re.fullmatch(r"[A-Za-z_]\w*", text):
+        return False
+    return not (text.isdigit() and int(text) > 0)
+
+
+#: The most registers a :class:`SharePrefetch` holds across its loop's
+#: body: a run reading more distinct addresses (a gathered index's, one an
+#: element) keeps its loads at its build.
+_PREFETCH_REGISTERS = 16
+
+
+def _share_prefetch(
+    stmt: ast.For,
+    root: str,
+    body: list[ast.stmt],
+    loop_var: str,
+    bounds: tuple[str, str, str],
+    pad: str,
+    state: EmitState,
+    emit_body: Callable[
+        [list[ast.stmt], list[str], int, EmitState, dict[str, str]], None
+    ],
+    expr: Callable[[ast.expr], str],
+) -> tuple[list[str], str, SharePrefetch] | None:
+    """The :class:`SharePrefetch` of the run ``stmt``, whose accumulator's
+    grid is ``root``'s, in a loop over ``loop_var`` (``body``): the lines
+    before the loop that declare its shared side's registers and load them
+    for the first tile (where the loop runs at all), the loop-top line
+    naming the next tile's offset, and the prefetch, all from one load plan,
+    the run's build at this tile, read at the first and the next offsets.
+    None where the run has no shared side built in runs on the 16x16 atom;
+    where its loads take windows of words (``bit_windows``), which load
+    apart from the plan, or the plan is empty or holds more than
+    :data:`_PREFETCH_REGISTERS` loads; where an index reads a name the loop
+    body assigns (a page's index), which is this tile's; or where the loop's
+    step may be negative (:func:`_descends`).  A run whose accumulator the
+    loop body declares (the scores of attention, a product per tile) takes
+    its grid from that declaration."""
+    start, step, end = bounds
+    atom = state_atom(state)
+    assert isinstance(stmt.iter, ast.Call)
+    if not atom.nax or _run_split(stmt) is not None:
+        return None
+    added = root not in state.fragments
+    if added:
+        grids = [
+            ast.literal_eval(grid)
+            for s in body
+            if isinstance(s, ast.Assign)
+            and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name)
+            and s.targets[0].id == root
+            and isinstance(s.value, ast.Call)
+            and (grid := keyword(s.value, "fragment")) is not None
+        ]
+        if len(grids) != 1:
+            return None
+        rows_, cols_, flipped, _, _ = grids[0]
+        state.fragments[root] = (rows_, cols_, flipped)
+    try:
+        n_steps, sides, facts, tables, _ = _run_setup(stmt, state, root)
+    finally:
+        if added:
+            del state.fragments[root]
+    loop, _, count, _ = sides[1]
+    share = _side_share(loop)
+    if share is None:
+        return None
+    rows = _share_runs(loop, share, count, n_steps, facts, tables, state)
+    if rows is None:
+        return None
+    elem_type = ast.literal_eval(stmt.iter.args[7])
+    prefix = f"_frag_rp{state.early_count}_"
+    state.early_count += 1
+    first_k = f"{prefix}k0"
+    chain = _chain_subs(loop, 1, state)
+    # One load plan, this tile's (the build reads it), read at the first
+    # and the next tile's offsets: the three can't place different
+    # addresses in one register.
+    plan: list[tuple[str, str, ast.expr]] = []
+    lines, _ = _pipe_row_build(
+        loop,
+        loop_var,
+        None,
+        count,
+        n_steps,
+        rows,
+        facts,
+        tables,
+        elem_type,
+        share,
+        SHARE_PHASE,
+        "",
+        state,
+        emit_body,
+        expr,
+        subs=chain,
+        prefix=prefix,
+        loads_out=plan,
+    )
+    if (
+        not plan
+        or len(plan) > _PREFETCH_REGISTERS
+        or len(lines) != len(plan)
+        or not all(line.lstrip().startswith("const auto ") for line in lines)
+    ):
+        # Windows of words load apart from the plan (``bit_windows``).
+        return None
+    if _descends(step):
+        # The tests ``start < end`` and ``loop_var + step < end`` don't hold.
+        return None
+    # A value the loop body assigns (a page's index) is this tile's, not the
+    # next one's, and isn't declared before the loop.
+    in_body = {name for s in body for n in ast.walk(s) for name in assigned_names(n)}
+    in_body.discard(loop_var)
+    if any(
+        isinstance(n, ast.Name) and n.id in in_body
+        for _, _, at in plan
+        for n in ast.walk(at)
+    ):
+        return None
+
+    def at(offset: str) -> list[tuple[str, str, str]]:
+        name = {loop_var: ast.Name(offset, ast.Load())}
+        return [
+            (reg, f"{tensor}[{expr(_substituted(index, name))}]", tensor)
+            for reg, tensor, index in plan
+        ]
+
+    first = at(first_k)
+    after = at(NEXT_K)
+    types = {reg: state.tensor_types.get(tensor) for reg, _, tensor in first}
+    if any(t is None for t in types.values()):
+        return None
+    inner = pad + "    "
+    lines = [f"{pad}{types[reg]} {reg} = 0;" for reg, _, _ in first]
+    lines += [
+        f"{pad}if ({start} < {end}) {{",
+        f"{inner}const int {first_k} = {start};",
+        *_row_thread(share[2], rows, inner),
+        *(f"{inner}{reg} = {value};" for reg, value, _ in first),
+        f"{pad}}}",
+    ]
+    ahead_test = f"{loop_var} + {step} < {end}"
+    top = (
+        f"{pad}    const int {NEXT_K} = ({ahead_test}) ? "
+        f"{loop_var} + {step} : {loop_var};"
+    )
+    pf = SharePrefetch(
+        prefix,
+        ahead_test,
+        tuple(f"{reg} = {value};" for reg, value, _ in after),
+    )
+    return lines, top, pf
+
+
 def prefetch_loads(
     body: list[ast.stmt],
     loop_var: str,
@@ -4243,9 +4577,12 @@ def prefetch_loads(
         [list[ast.stmt], list[str], int, EmitState, dict[str, str]], None
     ],
     expr: Callable[[ast.expr], str],
+    bounds: tuple[str, str],
 ) -> tuple[list[str], list[str]]:
     """Software pipelining of the fragment runs in a K loop's ``body``: the
-    lines to emit before the loop and at the top of its body.  A run's
+    lines to emit before the loop and at the top of its body.  ``bounds``
+    are the loop's first offset and its step, which a :class:`SharePrefetch`
+    loads at.  A run's
     element loads that the loop may issue a tile early (:func:`_early_load`)
     are each loaded for the first tile before the loop into a register,
     and at the top of each iteration copied out and loaded for the next
@@ -4287,9 +4624,49 @@ def prefetch_loads(
         for stmt in body
         for n in ast.walk(stmt)
     )
+    # This loop's runs that load a tile early, the first in body order, up
+    # to ``metal_fragment_prefetch`` of them.
+    prefetching = len(state.share_prefetch) + state.prefetch_runs
     for stmt in runs:
         assert isinstance(stmt.iter, ast.Call)
         k_step = ast.literal_eval(stmt.iter.args[4])
+        if (
+            k_step is None
+            and shared_runs > 1
+            and len(state.share_prefetch) < prefetching
+        ):
+            # A shared run without a tile-ahead schedule (range_num_stages
+            # under 2: attention's two, each over its whole K at each key
+            # tile, or two runs whose K is this loop's), which the loop's
+            # other shared run keeps from building its tile ahead: its loads
+            # still go a tile early.
+            acc = stmt.iter.args[0]
+            assert isinstance(acc, ast.Name)
+            root = acc.id
+            while root not in state.coop and root in alias:
+                root = alias[root]
+            prefetch = _share_prefetch(
+                stmt,
+                state.coop.get(root, root),
+                body,
+                loop_var,
+                (*bounds, end),
+                pad,
+                state,
+                emit_body,
+                expr,
+            )
+            if prefetch is not None:
+                pf_before, pf_top, pf = prefetch
+                before += pf_before
+                # One next-tile offset per loop, whichever schedule names it
+                # first (a vector side's, below, computes the same).
+                if not any(
+                    line.strip().startswith(f"const int {NEXT_K} ") for line in top
+                ):
+                    top.append(pf_top)
+                state.share_prefetch[stmt] = pf
+            continue
         if k_step is None or k_step[0] != loop_var:
             continue
         k, step = k_step

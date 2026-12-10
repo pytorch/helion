@@ -84,6 +84,16 @@ METAL_FRAGMENT_STAGE = "metal_fragment_stage"
 #: in turn; off, the default, as before the key.
 METAL_FRAGMENT_SHARE = "metal_fragment_share"
 
+#: How many of a K loop's shared runs (``metal_fragment_share``), in the
+#: loop body's order, load their codes' words, scales and biases a tile
+#: early into registers where the loop holds more than one, which keeps any
+#: from building its tile ahead (``fragment_mma.SharePrefetch``): their
+#: latency then overlaps the tile's MMAs instead of stalling its build, at
+#: the registers they hold across the loop body.  0, the default, as before
+#: the key.
+METAL_FRAGMENT_PREFETCH = "metal_fragment_prefetch"
+METAL_FRAGMENT_PREFETCH_CHOICES = (0, 1, 2)
+
 #: How an ``hl.barrier()`` between two roots orders them where each phase-1
 #: tile reads only its own tile's phase-0 results (``tile_completion.py``):
 #: ``"per_tile"``, the default, runs a tile's phase-1 task in the phase-0
@@ -226,6 +236,10 @@ class MetalKernelFacts:
     #: splitting the rows can share (``metal_fragment_share``,
     #: ``fragment_mma.can_share``).
     fragment_sharing: bool = False
+    #: Whether a fragment K loop holds more than one matmul whose computed
+    #: rhs can be shared, whose loads ``metal_fragment_prefetch`` can issue a
+    #: tile early (``fragment_mma.SharePrefetch``).
+    fragment_prefetch: bool = False
     #: Under ``metal_fragment_share``, the block the grid rows lie over then,
     #: every matmul's M (``fragment_mma.row_block``), and its static extent
     #: (None when known only at runtime), as ``fragment_row_block`` and
@@ -332,6 +346,13 @@ def metal_fragment_stage(config: Mapping[str, object]) -> bool:
 def metal_fragment_share(config: Mapping[str, object]) -> bool:
     """The config's ``metal_fragment_share``, False when it has none."""
     return config.get(METAL_FRAGMENT_SHARE, False) is True
+
+
+def metal_fragment_prefetch(config: Mapping[str, object]) -> int:
+    """The config's ``metal_fragment_prefetch``, 0 when it has none."""
+    value = config.get(METAL_FRAGMENT_PREFETCH, 0)
+    assert isinstance(value, int)
+    return value
 
 
 def metal_fragment_row_split(config: Mapping[str, object]) -> int:
@@ -876,6 +897,7 @@ def _fit_share(config_spec: ConfigSpec, config: dict[str, object]) -> None:
         or any(k is not None and k_tile_refusal(k, ATOM_NAX) for _, k in tiles)
     ):
         config.pop(METAL_FRAGMENT_SHARE, None)
+        config.pop(METAL_FRAGMENT_PREFETCH, None)
 
 
 def _fit_stages(config_spec: ConfigSpec, config: dict[str, object]) -> None:
@@ -903,6 +925,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_ROW_SPLIT,
             METAL_FRAGMENT_STAGE,
             METAL_FRAGMENT_SHARE,
+            METAL_FRAGMENT_PREFETCH,
             METAL_BARRIER,
             METAL_LANE_WALK,
             METAL_MPP_STAGE_NIBBLES,
@@ -920,7 +943,8 @@ class MetalSearchSurface(BackendSearchSurface):
         fragment grids' rows; ``metal_fragment_stage`` where a fragment
         operand is a device view a threadgroup tile can hold;
         ``metal_fragment_share`` where every matmul's computed rhs can be
-        shared on the 16x16 atom; ``metal_barrier`` where an
+        shared on the 16x16 atom, and ``metal_fragment_prefetch`` beside it
+        where a K loop holds two of them; ``metal_barrier`` where an
         ``hl.barrier()`` separates two roots; ``metal_lane_walk`` where
         a reduction's row is wider than its threads and narrow enough to
         walk in lanes (:func:`lane_walk_blocks`); and
@@ -966,6 +990,10 @@ class MetalSearchSurface(BackendSearchSurface):
             # On the 16x16 atom only (``fragment_mma._share_tile``), and where
             # SIMD groups can split the rows.
             fields[METAL_FRAGMENT_SHARE] = EnumFragment((False, True))
+            if facts.fragment_prefetch:
+                fields[METAL_FRAGMENT_PREFETCH] = EnumFragment(
+                    METAL_FRAGMENT_PREFETCH_CHOICES
+                )
         return fields
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
@@ -998,6 +1026,8 @@ class MetalSearchSurface(BackendSearchSurface):
             config.config.pop(METAL_FRAGMENT_STAGE, None)
         if not metal_fragment_share(config.config):
             config.config.pop(METAL_FRAGMENT_SHARE, None)
+        if metal_fragment_prefetch(config.config) == 0:
+            config.config.pop(METAL_FRAGMENT_PREFETCH, None)
         stages = config.config.get("range_num_stages", [])
         assert isinstance(stages, list)
         if not any(stages):
@@ -1180,6 +1210,7 @@ class MetalSearchSurface(BackendSearchSurface):
             (METAL_BARRIER, METAL_BARRIER_CHOICES),
             (METAL_TABULATE, METAL_TABULATE_CHOICES),
             (METAL_FRAGMENT_ROW_SPLIT, METAL_FRAGMENT_ROW_SPLIT_CHOICES),
+            (METAL_FRAGMENT_PREFETCH, METAL_FRAGMENT_PREFETCH_CHOICES),
             (METAL_MPP_STAGE_NIBBLES, METAL_MPP_STAGE_NIBBLES_CHOICES),
             (METAL_MPP_STAGE_BUFFERS, METAL_MPP_STAGE_BUFFERS_CHOICES),
         ):
@@ -1221,6 +1252,9 @@ class MetalSearchSurface(BackendSearchSurface):
             config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
             config.pop(METAL_FRAGMENT_STAGE, None)
             config.pop(METAL_FRAGMENT_SHARE, None)
+        if not metal_fragment_share(config):
+            # Only shared runs load a tile early (``SharePrefetch``).
+            config.pop(METAL_FRAGMENT_PREFETCH, None)
         if metal_matmul(config) == "fragment" and (
             "num_warps" not in config
             or (fix_invalid and not kernel_facts(config_spec).fragment_splits)
@@ -1240,6 +1274,7 @@ class MetalSearchSurface(BackendSearchSurface):
             config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
             config.pop(METAL_FRAGMENT_STAGE, None)
             config.pop(METAL_FRAGMENT_SHARE, None)
+            config.pop(METAL_FRAGMENT_PREFETCH, None)
 
     def normalize_before_sequences(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
@@ -1289,6 +1324,10 @@ class MetalSearchSurface(BackendSearchSurface):
             _fit_share(config_spec, config)
             _fit_row_split(config_spec, config)
             _fit_stages(config_spec, config)
+        if not metal_fragment_share(config):
+            # Every repair that drops sharing has run: only shared runs load
+            # a tile early (``SharePrefetch``).
+            config.pop(METAL_FRAGMENT_PREFETCH, None)
         if fix_invalid and kernel_facts(config_spec).thread_loops:
             fit_threads(config_spec, config)
         if (
