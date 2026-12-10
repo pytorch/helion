@@ -4821,8 +4821,10 @@ def _lane_carry_nest(
     carried values but the single nest is not proven to compute what the
     lane-major order does.  That takes:
 
-    * straight-line lanes: no control transfer, nested lane loop, atomic,
-      collective, impure inline assembly or thread-local storage write, and
+    * straight-line lanes: no control transfer, nested lane loop,
+      collective, impure inline assembly, thread-local storage write, or
+      atomic (except a relaxed void ``cute.arch.atomic_add`` in the serial
+      body whose target is disjoint from all loads and other writes), and
       a prefix of relocatable assignments (plus any dead pure expression
       statements, such as a zero-valued ``cutlass.Float32(0.0)`` left behind
       by shape queries, which are omitted from the reruns), those rerun among
@@ -4853,6 +4855,7 @@ def _lane_carry_nest(
     ``_lane_carry_trip_nest``).
     """
     from ..interchanged_store_dce import atomic_write_calls
+    from ..interchanged_store_dce import is_relaxed_void_atomic_add_stmt
     from ..interchanged_store_dce import serial_loop_outside_lanes_keeps_memory
 
     extent = _literal_lane_loop_extent(loop)
@@ -4948,7 +4951,11 @@ def _lane_carry_nest(
     if (
         _has_impure_inline_asm(loop)
         or any(_contains_unduplicatable_op(stmt) for stmt in statements)
-        or any(atomic_write_calls(stmt) for stmt in statements)
+        or any(atomic_write_calls(stmt) for stmt in (*prefix, *suffix))
+        or any(
+            atomic_write_calls(stmt) and not is_relaxed_void_atomic_add_stmt(stmt)
+            for stmt in mb_leaves
+        )
     ):
         return "it holds an atomic, a collective or impure inline assembly"
     if ReadWrites.from_ast(loop).inplace_writes:

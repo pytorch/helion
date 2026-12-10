@@ -2984,3 +2984,146 @@ def test_reduction_fed_partials_and_warp_rounded_row_match_eager() -> None:
     expected_out_3d[perm.reshape(-1)] = expected_centered.reshape(-1, 80)
     torch.testing.assert_close(out_3d, expected_out_3d, rtol=2e-4, atol=2e-3)
     torch.testing.assert_close(ws_3d[0], x_3d.sum(1), rtol=2e-4, atol=2e-3)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mix_order_relaxed_atomic_add(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    out: torch.Tensor,
+    table: torch.Tensor,
+    ws: torch.Tensor,
+) -> None:
+    """MixOrderReduction nest with a relaxed void ``hl.atomic_add`` to a
+    disjoint scatter table alongside a normal store and carried partial."""
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :].to(torch.float32)
+            row_sum = row.sum(-1, keepdim=True)
+            centered = row - row_sum * (1.0 / x.size(2))
+            part = part + centered.sum(1)
+            out[tile_s, tile_r, :] = centered.to(out.dtype)
+            row_idx = idx[tile_s, tile_r]
+            hl.atomic_add(
+                table,
+                [row_idx.reshape([tile_s, tile_r, 1]), hl.arange(0, x.size(2))],
+                centered,
+            )
+        ws[tile_s, :] = part
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mix_order_acq_rel_atomic_add(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    out: torch.Tensor,
+    table: torch.Tensor,
+    ws: torch.Tensor,
+) -> None:
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :].to(torch.float32)
+            centered = row - row.sum(-1, keepdim=True) * (1.0 / x.size(2))
+            part = part + centered.sum(1)
+            out[tile_s, tile_r, :] = centered.to(out.dtype)
+            row_idx = idx[tile_s, tile_r]
+            hl.atomic_add(
+                table,
+                [row_idx.reshape([tile_s, tile_r, 1]), hl.arange(0, x.size(2))],
+                centered,
+                sem="acq_rel",
+            )
+        ws[tile_s, :] = part
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _mix_order_returning_atomic_add(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    out: torch.Tensor,
+    table: torch.Tensor,
+    ws: torch.Tensor,
+) -> None:
+    for tile_s in hl.tile(x.size(0)):
+        part = hl.zeros([tile_s, x.size(2)], dtype=torch.float32)
+        for tile_r in hl.tile(x.size(1)):
+            row = x[tile_s, tile_r, :].to(torch.float32)
+            centered = row - row.sum(-1, keepdim=True) * (1.0 / x.size(2))
+            part = part + centered.sum(1)
+            row_idx = idx[tile_s, tile_r]
+            prev = hl.atomic_add(
+                table,
+                [row_idx.reshape([tile_s, tile_r, 1]), hl.arange(0, x.size(2))],
+                centered,
+            )
+            out[tile_s, tile_r, :] = (centered + prev).to(out.dtype)
+        ws[tile_s, :] = part
+
+
+def test_mix_order_relaxed_void_atomic_add_seeds_and_rejects_unsafe_forms() -> None:
+    """Relaxed void ``hl.atomic_add`` to a disjoint tensor inside a
+    MixOrderReduction nest admits ``CuteLaneCarryRowHeuristic`` seeds (trips
+    1, 2, 4), renders to a single row loop with ``cute.crd2idx`` treated as
+    write-free, and rejects non-relaxed, value-returning, or aliased atomics."""
+    args = (
+        torch.empty(_SPLITS, _TILED_ROWS, 768, dtype=torch.bfloat16),
+        torch.zeros(_SPLITS, _TILED_ROWS, dtype=torch.int64),
+        torch.empty(_SPLITS, _TILED_ROWS, 768, dtype=torch.bfloat16),
+        torch.empty(64, 768, dtype=torch.float32),
+        torch.empty(_SPLITS, 768, dtype=torch.float32),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _mix_order_relaxed_atomic_add.bind(args)
+        seeds = _seeds(bound)
+        assert seeds is not None and len(seeds) >= 3
+        code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
+        assert len(_row_loops(code)) == 1, code
+        assert code.count("cute.arch.load(x.iterator") == 1, code
+        assert "_cute_store_" in code, code
+
+        # Non-relaxed sem="acq_rel" is declined.
+        bound_acq = _mix_order_acq_rel_atomic_add.bind(args)
+        assert _seeds(bound_acq) is None
+
+        # Value-returning atomic_add is declined.
+        bound_ret = _mix_order_returning_atomic_add.bind(args)
+        assert _seeds(bound_ret) is None
+
+        # Aliased atomic target (table aliases ws) is declined.
+        ws_big = torch.empty(64, 768, dtype=torch.float32)
+        aliased_args = (args[0], args[1], args[2], ws_big, ws_big[:_SPLITS])
+        bound_alias = _mix_order_relaxed_atomic_add.bind(aliased_args)
+        assert _seeds(bound_alias) is None
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_mix_order_relaxed_atomic_add_matches_eager() -> None:
+    """GPU numerics check for relaxed void ``hl.atomic_add`` inside
+    ``_lane_carry_nest`` (trips 1 and 2)."""
+    torch.manual_seed(0)
+    x = torch.randn(_SPLITS, _TILED_ROWS, 768, device=DEVICE, dtype=torch.bfloat16)
+    idx = torch.randint(0, 32, (_SPLITS, _TILED_ROWS), device=DEVICE, dtype=torch.int64)
+    out = torch.empty_like(x)
+    table = torch.zeros(32, 768, device=DEVICE, dtype=torch.float32)
+    ws = torch.empty(_SPLITS, 768, device=DEVICE, dtype=torch.float32)
+    bound = _mix_order_relaxed_atomic_add.bind((x, idx, out, table, ws))
+    xf = x.float()
+    expected_centered = xf - xf.sum(-1, keepdim=True) * (1.0 / 768)
+    expected_table = torch.zeros_like(table)
+    expected_table.index_add_(0, idx.reshape(-1), expected_centered.reshape(-1, 768))
+    for trip in (1, 2):
+        table.zero_()
+        cfg = _vector_row(bound, 192, 4, trip, cute_lane_unroll=trip)
+        assert len(_row_loops(bound.to_code(cfg))) == 1
+        bound.compile_config(cfg)(x, idx, out, table, ws)
+        torch.testing.assert_close(
+            out.float(),
+            expected_centered.to(torch.bfloat16).float(),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        torch.testing.assert_close(ws, expected_centered.sum(1), rtol=2e-3, atol=5e-3)
+        torch.testing.assert_close(table, expected_table, rtol=2e-3, atol=5e-3)
