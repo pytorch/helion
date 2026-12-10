@@ -958,7 +958,10 @@ def _without_emptying_clips(
     for index, (axis, begin, end, step) in enumerate(piece.target_ranges):
         below = end.func is sympy.Min  # (else the clip keeps b at least c)
         clip = end if below else begin
-        if step != 1 or clip.func not in (sympy.Min, sympy.Max) or len(clip.args) != 2:
+        # A Min begin, [Min(c, b), b + 1), is never empty: no such range.
+        if step != 1 or clip.func is not (sympy.Min if below else sympy.Max):
+            continue
+        if len(clip.args) != 2:
             continue
         for unclipped, edge in (clip.args, tuple(reversed(clip.args))):
             point = begin if below else unclipped
