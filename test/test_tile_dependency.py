@@ -276,13 +276,7 @@ def _access(
         tensor_shape=shape,
         tensor_strides=strides,
         storage_offset=storage_offset,
-        subscript_dims=tuple(range(len(block_ids))),
-        subscript_affine_block_ids=block_ids,
-        subscript_index_scales=(1,) * len(block_ids),
-        subscript_offsets=tuple(0 if b is not None else None for b in block_ids),
-        subscript_is_scalar=(False,) * len(block_ids),
         has_explicit_mask=masked,
-        subscript_is_full_slice=(False,) * len(block_ids),
         layout_is_symbolically_exact=layout_is_static,
         owner_rank=owner_rank,
         is_atomic=atomic,
@@ -1027,7 +1021,7 @@ class TestTileDependency(TestCase):
 
     @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("compiled DeviceIR is unavailable in ref eager mode")
-    def test_subscript_facts_are_exact_or_whole_dimension(self) -> None:
+    def test_subscript_spans_are_exact_or_none(self) -> None:
         x = torch.empty(256, device=DEVICE, dtype=torch.float32)
         bound = scalar_and_nonaffine_subscripts.bind((x,))
         assert bound.host_function is not None
@@ -1039,44 +1033,39 @@ class TestTileDependency(TestCase):
                 bound.env,
                 bound.host_function,
             )
-        block_ids = {
-            access.root: access.subscript_affine_block_ids[0]
-            for access in accesses
-            if access.kind == "store"
+        axes = {
+            access.root: access.spans[0].axis for access in accesses if access.spans[0]
         }
-        # (root, kind, block, scale, offset, scalar); no block and no offset is
-        # the whole dimension.
-        whole, whole_slice = (None, 1, None, True), (None, 1, None, False)
+
+        def span(root: int, size: int, offset: int, block: int | None) -> Span:
+            axis = None if block is None else axes[root]
+            return Span(axis, sympy.Integer(size), sympy.Integer(offset), None, block)
+
+        # One task's indices are a run that moves with one tile coordinate
+        # (or none), else no span: the dimension is the footprint's.
         self.assertEqual(
             [
-                (
-                    access.root,
-                    access.kind,
-                    access.subscript_affine_block_ids[0],
-                    access.subscript_index_scales[0],
-                    access.subscript_offsets[0],
-                    access.subscript_is_scalar[0],
-                )
+                (access.root, access.kind, access.spans)
                 for access in accesses
                 if access.root > 0
             ],
             [
-                (1, "load", block_ids[1], 1, 1, True),  # tile.id + 1
-                (1, "load", *whole),  # tile.begin + 2: one point per block
-                (1, "load", *whole),  # tile.end
-                (1, "load", *whole),  # tile.id * 2
-                (1, "load", *whole_slice),  # tile.index // 2
-                (1, "load", block_ids[1], 2, 1, False),  # tile.index * 2 + 1
-                (1, "load", *whole_slice),  # int8 cast may wrap
-                (1, "load", None, 1, 3, False),  # arange(16) + 3
-                (1, "store", block_ids[1], 1, 0, False),
-                (2, "load", block_ids[2], 1, 1, False),  # unit-step grid i + 1
-                (2, "load", *whole),  # 2 * i
-                (2, "store", block_ids[2], 1, 0, False),
-                (3, "load", *whole),  # stepped grid i + 1
-                (3, "store", *whole),
-                (4, "load", block_ids[4], 1, 1, False),  # unit-block tile.begin + 1
-                (4, "store", block_ids[4], 1, 0, False),
+                (1, "load", (span(1, 1, 1, 16),)),  # tile.id + 1
+                (1, "load", (None,)),  # tile.begin + 2: one point per block
+                (1, "load", (None,)),  # tile.end
+                (1, "load", (None,)),  # tile.id * 2
+                (1, "load", (span(1, 8, 0, 16),)),  # tile.index // 2
+                (1, "load", (None,)),  # tile.index * 2 + 1
+                (1, "load", (None,)),  # int8 cast may wrap
+                (1, "load", (span(1, 16, 3, None),)),  # arange(16) + 3
+                (1, "store", (span(1, 16, 0, 16),)),
+                (2, "load", (span(2, 1, 1, 1),)),  # unit-step grid i + 1
+                (2, "load", (None,)),  # 2 * i
+                (2, "store", (span(2, 1, 0, 1),)),
+                (3, "load", (None,)),  # stepped grid i + 1
+                (3, "store", (None,)),
+                (4, "load", (span(4, 1, 1, 1),)),  # unit-block tile.begin + 1
+                (4, "store", (span(4, 1, 0, 1),)),
             ],
         )
 
@@ -2383,11 +2372,6 @@ class TestTileDependency(TestCase):
             (extent,),
             (1,),
             0,
-            (0,),
-            (10,),
-            (1,),
-            (0,),
-            (False,),
             False,
             True,
         )

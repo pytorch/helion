@@ -5,7 +5,6 @@ from itertools import starmap
 import logging
 import operator
 from typing import TYPE_CHECKING
-from typing import Any
 from typing import cast
 
 import sympy
@@ -40,15 +39,12 @@ from .compile_environment import _symint_sympy_expr
 from .compile_environment import _to_sympy
 from .fx_side_effects import is_effectful_void_op
 from .fx_side_effects import is_impure_node
-from .indexing_strategy import _contiguous_integer_tensor_index
 from .indexing_strategy import is_block_size_index
 from .indexing_strategy import subscript_index_scale
 from .indexing_strategy import subscript_tile_info
 from .tile_dependency import TILE_ACCESS_META
 from .utils import compute_slice_size
 from .utils import is_full_slice
-from .variable_origin import GridOrigin
-from .variable_origin import TileBeginOrigin
 from .variable_origin import TileIdOrigin
 
 if TYPE_CHECKING:
@@ -626,225 +622,6 @@ def _numel_at_unit_tiles(
     if _has_unbacked(numel):
         return None
     return shape_env_size_hint(env.shape_env, numel)
-
-
-def _scalar_subscript_affine(
-    env: CompileEnvironment,
-    host: HostFunction,
-    value: int | torch.SymInt,
-) -> tuple[int | None, int, int | None, bool]:
-    """Classify a scalar subscript from its symbolic value, not its FX chain."""
-    expression = (
-        env.shape_env.simplify(_symint_sympy_expr(value))
-        if isinstance(value, torch.SymInt)
-        else sympy.Integer(value)
-    )
-    free_symbols = expression.free_symbols
-    if len(free_symbols) == 1:
-        (symbol,) = free_symbols
-        origin_info = host.expr_to_origin.get(symbol)
-        origin = origin_info.origin if origin_info is not None else None
-        offset = env.shape_env.simplify(expression - symbol)
-        # tile.id + c and a unit-step index + c (grid, tile.begin) are points. One
-        # point per block of size > 1 is not representable: whole dimension.
-        if isinstance(origin, GridOrigin):
-            source = env.block_sizes[origin.block_id].block_size_source
-            if offset.is_Integer and (
-                type(origin) is TileIdOrigin
-                or (
-                    type(origin) in (GridOrigin, TileBeginOrigin)
-                    and isinstance(source, FixedBlockSizeSource)
-                    and env.known_equal(source.value, 1)
-                    and env.config_spec.literal_root_grid_steps.get(origin.block_id, 1)
-                    == 1
-                )
-            ):
-                return origin.block_id, 1, int(offset), type(origin) is TileIdOrigin
-            return None, 1, None, True
-    # A block-size symbol is the tile slice itself.
-    block_id = env.get_block_id(value)
-    if block_id is not None:
-        return block_id, 1, 0, False
-    if expression.is_Integer:
-        return None, 1, int(expression), True
-    return None, 1, None, True
-
-
-def _subscript_affine(
-    env: CompileEnvironment,
-    host: HostFunction,
-    subscript: object,
-) -> tuple[int | None, int, int | None, bool]:
-    """Return ``(block_id, scale, offset, is_scalar)`` for one subscript.
-
-    Tensor chains step only through integer add/mul and value-preserving nodes;
-    anything else is unknown (no block, offset ``None``), i.e. the whole dimension.
-    A broadcast tile index indexes its tile; a broadcast ``arange`` stays unknown
-    (its extent is the unbroadcast vector's).
-    """
-    if type(subscript) is int:
-        return None, 1, subscript, True
-    if not isinstance(subscript, torch.fx.Node):
-        return None, 1, None, False
-    value = subscript.meta.get("val")
-    if isinstance(value, (int, torch.SymInt)):
-        return _scalar_subscript_affine(env, host, value)
-    scale = 1
-    offset = 0
-    broadcast = False
-    node: object = subscript
-    while isinstance(node, torch.fx.Node):
-        info = subscript_tile_info(env, node)
-        if info is not None:
-            if isinstance(info.offset, int):
-                return info.block_id, scale, offset + scale * info.offset, False
-            if env.known_equal(info.offset, 0):
-                return info.block_id, scale, offset, False
-            break
-        target = node.target
-        args = node.args
-        if target is torch.ops.prims.iota.default:
-            start = node.kwargs.get("start", 0)
-            if (
-                scale == 1
-                and not broadcast
-                and type(start) is int
-                and node.kwargs.get("step", 1) == 1
-            ):
-                return None, 1, offset + start, False
-            break
-        if (
-            target in (torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor)
-            and len(args) == 2
-            and not node.kwargs
-        ):
-            constant, operand = args[1], args[0]
-            if type(constant) is not int:
-                constant, operand = operand, constant
-            if type(constant) is not int:
-                break
-            if target is torch.ops.aten.add.Tensor:
-                offset += scale * constant
-            elif constant >= 1:
-                scale *= constant
-            else:
-                break
-            node = operand
-        elif target in _BROADCASTS:
-            broadcast = True
-            node = args[0]
-        elif (
-            target is hl.tile_index
-            or (target in _INDEX_CASTS and node.meta["val"].dtype in _INDEX_DTYPES)
-            or (
-                target is hl.subscript
-                and len(args) == 2
-                and isinstance(args[1], (list, tuple))
-                and all(item is None or is_full_slice(item) for item in args[1])
-            )
-        ):
-            node = args[0]
-        else:
-            break
-    return None, 1, None, False
-
-
-def _subscript_static_extent(subscript: object) -> int | None:
-    """Return the width of a proved contiguous static index vector."""
-    if isinstance(subscript, int):
-        return 1
-    if not isinstance(subscript, torch.fx.Node):
-        return None
-    fake = subscript.meta.get("val")
-    if not isinstance(fake, torch.Tensor):
-        return None
-    info = _contiguous_integer_tensor_index(fake, subscript)
-    return info.extent if info is not None and isinstance(info.extent, int) else None
-
-
-def _subscript_dense_span(
-    env: CompileEnvironment,
-    host: HostFunction,
-    subscript: object,
-) -> tuple[int, int, int] | None:
-    """Prove ``tile.begin * scale + arange(block_size * scale)``.
-
-    This compact fact preserves the logical tile axis for a contiguous vector
-    subscript without materializing its lanes.  It is intentionally narrower
-    than the general affine-index model: one tile-begin symbol (a grid index
-    is the begin of a tile of its step), a positive integer scale, and an
-    integer offset.
-    """
-    if not isinstance(subscript, torch.fx.Node):
-        return None
-    fake = subscript.meta.get("val")
-    if not isinstance(fake, torch.Tensor):
-        return None
-    contiguous = _contiguous_integer_tensor_index(fake, subscript)
-    if contiguous is None:
-        return None
-
-    def scalar_expression(value: object) -> sympy.Expr | None:
-        if type(value) is int:
-            return sympy.Integer(value)
-        if isinstance(value, torch.fx.Node):
-            value = value.meta.get("val")
-        if type(value) is int:
-            return sympy.Integer(value)
-        if isinstance(value, torch.SymInt):
-            return env.shape_env.simplify(_symint_sympy_expr(value))
-        return None
-
-    base: sympy.Expr = sympy.Integer(0)
-    for sign, value in contiguous.base_terms:
-        term = scalar_expression(value)
-        if term is None:
-            return None
-        base = env.shape_env.simplify(
-            base + sign * term  # pyrefly: ignore[unsupported-operation]
-        )
-    tile_symbols = tuple(
-        symbol
-        for symbol in base.free_symbols
-        if (origin := host.expr_to_origin.get(symbol)) is not None
-        and type(origin.origin) in (GridOrigin, TileBeginOrigin)
-    )
-    if len(tile_symbols) != 1:
-        return None
-    tile_symbol = tile_symbols[0]
-    origin = host.expr_to_origin[tile_symbol].origin
-    assert isinstance(origin, GridOrigin)
-    coefficient = sympy.expand(base).coeff(tile_symbol)
-    remainder = env.shape_env.simplify(base - coefficient * tile_symbol)
-    if (
-        not isinstance(coefficient, sympy.Integer)
-        or int(coefficient) <= 0
-        or not isinstance(remainder, sympy.Integer)
-    ):
-        return None
-    axis = origin.block_id
-    # Scalar root grids always occupy one physical lane, even when their
-    # logical coordinates advance by a larger (or runtime) stride.
-    if env.config_spec.literal_root_grid_steps.get(axis, 1) != 1:
-        return None
-    info = env.block_sizes[env.canonical_block_id(axis)]
-    # A fixed block size keeps a symbolic var, but arange(value * scale) traces
-    # as a constant extent; accept either spelling.
-    block_sizes: list[object] = [info.var]
-    source = info.block_size_source
-    if isinstance(source, FixedBlockSizeSource) and type(source.value) is int:
-        block_sizes.append(source.value)
-    extent = scalar_expression(contiguous.extent)
-    if extent is None or not any(
-        (size := scalar_expression(block_size)) is not None
-        and env.shape_env.simplify(
-            cast("Any", extent) - cast("Any", coefficient) * size
-        )
-        == 0
-        for block_size in block_sizes
-    ):
-        return None
-    return axis, int(coefficient), int(remainder)
 
 
 def _store_axis_key(
@@ -2238,14 +2015,6 @@ class DeviceIRAnalysis:
                 tensor_shape: tuple[sympy.Expr, ...] = ()
                 tensor_strides: tuple[sympy.Expr, ...] = ()
                 storage_offset: sympy.Expr = sympy.Integer(0)
-                subscript_dims: tuple[int, ...] = ()
-                subscript_affine_block_ids: tuple[int | None, ...] = ()
-                subscript_index_scales: tuple[int, ...] = ()
-                subscript_offsets: tuple[int | None, ...] = ()
-                subscript_is_scalar: tuple[bool, ...] = ()
-                subscript_is_full_slice: tuple[bool, ...] = ()
-                subscript_static_extents: tuple[int | None, ...] = ()
-                subscript_dense_spans: tuple[tuple[int, int, int] | None, ...] = ()
                 spans: tuple[Span | None, ...] = ()
                 data_dims: frozenset[int] = frozenset()
                 layout_is_symbolically_exact = False
@@ -2306,29 +2075,6 @@ class DeviceIRAnalysis:
                         storage_offset = env.shape_env.simplify(
                             storage_offset - sympy.sympify(base)
                         )
-                    index_list = node.args[1] if len(node.args) >= 2 else None
-                    if isinstance(index_list, (list, tuple)):
-                        subscript_dims = tuple(range(min(len(index_list), fake.ndim)))
-                        affine = tuple(
-                            _subscript_affine(env, host, index_list[position])
-                            for position in subscript_dims
-                        )
-                        subscript_affine_block_ids = tuple(item[0] for item in affine)
-                        subscript_index_scales = tuple(item[1] for item in affine)
-                        subscript_offsets = tuple(item[2] for item in affine)
-                        subscript_is_scalar = tuple(item[3] for item in affine)
-                        subscript_is_full_slice = tuple(
-                            is_full_slice(index_list[position])
-                            for position in subscript_dims
-                        )
-                        subscript_static_extents = tuple(
-                            _subscript_static_extent(index_list[position])
-                            for position in subscript_dims
-                        )
-                        subscript_dense_spans = tuple(
-                            _subscript_dense_span(env, host, index_list[position])
-                            for position in subscript_dims
-                        )
                     with host.lent_device_ir(device_ir):
                         spans, data_dims = memory_op_spans(
                             evaluator, node, [_to_sympy(size) for size in fake.size()]
@@ -2374,17 +2120,9 @@ class DeviceIRAnalysis:
                             tensor_shape=tensor_shape,
                             tensor_strides=tensor_strides,
                             storage_offset=storage_offset,
-                            subscript_dims=subscript_dims,
-                            subscript_affine_block_ids=subscript_affine_block_ids,
-                            subscript_index_scales=subscript_index_scales,
-                            subscript_offsets=subscript_offsets,
-                            subscript_is_scalar=subscript_is_scalar,
                             has_explicit_mask=has_explicit_mask,
                             mask_uniform_terms=mask_uniform_terms,
                             mask_is_uniform=mask_is_uniform,
-                            subscript_is_full_slice=subscript_is_full_slice,
-                            subscript_static_extents=subscript_static_extents,
-                            subscript_dense_spans=subscript_dense_spans,
                             spans=spans,
                             data_dims=data_dims,
                             is_atomic=is_atomic,

@@ -5288,15 +5288,8 @@ class TileAccess:
     tensor_shape: tuple[IntegerExpression, ...]
     tensor_strides: tuple[IntegerExpression, ...]
     storage_offset: IntegerExpression
-    subscript_dims: tuple[int, ...]
-    subscript_affine_block_ids: tuple[int | None, ...]
-    subscript_index_scales: tuple[int, ...]
-    subscript_offsets: tuple[int | None, ...]
-    subscript_is_scalar: tuple[bool, ...]
     has_explicit_mask: bool
     layout_is_symbolically_exact: bool
-    subscript_is_full_slice: tuple[bool, ...] = ()
-    subscript_static_extents: tuple[int | None, ...] = ()
     is_atomic: bool = False
     # Distinct coordinates of the view are distinct elements in every call
     # (``CompileEnvironment.layout_is_non_overlapping``).
@@ -5304,10 +5297,6 @@ class TileAccess:
     graph_node_index: int = -1
     # Position in codegen's lowering order of memory ops (program order).
     program_index: int = -1
-    # A later analysis may prove that a non-affine-looking subscript is still
-    # one exact dense span.  Keep that distinct from a genuinely unknown
-    # indirect index, which this module must conservatively widen.
-    subscript_dense_spans: tuple[tuple[int, int, int] | None, ...] = ()
     # The rank whose copy of a symmetric allocation a peer view reads or
     # writes; None is this rank's own copy.
     owner_rank: int | None = None
@@ -7467,9 +7456,17 @@ class Span:
         """Every index of a dimension of ``size``, in every task."""
         return self.axis is None and self.offset == 0 and _same(self.size, size)
 
-    def tile(self) -> bool:
-        """One tile of its axis's loop a task (the size of its block)."""
-        return self.axis is not None and _same(self.size, self.block)
+    def scale(self) -> int | None:
+        """``size`` in blocks of its axis (a positive integer), or None."""
+        if self.axis is None or self.block is None:
+            return None
+        scale = sympy.sympify(self.size) / sympy.sympify(self.block)
+        return int(scale) if scale.is_Integer and scale >= 1 else None
+
+    def is_tile(self, axis: int) -> bool:
+        """Exactly the tile of ``axis``: task ``c`` indexes ``[c, c + 1) *
+        block``."""
+        return self.axis == axis and self.offset == 0 and self.scale() == 1
 
     def elements(self, block_size: Callable[[int], int]) -> int | None:
         """``size`` at the block sizes of ``block_size`` (None: no number)."""
@@ -7492,10 +7489,10 @@ class Span:
         if self.axis is not None:
             if self.block is None or not isinstance(extent, int | sympy.Integer):
                 return None
-            scale = sympy.sympify(self.size) / sympy.sympify(self.block)
+            scale = self.scale()
             if (
                 self.end is not None
-                and scale.is_Integer
+                and scale is not None
                 and _nonnegative(self.offset + scale * extent - self.end)
             ):
                 return self.offset, self.end
@@ -8679,22 +8676,15 @@ def _warn_remote_reads_without_producer(
 
 
 def _scatter_position(store: TileAccess) -> int | None:
-    """The one data-dependent subscript of a row scatter store, else None."""
-    spans = store.subscript_dense_spans or (None,) * len(store.subscript_dims)
-    indirect = [
-        position
-        for position, (block_id, offset, full, span) in enumerate(
-            zip(
-                store.subscript_affine_block_ids,
-                store.subscript_offsets,
-                store.subscript_is_full_slice,
-                spans,
-                strict=False,
-            )
-        )
-        if block_id is None and offset is None and not full and span is None
-    ]
-    return indirect[0] if len(indirect) == 1 else None
+    """The one dimension a row scatter store indexes with data, else None."""
+    data = sorted(store.data_dims)
+    return data[0] if len(data) == 1 else None
+
+
+def _entry_position(index: Sequence[object], dim: int) -> int:
+    """The position in a subscript ``index`` of tensor dimension ``dim``'s
+    entry (a new axis takes none)."""
+    return [p for p, entry in enumerate(index) if entry is not None][dim]
 
 
 def scatter_operands(
@@ -8718,6 +8708,7 @@ def _scatter_rows_fit(store: TileAccess, index: list[object], mask: object) -> b
 
     position = _scatter_position(store)
     assert position is not None
+    position = _entry_position(index, position)
     rows = index[position]
     assert isinstance(rows, torch.fx.Node)
     if rows.meta["val"].ndim > 1:
@@ -8760,16 +8751,16 @@ def _inband_failure(
     if gated:
         store = dataclasses.replace(store, has_explicit_mask=False)
     root_axes = task_families[store.root].logical_axis_order
+    # Every index but a whole dimension or one constant element (None: a
+    # constant run of more, an unknown index).
     tile_axes = [
-        block_id
-        for block_id, full, scalar, offset in zip(
-            store.subscript_affine_block_ids,
-            store.subscript_is_full_slice,
-            store.subscript_is_scalar,
-            store.subscript_offsets,
-            strict=False,
+        None if span is None else span.axis
+        for span, size in zip(store.spans, store.tensor_shape, strict=True)
+        if not (
+            span is not None
+            and span.axis is None
+            and (span.whole(size) or span.size == 1)
         )
-        if not full and not (block_id is None and scalar and offset is not None)
     ]
     # One task writes each tile once: full slices, static indices and distinct
     # root axes. R2 checks that the tiles still fill the whole buffer.
@@ -8934,10 +8925,10 @@ def _scatter_tile(
     """Whether each task of a row scatter writes whole aligned blocks of its rows.
 
     The store runs once per task, at root or in a root-level branch, and every
-    other subscript is a full slice, a root tile, a dense span or a constant.
+    other dimension is whole, one constant element, or runs of a root axis
+    from 0 (whole tiles, or dense spans of them).
     """
     position = _scatter_position(store)
-    spans = store.subscript_dense_spans or (None,) * len(store.subscript_dims)
     return (
         position is not None
         and runs_in_root_branch(store)
@@ -8946,28 +8937,20 @@ def _scatter_tile(
             for axis in family.axes
         )
         and all(
-            full
-            or (span is not None and span[2] == 0)
-            or (
-                block_id is not None
-                and block_id in family.logical_axis_order
-                and scale == 1
-                and offset == 0
-                and not scalar
-            )
-            or (block_id is None and scalar and offset is not None)
-            for index, (block_id, scale, offset, scalar, full, span) in enumerate(
-                zip(
-                    store.subscript_affine_block_ids,
-                    store.subscript_index_scales,
-                    store.subscript_offsets,
-                    store.subscript_is_scalar,
-                    store.subscript_is_full_slice,
-                    spans,
-                    strict=False,
+            span is not None
+            and (
+                span.whole(size)
+                or (span.axis is None and span.size == 1)
+                or (
+                    span.axis in family.logical_axis_order
+                    and span.offset == 0
+                    and span.scale() is not None
                 )
             )
-            if index != position
+            for dim, (span, size) in enumerate(
+                zip(store.spans, store.tensor_shape, strict=True)
+            )
+            if dim != position
         )
     )
 
@@ -8994,44 +8977,20 @@ def _inband_extent(
     dim: int,
     block_size: Callable[[int], int],
 ) -> int | None:
-    """``TileDependencyGraph.inband_extent``."""
+    """``TileDependencyGraph.inband_extent``: the span's elements under
+    ``block_size``, if every task's starts at a multiple of them."""
+    del task_families
     extent = _concrete_integer(store.tensor_shape[dim], description="inband shape")
-    if dim not in store.subscript_dims:
+    span = store.spans[dim]
+    if span is None:
+        return None
+    if span.whole(extent):
         return extent
-    position = store.subscript_dims.index(dim)
-    block_id = store.subscript_affine_block_ids[position]
-    family = task_families[store.root]
-    axis = None if block_id is None else family.axis(block_id)
-    span = (
-        store.subscript_dense_spans[position]
-        if position < len(store.subscript_dense_spans)
-        else None
-    )
-    if store.subscript_is_full_slice[position]:
-        return extent
-    if span is not None:
-        extent = block_size(span[0]) * span[1]
-        return None if span[2] % extent else extent
-    if (
-        axis is not None
-        and axis.canonical_origin
-        and store.subscript_index_scales[position] == 1
-        and store.subscript_offsets[position] == 0
-        and not store.subscript_is_scalar[position]
-    ):
-        return block_size(axis.block_id)
-    offset = store.subscript_offsets[position]
-    if block_id is None and store.subscript_is_scalar[position]:
-        return None if offset is None else 1
-    static = (
-        store.subscript_static_extents[position]
-        if position < len(store.subscript_static_extents)
-        else None
-    )
-    # A proved contiguous static vector, like hl.arange(n), from its offset.
-    if block_id is None and offset is not None and static:
-        return None if offset % static else static
-    return None
+    elements = span.elements(block_size)
+    offset = sympy.sympify(span.offset)
+    if not elements or not offset.is_Integer:
+        return None
+    return None if int(offset) % elements else elements
 
 
 def _inband_row(
@@ -9611,16 +9570,7 @@ def _tagged_failure(
     first = stores[0]
 
     def subscript(access: TileAccess) -> tuple[object, ...]:
-        return (
-            access.subscript_dims,
-            access.subscript_affine_block_ids,
-            access.subscript_index_scales,
-            access.subscript_offsets,
-            access.subscript_is_scalar,
-            access.subscript_is_full_slice,
-            access.subscript_static_extents,
-            access.subscript_dense_spans,
-        )
+        return access.spans, access.data_dims
 
     # T1: one producer root pushes the same tile to every rank's copy, once per
     # task, through the peer views, directly in the root or in one branch under
@@ -9646,17 +9596,7 @@ def _tagged_failure(
     # task: its row presence words say which rows the task wrote (a skipped task
     # marks none, T4), so no two tasks may share them. Each root axis places one
     # subscript.
-    spans = first.subscript_dense_spans or (None,) * len(first.subscript_dims)
-    axes = sorted(
-        cast("int", block_id) if span is None else span[0]
-        for full, block_id, span in zip(
-            first.subscript_is_full_slice,
-            first.subscript_affine_block_ids,
-            spans,
-            strict=True,
-        )
-        if not full and (block_id is not None or span is not None)
-    )
+    axes = sorted(span.axis for span in first.spans if span and span.axis is not None)
     if (not runs_at_root(first) or first.has_explicit_mask) and axes != sorted(
         task_families[first.root].logical_axis_order
     ):
