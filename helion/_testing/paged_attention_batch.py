@@ -1,0 +1,155 @@
+"""Inputs of ``examples/paged_attention.py``.
+
+``paged_batch`` builds the argument tuple of the example's
+``paged_attention`` wrapper as the example's own ``test`` does, at sizes a
+test picks; ``kernel_arguments`` are the kernel's arguments behind it, for
+tests that bind a config; ``example_variant`` is the example with a few
+lines of its source changed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import torch
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+    import types
+
+
+def paged_batch(
+    query_lens: Sequence[int],
+    seq_lens: Sequence[int],
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int = 16,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str = "cpu",
+    reserved_pages: int = 0,
+) -> tuple[object, ...]:
+    """The arguments of the example's ``paged_attention`` for a batch of
+    sequences with ``query_lens`` query tokens over ``seq_lens`` keys each:
+    every sequence takes its own run of pages of the pool.  The first
+    ``reserved_pages`` pages of the pool are no sequence's and hold NaN:
+    with one, the padding of the block table (zeros) names a page whose
+    keys and values must not reach an output."""
+    assert len(query_lens) == len(seq_lens)
+    torch.manual_seed(0)
+    cu_seqlens_q = [0]
+    for count in query_lens:
+        cu_seqlens_q.append(cu_seqlens_q[-1] + count)
+    q = torch.randn(cu_seqlens_q[-1], num_heads, head_dim, dtype=dtype, device=device)
+    pages_per_seq = [(count + page_size - 1) // page_size for count in seq_lens]
+    key_cache = torch.randn(
+        reserved_pages + sum(pages_per_seq),
+        page_size,
+        num_kv_heads,
+        head_dim,
+        dtype=dtype,
+        device=device,
+    )
+    value_cache = torch.randn_like(key_cache)
+    key_cache[:reserved_pages] = float("nan")
+    value_cache[:reserved_pages] = float("nan")
+    block_table = torch.zeros(
+        len(seq_lens), max(pages_per_seq), dtype=torch.int32, device=device
+    )
+    start = reserved_pages
+    for row, count in enumerate(pages_per_seq):
+        block_table[row, :count] = torch.arange(start, start + count, device=device)
+        start += count
+    return (
+        q,
+        key_cache,
+        value_cache,
+        block_table,
+        torch.tensor(list(seq_lens), dtype=torch.int32, device=device),
+        torch.tensor(cu_seqlens_q, dtype=torch.int32, device=device),
+        max(query_lens),
+        head_dim**-0.5,
+    )
+
+
+def kernel_arguments(
+    module: types.ModuleType, args: tuple[object, ...]
+) -> tuple[object, ...]:
+    """The arguments ``module.paged_attention(*args)`` passes its kernel
+    (the flattened block table, the scale in base two, the specialization
+    keys), in the kernel's parameter order."""
+    captured: dict[str, object] = {}
+
+    class _Captured(Exception):
+        pass
+
+    def capture(*positional: object, **named: object) -> None:
+        captured["positional"], captured["named"] = positional, named
+        raise _Captured
+
+    kernel = module.paged_attention_kernel
+    with (
+        patch.object(module, "paged_attention_kernel", capture),
+        contextlib.suppress(_Captured),
+    ):
+        module.paged_attention(*args)
+    positional = captured["positional"]
+    named = captured["named"]
+    assert isinstance(positional, tuple) and isinstance(named, dict)
+    names = list(kernel.signature.parameters)
+    return (*positional, *(named[name] for name in names[len(positional) :]))
+
+
+def example_variant(
+    directory: Path, name: str, *edits: tuple[str, str]
+) -> types.ModuleType:
+    """``examples/paged_attention.py`` with ``edits`` (old text, new text)
+    applied to its source, written to ``directory`` and imported: a kernel
+    one form away from the example's.  The module is the file's own:
+    ``import_path`` keeps one module per file name, and a variant of the
+    same name in another test's directory is another source on disk (the
+    first test's file may be gone), so the name carries the directory."""
+    from . import EXAMPLES_DIR
+    from . import import_path
+
+    source = (EXAMPLES_DIR / "paged_attention.py").read_text()
+    for old, new in edits:
+        assert old in source, old
+        source = source.replace(old, new)
+    where = hashlib.sha256(str(directory.resolve()).encode()).hexdigest()[:12]
+    path = directory / f"paged_attention_{name}_{where}.py"
+    path.write_text(source)
+    return import_path(path)
+
+
+# The example's full-pages loop with a range that is not rounded to whole
+# tiles: the slots of its last tile past the range are the loop's tile mask
+# alone, and their scores are masked so that the reference still holds.
+_ROUNDED_RANGE = """\
+            full_pages = (
+                diag_start // (num_pages_at_once_full * page_size)
+            ) * num_pages_at_once_full
+"""
+_RANGE = """\
+            full_pages = diag_start // page_size
+"""
+_SCORES = """\
+                scores = hl.dot(qt, k, out_dtype=torch.float32) * scale
+                m_new = torch.maximum(m_i, torch.amax(scores, 1))
+"""
+_MASKED_SCORES = """\
+                scores = hl.dot(qt, k, out_dtype=torch.float32) * scale
+                kv_full = tile_p.begin * page_size + hl.arange(block_n)
+                scores = torch.where(
+                    kv_full[None, :] < full_pages * page_size,
+                    scores,
+                    float("-inf"),
+                )
+                m_new = torch.maximum(m_i, torch.amax(scores, 1))
+"""
+PARTIAL_FULL_TILES = ((_ROUNDED_RANGE, _RANGE), (_SCORES, _MASKED_SCORES))

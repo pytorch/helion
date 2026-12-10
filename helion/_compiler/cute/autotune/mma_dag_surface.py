@@ -170,6 +170,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ....autotuner.config_spec import ConfigSpec
+    from ....runtime.config import Config
     from ..paged_attention_transport import PagedAttentionScheduleFacts
 
 
@@ -288,6 +289,41 @@ def enable_cute_register_subblocks_search(
     )
 
 
+def mma_dag_owner_reference(config_spec: ConfigSpec, config: Config) -> None:
+    """The conservative reference of a kernel only the MMA dataflow owner
+    runs (``CuteMmaDagFacts.owner_only``): the owner at the smallest tiles
+    of its seed ladder for the blocks its configured rdims are multiples
+    of, with the warps and stages that run them.  (The fragments' default
+    block sizes are sized for the ordinary lowering's threads: sixteen
+    pages a tile would be a 256-row fragment.)"""
+    from ..cute_mma_dag import mma_dag_configured_ladder
+    from ..cute_mma_dag import mma_dag_owner_knobs
+
+    facts = config_spec.cute_mma_dag_facts
+    block_sizes = config.config.get("block_sizes")
+    if (
+        facts is None
+        or not facts.owner_only
+        or config.config.get(MMA_DAG_KEY) != MMA_DAG_WARP
+        or not isinstance(block_sizes, list)
+    ):
+        return
+    valid = config_spec.block_sizes.valid_block_ids()
+    sizes: dict[int, object] = {}
+    for axis in facts.axes:
+        if axis.kind in (AXIS_ROOT, AXIS_LOOP) and axis.block_id in valid:
+            sizes[axis.block_id] = block_sizes[
+                config_spec.block_sizes.block_id_to_index(axis.block_id)
+            ]
+    for block_id, _low, _high in facts.configured_ranges:
+        size = min(mma_dag_configured_ladder(facts, block_id))
+        block_sizes[config_spec.block_sizes.block_id_to_index(block_id)] = size
+        sizes[block_id] = size
+    chosen = mma_dag_owner_knobs(facts, sizes, None, None)
+    if chosen is not None:
+        config.config[MMA_DAG_WARPS_KEY], config.config[MMA_DAG_STAGES_KEY] = chosen
+
+
 def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) -> None:
     """Expose the warp-MMA recurrence mode, warp count and stage depth.
 
@@ -344,6 +380,16 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
         # attention transport. Keep explicit-config validation and ordinary
         # lowering, but do not sample modes that always normalize to off.
         search = (MMA_DAG_OFF,)
+    if facts.owner_only:
+        # The ordinary lowering refuses the program (a view folds tile dims
+        # into the rows of its tiles): the owner leads the mode domain, so a
+        # config that leaves the knob out runs the kernel, and the search
+        # samples no other mode.  ``off`` stays a value configs can name.
+        modes = (
+            *(mode for mode in modes if mode != MMA_DAG_OFF),
+            MMA_DAG_OFF,
+        )
+        search = tuple(mode for mode in modes if mode != MMA_DAG_OFF)
     config_spec.cute_mma_dag = EnumFragment(
         choices=modes, search_choices=search if search != modes else None
     )
@@ -1613,11 +1659,15 @@ def _normalize_cute_mma_dag(
     """Validate the warp-MMA dataflow knobs against the selected tiles
     and pin the knobs the replaced body ignores to one identity."""
     from ..cute_mma_dag import mma_dag_config_reason
+    from ..cute_mma_dag import mma_dag_owner_knobs
     from ..cute_mma_dag import mma_dag_repair
     from ..paged_attention_config import paged_attention_config_reason
 
     facts = config_spec.cute_mma_dag_facts
     assert facts is not None
+    # The warps and stages a config leaves out (an owner-only program then
+    # takes ones that run its tiles, below).
+    unnamed = {MMA_DAG_WARPS_KEY, MMA_DAG_STAGES_KEY} - config.keys()
     for key, fragment in (
         (MMA_DAG_KEY, config_spec.cute_mma_dag),
         (MMA_DAG_WARPS_KEY, config_spec.cute_mma_dag_warps),
@@ -1834,6 +1884,27 @@ def _normalize_cute_mma_dag(
     sizes_by_block: dict[int, object] = {
         block_id: block_sizes[index] for block_id, index in indices.items()
     }
+    for block_id in facts.configured_blocks:
+        # The blocks the configured rdims are multiples of.
+        if block_id in config_spec.block_sizes.valid_block_ids():
+            sizes_by_block[block_id] = block_sizes[
+                config_spec.block_sizes.block_id_to_index(block_id)
+            ]
+    if facts.owner_only and unnamed and config[MMA_DAG_KEY] == MMA_DAG_WARP:
+        # A config written for another backend names tiles alone: the warps
+        # and stages that run them here.
+        chosen = mma_dag_owner_knobs(
+            facts,
+            sizes_by_block,
+            None
+            if MMA_DAG_WARPS_KEY in unnamed
+            else cast("int", config[MMA_DAG_WARPS_KEY]),
+            None
+            if MMA_DAG_STAGES_KEY in unnamed
+            else cast("int", config[MMA_DAG_STAGES_KEY]),
+        )
+        if chosen is not None:
+            config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY] = chosen
     warps, stages = config[MMA_DAG_WARPS_KEY], config[MMA_DAG_STAGES_KEY]
     mode = cast("str", config[MMA_DAG_KEY])
     reason = apply_mma_dag_cluster(

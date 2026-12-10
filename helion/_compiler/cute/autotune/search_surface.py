@@ -313,6 +313,7 @@ from .mma_dag_surface import carries_capture_overlap
 from .mma_dag_surface import drop_paired_knob_pins
 from .mma_dag_surface import kept_capture_policy
 from .mma_dag_surface import key_clip_choices
+from .mma_dag_surface import mma_dag_owner_reference
 from .mma_dag_surface import normalize_value_metadata_options
 from .mma_dag_surface import page_order_needs
 from .mma_dag_surface import paired_capture_schedule
@@ -8558,6 +8559,7 @@ def trim_reference_config(config_spec: ConfigSpec, config: Config) -> None:
         # Keep the public default exact; flat search still represents zero.
         config.config.pop("cute_min_blocks_per_mp", None)
     _drop_inert_workspace_knobs(config)
+    mma_dag_owner_reference(config_spec, config)
 
 
 def seed_configs(config_spec: ConfigSpec) -> list[Config]:

@@ -948,7 +948,7 @@ def match_paged_attention(program: MmaDagProgram) -> PagedAttentionPlan | None:
     recurrence, byte conversion, output normalization, and page-address sharing.
     Layout/architecture restrictions belong to the subsequent transport plan.
     """
-    if len(program.loops) != 1 or len(program.dots) != 2:
+    if len(program.loops) != 1 or len(program.dots) != 2 or program.warp_only:
         return None
     loop = program.loops[0]
     if (

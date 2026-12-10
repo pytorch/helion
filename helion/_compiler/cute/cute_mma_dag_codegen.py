@@ -221,6 +221,13 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
             continue
         names.append(name)
         stored.append(is_store)
+    for fake, prefer in program.side_tensors:
+        # (The index tables and the scalar reductions' inputs are read
+        # ahead of the stores as well.)
+        name = df.tensor_arg(fake, prefer_name=prefer).name
+        if name not in names:
+            names.append(name)
+            stored.append(False)
     return {"kind": ALIAS_KIND, "tensor_names": names, "stored": stored}
 
 
@@ -586,6 +593,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         window = self.window_guard(access, access.tile_positions[tile_position], coord)
         if window is not None:
             terms.append(window)
+        if access.row_map is not None and tile_position == 0:
+            # A row-mapped tile's rows at or past its limits, at the loop
+            # values of the iteration being issued.
+            limits = self.row_limits_guard(access, coord, self.issue_values)
+            if limits is not None:
+                terms.append(limits)
         return " and ".join(terms) if terms else None
 
     def packet_exists(
@@ -912,6 +925,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     tile.is_raw
                     or len(load.tile_dims) != 2
                     or load.windows
+                    or load.row_map is not None
                     or tile.rows > 256
                     or tile.cpr not in (1, 2, 4, 8)
                     or tile.slots != plan.stages
@@ -991,6 +1005,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             if (
                 es != 2
                 or access.windows
+                or access.row_map is not None
                 or plan.ragged(access.tile_dims[0])
                 or plan.ragged(access.tile_dims[1])
                 or tile.rows > 256
@@ -1242,6 +1257,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         smem = tile.base(stage)
         gbase = self.iteration_base(load, values)
         row_bytes = tile.row_bytes
+        if load.row_map is not None and rows_pos != 0:
+            raise _decline("a row-mapped tile is staged along its rows")
+        # A row-mapped tile's table slots are read only for the rows that
+        # exist: a padded row axis has rows past the source's, and the rows
+        # at or past a row limit may index slots past the table's (the page
+        # ids behind a sequence's last page).
+        tables = load.row_map is not None and any(
+            part.table is not None for part in load.row_map.parts
+        )
         # The rows of a ragged axis past the extent, and of a window past
         # its limit, are zero-filled (the packet reads nothing: ``src-size``
         # 0).
@@ -1278,7 +1302,21 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         def body(pk: _Packet) -> None:
             gofs = f" + {pk.row_off * row_stride}" if pk.row_off else ""
             dst = f"{smem} + {pk.offset(row_bytes)} + {pk.swz} * 16"
-            src = f"{gbase} + cutlass.Int64({pk.pr}) * {row_stride} + cutlass.Int64({pk.pch} * 16){gofs}"
+            if load.row_map is not None:
+                # Each folded dim's index of the packet's row, times its
+                # stride (``row_offset``), in place of one row stride.
+                exists = self.row_exists(load, rows_pos, pk.prow) if tables else None
+                pred = (
+                    self.bind("md_ok", self.pred_int(exists))
+                    if exists is not None
+                    else None
+                )
+                src = (
+                    f"{gbase} + {self.row_offset(load, pk.prow, values, pred)}"
+                    f" + cutlass.Int64({pk.pch} * 16)"
+                )
+            else:
+                src = f"{gbase} + cutlass.Int64({pk.pr}) * {row_stride} + cutlass.Int64({pk.pch} * 16){gofs}"
             guard = self.packet_exists(load, rows_pos, pk.prow, pk.pch)
             if guard is not None:
                 src_bytes = self.bind(
@@ -2959,7 +2997,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         for hint in sorted(used - {""}):
             self.policy_var(hint)
         self.define_iteration_bases(-1)
-        self.emit_region(self.program.body, -1, set())
+        if self.program.guard is not None:
+            # The root ``if`` around the whole body: one uniform predicate
+            # over the scalars read above; a CTA where it is false runs
+            # nothing (no thread has issued or awaits anything yet).
+            guard = self.evaluator.evaluate(self.program.guard, ())
+            with self.nest(f"if {guard}:"):
+                self.emit_region(self.program.body, -1, set())
+        else:
+            self.emit_region(self.program.body, -1, set())
         return "\n".join(self.lines) + "\n"
 
     # -- regions -----------------------------------------------------------------
@@ -2998,6 +3044,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         earlier, CTA barrier) precedes the first step of each segment that
         reads them.  ``written`` tracks the exchange tiles valid here.
         """
+        self.emit_trip_guards(steps)
         last_loop = max(
             (index for index, step in enumerate(steps) if isinstance(step, Loop)),
             default=-1,
