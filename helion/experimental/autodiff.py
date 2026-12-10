@@ -3266,7 +3266,7 @@ class FXToHelionConverter:
         forward_reduce_dims: tuple[int, ...] = (),
         forward_full_slice_dims: tuple[int, ...] = (),
         forward_untiled_inputs: frozenset[str] = frozenset(),
-        forward_whole_inputs: frozenset[str] = frozenset(),
+        forward_whole_inputs: Mapping[str, int] | frozenset[str] = frozenset(),
         has_root_matmul: bool = False,
         bw_module: torch.fx.GraphModule | None = None,
         init_specs: list | None = None,
@@ -3305,7 +3305,11 @@ class FXToHelionConverter:
         self.forward_reduce_dims = forward_reduce_dims
         self.forward_full_slice_dims = forward_full_slice_dims
         self.forward_untiled_inputs = forward_untiled_inputs
-        self.forward_whole_inputs = forward_whole_inputs
+        self.forward_whole_inputs: dict[str, int] = (
+            dict(forward_whole_inputs)
+            if isinstance(forward_whole_inputs, Mapping)
+            else dict.fromkeys(forward_whole_inputs, 0)
+        )
         self._has_root_matmul = has_root_matmul
 
         if not _has_scan_nodes(backward_graph):
@@ -3416,6 +3420,10 @@ class FXToHelionConverter:
             else (":" if next(sizes) == 1 and iter_shape[dim] == 1 else tile)
             for dim, tile in enumerate(tiles)
         ]
+
+    def _is_extra_axis_whole_input(self, name: str, iter_ndim: int) -> bool:
+        """Return True when ``name`` is loaded whole along an axis outside the loop."""
+        return self.forward_whole_inputs.get(name, 0) > iter_ndim
 
     def _iter_tensor_name(self) -> str:
         """Name of the input that spans the iteration shape (highest rank).
@@ -4558,10 +4566,11 @@ class FXToHelionConverter:
             "tuple[torch.Tensor, ...]" if multi_output else "torch.Tensor"
         )
 
+        assigned_grads = {grad_name for grad_name, _ in output_assignments}
         body: list[ast.stmt] = [
             parse_stmt(
                 f"{g} = torch."
-                f"{'zeros_like' if g.removeprefix('grad_') in self.forward_whole_inputs else 'empty_like'}"
+                f"{'empty_like' if g in assigned_grads else 'zeros_like'}"
                 f"({g.removeprefix('grad_')})"
             )
             for g in output_grad_names
@@ -4608,6 +4617,14 @@ class FXToHelionConverter:
                     # load all of it so the contraction dim stays whole; its
                     # gradient accumulates across the tile loop (split-reduction).
                     load_expr = f"{p}[{', '.join([':'] * tensor_ndim)}]"
+                elif self._is_extra_axis_whole_input(p, iter_ndim):
+                    # A whole-loaded input introducing an extra axis beyond the
+                    # loop's rank (e.g. ``t[None, None, :]`` or ``t[None, :, :]``)
+                    # cannot be mapped onto loop dims without silently slicing it.
+                    raise exc.AutodiffNotSupported(
+                        f"{p!r}, which the forward loads whole, would be "
+                        "tile-indexed along a tiled dimension here"
+                    )
                 elif tensor_ndim < iter_ndim:
                     param_iter_dims = self._map_param_to_iter_dims(
                         p, iter_shape, self._non_reduced_dims
@@ -4617,14 +4634,6 @@ class FXToHelionConverter:
                     if all(d in full_slice_dims for d in param_iter_dims):
                         # One ':' per param dim — `p[:]`, `p[:, :]`, etc.
                         load_expr = f"{p}[{', '.join([':'] * len(param_iter_dims))}]"
-                    elif p in self.forward_whole_inputs:
-                        # A whole-loaded input that maps onto a tiled dim here
-                        # would be sliced per-tile below, silently reading only
-                        # part of what the forward read in full.
-                        raise exc.AutodiffNotSupported(
-                            f"{p!r}, which the forward loads whole, would be "
-                            "tile-indexed along a tiled dimension here"
-                        )
                     else:
                         indices = []
                         for d in range(iter_ndim):
@@ -4725,6 +4734,11 @@ class FXToHelionConverter:
 
             for grad_name, var_name in normal_outputs:
                 out_tensor = self._grad_target(grad_name)
+                if self._is_extra_axis_whole_input(out_tensor, iter_ndim):
+                    raise exc.AutodiffNotSupported(
+                        f"the gradient of {out_tensor!r}, which the forward "
+                        "loads whole, needs a sum across tiles"
+                    )
                 out_ndim = len(self.tensor_shapes.get(out_tensor, ()))
                 if out_ndim == iter_ndim:
                     store_idx = ", ".join(full_indices)
@@ -4790,19 +4804,13 @@ class FXToHelionConverter:
                 body.append(parse_stmt(f"({dim_vars[0]},) = {iter_var}.shape"))
 
             for p in input_params:
-                indices = self._nonreduction_load_indices(p, iter_shape, tile_vars)
-                if p in self.forward_whole_inputs and any(
-                    index in tile_vars for index in indices
-                ):
-                    # A whole-loaded input only gets ":"/"None" here when its
-                    # own dims are singleton; a real (matching) dim falls
-                    # through to a tile var, silently reading a slice of what
-                    # the forward read in full.
+                if self._is_extra_axis_whole_input(p, iter_ndim):
                     raise exc.AutodiffNotSupported(
                         f"{p!r}, which the forward loads whole, would be "
                         "tile-indexed along a tiled dimension in this "
                         f"{iter_ndim}-D tile loop"
                     )
+                indices = self._nonreduction_load_indices(p, iter_shape, tile_vars)
                 load_expr = f"{p}[{', '.join(indices)}]"
                 loop_body.append(parse_stmt(f"{p}_tile = {load_expr}"))
 
@@ -4813,7 +4821,7 @@ class FXToHelionConverter:
             # for every output regardless of its rank.
             for grad_name, var_name in output_assignments:
                 out_tensor = self._grad_target(grad_name)
-                if out_tensor in self.forward_whole_inputs:
+                if self._is_extra_axis_whole_input(out_tensor, iter_ndim):
                     raise exc.AutodiffNotSupported(
                         f"the gradient of {out_tensor!r}, which the forward "
                         "loads whole, needs a sum across tiles"
@@ -5337,21 +5345,24 @@ def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[
     return frozenset(name for name, tiled in has_tiled.items() if not tiled)
 
 
-def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> frozenset[str]:
+def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, int]:
     """Input tensors whose every load subscript is only ``:`` and ``None``.
 
-    Every iteration reads all of such a tensor (e.g. ``t[None, :]``). Unlike
-    ``_extract_forward_untiled_inputs``, a scalar index such as an ``hl.grid``
-    index keeps a tensor out.
+    Maps each such input name to its maximum load subscript rank (``len(sub_list)``).
+    Every iteration reads all of such a tensor (e.g. ``t[None, :]`` has rank 2,
+    ``w[:]`` has rank 1). Unlike ``_extract_forward_untiled_inputs``, a scalar
+    index such as an ``hl.grid`` index keeps a tensor out.
     """
     whole: dict[str, bool] = {}
+    max_load_ndim: dict[str, int] = {}
     for name, sub_list in _forward_input_loads(forward_graph):
         full = all(
             idx is None or (isinstance(idx, slice) and idx == slice(None, None, None))
             for idx in sub_list
         )
         whole[name] = whole.get(name, True) and full
-    return frozenset(name for name, full in whole.items() if full)
+        max_load_ndim[name] = max(max_load_ndim.get(name, 0), len(sub_list))
+    return {name: max_load_ndim[name] for name, full in whole.items() if full}
 
 
 def _validate_supported_reductions(forward_graph: torch.fx.Graph) -> None:
