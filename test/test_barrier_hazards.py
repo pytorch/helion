@@ -34,6 +34,7 @@ from helion._compiler.loop_dependency_checker import graph_accesses
 from helion._compiler.loop_dependency_checker import mark_intra_loop_raw_barriers
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessTritonBarriers
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
@@ -1538,6 +1539,7 @@ def test_a_coordinate_waits_where_its_ops_codegen_places_barriers(
     assert marked == ([("store", "table")] if reads else [("load", "i")])
 
 
+@skipIfRefEager("ref mode builds no device IR to walk")
 def test_the_walk_runs_outside_a_compile() -> None:
     # A seed heuristic walks the device IR with no host function (packed
     # MXFP8's ``without_cross_thread_sync``): a rank-zero subscript entry
