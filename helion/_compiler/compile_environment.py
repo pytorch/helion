@@ -3641,6 +3641,26 @@ class CompileEnvironment:
     def should_broadcast_tensor_indexers(self, index: typing.Sequence[object]) -> bool:
         return self.tensor_indexer_broadcast_group(index) is not None
 
+    def definition_constants(self, expr: sympy.Expr) -> sympy.Expr:
+        """``expr`` with its sourced unbacked symbols no tensor input names at
+        their values: module-global ints and closure captures, constants of
+        the kernel's definition (the bound kernel does not rebind when one
+        changes, and codegen emits their values)."""
+        sources = self.shape_env.var_to_sources
+        hints = shape_env_var_hints(self.shape_env)
+        return expr.xreplace(
+            {
+                symbol: hints[symbol]
+                for symbol in free_unbacked_symbols(expr)
+                if sources.get(symbol)
+                and symbol in hints
+                and not any(
+                    _is_supported_tensor_input_source(source)
+                    for source in sources[symbol]
+                )
+            }
+        )
+
     def tensor_indexer_broadcast_group(
         self, index: typing.Sequence[object]
     ) -> tuple[int, list[torch.Tensor]] | None:
@@ -5291,12 +5311,7 @@ class BlockSizeInfo:
                 f"block {self.block_id}'s size {expr} reads a scalar argument, "
                 "whose value the bound kernel does not key; hl.specialize it"
             )
-        # The other sourced unbacked symbols are module-global ints and
-        # closure captures, constants of the kernel's definition.
-        hints = shape_env_var_hints(env.shape_env)
-        expr = expr.xreplace(
-            {symbol: hints[symbol] for symbol in unbacked if sources.get(symbol)}
-        )
+        expr = env.definition_constants(expr)
         value = env.config_value(expr, config)
         if value is not None:
             return value

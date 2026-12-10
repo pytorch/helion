@@ -299,6 +299,11 @@ class _Contract:
         index = (
             node.args[1] if isinstance(node.args[1], (list, tuple)) else [node.args[1]]
         )
+        positions = [
+            sizes
+            for entry, sizes in zip(index, td.index_position_sizes(index), strict=True)
+            if entry is not None
+        ]
         index = [entry for entry in index if entry is not None]
         fake = node.args[0].meta["val"]
         exact = (
@@ -309,9 +314,13 @@ class _Contract:
         for dim, span in enumerate(spans):
             if span is None:
                 continue
-            entry = index[dim] if dim < len(index) else slice(None)
+            entry, sizes = (
+                (index[dim], positions[dim])
+                if dim < len(index)
+                else (slice(None), None)
+            )
             size = oracle.integer(fake.size(dim), self.hints)
-            found = oracle._entry_values(values, entry, size)
+            found = oracle._entry_values(values, entry, size, sizes)
             if found is None:
                 self.fail(f"{node.name} dim {dim}: {span} of a data index")
                 continue
@@ -424,18 +433,7 @@ def _contract(kernel, args, config=None, megakernel=False) -> _Checked:
     """Lower ``kernel`` for ``args`` (block sizes 16 unless ``config``; 1 for
     "rows") and check every claim at each call ``_calls`` gives the binding
     serves; ``megakernel``: roots a cross-loop schedule orders."""
-    spans: dict[torch.fx.Node, tuple] = {}
-    memory_op_spans = td.memory_op_spans
-
-    def spans_hook(evaluator, node, shape):
-        found = memory_op_spans(evaluator, node, shape)
-        spans[node] = found[0]
-        return found
-
-    with (
-        cuda_metadata_trace() if megakernel else cpu_render_target(),
-        mock.patch.object(td, "memory_op_spans", spans_hook),
-    ):
+    with cuda_metadata_trace() if megakernel else cpu_render_target():
         bound = cpu_bind(kernel, args)
         default = bound.config_spec.default_config().config
         block = 1 if config == "rows" else 16
@@ -495,11 +493,27 @@ def _contract(kernel, args, config=None, megakernel=False) -> _Checked:
             ),
         ):
             bound.to_code(merged)
+        # Every memory op's spans, as the tile-dependency analysis takes them.
         with bound.env, bound.host_function:
             graphs = bound.host_function.device_ir.graphs
-            for node, found in spans.items():
-                if any(info.graph is node.graph for info in graphs):
-                    checked("spans", lambda c, n=node, f=found: c.spans(n, f, graphs))
+            evaluator = td.kernel_evaluator(fold=False)
+            for info in graphs:
+                for node in info.graph.nodes:
+                    source = node.args[0] if node.args else None
+                    if node.op != "call_function" or not isinstance(
+                        source, torch.fx.Node
+                    ):
+                        continue
+                    fake = source.meta.get("val")
+                    if not isinstance(fake, torch.Tensor):
+                        continue
+                    found, _data = td.memory_op_spans(
+                        evaluator, node, [sympy.sympify(size) for size in fake.size()]
+                    )
+                    if any(found):
+                        checked(
+                            "spans", lambda c, n=node, f=found: c.spans(n, f, graphs)
+                        )
         return _Checked(
             {
                 label: contract
@@ -624,6 +638,25 @@ def _one_tile_rows(out: torch.Tensor) -> None:
     hl.barrier()
     for t in hl.tile(16, block_size=16):
         out[t, 0] = t.index
+
+
+def _masked_lanes(out: torch.Tensor) -> None:
+    # An iota a block sizes, in its loop of partial tiles: lanes past the
+    # loop's end may run or not (pointer masks, a descriptor's box), no run;
+    # a tile's indices clip at 100.
+    for t in hl.tile(100, block_size=64):
+        out[0, t.begin + hl.arange(t.block_size)] = t.index
+        out[1, hl.arange(t.block_size)] = t.index
+        out[2, t.index - t.begin] = t.index
+
+
+_GLOBAL_BLOCK = 32
+
+
+def _global_block(out: torch.Tensor) -> None:
+    # A module-level block size is a constant of the kernel's definition.
+    for t in hl.tile(out.size(0), block_size=_GLOBAL_BLOCK):
+        out[t] = t.index
 
 
 def _ints(*shape: int) -> torch.Tensor:
@@ -766,6 +799,8 @@ _ADVERSARIAL = {
         None,
     ),
     "one_tile_rows": (_static(_one_tile_rows), (_ints(16, 4),), None),
+    "masked_lanes": (_static(_masked_lanes), (_ints(3, 128),), None),
+    "global_block": (_static(_global_block), (_ints(100),), None),
     **_hazard_cases(),
     **_sign_cases(),
 }

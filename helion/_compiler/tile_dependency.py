@@ -7057,7 +7057,11 @@ def kernel_evaluator(
             continue
         if isinstance(source, FixedBlockSizeSource):
             fixed = _size(source.value)
-            fixed = None if fixed is None else fixed.xreplace(renames)
+            fixed = (
+                None
+                if fixed is None
+                else env.definition_constants(fixed).xreplace(renames)
+            )
             if fixed is not None and _nonnegative(fixed - 1):
                 blocks[info.block_id] = fixed
         elif sizes and info.block_id in sizes:
@@ -7460,7 +7464,12 @@ class Span:
 
     def whole(self, size: IntegerExpression) -> bool:
         """Every index of a dimension of ``size``, in every task."""
-        return self.axis is None and self.offset == 0 and _same(self.size, size)
+        return (
+            self.axis is None
+            and self.offset == 0
+            and _same(self.size, size)
+            and (self.end is None or _nonnegative(self.end - self.size))
+        )
 
     def scale(self) -> int | None:
         """``size`` in blocks of its axis (a positive integer), or None."""
@@ -7532,12 +7541,15 @@ def memory_op_ranges(
     return index, ranges
 
 
-def memory_op_lanes(node: torch.fx.Node, rank: int) -> tuple[int | None, ...]:
+def memory_op_lanes(
+    node: torch.fx.Node, rank: int
+) -> tuple[tuple[int | None, ...], frozenset[int]]:
     """Per dimension of the tensor (of ``rank`` dimensions) of the memory op
     ``node``, the axis of the op's value (from the right, -1 last) along
-    which lane after lane takes the dimension's next index (``_in_order``);
-    None for one index a task, or any other order.  An index tensor of more
-    than one dimension broadcasts with its neighbors: no axis is known."""
+    which lane after lane takes the dimension's next index (``_in_order``),
+    else None; and the dimensions a scalar indexes (one index each time the
+    op runs, whatever its value).  An index tensor of more than one
+    dimension broadcasts with its neighbors: no axis is known."""
     from ..language import memory_ops
     from ..language.atomic_ops import ATOMIC_OPS
 
@@ -7656,9 +7668,11 @@ def memory_op_spans(
         if moving:
             # pyrefly: ignore [unsupported-operation]
             offset = sympy.expand(offset - size * moving[0])
-        if len(moving) > 1 or (offset.free_symbols | size.free_symbols) & {
-            *coordinates
-        }:
+        end = sympy.sympify(item.cap) if item.cap is not None else sympy.Integer(0)
+        if len(moving) > 1 or (
+            offset.free_symbols | size.free_symbols | end.free_symbols
+        ) & {*coordinates}:
+            # A clip that moves with the task is no run of one form.
             spans.append(None)
             continue
         axis = coordinates[moving[0]] if moving else None

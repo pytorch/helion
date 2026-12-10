@@ -827,6 +827,20 @@ def _stores_reshaped_pairs_of_a_tile(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _stores_pairs_past_short_rows(x: torch.Tensor) -> torch.Tensor:
+    """Root 0's row r stores columns 64 to 95 through its tile's pairs and,
+    with the lanes past the loop's end a reshape unmasks, 96 to 127: row
+    r + 1's columns 0 to 31, which root 1's task r + 1 reads."""
+    out = torch.empty([x.size(0), 32], device=x.device)
+    for r in hl.tile(x.size(0) - 1, block_size=1):
+        for t in hl.tile(16, block_size=32):
+            pairs = (t.index[:, None] * 2 + hl.arange(2)[None, :]).reshape([64])
+            x[r, 64 + pairs] = hl.zeros([1, 64], dtype=x.dtype)
+    for r in hl.tile(x.size(0), block_size=1):
+        out[r, :] = x[r, hl.arange(32)]
+    return out
+
+
 def _f32(*shape: int) -> tuple[torch.Tensor]:
     return (torch.randn(shape) * 100,)
 
@@ -977,6 +991,13 @@ CASES = {
         (1, 0, 1),
         ("no domain for site",),
     ),
+    # Lanes past a loop's end leave their dimension: no incidence.
+    "pairs_past_short_rows": (
+        _kernel(_stores_pairs_past_short_rows),
+        _f32(4, 96),
+        (0, 0, 1),
+        (),
+    ),
 }
 
 
@@ -1030,6 +1051,97 @@ def test_an_input_updated_in_place_under_dynamic_shapes() -> None:
     report = _check(kernel, (contiguous,), runtime_args=(expanded,))
     report.assert_sound()
     assert report.precision == (0, 0, 3) and report.ordered == 3, report
+
+
+@_kernel
+def _masked_runs(x: torch.Tensor, broadcast: hl.constexpr) -> torch.Tensor:
+    """Tiles of 64 over the first 100 of 128 elements through
+    ``t.begin + hl.arange(t.block_size)`` (or that run broadcast to the
+    tile's block): pointer indexing masks the lanes past 100 (an axis a
+    running loop's block sizes takes its tile mask), so elements [100, 128)
+    keep the first loop's write and the last loop reads it."""
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(x.size(0), block_size=64):
+        tmp[t] = x[t]
+    for t in hl.tile(100, block_size=64):
+        if broadcast:
+            run = hl.zeros([t.block_size], dtype=torch.int32) + t.begin
+            run = run + hl.arange(64)
+        else:
+            run = t.begin + hl.arange(t.block_size)
+        tmp[run] = hl.load(x, [run]) * 2
+    for t in hl.tile(x.size(0), block_size=64):
+        out[t] = tmp[t]
+    return out
+
+
+@_kernel
+def _masked_group_run(x: torch.Tensor) -> torch.Tensor:
+    """Root 1's task c stores row c of ``tmp`` through a broadcast group whose
+    shared position its first tensor (one value a task, of shape [1, block])
+    sizes: codegen masks the run's lanes past the loop's end, so the second
+    row keeps the first loop's write past 36."""
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for r, c in hl.tile([2, 64], block_size=[1, 16]):
+        tmp[r, c] = x[r, c]
+    for t in hl.tile(100, block_size=64):
+        row = hl.zeros([1, t.block_size], dtype=torch.int32) + t.begin // 64
+        tmp[row, hl.arange(64)] = x[t.begin // 64, :][None, :] * 2
+    for r, c in hl.tile([2, 64], block_size=[1, 16]):
+        out[r, c] = tmp[r, c]
+    return out
+
+
+@_kernel
+def _squeezed_tile_run(x: torch.Tensor) -> torch.Tensor:
+    """Root 1 stores through its tile's indices unsqueezed and squeezed back
+    (``tl.reshape``): still masked past 100, so ``tmp[100:128]`` keeps the
+    first loop's write."""
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for t in hl.tile(x.size(0), block_size=16):
+        tmp[t] = x[t]
+    for t in hl.tile(100, block_size=64):
+        tmp[t.index[:, None].squeeze(1)] = x[t] * 2
+    for t in hl.tile(x.size(0), block_size=16):
+        out[t] = tmp[t]
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize(
+    ("kernel", "args"),
+    [(_masked_group_run, _f32(2, 64)), (_squeezed_tile_run, _f32(128))],
+    ids=["group", "squeezed"],
+)
+def test_a_masked_position_keeps_a_later_roots_edge(
+    kernel: helion.Kernel, args: tuple[object, ...]
+) -> None:
+    report = _check(kernel, args)
+    report.assert_sound()
+    with cuda_metadata_trace():
+        bound = kernel.bind(args)
+    graph = bound.host_function.device_ir.tile_dependency_graph
+    assert any(e.producer_root == 0 and e.consumer_root == 2 for e in graph.edges)
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+@pytest.mark.parametrize("broadcast", (False, True))
+def test_a_masked_run_covers_only_its_lanes(broadcast: bool) -> None:
+    args = (*_f32(128), broadcast)
+    report = _check(_masked_runs, args)
+    report.assert_sound()
+    assert report.ordered > 0, report
+    # The run's store kills nothing: the last loop waits for the first.
+    with cuda_metadata_trace():
+        graph = _masked_runs.bind(args).host_function.device_ir.tile_dependency_graph
+    assert any(e.producer_root == 0 and e.consumer_root == 2 for e in graph.edges)
 
 
 @_kernel
