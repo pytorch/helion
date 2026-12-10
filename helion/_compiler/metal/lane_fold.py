@@ -18,7 +18,8 @@ another lane's work of the same iteration.  Three kinds of statement do:
 :class:`LaneJam` replaces such a loop with its body jammed across the lanes:
 
 - a statement that depends on the lane runs once per lane, with each
-  lane-dependent name ``n`` renamed ``n__lane<l>`` and ``L`` replaced by
+  lane-dependent name ``n`` renamed ``n__lane<l>`` (``n_<k>__lane<l>`` where the
+  kernel already spells a name so, :class:`LaneJam`) and ``L`` replaced by
   ``l``;
 - a fold becomes the combine of its ``E`` lane values, cast to ``T``;
 - a top-k marker becomes ``E`` pushes, ``s = push(s, *args)`` with each
@@ -50,6 +51,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 import math
 import re
 from typing import TYPE_CHECKING
@@ -63,6 +65,7 @@ from .reduction import combine_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
 
     import torch
 
@@ -152,20 +155,23 @@ class LaneArrayBudget:
 
 
 def unroll_lane_folds(
-    body: list[ast.stmt], reads: Callable[[ast.stmt], set[str]]
+    body: list[ast.stmt],
+    reads: Callable[[ast.stmt], set[str]],
+    taken: set[str] | None = None,
 ) -> list[ast.stmt]:
     """Unroll and jam every lane loop that carries a fold or a top-k's
     ``_metal_lane_topk`` push, jam the loops a ``_metal_lane_jam`` marks, and
     put a ``_metal_lane_once`` selection under ``if L == 0``; *body* itself
     when it has no fold and no run-once marker.  *reads* gives the names a
     statement reads, which for an MPP element loop excludes the names it
-    binds and defines itself."""
+    binds and defines itself; *taken*, the kernel's names, which a copy's
+    name keeps apart from (:class:`LaneJam`)."""
     lanes = folded_lanes(body)
     if not lanes and not any(map(_is_once_marker, _all_stmts(body))):
         return body
     body = _once_where_jam_fails(body, lanes)
     lane_names: set[str] = set()
-    result = _unroll(body, lanes, lane_names)
+    result = _unroll(body, lanes, lane_names, taken)
     assert not folded_lanes(result), "a lane fold outside its lane loop"
     assert not any(map(_is_once_marker, _all_stmts(result))), (
         "a top-k's run-once marker outside its lane loop"
@@ -204,6 +210,7 @@ def jam_lanes_into_loops(
     body: list[ast.stmt],
     read_after: frozenset[str] = frozenset(),
     selections: frozenset[str] = frozenset(),
+    taken: set[str] | None = None,
 ) -> list[ast.stmt]:
     """Unroll and jam each lane loop around a ``for`` loop whose body loads
     a value that doesn't depend on the lane.
@@ -242,9 +249,9 @@ def jam_lanes_into_loops(
         if (
             is_lane_loop(stmt)
             and not _calls(stmt, selections)
-            and (jam := _speed_jam(stmt, after)) is not None
+            and (jam := _speed_jam(stmt, after, taken)) is not None
         ):
-            out.extend(jam_lanes_into_loops(jam.jam(), after, selections))
+            out.extend(jam_lanes_into_loops(jam.jam(), after, selections, taken))
         elif isinstance(stmt, (ast.For, ast.If)):
             # A loop's next iteration reads what its body reads before
             # assigning it.
@@ -254,8 +261,8 @@ def jam_lanes_into_loops(
                 else after
             )
             jammed = copy.copy(stmt)
-            jammed.body = jam_lanes_into_loops(stmt.body, inner, selections)
-            jammed.orelse = jam_lanes_into_loops(stmt.orelse, after, selections)
+            jammed.body = jam_lanes_into_loops(stmt.body, inner, selections, taken)
+            jammed.orelse = jam_lanes_into_loops(stmt.orelse, after, selections, taken)
             out.append(jammed)
         else:
             out.append(stmt)
@@ -272,14 +279,16 @@ def _calls(tree: ast.AST, functions: frozenset[str]) -> bool:
     )
 
 
-def _speed_jam(loop: ast.For, read_after: frozenset[str]) -> LaneJam | None:
+def _speed_jam(
+    loop: ast.For, read_after: frozenset[str], taken: set[str] | None
+) -> LaneJam | None:
     """The jam of *loop* if :func:`jam_lanes_into_loops` takes it."""
     extent = lane_extent(loop)
     if extent is None or extent < 2:
         return None
     if extent * _copies_made(loop.body) > MAX_JAMMED_COPIES:
         return None
-    jam = LaneJam(loop)
+    jam = LaneJam(loop, taken=taken)
     if (
         jam.carried(_writes(loop) | jam.dependent)
         or jam.dependent & read_after
@@ -825,8 +834,8 @@ def _zero_dim_loads(stmts: list[ast.stmt], zero_dim: frozenset[str]) -> set[str]
 
 
 class _RenameLane(ast.NodeTransformer):
-    def __init__(self, dependent: set[str], lane: str, index: int) -> None:
-        self.dependent = dependent
+    def __init__(self, bases: Mapping[str, str], lane: str, index: int) -> None:
+        self.bases = bases
         self.lane = lane
         self.index = index
 
@@ -837,15 +846,37 @@ class _RenameLane(ast.NodeTransformer):
     def visit_Name(self, node: ast.Name) -> ast.AST:
         if node.id == self.lane:
             return ast.copy_location(ast.Constant(value=self.index), node)
-        if node.id in self.dependent:
+        if (base := self.bases.get(node.id)) is not None:
             return ast.copy_location(
-                ast.Name(id=f"{node.id}{LANE_SUFFIX}{self.index}", ctx=node.ctx), node
+                ast.Name(id=f"{base}{LANE_SUFFIX}{self.index}", ctx=node.ctx), node
             )
         return node
 
 
-def _lane_copy(node: _Node, dependent: set[str], lane: str, index: int) -> _Node:
-    return _RenameLane(dependent, lane, index).visit(copy.deepcopy(node))
+def _lane_copy(node: _Node, bases: Mapping[str, str], lane: str, index: int) -> _Node:
+    return _RenameLane(bases, lane, index).visit(copy.deepcopy(node))
+
+
+def _copy_base(name: str, taken: set[str]) -> str:
+    """The base of *name*'s lane copies (:class:`LaneJam`): *name*, unless
+    a taken name is spelled like one of its copies or like the vector
+    ``msl_phases.vector_coherent_loads`` reads four of them into
+    (``<base>__lane<l>``, ``<base>__vec<l>``, a later jam's copies of it
+    included)."""
+
+    def copied(base: str) -> bool:
+        spelled = re.compile(rf"{re.escape(base)}(?:{LANE_SUFFIX}|__vec)\d")
+        return any(spelled.match(t) for t in taken)
+
+    if not copied(name):
+        return name
+    base = next(
+        b
+        for b in (f"{name}_{k}" for k in itertools.count())
+        if b not in taken and not copied(b)
+    )
+    taken.add(base)
+    return base
 
 
 def lane_extent(loop: ast.For) -> int | None:
@@ -916,12 +947,19 @@ class LaneJam:
     looks inside such a statement nor copies it, and its targets are
     lane-independent; :meth:`lane_reading_units` lists the ones that read a
     lane-dependent name anyway, which the caller must reject.
+
+    A lane-dependent name ``n``'s copy for lane ``l`` is ``n__lane<l>``,
+    unless *taken*, the kernel's names, holds a name spelled like a copy of
+    ``n`` (:func:`_copy_base`): its copies are then ``n_<k>__lane<l>`` for
+    the first ``k`` no taken name is spelled like, and *taken* records the
+    base so no other jam picks it.
     """
 
     def __init__(
         self,
         loop: ast.For,
         run_once: Callable[[ast.stmt], set[str] | None] = _never,
+        taken: set[str] | None = None,
     ) -> None:
         assert isinstance(loop.target, ast.Name)
         self.loop = loop
@@ -929,6 +967,10 @@ class LaneJam:
         self.extent = const_extent(loop)
         self.run_once = run_once
         self.dependent = self._lane_dependent()
+        self.bases = {
+            name: name if taken is None else _copy_base(name, taken)
+            for name in sorted(self.dependent)
+        }
 
     def _own_fold(self, stmt: ast.stmt) -> bool:
         """Whether *stmt* is a fold over this loop's lane (one over a lane
@@ -1067,7 +1109,7 @@ class LaneJam:
             elif (_reads(stmt) | _writes(stmt)) & self.dependent:
                 assert isinstance(stmt, (ast.Assign, ast.Expr)), ast.unparse(stmt)
                 out.extend(
-                    _lane_copy(stmt, self.dependent, self.lane, index)
+                    _lane_copy(stmt, self.bases, self.lane, index)
                     for index in range(self.extent)
                 )
             else:
@@ -1087,9 +1129,7 @@ class LaneJam:
         assert isinstance(acc_type, ast.Constant) and isinstance(acc_type.value, str)
         parts = []
         for index in range(self.extent):
-            lane_value = ast.unparse(
-                _lane_copy(value, self.dependent, self.lane, index)
-            )
+            lane_value = ast.unparse(_lane_copy(value, self.bases, self.lane, index))
             parts.append(cast_source(acc_type.value, lane_value))
         jammed = ast.parse(f"{target.id} = {balanced_combine(op.value, parts)}").body[0]
         return [ast.copy_location(jammed, stmt)]
@@ -1111,7 +1151,7 @@ class LaneJam:
                         args=[
                             ast.Name(id=state.id, ctx=ast.Load()),
                             *(
-                                _lane_copy(arg, self.dependent, self.lane, index)
+                                _lane_copy(arg, self.bases, self.lane, index)
                                 for arg in args
                             ),
                         ],
@@ -1125,7 +1165,10 @@ class LaneJam:
 
 
 def _unroll(
-    stmts: list[ast.stmt], lanes: set[str], lane_names: set[str]
+    stmts: list[ast.stmt],
+    lanes: set[str],
+    lane_names: set[str],
+    taken: set[str] | None,
 ) -> list[ast.stmt]:
     out: list[ast.stmt] = []
     for stmt in stmts:
@@ -1134,7 +1177,7 @@ def _unroll(
             and isinstance(stmt.target, ast.Name)
             and stmt.target.id in lanes
         ):
-            jam = LaneJam(stmt)
+            jam = LaneJam(stmt, taken=taken)
             if (why := jam.blocked()) is not None:
                 # The fold needs every lane's value at once, so the loop
                 # can't stay rolled.
@@ -1147,11 +1190,11 @@ def _unroll(
             lane_names |= jam.dependent
             # A lane loop nested in this one may carry a fold of its own (a
             # top-k over one dim read in the lane loop of its results' dim).
-            out.extend(_unroll(jam.jam(), lanes, lane_names))
+            out.extend(_unroll(jam.jam(), lanes, lane_names, taken))
         elif isinstance(stmt, (ast.For, ast.If)):
             unrolled = copy.copy(stmt)
-            unrolled.body = _unroll(stmt.body, lanes, lane_names)
-            unrolled.orelse = _unroll(stmt.orelse, lanes, lane_names)
+            unrolled.body = _unroll(stmt.body, lanes, lane_names, taken)
+            unrolled.orelse = _unroll(stmt.orelse, lanes, lane_names, taken)
             if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
                 unrolled.body = _run_once(unrolled.body, stmt.target.id)
             out.append(unrolled)

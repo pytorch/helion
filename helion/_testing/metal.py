@@ -990,6 +990,19 @@ def lane_rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def lane_named_local(x: torch.Tensor) -> torch.Tensor:
+    """A row sum that keeps column 0 in a local spelled like a lane copy of
+    the slice index (``indices_1__lane0``) and reads it after the slice:
+    the lane passes' copies of ``indices_1`` take another name."""
+    out = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        indices_1__lane0 = x[tile, 0]
+        row = x[tile, :] + indices_1__lane0[:, None]
+        out[tile] = row.sum(-1) + indices_1__lane0
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def norm_add_norm(
     x: torch.Tensor, res: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:

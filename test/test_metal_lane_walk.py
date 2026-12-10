@@ -14,12 +14,14 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal.lane_fold import _copy_base
 from helion._compiler.metal.search_surface import LANE_WALK_MAX_LANES
 from helion._compiler.metal.search_surface import METAL_LANE_WALK
 from helion._compiler.metal.search_surface import lane_walk_blocks
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.metal import lane_named_local
 from helion._testing.metal import norm_add_norm
 from helion._testing.metal import render_msl
 from helion._testing.metal import row_sums_and_positives
@@ -209,3 +211,26 @@ def test_walk_the_msl_refuses_fails_its_config() -> None:
     ):
         render_msl(row_sums_and_positives, args, _config(None, metal_lane_walk=True))
     assert ROLLED in render_msl(row_sums_and_positives, args, _config(None))
+
+
+def test_lane_copies_keep_apart_from_a_local_spelled_like_one() -> None:
+    # A 128-wide slice on 16 threads copies indices_1 for 8 lanes; the
+    # kernel's own indices_1__lane0 keeps its load, the copies another base.
+    msl = render_msl(
+        lane_named_local, (torch.randn(16, 128),), helion.Config(block_sizes=[16])
+    )
+    body = msl[msl.index("kernel void") :]
+    assert "indices_1__lane0 = (tid[0]" not in body, body
+    for lane in range(8):
+        assert f"indices_1_0__lane{lane} = " in body, body
+
+
+def test_lane_copy_bases_keep_apart_from_the_kernels_names() -> None:
+    # A family moves to n_<k> only when a taken name is spelled like one of
+    # its copies or like their coherent vector: n__lanes is neither.
+    assert _copy_base("n", {"n__lanes", "n_lane0"}) == "n"
+    taken = {"n__lane0"}
+    assert _copy_base("n", taken) == "n_0"
+    assert "n_0" in taken
+    assert _copy_base("n", {"n__vec4"}) == "n_0"
+    assert _copy_base("n", {"n__lane0__lane1", "n_0__vec0"}) == "n_1"
