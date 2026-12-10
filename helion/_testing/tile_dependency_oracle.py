@@ -8,8 +8,9 @@ graph for every task, giving the BYTES the task touches: element
 ``(storage_offset + sum(index * stride)) * itemsize`` covers ``itemsize``
 bytes, with the layouts of the tensors the call passes, in the storage the
 call gives them (arguments that share one are one buffer, whatever the
-compiler's allocations).  Loops start at their begin; explicit masks built
-from indices are evaluated.  It then checks the compiler against that truth:
+compiler's allocations).  Loops start at their begin; an index tensor's lanes
+run where codegen's tile masks keep them, and explicit masks built from
+indices are evaluated.  It then checks the compiler against that truth:
 
 - ``unsound``: a relation (a consumer task's ``items_by_key``, a producer
   task's ``keys_by_item``) misses a task whose bytes overlap;
@@ -63,6 +64,7 @@ from .._compiler import tile_dependency as td
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.device_ir import _root_loop_begin_and_step
 from .._compiler.device_ir import _root_phases
+from .._compiler.device_ir import control_flow_parent_ids
 from .._compiler.device_ir_analysis import _accessed_tensor_fake
 from .._compiler.host_function import HostFunction
 
@@ -365,10 +367,12 @@ def value_map(
 @dataclasses.dataclass
 class _Value:
     """One value per task: ``values`` of shape (tasks, *shape); ``mask`` the
-    lanes inside their loops (None: all)."""
+    lanes inside their loops (None: all; at an access, the lanes it runs);
+    ``past``, at an access, the lanes it runs past a loop's end."""
 
     values: np.ndarray
     mask: np.ndarray | None = None
+    past: np.ndarray | None = None
 
 
 def _aligned(array: np.ndarray, rank: int) -> np.ndarray:
@@ -504,6 +508,7 @@ class _Evaluator:
         hints: dict[sympy.Symbol, int],
         block_size: Callable[[int], int],
         loops: dict[int, tuple[object, object | None] | None],
+        masks: frozenset[int] | None = None,
     ) -> None:
         self.host = HostFunction.current()
         self.env = CompileEnvironment.current()
@@ -511,6 +516,9 @@ class _Evaluator:
         self.hints = hints
         self.block_size = block_size
         self.loops = loops
+        # The blocks whose loops run around the access (``td.loop_blocks``):
+        # codegen masks the index positions they size (``_tile_masked``).
+        self.masks = masks
         self.cache: dict[torch.fx.Node, _Value] = {}
         self.graph_info = {info.graph: info for info in self.host.device_ir.graphs}
         self.carried = td.loop_carried(self.host.device_ir.graphs)
@@ -529,11 +537,14 @@ class _Evaluator:
 
     def size(self, size: object) -> int:
         """A tensor dim: a block's variable is its configured size."""
-        if isinstance(size, torch.SymInt):
-            block_id = self.env.get_block_id(size)
-            if block_id is not None:
-                return self.block(block_id)
-        return integer(size, self.hints)
+        if not isinstance(size, torch.SymInt):
+            return integer(size, self.hints)
+        expression = size._sympy_()
+        values = dict(self.hints)
+        for symbol in expression.free_symbols:
+            if (block_id := self.env.get_block_id(symbol)) is not None:
+                values[symbol] = self.block(block_id)
+        return integer(expression, values)
 
     def per_task(self, value: object) -> np.ndarray:
         result = self.value(value).values
@@ -570,6 +581,8 @@ class _Evaluator:
         )
 
     def tile_index(self, block_id: int) -> _Value:
+        """Every lane's index, past the loop's end too (the lanes inside it
+        its mask; an access runs the lanes its own masks keep)."""
         lanes = np.arange(self.block(block_id), dtype=np.int64)
         values = self.tile_begin(block_id)[:, None] + lanes
         end = self.bounds(block_id)[1]
@@ -857,8 +870,15 @@ def access_layout(
     )
 
 
-def _entry_values(evaluator: _Evaluator, entry: object, size: int) -> _Value | None:
-    """One subscript entry's indices per task (None: data-dependent)."""
+def _entry_values(
+    evaluator: _Evaluator,
+    entry: object,
+    size: int,
+    positions: tuple[object, ...] | None = None,
+) -> _Value | None:
+    """One subscript entry's indices per task (None: data-dependent), its
+    lanes where codegen's tile masks on the output positions its dims take
+    (``positions``: ``td.index_position_sizes``) keep them."""
     count = evaluator.points.count
     if isinstance(entry, slice):
         if entry.step not in (None, 1):
@@ -882,11 +902,47 @@ def _entry_values(evaluator: _Evaluator, entry: object, size: int) -> _Value | N
             and evaluator.env.block_sizes[block_id].var._sympy_() == value._sympy_()
         ):
             # A tile used as an index is its lanes, not its begin.
-            return evaluator.tile_index(block_id)
+            return _tile_masked(evaluator, evaluator.tile_index(block_id), (value,))
     try:
-        return evaluator.value(entry)
+        found = evaluator.value(entry)
     except _DataDependent:
         return None
+    fake = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else None
+    if not isinstance(fake, torch.Tensor):
+        return found
+    return _tile_masked(evaluator, found, positions or tuple(fake.size()))
+
+
+def _tile_masked(
+    evaluator: _Evaluator, found: _Value, positions: tuple[object, ...]
+) -> _Value:
+    """An index's values ``found`` (right-aligned to output positions of
+    sizes ``positions``) under codegen's tile masks: a lane runs while,
+    along each position the block of a loop around the access sizes, the
+    tile's begin plus it is below the loop's end (whatever lanes the values'
+    loops have; those past an end are the result's ``past``)."""
+    values, inside = (_aligned(array, len(positions)) for array in _full(found))
+    lanes = np.ones(values.shape, bool)
+    env = evaluator.env
+    for axis in range(-len(positions), 0):
+        size = positions[axis]
+        block_id = env.get_block_id(size) if isinstance(size, torch.SymInt) else None
+        info = None if block_id is None else env.block_sizes[block_id]
+        if info is None or info.reduction or info.var._sympy_() != size._sympy_():
+            continue
+        if evaluator.masks is None:
+            raise Skip("no loops known around the access")
+        if (
+            env.canonical_block_id(block_id) not in evaluator.masks
+            or (end := evaluator.bounds(block_id)[1]) is None
+        ):
+            continue
+        count = evaluator.block(block_id)
+        live = evaluator.tile_begin(block_id)[:, None] + np.arange(count)
+        shape = [evaluator.points.count] + [1] * len(positions)
+        shape[axis] = count
+        lanes = lanes & (live < end[:, None]).reshape(shape)
+    return _Value(values, lanes, lanes & ~inside)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -918,6 +974,11 @@ def task_bytes(
     if len(entries) != len(layout.shape):
         raise Skip("an index whose entries are not one per dimension")
     fakes = [e.meta.get("val") if isinstance(e, torch.fx.Node) else e for e in entries]
+    sizes = [
+        size
+        for entry, size in zip(index, td.index_position_sizes(index), strict=True)
+        if entry is not None
+    ]
     group = evaluator.env.tensor_indexer_broadcast_group(fakes)
     grouped = (
         set()
@@ -927,23 +988,23 @@ def task_bytes(
     exact = True
     # The terms (values, lanes inside their loops, stride, size) of each output
     # position: one per entry, the members of a broadcast group sharing one.
-    positions: list[list[tuple[np.ndarray, np.ndarray, int, int]]] = []
+    positions: list[list[tuple[np.ndarray, np.ndarray, int, int, object]]] = []
     group_position = None
     dimension = 0
     for entry in index:
         if entry is None:
             unit = np.zeros((points.count, 1), np.int64)
-            positions.append([(unit, unit == 0, 0, 1)])
+            positions.append([(unit, unit == 0, 0, 1, None)])
             continue
         size, stride = layout.shape[dimension], layout.strides[dimension]
-        value = _entry_values(evaluator, entry, size)
+        value = _entry_values(evaluator, entry, size, sizes[dimension])
         term_group = dimension in grouped
         if value is None:
             # A data-dependent index may take any value of its dimension.
             exact, term_group = False, False
             lanes = np.arange(size, dtype=np.int64)
             value = _Value(np.broadcast_to(lanes, (points.count, size)))
-        term = (*_full(value), stride, size)
+        term = (*_full(value), stride, size, value.past)
         if term_group and group_position is not None:
             positions[group_position].append(term)
         else:
@@ -1023,17 +1084,21 @@ def _flat_bytes(
 
 
 def _factor(
-    terms: list[tuple[np.ndarray, np.ndarray, int, int]],
+    terms: list[tuple[np.ndarray, np.ndarray, int, int, object]],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """One output position's address term, lanes inside their loops, and
-    lanes inside their dimensions."""
-    rank = max(values.ndim for values, _valid, _stride, _size in terms) - 1
+    """One output position's address term, the lanes the access runs, and
+    those the language keeps inside their dimensions (a lane past a loop's
+    end has no such contract: its address is what it is)."""
+    rank = max(values.ndim for values, _valid, _stride, _size, _past in terms) - 1
     total, valid, inside = 0, True, True
-    for values, lanes, stride, size in terms:
+    for values, lanes, stride, size, past in terms:
         values = _aligned(values, rank)
         total = total + values * stride
         valid = valid & _aligned(lanes, rank)
-        inside = inside & (values >= 0) & (values < size)
+        kept = (values >= 0) & (values < size)
+        if past is not None:
+            kept = kept | _aligned(np.asarray(past), rank)
+        inside = inside & kept
     return np.broadcast_arrays(total, valid, inside)
 
 
@@ -1249,6 +1314,7 @@ class _Oracle:
         self.root_domains = root_domains
         self.site_domains = site_domains
         self.cache: dict[tuple[int, int | None], Footprints] = {}
+        self.parents = control_flow_parent_ids(HostFunction.current().device_ir.graphs)
 
     def name(self, access: td.TileAccess) -> str:
         return f"{access.tensor_name} {access.kind} (root {access.root}, access {access.access_id})"
@@ -1293,7 +1359,11 @@ class _Oracle:
         key = (access.access_id, site_id)
         if key not in self.cache:
             points = Points.of(self.domain(access, site_id), self.hints)
-            evaluator = _Evaluator(points, self.hints, self.block_size, self.loops)
+            graphs = HostFunction.current().device_ir.graphs
+            masks = td.loop_blocks(graphs, access.graph_id, self.parents)
+            evaluator = _Evaluator(
+                points, self.hints, self.block_size, self.loops, masks
+            )
             layout = access_layout(access, self.hints, self.runtime)
             self.cache[key] = Footprints(
                 points, *task_bytes(access, points, layout, evaluator)

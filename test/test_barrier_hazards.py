@@ -467,6 +467,183 @@ def _mirrors_its_tile_beside_a_root_sharing_its_block(x: torch.Tensor) -> torch.
     return out
 
 
+def _stores_reshaped_pairs_of_a_run(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 32], device=x.device)
+    block = hl.register_block_size(32, 32)
+    for g in hl.grid(x.size(0)):
+        for tile in hl.tile(48, block_size=block):
+            run = tile.begin + hl.arange(block)
+            pairs = (run[:, None] * 2 + hl.arange(2)[None, :]).reshape([block * 2])
+            x[g, pairs] = hl.zeros([block * 2], dtype=x.dtype)
+        out[g, :] = x[g, 96 + hl.arange(32)]
+    return out
+
+
+def _stores_reshaped_pairs_of_a_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 32], device=x.device)
+    block = hl.register_block_size(32, 32)
+    for g in hl.grid(x.size(0)):
+        for tile in hl.tile(48, block_size=block):
+            pairs = (tile.index[:, None] * 2 + hl.arange(2)[None, :]).reshape(
+                [block * 2]
+            )
+            x[g, pairs] = hl.zeros([block * 2], dtype=x.dtype)
+        out[g, :] = x[g, 96 + hl.arange(32)]
+    return out
+
+
+def _stores_tiles_spread_over_a_block(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 28], device=x.device)
+    block = hl.register_block_size(64, 64)
+    for r in hl.tile(x.size(0)):
+        for tile in hl.tile(100, block_size=64):
+            # A position the registered block sizes, which no loop runs: no
+            # tile mask, so the second tile stores up to 127.
+            spread = hl.zeros([block], dtype=torch.int32) + tile.index
+            x[r, spread] = w[r, tile]
+        out[r, :] = x[r, hl.arange(28) + 100]
+    return out
+
+
+def _stores_a_permuted_tile(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 28], device=x.device)
+    for r in hl.tile(x.size(0)):
+        for tile in hl.tile(100, block_size=64):
+            # The mask cuts lanes, not values: the second tile stores 64 to
+            # 81 and 96 to 113.
+            j = tile.index.reshape(2, 32).permute(1, 0).reshape([tile.block_size])
+            x[r, j] = w[r, tile]
+        out[r, :] = x[r, hl.arange(28) + 100]
+    return out
+
+
+def _stores_a_tile_aligned_by_its_block(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([32, 16], device=x.device)
+    for _g in hl.grid(1):
+        for tile in hl.tile(48, block_size=32):
+            # Codegen lines the tile's lanes up with the [block, 1] point's
+            # first dim, which the column index o sizes (no tile mask): the
+            # second tile stores x[i, 32 + i] for every i.
+            v = tile.index + hl.zeros([tile.block_size, 1], dtype=torch.int32)
+            o = hl.arange(32)[:, None]
+            x[o, v] = hl.zeros([32, tile.block_size], dtype=x.dtype)
+        out[:, :] = x[hl.arange(32)[:, None], 48 + hl.arange(16)[None, :]]
+    return out
+
+
+def _stores_a_tile_beside_a_column(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([32, 32], device=x.device)
+    for _g in hl.grid(1):
+        for tile in hl.tile(48, block_size=32):
+            # A Cartesian group: codegen runs the tile's rows along the
+            # first position, which the column sizes (no tile mask).
+            column = hl.arange(32)[:, None]
+            x[tile.index * 2, column] = hl.zeros([32, 32], dtype=x.dtype)
+        out[:, :] = x[96 + hl.arange(32), :]
+    return out
+
+
+def _stores_pairs_past_a_short_row(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 32], device=x.device)
+    for r in hl.tile(x.size(0), block_size=4):
+        for tile in hl.tile(16, block_size=32):
+            # The lanes past the loop's end store past the row's end: the
+            # next row's first 32 elements.
+            pairs = (tile.index[:, None] * 2 + hl.arange(2)[None, :]).reshape([64])
+            x[r, 64 + pairs] = hl.zeros([4, 64], dtype=x.dtype)
+        out[r, :] = x[r, hl.arange(32)]
+    return out
+
+
+def _stores_a_narrowed_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 32], device=x.device)
+    for g in hl.grid(x.size(0)):
+        for tile in hl.tile(120, block_size=256):
+            # Lanes 128 to 255 wrap in int8 to 0 to 127, and the reshape
+            # moves some onto lanes the tile mask keeps.
+            w = tile.index.to(torch.int8).to(torch.int32) + 128
+            j = w.reshape(2, 128).permute(1, 0).reshape([256])
+            x[g, j] = hl.zeros([256], dtype=x.dtype)
+        out[g, :] = x[g, hl.arange(32)]
+    return out
+
+
+def _stores_a_squeezed_permuted_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 16], device=x.device)
+    for g in hl.grid(x.size(0)):
+        for tile in hl.tile(48, block_size=32):
+            # Squeezed back and permuted in place: still masked below 48.
+            w = tile.index[:, None].squeeze(1).permute(0)
+            x[g, w] = hl.zeros([tile.block_size], dtype=x.dtype)
+        out[g, :] = x[g, 48 + hl.arange(16)]
+    return out
+
+
+def _stores_a_tile_off_its_cartesian_position(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([32, 16], device=x.device)
+    for _g in hl.grid(1):
+        for tile in hl.tile(48, block_size=32):
+            # Codegen masks the [1, block] index at its own position (1) but
+            # lays it out right-aligned, along position 2, which the iota
+            # sizes: the second tile stores x[:, 48:64, 0].
+            c = hl.arange(32)
+            a = tile.index[None, :]
+            d = hl.zeros([1, tile.block_size, 1], dtype=torch.int32)
+            x[c, a, d] = hl.zeros([1, tile.block_size, 32], dtype=x.dtype)
+        out[:, :] = x[hl.arange(32)[:, None], 48 + hl.arange(16)[None, :], 0]
+    return out
+
+
+def _stores_a_wrapped_product_of_a_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([16], device=x.device)
+    for _g in hl.grid(1):
+        for tile in hl.tile(32, block_size=64):
+            # Lanes 32 to 63 wrap int32 in the product (-2048 to -64 after
+            # the quotient), and the permute takes them off the mask: the
+            # store reaches x[0, 2048:].
+            w = (tile.index * 67108864) // 1048576
+            j = w.reshape(2, 32).permute(1, 0).reshape([64])
+            x[1, j] = hl.zeros([64], dtype=x.dtype)
+        out[:] = x[0, 2048 + hl.arange(16)]
+    return out
+
+
+def _stores_a_wrapped_shift_of_a_tile(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([16], device=x.device)
+    for _g in hl.grid(1):
+        for tile in hl.tile(48, block_size=64):
+            # Lanes 0 to 47 add up to 2**31 - 1; lanes 48 to 63 wrap int32
+            # (-128 after the quotient), and the permute takes them off the
+            # mask: the store reaches x[0:2].
+            w = (tile.index + 2147483600) // 16777216 + 128
+            j = w.reshape(2, 32).permute(1, 0).reshape([64])
+            x[j] = hl.zeros([64], dtype=x.dtype)
+        out[:] = x[hl.arange(16)]
+    return out
+
+
+def _stores_through_a_squeezed_scalar(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([16], device=x.device)
+    for _g in hl.grid(1):
+        for i in hl.grid(4):
+            # A 0-d tensor's squeeze keeps its one element.
+            slot = (hl.full([], 3, dtype=torch.int32) + i).squeeze(0)
+            x[slot // 2] = 1.0
+        out[:] = x[hl.arange(16)]
+    return out
+
+
+def _stores_a_tile_shifted_down(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 8], device=x.device)
+    for g in hl.grid(x.size(0)):
+        for tile in hl.tile(8, 48, block_size=32):
+            # A descriptor's box takes the shifted tile whole, cut at the
+            # tensor's end only: lanes 48 to 55 land on 40 to 47.
+            x[g, tile.index + (-8)] = hl.zeros([tile.block_size], dtype=x.dtype)
+        out[g, :] = x[g, 40 + hl.arange(8)]
+    return out
+
+
 def _reads_a_slot_down_a_grid(x: torch.Tensor, step: int) -> torch.Tensor:
     out = torch.empty_like(x)
     for g in hl.grid(x.size(0)):
@@ -886,6 +1063,109 @@ def test_accesses_that_may_meet_follow_a_barrier(
 
 
 @skipUnlessTritonBarriers
+@pytest.mark.parametrize(
+    "fn", [_stores_reshaped_pairs_of_a_run, _stores_reshaped_pairs_of_a_tile]
+)
+def test_reshaped_lanes_store_past_their_loops_end(fn: object) -> None:
+    # The reshape takes the pairs off the position the loop's block sizes, so
+    # no tile mask cuts them: the second tile (32 to 47, its lanes past 47
+    # included) stores 64 to 127, which the read of 96 to 127 after the loop
+    # meets.  As upstream: the loop's stores also wait for each other.
+    code = _code(fn, (torch.randn(4, 128),), block_sizes=[32])
+    store = code.index("tl.store(x")
+    assert code.index(_BARRIER, store) < code.index("tl.load(x", store), code
+    assert code.count(_BARRIER) == 2, code
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize(
+    ("fn", "block_sizes"),
+    [(_stores_tiles_spread_over_a_block, [64, 1]), (_stores_a_permuted_tile, [1])],
+)
+def test_a_tile_off_its_mask_stores_past_its_loop(
+    fn: object, block_sizes: list[int]
+) -> None:
+    # A tile's indices where codegen masks none of its lanes, or masks lanes
+    # the reshape moved: the read of 100 to 127 after the loop waits.
+    code = _code(fn, (torch.randn(4, 128),) * 2, block_sizes=block_sizes)
+    store = code.index("tl.store(x")
+    assert code.index(_BARRIER, store) < code.index("tl.load(x", store), code
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize(
+    ("fn", "args"),
+    [
+        (_stores_a_tile_aligned_by_its_block, (torch.randn(32, 64),)),
+        (_stores_a_tile_beside_a_column, (torch.randn(128, 32),)),
+        (_stores_pairs_past_a_short_row, (torch.randn(4, 96),)),
+        (_stores_a_narrowed_tile, (torch.randn(4, 384),)),
+        (_stores_a_tile_off_its_cartesian_position, (torch.randn(32, 64, 4),)),
+        (_stores_a_wrapped_product_of_a_tile, (torch.randn(2, 4096),)),
+        (_stores_a_wrapped_shift_of_a_tile, (torch.randn(512),)),
+    ],
+)
+def test_lanes_past_a_loops_end_codegen_does_not_mask_meet(
+    fn: object, args: tuple[object, ...]
+) -> None:
+    # A tile's lanes past its loop's end where codegen's tile mask does not
+    # cut them: laid out by block, run along a column's position, past the
+    # row's end, wrapped by a narrowing cast, a product or a shift up. The
+    # read after the loop waits.
+    bound = _bind(fn, args)
+    with cpu_render_target():
+        code = bound.to_code(bound.config_spec.default_config())
+    store = code.index("tl.store(x")
+    assert code.index(_BARRIER, store) < code.index("tl.load(x", store), code
+
+
+@skipUnlessTritonBarriers
+def test_a_squeezed_scalar_indexes_its_one_element() -> None:
+    # squeeze(0) of a 0-d tensor (it crashed the evaluator): the stores of
+    # x[1:4] meet the read after the loop.
+    code = _code(_stores_through_a_squeezed_scalar, (torch.randn(64),))
+    store = code.index("tl.store(x")
+    assert code.index(_BARRIER, store) < code.index("tl.load(x", store), code
+
+
+@skipUnlessTritonBarriers
+@pytest.mark.parametrize("indexing", ["tensor_descriptor", "block_ptr"])
+def test_a_box_of_a_tile_shifted_down_meets_what_follows(indexing: str) -> None:
+    # The second tile (40 to 71, of a loop ending at the dim's end) shifted
+    # by -8: its box stores 32 to 47, lanes past the loop's end on 40 to 47,
+    # which the read after the loop takes.
+    bound = _bind(_stores_a_tile_shifted_down, (torch.randn(4, 48),))
+    default = bound.config_spec.default_config()
+    with (
+        patch(
+            "helion._compiler.device_function._selects_tma_access", return_value=True
+        ),
+        patch(
+            "helion._compiler.indexing_strategy."
+            "TensorDescriptorIndexingStrategy.is_supported",
+            return_value=True,
+        ),
+        cpu_render_target(),
+    ):
+        code = bound.to_code(
+            helion.Config(
+                **{**default.config, "indexing": [indexing] * len(default.indexing)}
+            )
+        )
+    store = code.index(
+        "x_desc.store("
+        if indexing == "tensor_descriptor"
+        else "tl.store(tl.make_block_ptr(x,"
+    )
+    load = min(
+        found
+        for marker in ("tl.load(x", "x_desc_1.load(", "tl.load(tl.make_block_ptr(x,")
+        if (found := code.find(marker, store)) > 0
+    )
+    assert store < code.index(_BARRIER, store) < load, code
+
+
+@skipUnlessTritonBarriers
 def test_a_count_from_a_negative_begin_is_read_where_it_wraps() -> None:
     """A dynamic kernel computes a tile count as ``cdiv(end - begin, block)``
     in int32: from a negative begin, ``end - begin`` passes 2**31 though the
@@ -962,6 +1242,7 @@ def test_a_torch_laid_out_allocation_takes_no_barrier(
         # A zero-stride slot, a shared symbolic offset, a tile's begin in a
         # loop from 0, and a block at each tile's begin.
         _stores_slots_through_a_zero_stride,
+        _stores_a_squeezed_permuted_tile,
         _stores_shifted_column_blocks,
         _stores_a_block_past_the_first,
         _stores_a_block_per_iteration,

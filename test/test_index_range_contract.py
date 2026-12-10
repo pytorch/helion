@@ -14,7 +14,7 @@ every loop (``tile_dependency_oracle``), and:
   a loop issued earlier, any values of the loops it varies, two iterations of
   its loop differing on the loop's coordinates while it is still running;
 - every division the sign proofs lower plainly (``_can_simplify_div``) divides
-  nonnegative values by one positive integer.
+  nonnegative values by one positive integer, in every lane.
 """
 
 from __future__ import annotations
@@ -57,10 +57,12 @@ from helion.language import _tracing_ops
 
 class _Values(oracle._Evaluator):
     """The oracle's evaluator over one lowering's graphs, with the begins of
-    the loops around one access."""
+    the loops around one access and the blocks whose masks codegen gives it."""
 
-    def __init__(self, contract: _Contract, graphs: list, loops: dict) -> None:
-        super().__init__(contract.points, contract.hints, contract.block, loops)
+    def __init__(
+        self, contract: _Contract, graphs: list, loops: dict, masks: object
+    ) -> None:
+        super().__init__(contract.points, contract.hints, contract.block, loops, masks)
         self.graph_info = {info.graph: info for info in graphs}
         self.carried = td.loop_carried(graphs)
 
@@ -162,7 +164,9 @@ class _Contract:
                 begins = [info] if len(block_ids) == 1 else info.unpack()
                 for b, begin in zip(block_ids, begins, strict=True):
                     loops.setdefault(b, (begin.proxy(), None))
-        self.values_of[graph_id] = _Values(self, self.graphs, loops)
+        parents = {child: parent for child, (parent, _call) in self.parent.items()}
+        masks = td.loop_blocks(self.graphs, graph_id, parents)
+        self.values_of[graph_id] = _Values(self, self.graphs, loops, masks)
         return self.values_of[graph_id]
 
     def concrete(self, expression: sympy.Expr, values: _Values) -> np.ndarray:
@@ -207,14 +211,23 @@ class _Contract:
         index = (
             node.args[1] if isinstance(node.args[1], (list, tuple)) else [node.args[1]]
         )
+        positions = [
+            sizes
+            for entry, sizes in zip(index, td.index_position_sizes(index), strict=True)
+            if entry is not None
+        ]
         index = [entry for entry in index if entry is not None]
         fake = node.args[0].meta["val"]
         for position, item in enumerate(dims):
             if item.kind == "data":
                 continue
-            entry = index[position] if position < len(index) else slice(None)
+            entry, sizes = (
+                (index[position], positions[position])
+                if position < len(index)
+                else (slice(None), None)
+            )
             size = oracle.integer(fake.size(position), self.hints)
-            found = oracle._entry_values(values, entry, size)
+            found = oracle._entry_values(values, entry, size, sizes)
             if found is None:
                 continue
             actual, lanes = oracle._full(found)
@@ -278,8 +291,8 @@ class _Contract:
         self.setup(DeviceFunction.current().codegen.codegen_graphs)
         values = self.values(node)
         for operand, positive in ((node.args[0], False), (node.args[1], True)):
-            actual, lanes = oracle._full(values.value(operand))
-            seen = actual[lanes]
+            # Every lane divides, past a loop's end too.
+            seen, _inside = oracle._full(values.value(operand))
             if positive and (np.unique(seen).size > 1 or (seen < 1).any()):
                 self.fail(f"{node.name}: divisor {np.unique(seen)[:4]}")
             if not positive and (seen < 0).any():
@@ -580,6 +593,67 @@ _ADVERSARIAL = {
     "offset_grid_divides": (
         _static(_divides_a_grid_from_the_minimum),
         (_ints(2, 16),),
+        None,
+    ),
+    # A tile's lanes past its loop's end, reshaped off the masked position.
+    "reshaped_run": (
+        _static(hazards._stores_reshaped_pairs_of_a_run),
+        (torch.randn(4, 128),),
+        {"block_sizes": [32]},
+    ),
+    "reshaped_tile": (
+        _static(hazards._stores_reshaped_pairs_of_a_tile),
+        (torch.randn(4, 128),),
+        {"block_sizes": [32]},
+    ),
+    "tile_spread_over_a_block": (
+        _static(hazards._stores_tiles_spread_over_a_block),
+        (torch.randn(4, 128),) * 2,
+        {"block_sizes": [64, 1]},
+    ),
+    "permuted_tile": (
+        _static(hazards._stores_a_permuted_tile),
+        (torch.randn(4, 128),) * 2,
+        {"block_sizes": [1]},
+    ),
+    "tile_aligned_by_block": (
+        _static(hazards._stores_a_tile_aligned_by_its_block),
+        (torch.randn(32, 64),),
+        None,
+    ),
+    "tile_beside_a_column": (
+        _static(hazards._stores_a_tile_beside_a_column),
+        (torch.randn(128, 32),),
+        None,
+    ),
+    "pairs_past_a_short_row": (
+        _static(hazards._stores_pairs_past_a_short_row),
+        (torch.randn(4, 96),),
+        None,
+    ),
+    "narrowed_tile": (
+        _static(hazards._stores_a_narrowed_tile),
+        (torch.randn(4, 384),),
+        None,
+    ),
+    "tile_off_its_cartesian_position": (
+        _static(hazards._stores_a_tile_off_its_cartesian_position),
+        (torch.randn(32, 64, 4),),
+        None,
+    ),
+    "wrapped_product_of_a_tile": (
+        _static(hazards._stores_a_wrapped_product_of_a_tile),
+        (torch.randn(2, 4096),),
+        None,
+    ),
+    "wrapped_shift_of_a_tile": (
+        _static(hazards._stores_a_wrapped_shift_of_a_tile),
+        (torch.randn(512),),
+        None,
+    ),
+    "squeezed_scalar": (
+        _static(hazards._stores_through_a_squeezed_scalar),
+        (torch.randn(64),),
         None,
     ),
     **_hazard_cases(),

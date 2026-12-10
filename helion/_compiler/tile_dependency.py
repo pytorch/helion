@@ -5999,13 +5999,19 @@ class Unsupported(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Range:
-    """Index values along one dimension, also below ``cap`` when it is set (a
-    tile clipped at its loop's end keeps its unclipped ``hi``, so its width
-    stays a number).  ``axes``: the axes of the index tensor (counted from
-    the right, -1 last) the values vary along; ranges varying along disjoint
-    axes add as an outer sum.  ``wraps``: the integer dtype the device
-    computes the values in, where they may leave it (a sum, difference or
-    product): the device's are these modulo its ``2**bits``."""
+    """Index values along one dimension: every lane's, the lanes past a
+    loop's end included.  ``tile``, in a value: the block whose lanes past
+    its loop's end the values come from (lanes the program has not: no
+    in-bounds contract bounds the indices they take); ``cap``, with it, the
+    values' clip where they are those lanes plus or times a constant
+    (``tile_index``): a memory op whose tile mask cuts the lanes keeps the
+    values below it (``_Evaluator.masked``).  In a memory op's range
+    (``index_ranges``), ``cap`` bounds every index it touches.  ``axes``: the
+    axes of the index tensor (counted from the right, -1 last) the values
+    vary along; ranges varying along disjoint axes add as an outer sum.
+    ``wraps``: the integer dtype the device computes the values in, where
+    they may leave it (a sum, difference or product): the device's are
+    these modulo its ``2**bits``."""
 
     lo: sympy.Expr
     hi: sympy.Expr
@@ -6014,6 +6020,7 @@ class Range:
     axes: frozenset[int] = frozenset()
     cap: sympy.Expr | None = None
     wraps: torch.dtype | None = None
+    tile: int | None = None
 
     @property
     def point(self) -> bool:
@@ -6027,7 +6034,11 @@ class Range:
 
     def folded(self) -> Range:
         """The same values with the clip in ``hi``."""
-        return dataclasses.replace(self, hi=self.end, cap=None)
+        return dataclasses.replace(self, hi=self.end, cap=None, tile=None)
+
+    def unclipped(self) -> Range:
+        """The same values, every lane's: no clip."""
+        return dataclasses.replace(self, cap=None)
 
     @staticmethod
     def at(value: sympy.Expr | int) -> Range:
@@ -6064,7 +6075,7 @@ def _join(*kinds: Kind) -> Kind:
 def _hull(first: Range, second: Range) -> Range:
     return Range(
         sympy.Min(first.lo, second.lo),
-        sympy.Max(first.end, second.end),
+        sympy.Max(first.hi, second.hi),
         1,
         _join("bounded", first.kind, second.kind),
         first.axes | second.axes,
@@ -6233,10 +6244,11 @@ def _arithmetic(operation: str, first: Range, second: Range) -> Range:
     ``2**bits``; any other operation needs the device's)."""
     if operation not in ("add", "sub", "mul") and (first.wraps or second.wraps):
         raise Unsupported("an operand the device's integers may wrap")
+    # A tile's clip stays where the values stay its lanes moved by one value.
     if not (second.point and operation in ("add", "sub", "mul", "floordiv")):
-        first = first.folded()
+        first = first.unclipped()
     if not (first.point and operation in ("add", "mul")):
-        second = second.folded()
+        second = second.unclipped()
     kind = _join(first.kind, second.kind)
     axes = first.axes | second.axes
     if kind == "data":
@@ -6272,6 +6284,7 @@ def _arithmetic(operation: str, first: Range, second: Range) -> Range:
                 other.axes,
                 # pyrefly: ignore [unsupported-operation]
                 None if other.cap is None else other.cap + point.lo,
+                tile=other.tile,
             )
         exact = False
         if kind == "exact" and not first.axes & second.axes:
@@ -6314,8 +6327,9 @@ def _arithmetic(operation: str, first: Range, second: Range) -> Range:
                 axes,
                 # pyrefly: ignore [unsupported-operation]
                 None if first.cap is None else (first.cap - 1) * k + 1,
+                tile=first.tile,
             )
-        first = first.folded()
+        first = first.unclipped()
         if _nonnegative(factor) and _nonnegative(first.lo):
             return Range(
                 # pyrefly: ignore [unsupported-operation]
@@ -6348,8 +6362,9 @@ def _arithmetic(operation: str, first: Range, second: Range) -> Range:
             axes,
             # pyrefly: ignore [unsupported-operation]
             None if first.cap is None else _floordiv(first.cap - 1, k) + 1,
+            tile=first.tile,
         )
-    first = first.folded()
+    first = first.unclipped()
     width = _width(first)
     if first.step == 1 and width is not None and int(width) >= k:
         return Range(sympy.Integer(0), sympy.Integer(k), 1, first.kind, axes)
@@ -6388,6 +6403,7 @@ class _Evaluator:
         self.cache: dict[torch.fx.Node, Range] = {}
         self.graphs = self.host.device_ir.graphs if graphs is None else graphs
         self.graph_info = {info.graph: info for info in self.graphs}
+        self._parents: dict[int, int] | None = None
         self.begins = {} if begins is None else begins
         self._carried: dict[int, set[torch.fx.Node]] | None = None
         self._extent_cache: dict[int, sympy.Expr] | None = None
@@ -6453,20 +6469,91 @@ class _Evaluator:
         return Range.at(origin + coordinate * self.block(block_id))
 
     def tile_index(self, block_id: int) -> Range:
+        """A tile's lanes (the union of a whole loop's tiles' for a loop the
+        task runs whole), clipped at the loop's end where it has a partial
+        tile."""
         extent = self.extent(block_id)
         coordinate = self.coordinate(block_id)
         origin = self.origin(block_id)
-        if coordinate is None:
-            # The union of a whole loop's tiles.
-            # pyrefly: ignore [unsupported-operation]
-            return Range(origin, origin + extent, 1, "exact", frozenset({-1}))
-        block = self.block(block_id)
-        # pyrefly: ignore [unsupported-operation]
-        begin = origin + coordinate * block
+        block = (
+            self.blocks.get(block_id) if coordinate is None else self.block(block_id)
+        )
+        if block is None:
+            name = self.env.block_sizes[block_id].symbol().name
+            block = sympy.Symbol(f"block_{name}", integer=True, positive=True)
+        block = sympy.sympify(block)
         whole = block.is_Integer and extent.is_Integer and int(extent) % int(block) == 0
         # pyrefly: ignore [unsupported-operation]
         end = None if whole else origin + extent
-        return Range(begin, begin + block, 1, "exact", frozenset({-1}), end)
+        tile = None if whole else block_id
+        if coordinate is None:
+            # pyrefly: ignore [unsupported-operation]
+            lanes = FloorDiv(extent + block - 1, block) * block
+            # pyrefly: ignore [unsupported-operation]
+            return Range(
+                origin, origin + lanes, 1, "exact", frozenset({-1}), end, tile=tile
+            )
+        # pyrefly: ignore [unsupported-operation]
+        begin = origin + coordinate * block
+        return Range(begin, begin + block, 1, "exact", frozenset({-1}), end, tile=tile)
+
+    def masked(
+        self, item: Range, sizes: tuple[object, ...] | None, node: torch.fx.Node
+    ) -> Range:
+        """``item``, the values of an index tensor of the memory op ``node``
+        whose dims take output positions of ``sizes``
+        (``index_position_sizes``), under the tile masks codegen gives them: a
+        position a block sizes is masked inside a loop over that block (none
+        where its tiles are whole).  Its tile's clip holds where that tile's
+        mask alone cuts the values' lanes; other values a mask cuts only bound
+        the lanes it keeps; along positions no mask cuts every lane runs."""
+        if item.kind == "data":
+            return item
+        sizes = sizes or ()
+        env = self.env
+        if self._parents is None:
+            from .device_ir import control_flow_parent_ids
+
+            self._parents = control_flow_parent_ids(self.graphs)
+        # A rolled loop's copy shares its graph: a graph's first info owns it.
+        graph_id = next(
+            (info.graph_id for info in self.graphs if info.graph is node.graph), None
+        )
+        blocks = (
+            None
+            if graph_id is None
+            else loop_blocks(self.graphs, graph_id, self._parents)
+        )
+        cut: list[int] = []
+        for axis in item.axes:
+            size = sizes[axis] if -axis <= len(sizes) else 1
+            block_id = _tile_of(env, size) if isinstance(size, torch.SymInt) else None
+            if block_id is None:
+                continue
+            block_id = env.canonical_block_id(block_id)
+            if blocks is not None and block_id not in blocks:
+                continue
+            with contextlib.suppress(Unsupported):
+                block, extent = self.block(block_id), self.extent(block_id)
+                if block.is_Integer and extent.is_Integer:
+                    if int(extent) % int(block) == 0:
+                        continue  # whole tiles: no mask
+            cut.append(block_id)
+        if (
+            blocks is not None
+            and item.cap is not None
+            and item.tile is not None
+            and cut == [env.canonical_block_id(item.tile)]
+            and not self._boxed_below(item)
+        ):
+            if self.coordinate(item.tile) is None:
+                # A whole loop's tiles: every value below the clip.
+                return dataclasses.replace(item, hi=item.cap, cap=None, tile=None)
+            return dataclasses.replace(item, tile=None)
+        unclipped = item.unclipped()
+        if cut:
+            return dataclasses.replace(unclipped, kind=_join("bounded", item.kind))
+        return unclipped
 
     def tile_id(self, block_id: int) -> sympy.Expr:
         """The tile index code generation computes: the begin over the block
@@ -6554,7 +6641,7 @@ class _Evaluator:
         scalar the device computes as a polynomial); from any other
         operation it is no value the rules model.  A dtype narrower than 32
         bits must hold its values."""
-        result = self._node(node)
+        result = self._lanes(node, self._node(node))
         val = node.meta.get("val")
         if isinstance(val, torch.Tensor):
             dtype = val.dtype
@@ -6610,6 +6697,50 @@ class _Evaluator:
             raise Unsupported(f"a {node.name} that may leave {dtype}")
         return dataclasses.replace(result, wraps=dtype)
 
+    def _shift(self, item: Range) -> sympy.Expr | None:
+        """The one value ``item`` (a value with a clip) adds to its tile's
+        indices, None for any other map of them."""
+        with contextlib.suppress(Unsupported):
+            tile = self.tile_index(cast("int", item.tile))
+            # pyrefly: ignore [unsupported-operation]
+            if item.step == 1 and _same(item.hi - item.lo, tile.hi - tile.lo):
+                # pyrefly: ignore [unsupported-operation]
+                return sympy.expand(item.lo - tile.lo)
+        return None
+
+    def _boxed_below(self, item: Range) -> bool:
+        """Whether a descriptor (TMA, block_ptr) may store or load ``item``'s
+        tile shifted below its clip: its box takes the shifted tile whole and
+        is cut at the tensor's end only, so lanes past the loop's end land
+        below the clip unless the shift is provably nonnegative."""
+        shift = self._shift(item)
+        return shift is not None and not _holds(shift, self.domain)
+
+    def _lanes(self, node: torch.fx.Node, result: Range) -> Range:
+        """``result`` taking the lanes past a loop's end of the operands it
+        is computed from (``Range.tile``).  Codegen lays out a block-sized
+        operand by its block (``t.index + hl.zeros([B, 1])`` runs the tile's
+        lanes along either dim of B): a value whose shape names its tile's
+        block in other than one dim keeps no clip."""
+        val = node.meta.get("val")
+        if result.cap is not None and result.tile is not None:
+            block = self.env.canonical_block_id(result.tile)
+            dims = [
+                size
+                for size in (val.shape if isinstance(val, torch.Tensor) else ())
+                if isinstance(size, torch.SymInt)
+                and (found := _tile_of(self.env, size)) is not None
+                and self.env.canonical_block_id(found) == block
+            ]
+            if len(dims) != 1:
+                result = result.unclipped()
+        if result.tile is None and result.kind != "data":
+            for arg in node.all_input_nodes:
+                found = self.cache.get(arg)
+                if found is not None and found.tile is not None:
+                    return dataclasses.replace(result, tile=found.tile)
+        return result
+
     def _loop_fits(self, node: torch.fx.Node, dtype: torch.dtype) -> bool:
         """Whether every integer the device computes for a tile function fits
         ``dtype``: its loop's begin, its end and every tile value between
@@ -6644,12 +6775,20 @@ class _Evaluator:
         return result
 
     def fits(self, item: Range, dtype: torch.dtype) -> bool:
-        """Whether ``item``'s values are ``dtype``'s for every task (data are
-        any value of it)."""
+        """Whether ``item``'s values (every lane's) are ``dtype``'s for every
+        task (data are any value of it).  A tile's lanes past its loop's end
+        moved down by one value (or not at all) a dtype as wide as the index
+        dtype holds as codegen's own indices do (it computes them there): their
+        clip bounds them."""
         info = torch.iinfo(dtype)
+        wide = dtype.itemsize >= self.env.index_dtype.itemsize
+        shift = self._shift(item) if item.cap is not None else None
+        own = shift is not None and self.holds(-shift)
+        # pyrefly: ignore [unsupported-operation]
+        top = item.end if wide and own else item.hi
         return item.kind == "data" or (
             # pyrefly: ignore [unsupported-operation]
-            self.holds(item.lo - info.min) and self.holds(info.max + 1 - item.end)
+            self.holds(item.lo - info.min) and self.holds(info.max + 1 - top)
         )
 
     def holds(self, expression: sympy.Expr) -> bool:
@@ -6841,7 +6980,7 @@ class _Evaluator:
                 return _arithmetic("floordiv", operand, Range.at(1 << value))
             raise Unsupported(f"op {name} by a non-mask")
         if target is _ATEN.neg.default:
-            operand = self.value(node.args[0]).folded()
+            operand = self.value(node.args[0]).unclipped()
             return Range(
                 # pyrefly: ignore [unsupported-operation]
                 -(operand.hi - 1),
@@ -6884,13 +7023,38 @@ class _Evaluator:
             if target is _ATEN.permute.default and isinstance(source, torch.Tensor):
                 order = [dim % source.ndim for dim in cast("list[int]", node.args[1])]
                 return _moved(operand, source.ndim, source.ndim, order.index)
+            if base_name == "squeeze" and isinstance(source, torch.Tensor):
+                # The dims of one element go; the others keep their lanes (a
+                # 0-d tensor's dim 0 or -1 names its one element).
+                given = node.args[1] if len(node.args) > 1 else range(source.ndim)
+                candidates = {
+                    cast("int", dim) % max(source.ndim, 1)
+                    for dim in (
+                        given if isinstance(given, (list, tuple, range)) else [given]
+                    )
+                }
+                kept = [
+                    dim
+                    for dim in range(source.ndim)
+                    if not (
+                        dim in candidates and self.env.known_equal(source.size(dim), 1)
+                    )
+                ]
+                if len(kept) == val.ndim:
+                    return dataclasses.replace(
+                        operand,
+                        axes=frozenset(
+                            kept.index(axis + source.ndim) - val.ndim
+                            for axis in operand.axes
+                            if axis + source.ndim in kept
+                        ),
+                    )
+            # A reshape moves a tile's lanes off the position its mask cuts,
+            # and its values' lanes off their axes: every axis may vary.
+            operand = operand.unclipped()
             if not operand.axes:
                 return operand
-            # A reshape keeps a value's lanes only along unchanged axes; else
-            # every axis may vary.
-            return dataclasses.replace(
-                operand, axes=frozenset(range(-val.ndim, 0)) | operand.axes
-            )
+            return dataclasses.replace(operand, axes=frozenset(range(-val.ndim, 0)))
         if base_name in _CASTS:
             dtype = node.kwargs.get(
                 "dtype", node.args[1] if len(node.args) > 1 else None
@@ -6920,7 +7084,7 @@ class _Evaluator:
             high = node.args[2] if len(node.args) > 2 else node.kwargs.get("max")
             if target is _ATEN.clamp_max.default:
                 low, high = None, node.args[1]
-            lo, hi = operand.lo, operand.end
+            lo, hi = operand.lo, operand.hi
             if low is not None:
                 bound = self.exact(low)
                 if not bound.point:
@@ -7139,6 +7303,87 @@ def _dimension(evaluator: _Evaluator, entry: object, size: sympy.Expr) -> Range:
     return result
 
 
+def loop_blocks(
+    graphs: Sequence[GraphInfo], graph_id: int, parents: Mapping[int, int]
+) -> frozenset[int] | None:
+    """The canonical blocks whose loops run around graph ``graph_id`` of
+    ``graphs`` (``parents``: ``control_flow_parent_ids``): its root's grid
+    and the device loops it is in, its own included (None: no root reaches
+    it).  Inside them codegen masks an index position such a block sizes."""
+    from .device_ir import ForLoopGraphInfo
+
+    device_ir = HostFunction.current().device_ir
+    env = CompileEnvironment.current()
+    roots = dict(zip(device_ir.root_ids, device_ir.grid_block_ids, strict=True))
+    blocks: set[int] = set()
+    seen: set[int] = set()
+    while graph_id not in roots:
+        if graph_id in seen or graph_id not in parents:
+            return None
+        seen.add(graph_id)
+        if isinstance(info := graphs[graph_id], ForLoopGraphInfo):
+            blocks.update(info.block_ids)
+        graph_id = parents[graph_id]
+    blocks.update(roots[graph_id])
+    return frozenset(env.canonical_block_id(block) for block in blocks)
+
+
+def _tile_of(env: CompileEnvironment, value: torch.SymInt) -> int | None:
+    """The block whose tile ``value`` is (its block size's variable), else None."""
+    block_id = env.get_block_id(value)
+    if block_id is None or env.block_sizes[block_id].var._sympy_() != value._sympy_():
+        return None
+    return block_id
+
+
+def index_position_sizes(index: Sequence[object]) -> list[tuple[object, ...] | None]:
+    """Per entry of a memory op's index, the sizes of the output positions
+    its dims take, as codegen sizes them: a tile's, its block size; a
+    tensor's, its own, but the tensors of a broadcast group share positions,
+    each sized by the first tensor that runs along it
+    (``tensor_indexer_broadcast_shape``); None for any other entry."""
+    env = CompileEnvironment.current()
+    fakes = [e.meta.get("val") if isinstance(e, torch.fx.Node) else e for e in index]
+    sizes: list[tuple[object, ...] | None] = [
+        tuple(fake.size())
+        if isinstance(fake, torch.Tensor)
+        else (fake,)
+        if isinstance(fake, torch.SymInt) and _tile_of(env, fake) is not None
+        else None
+        for fake in fakes
+    ]
+    group = env.tensor_indexer_broadcast_group(fakes)
+    if group is not None:
+        start, tensors = group
+        shape = env.tensor_indexer_broadcast_shape(tensors)
+
+        def one(size: object) -> bool:
+            return env.size_hint(size) == 1
+
+        # Codegen's Cartesian group (tensors of at most one dim of more than
+        # one element) runs a one-dimensional tensor along its own position;
+        # any other tensor lies right-aligned.
+        cartesian = (
+            len(shape) >= 2
+            and len(tensors) == len(shape)
+            and all(
+                tensor.ndim == 1
+                or (
+                    tensor.ndim > 1
+                    and sum(not one(size) for size in tensor.size()) <= 1
+                )
+                for tensor in tensors
+            )
+        )
+        for i, tensor in enumerate(tensors):
+            sizes[start + i] = (
+                (shape[i],)
+                if cartesian and tensor.ndim == 1
+                else tuple(shape[len(shape) - tensor.ndim :])
+            )
+    return sizes
+
+
 def index_ranges(
     evaluator: _Evaluator,
     node: torch.fx.Node,
@@ -7147,7 +7392,8 @@ def index_ranges(
 ) -> tuple[list[object], list[Range]]:
     """The index entries of the memory op ``node`` (new axes dropped) and,
     per dimension of its tensor of ``shape``, the indices one task may touch
-    (raises ``Unsupported``).  Indexing in bounds is the language's
+    (raises ``Unsupported``), under the tile masks codegen gives the op
+    (``_Evaluator.masked``).  Indexing in bounds is the language's
     contract, so each range is clipped to its dimension; one that ``wraps``
     must lie within it (the language keeps every dimension in the index
     dtype, so its values there are the device's).  Only loads, stores and
@@ -7171,13 +7417,25 @@ def index_ranges(
     if any(entry is Ellipsis for entry in index):
         raise Unsupported("an ellipsis in an index")
     # A new axis (None) adds a result dim and indexes none of the tensor's.
+    positions = [
+        sizes
+        for entry, sizes in zip(index, index_position_sizes(index), strict=True)
+        if entry is not None
+    ]
     index = [entry for entry in index if entry is not None]
     if len(index) > len(shape):
         raise Unsupported("more indices than dimensions")
     dims = []
     for position, size in enumerate(shape):
         entry = index[position] if position < len(index) else slice(None)
-        item = _dimension(evaluator, entry, size)
+        sizes = positions[position] if position < len(index) else None
+        item = evaluator.masked(_dimension(evaluator, entry, size), sizes, node)
+        if item.tile is not None:
+            # Lanes past a loop's end no mask cuts: no contract keeps their
+            # indices in the dimension.
+            if not (evaluator.holds(item.lo) and evaluator.holds(size - item.end)):
+                raise Unsupported("lanes past a loop's end may leave the dimension")
+            item = dataclasses.replace(item, tile=None)
         if item.wraps and not (
             item.wraps.itemsize >= evaluator.env.index_dtype.itemsize
             and evaluator.holds(item.lo)
