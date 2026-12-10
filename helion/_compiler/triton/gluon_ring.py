@@ -1965,19 +1965,18 @@ class RingLowering:
         return replaced
 
     def _group(self, node: torch.fx.Node, tensor: torch.Tensor) -> int | None:
-        """Ungated if nothing writes the load's allocation, gated if only other
-        roots do and waits a producer can keep order the roots
-        (``_waits_order_roots``), else None (a plain load)."""
+        """Ungated if nothing writes the load's allocation (``_launch_writes``),
+        gated if only other roots do and waits a producer can keep order the
+        roots (``_waits_order_roots``), else None (a plain load)."""
         allocation = _allocation(tensor)
-        if (roots := _roots()) is None:
-            written = _launch_writes()
-            return None if written is None or allocation in written else _UNGATED
+        if (written := _launch_writes()) is not None and allocation not in written:
+            return _UNGATED
+        if written is None or (roots := _roots()) is None:
+            return None
         writers = roots.get(allocation, (set(), set()))[0]
         graph = HostFunction.current().device_ir.tile_dependency_graph
         own = {graph.accesses[i].root for i in node.meta[TILE_ACCESS_META]}  # pyrefly: ignore [missing-attribute]
-        if not writers:
-            return _UNGATED
-        if writers & own or not _waits_order_roots(self.device_function):
+        if not writers or writers & own or not _waits_order_roots(self.device_function):
             return None
         return _GATED
 

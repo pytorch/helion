@@ -5,6 +5,7 @@ from itertools import starmap
 import logging
 import operator
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 
 import sympy
@@ -312,6 +313,43 @@ def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
         if isinstance(value, torch.Tensor):
             return value
     return None
+
+
+def tile_access_targets(
+    node: torch.fx.Node,
+) -> list[tuple[torch.Tensor | None, Literal["load", "store"]]]:
+    """The tensor and kind of each tile access of ``node``, as the barrier walk
+    classifies its accesses (``loop_dependency_checker._op_accesses``): a load
+    or packed load reads its tensor, a store or atomic writes it, and an opaque
+    op (``opaque_access_target``) reads and writes every input it is given
+    (None: a pointer).  ``TILE_ACCESS_META`` lists the accesses in this order,
+    one per owner root of each."""
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+    from .loop_dependency_checker import flat_offset_loads
+    from .loop_dependency_checker import opaque_access_target
+
+    if node.op != "call_function":
+        return []
+    if node.target is memory_ops.load or node.target in flat_offset_loads():
+        return [(_accessed_tensor_fake(node), "load")]
+    if node.target is memory_ops.store or node.target in ATOMIC_OPS:
+        return [(_accessed_tensor_fake(node), "store")]
+    return [
+        (
+            value if isinstance(value := arg.meta.get("val"), torch.Tensor) else None,
+            kind,
+        )
+        for arg in opaque_access_target(node) or ()
+        for kind in ("load", "store")
+    ]
+
+
+def tile_access_tensor(node: torch.fx.Node, access_id: int) -> torch.Tensor | None:
+    """The tensor of ``node``'s tile access ``access_id`` (``tile_access_targets``;
+    None: a pointer)."""
+    ids, targets = node.meta[TILE_ACCESS_META], tile_access_targets(node)
+    return targets[ids.index(access_id) * len(targets) // len(ids)][0]
 
 
 _CONJUNCTIONS = (
@@ -1828,6 +1866,8 @@ class DeviceIRAnalysis:
         from ..language.atomic_ops import ATOMIC_OPS
         from ..language.reduce_ops import _reduce
         from ..language.scan_ops import _associative_scan
+        from .cross_loop_codegen import _launch_writes
+        from .device_ir import codegen_node_order
         from .device_ir import memory_op_slots
         from .loop_dependency_checker import flat_offset_loads
         from .tile_dependency import Span
@@ -1915,23 +1955,29 @@ class DeviceIRAnalysis:
             return True
 
         hint_roots = {root for root in prefetching - effectful if steers_only(root)}
-        # Each memory op's spans, from the footprint evaluator of the IR.
+        # Each memory op's spans, from the footprint evaluator of the IR; the
+        # allocations the launch writes (None: any): a load of this rank's copy
+        # of any other one reads one value for the whole launch.
         with host.lent_device_ir(device_ir):
             evaluator = kernel_evaluator(fold=False)
+            written = _launch_writes()
         allocation_ids: dict[int, int] = {}
         accesses: list[TileAccess] = []
         # The indexing slot of each load and store: codegen numbers them in
         # the order it lowers them (one in a ``while`` condition keeps its
         # first slot here).
         slots: dict[torch.fx.Node, int] = {}
-        # Each memory op's position in that order, every kind (program order).
-        positions: dict[torch.fx.Node, int] = {}
-        for position, (_graph_id, node, slot) in enumerate(
-            memory_op_slots(device_ir.graphs, device_ir.root_ids)
+        for _graph_id, node, slot in memory_op_slots(
+            device_ir.graphs, device_ir.root_ids
         ):
-            positions.setdefault(node, position)
             if node.target in (memory_ops.load, memory_ops.store):
                 slots.setdefault(node, slot)
+        # Each op's position in that order among those with tile accesses,
+        # every kind (program order).
+        positions: dict[torch.fx.Node, int] = {}
+        for _graph_id, node in codegen_node_order(device_ir.graphs, device_ir.root_ids):
+            if tile_access_targets(node):
+                positions.setdefault(node, len(positions))
 
         # Tensor arguments that overlap at run time are one allocation
         # (``CompileEnvironment.input_storage_aliases``, which the binding's
@@ -1953,25 +1999,13 @@ class DeviceIRAnalysis:
             storage, owner_rank = peer
             return aliases.get(id(storage), id(storage)), owner_rank
 
-        # Allocations some memory op of the kernel writes: a load of this
-        # rank's copy of any other one reads one value for the whole launch.
-        written: set[int] = set()
-        for graph_analysis in self.graphs:
-            for node in graph_analysis.nodes:
-                if node.op == "call_function" and (
-                    node.target is memory_ops.store or node.target in ATOMIC_OPS
-                ):
-                    fake = _accessed_tensor_fake(node)
-                    allocation = None if fake is None else allocation_of(fake)
-                    if allocation is not None:
-                        written.add(allocation[0])
-
         def uniform_tensor(fake: torch.Tensor) -> object | None:
             allocation = allocation_of(fake)
             origin = host.tensor_to_origin.get(fake)
             if (
                 allocation is None
                 or allocation[1] is not None
+                or written is None
                 or allocation[0] in written
                 or origin is None
                 or origin.root_rw_name() is None
@@ -1991,153 +2025,159 @@ class DeviceIRAnalysis:
                 if node.op != "call_function":
                     continue
                 is_flat_load = node.target in flat_loads
-                is_load = node.target is memory_ops.load or is_flat_load
-                is_store = node.target is memory_ops.store
                 is_atomic = node.target in ATOMIC_OPS
-                if not (is_load or is_store or is_atomic) or is_flat_load:
-                    # A flat load of symmetric memory is no peer load either.
-                    if env.process_group_name is not None and (
-                        _may_access_memory_unseen(node, host.compiler_state)
-                    ):
-                        raise exc.CrossLoopSchedulingError(
-                            f"because {node.name} may access another rank's "
-                            "memory outside a load or store"
-                        )
-                    if not is_flat_load:
-                        continue
-
-                fake = _accessed_tensor_fake(node)
-                if fake is not None:
-                    # An SSA copy stands for its source; an ambiguous join is unknown.
-                    fake = host.compiler_state.ssa_source(fake)
-                origin = host.tensor_to_origin.get(fake) if fake is not None else None
-                allocation_id = -1
-                owner_rank: int | None = None
-                tensor_shape: tuple[sympy.Expr, ...] = ()
-                tensor_strides: tuple[sympy.Expr, ...] = ()
-                storage_offset: sympy.Expr = sympy.Integer(0)
-                spans: tuple[Span | None, ...] = ()
-                data_dims: frozenset[int] = frozenset()
-                lane_axes: tuple[int | None, ...] = ()
-                point_dims: frozenset[int] = frozenset()
-                layout_is_symbolically_exact = False
-                layout_is_injective = False
-
-                if fake is not None:
-                    # A peer view stands for the local allocation on its owner
-                    # rank; an unmapped peer view has none (allocation_id
-                    # stays -1 and the check below rejects the kernel).
-                    allocation = allocation_of(fake)
-                    placed = True
-                    if allocation is not None:
-                        storage, owner_rank = allocation
-                        allocation_id = allocation_ids.setdefault(
-                            storage, len(allocation_ids)
-                        )
-                        # Each of the overlapping arguments sits where the call
-                        # puts it: the binding fixes its layout, not its offset
-                        # from the others.
-                        placed = storage not in overlapping
-
-                    def symbolic_layout_value(
-                        value: int | torch.SymInt,
-                    ) -> sympy.Expr:
-                        if type(value) is int:
-                            return sympy.Integer(value)
-                        if not isinstance(value, torch.SymInt):
-                            raise TypeError(
-                                "tensor layout values must be integers or SymInts"
-                            )
-                        return env.shape_env.simplify(_symint_sympy_expr(value))
-
-                    raw_layout = (
-                        *fake.shape,
-                        *fake.stride(),
-                        fake.storage_offset(),
-                    )
-                    symbolic_layout = tuple(
-                        symbolic_layout_value(value) for value in raw_layout
-                    )
-                    layout_is_symbolically_exact = placed and not any(
-                        _has_unbacked(expression) for expression in symbolic_layout
-                    )
-                    # A summary: reading a specialized stride's value here
-                    # must not specialize the symbols it shares for codegen.
-                    with env.shape_env.suppress_guards():
-                        layout_is_injective = env.layout_is_non_overlapping(fake)
-                    rank = fake.ndim
-                    tensor_shape = symbolic_layout[:rank]
-                    tensor_strides = symbolic_layout[rank : 2 * rank]
-                    storage_offset = symbolic_layout[-1]
-                    # Local views of a symmetric allocation are placed from its
-                    # base, as its peer views are.
-                    base = host.compiler_state.symmetric_bases.get(
-                        fake.untyped_storage()
-                    )
-                    if base is not None:
-                        storage_offset = env.shape_env.simplify(
-                            storage_offset - sympy.sympify(base)
-                        )
-                    with host.lent_device_ir(device_ir):
-                        spans, data_dims = memory_op_spans(
-                            evaluator, node, [_to_sympy(size) for size in fake.size()]
-                        )
-                    lane_axes, point_dims = memory_op_lanes(node, fake.ndim)
-
-                if allocation_id < 0 and env.process_group_name is not None:
-                    # A barrier cannot order an unknown access against other ranks.
-                    raise exc.CrossLoopSchedulingError(
-                        "because a memory operation's allocation identity is "
-                        "unavailable"
-                    )
-                has_explicit_mask = (
-                    not is_atomic
-                    and len(node.args) > (2 if is_load else 3)
-                    and node.args[2 if is_load else 3] is not None
+                # No memory op: an opaque op's accesses (``tile_access_targets``)
+                # have no place, it may reach anywhere in an allocation it is
+                # given through its pointer.
+                opaque = not (
+                    is_flat_load
+                    or is_atomic
+                    or node.target in (memory_ops.load, memory_ops.store)
                 )
-                mask_uniform_terms: frozenset[object] = frozenset()
-                mask_is_uniform = False
-                if has_explicit_mask and not is_flat_load:
-                    mask_uniform_terms, mask_is_uniform = _launch_uniform_terms(
-                        node.args[2 if is_load else 3], uniform_tensor
+                if (
+                    (opaque or is_flat_load)
+                    and env.process_group_name is not None
+                    and _may_access_memory_unseen(node, host.compiler_state)
+                ):
+                    # A flat load of symmetric memory is no peer load either.
+                    raise exc.CrossLoopSchedulingError(
+                        f"because {node.name} may access another rank's "
+                        "memory outside a load or store"
                     )
                 owner_roots = owners_of(graph_analysis.graph_id)
-                if owner_roots:
-                    node.meta[TILE_ACCESS_META] = tuple(
-                        range(len(accesses), len(accesses) + len(owner_roots))
+                first_access = len(accesses)
+                for fake, kind in tile_access_targets(node):
+                    is_load = kind == "load"
+                    if fake is not None:
+                        # An SSA copy stands for its source; an ambiguous join is unknown.
+                        fake = host.compiler_state.ssa_source(fake)
+                    origin = (
+                        host.tensor_to_origin.get(fake) if fake is not None else None
                     )
-                for owner_root in owner_roots:
-                    accesses.append(
-                        TileAccess(
-                            access_id=len(accesses),
-                            memory_op_index=(
-                                -1 if is_atomic or is_flat_load else slots[node]
-                            ),
-                            program_index=positions.get(node, -1),
-                            graph_id=graph_analysis.graph_id,
-                            root=owner_root,
-                            allocation_id=allocation_id,
-                            owner_rank=owner_rank,
-                            dtype=fake.dtype if fake is not None else None,
-                            kind="load" if is_load else "store",
-                            tensor_name=origin.root_rw_name() if origin else None,
-                            tensor_shape=tensor_shape,
-                            tensor_strides=tensor_strides,
-                            storage_offset=storage_offset,
-                            has_explicit_mask=has_explicit_mask,
-                            mask_uniform_terms=mask_uniform_terms,
-                            mask_is_uniform=mask_is_uniform,
-                            spans=spans,
-                            data_dims=data_dims,
-                            lane_axes=lane_axes,
-                            point_dims=point_dims,
-                            is_atomic=is_atomic,
-                            layout_is_symbolically_exact=layout_is_symbolically_exact,
-                            layout_is_injective=layout_is_injective,
-                            graph_node_index=graph_node_index,
-                            hint=is_load and owner_root in hint_roots,
+                    allocation_id = -1
+                    owner_rank: int | None = None
+                    tensor_shape: tuple[sympy.Expr, ...] = ()
+                    tensor_strides: tuple[sympy.Expr, ...] = ()
+                    storage_offset: sympy.Expr = sympy.Integer(0)
+                    spans: tuple[Span | None, ...] = ()
+                    data_dims: frozenset[int] = frozenset()
+                    lane_axes: tuple[int | None, ...] = ()
+                    point_dims: frozenset[int] = frozenset()
+                    layout_is_symbolically_exact = False
+                    layout_is_injective = False
+
+                    if fake is not None:
+                        # A peer view stands for the local allocation on its owner
+                        # rank; an unmapped peer view has none (allocation_id
+                        # stays -1 and the check below rejects the kernel).
+                        allocation = allocation_of(fake)
+                        placed = True
+                        if allocation is not None:
+                            storage, owner_rank = allocation
+                            allocation_id = allocation_ids.setdefault(
+                                storage, len(allocation_ids)
+                            )
+                            # Each of the overlapping arguments sits where the call
+                            # puts it: the binding fixes its layout, not its offset
+                            # from the others.
+                            placed = storage not in overlapping
+
+                        def symbolic_layout_value(
+                            value: int | torch.SymInt,
+                        ) -> sympy.Expr:
+                            if type(value) is int:
+                                return sympy.Integer(value)
+                            if not isinstance(value, torch.SymInt):
+                                raise TypeError(
+                                    "tensor layout values must be integers or SymInts"
+                                )
+                            return env.shape_env.simplify(_symint_sympy_expr(value))
+
+                        raw_layout = (
+                            *fake.shape,
+                            *fake.stride(),
+                            fake.storage_offset(),
                         )
+                        symbolic_layout = tuple(
+                            symbolic_layout_value(value) for value in raw_layout
+                        )
+                        layout_is_symbolically_exact = (
+                            not opaque
+                            and placed
+                            and not any(map(_has_unbacked, symbolic_layout))
+                        )
+                        # A summary: reading a specialized stride's value here
+                        # must not specialize the symbols it shares for codegen.
+                        with env.shape_env.suppress_guards():
+                            layout_is_injective = env.layout_is_non_overlapping(fake)
+                        rank = fake.ndim
+                        tensor_shape = symbolic_layout[:rank]
+                        tensor_strides = symbolic_layout[rank : 2 * rank]
+                        storage_offset = symbolic_layout[-1]
+                        # Local views of a symmetric allocation are placed from its
+                        # base, as its peer views are.
+                        base = host.compiler_state.symmetric_bases.get(
+                            fake.untyped_storage()
+                        )
+                        if base is not None:
+                            storage_offset = env.shape_env.simplify(
+                                storage_offset - sympy.sympify(base)
+                            )
+                        with host.lent_device_ir(device_ir):
+                            spans, data_dims = memory_op_spans(
+                                evaluator, node, [*map(_to_sympy, fake.size())]
+                            )
+                        lane_axes, point_dims = memory_op_lanes(node, fake.ndim)
+
+                    if allocation_id < 0 and env.process_group_name is not None:
+                        # A barrier cannot order an unknown access against other ranks.
+                        raise exc.CrossLoopSchedulingError(
+                            "because a memory operation's allocation identity is "
+                            "unavailable"
+                        )
+                    has_explicit_mask = (
+                        not (opaque or is_atomic)
+                        and len(node.args) > (2 if is_load else 3)
+                        and node.args[2 if is_load else 3] is not None
                     )
+                    mask_uniform_terms: frozenset[object] = frozenset()
+                    mask_is_uniform = False
+                    if has_explicit_mask and not is_flat_load:
+                        mask_uniform_terms, mask_is_uniform = _launch_uniform_terms(
+                            node.args[2 if is_load else 3], uniform_tensor
+                        )
+                    for owner_root in owner_roots:
+                        accesses.append(
+                            TileAccess(
+                                access_id=len(accesses),
+                                memory_op_index=slots.get(node, -1),
+                                program_index=positions.get(node, -1),
+                                graph_id=graph_analysis.graph_id,
+                                root=owner_root,
+                                allocation_id=allocation_id,
+                                owner_rank=owner_rank,
+                                dtype=fake.dtype if fake is not None else None,
+                                kind=kind,
+                                tensor_name=origin.root_rw_name() if origin else None,
+                                tensor_shape=tensor_shape,
+                                tensor_strides=tensor_strides,
+                                storage_offset=storage_offset,
+                                has_explicit_mask=has_explicit_mask,
+                                mask_uniform_terms=mask_uniform_terms,
+                                mask_is_uniform=mask_is_uniform,
+                                spans=spans,
+                                data_dims=data_dims,
+                                lane_axes=lane_axes,
+                                point_dims=point_dims,
+                                is_atomic=is_atomic,
+                                layout_is_symbolically_exact=layout_is_symbolically_exact,
+                                layout_is_injective=layout_is_injective,
+                                graph_node_index=graph_node_index,
+                                hint=is_load and owner_root in hint_roots,
+                            )
+                        )
+                if ids := tuple(range(first_access, len(accesses))):
+                    node.meta[TILE_ACCESS_META] = ids
 
         return tuple(accesses)
 

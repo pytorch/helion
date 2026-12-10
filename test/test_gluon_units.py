@@ -3227,6 +3227,42 @@ def _snippet_then_mm(
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def _snippet_in_root(
+    x: torch.Tensor, w: torch.Tensor, v: torch.Tensor, writer: hl.constexpr
+) -> torch.Tensor:
+    """Two roots of K-loop dots, the second's over ``w``; the root ``writer``
+    (0 or 1, else neither) first stores into ``w`` by an ``hl.inline_triton``
+    snippet given its pointer."""
+    m, k = x.size()
+    n = w.size(1)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        if writer == 0:
+            hl.inline_triton(
+                "tl.store({0} + {1}, {2})",
+                args=(w, tile_n.index, x[tile_m.begin, tile_n]),
+                output_like=None,
+            )
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], v[tile_k, tile_n], acc=acc)
+        y[tile_m, tile_n] = acc.to(x.dtype)
+    for tile_m, tile_n in hl.tile([m, n]):
+        if writer == 1:
+            hl.inline_triton(
+                "tl.store({0} + {1}, {2})",
+                args=(w, tile_n.index, x[tile_m.begin, tile_n]),
+                output_like=None,
+            )
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        out[tile_m, tile_n] = acc + y[tile_m, tile_n]
+    return out
+
+
 class TestOpaqueWrites(TestCase):
     @skipIfRefEager("checks generated code")
     def test_a_snippet_write_keeps_its_tensor_off_the_ungated_ring(self) -> None:
@@ -3244,6 +3280,35 @@ class TestOpaqueWrites(TestCase):
             self.assertIn("ring_put(", code)
             self.assertEqual("w_ring_desc" in code, not write, code)
             self.assertEqual("fence.proxy.async.global" in code, write, code)
+
+    @skipIfRefEager("checks generated code")
+    def test_a_snippet_write_orders_the_roots_streaming_its_tensor(self) -> None:
+        """A snippet's tensors are tile accesses of its root, read and written
+        anywhere (``tile_access_targets``): written by the other root, ``w``
+        streams on a gated ring (behind the dependency waits); written by its
+        own root, it is a plain load; unwritten, an ungated ring."""
+        x = torch.empty([256, 1024], dtype=torch.bfloat16)
+        w = torch.empty([1024, 128], dtype=torch.bfloat16)
+        for writer, gated in ((None, [False]), (0, [True]), (1, [])):
+            with gluon_cpu_codegen():
+                bound = _snippet_in_root.bind((x, w, w, writer))
+                slots = len(bound.config_spec.range_warp_specialize)
+                code = bound.to_triton_code(
+                    helion.Config(
+                        **_RING,
+                        block_sizes=[128, 128, 64, 128, 128, 64],
+                        num_warps=4,
+                        range_warp_specializes=[True] * slots,
+                        cross_loop_pipeline="static",
+                    )
+                )
+            # Whether each producer streaming w spins on a counter first.
+            puts = [
+                "ld.acquire" in body[: body.index("w_ring_desc, (")]
+                for body in _bodies(code).values()
+                if "w_ring_desc, (" in body
+            ]
+            self.assertEqual(puts, gated, code)
 
 
 class TestBodyPipeline(TestCase):

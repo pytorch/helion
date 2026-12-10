@@ -8210,7 +8210,7 @@ def incidence(
 
     for side, access in (("producer", producer), ("consumer", consumer)):
         if not access.layout_is_symbolically_exact:
-            return f"the {side}'s tensor has a data-dependent shape, stride or offset"
+            return f"the {side}'s place in its allocation is unknown"
     if producer.allocation_id != consumer.allocation_id:
         return "the accesses are of different allocations"
     try:

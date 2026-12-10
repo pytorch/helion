@@ -2644,7 +2644,7 @@ class TestCrossLoopScheduler(TestCase):
         self.assertEqual(plan.root_barrier_edges, frozenset(((0, 1),)))
         self.assertEqual(
             set(plan.barrier_reasons.values()),
-            {"the producer's tensor has a data-dependent shape, stride or offset"},
+            {"the producer's place in its allocation is unknown"},
         )
 
         dynamic = build_static_pipeline_plan(
@@ -2839,7 +2839,7 @@ class TestCrossLoopScheduler(TestCase):
             }
             self.assertEqual(
                 reasons[1],
-                "the producer's tensor has a data-dependent shape, stride or offset",
+                "the producer's place in its allocation is unknown",
             )
 
     def test_relation_budget_degrades_monotonically_to_root_barrier(self) -> None:
