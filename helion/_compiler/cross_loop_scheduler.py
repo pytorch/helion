@@ -896,20 +896,20 @@ def _compact_nested_loop_counters_for_schedule(
             result.append(plan)
             continue
         event = readiness_graph.events[event_id]
-        # The event's endpoints by their relations: dropping barrier- or
-        # counter-ordered producers and waits rebuilds a kept counter's
-        # producers (a subset of the event's) and consumers (new objects, the
-        # same incidences); the quotients below are built from the plan's.
+        # The event's endpoints by their relations (equal, not the same
+        # objects): dropping barrier- or counter-ordered producers and waits
+        # rebuilds a kept counter's producers (a subset of the event's) and
+        # consumers; the quotients below are built from the plan's.
         incidences = {
             (producer.producer_root, producer.producer_site_id): producer.incidence
             for producer in event.producers
         }
         if (
             not 0 <= consumer.consumer_id < len(event.consumers)
-            or event.consumers[consumer.consumer_id].incidence is not consumer.incidence
+            or event.consumers[consumer.consumer_id].incidence != consumer.incidence
             or any(
                 incidences.get((producer.producer_root, producer.producer_site_id))
-                is not producer.incidence
+                != producer.incidence
                 for producer in plan.producers
             )
             or consumer.consumer_site_id is None
@@ -1764,11 +1764,11 @@ def _whole_axis_lowerings(
     # every producer: the groups keep their own keys instead.
     if whole is not None and not (
         len(groups) > 1
-        and lowering_relations[0] is event.producers
+        and lowering_relations[0] == event.producers
         and whole[0][0].incidence.items_by_key.source_domain.size == 1
     ):
         return [whole]
-    if lowering_relations[0] is not event.producers:
+    if lowering_relations[0] != event.producers:
         return [lowering_relations]
     result = [lowering_relations]
     if len(groups) < 2:
