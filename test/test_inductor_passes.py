@@ -76,6 +76,7 @@ from helion.inductor.choices import normalize_region
 from helion.inductor.choices import normalized_by
 from helion.inductor.choices import rdim_operand_bytes
 from helion.inductor.choices import reads_masked_parts
+from helion.inductor.choices import sum_reduced_dims
 from helion.inductor.choices import sums_16bit_reads
 from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.scheduling import HelionScheduling
@@ -3353,6 +3354,148 @@ class TestBatchNormBackwardStaysWhole(TestCase):
         self.assertGreater(
             len(helion_sources(self.bias_gradient, *args(128, 96, 16, 16))), 1
         )
+
+    def test_sibling_sums_share_region(self):
+        # A bfloat16 sum of a ReLU backward output alongside a BatchNorm
+        # backward's float32 sum of that same output shares the same
+        # pre-conversion tensor and reduced dims (sibling_sums()): all three
+        # sums join one NormalizeRegion regardless of which sum is visited
+        # first, and stay whole together instead of splitting the first sum
+        # and forcing a bfloat16 round-trip between kernels.
+        def make_args(shape, dtype):
+            t = functools.partial(torch.empty, dtype=dtype)
+            return (
+                t(shape),
+                t(shape),
+                t(shape),
+                t(()),
+                t(shape),
+                torch.empty(shape[1]),
+            )
+
+        def with_sibling(a, b, cond, zero, x, mean):
+            where = torch.where(cond <= 0, zero, a + b)
+            s_bf16 = where.sum([0, 2, 3])
+            return where, self.f32(s_bf16), *self.sums(where, x, mean)
+
+        shape = (4, 8, 6, 6)
+        args = make_args(shape, torch.bfloat16)
+        for order in ((0, 1, 2), (1, 0, 2), (2, 1, 0)):
+            with self.subTest(order=order):
+                gm = make_fx(with_sibling, tracing_mode="fake")(*args)
+                reductions = [
+                    n
+                    for n in gm.graph.nodes
+                    if n.target is torch.ops.aten.sum.dim_IntList
+                ]
+                self.assertEqual(len(reductions), 3)
+                regions = [normalize_region(reductions[i]) for i in order]
+                self.assertIsNotNone(regions[0])
+                self.assertIs(regions[0], regions[1])
+                self.assertIs(regions[1], regions[2])
+                self.assertEqual(
+                    [gradient_sums_stay_whole(n) for n in reductions], [True] * 3
+                )
+
+        # Symmetry holds even when a long conversion chain hangs off the
+        # shared tensor under a small REGION_NODES cap: sibling_sums() must not
+        # truncate its conversion walk early and depend on traversal order.
+        def with_conversion_chain(a, b, cond, zero, x, mean):
+            where = torch.where(cond <= 0, zero, a + b)
+            s_bf16 = where.sum([0, 2, 3])
+            out = self.sums(where, x, mean)
+            chain = where
+            for _ in range(32):
+                chain = self.f32(chain).to(torch.bfloat16)
+            return chain, self.f32(s_bf16), *out
+
+        with patch("helion.inductor.choices.REGION_NODES", 64):
+            for order in ((0, 1, 2), (1, 0, 2)):
+                with self.subTest(chain_order=order):
+                    gm_chain = make_fx(with_conversion_chain, tracing_mode="fake")(
+                        *args
+                    )
+                    reds = [
+                        n
+                        for n in gm_chain.graph.nodes
+                        if n.target is torch.ops.aten.sum.dim_IntList
+                    ]
+                    regions = [normalize_region(reds[i]) for i in order]
+                    self.assertIsNotNone(regions[0])
+                    self.assertIs(regions[0], regions[1])
+                    self.assertIs(regions[1], regions[2])
+                    self.assertEqual(
+                        [gradient_sums_stay_whole(n) for n in reds], [True] * 3
+                    )
+
+        # A sum reducing different dims of the same tensor stays in its own
+        # region and does not stay whole with the BatchNorm backward. Using
+        # (8, 8, 6, 6) gives where.sum([1, 2, 3]) the same sum_numels() key
+        # (2304, 8) as the BatchNorm sums so this tests the dims check rather
+        # than a sum_numels() mismatch.
+        def different_dims(a, b, cond, zero, x, mean):
+            where = torch.where(cond <= 0, zero, a + b)
+            other = where.sum([1, 2, 3])
+            return other, *self.sums(where, x, mean)
+
+        gm_diff = make_fx(different_dims, tracing_mode="fake")(
+            *make_args((8, 8, 6, 6), torch.bfloat16)
+        )
+        diff_reds = [
+            n for n in gm_diff.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+        ]
+        self.assertEqual(
+            [gradient_sums_stay_whole(n) for n in diff_reds], [False, True, True]
+        )
+        self.assertIsNot(normalize_region(diff_reds[0]), normalize_region(diff_reds[1]))
+
+        # A sibling sum over a float32 source keeps all sums split.
+        gm_f32 = make_fx(with_sibling, tracing_mode="fake")(
+            *make_args(shape, torch.float32)
+        )
+        f32_reds = [
+            n for n in gm_f32.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+        ]
+        self.assertEqual([gradient_sums_stay_whole(n) for n in f32_reds], [False] * 3)
+
+        # sum_reduced_dims() treats empty tuple (), empty list [], and omitted
+        # dim alike as reducing every axis.
+        g = torch.fx.Graph()
+        x_node = g.placeholder("x")
+        x_node.meta["val"] = torch.empty((2, 3, 4), dtype=torch.bfloat16)
+        s_tuple = g.call_function(torch.ops.aten.sum.dim_IntList, (x_node, ()))
+        s_list = g.call_function(torch.ops.aten.sum.dim_IntList, (x_node, []))
+        s_default = g.call_function(torch.ops.aten.sum.default, (x_node,))
+        self.assertEqual(sum_reduced_dims(s_tuple), frozenset({0, 1, 2}))
+        self.assertEqual(sum_reduced_dims(s_list), frozenset({0, 1, 2}))
+        self.assertEqual(sum_reduced_dims(s_default), frozenset({0, 1, 2}))
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("whole_batch_norm_fits() is CuTe's")
+    def test_sibling_bf16_sum_fuses_with_batch_norm_backward(self):
+        # A bfloat16 sum of a ReLU backward output alongside a BatchNorm
+        # backward stays whole in one kernel under CuTe so all three sums read
+        # the unrounded float32 intermediate in the same loop.
+        def with_sibling(a, b, cond, zero, x, mean, invstd, w):
+            where = torch.where(cond <= 0, zero, a + b)
+            s_bf16 = where.sum([0, 2, 3]).to(torch.float32)
+            return where, s_bf16, *self.batch_norm_backward(where, x, mean, invstd, w)
+
+        shape = (128, 32, 16, 16)
+        bf16 = functools.partial(cuda_tensor, dtype=torch.bfloat16)
+        args = [
+            bf16(*shape),
+            bf16(*shape),
+            bf16(*shape),
+            bf16(()),
+            bf16(*shape),
+            cuda_tensor(32),
+            cuda_tensor(32),
+            cuda_tensor(32),
+        ]
+        (source,) = helion_sources(with_sibling, *args)
+        self.assertEqual(source.count("for tile_r in hl.tile(32768):"), 2)
+        self.assertEqual(source.count("torch.sum("), 3)
 
 
 if __name__ == "__main__":
