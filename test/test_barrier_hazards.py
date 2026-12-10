@@ -491,9 +491,9 @@ def _code(fn: object, args: tuple[object, ...] = (), **config: object) -> str:
         )
 
 
-def _tma_code(fn: object, indexing: list[str]) -> str:
-    """``fn`` rendered with 64 x 64 blocks and ``indexing``, its
-    ``tensor_descriptor`` accesses through TMA."""
+def _tma_code(fn: object, indexing: list[str], **config: object) -> str:
+    """``fn`` rendered with 64 x 64 blocks, ``indexing`` and the rest of
+    ``config``, its ``tensor_descriptor`` accesses through TMA."""
     with (
         patch(
             "helion._compiler.device_function._selects_tma_access", return_value=True
@@ -505,7 +505,7 @@ def _tma_code(fn: object, indexing: list[str]) -> str:
             return_value=True,
         ),
     ):
-        return _code(fn, block_sizes=[64, 64], indexing=indexing)
+        return _code(fn, block_sizes=[64, 64], indexing=indexing, **config)
 
 
 @skipUnlessTritonBarriers
@@ -725,6 +725,24 @@ def test_a_barrier_drains_tma_stores_after_writes_alone() -> None:
         _stores_its_tile_while_counting, ["pointer", "pointer", "tensor_descriptor"]
     )
     assert counted.index("async_store_drain") < counted.index("x_desc.store"), counted
+
+
+@skipUnlessTritonBarriers
+def test_a_store_restoring_itself_in_a_warp_specialized_loop_skips_tma() -> None:
+    # Its earlier copy would need a drain, which cannot reach a
+    # warp-specialized worker's bulk group: the store goes through pointers
+    # rather than refusing a config that picks TMA for it, as saved B200
+    # configs do.  (A CPU binding offers warp specialization as a B200 would.)
+    with patch("helion.language.loops._supports_warp_specialize", return_value=True):
+        code = _tma_code(
+            _stores_its_rows_each_iteration,
+            ["pointer", "tensor_descriptor"],
+            range_warp_specializes=[None, True],
+        )
+    assert "warp_specialize=True" in code, code
+    assert "async_store_drain" not in code, code
+    assert "x_desc.store" not in code, code
+    assert "tl.store(x + " in code, code
 
 
 @skipUnlessTritonBarriers

@@ -2313,10 +2313,24 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             return PointerIndexingStrategy().codegen_store(
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
-        state.device_function.note_tma_store(
-            warp_specialized=_in_warp_specialized_loop(state)
+        warp_specialized = _in_warp_specialized_loop(state)
+        restores_itself = state.fx_node is not None and bool(
+            state.fx_node.meta.get(RESTORES_ITSELF_META)
         )
-        if state.fx_node is not None and state.fx_node.meta.get(RESTORES_ITSELF_META):
+        if (
+            restores_itself
+            and warp_specialized
+            and state.device_function.uses_async_proxy_global
+        ):
+            # Its copy from an earlier iteration may still be in flight, and
+            # no drain reaches a warp-specialized worker's bulk group
+            # (``DeviceFunction._check_async_store_drain``). A plain store is
+            # ordered after the earlier copy, from the same thread.
+            return PointerIndexingStrategy().codegen_store(
+                state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            )
+        state.device_function.note_tma_store(warp_specialized=warp_specialized)
+        if restores_itself:
             # Its copy from an earlier iteration may still be in flight.
             for statement in state.device_function.async_store_drain():
                 state.add_statement(statement)
