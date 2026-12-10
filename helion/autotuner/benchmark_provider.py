@@ -2698,16 +2698,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         precompile runs in this process is raised, as for a candidate."""
         future = self._create_precompile_future(config, fn, baseline=True)
         try:
-            future.start()
-        except OSError as e:
+            # (started by the call, which ends the worker when it is
+            # interrupted)
+            future()
+        except ChildProcessError as e:
+            if future.ran_child:
+                raise
+            # (not every ``OSError``: a signal handler's ``TimeoutError``
+            # raised in the wait is the caller's)
             # The system refused the process (a fork without memory or
-            # process slots): the attempt compiles without the deadline.
+            # process slots), to this process or to the worker's
+            # supervisor, which is known only when the future is waited
+            # for: the attempt compiles without the deadline.
             self.log.debug(
                 f"The accuracy baseline's precompile of {config!r} could not "
                 f"start ({e}); compiling it in-process"
             )
             return None, None
-        future()
         if future.failure_reason == "timeout":
             return _BaselineAttemptError(
                 f"{future.failure_error()}, killed after {future.elapsed:.1f}s",
