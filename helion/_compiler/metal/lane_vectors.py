@@ -120,6 +120,18 @@ as far as the call can tell, memory with another argument; a stored buffer
 must share neither, and be accessed there by no other than its base's
 stores of other elements.  The element types are a lane loop's and ``bfloat``, whose masked
 load keeps its type too (``m ? v : 0`` is a ``bfloat``).
+
+Both passes read the integer arguments the shader bakes in (``constants``:
+``metal_jit``'s ``constexpr int`` declarations, among them a dynamic-shape
+kernel's strides, which its launch plan keys on) as the values they are.
+A step ``x4_stride_3`` is then the step 1 it is, and a base of multiples of
+``x4_stride_1`` the multiple of four it is: such a kernel's runs are the
+ones its static-shape twin moves.  The accesses keep their names: only the
+analysis reads the values.  An export computes some of those arguments
+from its inputs' shapes at each call (``runtime_sizes``), so each pass
+records in ``reads`` the names its moved accesses rest on: a step's value
+itself (modulus 0), an aligned base's modulo :data:`VECTOR_LANES`, which
+the export's guards keep.
 """
 
 from __future__ import annotations
@@ -127,6 +139,7 @@ from __future__ import annotations
 import ast
 import copy
 import math
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -145,6 +158,7 @@ from .msl_expr import PURE_CALLS
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Mapping
 
 #: The lanes one vector access moves: ``vec<T, 4>``, the widest vector of
 #: each MSL scalar.
@@ -164,6 +178,9 @@ VECTOR_ALIGNED = "_helion_valigned4"
 #: miscompile that ``lane_fold.widen_bfloat_lane_arrays`` works around needs
 #: large per-thread arrays; a run stages 8 bytes.)
 VECTOR_BF16_BITS = "_helion_bf16_bits"
+
+#: No baked integer arguments: the passes' and helpers' default.
+_NO_CONSTANTS: Mapping[str, int] = MappingProxyType({})
 #: The element types whose runs load as one vector: those a masked load's
 #: fill keeps (``m ? v : 0`` of a narrower integer is an ``int``; of an
 #: ``int`` or ``uint`` it keeps the element's type), and ``bfloat``, as its
@@ -336,6 +353,8 @@ def vector_lane_accesses(
     read_only: frozenset[str],
     *,
     reserved: Collection[str],
+    constants: Mapping[str, int] = _NO_CONSTANTS,
+    reads: dict[str, int] | None = None,
 ) -> list[ast.stmt]:
     """*stmts* with each lane loop that qualifies run four lanes at a time,
     its consecutive loads and stores one vector access per run (the module
@@ -347,15 +366,21 @@ def vector_lane_accesses(
     index and select its fill after, as
     ``msl_ast_walker.select_masked_loads`` loads them.  A run's temporaries
     take names that neither ``reserved`` (the parameters and the shader's
-    other declarations) nor the body uses."""
+    other declarations) nor the body uses.  ``constants`` are the integer
+    arguments the shader bakes in, and ``reads`` collects those the moved
+    loops' steps read (the module docstring)."""
     taken = set(reserved) | names_in(stmts)
+    known: dict[str, ast.expr] = {n: ast.Constant(v) for n, v in constants.items()}
 
     def rewrite(body: list[ast.stmt]) -> list[ast.stmt]:
         out: list[ast.stmt] = []
         for stmt in body:
             if isinstance(stmt, ast.For) and is_lane_loop(stmt):
-                loop = _LaneLoop(stmt, tensor_types, unshared, read_only, taken)
-                out.extend(loop.runs() or [stmt])
+                loop = _LaneLoop(stmt, tensor_types, unshared, read_only, taken, known)
+                moved = loop.runs()
+                if moved is not None and reads is not None:
+                    _record(reads, loop.stepped, 0)
+                out.extend(moved or [stmt])
                 continue
             if isinstance(stmt, (ast.For, ast.While, ast.If)):
                 stmt = copy.copy(stmt)
@@ -377,9 +402,14 @@ class _LaneLoop:
         unshared: frozenset[str],
         read_only: frozenset[str],
         taken: set[str],
+        known: dict[str, ast.expr],
     ) -> None:
         assert isinstance(loop.target, ast.Name)
         self.loop = loop
+        #: The baked integer arguments, as constants: a step reads them.
+        self.known = known
+        #: Those the steps of the loop's moved accesses read.
+        self.stepped: set[str] = set()
         self.lane = loop.target.id
         self.tensor_types = tensor_types
         self.unshared = unshared
@@ -657,8 +687,11 @@ class _LaneLoop:
         if not self._pure(offset, values) or not self._pure(mask, values):
             return None
         lane = ast.Name(self.lane, ast.Load())
-        if _lane_step(_inline(offset, values, self.lane, lane), self.lane) != 1:
+        stepped = _inline(offset, {**self.known, **values}, self.lane, lane)
+        if _lane_step(stepped, self.lane) != 1:
             return None
+        inlined = _inline(offset, values, self.lane, lane)
+        self.stepped |= _lane_step_names(inlined, self.lane) & self.known.keys()
         masks = [
             _inline(
                 mask,
@@ -683,6 +716,8 @@ def vector_straight_runs(
     wide: frozenset[str],
     *,
     reserved: Collection[str],
+    constants: Mapping[str, int] = _NO_CONSTANTS,
+    reads: dict[str, int] | None = None,
 ) -> list[ast.stmt]:
     """*stmts* with each top-level statement that holds straight-line runs
     versioned on its buffers' alignment (:func:`is_alignment_version`):
@@ -693,7 +728,8 @@ def vector_straight_runs(
     storage nor, as far as the call can tell, memory with another argument
     (``metal_jit``), across whose accesses a run may move; ``wide`` the
     buffers with at least a vector's elements from their first; the others
-    are :func:`vector_lane_accesses`'s arguments."""
+    are :func:`vector_lane_accesses`'s arguments, ``constants`` and
+    ``reads`` among them."""
     taken = set(reserved) | names_in(stmts)
     assigned = _assignment_counts(stmts)
 
@@ -714,8 +750,13 @@ def vector_straight_runs(
                 inner = in_body | in_else
             out.append(stmt)
             each.append(inner)
-        block = _Block(out, tensor_types, unshared, read_only & wide, assigned, taken)
+        block = _Block(
+            out, tensor_types, unshared, read_only & wide, assigned, taken, constants
+        )
         out = block.runs()
+        if reads is not None:
+            for name, modulus in block.reads.items():
+                _record(reads, {name}, modulus)
         buffers = set().union(*each, block.buffers)
         return out, buffers, None if block.buffers else each
 
@@ -791,9 +832,16 @@ class _Access:
     base, the loaded name or the stored value, and its mask."""
 
     def __init__(
-        self, at: int, step: int, name_or_value: ast.expr | str, mask: ast.expr
+        self,
+        at: int,
+        step: int,
+        name_or_value: ast.expr | str,
+        mask: ast.expr,
+        step_names: frozenset[str],
     ) -> None:
         self.at, self.step, self.item, self.mask = at, step, name_or_value, mask
+        #: The names ``step`` reads the values of (:func:`_split_step`).
+        self.step_names = step_names
 
 
 class _Block:
@@ -807,6 +855,7 @@ class _Block:
         read_only: frozenset[str],
         assigned: dict[str, int],
         taken: set[str],
+        constants: Mapping[str, int],
     ) -> None:
         self.body = body
         self.tensor_types = tensor_types
@@ -814,6 +863,11 @@ class _Block:
         self.read_only = read_only
         self.assigned = assigned
         self.taken = taken
+        #: The baked integer arguments: the steps and residues read them.
+        self.constants = constants
+        #: Those the moved runs rest on, with the modulus each must keep
+        #: (the module docstring).
+        self.reads: dict[str, int] = {}
         #: The buffers of the runs :meth:`runs` moves as vectors.
         self.buffers: set[str] = set()
 
@@ -836,17 +890,17 @@ class _Block:
                 name, buf, offset, mask, other = load
                 if self.assigned.get(name) != 1:
                     continue
-                base, step = _split_step(offset)
+                base, step, names = _split_step(offset, self.constants)
                 key = ("load", buf, ast.dump(base), ast.dump(other))
-                found.setdefault(key, []).append(_Access(at, step, name, mask))
+                found.setdefault(key, []).append(_Access(at, step, name, mask, names))
                 parts[key] = (base, other)
             elif (
                 store := _vector_store(stmt, self.tensor_types, _RUN_STORE_TYPES)
             ) is not None:
                 buf, offset, value, mask = store
-                base, step = _split_step(offset)
+                base, step, names = _split_step(offset, self.constants)
                 key = ("store", buf, ast.dump(base), "")
-                found.setdefault(key, []).append(_Access(at, step, value, mask))
+                found.setdefault(key, []).append(_Access(at, step, value, mask, names))
                 parts[key] = (base, None)
         before: dict[int, list[ast.stmt]] = {}
         after: dict[int, list[ast.stmt]] = {}
@@ -854,7 +908,7 @@ class _Block:
         for key, accesses in found.items():
             kind, buf = key[0], key[1]
             base, other = parts[key]
-            residue = _residue(base)
+            residue = _residue(base, self.constants)
             if residue is None:
                 continue
             by_step = {a.step: a for a in accesses}
@@ -883,6 +937,13 @@ class _Block:
                     continue
                 used.update(a.step for a in run)
                 self.buffers.add(buf)
+                # Every step of the base's accesses, not just the run's: a
+                # store run moves past the base's other stores, apart from
+                # its own elements only while their steps keep their values,
+                # and the check that no element repeats reads them all.
+                stepped = frozenset().union(*(a.step_names for a in accesses))
+                _record(self.reads, stepped & self.constants.keys(), 0)
+                _record(self.reads, _names(base) & self.constants.keys(), VECTOR_LANES)
                 self._emit(kind, buf, base, other, run, span, before, after, replace)
         if not replace:
             return self.body
@@ -1056,29 +1117,36 @@ def _per_lane(stmt: ast.stmt) -> bool:
     )
 
 
-def _split_step(offset: ast.expr) -> tuple[ast.expr, int]:
-    """*offset* as ``(base, step)``, its integer constant terms summed into
-    ``step``: ``base + 3 * 1`` is ``(base, 3)``, an offset without one
-    ``(offset, 0)``."""
+def _split_step(
+    offset: ast.expr, constants: Mapping[str, int] = _NO_CONSTANTS
+) -> tuple[ast.expr, int, frozenset[str]]:
+    """*offset* as ``(base, step, names)``, its integer constant terms summed
+    into ``step``: ``base + 3 * 1`` is ``(base, 3, {})``, an offset without
+    one ``(offset, 0, {})``; a name of *constants* is its value, and
+    ``names`` are those the step reads."""
     if isinstance(offset, ast.BinOp) and isinstance(offset.op, (ast.Add, ast.Sub)):
-        constant = _constant(offset.right)
+        constant = _constant(offset.right, constants)
         if constant is not None:
-            base, step = _split_step(offset.left)
-            return base, step + (
-                constant if isinstance(offset.op, ast.Add) else -constant
-            )
-    return offset, 0
+            base, step, names = _split_step(offset.left, constants)
+            step += constant if isinstance(offset.op, ast.Add) else -constant
+            return base, step, names | _names(offset.right)
+    return offset, 0, frozenset()
 
 
-def _constant(expr: ast.expr) -> int | None:
-    """*expr*'s value if it is integer constants under ``+``, ``-`` and
-    ``*``, else None."""
+def _constant(
+    expr: ast.expr, constants: Mapping[str, int] = _NO_CONSTANTS
+) -> int | None:
+    """*expr*'s value if it is integer constants, names of *constants*
+    among them, under ``+``, ``-`` and ``*``, else None."""
     if isinstance(expr, ast.Constant) and type(expr.value) is int:
         return expr.value
+    if isinstance(expr, ast.Name) and expr.id in constants:
+        return constants[expr.id]
     if isinstance(expr, ast.BinOp) and isinstance(
         expr.op, (ast.Add, ast.Sub, ast.Mult)
     ):
-        left, right = _constant(expr.left), _constant(expr.right)
+        left = _constant(expr.left, constants)
+        right = _constant(expr.right, constants)
         if left is None or right is None:
             return None
         if isinstance(expr.op, ast.Add):
@@ -1087,17 +1155,22 @@ def _constant(expr: ast.expr) -> int | None:
     return None
 
 
-def _residue(expr: ast.expr) -> tuple[int, int] | None:
+def _residue(
+    expr: ast.expr, constants: Mapping[str, int] = _NO_CONSTANTS
+) -> tuple[int, int] | None:
     """``(modulus, value)`` with *expr* equal to ``value`` modulo ``modulus``
     for every value of its names, where it is sums, differences and integer
-    multiples of names (a modulus of 0: the constant ``value``); None where
-    it is anything else."""
+    multiples of names (a modulus of 0: the constant ``value``, which a name
+    of *constants* is); None where it is anything else."""
     if isinstance(expr, ast.Constant) and type(expr.value) is int:
         return 0, expr.value
+    if isinstance(expr, ast.Name) and expr.id in constants:
+        return 0, constants[expr.id]
     if isinstance(expr, (ast.Name, ast.Subscript)):
         return 1, 0
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
-        left, right = _residue(expr.left), _residue(expr.right)
+        left = _residue(expr.left, constants)
+        right = _residue(expr.right, constants)
         if left is None or right is None:
             return None
         value = (
@@ -1105,7 +1178,8 @@ def _residue(expr: ast.expr) -> tuple[int, int] | None:
         )
         return math.gcd(left[0], right[0]), value
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
-        left, right = _residue(expr.left), _residue(expr.right)
+        left = _residue(expr.left, constants)
+        right = _residue(expr.right, constants)
         if left is None or right is None:
             return None
         for (m, v), (n, c) in ((left, right), (right, left)):
@@ -1113,6 +1187,38 @@ def _residue(expr: ast.expr) -> tuple[int, int] | None:
                 return m * abs(c), v * c
         return 1, 0
     return None
+
+
+def _record(reads: dict[str, int], names: Collection[str], modulus: int) -> None:
+    """Note in *reads* that the passes rest on *names*' values modulo
+    *modulus*, 0 for the values themselves, which a modulus already noted
+    for a name keeps if it is 0."""
+    for name in names:
+        reads[name] = 0 if reads.get(name, modulus) == 0 else modulus
+
+
+def _names(expr: ast.expr) -> frozenset[str]:
+    """Every name *expr* mentions."""
+    return frozenset(n.id for n in ast.walk(expr) if isinstance(n, ast.Name))
+
+
+def _lane_step_names(expr: ast.expr, lane: str) -> frozenset[str]:
+    """The names whose values decide how *expr* grows from one lane to the
+    next (:func:`_lane_step`): those of a lane term's other factors, and
+    every name of a term the lane enters other than by sums and products."""
+
+    def has_lane(node: ast.expr) -> bool:
+        return any(isinstance(n, ast.Name) and n.id == lane for n in ast.walk(node))
+
+    if not has_lane(expr) or isinstance(expr, ast.Name):
+        return frozenset()
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+        return _lane_step_names(expr.left, lane) | _lane_step_names(expr.right, lane)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        for factor, other in ((expr.left, expr.right), (expr.right, expr.left)):
+            if has_lane(factor) and not has_lane(other):
+                return _names(other) | _lane_step_names(factor, lane)
+    return _names(expr) - {lane}
 
 
 def _aligned_at(residue: tuple[int, int], step: int) -> bool:

@@ -28,11 +28,13 @@ from helion._testing.metal import lane_copy
 from helion._testing.metal import lane_copy_of_a_helper_name
 from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
+from helion._testing.metal import lane_scale_rows_dynamic
 from helion._testing.metal import lane_scale_rows_into
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_kept_quads
 from helion._testing.metal import run_quant_groups
 from helion._testing.metal import run_triple_groups
+from helion._testing.metal import run_triple_groups_dynamic
 from helion._testing.metal import run_with_msl
 import helion.language as hl
 from helion.runtime import capture_metal_launches
@@ -328,6 +330,32 @@ class TestLaneVectorsMPS(unittest.TestCase):
                         MPS_PROVES_BUFFERS_APART,
                     )
                     torch.testing.assert_close(out, x4 * 3, rtol=0, atol=0)
+
+    def test_dynamic_shape_runs(self) -> None:
+        """run_triple_groups_dynamic, whose steps are baked strides, at two
+        row counts, aligned to a vector and one element off."""
+        config = helion.Config(block_sizes=[8], num_warps=8)
+        for rows in (8, 13):
+            for offset in (0, 1):
+                with self.subTest(rows=rows, offset=offset):
+                    x4 = _offset_view((rows, 26, 32, 8), offset, torch.bfloat16)
+                    out, _, msl = run_with_msl(run_triple_groups_dynamic, (x4,), config)
+                    self.assertEqual(
+                        "_helion_vrun4_at(" in kernel_body(msl),
+                        MPS_PROVES_BUFFERS_APART,
+                    )
+                    torch.testing.assert_close(out, x4 * 3, rtol=0, atol=0)
+
+    def test_dynamic_shape_rows(self) -> None:
+        """lane_scale_rows_dynamic, whose lanes step by a baked stride, on
+        rows aligned to a vector and one element off."""
+        for offset in (0, 1):
+            with self.subTest(offset=offset):
+                x = _view(8, 1000, offset, torch.float16)
+                w = torch.randn(1000, device=DEVICE, dtype=torch.float16)
+                out, _, msl = run_with_msl(lane_scale_rows_dynamic, (x, w), LANES_4)
+                self.assertIn("_helion_vload4_selected(load_run, x", msl)
+                torch.testing.assert_close(out, x * w, rtol=0, atol=0)
 
     def test_quant_runs(self) -> None:
         """run_quant_groups on rows aligned to a vector and on rows one
