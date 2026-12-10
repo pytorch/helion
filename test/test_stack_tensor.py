@@ -709,6 +709,42 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         code, result = code_and_output(stack_load_kernel, (tensor_ptrs, tensor_list[0]))
         torch.testing.assert_close(result, torch.stack(tensor_list))
 
+    @onlyBackends(["triton"])
+    def test_stack_load_under_one_element_mask(self):
+        """A mask read over one-element dims has them, and a stack tensor's
+        mask has its member's dims (the lowering broadcasts it over the
+        device pointers): at one element of each member it is a scalar."""
+
+        @helion.kernel(static_shapes=True)
+        def stack_load_kernel(
+            dev_ptrs: torch.Tensor,
+            example_tensor: torch.Tensor,
+            flags: torch.Tensor,
+        ) -> torch.Tensor:
+            M = hl.specialize(dev_ptrs.size(0))
+            N = example_tensor.size(0)
+            out = torch.zeros(M, N, dtype=torch.int32, device=dev_ptrs.device)
+            for tile in hl.tile(N, block_size=1):
+                row = tile.begin
+                tensors = hl.stacktensor_like(example_tensor, dev_ptrs[:])
+                out[:, row] = hl.load(tensors, [row], extra_mask=flags[row, :, :] > 3)
+            return out
+
+        tensor_list = [
+            torch.arange(8, device=DEVICE, dtype=torch.int32) + 10 * i for i in range(4)
+        ]
+        tensor_ptrs = torch.as_tensor(
+            [p.data_ptr() for p in tensor_list], device=DEVICE, dtype=torch.uint64
+        )
+        flags = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None, None]
+        _, result = code_and_output(
+            stack_load_kernel, (tensor_ptrs, tensor_list[0], flags)
+        )
+        rows = torch.arange(8, device=DEVICE)
+        torch.testing.assert_close(
+            result, torch.where(rows > 3, torch.stack(tensor_list), 0)
+        )
+
     def test_stack_load_2d_tensors(self):
         @helion.kernel
         def stack_load_kernel(

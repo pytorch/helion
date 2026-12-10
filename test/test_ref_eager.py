@@ -1083,6 +1083,99 @@ class TestRefEagerMisc(TestCase):
             result = kernel(x)
             torch.testing.assert_close(result, x)
 
+    def test_masked_store_drops_surplus_one_element_dims(self):
+        """A mask or a value read over one-element dims can have more dims
+        than the index tensors of a masked store, which are indexed with the
+        mask: PyTorch drops such leading dims where it broadcasts to the
+        stored elements.  The dims a short subscript leaves alone stay the
+        value's."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_tiles(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(out.size(0), block_size=4):
+                first = tile.begin
+                hl.store(
+                    out,
+                    [tile],
+                    flags[first, :, :] + 1,
+                    extra_mask=flags[first, :, :] > 3,
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_at_loaded_rows(
+            out: torch.Tensor, rows: torch.Tensor, flags: torch.Tensor
+        ) -> torch.Tensor:
+            # A 0-d index tensor beside a mask and a value of one dim.
+            for tile in hl.tile(rows.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out,
+                    [rows[row]],
+                    flags[row, :, 0] + 1,
+                    extra_mask=flags[row, :, 0] > 3,
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_at_rows(out: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+            # No index tensor: the value of two one-element dims is one
+            # element, under a 0-d mask.
+            for tile in hl.tile(out.size(0), block_size=1):
+                row = tile.begin
+                hl.store(
+                    out, [row], flags[row, :, :] + 1, extra_mask=flags[row, 0, 0] > 3
+                )
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_rows(
+            out: torch.Tensor, src: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            # Tiles of one row: the value's leading dim is a row, not surplus.
+            for tile in hl.tile(out.size(0), block_size=1):
+                hl.store(out, [tile], src[tile, :] + 1, extra_mask=keep[tile] > 0)
+            return out
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def store_row_under_wide_mask(
+            out: torch.Tensor, src: torch.Tensor, keep: torch.Tensor
+        ) -> torch.Tensor:
+            # No index tensor and a mask of two elements: the value's row
+            # dim stays, as before the surplus dims were dropped.
+            for _ in hl.grid(1):
+                hl.store(out, [0], src[:, :], extra_mask=keep[:] > 0)
+            return out
+
+        with assert_ref_eager_mode():
+            flags = torch.arange(8, device=DEVICE, dtype=torch.int32)[:, None, None]
+            first = torch.arange(8, device=DEVICE, dtype=torch.int32) // 4 * 4
+            zeros = torch.zeros(8, device=DEVICE, dtype=torch.int32)
+            torch.testing.assert_close(
+                store_tiles(zeros.clone(), flags), torch.where(first > 3, first + 1, 0)
+            )
+            rows = torch.tensor([7, 5, 3, 1, 6, 4, 2, 0], device=DEVICE)
+            expected = zeros.clone()
+            expected[rows[4:]] = flags[4:, 0, 0] + 1
+            torch.testing.assert_close(
+                store_at_loaded_rows(zeros.clone(), rows, flags), expected
+            )
+            rows = torch.arange(8, device=DEVICE, dtype=torch.int32)
+            torch.testing.assert_close(
+                store_at_rows(zeros.clone(), flags), torch.where(rows > 3, rows + 1, 0)
+            )
+            src = torch.arange(32, device=DEVICE, dtype=torch.int32).reshape(8, 4)
+            keep = torch.tensor([1, 0, 1, 1, 0, 0, 1, 0], device=DEVICE)
+            torch.testing.assert_close(
+                store_rows(torch.zeros_like(src), src, keep),
+                torch.where(keep[:, None] > 0, src + 1, 0),
+            )
+            src = torch.tensor([[7, 0]], device=DEVICE, dtype=torch.int32)
+            keep = torch.tensor([1, 0], device=DEVICE)
+            torch.testing.assert_close(
+                store_row_under_wide_mask(torch.zeros_like(src), src, keep), src
+            )
+
     def test_load_2d_indexing_without_extra_mask(self):
         """Test that hl.load with two 1D tensor indices produces 2D output in ref eager mode."""
 

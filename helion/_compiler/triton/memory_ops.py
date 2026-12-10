@@ -85,6 +85,18 @@ def _(state: CodegenState) -> ast.AST:
     assert isinstance(extra_mask, (type(None), ast.AST))
 
     if isinstance(tensor, torch.Tensor):
+        # PyTorch drops the leading one-element dims that a mask or a value
+        # has beyond the stored elements'; Triton does not broadcast a
+        # pointer.  (A store through a stack tensor has no mask here.)
+        extra_mask = SubscriptIndexing.drop_surplus_dims(
+            state, extra_mask, state.proxy_arg(3), tensor, subscript
+        )
+        value = cast(
+            "ast.AST",
+            SubscriptIndexing.drop_surplus_dims(
+                state, value, state.proxy_arg(2), tensor, subscript, value=True
+            ),
+        )
         device_fn = state.device_function
         fx_node = state.fx_node
         assert fx_node is not None
@@ -177,6 +189,14 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
     assert isinstance(ast_subscript, (list, tuple))
     extra_mask = state.ast_args[2]
     assert isinstance(extra_mask, (type(None), ast.AST))
+    # A mask without the one-element dims it has beyond the loaded
+    # elements', as for a store.  A stack tensor's mask has its member's
+    # dims: the stack lowering broadcasts it over the device pointers.
+    indexed = tensor[0] if isinstance(tensor, tuple) else tensor
+    if isinstance(indexed, torch.Tensor):
+        extra_mask = SubscriptIndexing.drop_surplus_dims(
+            state, extra_mask, state.proxy_arg(2), indexed, subscript
+        )
     eviction_policy = state.ast_args[3] if len(state.ast_args) > 3 else None
 
     device_fn = state.device_function
