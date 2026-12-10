@@ -1,5 +1,4 @@
-"""Check that the autotuner released the process object of an exited child,
-or a worker and its supervisor."""
+"""Check that the autotuner released a worker and its supervisor."""
 
 from __future__ import annotations
 
@@ -7,25 +6,11 @@ import contextlib
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-import pytest
-
 from ..autotuner import process_utils
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    import multiprocessing as mp
     from types import ModuleType
-
-
-def assert_released(process: mp.process.BaseProcess) -> None:
-    """``process`` went through ``release_exited_process``, which closed it
-    (that is what frees its descriptors) where closing is safe beside other
-    threads' process starts. On older Pythons the object is only dropped,
-    which a test that still holds it cannot observe."""
-    if not process_utils._CLOSE_IS_THREAD_SAFE:
-        return
-    with pytest.raises(ValueError, match="process object is closed"):
-        process.is_alive()
 
 
 def assert_worker_released(worker: process_utils.SupervisedWorker) -> None:
