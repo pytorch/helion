@@ -117,12 +117,9 @@ def get_hardware_info(device: torch.device | None = None) -> HardwareInfo:
                     compute_capability=props.gcnArchName,
                 )
         if device.type == "xpu":
-            try:
-                from torch.xpu._utils import (
-                    get_xpu_arch,  # pyrefly: ignore[missing-module-attribute]
-                )
-            except ImportError:
-                from torch.testing._internal.common_xpu import get_xpu_arch
+            from torch.xpu._utils import (
+                get_xpu_arch,  # pyrefly: ignore[missing-module-attribute]
+            )
 
             props = torch.xpu.get_device_properties(device)
             return HardwareInfo(
