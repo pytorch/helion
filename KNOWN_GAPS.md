@@ -9054,3 +9054,348 @@ these labelled lines.
   partition merges one tensor passed twice alone, and two overlapping
   views of one would need overlap facts that the binding does not hold.
 - Pinned by: none.
+
+## sequence-trace-timer-reads-low
+
+- Area: the autotuner's trace timer behind a sequence's work
+  (`benchmarking._kernel_trace_samples` with `work_events`, the windows
+  `_do_bench_kernel_durations` builds for a `KernelSequenceWork`), in
+  every search made inside `benchmark_prelude.timed_behind` in the `flush`
+  regime (`autotune_prelude_regime`): the default, and the regime of the
+  later kernels of a better-benchmark port. A later kernel of a graph
+  that helion.inductor tunes searches in the `cycle` regime, which has
+  another timer, unless `HELION_AUTOTUNE_PRELUDE_REGIME=flush` is set or
+  `HELION_BENCHMARK_CUDAGRAPH` is off. In such a search: its candidate
+  windows and re-timings, once it reads its candidates from the CUDA
+  activity trace, which the searches of CuTe do. And every window of its
+  final selection that is timed in the `kernel` regime, as the ranking
+  regime or as the second column, on any backend (it is CuTe's default
+  regime), also where the search kept CUDA events for its candidates.
+  The event timers are not affected.
+- What is wrong: a call behind the work is read from the start of the
+  work's last kernel plus `D`, that kernel's median duration in the five
+  runs of [flush, marker, work] that close the traced window, to the end
+  of the call's last kernel, and a window reads the median of its settled
+  calls. The reading takes the last kernel to run in every call as it
+  runs in the closing runs. On a device it does not: the first calls of a
+  window run it faster than the later ones (why was not measured; a
+  window follows a pause in which the next kernel is compiled or loaded),
+  and the closing runs come last. So a call reads low by what its work's
+  last kernel is short of `D`, and the window's median is taken over the
+  calls after that: each short call moves down among the others, and the
+  median with it. Where every call adds the same, as in the reproducer
+  below, short calls that are fewer than half of the settled calls leave
+  the median as it was, and more than half lower it by what the median
+  call is short. Where the calls' own readings are spread, as on a
+  device, a minority of short calls can lower the median as well, to a
+  lower reading, a short call's own or another call's (calls that end 50,
+  20 and 40 us past their work read 40 us; with the first call's work 15
+  us short they read 35, 20 and 40 us and the window 35 us, and with it
+  40 us short 10, 20 and 40 us and the window 20 us). Where the median
+  comes out at zero or less, the window has no reading.
+
+  ```python
+  import statistics
+  from helion.autotuner import benchmarking as b
+
+  def reading(early, short):
+      # 100 x [flush, marker, work, candidate], then 5 x [flush, marker, work];
+      # the work runs `short` ns shorter in the first `early` calls
+      events, t = [], 0
+
+      def emit(name, gap, ns):
+          nonlocal t
+          t += gap
+          events.append(b._TraceEvent(name, t, t + ns))
+          t += ns
+
+      for call in range(100):
+          emit("flush", 5_000, 50_000)
+          emit(b._TRACE_MARKER, 5_000, 1_000)
+          emit("work", 5_000, 1_000_000 - (short if call < early else 0))
+          emit("candidate", 2_000, 38_000)  # ends 40 us past the work
+      for _ in range(5):
+          emit("flush", 5_000, 50_000)
+          emit(b._TRACE_MARKER, 5_000, 1_000)
+          emit("work", 5_000, 1_000_000)
+      samples = b._kernel_trace_samples(
+          events, 100, 1, work_events=1, alone_runs=5
+      )
+      return statistics.median(ms for _start, ms in samples)
+
+  reading(0, 0)        # 0.040
+  reading(40, 10_000)  # 0.040
+  reading(60, 10_000)  # 0.030
+  reading(60, 41_000)  # -0.001
+  ```
+
+  In every call the candidate ends 40 us past its work. The first two
+  windows read 0.040 ms: in the second the work ran 1% shorter than in the
+  closing runs in 40 of the 100 calls, which the median passes over. In
+  the third it did in 60 of them, and the window reads 0.030 ms, 25% low.
+  In the fourth it ran 4.1% shorter in those 60 and the median is -0.001
+  ms: `_do_bench_kernel_durations` gives such a window no reading ("read
+  zero or less behind its work (60 of 100 calls)"), although 40 of its
+  calls read 40 us. For a search's candidate or re-timing the timer then
+  raises `KernelTraceUnreadable`: the config has no reading (one that was
+  re-timed keeps the reading it had), and a search whose first configs
+  all lose theirs keeps CUDA events. A window of the final selection
+  reads infinite, which the selection takes as an incomplete reading: in
+  a round the finalist is left out unless no finalist completes its
+  rounds, and in the screen it ranks last, where the incumbent, a pinned
+  seed, the default's defender and a releasing twin still go on to the
+  rounds.
+
+  The tree's own search shows it on a device. On a B200, at the commit
+  that added this entry (on `origin/main` `40c7f4c20`; its trace timer is
+  main's, the same `_kernel_trace_samples` and
+  `_do_bench_kernel_durations` as at `a5e89668b`), one run of
+  `HELION_BACKEND=cute HELION_FORCE_AUTOTUNE=1
+  HELION_AUTOTUNE_EFFORT=quick HELION_AUTOTUNE_RANDOM_SEED=1234 python
+  benchmarks/cute/better_benchmark/autotune.py sum_sum_sum_db49054473fe
+  --backend cute --output record.json` logged "kernel timer read zero or
+  less behind its work (k of n calls)" for 34 windows, k from 50% to 99%
+  of n. The counts here are of that run. 32 are of the search of the
+  kernel behind a 129 us kernel, whose best initial config read 6.3 us:
+  12 while it reads its initial population from the trace ("The CUDA
+  activity trace read 8 of the initial configs in neither of two
+  passes", and those leave the population), 19 candidates ("No reading
+  of ...") and one finalist. The other two are finalists of the kernel
+  behind a 363 us kernel.
+
+  Every traced window of the benchmark worker was recorded in that run
+  (`_kernel_trace_samples` wrapped, its result unchanged): 1,453 windows
+  behind a sequence's work, on the port's five later kernels. A window's
+  reading is set here against what its candidate ends past the end of its
+  own call's work, the median over its calls: what a call reads when its
+  work's last kernel runs as long as in the closing runs. (A candidate
+  that starts under the work's tail and slows it reads more than that,
+  which the timer intends.) Both are computed as medians over every call
+  recorded, those of a window's first millisecond included, which the
+  timer leaves out (two or three calls in each of the 34 windows above).
+  So computed, 33 of the 34 come out at zero or less; the other, with
+  148 of its 295 settled calls at zero or less, comes out at +64 ns, and
+  is counted below as the timer had it, without a reading. Without each
+  window's first two calls, or its first three, the median readings
+  below are the same to two places and the counts differ by up to three
+  windows.
+
+  - Behind the 363 us kernel the windows read 0.81 of it at the median,
+    and 47 of 122 read more than 25% low (2 more have no reading). Behind
+    the 129 us kernel: 0.85, and 41 of 143 (32 more have none). Behind a
+    44 us kernel, for candidates that end 1.8 to 12.6 us past it: 0.94,
+    and 48 of 237. Behind kernels of 12 and 5 us, for candidates that end
+    42 us and more past them, all 951 read 0.97 to 1.01.
+  - Per window, the work's last kernel read shorter than in the closing
+    runs by 7.2 us in the first fifth of the calls and by 0.4 us in the
+    last fifth behind the 363 us kernel, by 2.6 and 0.3 us behind the 129
+    us kernel (medians over the windows).
+  - 95 windows hold a call at zero or less, all behind those three
+    kernels. The 34 without a reading are among them; the other 61 read
+    0.00 to 1.66 of what their candidate ends past its call's work, 0.45
+    at the median.
+
+  The drift was measured more widely on a B200 at `a5e5b3a09`, with the
+  windows recorded in the same way. That base predates "[autotuner] Keep
+  a traced window behind work when one call reads zero or less" (#5108),
+  the only change to `_do_bench_kernel_durations` and
+  `_kernel_trace_samples` since, which changed how a window is read from
+  its calls and not how it is traced. 16 better-benchmark ports, per
+  kernel the old full search's config, three seeds and the untuned
+  config, each read once and then three more times in one process, every
+  kernel behind the earlier kernels of its port. 553 windows behind a
+  sequence's work, on 33 later kernels.
+
+  - The work's last kernel slows down over a window, and the closing runs
+    read it as the last calls do. Behind a last kernel of 36 us or more
+    (17 kernels), the first fifth of a window's calls runs it 5% to 21%
+    shorter than the closing runs on ten and 0.1% to 3.3% shorter on
+    seven. Its median duration in the first fifth, in the last fifth and
+    in the closing runs, on the ten: 1,052, 1,240 and 1,223 us; 371, 403
+    and 402 us; 333, 387 and 383 us; 322, 378 and 376 us; 345, 366 and
+    364 us; 168, 184 and 186 us; 128, 134 and 135 us; 44.2, 52.4 and 52.4
+    us; 40.0, 50.4 and 51.0 us; 37.3, 40.3 and 40.5 us. On two of the
+    seven: 181, 189 and 187 us; 952, 953 and 954 us. Behind a last kernel
+    under 36 us, 9 of 16 kernels show 1% or less (3.42 us throughout;
+    35.55, 35.55 and 35.65 us), six show 4% to 19% (2.02, 2.50 and 2.50
+    us), and on one the closing runs read it shorter than the calls do
+    (2.62, 2.62 and 2.11 us).
+  - Over all the calls of a window the last kernel read shorter than in
+    the closing runs by 2.4 to 11.2 us on nine of those 17 kernels (per
+    kernel, the median over its windows): 2.5 us at 38 us, 3.2 us at 47
+    and 49 us, 2.4 us at 131 us, 3.5 us at 183 us, 6.3, 11.2 and 8.0 us
+    at 357, 372 and 387 us, and 8.9 us at 1.2 ms. On the other eight, of
+    41 to 952 us, the median is -1.2 to +1.4 us: +0.5 us on another
+    kernel of 47 us, -1.2 us at 377 us (the kernel of 322, 378 and 376 us
+    above) and +1.4 us at 952 us among them. Single windows reach 34 us
+    at 183 us, 53 us at 387 us and 86 us at 1.2 ms, and 39 and 52 us at
+    377 and 952 us.
+  - 60 windows hold a call at zero or less (1% to 91% of their calls), on
+    10 of the 33 kernels. At that base none of them had a reading. By
+    today's rule, estimated from every call recorded then, 46 of them
+    read, at 0.02 to 1.33 of what their candidate ends past its call's
+    work (0.70 at the median), and 14 have no reading, on 8 kernels: 51%
+    to 91% of their calls are at zero or less, behind last kernels of 53
+    us to 1.26 ms, for candidates that end 2.2 to 45 us past their call's
+    work. (An estimate, not a measurement: the median of all of a
+    window's recorded calls, where the timer leaves out the calls of a
+    window's first millisecond and keeps no more than the window's count
+    of timed calls. The counts are the same without each window's first
+    five calls.)
+  - Three re-readings of one config in one process were 2.2% apart at
+    the median and 20% at the 90th percentile, over the 46 configs whose
+    windows all read at that base.
+
+  What a search loses by it: a reading holds what the device drifted in
+  its window, two windows of one config differ by it, and configs that
+  differ by less rank by their windows. The candidates that add least
+  lose most: the fastest configs of a short kernel behind a long one read
+  furthest under what they add, and are the first to have no reading, no
+  second one when the search re-times them, or an incomplete one in the
+  final selection.
+- Since: "[autotuner] Time sequence kernels with launch gaps; prefer
+  releasing configs" (#4932), which made the reading. Until #5108 a
+  window with one call at zero or less had no reading either; that part
+  is fixed. On `main` at `a5e89668b`.
+- Why deferred: every remedy changes what each window behind a sequence
+  costs or reads, and takes a device to judge. A warmup that covers the
+  drift is tens to hundreds of launches per window (the first fifth of a
+  window's calls still runs the last kernel 5% to 21% short on the ten
+  kernels listed above) where a search's windows warm up for 1 ms today.
+  Runs of the work alone among the timed calls, in place of the five that
+  close the window, lengthen every window and put launches without a
+  candidate between the calls it is timed in. Reading from the end of the
+  work's last kernel in the same call (the form the change had first) no
+  longer charges a dependent launch for slowing that kernel. The change
+  that made the reading chose between two forms with cold full searches
+  of 239 graphs on a GB300; choosing again takes a measurement of that
+  kind.
+- Pinned by: the low reading and the window without one, in
+  `test/test_benchmark_prelude.py::test_a_traced_window_behind_a_sequence_reads_from_the_end_of_its_work`
+  (closing runs that read the work's last kernel 2 and 5 us longer than
+  the calls do read a plain launch of 8 us at 6 and 3 us; 12 us longer,
+  with every call at -4 us, is no reading: "zero or less").
+
+## cycle-regime-search-settles-on-the-trace-timer
+
+- Area: the timer a search says it reads its candidates with
+  (`PopulationBasedSearch._settle_candidate_timer`), in a search that is
+  timed behind a benchmark prelude in the `cycle` regime
+  (`autotune_prelude_regime`: what helion.inductor sets for a kernel
+  timed behind another unless the user chose the regime or turned
+  `HELION_BENCHMARK_CUDAGRAPH` off, and
+  `HELION_AUTOTUNE_PRELUDE_REGIME=cycle`), on a backend that names a
+  short-kernel bound (`Backend.autotune_short_kernel_below_us`: CuTe).
+  It is reached where `_settle_candidate_timer` moves a search behind a
+  prelude to the trace: the benchmark worker's trace probe succeeds, and
+  the search is none of those that the function's docstring lists as
+  keeping CUDA events. Under `HELION_BENCHMARK_CUDAGRAPH=1` no search
+  reaches it: the provider refuses a prelude there
+  (`benchmark_prelude_unsupported`), so none is timed behind the work.
+  The reproducer below ran with the variable unset.
+- What is wrong: `_settle_candidate_timer` chooses the timer of a
+  search's candidates without asking for the regime. Behind a prelude it
+  moves the search to the CUDA activity trace whatever its best config
+  reads: it asks the worker's trace probe (`_kernel_timer_usable`, a
+  profiling session in the benchmark worker), sets `traces_candidates`
+  and the provider's `trace_search_candidates`, reads the members of
+  the initial population within the trace's reach once more
+  (`_read_on_settled_timer`) and logs that it times the candidates "by
+  their kernels' durations in the CUDA activity trace". In the cycle
+  regime no window is read from the trace: the worker's job hands a
+  candidate behind a prelude to `benchmark_prelude.time_sequence_cycles`
+  before it looks at `trace_kernel_durations` (`BenchmarkJob.__call__`),
+  so a reading is the time the candidate adds to a CUDA-graph replay of
+  back-to-back cycles, before the move and after it. The flag is set
+  although no window is read from the trace, and what reads it takes
+  cycle readings for trace readings:
+
+  - `reads_kernel_durations` is true. A step then counts as a tie
+    (`PatternSearch._reading_tolerance`) or as no improvement
+    (`DifferentialEvolutionSearch._stop_tolerance`) by
+    `pattern_search.trace_tie_tolerance`, one of whose floors is in ticks
+    of the trace's clock (`candidate_timer_tick`: 32 ns), and a
+    `HeuristicSearch` gives its contests no slack (`_contest`). Where the
+    worker's probe fails (a build without CUDA activity, another tool
+    holding the activity API) the same search keeps the event timer's
+    rules, for the same cycle readings.
+  - The members of the initial population within the trace's reach of
+    the best (`_settled_reach`) are read a second time, in cycles again,
+    and one that has no reading in either of two passes leaves the
+    population.
+  - The probe's profiling session leaves the CUDA activity API attached
+    to the worker process in which the cycles are then timed
+    (`_settle_candidate_timer` says what that does to the launches of a
+    process).
+
+  ```python
+  import torch
+
+  import helion
+  from helion.autotuner import PatternSearch
+  from helion.autotuner.benchmark_prelude import KernelSequence
+  from helion.autotuner.benchmark_prelude import timed_behind
+  import helion.language as hl
+
+
+  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+  def work(x: torch.Tensor) -> torch.Tensor:
+      out = torch.empty_like(x)
+      for tile in hl.tile(x.size()):
+          value = x[tile]
+          for _ in range(24):
+              value = torch.sin(value) * 0.75 + 0.25
+          out[tile] = value
+      return out
+
+
+  @helion.kernel(backend="cute", static_shapes=True, autotune_prelude_regime="cycle")
+  def short(y: torch.Tensor) -> torch.Tensor:
+      out = torch.empty_like(y)
+      for tile in hl.tile(y.size()):
+          out[tile] = y[tile] * 2.0 + 1.0
+      return out
+
+
+  if __name__ == "__main__":  # (the benchmark worker imports this module)
+      x = torch.rand(1 << 20, device="cuda")
+      y = work(x)
+      bound = work.bind((x,))
+      sequence = KernelSequence()
+      sequence.record(bound.compile_config(bound._config, allow_print=False), (x,), y)
+      with timed_behind(sequence.prelude((y,))):
+          search = PatternSearch(
+              short.bind((y,)), (y,), initial_population=4, copies=1, max_generations=1
+          )
+          search.autotune()
+      print(search.traces_candidates, search.reads_kernel_durations)  # True True
+  ```
+
+  On a B200, with the helion of `origin/main` `a5e89668b` and at the
+  commit that added this entry, the search of the 2 us kernel behind the
+  24 us one logs "Timing every candidate behind a prelude of 1 earlier
+  kernel call(s), in back-to-back cycles of the prelude's work and the
+  candidate over rotating argument copies" and then "The best initial
+  config reads 2.2 us (under 64 us): timing this search's candidates by
+  their kernels' durations in the CUDA activity trace", and prints `True
+  True`. What the trace's rules, the second reading and the attached
+  activity API change in the config a search returns was not measured.
+- Since: "[autotuner] Time prelude candidates in back-to-back cycles of
+  the work" (#5109), which added the regime and left the choice of the
+  timer as it was. The sequences of helion.inductor reach it without a
+  setting since "[inductor] Tune a kernel behind the call before in the
+  cycle regime" (#5110). On `main` at `a5e89668b`.
+- Why deferred: a fix decides which timer a search in the cycle regime
+  has, and with it the rules of every such search. Left on CUDA events,
+  it gets the rules that were sized for one flushed launch between two
+  events (a fixed improvement delta, the contest slack of a
+  `HeuristicSearch`); kept on the trace's rules under a true name, its
+  ties still count ticks of a clock the cycles are not read by. A cycle
+  reading is a median of differences between timed batches of replays,
+  and what it repeats to was measured for neither. Either choice changes
+  the configs that helion.inductor's sequence tuning returns by default
+  on CuTe, and whether the probe's profiling session runs in the worker
+  that times the cycles. Judging it takes searches of kernel sequences on
+  a device, as the regime itself was chosen (#5109: five GEMM chains on a
+  GB300).
+- Pinned by: none.

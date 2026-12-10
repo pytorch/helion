@@ -1517,6 +1517,26 @@ def test_l2_flush_mode_literals(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+def test_bursts_are_timed_in_the_replay_regime_on_graph_replays(monkeypatch) -> None:
+    """A search times bursts of back-to-back calls in the ``replay`` regime,
+    and only as graph replays: without the graph a call is flushed and timed
+    alone there too. The ``off`` regime's batches, back to back without any
+    flush, are not such bursts."""
+    assert not benchmarking.times_replay_bursts()
+    monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "replay")
+    assert not benchmarking.times_replay_bursts()
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+    assert benchmarking.times_replay_bursts()
+    monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "burst")
+    assert benchmarking.times_replay_bursts()
+    for regime in ("call", "kernel", "1", "0"):
+        monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", regime)
+        assert not benchmarking.times_replay_bursts()
+    monkeypatch.delenv("HELION_AUTOTUNE_L2_FLUSH")
+    assert not benchmarking.times_replay_bursts()
+
+
+@pytest.mark.cpu_only
 def test_final_selection_regime_follows_the_search_regime(monkeypatch) -> None:
     """The final selection keeps the per-call flush and replay regimes of
     the search, but a resident search (HELION_AUTOTUNE_L2_FLUSH=0) hands its

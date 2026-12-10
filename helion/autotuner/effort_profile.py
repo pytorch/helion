@@ -76,6 +76,11 @@ class HeuristicSearchConfig:
     # as the last lot made the branch faster by ``branch_progress``.
     branch_trials: int = 12
     branch_progress: float = 0.1
+    # Most timed configs of the geometry stage (the steps of a loop's size,
+    # threads and lane width together), over the whole search: what it can
+    # take from the stages after it. It never gets more than an eighth of
+    # the budget, which is fewer for a budget below the profile's.
+    geometry_trials: int = 12
     # Configs timed at a time once the stages have nothing left to try (the
     # seeds not timed yet, then random configs), and how near the incumbent
     # one has to read to start a branch.
@@ -149,6 +154,7 @@ HEURISTIC_SEARCH_DEFAULTS = HeuristicSearchConfig(
 QUICK_HEURISTIC_SEARCH_DEFAULTS = HeuristicSearchConfig(
     max_trials=10,
     seed_trials=6,
+    geometry_trials=0,
 )
 
 # Full guided-search defaults used by direct LLMGuidedSearch construction.

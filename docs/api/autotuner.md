@@ -115,6 +115,38 @@ coordinate walk over the remaining knobs and a short search around each alternat
 structure. What is left of the budget goes to the seeds that were not timed and then to
 random configs. Every step is decided by re-timing the candidate beside the incumbent.
 A config whose generated code was already timed is not counted against the budget.
+Neither is one the backend declines before anything is compiled, for as many of them
+as the budget has timed configs: the ones after that count as failed trials, as every
+such config does in a multi-shape search and under a process group.
+
+Where the backend names the loops a config lays out on threads
+({py:class}`~helion.autotuner.heuristic_policy.LoopAxis`: a size, a thread count and
+the width of the lane loop each thread walks its elements in), the search also steps
+what no single knob does: a loop's size and its threads together, a lane loop together
+with its width and, on a kernel without compiler seeds, a thread count away from
+automatic. These geometry steps run after the
+backend's single changes and again after the walk, a step that wins is followed, and
+all of them together time at most `geometry_trials` configs (12 of the 100; none of
+the 10) and at most an eighth of the budget. Any step that changes a lane loop keeps
+a width that divides it: a backend ignores one that does not, and the step would be
+judged with a scalar loop. The search reads a lane loop off the config; where the
+config does not say what the backend generates (a thread count the backend lowers to
+fit the loop beside the others), it leaves the width and the loop as they are, and
+where the backend runs a loop on fewer threads than its config asks for and reads the
+width there, a step of the width alone keeps the width it asks for.
+
+A backend can also list single changes for a search that is timed behind the kernels
+that run before its kernel in a sequence and reads its candidates from the CUDA
+activity trace (`HeuristicPolicy.sequence_moves`). A reading there runs from where the
+kernel before the candidate ends when it runs alone (its start plus its duration
+without the candidate behind it), so it holds the gap between the two launches and any
+delay of that kernel the candidate causes, and what a config does about its launch
+shows in it. Such a search tries these changes
+ahead of the others: on CuTe, the incumbent launched as a programmatic dependent
+(`cute_pdl`), while the incumbent reads under 100 us. A search that keeps CUDA events
+behind the same kernels reads no such gap and tries none of them. Neither does a search
+that is timed behind them in back-to-back cycles (`autotune_prelude_regime="cycle"`),
+whose readings are CUDA-graph replays, or a search that is timed alone.
 
 ```bash
 export HELION_AUTOTUNER=HeuristicSearch
@@ -138,7 +170,7 @@ every mode. Another fixed budget is the search's `max_trials` argument.
    :members: HeuristicSearch
 
 .. automodule:: helion.autotuner.heuristic_policy
-   :members: HeuristicMove, HeuristicPolicy
+   :members: HeuristicMove, HeuristicPolicy, LoopAxis
 ```
 
 ### LLM-Guided Search

@@ -7,9 +7,15 @@
 ``POLICY.json`` is a policy derived from one-knob sweeps of CuTe kernels
 (its ``all`` entry, where it has one): moves in order, the knobs to walk
 first, to leave and to branch on, and bundles. A policy derived for a budget
-of 20 timed configs or less has moves only and is refused.
-``policies/b200-bb33-budget100.json`` is the policy the module in the tree
-was generated from.
+of 20 timed configs or less has moves only and is refused. A move may name
+more switches it sets in the same config as its own (``together``), say that
+it stays unless it reads slower (``keep``) and name the duration below which
+it is tried (``below_us``); ``burst_moves`` are the moves of a search that
+times bursts of back-to-back calls, ``sequence_moves`` those of a search
+that reads its candidates from the trace behind the kernels that run before
+them in a sequence.
+``policies/b200-bb33-budget100-round5.json`` is the policy the module in the
+tree was generated from.
 """
 
 from __future__ import annotations
@@ -39,7 +45,33 @@ prints this module from it (``./lint.sh`` then formats it). This one:
 
 - ``moves``: single changes of the best seed that gained on at least two
   kernels, most gain per attempt first. A move for a knob a kernel lacks, or
-  whose value changes none of its code, costs that kernel nothing.
+  whose value changes none of its code, costs that kernel nothing. A move
+  with ``together`` turns on more switches in the same config, where the
+  kernel has them: each computes what the kernel computes, up to rounding
+  (the deferred reduce adds a sum in another order, and under the tail peel
+  a multiply and an add can fuse into one FMA where per-lane selects kept
+  them apart), so they share the move's trial. With ``keep`` the config
+  stays unless it reads slower: the steps of the loop geometry after it are
+  then judged with the switches on (a row tile that goes from two warps to
+  one gains only with its tail peeled). Where the switches change none of
+  the incumbent's code and the search drops source aliases
+  (``_collapses_source_aliases``; the flash search, a multi-shape search and
+  one under torch.distributed keep such a config as a candidate of its own),
+  the config is the incumbent's kernel again: nothing is timed, and it stays
+  as it does at a tie. The incumbent keeps its reading and the config it was
+  timed with, and the steps after it start from the move's config as it was
+  timed: with the switches on, unless the backend's repair or the user's
+  filter took one back. (A config the search never asked for itself, and
+  knows only as what the user's filter made of another one, does not stay:
+  what the filter makes of it is not known, and the move leaves the config
+  the later steps start from as it was.) ``keep`` is the move's and not the
+  other switches': on a kernel that offers the move's own switch alone, that
+  switch stays at a tie as well. A config that is slower is not tried again
+  switch by switch (the walk visits each of them where the budget reaches
+  it), and a kernel that lacks the move's own switch gets no trial for the
+  others: as a trial of their own they showed no gain at ten configs (the
+  searches with it and without it read within their run-to-run spread of
+  each other).
 - ``walk_first``: knobs where some other value gained on 4% or more of the
   kernels that have them.
 - ``leave``: knobs whose other values alone never gained (a structure switch
@@ -49,13 +81,66 @@ prints this module from it (``./lint.sh`` then formats it). This one:
   cost nothing there either.
 - ``bundles``: values the tuned configs of several kernels needed together
   and their best seed lacked.
+
+``CUTE_BURST_MOVES`` come before the others in a search that times its
+candidates as bursts of back-to-back calls behind one L2 flush
+(``benchmarking.times_replay_bursts``): what a kernel does about its launch
+shows there, and behind a flush before every call it does not. (Calls back
+to back without any flush, the ``off`` regime, were not measured: such a
+search gets the other moves alone.) A kernel of a few microseconds is bound
+by its launch: as a programmatic dependent its launch overlaps the call
+before it, which is worth 15-30% of a kernel under 3 us and nothing
+measurable from about 5 us on (``below_us``).
+
+``sequence_moves`` come before the others in a search that reads its
+candidates from the CUDA activity trace behind the kernels that run before
+them in a sequence (``benchmark_prelude.timed_behind``). The search says
+when: it settles on its timer after its first configs
+(``HeuristicSearch._reads_launch_gaps``), and one that keeps CUDA events
+behind the same kernels reads a dependent launch as it reads a plain one.
+A trace reading there runs from where the kernel before the candidate ends
+when it runs alone, its start plus its duration in the runs of the work
+alone that close each window (``benchmarking.KernelSequenceWork``), so it
+holds the gap between the two launches and any delay of that kernel the
+candidate causes. On a B200 the gap is 1.4 to 3.1 us where the device is
+still running that kernel when the host has queued the candidate, and 0.0
+to 0.4 us for a programmatic dependent, at the same kernel duration. The
+move saves 1.0 to 3.1 us whatever the kernel's length, so its bound
+(``below_us``) is on what that is of the incumbent's reading: at 100 us
+the least saving is the 1% by which a config has to read faster to take
+the incumbent's place (the search's ``tolerance``), and the largest is
+3.1%, inside what two re-readings of one config differ by behind a
+sequence (3.5% at the median). Where the device has finished the kernel
+before the candidate when the host queues the candidate, the reading holds
+the host's launch instead and no config moves it: the move costs such a
+kernel one trial. The gain is that of a sequence launched call by call,
+which is what the timer reads: in a CUDA-graph replay of the same sequence
+plain launches leave no gap, and the dependent launch gains nothing there.
+A search that is timed behind those kernels in such replays
+(``autotune_prelude_regime="cycle"``) does not try them either.
 """
 
 from __future__ import annotations
 
+import dataclasses
+
 from ....autotuner.heuristic_policy import HeuristicMove
 from ....autotuner.heuristic_policy import HeuristicPolicy
 
+'''
+
+MODULE_FOOTER = '''
+
+def cute_heuristic_policy(bursts: bool) -> HeuristicPolicy:
+    """The policy of a search that times its candidates as bursts of
+    back-to-back calls behind one L2 flush (``bursts``), or of any other
+    search."""
+    if not bursts:
+        return CUTE_HEURISTIC_POLICY
+    return dataclasses.replace(
+        CUTE_HEURISTIC_POLICY,
+        moves=(*CUTE_BURST_MOVES, *CUTE_HEURISTIC_POLICY.moves),
+    )
 '''
 
 
@@ -81,12 +166,22 @@ def module_source(policy: dict[str, Any], source: str) -> str:
     def strings(values: list[str], indent: str) -> str:
         return "".join(f"{indent}{quoted(value)},\n" for value in values)
 
-    moves = []
-    for move in policy["moves"]:
+    def move_source(move: dict[str, Any], indent: str) -> str:
         kind = next(kind for kind in ("to", "step", "fill") if kind in move)
-        moves.append(
-            f"        HeuristicMove({quoted(move['key'])}, {kind}={quoted(move[kind])}),\n"
-        )
+        arguments = [quoted(move["key"]), f"{kind}={quoted(move[kind])}"]
+        if move.get("together"):
+            arguments.append(f"together={quoted(tuple(move['together']))}")
+        if move.get("keep"):
+            arguments.append("keep=True")
+        if "below_us" in move:
+            arguments.append(f"below_us={move['below_us']!r}")
+        return f"{indent}HeuristicMove({', '.join(arguments)}),\n"
+
+    moves = [move_source(move, "        ") for move in policy["moves"]]
+    burst_moves = [move_source(move, "    ") for move in policy.get("burst_moves", ())]
+    sequence_moves = [
+        move_source(move, "        ") for move in policy.get("sequence_moves", ())
+    ]
     bundles = []
     for bundle in policy["bundles"]:
         items = ", ".join(
@@ -98,6 +193,8 @@ def module_source(policy: dict[str, Any], source: str) -> str:
             MODULE_HEADER.format(source=source),
             "CUTE_HEURISTIC_POLICY = HeuristicPolicy(\n    moves=(\n",
             *moves,
+            "    ),\n    sequence_moves=(\n",
+            *sequence_moves,
             "    ),\n    walk_first=(\n",
             strings(policy["tiers"][0], "        "),
             "    ),\n    leave=frozenset(\n        {\n",
@@ -110,7 +207,10 @@ def module_source(policy: dict[str, Any], source: str) -> str:
             strings(list(GEOMETRY_KEYS), "        "),
             "    ),\n    loop_structure=(\n",
             strings(list(LOOP_STRUCTURE_KEYS), "        "),
-            "    ),\n)\n",
+            "    ),\n)\n\nCUTE_BURST_MOVES: tuple[HeuristicMove, ...] = (\n",
+            *burst_moves,
+            ")\n",
+            MODULE_FOOTER,
         ]
     )
 

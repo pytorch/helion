@@ -48,7 +48,15 @@ go to a run directory outside version control.
 - `policy.py`: derives a policy from the sweeps (move order by average gain
   per attempt, knobs to walk early, knobs to leave alone, structure knobs to
   branch on, bundles). `policy_module.py POLICY.json` prints Helion's CuTe
-  policy module from one.
+  policy module from one. It also reads what the sweeps do not derive and
+  `HeuristicSearch` alone has: a move's `together` (more switches set in the
+  same config), its `keep` (the config stays unless it reads slower), its
+  `below_us` (the incumbent's duration below which it is tried),
+  `burst_moves` (the moves of a search that times bursts of back-to-back
+  calls) and `sequence_moves` (those of a search that reads its candidates
+  from the trace behind the kernels that run before them in a sequence).
+  `StagedSearch` takes such a move as a change of its own key and neither
+  burst nor sequence moves.
 - `dataset.py`, `analyze.py`: load a run and tabulate it (`convergence`,
   `oat`, `knobs`, `staged`, `compare`, `verify`, `phases`).
 - `verify_port.py`: times a better-benchmark port under several autotune
@@ -62,8 +70,11 @@ go to a run directory outside version control.
   `make_plans.py staged --frozen-policies` expects: a `StagedSearch` job
   reads one through `--arm-env AUTOTUNE_STUDY_POLICY=<file>`.
   `b200-bb33-budget100.json` is `freeze` output from 33 ports (a policy per
-  fold and one from all of them), the one Helion's CuTe policy module is
-  generated from. All three were derived from sweeps whose records did not
+  fold and one from all of them). `b200-bb33-budget100-round5.json` is its
+  policy from all of them with moves that were measured in ten-config
+  searches instead of derived from the sweeps (its `changes` list them, each
+  such move says what was `measured`): the one Helion's CuTe policy module
+  is generated from. The three derived ones come from sweeps whose records did not
   yet name a base's other labels (`aliases`): a kernel whose tuned config is
   its best seed has no `best_seed` rows there, so their gains are over the
   kernels where the two differ.

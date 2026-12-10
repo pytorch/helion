@@ -43,6 +43,7 @@ from .handoff_evaluation import HandoffEvaluation as HandoffEvaluation
 from .handoff_evaluation import evaluate_handoff as evaluate_handoff
 from .heuristic_policy import HeuristicMove as HeuristicMove
 from .heuristic_policy import HeuristicPolicy as HeuristicPolicy
+from .heuristic_policy import LoopAxis as LoopAxis
 from .heuristic_search import HeuristicSearch as HeuristicSearch
 from .llm_search import LLMGuidedSearch as LLMGuidedSearch
 from .llm_seeded_lfbo import LLMSeededLFBOTreeSearch as LLMSeededLFBOTreeSearch

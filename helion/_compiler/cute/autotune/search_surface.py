@@ -10,6 +10,7 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ from .... import _compat
 from ...._utils import next_power_of_2
 from ...._utils import prev_power_of_2
 from ...._utils import widest_halvable
+from ....autotuner.benchmarking import times_replay_bursts
 from ....autotuner.block_id_sequence import flattened_entries
 from ....autotuner.compiler_refinement import compiler_refinement_policy
 from ....autotuner.config_fragment import BooleanFragment
@@ -295,10 +297,11 @@ from .flash_surface import fingerprint_extra
 from .flash_surface import pdl_searched
 from .flash_surface import prepare_config_generation_overrides
 from .flash_surface import prepare_override_normalization
-from .heuristic_search_policy import CUTE_HEURISTIC_POLICY
+from .heuristic_search_policy import cute_heuristic_policy
 from .heuristics.cute_fragment_topk_network import active_network_roots
 from .indexed_row_epilogue import reusable_row_axes
 from .indexed_row_epilogue import supports_row_epilogue
+from .loop_axes import cute_loop_axes
 from .mma_dag_surface import CAPTURE_POLICY
 from .mma_dag_surface import CAPTURE_POLICY_REQUIREMENTS
 from .mma_dag_surface import PAIRED_CAPTURE_SCHEDULE
@@ -8936,7 +8939,12 @@ class CuteSearchSurface(BackendSearchSurface):
         return None
 
     def heuristic_search_policy(self, config_spec: ConfigSpec) -> HeuristicPolicy:
-        return CUTE_HEURISTIC_POLICY
+        # The measured policy, with this kernel's loops for the geometry
+        # steps.
+        return dataclasses.replace(
+            cute_heuristic_policy(bursts=times_replay_bursts()),
+            axes=cute_loop_axes(config_spec),
+        )
 
     def eviction_policy_search_choices(
         self, config_spec: ConfigSpec, choices: Sequence[str]
