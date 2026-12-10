@@ -197,7 +197,8 @@ def instance_values(
 
     Hints are the binding's example; ``runtime_args`` (a call the binding may
     serve, e.g. an expanded view under dynamic shapes) overrides the symbols
-    its fake arguments' sizes are and supplies the arguments' real layouts.
+    its fake arguments' sizes and ints are and supplies the arguments' real
+    layouts.
     """
     shape_env = bound.env.shape_env
     values = (
@@ -214,6 +215,10 @@ def instance_values(
     by_fake: dict[int, torch.Tensor] = {}
     storages: dict[object, set[tuple[int, int]]] = {}
     for fake, arg in zip(bound.fake_args, runtime_args or args, strict=False):
+        if isinstance(fake, torch.SymInt) and isinstance(arg, int):
+            if (expression := fake._sympy_()).is_Symbol:
+                hints[expression] = arg
+            continue
         if not isinstance(arg, torch.Tensor) or not isinstance(fake, torch.Tensor):
             continue
         by_fake[id(fake)] = arg
@@ -643,6 +648,7 @@ class _Evaluator:
             tile_ops.tile_end,
             tile_ops.tile_id,
             tile_ops.tile_block_size,
+            tile_ops.tile_count,
         ):
             block_id = self.env.resolve_block_id(node.args[0].meta.get("val"))
             if block_id is None:
@@ -651,6 +657,11 @@ class _Evaluator:
                 return self.tile_index(block_id)
             if target is tile_ops.tile_block_size:
                 return self.constant(self.block(block_id))
+            if target is tile_ops.tile_count:
+                first, end = self.bounds(block_id)
+                if end is None:
+                    raise Skip(f"no end for {node.name}")
+                return _Value(-((first - end) // self.block(block_id)))
             begin = self.tile_begin(block_id)
             if target is tile_ops.tile_id:
                 return _Value(begin // self.block(block_id))
@@ -725,6 +736,12 @@ class _Evaluator:
             except ValueError as error:
                 raise Skip(f"reshape: {error}") from None
         if base_name in _CASTS:
+            dtype = node.kwargs.get(
+                "dtype", node.args[1] if len(node.args) > 1 else None
+            )
+            if dtype is torch.bool:
+                operand = self.value(node.args[0])
+                return _Value((operand.values != 0).astype(np.int64), operand.mask)
             return self.value(node.args[0])
         if base_name in _PASS_THROUGH or base_name == "scalar_tensor":
             return self.value(node.args[0])
@@ -748,10 +765,17 @@ class _Evaluator:
             if target is _ATEN.clamp_max.default:
                 low, high = None, node.args[1]
             values = operand.values
+
+            def bound(item: object) -> np.ndarray | int:
+                if isinstance(item, int):
+                    return item
+                found = self.value(item).values
+                return found.reshape(-1, *([1] * (values.ndim - 1)))
+
             if low is not None:
-                values = np.maximum(values, int(low))
+                values = np.maximum(values, bound(low))
             if high is not None:
-                values = np.minimum(values, int(high))
+                values = np.minimum(values, bound(high))
             return _Value(values, operand.mask)
         if name == "subscript":
             return self._subscript(*node.args[:2])
