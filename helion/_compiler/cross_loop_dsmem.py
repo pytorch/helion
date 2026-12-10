@@ -138,6 +138,7 @@ from .compile_environment import LoopSpecBlockSizeSource
 from .host_function import HostFunction
 from .loop_dependency_checker import accesses_apart
 from .tile_dependency import TileDependencyKind
+from .tile_dependency import _access_node
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import task_interval
 
@@ -1032,12 +1033,7 @@ def check_replicated(transport: DsmemTransport, graph: TileDependencyGraph) -> N
 def _stored_apart(first: TileAccess, second: TileAccess) -> bool:
     """Whether two stores of one task write no common element, as the barrier
     walk decides it for two accesses of one iteration (``accesses_apart``)."""
-    graphs = HostFunction.current().device_ir.graphs
-
-    def node(access: TileAccess) -> torch.fx.Node:
-        return list(graphs[access.graph_id].graph.nodes)[access.graph_node_index]
-
-    return accesses_apart(node(first), node(second))
+    return accesses_apart(_access_node(first), _access_node(second))
 
 
 def _once_a_task(graph: TileDependencyGraph, access: TileAccess) -> bool:
