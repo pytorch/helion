@@ -3394,7 +3394,10 @@ def _instrumented_renderer() -> Iterator[None]:
         self: regions.Tcgen05RegionMmaDagEmitter, tile: tc.Tcgen05Tile
     ) -> None:
         assert tile.source_slot is not None and tile.operand.frag is not None
-        mark(self, f"use {tile.source_slot} {value_id(self, tile.operand.frag)}")
+        # (A derived value its own block's batch exchanges is read from the
+        # block's registers: ``derived_needs_tmem``.)
+        if not in_registers(self, tile.operand.frag):
+            mark(self, f"use {tile.source_slot} {value_id(self, tile.operand.frag)}")
         orig["emit_exchange"](self, tile)
 
     def emit_store_step(
@@ -6536,10 +6539,30 @@ def test_the_checker_sees_a_value_recomputed_from_a_rewritten_slot() -> None:
             blocks.append((placed, dots))
         return blocks
 
+    needs_tmem = regions.Tcgen05RegionMmaDagEmitter.derived_needs_tmem
+
+    def stored_operands(
+        self: regions.Tcgen05RegionMmaDagEmitter, step: dag.Derived
+    ) -> bool:
+        # ... and the rule of that time for a derived value a dot reads:
+        # into its slot, also where its own block exchanges it from the
+        # registers (sv takes over the carry's slot; unstored, the carry
+        # stays readable there and the recomputation is right by accident).
+        if any(
+            operand.frag is step.node
+            for dot in self.program.dots
+            for operand in (dot.a, dot.b)
+        ):
+            return step.slot in self.tc.tmem_slots
+        return needs_tmem(self, step)
+
     with (
         patch.object(regions, "derived_crosses", behind_a_dot),
         patch.object(
             regions.Tcgen05RegionMmaDagEmitter, "region_blocks", recomputing_blocks
+        ),
+        patch.object(
+            regions.Tcgen05RegionMmaDagEmitter, "derived_needs_tmem", stored_operands
         ),
     ):
         bound = _bind_probe_recompute()
@@ -7676,7 +7699,11 @@ def test_a_pass_chain_operand_is_a_ring_tile_written_by_the_derived_pass() -> No
         )
     )
     loop = _loop(passed_body)
-    assert f"{P}.tcgen05_st(" in exchange and "md_dr_" in exchange
+    # The exchange route computes the chain in registers and writes its
+    # exchange tile from them (the root takes over its input's slot, which
+    # nothing reads again: no tensor-memory store, ``derived_needs_tmem``).
+    assert f"{P}.tcgen05_st(" not in exchange and "md_dr_" in exchange
+    assert f"{RT}.sts_v4_f32(" in exchange
     assert f"{P}.tcgen05_st(" not in loop and "md_dr_" not in loop
     assert f"{P}.tcgen05_mma({P}.Tcgen05MMAKind.TF32" in loop
     # The pass: 128x64 / 8 = 1024 groups over 128 threads, eight per thread,
@@ -11236,10 +11263,11 @@ def test_se_block_dx_derived_operand_routes_match_the_triton_backend(
     derived: str, warps: int
 ) -> None:
     # se_block dx's tf32 A operand ``2 * g * x * s * (1 - s)`` on the region
-    # renderer: through the derived fragment's tensor-memory round trip and
+    # renderer: computed in the epilogue registers and written to its
     # exchange tile (``exchange``), or written by the derived pass from the
-    # chain's aux tiles into a ring tile (``pass``: no ``tcgen05_st`` of the
-    # chain, the A descriptor reads the ring slot).  Bit-equal to Triton.
+    # chain's aux tiles into a ring tile (``pass``: no derived registers,
+    # the A descriptor reads the ring slot).  Neither stores the chain to
+    # tensor memory.  Bit-equal to Triton.
     from test.test_cute_mma_dag import _se_block
     from test.test_cute_mma_dag import _se_block_inputs
 
@@ -11250,10 +11278,8 @@ def test_se_block_dx_derived_operand_routes_match_the_triton_backend(
         fn, args, _device_config([128, 64, 64], warps, 2, cute_mma_dag_derived=derived)
     )
     loop = source[source.index("for md_i in cutlass.range(") :]
-    if derived == "pass":
-        assert f"{RT}.prims.tcgen05_st(" not in loop
-    else:
-        assert f"{RT}.prims.tcgen05_st(" in loop
+    assert f"{RT}.prims.tcgen05_st(" not in loop
+    assert ("md_dr_" in loop) == (derived == "exchange")
     (ref,) = run_triton(fn, args, [128, 64, 64])
     assert torch.equal(out, ref)
 

@@ -89,7 +89,9 @@ from ..cute_mma_dag import MMA_DAG_STAGE_CHOICES
 from ..cute_mma_dag import MMA_DAG_STAGES_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_ACCEPTED
 from ..cute_mma_dag import MMA_DAG_STORE_CHOICES
+from ..cute_mma_dag import MMA_DAG_STORE_DIRECT
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
+from ..cute_mma_dag import MMA_DAG_STORE_STAGED
 from ..cute_mma_dag import MMA_DAG_TCGEN05
 from ..cute_mma_dag import MMA_DAG_UNROLL_CHOICES
 from ..cute_mma_dag import MMA_DAG_UNROLL_KEY
@@ -1667,7 +1669,12 @@ def _normalize_cute_mma_dag(
     assert facts is not None
     # The warps and stages a config leaves out (an owner-only program then
     # takes ones that run its tiles, below).
-    unnamed = {MMA_DAG_WARPS_KEY, MMA_DAG_STAGES_KEY} - config.keys()
+    unnamed = {
+        MMA_DAG_KEY,
+        MMA_DAG_WARPS_KEY,
+        MMA_DAG_STAGES_KEY,
+        MMA_DAG_LOOKAHEAD_KEY,
+    } - config.keys()
     for key, fragment in (
         (MMA_DAG_KEY, config_spec.cute_mma_dag),
         (MMA_DAG_WARPS_KEY, config_spec.cute_mma_dag_warps),
@@ -1890,9 +1897,58 @@ def _normalize_cute_mma_dag(
             sizes_by_block[block_id] = block_sizes[
                 config_spec.block_sizes.block_id_to_index(block_id)
             ]
-    if facts.owner_only and unnamed and config[MMA_DAG_KEY] == MMA_DAG_WARP:
-        # A config written for another backend names tiles alone: the warps
-        # and stages that run them here.
+    if (
+        facts.owner_only
+        and MMA_DAG_KEY in unnamed
+        and facts.tcgen05 is not None
+        and config_spec.cute_mma_dag is not None
+        and MMA_DAG_TCGEN05 in config_spec.cute_mma_dag.choices
+    ):
+        # A config written for another backend names tiles alone: where the
+        # tensor-memory mode runs them (64 or 128 fragment rows), it does
+        # -- at four warps and two ring slots, the tiles of two CTAs on one
+        # SM, and with the lookahead schedule where a loop takes it (paged
+        # attention at [32, 4, 4]: 0.343 ms against the warp mode's 0.594).
+        tensor_warps = (
+            MMA_DAG_DEFAULT_WARPS
+            if MMA_DAG_WARPS_KEY in unnamed
+            else cast("int", config[MMA_DAG_WARPS_KEY])
+        )
+        tensor_stages = (
+            2
+            if MMA_DAG_STAGES_KEY in unnamed
+            else cast("int", config[MMA_DAG_STAGES_KEY])
+        )
+        tensor_lookahead = cast("str", config[MMA_DAG_LOOKAHEAD_KEY])
+        if (
+            MMA_DAG_LOOKAHEAD_KEY in unnamed
+            and mma_dag_lookahead_reason(facts, tensor_stages, MMA_DAG_TCGEN05) is None
+        ):
+            tensor_lookahead = MMA_DAG_LOOKAHEAD_ON
+        if (
+            mma_dag_config_reason(
+                facts,
+                sizes_by_block,
+                tensor_warps,
+                tensor_stages,
+                MMA_DAG_TCGEN05,
+                derived=derived,
+                epilogue=cast("str", config[MMA_DAG_EPILOGUE_KEY]),
+                lookahead=tensor_lookahead,
+            )
+            is None
+        ):
+            config[MMA_DAG_KEY] = MMA_DAG_TCGEN05
+            config[MMA_DAG_WARPS_KEY] = tensor_warps
+            config[MMA_DAG_STAGES_KEY] = tensor_stages
+            config[MMA_DAG_LOOKAHEAD_KEY] = tensor_lookahead
+    if (
+        facts.owner_only
+        and unnamed & {MMA_DAG_WARPS_KEY, MMA_DAG_STAGES_KEY}
+        and config[MMA_DAG_KEY] == MMA_DAG_WARP
+    ):
+        # ... and the warps and stages that run them in the warp mode
+        # elsewhere.
         chosen = mma_dag_owner_knobs(
             facts,
             sizes_by_block,
@@ -2135,6 +2191,14 @@ def _normalize_cute_mma_dag(
         config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
     if not facts.staging and not facts.element_staging:
         config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_CHOICES[0]
+    elif (
+        facts.folded_stores
+        and config[MMA_DAG_KEY] == MMA_DAG_TCGEN05
+        and config[MMA_DAG_STORE_KEY] == MMA_DAG_STORE_DIRECT
+    ):
+        # A folded store on tensor memory has the staged form alone
+        # (``plan_tcgen05_regions``), beside whatever else the knob stages.
+        config[MMA_DAG_STORE_KEY] = MMA_DAG_STORE_STAGED
     if not facts.aux_candidates:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
     if not facts.loops:
