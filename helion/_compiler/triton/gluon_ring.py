@@ -65,7 +65,6 @@ from ..cross_loop_codegen import _is_load
 from ..cross_loop_codegen import _is_tl_call
 from ..cross_loop_codegen import _launch_writes
 from ..cross_loop_codegen import _may_write
-from ..cross_loop_codegen import _named_allocations
 from ..cross_loop_codegen import _stored_names
 from ..cross_loop_codegen import peer_state
 from ..cross_loop_dsmem import CLUSTER_FLAG
@@ -4189,23 +4188,13 @@ def _with_skips(
     return kept
 
 
-def _written_tensors(body: list[ast.stmt], device_function: DeviceFunction) -> set[str]:
-    """Tensor arguments the kernel writes (device IR, ``_launch_writes``: all of
-    them for a write that may reach any) or hands to impure asm."""
+def _written_tensors(device_function: DeviceFunction) -> set[str]:
+    """Tensor arguments the kernel writes (``_launch_writes``: all of them for a
+    write that may reach any), whose reads a partition may race with.  (The
+    compiler's own sync state, a grid barrier's semaphore, carries no data.)"""
     storage = _argument_allocations(device_function)
-    launch_writes = _launch_writes()
-    if launch_writes is None:
-        return set(storage)
-    written = set(launch_writes)
-    for call in (n for s in body for n in ast.walk(s) if isinstance(n, ast.Call)):
-        # Outlined helpers' stores are in the device IR.
-        if not isinstance(call.func, ast.Attribute):
-            continue
-        if call.func.attr.startswith("gdc_") or _is_tl_call(call, None, _MODULES):
-            continue
-        if _may_write(call):
-            written |= _named_allocations(call, storage)
-    return {name for name, key in storage.items() if key in written}
+    written = _launch_writes()
+    return {name for name, key in storage.items() if written is None or key in written}
 
 
 def _scalar_form(statement: ast.stmt, roles: dict[str, SyncRole]) -> ast.stmt:
@@ -4246,7 +4235,7 @@ def _partition(
             ast.Load(),
         )
     )
-    written = _written_tensors(body, body_slice.device_function)
+    written = _written_tensors(body_slice.device_function)
     if body_slice.gated:
         written -= _ordered_tensors(body_slice.device_function)
     return partition, (_names(module) - sources) & written
