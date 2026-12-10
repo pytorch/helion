@@ -3916,19 +3916,8 @@ def build_static_pipeline_plan(
     trailing_roots = frozenset(
         range(max(synchronized_roots, default=-1) + 1, len(root_task_orders))
     )
-    dependency_graph = dataclasses.replace(
-        dependency_graph,
-        edges=tuple(
-            dataclasses.replace(edge, access_dependencies=local)
-            for edge in dependency_graph.edges
-            if (
-                local := tuple(
-                    dependency
-                    for dependency in edge.access_dependencies
-                    if dependency_graph.transport(dependency) == "counter"
-                )
-            )
-        ),
+    dependency_graph = dependency_graph.with_dependencies(
+        lambda d: dependency_graph.transport(d) == "counter"
     )
     symbolic_dependencies = instantiate_symbolic_dependencies(
         dependency_graph,
@@ -3951,19 +3940,8 @@ def build_static_pipeline_plan(
         symbolic_dependencies = tuple(
             d for d in symbolic_dependencies if d.dependency_id not in vacuous
         )
-        dependency_graph = dataclasses.replace(
-            dependency_graph,
-            edges=tuple(
-                dataclasses.replace(edge, access_dependencies=kept)
-                for edge in dependency_graph.edges
-                if (
-                    kept := tuple(
-                        dependency
-                        for dependency in edge.access_dependencies
-                        if dependency.dependency_id not in vacuous
-                    )
-                )
-            ),
+        dependency_graph = dependency_graph.with_dependencies(
+            lambda d: d.dependency_id not in vacuous
         )
 
     def plan_for(
