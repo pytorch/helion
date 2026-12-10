@@ -248,6 +248,9 @@ class TestToCodeTriton(TestCase):
         x = torch.randn([100], device=DEVICE)
         code = first_chunk.bind((x,)).to_code(options=_FREE)
         self.assertNotIn("import helion", code)
+        self.assertIn("helion = _make_helion_namespace()", code)
+        self.assertIn("def cdiv(", code)
+        self.assertIn("def next_power_of_2(", code)
         self.assertIn("helion.next_power_of_2(helion.cdiv(", code)
         name = "exported_first_chunk"
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,7 +263,7 @@ class TestToCodeTriton(TestCase):
                 sys.modules.pop(name, None)
         y = torch.randn([64, 64], device=DEVICE)
         self.assertNotIn(
-            "_make_helion_functions", add.bind((y, y)).to_code(options=_FREE)
+            "_make_helion_namespace", add.bind((y, y)).to_code(options=_FREE)
         )
 
     @pytest.mark.slow  # spawns an interpreter
