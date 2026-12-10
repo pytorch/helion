@@ -113,6 +113,8 @@ def _softmax_artifact(
             block_sizes=[1, block_n],
             num_threads=[0, 32],
             cute_vector_widths=[1, vec_width],
+            # The pins are of the scalar lanes.
+            cute_pair_lane_math=False,
         )
         ref = torch.nn.functional.softmax(x, dim=1)
         _ARTIFACT_CACHE[key] = (code, out, ref)

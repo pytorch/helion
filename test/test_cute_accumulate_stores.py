@@ -45,14 +45,24 @@ def test_the_value_is_computed_once(
     #         v_3 = v_1 * cute.math.exp(v_1); sum_1_lane_acc += v_3
     #     for lane_2 in ...:                 # consume
     #         v_3 = v_1 * cute.math.exp(v_1); store(v_3)
-    # and on, one: the store follows the add of its lane.
+    # and on, one: the store follows the add of its lane.  The seed leaves
+    # ``cute_pair_lane_math`` out, which is the knob on: a loop body holds
+    # two lanes and one exp of both (``_cute_exp_f32x2_parts``), where the
+    # scalar lanes above hold one ``cute.math.exp`` each.  Either way a body
+    # spells one exp, and the knob halves them.
     with mock_cuda_unavailable():
         bound = cpu_bind(store_and_column_sums, (torch.empty(shape, dtype=dtype),))
         off, on = (
             _kernel_source(bound, {**SEED_CONFIG, "cute_accumulate_stores": knob})
             for knob in (False, True)
         )
-    assert off.count("cute.math.exp") == 2 * on.count("cute.math.exp") > 0, on
+    exps = [
+        code.count("cute.math.exp(") + code.count("_cute_exp_f32x2_parts(")
+        for code in (off, on)
+    ]
+    assert exps[0] == 2 * exps[1] > 0, on
+    # The pairs are what the seed renders.
+    assert "_cute_exp_f32x2_parts(" in on
 
 
 def test_a_sink_that_does_not_apply_takes_the_knob_with_it() -> None:

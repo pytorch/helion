@@ -228,6 +228,7 @@ def _rolled_sweeps(name: str, reload: str, vector: int) -> tuple[str, ...]:
             reduction_loops=[512],
             cute_vector_widths=[vector, 1],
             cute_reduction_reloads=[reload],
+            cute_pair_lane_math=False,
         )
         code = bound.to_code(bound.config_spec.normalized_config(config))
     device = next(
@@ -488,7 +489,11 @@ def test_a_carried_exp_whose_product_rounds_differently_is_recomputed() -> None:
         kernel = helion.kernel(third_softmax, backend="cute", static_shapes=True)
         bound = cpu_bind(kernel, (torch.empty(64, 512, dtype=torch.float16),))
         code = bound.to_code(
-            helion.Config(**THIRD_SOFTMAX_CONFIG, cute_reduction_reloads=["register"])
+            helion.Config(
+                **THIRD_SOFTMAX_CONFIG,
+                cute_reduction_reloads=["register"],
+                cute_pair_lane_math=False,
+            )
         )
     assert "cute.math.fma(" in code
     assert not re.search(r"cutlass\.Float32\(_fuse_cache_\d+\[", code)

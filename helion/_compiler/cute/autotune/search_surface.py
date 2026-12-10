@@ -2231,18 +2231,22 @@ def _normalize_gated_boolean(
     requirement: str,
     fix_invalid: bool,
     fill: bool = True,
+    default: bool = False,
 ) -> None:
-    """A boolean knob the search surface offers only when ``enabled``: off
-    (``False``) by default, and otherwise absent.  Where it is not offered an
-    explicit ``True`` is an error (``"{key} requires {requirement}"``)
-    unless ``fix_invalid``, and an explicit ``False``, the knob-off code
-    that every config the search produced spells out, is dropped: a tuned
-    config stays valid where its kernel no longer offers the knob (a larger
-    target, aliased arguments).  ``fill=False`` leaves an absent knob absent,
-    its default implied as the plain lowering booleans leave theirs, so a
-    config without it (a compiler seed) normalizes to itself."""
+    """A boolean knob the search surface offers only when ``enabled``, and
+    otherwise absent.  Where it is not offered, an explicit value other than
+    ``default`` or ``False`` is an error (``"{key} requires {requirement}"``)
+    unless ``fix_invalid``; ``False`` and ``default``, the values that the
+    configs a search produces spell out, are dropped: a tuned config stays
+    valid where its kernel no longer offers the knob (a larger target,
+    aliased arguments).  ``fill=False`` leaves an absent knob absent, its
+    default implied as the plain lowering booleans leave theirs, so a config
+    without it (a compiler seed) normalizes to itself.  ``default`` says no
+    more than which value is dropped: where the knob is offered, ``fill``
+    and ``fix_invalid`` still write ``False``."""
     if not enabled:
-        if config.get(key, False) is not False and not fix_invalid:
+        value = config.get(key, False)
+        if value is not False and value is not default and not fix_invalid:
             raise InvalidConfig(f"{key} requires {requirement}")
         config.pop(key, None)
         return
@@ -5675,6 +5679,8 @@ def normalize_knobs(
         ),
         fix_invalid=fix_invalid,
         fill=False,
+        # On where a config leaves it out (the lowering reads the offer).
+        default=True,
     )
     _normalize_gated_boolean(
         config,
@@ -7753,8 +7759,10 @@ def cute_flat_fields(
         if config_spec.cute_pair_lane_math_sites:
             # Packed fp32 exps, exact divisions and arithmetic over vector
             # lanes; bitwise identical, fewer instructions against more
-            # registers.
-            fields["cute_pair_lane_math"] = BooleanFragment()
+            # registers. On unless a config says otherwise, also where it
+            # leaves the knob out (``register_pair_lane_math_coverage`` has
+            # the measurements).
+            fields["cute_pair_lane_math"] = EnumFragment(choices=(True, False))
         if config_spec.cute_pipeline_row_packet_sites:
             # A looped sweep's other row packets issued a trip ahead beside
             # its first (``pipeline_inner_loads._other_packets``); bitwise

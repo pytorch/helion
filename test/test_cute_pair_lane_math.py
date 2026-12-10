@@ -18,14 +18,19 @@ large, tiny and -inf entries.
 from __future__ import annotations
 
 import ast
+import operator
 import textwrap
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute import half_extremum_folds
 from helion._compiler.cute import pair_lane_math
+from helion._compiler.cute.autotune.heuristics import _has_lanes_to_pair
+from helion._compiler.cute.autotune.heuristics import _register_knob_witnesses
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
@@ -34,9 +39,13 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import with_exact_division
+from helion.autotuner.compiler_coverage import CoverageDependency
+from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from helion.runtime.kernel import BoundKernel
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -48,6 +57,20 @@ ADD_PAIR = "cute.arch.add_packed_f32x2("
 SUB_PAIR = "cute.arch.sub_packed_f32x2("
 
 
+# Where the snippets' containers come from.  The pass follows a container
+# only where the kernel allocates or loads it (the forms of its input, in its
+# module docstring), which most snippets leave out: ``_run`` puts the binding
+# of each of these names in front of a snippet that reads the name and binds
+# it nowhere, and takes the bindings off the result.  The element types are
+# left unknown, so an element is fp32 only where a snippet converts it.
+_CONTAINERS = {
+    "frag": "cute.make_rmem_tensor(4, element_type)",
+    "other": "cute.make_rmem_tensor(4, element_type)",
+    "src": "cute.make_rmem_tensor(4, element_type)",
+    "packet": "cute.arch.load(ptr, vector_type)",
+}
+
+
 def _run(
     source: str,
     *,
@@ -56,17 +79,30 @@ def _run(
     tensor_dtypes: dict[str, str] | None = None,
     constants: dict[str, int] | None = None,
     parameters: frozenset[str] | None = None,
+    constexpr_parameters: frozenset[str] = frozenset(),
 ) -> str:
     body = ast.parse(textwrap.dedent(source)).body
+    names = [node for statement in body for node in ast.walk(statement)]
+    names = [node for node in names if isinstance(node, ast.Name)]
+    bound = {node.id for node in names if isinstance(node.ctx, ast.Store)}
+    bound |= parameters or frozenset()
+    read = {node.id for node in names} - bound
+    setup = ast.parse(
+        "\n".join(
+            f"{name} = {value}" for name, value in _CONTAINERS.items() if name in read
+        )
+    ).body
     body = pair_lane_math.pair_lane_math(
-        body,
+        setup + body,
         fast_math=fast_math,
         target_device_capability=capability,
         tensor_dtypes=tensor_dtypes,
         constants=constants,
         parameters=parameters,
+        constexpr_parameters=constexpr_parameters,
     )
-    return ast.unparse(ast.Module(body=body, type_ignores=[]))
+    assert all(map(operator.is_, body, setup))
+    return ast.unparse(ast.Module(body=body[len(setup) :], type_ignores=[]))
 
 
 def _same(source: str) -> str:
@@ -511,7 +547,9 @@ def test_lane_b_reads_through_a_list_or_an_alias_of_storage_lane_a_writes(
 ) -> None:
     # Lane ``b``'s exp reads ``frag`` through the list it is in or through an
     # alias of a view of it: run early, it would read the element before
-    # lane ``b``'s own store writes it.  A list of another fragment pairs.
+    # lane ``b``'s own store writes it.  So does a list of another fragment
+    # (a list that holds storage is not followed, ``_storage_followed``); a
+    # list of scalars pairs.
     source = """\
         frag = cute.make_rmem_tensor(2, cutlass.Float32)
         SETUP
@@ -522,7 +560,7 @@ def test_lane_b_reads_through_a_list_or_an_alias_of_storage_lane_a_writes(
         """
     shared = textwrap.dedent(source).replace("SETUP", setup).replace("READ", read)
     assert _run(shared) == _same(shared)
-    own = (
+    other = (
         textwrap.dedent(source)
         .replace(
             "SETUP",
@@ -530,7 +568,13 @@ def test_lane_b_reads_through_a_list_or_an_alias_of_storage_lane_a_writes(
         )
         .replace("READ", "frags[0][v]")
     )
-    assert EXP_PAIR in _run(own)
+    assert _run(other) == _same(other)
+    scalars = (
+        textwrap.dedent(source)
+        .replace("SETUP", "loads = [cutlass.Float32(a), cutlass.Float32(b)]")
+        .replace("READ", "loads[v]")
+    )
+    assert EXP_PAIR in _run(scalars)
 
 
 def test_an_exp_of_storage_written_through_its_list_is_not_reused() -> None:
@@ -1111,7 +1155,437 @@ def test_kernel_parameters_may_be_one_tensor() -> None:
             vals.append(e)
         """
     assert _run(source, parameters=frozenset({"x", "out", "vals"})) == _same(source)
-    assert EXP_PAIR in _run(source)
+    # A fragment the kernel allocates is no parameter's storage.
+    own = "x = cute.make_rmem_tensor(2, cutlass.Float32)\n" + textwrap.dedent(source)
+    assert EXP_PAIR in _run(own, parameters=frozenset({"out", "vals"}))
+
+
+@pytest.mark.parametrize(
+    ("holder", "read"),
+    # The ways a local name comes to hold the storage of a tensor ``{t}``
+    # (``_parameter_holders``), one case each.
+    [
+        ("seen = {t}", "seen[v]"),
+        ("seen = {t}[None]", "seen[v]"),
+        ("seen = [{t}]", "seen[0][v]"),
+        ("seen = [[{t}]]", "seen[0][0][v]"),
+        ("seen = [{t} if flag else other]", "seen[0][v]"),
+        ("seen = []\nseen.append({t})", "seen[0][v]"),
+        ("seen = [None]\nseen[0] = {t}", "seen[0][v]"),
+        ("held = {t}\nseen = [held]", "seen[0][v]"),
+        ("seen = [[None]]\nslot = seen[0]\nslot[0] = {t}", "seen[0][0][v]"),
+        ("seen = [cute.make_tensor({t}.iterator, {t}.layout)]", "seen[0][v]"),
+        ("seen = [[{t}] * 1]", "seen[0][0][v]"),
+        (
+            "seen = []\nr = seen.append(cute.make_tensor({t}.iterator, {t}.layout))",
+            "seen[0][v]",
+        ),
+        ("seen = [operator.mul([{t}], 1)]", "seen[0][0][v]"),
+        (
+            (
+                "seen = [None]\n"
+                "(seen,)[0][0] = cute.make_tensor({t}.iterator, {t}.layout)"
+            ),
+            "seen[0][v]",
+        ),
+    ],
+    ids=[
+        "alias",
+        "view",
+        "list",
+        "nested-list",
+        "choice",
+        "appended",
+        "stored",
+        "through-a-name",
+        "stored-through-an-element",
+        "view-built-by-a-call",
+        "repeated-list",
+        "appended-in-an-assignment",
+        "list-from-an-operator",
+        "stored-through-a-display",
+    ],
+)
+def test_a_name_holding_a_kernel_parameter_may_be_another_tensor_too(
+    holder: str, read: str
+) -> None:
+    # The exp reads ``x`` through a local name: lane ``b``'s read still
+    # follows its store into ``out``, which may be ``x``.  A fragment the
+    # kernel fills itself stays scalar too when it is read through such a
+    # name: the pass follows a fragment under its own name alone, where the
+    # read pairs.
+    loop = textwrap.dedent(
+        f"""\
+        for v in cutlass.range_constexpr(2):
+            out[v] = cutlass.Float32(1.0)
+            e = cute.math.exp(cutlass.Float32({read}))
+            vals.append(e)
+        """
+    )
+    source = holder.format(t="x") + "\n" + loop
+    assert _run(source, parameters=frozenset({"x", "out", "vals"})) == _same(source)
+    local = (
+        "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+        + holder.format(t="frag")
+        + "\n"
+        + loop
+    )
+    assert _run(local, parameters=frozenset({"out", "vals"})) == _same(local)
+    own = "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n" + loop.replace(
+        read, "frag[v]"
+    )
+    assert EXP_PAIR in _run(own, parameters=frozenset({"out", "vals"}))
+
+
+@pytest.mark.parametrize(
+    ("setup", "write", "read"),
+    [
+        # A fragment in a list, written through a name for the element.
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "frags = [frag]\n"
+                "slot = frags[0]"
+            ),
+            "slot[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        # An inner list, written through a name for it.
+        (
+            "rows = [[cutlass.Float32(0), cutlass.Float32(0)]]\nrow = rows[0]",
+            "row[v] = cutlass.Float32(1.0)",
+            "rows[0][v]",
+        ),
+        # A fragment a resident load fills is written like an allocation.
+        (
+            (
+                "frag = _cute_resident_load_vector(t, offset, 2)\n"
+                "frags = [frag]\n"
+                "slot = frags[0]"
+            ),
+            "slot[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        # A view of a fragment in a list, the fragment written by its name.
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "view = frag[None]\n"
+                "frags = [view]"
+            ),
+            "frag[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        (
+            (
+                "frag = _cute_resident_load_vector(t, offset, 2)\n"
+                "frags = [frag[None]]\n"
+                "slot = frags[0]"
+            ),
+            "slot[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        # The element taken through an alias of the list.
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "frags = [frag]\n"
+                "alias = frags\n"
+                "slot = alias[0]"
+            ),
+            "slot[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        # A table the kernel does not assign: an element of it taken through
+        # an alias, or as a view through ``operator.getitem``.
+        (
+            "alias = table\nslot = alias[0]",
+            "slot[v] = cutlass.Float32(1.0)",
+            "table[0][v]",
+        ),
+        (
+            "slot = operator.getitem(table[0], None)",
+            "slot[v] = cutlass.Float32(1.0)",
+            "table[0][v]",
+        ),
+        # A view by an index that is no literal: a coordinate a call builds,
+        # a name bound to ``None`` or to a tuple with one.
+        (
+            (
+                "frag = cute.make_rmem_tensor((2, 1), cutlass.Float32)\n"
+                "frags = [frag[cute.append((None,), 0)]]"
+            ),
+            "frag[v, 0] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "coord = None\n"
+                "frags = [frag[coord]]"
+            ),
+            "frag[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        (
+            (
+                "frag = cute.make_rmem_tensor((2, 1), cutlass.Float32)\n"
+                "idx = (None, 0)\n"
+                "frags = [frag[idx]]"
+            ),
+            "frag[v, 0] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "coord = None\n"
+                "view = frag[coord]"
+            ),
+            "view[v] = cutlass.Float32(1.0)",
+            "frag[v]",
+        ),
+        # ``cutlass.Array`` allocates; it converts nothing to a scalar.
+        (
+            (
+                "frag = cutlass.Array(cutlass.Float32, 2)\n"
+                "frags = [frag]\n"
+                "slot = frags[0]"
+            ),
+            "slot[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        # A fragment stored into a list that was a display of ``None``.
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "holder = [None]\n"
+                "holder[0] = frag\n"
+                "frags = [holder[0]]"
+            ),
+            "frag[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        # A name the kernel does not assign, in a list.
+        (
+            "seen = [table]\nslot = seen[0][0]",
+            "slot[v] = cutlass.Float32(1.0)",
+            "seen[0][0][v]",
+        ),
+        # A name the kernel does not assign, as an index: it may be ``None``.
+        (
+            ("frag = cute.make_rmem_tensor(2, cutlass.Float32)\nview = frag[COORD]"),
+            "view[v] = cutlass.Float32(1.0)",
+            "frag[v]",
+        ),
+        # A slice of a list of packets is a list, not a packet.
+        (
+            (
+                "p0 = cute.arch.load(ptr, vector_type)\n"
+                "packets = []\n"
+                "packets.append(p0)\n"
+                "packets.append(cute.arch.load(ptr, vector_type))\n"
+                "span = slice(None)\n"
+                "copied = packets[span]\n"
+                "seen = [copied]\n"
+                "slot = seen[0]"
+            ),
+            "slot[v] = p0",
+            "seen[0][v][0]",
+        ),
+        # A packet list's element replaced through an alias of the list, a
+        # plain one or one taken out of a display.
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "items = []\n"
+                "alias = items\n"
+                "alias.append(cute.arch.load(ptr, vector_type))\n"
+                "items[0] = frag\n"
+                "frags = [alias[0]]\n"
+                "slot = frags[0]"
+            ),
+            "slot[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "items = []\n"
+                "alias = (items,)[0]\n"
+                "alias.append(cute.arch.load(ptr, vector_type))\n"
+                "items[0] = frag\n"
+                "frags = [alias[0]]\n"
+                "slot = frags[0]"
+            ),
+            "slot[v] = cutlass.Float32(1.0)",
+            "frags[0][v]",
+        ),
+        # A parameter is no integer index, though the kernel assigns it one
+        # later (and though a host literal has its name: ``constants``
+        # below).
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "view = frag[vals_index]\n"
+                "vals_index = 0"
+            ),
+            "view[v] = cutlass.Float32(1.0)",
+            "frag[v]",
+        ),
+        # A list of packets taken out of a list and written under that name.
+        (
+            (
+                "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "items = [cute.arch.load(ptr, vector_type)]\n"
+                "box = [items]\n"
+                "alias = box[0]\n"
+                "alias[0] = frag"
+            ),
+            "frag[v] = cutlass.Float32(1.0)",
+            "items[0][v]",
+        ),
+    ],
+    ids=[
+        "listed-fragment",
+        "inner-list",
+        "resident-fragment",
+        "listed-view",
+        "listed-view-of-a-resident-fragment",
+        "aliased-list",
+        "aliased-table",
+        "getitem-view-of-a-table",
+        "view-by-a-call",
+        "view-by-a-name",
+        "view-by-a-tuple",
+        "fragment-written-through-a-view-by-a-name",
+        "array",
+        "stored-into-a-display",
+        "unassigned-name-in-a-list",
+        "unassigned-name-as-an-index",
+        "slice-of-a-packet-list",
+        "packet-list-written-through-an-alias",
+        "packet-list-written-through-a-display-alias",
+        "parameter-as-an-index",
+        "list-taken-out-of-a-list",
+    ],
+)
+def test_an_element_of_a_list_written_under_another_name_keeps_its_place(
+    setup: str, write: str, read: str
+) -> None:
+    # No parameter here: lane ``b``'s read of the list follows lane ``b``'s
+    # store through the name that holds the list's element.
+    source = f"""\
+{setup}
+for v in cutlass.range_constexpr(2):
+    {write}
+    e = cute.math.exp(cutlass.Float32({read}))
+    vals.append(e)
+"""
+    parameters = frozenset({"vals", "vals_index"})
+    assert _run(source, parameters=parameters) == _same(source)
+    stale = {"vals_index": 0}
+    assert _run(source, parameters=parameters, constants=stale) == _same(source)
+
+
+@pytest.mark.parametrize("forward", ["p", "cutlass.Float32(p)"])
+def test_a_product_forwarded_past_the_loop_may_feed_a_sum_there(forward: str) -> None:
+    # ``last`` holds the final lane's product after the loop, where NVVM
+    # contracts it into the sum: packed, it would round on its own.
+    source = f"""\
+        w = cutlass.Float32(wp)
+        for v in cutlass.range_constexpr(2):
+            p = cutlass.Float32(packet[v]) * w
+            last = {forward}
+        r = last + b
+        """
+    assert _run(source) == _same(source)
+    # Forwarded to a name that dies with the lane, the product pairs.
+    assert MUL_PAIR in _run(source.replace("r = last + b", "r = b"))
+
+
+def test_an_exp_of_a_call_with_effects_is_evaluated_each_time() -> None:
+    # Each exp runs its atomic: neither is taken out of its expression, and
+    # the second is no reuse of the first.  The packet's exp still pairs.
+    atomic = "cute.math.exp(cutlass.Float32(cute.arch.atomic_add(ptr, one)))"
+    source = f"""\
+        acc = cutlass.Float32(0)
+        for v in cutlass.range_constexpr(2):
+            old = {atomic}
+            s = old + {atomic}
+            e = cute.math.exp(cutlass.Float32(packet[v]))
+            acc = acc + e + s
+        """
+    code = _run(source)
+    assert code.count("cute.arch.atomic_add(ptr, one)") == 4, code
+    assert code.count(EXP_PAIR) == 1 and "_helion_paired_call" not in code, code
+    for lane in ("old", "old_b"):
+        assert f"s{lane[3:]} = {lane} + {atomic}" in code, code
+
+
+def test_an_assignment_with_effects_touches_what_its_call_sees() -> None:
+    # ``buf.append`` in the value of an assignment changes what ``buf[-1]``
+    # reads: the second exp is no reuse of the first, and neither read of
+    # ``buf`` moves.  The packet's exp still pairs.
+    source = """\
+        buf = [cutlass.Float32(0)]
+        acc = cutlass.Float32(0)
+        for v in cutlass.range_constexpr(2):
+            old = cute.math.exp(cutlass.Float32(buf[-1]))
+            ignored = buf.append(cutlass.Float32(1))
+            s = old + cute.math.exp(cutlass.Float32(buf[-1]))
+            e = cute.math.exp(cutlass.Float32(packet[v]))
+            acc = acc + e + s
+        """
+    code = _run(source)
+    assert code.count("cute.math.exp(cutlass.Float32(buf[-1]))") == 4, code
+    assert code.count(EXP_PAIR) == 1, code
+
+
+def test_an_exp_of_storage_that_is_not_followed_is_not_reused() -> None:
+    # ``seen`` holds a view of ``x`` that a call built: its storage is not
+    # followed, so the second exp is no reuse of the first across the store
+    # into ``out`` (which may be ``x``), as neither read of it moves.
+    source = """\
+        seen = [cute.make_tensor(x.iterator, x.layout)]
+        acc = cutlass.Float32(0)
+        for v in cutlass.range_constexpr(2):
+            old = cute.math.exp(cutlass.Float32(seen[0][v]))
+            out[v] = cutlass.Float32(1)
+            s = old + cute.math.exp(cutlass.Float32(seen[0][v]))
+            e = cute.math.exp(cutlass.Float32(packet[v]))
+            acc = acc + e + s
+        """
+    code = _run(source, parameters=frozenset({"x", "out"}))
+    assert code.count(EXP_PAIR) == 1, code
+    for lane in ("2 * v_pair", "2 * v_pair + 1"):
+        read = f"cute.math.exp(cutlass.Float32(seen[0][{lane}]))"
+        assert code.count(read) == 2, code
+
+
+def test_an_exp_stays_behind_an_effect_of_its_own_expression() -> None:
+    # The atomic runs before the read of ``x[v]`` beside it: the exp is not
+    # taken out ahead of the statement, where it would read ``x`` before
+    # the increment.  One under the call with effects is (the append runs
+    # after its operand either way), and the packet's exp still pairs.
+    statement = (
+        "{s} = cutlass.Float32(cute.arch.atomic_add(x.iterator + {at}, one))"
+        " + cute.math.exp(cutlass.Float32(x[{v}]))"
+    )
+    source = f"""\
+        acc = cutlass.Float32(0)
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            {statement.format(s="s", at="v", v="v")}
+            vals.append(cute.math.exp(cutlass.Float32(frag[v])) + s)
+            e = cute.math.exp(cutlass.Float32(packet[v]))
+            acc = acc + e
+        """
+    code = _run(source)
+    assert statement.format(s="s", at="2 * v_pair", v="2 * v_pair") in code, code
+    assert statement.format(s="s_b", at="(2 * v_pair + 1)", v="2 * v_pair + 1") in code
+    assert code.count(EXP_PAIR) == 2, code
+    assert "vals.append(_helion_paired_call + s)" in code, code
 
 
 @pytest.mark.parametrize(
@@ -1199,6 +1673,975 @@ def test_a_read_through_a_display_of_packets_pairs_unless_one_is_written() -> No
         .replace("WRITE", "vec1[v % 2] = cutlass.Float32(src[v])")
     )
     assert _run(written) == _same(written)
+
+
+# --------------------------------------------------------------------------
+# The forms of the input (the pass's module docstring)
+# --------------------------------------------------------------------------
+
+_READ = """\
+SETUP
+for v in cutlass.range_constexpr(2):
+    e = cute.math.exp(cutlass.Float32(READ))
+    vals.append(e)
+"""
+
+
+def _reading(setup: str, read: str) -> str:
+    return _READ.replace("SETUP", setup).replace("READ", read)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "def fill():\n    frag[0] = cutlass.Float32(1.0)",
+        "squares = [n * n for n in sizes]",
+        "total = (count := 2) + 1",
+        "count += 1",
+        "del scratch",
+        "with scope:\n    pass",
+        "fill(*rows)",
+        "fill(**options)",
+        "first = second = cutlass.Float32(1.0)",
+        "rows[0][0] = cutlass.Float32(1.0)",
+        "(low, high)[0] = cutlass.Float32(1.0)",
+        "for low, high in bounds:\n    pass",
+        "cute = other_module",
+        "abs, low = bounds()",
+        "for cutlass in modules:\n    pass",
+        "combine = lambda operator, b: b",
+        "_cute_load_v16b_if = fill",
+        "_cute_inline_asm_elementwise = fill",
+        "float = fill",
+        "combine = lambda a, b, lane=count: a + b",
+        "combine = lambda a, *rest: a",
+    ],
+    ids=[
+        "nested-function",
+        "comprehension",
+        "walrus",
+        "augmented-assignment",
+        "del",
+        "with",
+        "starred-argument",
+        "double-starred-argument",
+        "two-targets",
+        "store-through-an-index-chain",
+        "store-through-a-display",
+        "unpacking-loop-target",
+        "module-assigned",
+        "builtin-unpacked",
+        "module-as-a-loop-variable",
+        "module-as-a-lambda-parameter",
+        "helper-assigned",
+        "producer-assigned",
+        "conversion-assigned",
+        "lambda-default",
+        "lambda-starred-parameter",
+    ],
+)
+def test_a_kernel_outside_the_forms_of_the_input_stays_as_it_is(statement: str) -> None:
+    # The pass knows what a statement can change only for the statements
+    # and expressions the printer emits: a kernel with any other, or one
+    # that binds a name the pass reads as the module's, is returned as it
+    # is.  The loop pairs beside a statement of the forms.
+    setup = "frag = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+    source = _reading(setup + statement, "frag[v]")
+    assert _run(source) == _same(source)
+    assert EXP_PAIR in _run(_reading(setup + "fill(rows)", "frag[v]"))
+
+
+_FRAGMENT = "frag = cute.make_rmem_tensor(2, cutlass.Float32)"
+_PACKET = "vec = cute.arch.load(ptr, vector_type)"
+_SCALARS = "loads = [cutlass.Float32(a), cutlass.Float32(b)]"
+
+
+@pytest.mark.parametrize(
+    ("setup", "read"),
+    [
+        (_FRAGMENT, "frag[v]"),
+        ("frag = _cute_resident_load_vector(t, offset, 2)", "frag[v]"),
+        (_FRAGMENT + "\nfrag[0] = cutlass.Float32(c)\nfirst = frag[0]", "frag[v]"),
+        (_PACKET, "vec[v]"),
+        (_PACKET + "\nalias = vec", "alias[v]"),
+        (
+            _PACKET + "\nother_vec = cute.arch.load(ptr, vector_type)",
+            "(vec, other_vec)[0][v]",
+        ),
+        (_SCALARS, "loads[v]"),
+        ("flags = [operator.eq(a, 0.0), operator.lt(b, c)]", "flags[v]"),
+        (_SCALARS + "\nloads.append(cutlass.Float32(c))\nloads[0] = c > 0", "loads[v]"),
+        (
+            "packets = []\npackets.append(cute.arch.load(ptr, vector_type))\nvec = packets[0]",
+            "vec[v]",
+        ),
+    ],
+    ids=[
+        "fragment",
+        "resident-fragment",
+        "fragment-stored-and-read",
+        "packet",
+        "packet-by-another-name",
+        "display-of-packets",
+        "list-of-scalars",
+        "list-of-comparisons",
+        "list-appended-and-stored",
+        "packet-out-of-a-list",
+    ],
+)
+def test_a_container_of_the_three_kinds_is_read_early(setup: str, read: str) -> None:
+    assert EXP_PAIR in _run(_reading(setup, read), parameters=frozenset({"vals"}))
+
+
+@pytest.mark.parametrize(
+    ("setup", "read"),
+    [
+        # A name the kernel does not bind, or binds to something else.
+        ("pass", "table[v]"),
+        ("table = make_table()", "table[v]"),
+        (_FRAGMENT + "\nfrag = spare", "frag[v]"),
+        ("for frag in fragments:\n    pass", "frag[v]"),
+        ("frag, rest = split()", "frag[v]"),
+        # A fragment that occurs other than as an element read or store.
+        (_FRAGMENT + "\nfill(frag)", "frag[v]"),
+        (_FRAGMENT + "\nkeep = frag", "frag[v]"),
+        (_FRAGMENT + "\nshape = frag.shape", "frag[v]"),
+        (_FRAGMENT + "\nfrags = [frag]", "frag[v]"),
+        (_FRAGMENT + "\nrow = frag[0][0]", "frag[v]"),
+        (_FRAGMENT + "\nhalf = frag[span]", "frag[v]"),
+        (_FRAGMENT + "\nrow = operator.getitem(frag, 0)", "frag[v]"),
+        (_FRAGMENT + "\npick = lambda v: frag[v]", "frag[v]"),
+        # A packet that is stored through, or bound to what is none.
+        (_PACKET + "\nvec[0] = cutlass.Float32(c)", "vec[v]"),
+        (_PACKET + "\nvec = spare", "vec[v]"),
+        (_FRAGMENT + "\nvec = frag", "vec[v]"),
+        (
+            "mixed = [cute.arch.load(ptr, vector_type), cutlass.Float32(c)]\nvec = mixed[0]",
+            "vec[v]",
+        ),
+        # A list that occurs another way, or holds storage.
+        (_SCALARS + "\ncount = len(loads)", "loads[v]"),
+        (_SCALARS + "\nmore = loads + loads", "loads[v]"),
+        (_SCALARS + "\nfirst = loads[0][0]", "loads[v]"),
+        (_SCALARS + "\nr = loads.append(cutlass.Float32(c))", "loads[v]"),
+        (_FRAGMENT + "\nloads = [cutlass.Float32(a), frag[0:1]]", "loads[v]"),
+    ],
+    ids=[
+        "unbound",
+        "bound-to-a-call",
+        "also-bound-to-a-name",
+        "loop-variable",
+        "unpacked",
+        "passed-to-a-call",
+        "aliased",
+        "attribute",
+        "listed",
+        "element-indexed-further",
+        "index-of-unknown-kind",
+        "read-by-a-function",
+        "read-in-a-lambda",
+        "packet-stored-through",
+        "packet-also-bound-to-a-name",
+        "name-of-a-fragment",
+        "element-of-a-mixed-list",
+        "list-passed-to-a-call",
+        "list-in-arithmetic",
+        "list-element-indexed-further",
+        "list-appended-in-an-assignment",
+        "list-holding-a-view",
+    ],
+)
+def test_a_container_outside_the_three_kinds_is_read_in_place(
+    setup: str, read: str
+) -> None:
+    # Each is a container some name, call or closure other than its own may
+    # reach, or may be for all the kernel shows: lane ``b``'s read of it
+    # does not move, so nothing pairs.
+    source = _reading(setup, read)
+    assert _run(source, parameters=frozenset({"vals"})) == _same(source)
+
+
+@pytest.mark.parametrize(
+    ("setup", "change", "operand"),
+    # What lane ``a``'s last statement changes, and how ``x`` reads it
+    # without an element read: an attribute, a list as a whole, the ways a
+    # name comes to hold that list, and the ways the list is written under
+    # another name (one case each).
+    [
+        ("pass", "adjust(holder)", "cutlass.Float32(holder.scale)"),
+        ("pass", "done.append(c)", "cutlass.Float32(operator.eq(done, todo))"),
+        ("pass", "done.append(c)", "cutlass.Float32(done == todo)"),
+        ("pass", "table[0] = c", "cutlass.Float32(table == todo)"),
+        ("keep = done", "done.append(c)", "cutlass.Float32(keep == todo)"),
+        ("keep = (done,)[0]", "done.append(c)", "cutlass.Float32(keep == todo)"),
+        (
+            "keep = done if flag else todo",
+            "done.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        ("keep = flag and done", "done.append(c)", "cutlass.Float32(keep == todo)"),
+        ("keep = pick(done)", "done.append(c)", "cutlass.Float32(keep == todo)"),
+        (
+            "keep = cute.arch.warp_reduction(done, pick, threads_in_group=1)",
+            "done.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = holder.items",
+            "holder.items.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        ("keep, spare = done, c", "done.append(c)", "cutlass.Float32(keep == todo)"),
+        (
+            "for keep in (done,):\n    pass",
+            "done.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = done + done\nmore = keep",
+            "keep.append(c)",
+            "cutlass.Float32(more == todo)",
+        ),
+        (
+            "keep = [] + []\nwriter = keep",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = list()\nwriter = keep",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = make()\nwriter = keep if flag else done",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = make()\nwriter = pick(keep)",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = make()\nboxes = (keep,)\nwriter = boxes[0]",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = make()\nmore = keep + keep\nwriter = more[0]",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = make()\nbox = [None]\nbox[0] = keep\nwriter = box[0]",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            "keep = make()\nbox = []\nbox.append(keep)\nwriter = box[0]",
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            (
+                "keep = make()\nbox = [None]\nalias = box\nalias[0] = keep\n"
+                "writer = box[0]"
+            ),
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        (
+            (
+                "keep = make()\nbox = [None]\nfirst = box\nsecond = box\n"
+                "first[0] = keep\nwriter = second[0]"
+            ),
+            "writer.append(c)",
+            "cutlass.Float32(keep == todo)",
+        ),
+        ("writer = TABLE", "writer.append(c)", "cutlass.Float32(TABLE == todo)"),
+    ],
+    ids=[
+        "attribute",
+        "list-in-a-call",
+        "list-compared",
+        "module-table-stored-into",
+        "alias",
+        "element-of-a-display",
+        "arm-of-a-selection",
+        "operand-of-a-boolean",
+        "result-of-a-call",
+        "result-of-a-reduction-over-one-lane",
+        "attribute-of-storage",
+        "unpacked",
+        "loop-variable",
+        "alias-of-a-sum-of-lists",
+        "written-through-an-alias",
+        "call-result-written-through-an-alias",
+        "written-through-an-arm-of-a-selection",
+        "written-through-the-result-of-a-call",
+        "written-through-an-element-of-a-display",
+        "written-through-an-element-of-a-sum",
+        "written-through-an-element-it-was-stored-into",
+        "written-through-an-element-it-was-appended-to",
+        "written-through-an-element-an-alias-stored-it-into",
+        "written-through-an-element-of-another-alias",
+        "module-table-written-through-an-alias",
+    ],
+)
+def test_a_statement_that_reads_more_than_names_and_elements_keeps_its_place(
+    setup: str, change: str, operand: str
+) -> None:
+    # Lane ``b``'s ``x`` reads what lane ``a``'s last statement has just
+    # changed, and no element read shows it.
+    source = f"""\
+frag = cute.make_rmem_tensor(2, cutlass.Float32)
+done = []
+{setup}
+for v in cutlass.range_constexpr(2):
+    x = cutlass.Float32(frag[v]) * {operand}
+    e = cute.math.exp(cutlass.Float32(x))
+    vals.append(e)
+    {change}
+"""
+    assert _run(source) == _same(source)
+    assert EXP_PAIR in _run(source.replace(operand, "cutlass.Float32(scale)"))
+
+
+def test_an_exp_of_more_than_names_and_elements_is_not_reused() -> None:
+    # ``adjust(spare)`` may change what ``holder.scale`` reads, so the second
+    # exp is no repeat of ``old``, and neither moves; the sum beside them
+    # pairs and rewrites the loop.  An exp of a name pairs and is reused.
+    source = """\
+        c = cutlass.Float32(cp)
+        frag = cute.make_rmem_tensor(2, cutlass.Float32)
+        for v in cutlass.range_constexpr(2):
+            old = cute.math.exp(cutlass.Float32(OPERAND))
+            adjust(spare)
+            y = old + cute.math.exp(cutlass.Float32(OPERAND))
+            s = cutlass.Float32(frag[v]) + c
+            vals.append(y)
+            vals.append(s)
+        """
+    held = _run(source.replace("OPERAND", "holder.scale"))
+    assert ADD_PAIR in held, held
+    assert held.count("cute.math.exp(cutlass.Float32(holder.scale))") == 4, held
+    plain = _run(source.replace("OPERAND", "scale"))
+    assert ADD_PAIR in plain and "cute.math.exp(" not in plain, plain
+
+
+def test_a_parameter_is_not_the_host_literal_of_its_name() -> None:
+    # ``constants`` may hold a literal the host assigns to a name that is
+    # also a parameter of the kernel, after the launch as well: the
+    # parameter is what the launch passes.  Taken for the literal 1, ``t``
+    # would be ``x`` and its sum would pair, where NVVM fuses the product
+    # ``x * n`` into it.
+    source = """\
+        c = cutlass.Float32(cp)
+        frag = cute.arch.load(ptr, vector_type)
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(frag[v])
+            t = x * cutlass.Float32(n)
+            s = t + c
+            vals.append(cutlass.BFloat16(s))
+        """
+    parameters = frozenset({"cp", "ptr", "vector_type", "n", "vals"})
+    stale = {"n": 1}
+    assert _run(source, parameters=parameters, constants=stale) == _same(source)
+    # A constexpr parameter is a number of unknown value when the kernel is
+    # traced, whatever ``constants`` says: 1, for all the pass knows.
+    assert _run(
+        source,
+        parameters=parameters,
+        constexpr_parameters=frozenset({"n"}),
+        constants={"n": 3},
+    ) == _same(source)
+    # The module's constant of that name is the literal: 3 folds nowhere, so
+    # the product feeds its sum as a product and neither pairs; 1 folds, and
+    # the sum of the loaded lane pairs.
+    module = parameters - {"n"}
+    assert _run(source, parameters=module, constants={"n": 3}) == _same(source)
+    assert ADD_PAIR in _run(source, parameters=module, constants={"n": 1})
+
+
+@pytest.mark.parametrize(
+    ("setup", "parameter", "paired"),
+    [
+        ("factor = 1", True, False),
+        ("factor = 1", False, False),
+        (
+            "if flag:\n    factor = 1\nelse:\n    factor = cutlass.Float32(fp)",
+            False,
+            False,
+        ),
+        ("factor = 1 if flag else cutlass.Float32(fp)", False, False),
+        ("factor = flag and 1", False, False),
+        ("factor = (1.0, cutlass.Float32(fp))[choice]", False, False),
+        ("factor = 1 if True else cutlass.Float32(fp)", False, False),
+        ("factor = 1.0 if mask else cutlass.Float32(1)", False, False),
+        ("factor = cutlass.Int32(1)", False, False),
+        ("factor = float(1)", False, False),
+        ("factor = min(1, 2)", False, False),
+        ("factor = cute.size(table)", False, False),
+        ("factor = table.scale", False, False),
+        ("factor, spare = 1, 2", False, False),
+        ("for factor in (1.0, 2.0):\n    pass", False, False),
+        ("factors = [1.0, 2.0]\nfactor = factors[0]", False, False),
+        (
+            (
+                "ones = cute.make_rmem_tensor(1, cutlass.Float32)\n"
+                "ones[0] = cutlass.Float32(1.0)\n"
+                "factor = ones[0]"
+            ),
+            False,
+            False,
+        ),
+        ("factor = TABLE[0]", False, False),
+        ("factor = len([cutlass.Float32(fp)])", False, False),
+        ("factor = True or mask or 0", False, False),
+        ("factor = mask or 1", False, False),
+        ("factor = mask and 1", False, False),
+        ("factor = cutlass.Boolean(2)", False, False),
+        ("factor = 1e-50 / 1e-50", False, False),
+        ("factor = cutlass.Float32(fp) ** 0", False, False),
+        ("factor = 1 + (cute.arch.lane_idx() & 0)", False, False),
+        ("factor = cute.arch.lane_idx() * 0 + 1", False, False),
+        ("factor = 1 + cute.arch.lane_idx() % 1", False, False),
+        ("factor = cute.arch.lane_idx() == cute.arch.lane_idx()", False, False),
+        ("for factor in range(1, 2):\n    pass", False, False),
+        (
+            (
+                "factor = cutlass.Float32(fp)\n"
+                "for factor in cutlass.range_constexpr(1, 2):\n    pass"
+            ),
+            False,
+            False,
+        ),
+        ("items = (1.0, cutlass.Float32(fp))\nfactor, spare = items", False, False),
+        (
+            "items = (1.0, cutlass.Float32(fp))\nfor factor in items:\n    pass",
+            False,
+            False,
+        ),
+        ("factor = 3", False, True),
+        ("factor = float('inf')", False, True),
+        (
+            (
+                "total = cutlass.Float32(0)\n"
+                "for step in cutlass.range_constexpr(2):\n"
+                "    total = total + cutlass.Float32(fp)\n"
+                "factor = total / cutlass.Float32(8)"
+            ),
+            False,
+            True,
+        ),
+        ("factor = cutlass.Float32(vector[0])", False, True),
+        ("factor = 0.0 if flag else cutlass.Float32(fp)", False, True),
+        ("factor = 1 if mask else cutlass.Float32(fp)", False, True),
+        ("factor = cutlass.Float32(fp)", True, True),
+    ],
+    ids=[
+        "parameter-assigned-one",
+        "local-of-one",
+        "one-on-one-path",
+        "one-in-a-conditional-expression",
+        "one-in-a-boolean-expression",
+        "item-of-an-indexed-display",
+        "one-behind-a-literal-test",
+        "one-in-both-arms-of-a-select",
+        "conversion-of-one",
+        "builtin-of-one",
+        "builtin-of-constants",
+        "call-of-unknown-result",
+        "attribute",
+        "unpacked-one",
+        "loop-over-a-display",
+        "element-of-a-list-holding-one",
+        "element-of-a-fragment-holding-one",
+        "element-of-the-module-s-data",
+        "builtin-that-ignores-its-operand",
+        "boolean-its-first-operand-decides",
+        "one-behind-a-device-value-in-a-boolean",
+        "one-in-a-boolean-of-a-device-value",
+        "truth-value-of-two",
+        "quotient-of-numbers-that-round-to-zero",
+        "power-of-zero",
+        "one-more-than-a-device-value-masked-by-zero",
+        "one-more-than-a-device-value-times-zero",
+        "one-more-than-a-device-value-modulo-one",
+        "device-value-compared-with-itself",
+        "index-of-a-device-loop",
+        "index-of-a-traced-loop-beside-a-device-value",
+        "unpacked-from-a-name",
+        "loop-over-a-name",
+        "local-of-three",
+        "local-of-infinity",
+        "running-sum-from-zero",
+        "lane-of-a-packet",
+        "zero-in-a-conditional-expression",
+        "one-in-a-select-on-a-device-value",
+        "parameter-assigned-a-lane",
+    ],
+)
+def test_a_name_that_may_be_one_may_fold_a_product_away(
+    setup: str, parameter: bool, paired: bool
+) -> None:
+    # Where ``factor`` is the Python 1 when the kernel is traced, NVVM
+    # folds ``m * 1`` to ``m`` and fuses ``m``'s product into the sum, so
+    # ``m`` stays scalar wherever a value of ``factor`` may be such a
+    # constant: also beside the caller's value of a parameter the kernel
+    # assigns, beside the value of another path or arm (``flag`` is a
+    # constexpr parameter), behind a conversion or a builtin, read back
+    # from a container, and wherever the pass cannot show a device value (a
+    # call it does not know, an attribute, the module's data).  An operand
+    # that does not decide the result hides no constant: a builtin of a
+    # list's length, a boolean expression (one of its operands, whichever
+    # stand before it), a truth value (1 for any nonzero constant), Python
+    # arithmetic of numbers that fp32 rounds to zero, a power of zero.  The
+    # index of a loop is a number in each trip that is traced or unrolled,
+    # and a name unpacked from or looping over a name is an item of what
+    # that holds.  A constant that is plainly no 1 folds nowhere, a running
+    # sum that starts at zero among them, nor does a device value: a lane
+    # of a packet, a select on a device value (``mask``) with a device arm.
+    assert _factor_pairs(setup, parameter=parameter) is paired
+
+
+_FACTOR_PARAMETERS = frozenset(
+    {"wp", "bp", "fp", "flag", "mask", "choice", "ptr", "vector_type", "vals"}
+    | {"xs", "lane"}
+)
+
+
+def _factor_pairs(setup: str, *, parameter: bool = False) -> bool:
+    """Whether the product ``m`` pairs where the lane loop multiplies it by
+    ``factor``, which ``setup`` binds, ahead of a sum: it does unless
+    ``factor`` may be a 1 that folds the multiply away."""
+    source = f"""\
+w = cutlass.Float32(wp)
+b = cutlass.Float32(bp)
+frag = cute.arch.load(ptr, vector_type)
+vector = cute.arch.load(ptr, vector_type)
+{setup}
+for v in cutlass.range_constexpr(2):
+    x = cutlass.Float32(frag[v])
+    m = x * w
+    z = m * cutlass.Float32(factor)
+    t = z + b
+    vals.append(cutlass.BFloat16(t))
+"""
+    code = _run(
+        source,
+        parameters=_FACTOR_PARAMETERS | ({"factor"} if parameter else set()),
+        constexpr_parameters=frozenset({"flag", "choice"}),
+    )
+    return "m, m_b = " + MUL_PAIR in code
+
+
+_ONES = "ones = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+_SHARED = (
+    "buf = cute.make_tensor(cute.arch.alloc_smem(cutlass.Float32, 4), "
+    "cute.make_layout(4))\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("setup", "paired"),
+    # One case for each call or container the pass took for a device value
+    # without knowing what it returns or holds, and the producers it does
+    # know, each on a constant operand.
+    [
+        (
+            (
+                "factor = cute.arch.warp_reduction_sum(cutlass.Float32(1), "
+                "threads_in_group=1)"
+            ),
+            False,
+        ),
+        (
+            "factor = cute.arch.warp_reduction(cutlass.Float32(1), lambda a, b: a)",
+            False,
+        ),
+        (
+            (
+                "factor = _cute_grouped_reduce_warp(cutlass.Float32(1), 'sum', "
+                "cutlass.Float32(0), lane, pre=1, group_span=1)"
+            ),
+            False,
+        ),
+        (
+            (
+                "cols = _cute_grouped_reduce_shared_columns([cutlass.Float32(1)], 'sum', "
+                "cutlass.Float32(1), lane, lane, pre=1, group_span=span, group_count=1)\n"
+                "factor = cols[0]"
+            ),
+            False,
+        ),
+        ("factor = _cute_python_mod(7, 3)", False),
+        ("first, span, factor = _helion_k_uniform_cutoff(0.0)", False),
+        ("factor = cute.arch.block_dim()[0]", False),
+        ("factors = list((1.0,))\nfactor = factors[0]", False),
+        (_ONES + "ones.fill(1.0)\nfactor = ones[0]", False),
+        (_ONES + "fill_ones(ones)\nfactor = ones[0]", False),
+        (_ONES + "ones[0] = cutlass.Float32(1.0)\nfactor = ones.load()[0]", False),
+        (
+            _ONES + "ones[0] = cutlass.Float32(1.0)\n"
+            "sums = _cute_resident_sums(ones, 1)\nfactor = sums[0]",
+            False,
+        ),
+        (
+            _SHARED + "view = cute.make_tensor(buf.iterator, (4,))\n"
+            "buf[0] = cutlass.Float32(1.0)\nfactor = view[0]",
+            False,
+        ),
+        ("alias = xs\nalias[0] = cutlass.Float32(1.0)\nfactor = xs[0]", False),
+        ("xs[0] = cutlass.Float32(1.0)\nfactor = (xs if flag else xs)[0]", False),
+        ("xs[0] = cutlass.Float32(1.0)\nfactor = (xs.iterator + 0).load()", False),
+        (
+            (
+                "(xs.iterator + 0).store(cutlass.Float32(1.0))\n"
+                "factor = (xs.iterator + 0).load()"
+            ),
+            False,
+        ),
+        (
+            (
+                "first = xs.iterator + 0\nfirst.store(cutlass.Float32(1.0))\n"
+                "factor = (xs.iterator + 0).load()"
+            ),
+            False,
+        ),
+        (
+            (
+                "cute.make_ptr(cutlass.Float32, address).store(cutlass.Float32(1.0))\n"
+                "factor = (xs.iterator + 0).load()"
+            ),
+            False,
+        ),
+        ("factor = cute.arch.warp_reduction_sum(cutlass.Float32(1))", True),
+        (
+            (
+                "factor = cute.arch.warp_reduction_sum(cutlass.Float32(1), "
+                "threads_in_group=2)"
+            ),
+            True,
+        ),
+        (
+            (
+                "factor = cute.arch.warp_reduction_max(cutlass.Float32(1), "
+                "op=_cute_nan_max, threads_in_group=32)"
+            ),
+            True,
+        ),
+        ("factor = cutlass.Float32(cute.arch.thread_idx()[0])", True),
+        ("tid = cute.arch.thread_idx()\nfactor = cutlass.Float32(tid[0])", True),
+        (
+            (
+                "factor = _cute_grouped_reduce_shared_two_stage(cutlass.Float32(1), "
+                "'sum', cutlass.Float32(0), lane, lane, lane, pre=1, group_span=64, "
+                "group_count=1)"
+            ),
+            True,
+        ),
+        (
+            (
+                "factor = _cute_inline_asm_elementwise((cutlass.Float32(1),), "
+                "asm='mov.b32 $0, $1;', constraints='=r,r', dtype=cutlass.Float32)"
+            ),
+            True,
+        ),
+        (
+            (
+                "cols = _cute_grouped_reduce_shared_columns([cutlass.Float32(1)], 'sum', "
+                "cutlass.Float32(1), lane, lane, pre=8, group_span=16, group_count=1)\n"
+                "factor = cols[0]"
+            ),
+            True,
+        ),
+        (_SHARED + "buf[0] = cutlass.Float32(fp)\nfactor = buf[0]", True),
+        (
+            _ONES + "ones[0] = cutlass.Float32(fp)\n"
+            "sums = _cute_resident_sums(ones, 256)\nfactor = sums[0]",
+            True,
+        ),
+        (
+            _ONES + "ones.fill(cutlass.Float32(0))\n"
+            "ones[0] = cutlass.Float32(fp)\nfactor = ones[0]",
+            True,
+        ),
+        ("factor = (xs.iterator + 0).load()", True),
+    ],
+    ids=[
+        "reduction-over-one-lane",
+        "reduction-by-an-unknown-combine",
+        "grouped-reduction-over-one-lane",
+        "column-reduction-over-an-unknown-span",
+        "helper-of-constants",
+        "helper-result-unpacked",
+        "function-of-cute-arch-off-the-list",
+        "element-of-a-list-a-call-returns",
+        "element-of-a-filled-fragment",
+        "element-of-a-fragment-given-to-a-call",
+        "vector-load-of-a-fragment",
+        "sums-over-one-thread-of-a-fragment-holding-one",
+        "view-of-shared-memory-written-under-another-name",
+        "tensor-parameter-stored-through-an-alias",
+        "tensor-parameter-read-through-a-selection",
+        "scalar-load-behind-an-element-store",
+        "scalar-load-behind-a-scalar-store",
+        "scalar-load-behind-a-store-through-a-named-pointer",
+        "scalar-load-behind-a-store-through-a-made-pointer",
+        "reduction-over-a-warp",
+        "reduction-over-two-lanes",
+        "maximum-over-a-warp",
+        "thread-index",
+        "thread-index-of-a-named-tuple",
+        "reduction-read-from-shared-memory",
+        "inline-ptx",
+        "column-reduction-over-two-siblings",
+        "element-of-shared-memory-holding-a-lane",
+        "sums-over-threads",
+        "element-of-a-fragment-filled-with-zero",
+        "scalar-load-of-a-tensor-parameter",
+    ],
+)
+def test_a_call_or_a_container_is_a_device_value_only_where_it_is_known_to_be(
+    setup: str, paired: bool
+) -> None:
+    # The device producers are a closed list: loads, the thread's indices,
+    # shuffles (a reduction over more than one lane by a combine of both
+    # lanes), the reductions read from shared memory, inline PTX, and the
+    # elements of a tensor parameter and of a container that holds only
+    # what the kernel stores under its own name.  Any other call may
+    # return a constant or its operand (a reduction over one lane, a
+    # helper of numbers), and any other container may hold what a call, a
+    # method or another name put there; what the kernel does store, by
+    # element, by ``fill`` or by a scalar store, counts wherever it is read
+    # back.  So ``m`` stays scalar beside each of those.
+    assert _factor_pairs(setup) is paired
+
+
+@pytest.mark.parametrize(
+    ("setup", "paired"),
+    [
+        (
+            (
+                "zeros = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+                "zeros.fill(0.0)\nzero = cutlass.Float32(zeros[0])"
+            ),
+            False,
+        ),
+        ("n0 = 0 if flag else 0\nzero = -n0", False),
+        ("zero = cutlass.Float16(9.313225746154785e-10)", False),
+        ("zero = 1 - cutlass.Int32(cutlass.Boolean(1e-50))", False),
+        ("zero = int(0.99999999)", False),
+        ("tid = cutlass.Int32(cute.arch.thread_idx()[0])\nzero = tid - tid", False),
+        ("zero = cutlass.Float32(fp)", True),
+    ],
+    ids=[
+        "element-of-a-fragment-filled-with-zero",
+        "negated-integer-zero",
+        "half-of-a-power-of-two-below-its-range",
+        "one-less-the-truth-value-of-a-tiny-number",
+        "integer-part-of-a-number-that-rounds-to-one",
+        "device-value-less-itself",
+        "device-value",
+    ],
+)
+def test_a_subtrahend_that_may_be_zero_may_fold_a_difference_away(
+    setup: str, paired: bool
+) -> None:
+    # ``p - 0.0`` is ``p``, the product NVVM fuses into the sum, so the sum
+    # stays scalar wherever ``zero`` may be +0.0: read back from a fragment
+    # a method filled, as the negation of an integer zero (which is that
+    # zero, where the negation of 0.0 is -0.0), as a power of two that a
+    # 16-bit float underflows, as 1 less the truth value of a number that
+    # fp32 rounds to zero, as the integer part of one that it rounds to 1,
+    # and as an integer less itself.
+    source = f"""\
+w = cutlass.Float32(wp)
+b = cutlass.Float32(bp)
+frag = cute.arch.load(ptr, vector_type)
+{setup}
+for v in cutlass.range_constexpr(2):
+    x = cutlass.Float32(frag[v])
+    p = x * w
+    q = p - cutlass.Float32(zero)
+    r = q + b
+    vals.append(cutlass.BFloat16(r))
+"""
+    code = _run(
+        source,
+        parameters=_FACTOR_PARAMETERS,
+        constexpr_parameters=frozenset({"flag"}),
+    )
+    assert ("r, r_b = " + ADD_PAIR in code) is paired, code
+
+
+@pytest.mark.parametrize(
+    ("reduction", "paired"),
+    [
+        ("cute.arch.warp_reduction_sum(p0, threads_in_group=1)", False),
+        (
+            (
+                "_cute_grouped_reduce_warp(p0, 'sum', cutlass.Float32(0), lane, "
+                "pre=1, group_span=1)"
+            ),
+            False,
+        ),
+        ("cute.arch.warp_reduction_sum(p0, threads_in_group=32)", True),
+    ],
+    ids=["one-lane", "grouped-over-one-lane", "a-warp"],
+)
+def test_a_shuffle_reduction_over_one_lane_is_its_operand(
+    reduction: str, paired: bool
+) -> None:
+    # Over one lane a shuffle reduction returns its operand, here a
+    # product, which NVVM fuses into the lane's sum; over more it ends in
+    # its combine, a sum, and the lane's sum pairs.
+    source = f"""\
+a = cutlass.Float32(ap)
+w = cutlass.Float32(wp)
+p0 = a * w
+s = cutlass.Float32({reduction})
+frag = cute.arch.load(ptr, vector_type)
+for v in cutlass.range_constexpr(2):
+    x = cutlass.Float32(frag[v])
+    t = x + s
+    vals.append(cutlass.BFloat16(t))
+"""
+    parameters = frozenset({"ap", "wp", "ptr", "vector_type", "vals", "lane"})
+    code = _run(source, parameters=parameters)
+    assert ("t, t_b = " + ADD_PAIR in code) is paired, code
+
+
+def test_a_long_chain_of_selections_between_constants_is_decided_once() -> None:
+    # Each ``f`` is the one before it or its negation, as a constexpr
+    # ``flag`` decides: 2**60 paths, each of them 1 or -1.  What a name may
+    # be is kept by kind and settled once per name, so ``m`` stays scalar
+    # without the paths being walked.
+    chain = "\n".join(f"f{i} = f{i - 1} if flag else -f{i - 1}" for i in range(1, 61))
+    source = f"""\
+w = cutlass.Float32(wp)
+b = cutlass.Float32(bp)
+frag = cute.arch.load(ptr, vector_type)
+f0 = 1.0
+{chain}
+for v in cutlass.range_constexpr(2):
+    x = cutlass.Float32(frag[v])
+    m = x * w
+    z = m * cutlass.Float32(f60)
+    t = z + b
+    vals.append(cutlass.BFloat16(t))
+"""
+    parameters = frozenset({"wp", "bp", "flag", "ptr", "vector_type", "vals"})
+    code = _run(source, parameters=parameters, constexpr_parameters=frozenset({"flag"}))
+    assert MUL_PAIR not in code, code
+    # Read through a list, where the item check of the list (a scalar no
+    # store changes) meets the chain before the constants do.
+    listed = source.replace("for v in", "factors = [f60]\nfor v in")
+    listed = listed.replace("cutlass.Float32(f60)", "cutlass.Float32(factors[0])")
+    code = _run(listed, parameters=parameters, constexpr_parameters=frozenset({"flag"}))
+    assert MUL_PAIR not in code, code
+    # As an operand of a sum, where the chain is asked for a product.
+    summed = source.replace("f0 = 1.0", "f0 = 3.0")
+    summed = summed.replace("t = z + b", "t = x + cutlass.Float32(f60)")
+    code = _run(summed, parameters=parameters, constexpr_parameters=frozenset({"flag"}))
+    assert "t, t_b = " + ADD_PAIR in code, code
+
+
+def test_a_long_chain_of_packet_names_is_decided_once() -> None:
+    # Each ``p`` is the packet before it on either path of an ``if``: 2**60
+    # paths to the one load, which every walk over the names of a packet
+    # decides once per name.
+    chain = "\n".join(
+        f"if flag:\n    p{i} = p{i - 1}\nelse:\n    p{i} = p{i - 1}"
+        for i in range(1, 61)
+    )
+    source = f"""\
+p0 = cute.arch.load(ptr, vector_type)
+{chain}
+for v in cutlass.range_constexpr(2):
+    x = cutlass.Float32(p60[v])
+    t = cute.math.exp(cutlass.Float32(x))
+    vals.append(cutlass.BFloat16(t))
+"""
+    parameters = frozenset({"flag", "ptr", "vector_type", "vals"})
+    code = _run(source, parameters=parameters, constexpr_parameters=frozenset({"flag"}))
+    assert EXP_PAIR in code, code
+
+
+def test_a_long_chain_of_fragments_of_widened_lanes_is_decided_once() -> None:
+    # Each fragment holds the two elements of the one before it, and the
+    # first two widened bf16 values: 2**60 paths from the last to the first,
+    # which the walk for widened lanes decides once per fragment.  The sum
+    # of such a lane stays scalar; of a fragment of fp32 values it pairs.
+    first = "cutlass.Float32(cutlass.BFloat16(fp))"
+    chain = "\n".join(
+        f"f{i} = cute.make_rmem_tensor(2, cutlass.Float32)\n"
+        f"f{i}[0] = cutlass.Float32(f{i - 1}[0])\n"
+        f"f{i}[1] = cutlass.Float32(f{i - 1}[1])"
+        for i in range(1, 61)
+    )
+    source = f"""\
+c = cutlass.Float32(cp)
+f0 = cute.make_rmem_tensor(2, cutlass.Float32)
+f0[0] = {first}
+f0[1] = {first}
+{chain}
+for v in cutlass.range_constexpr(2):
+    t = cutlass.Float32(f60[v]) + c
+    vals.append(cutlass.BFloat16(t))
+"""
+    parameters = frozenset({"cp", "fp", "vals"})
+    assert ADD_PAIR not in _run(source, parameters=parameters)
+    plain = source.replace(first, "cutlass.Float32(fp)")
+    assert ADD_PAIR in _run(plain, parameters=parameters)
+
+
+def test_a_parameter_the_kernel_rebinds_holds_what_it_is_bound_to() -> None:
+    # ``box`` is a parameter that the kernel binds to a list of its own:
+    # what the kernel stores into that list is storage that ``writer`` may
+    # write, so lane ``b``'s read of ``keep`` keeps its place behind lane
+    # ``a``'s append.  A tensor the caller passes holds scalars.
+    source = """\
+frag = cute.make_rmem_tensor(2, cutlass.Float32)
+keep = make()
+box = [None]
+box[0] = keep
+writer = box[0]
+for v in cutlass.range_constexpr(2):
+    x = cutlass.Float32(frag[v]) * cutlass.Float32(keep == todo)
+    e = cute.math.exp(cutlass.Float32(x))
+    vals.append(e)
+    writer.append(c)
+"""
+    parameters = frozenset({"box", "vals", "c", "todo", "scale"})
+    assert _run(source, parameters=parameters) == _same(source)
+    plain = source.replace("cutlass.Float32(keep == todo)", "cutlass.Float32(scale)")
+    assert EXP_PAIR in _run(plain, parameters=parameters)
+
+
+def test_a_parameter_is_no_integer_index() -> None:
+    # A parameter has the caller's value, which may be a coordinate that
+    # takes a view, so ``frag[block * v]`` is no element for the pass:
+    # also where a host literal has the parameter's name, and where the
+    # parameter is a ``cutlass.Constexpr`` one.  A constant of the module or
+    # a local of that name is the int.
+    source = _reading(
+        "frag = cute.make_rmem_tensor(4, cutlass.Float32)", "frag[block * v]"
+    )
+    parameters = frozenset({"vals", "block"})
+    literal = {"block": 2}
+    assert _run(source, parameters=parameters) == _same(source)
+    assert _run(source, parameters=parameters, constants=literal) == _same(source)
+    code = _run(
+        source,
+        parameters=parameters,
+        constexpr_parameters=frozenset({"block"}),
+        constants=literal,
+    )
+    assert code == _same(source)
+    assert EXP_PAIR in _run(source, parameters=frozenset({"vals"}), constants=literal)
+    assert EXP_PAIR in _run("block = 2\n" + source, parameters=frozenset({"vals"}))
 
 
 # --------------------------------------------------------------------------
@@ -1363,19 +2806,19 @@ def test_softmax_stats_pair_in_both_sweeps() -> None:
     assert code.count(EXP_PAIR) == 3
     assert code.count(DIV_PAIR) == 1
     assert code.count("cutlass.range_constexpr(8)") == 3
-    # The knob's default keeps the scalar code.
-    for plain in (
-        _render(_softmax_stats, _stats_args(), _config(_STATS, paired=False)),
-        _render(_softmax_stats, _stats_args(), helion.Config(**_STATS)),
-    ):
-        assert EXP_PAIR not in plain and DIV_PAIR not in plain
-        assert "_exp_f32x2_parts as _cute_exp_f32x2_parts" not in plain
+    # A config that leaves the knob out has it on, as its default is.
+    implied = _render(_softmax_stats, _stats_args(), helion.Config(**_STATS))
+    assert implied.count(EXP_PAIR) == 2
+    # Turned off, the scalar code.
+    plain = _render(_softmax_stats, _stats_args(), _config(_STATS, paired=False))
+    assert EXP_PAIR not in plain and DIV_PAIR not in plain
+    assert "_exp_f32x2_parts as _cute_exp_f32x2_parts" not in plain
 
 
 def test_the_knob_is_offered_where_the_pass_can_apply() -> None:
     """Searchable for exp (and sigmoid), fp32-division and fp32-arithmetic
-    kernels on sm_100 without ``fast_math``; elsewhere absent, a config
-    naming it rejected."""
+    kernels on sm_100 without ``fast_math``; elsewhere absent, and dropped
+    from a config that names it."""
     key = "cute_pair_lane_math"
 
     def flat_keys(bound: BoundKernel) -> set[str]:
@@ -1414,17 +2857,21 @@ def test_the_knob_is_offered_where_the_pass_can_apply() -> None:
         _bind(_add, (integers, integers)),
     ):
         assert key not in flat_keys(bound)
-        config = _config(_EXP if bound.kernel is _add else _STATS)
+        # A config tuned where the knob is offered spells it out, on or
+        # off: either is dropped here, so the config still loads.
+        for value in (True, False):
+            values = _EXP if bound.kernel is _add else _STATS
+            config = _config(values, paired=value)
+            bound.config_spec.normalize(config)
+            assert key not in config.config
+        config = helion.Config(**values, cute_pair_lane_math=1)
         with pytest.raises(helion.exc.InvalidConfig, match=key):
             bound.config_spec.normalize(config)
-        bound.config_spec.normalize(config, _fix_invalid=True)
-        assert key not in config.config
 
 
 def test_an_absent_knob_stays_absent() -> None:
-    """Off unless a config sets it, like the other default-off lowering
-    booleans: normalizing a config without the knob (a compiler seed) adds
-    nothing, and an explicit value stays."""
+    """Normalizing a config without the knob (a compiler seed) adds
+    nothing, and the knob is then on; an explicit value stays."""
     spec = _bind(_softmax_stats, _stats_args()).config_spec
     key = "cute_pair_lane_math"
     assert key not in spec.normalized_config(helion.Config(**_STATS)).config
@@ -1457,6 +2904,93 @@ def test_gelu_pairs_its_products_and_fma_but_not_what_could_contract() -> None:
     args = tuple(torch.empty(1 << 14) for _ in range(3))
     code = _render(_sums_of_folded_products, args, _config(_EXP))
     assert code.count(ADD_PAIR) == 1, code
+
+
+@helion.kernel(backend="cute", autotune_effort="none")
+def _scaled_by_a_tunable_and_an_argument(x: torch.Tensor, n: int) -> torch.Tensor:
+    out = torch.empty_like(x)
+    factor = hl.register_tunable("factor", EnumFragment((3, 5)))
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * factor + n
+    # Host literals of the parameters' names, after the launch.
+    factor = 1
+    n = 1
+    return out
+
+
+def test_the_pass_is_told_which_parameters_are_constexpr() -> None:
+    # The tunable reaches the kernel as a ``cutlass.Constexpr`` parameter
+    # and ``n`` as a runtime one.  ``constexpr_values`` has the host's last
+    # literal for both names (1), which is not what the launch passes, so
+    # the pass is given the kinds of the parameters and takes no value for
+    # either.
+    args = (torch.empty(1 << 14), 2)
+    with (
+        mock_cuda_unavailable(),
+        forbid_native_compile(),
+        patch.object(
+            pair_lane_math, "pair_lane_math", wraps=pair_lane_math.pair_lane_math
+        ) as wrapped,
+    ):
+        bound = cpu_bind(_scaled_by_a_tunable_and_an_argument, args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "factor: cutlass.Constexpr" in code and "factor = 3\n" in code, code
+    (call,) = wrapped.call_args_list
+    assert {"factor", "n"} <= call.kwargs["parameters"]
+    assert call.kwargs["constexpr_parameters"] == frozenset({"factor"})
+
+
+def _cute_exp_f32x2_parts(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.exp(x[tile])
+    return out
+
+
+def _cute_half_packet_extremum_f32(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.exp(x[tile])
+    return out
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [_cute_exp_f32x2_parts, _cute_half_packet_extremum_f32],
+    ids=["paired-exp", "half-fold"],
+)
+def test_a_kernel_named_as_a_helper_of_the_two_passes_runs_neither(
+    fn: Callable[[torch.Tensor], torch.Tensor],
+) -> None:
+    # The module defines the host function, by the user's name for it,
+    # after the imports of the helpers the kernel calls: under the name of
+    # a helper, a call the passes emit would reach the host function.  So
+    # neither pass runs for such a kernel, which renders its scalar exps.
+    decorator = helion.kernel(
+        backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    args = (torch.empty(1 << 14, dtype=torch.float32),)
+
+    def render(kernel: helion.Kernel) -> tuple[str, int, int]:
+        with (
+            patch.object(
+                pair_lane_math, "pair_lane_math", wraps=pair_lane_math.pair_lane_math
+            ) as pairs,
+            patch.object(
+                half_extremum_folds,
+                "pack_half_extremum_folds",
+                wraps=half_extremum_folds.pack_half_extremum_folds,
+            ) as folds,
+        ):
+            code = _render(kernel, args, _config(_EXP))
+        return code, pairs.call_count, folds.call_count
+
+    code, pairs, folds = render(decorator(fn))
+    assert (pairs, folds) == (0, 0)
+    assert "= " + EXP_PAIR not in code and "cute.math.exp(" in code, code
+    code, pairs, folds = render(_exp)
+    assert (pairs, folds) == (1, 1)
+    assert "= " + EXP_PAIR in code, code
 
 
 # --------------------------------------------------------------------------
@@ -1576,12 +3110,14 @@ def test_cuda_sums_of_folded_products_match_the_scalar_kernel_bit_for_bit() -> N
 
 
 def test_the_first_seeds_with_vector_lanes_cover_the_knob() -> None:
-    """The compiler seeds stay as they were; the first four with lanes to
-    pair carry the knob's coverage witnesses."""
+    """The compiler seeds leave the knob out, which is the knob on (its
+    default); the first four with lanes to pair carry the coverage
+    witnesses, the controls with it off."""
     spec = _bind(_softmax_stats, _stats_args()).config_spec
     assert not any(
         "cute_pair_lane_math" in seed.config for seed in spec.compiler_seed_configs
     )
+    assert spec.default_config()["cute_pair_lane_math"] is True
     # The carriers are the seeds as the search canonicalizes them.
     seeds = [
         seed for _, seed in spec.create_config_generation().seed_flat_config_pairs()
@@ -1597,7 +3133,8 @@ def test_the_first_seeds_with_vector_lanes_cover_the_knob() -> None:
         for group in spec.compiler_coverage_groups
         if group.key == "cute_pair_lane_math"
     ]
-    assert [witness.value for witness in group.witnesses] == [True] * 4
+    assert (group.domain, group.legacy) == ((True, False), True)
+    assert [witness.value for witness in group.witnesses] == [False] * 4
     assert [witness.carrier for witness in group.witnesses] == pairable[:4]
     fast = helion.kernel(
         _softmax_stats.fn,
@@ -1612,10 +3149,91 @@ def test_the_first_seeds_with_vector_lanes_cover_the_knob() -> None:
     )
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _softmax_topk(x: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """A top-k kernel with exps to pair: its search surface is the top-k
+    one, which has no ``cute_pair_lane_math``."""
+    k = hl.specialize(k)
+    values = torch.empty((x.size(0), k), dtype=x.dtype, device=x.device)
+    indices = torch.empty((x.size(0), k), dtype=torch.int64, device=x.device)
+    for row in hl.tile(x.size(0)):
+        vals, idx = torch.topk(x[row, :], k, dim=-1)
+        values[row, :] = torch.softmax(vals.to(torch.float32), dim=-1).to(x.dtype)
+        indices[row, :] = idx
+    return values, indices
+
+
+def test_a_kernel_on_another_search_surface_keeps_the_knob_off() -> None:
+    """The default follows the search surface.  A top-k kernel has exps but
+    no field for the knob (nor a coverage group, nor a place for it in its
+    cache key): a config that leaves the knob out runs neither pass, as
+    before, and one that sets it still runs both."""
+    key = "cute_pair_lane_math"
+    bound = _bind(_softmax_topk, (torch.empty(5, 64, dtype=torch.bfloat16), 8))
+    spec = bound.config_spec
+    assert spec.cute_pair_lane_math_sites
+    assert key not in spec._flat_fields()
+    assert not any(group.key == key for group in spec.compiler_coverage_groups)
+    default = spec.default_config()
+    assert key not in default.config
+    for value, runs in ((None, False), (True, True), (False, False)):
+        config = default if value is None else helion.Config(**default.config)
+        if value is not None:
+            config.config[key] = value
+        with (
+            mock_cuda_unavailable(),
+            forbid_native_compile(),
+            patch.object(
+                pair_lane_math, "pair_lane_math", wraps=pair_lane_math.pair_lane_math
+            ) as pairs,
+            patch.object(
+                half_extremum_folds,
+                "pack_half_extremum_folds",
+                wraps=half_extremum_folds.pack_half_extremum_folds,
+            ) as folds,
+        ):
+            bound.to_code(config)
+        assert (pairs.called, folds.called) == (runs, runs), value
+
+
+def test_a_dependent_group_of_the_knob_keeps_the_carriers_that_have_it_on() -> None:
+    """``_register_knob_witnesses`` holds the carriers of a group with
+    dependencies to the legacy mode of every other covered field and of its
+    own (``CompilerCoverageGroup.validate_dependencies``).  For a knob
+    covered with knob-off witnesses that mode is on, which the seeds hold
+    as the search canonicalizes them: the group registered again, behind a
+    group it then depends on, keeps its carriers."""
+    key = "cute_pair_lane_math"
+    bound = _bind(_softmax_stats, _stats_args())
+    spec = bound.config_spec
+    groups = spec.compiler_coverage_groups
+    (group,) = [g for g in groups if g.key == key]
+    (other,) = [g for g in groups if g.key == "cute_uniform_lane_compares"]
+    carriers = [witness.carrier for witness in group.witnesses]
+    assert carriers
+    for carrier in carriers:
+        assert carrier.config[key] is True
+        assert carrier.config[other.key] is False
+    spec._compiler_coverage_groups = tuple(g for g in groups if g.key != key)
+    assert _register_knob_witnesses(
+        bound.env,
+        key=key,
+        mechanism=group.mechanism,
+        carries=_has_lanes_to_pair,
+        candidates=carriers,
+        dependencies=(CoverageDependency(other.mechanism, other.key, False),),
+        witness=False,
+    )
+    again = spec.compiler_coverage_groups[-1]
+    assert (again.key, again.legacy) == (key, True)
+    assert [witness.carrier for witness in again.witnesses] == carriers
+    assert [witness.value for witness in again.witnesses] == [False] * len(carriers)
+
+
 def test_a_kernel_reducing_a_full_slice_is_witnessed_too() -> None:
     """Witnesses go wherever a V-loop can pair: a softmax over ``x[tile, :]``
-    rows carries them like an elementwise kernel, the knob still off in
-    every ordinary seed."""
+    rows carries them like an elementwise kernel, and no ordinary seed
+    turns the knob off."""
     key = "cute_pair_lane_math"
     for kernel, args in (
         (_row_softmax, (torch.empty(64, 512, dtype=torch.bfloat16),)),
@@ -1623,5 +3241,7 @@ def test_a_kernel_reducing_a_full_slice_is_witnessed_too() -> None:
     ):
         spec = _bind(kernel, args).config_spec
         (group,) = [g for g in spec.compiler_coverage_groups if g.key == key]
-        assert group.witnesses and all(w.value is True for w in group.witnesses)
-        assert not any(seed.config.get(key) for seed in spec.compiler_seed_configs)
+        assert group.witnesses and all(w.value is False for w in group.witnesses)
+        assert not any(
+            seed.config.get(key) is False for seed in spec.compiler_seed_configs
+        )

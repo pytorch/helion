@@ -63,18 +63,20 @@ def cpu_only() -> Iterator[None]:
         yield
 
 
-def _code(reloads: str) -> str:
+def _code(reloads: str, **knobs: object) -> str:
     bound = cpu_bind(_batch_norm, _args())
     config = dict(bound.config_spec.default_config())
-    config.update(_ROW, cute_reduction_reloads=[reloads])
+    config.update(_ROW, cute_reduction_reloads=[reloads], **knobs)
     return bound.to_code(helion.Config(**config))
 
 
 def test_register_reloads_keep_the_row_packets(cpu_only: None) -> None:
     # The first sweep loads its packet into the cache, the variance sweep
     # reads the cache, and the normalize sweep stores a packet of what it
-    # reads from it (its scalar fallback reads the cache too).
-    code = _code("register")
+    # reads from it (its scalar fallback reads the cache too).  One lane per
+    # loop body (``cute_pair_lane_math`` off), so each sweep reads the cache
+    # in one statement.
+    code = _code("register", cute_pair_lane_math=False)
     assert code.count("cute.arch.load(x.iterator") == 1, code
     assert "_fuse_cache_0[(synthetic_lane_1 - 0) // 1] = load" in code
     assert code.count("load = _fuse_cache_0[(synthetic_lane_1 - 0) // 1]") == 3

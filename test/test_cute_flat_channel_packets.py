@@ -122,7 +122,8 @@ _OPERANDS = ("mean", "rstd", "w", "b")
 
 
 def test_per_channel_operands_load_as_packets(cpu_only: None) -> None:
-    code = _code(_normalize, _normalize_args(4096, 32))
+    # (``cute_pair_lane_math`` off: one lane, and its index, per V-loop body)
+    code = _code(_normalize, _normalize_args(4096, 32), cute_pair_lane_math=False)
     # Two 4-wide fp32 packets per operand and vector, at the base's channel.
     assert _packets(code) == 8, code
     assert code.count("ir.VectorType.get([4], cutlass.Uint32.mlir_type)") == 8

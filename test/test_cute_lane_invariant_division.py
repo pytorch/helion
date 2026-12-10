@@ -1081,7 +1081,12 @@ def test_chunked_rows_gather_once_per_chunk() -> None:
     )
     with mock_cuda_unavailable():
         bound = cpu_bind(group_affine_rows, args)
-        code = bound.to_code(group_affine_config(bound))
+        # (``cute_pair_lane_math`` off: one lane, and its quotient, per loop
+        # body)
+        config = helion.Config(
+            **group_affine_config(bound).config, cute_pair_lane_math=False
+        )
+        code = bound.to_code(config)
     assert "synthetic_lane_1 // 4 * 32 + synthetic_lane_1 % 4" in code, code
     chunk = (
         "(reduction_lane_base_1 + cutlass.Int32(synthetic_lane_1 // 4 * 32) - 0 + v_"

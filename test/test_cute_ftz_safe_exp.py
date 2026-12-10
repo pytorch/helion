@@ -100,7 +100,9 @@ class TestCuteFtzSafeExp(TestCase):
         # has no denormal fixup, and its fast form would round x * log2(e).
         x = torch.randn(64, 1024, device=DEVICE, dtype=torch.float16)
         code, out = code_and_output(_logsumexp_kernel, (x,))
-        self.assertIn("cute.math.exp(", code)
+        # (scalar exps, or the packed pairs of ``cute_pair_lane_math`` where
+        # the kernel offers them: either is the exact exp)
+        self.assertTrue("cute.math.exp(" in code or "_cute_exp_f32x2_parts(" in code)
         self.assertNotIn("fastmath=True", code)
         ref = torch.logsumexp(x.float(), dim=-1)
         torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-3)
