@@ -727,13 +727,26 @@ def _batched_scale(x: torch.Tensor) -> torch.Tensor:
 
 
 def _batched_seeds(bound: BoundKernel) -> list[dict[str, object]]:
-    """The seeds of a batched layout change: the only ones that lead the
-    loop order with the second tile and pin the default store policy."""
+    """The single-axis seeds of a batched layout change: default store policy,
+    loop order set, and exactly one vectorized axis."""
     return [
         dict(seed.config)
         for seed in bound.config_spec.compiler_seed_configs
         if seed.config.get("cute_store_policy") == "default"
         and "loop_orders" in seed.config
+        and sum(1 for w in seed.config.get("cute_vector_widths", ()) if w > 1) == 1
+    ]
+
+
+def _register_transpose_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    """The 2D register-tile transpose seeds: default store policy, loop order
+    set, and two vectorized axes (both load and store contiguous dims)."""
+    return [
+        dict(seed.config)
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("cute_store_policy") == "default"
+        and "loop_orders" in seed.config
+        and sum(1 for w in seed.config.get("cute_vector_widths", ()) if w > 1) == 2
     ]
 
 
@@ -1288,24 +1301,28 @@ def test_a_store_that_takes_no_packets_gets_packets_of_the_load() -> None:
         assert _NAME in spec.autotuner_heuristics
         seeds = _batched_seeds(bound)
         # 32 position threads beside one and two threads of 32-byte packets
-        # and two of 16-byte ones.
+        # and two of 16-byte ones, plus 64 position threads beside two of
+        # 32-byte packets for rows > 32 elements.
         assert [seed["block_sizes"] for seed in seeds] == [
             [1, 32, 16],
             [1, 32, 32],
             [1, 32, 16],
+            [2, 64, 32],
         ]
         assert [seed["num_threads"] for seed in seeds] == [
             [1, 32, 1],
             [1, 32, 2],
             [1, 32, 2],
+            [2, 64, 2],
         ]
         assert [seed["cute_vector_widths"] for seed in seeds] == [
             [1, 1, 16],
             [1, 1, 16],
             [1, 1, 8],
+            [1, 1, 16],
         ]
         # The store's contiguous tile, the positions, leads here too.
-        assert [seed["loop_orders"] for seed in seeds] == [[[1, 2, 0]]] * 3
+        assert [seed["loop_orders"] for seed in seeds] == [[[1, 2, 0]]] * 4
         generation = spec.create_config_generation()
         transferred = [
             dict(config.config) for _, config in generation.seed_flat_config_pairs()
@@ -1317,14 +1334,17 @@ def test_a_store_that_takes_no_packets_gets_packets_of_the_load() -> None:
         assert "cutlass.range_constexpr(16)" in code
         assert "_cute_store_u16_vec(" not in code
 
-        # Before SM100 the 16-byte packets alone.
+        # Before SM100 the 16-byte packets alone (32- and 64-position wide-store).
         bound = cpu_bind(
             _from_channels_last,
             (torch.empty(4, 49, 96, dtype=torch.bfloat16),),
             capability=(9, 0),
         )
         seeds = _batched_seeds(bound)
-        assert [seed["cute_vector_widths"] for seed in seeds] == [[1, 1, 8]]
+        assert [seed["cute_vector_widths"] for seed in seeds] == [
+            [1, 1, 8],
+            [1, 1, 8],
+        ]
 
         # A load one element into its storage holds no aligned packet.
         offset = torch.empty(4 * 49 * 96 + 1, dtype=torch.bfloat16)[1:]
@@ -1356,6 +1376,7 @@ def test_both_sides_packets_seed_the_stores_first() -> None:
         [1, 1, 16],
         [1, 1, 16],
         [1, 1, 8],
+        [1, 1, 16],
     ]
 
 
@@ -1525,7 +1546,10 @@ def test_batched_seeds_need_tiles_that_begin_on_a_packet() -> None:
 
         bound = cpu_bind(_from_channels_last_window, (last, wide, 8, 104))
         seeds = _batched_seeds(bound)
-        assert [seed["cute_vector_widths"] for seed in seeds] == [[1, 1, 8]]
+        assert [seed["cute_vector_widths"] for seed in seeds] == [
+            [1, 1, 8],
+            [1, 1, 8],
+        ]
         code = bound.to_code(
             bound.config_spec.normalized_config(helion.Config(**seeds[0]))
         )
@@ -1533,6 +1557,27 @@ def test_batched_seeds_need_tiles_that_begin_on_a_packet() -> None:
 
         bound = cpu_bind(_from_channels_last_window, (last, wide, 3, 99))
         assert _NAME not in bound.config_spec.autotuner_heuristics
+
+
+def test_both_sides_packets_seed_2d_register_transpose() -> None:
+    """When both load and store contiguous dims hold >=8B packets (e.g.
+    channels-last [4, 48, 96] -> [4, 96, 48]), ``_register_transpose_seeds``
+    plants 2D vector configs (load-contiguous first, store-contiguous second)
+    that lower via ``hoist_transposed_vector_loads`` with zero shared memory."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _from_channels_last, (torch.empty(4, 48, 96, dtype=torch.bfloat16),)
+        )
+        reg_seeds = _register_transpose_seeds(bound)
+        assert reg_seeds
+        assert reg_seeds[0]["cute_vector_widths"] == [1, 8, 16]
+        assert reg_seeds[0]["loop_orders"] == [[2, 1, 0]]
+        code = bound.to_code(
+            bound.config_spec.normalized_config(helion.Config(**reg_seeds[0]))
+        )
+        assert "_reg2d_vec" in code
+        assert "_cute_store_u16_vec(" in code
+        assert "alloc_smem(" not in code
 
 
 def test_a_masked_load_gets_no_packets_of_its_own() -> None:
@@ -1577,6 +1622,7 @@ def test_a_shifted_subscript_gets_no_packets_of_its_own() -> None:
     bf16 = torch.bfloat16
     store_seeds = [[1, 16, 1], [1, 16, 1], [1, 8, 1]]
     load_seeds = [[1, 1, 16], [1, 1, 16], [1, 1, 8]]
+    wide_load_seeds = [*load_seeds, [1, 1, 16]]
     with cpu_render_target():
         x = torch.empty(4, 96, 48, dtype=bf16)
         for lane, shape in ((True, (4, 48, 112)), (False, (4, 50, 96))):
@@ -1584,7 +1630,7 @@ def test_a_shifted_subscript_gets_no_packets_of_its_own() -> None:
                 _channels_last_shifted_store, (x, torch.empty(shape, dtype=bf16), lane)
             )
             seeds = _batched_seeds(bound)
-            assert [seed["cute_vector_widths"] for seed in seeds] == load_seeds
+            assert [seed["cute_vector_widths"] for seed in seeds] == wide_load_seeds
             code = bound.to_code(
                 bound.config_spec.normalized_config(helion.Config(**seeds[0]))
             )
@@ -1865,8 +1911,9 @@ class TestCuteTransposedStoreSeeds(TestCase):
             [1, 1, 16],
             [1, 1, 16],
             [1, 1, 8],
+            [1, 1, 16],
         ]
-        for seed in seeds[:2]:
+        for seed in (*seeds[:2], seeds[3]):
             code, out = code_and_output(_from_channels_last, (x,), **seed)
             assert "cute.arch.load(" in code
             torch.testing.assert_close(out, x.permute(0, 2, 1), rtol=0, atol=0)
@@ -1912,6 +1959,7 @@ class TestCuteTransposedStoreSeeds(TestCase):
                 [1, 1, 16],
                 [1, 1, 16],
                 [1, 1, 8],
+                [1, 1, 16],
             ]
             code, out = code_and_output(_channels_last_shifted_store, args, **seeds[1])
             assert "cute.arch.load(" in code
@@ -1991,11 +2039,12 @@ class TestCuteTransposedStoreSeeds(TestCase):
 
         last = values.permute(0, 2, 1).contiguous()
         args = (last, torch.zeros(3, 128, 50, device=DEVICE, dtype=bf16), 8, 96)
-        (seed,) = _batched_seeds(_from_channels_last_window.bind(args))
-        assert seed["cute_vector_widths"] == [1, 1, 8]
-        code, out = code_and_output(_from_channels_last_window, args, **seed)
-        assert "cute.arch.load(" in code
-        torch.testing.assert_close(out, expected.permute(0, 2, 1), rtol=0, atol=0)
+        seeds = _batched_seeds(_from_channels_last_window.bind(args))
+        assert [s["cute_vector_widths"] for s in seeds] == [[1, 1, 8], [1, 1, 8]]
+        for seed in seeds:
+            code, out = code_and_output(_from_channels_last_window, args, **seed)
+            assert "cute.arch.load(" in code
+            torch.testing.assert_close(out, expected.permute(0, 2, 1), rtol=0, atol=0)
 
         args = (values, torch.zeros(3, 50, 128, device=DEVICE, dtype=bf16), 0, 96)
         wide = _batched_seeds(_channels_last_window.bind(args))[0]
