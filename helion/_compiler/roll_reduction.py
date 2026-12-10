@@ -9,14 +9,6 @@ from torch.fx import map_arg
 from .._utils import next_power_of_2
 from ..language import _MEMORY_OPS
 from ..language import _tracing_ops
-from ..language import atomic_add
-from ..language import atomic_and
-from ..language import atomic_cas
-from ..language import atomic_max
-from ..language import atomic_min
-from ..language import atomic_or
-from ..language import atomic_xchg
-from ..language import atomic_xor
 from ..language._tracing_ops import _for_loop
 from ..language._tracing_ops import _get_symnode
 from ..language._tracing_ops import _host_tensor
@@ -27,7 +19,6 @@ from ..language.matmul_ops import dot_scaled as hl_dot_scaled
 from ..language.memory_ops import load
 from ..language.memory_ops import prefetch
 from ..language.memory_ops import prefetch_is_bulk
-from ..language.memory_ops import store
 from ..language.reduce_ops import _reduce
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join as hl_join
@@ -42,6 +33,7 @@ from .indexing_strategy import load_index_axes
 from .indexing_strategy import padded_index_dims
 from .inductor_lowering import APIFuncLowering
 from .inductor_lowering import ReductionLowering
+from .loop_dependency_checker import memory_write_target
 from .loop_dependency_checker import reaches_through_pointers
 from .runtime_tensor_guards import register_tensor_alias_specializations
 from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
@@ -56,20 +48,6 @@ _duplicate_ops: tuple[object, ...] = (
     _get_symnode,
     torch.ops.aten.sym_size.int,
 )
-
-# Ops that write to memory and should be treated specially when determining
-# whether a node depends on the reduction dimension used for rolling.
-_ATOMIC_OPS: tuple[object, ...] = (
-    atomic_add,
-    atomic_and,
-    atomic_cas,
-    atomic_max,
-    atomic_min,
-    atomic_or,
-    atomic_xchg,
-    atomic_xor,
-)
-
 
 # The ops that order along a dim, which rolling must not split into chunks
 # without a merge.
@@ -192,9 +170,10 @@ class ReductionRoller:
                 for child in children
                 if self._reads_memory(child)
             )
-        if effect.target not in (store, *_ATOMIC_OPS) or read.target is not load:
+        written = memory_write_target(effect)
+        if written is None or read.target is not load:
             return True
-        written, loaded = effect.args[0], read.args[0]
+        loaded = read.args[0]
         if not isinstance(written, torch.fx.Node) or not isinstance(
             loaded, torch.fx.Node
         ):
@@ -363,7 +342,7 @@ class ReductionRoller:
         if self.is_reduction(node):
             return True
 
-        if node.target is store or node.target in _ATOMIC_OPS:
+        if memory_write_target(node) is not None:
             # atomic_add(target, index, value, sem)
             target, index_arg, value, *_ = node.args
             if isinstance(value, torch.fx.Node):
@@ -1141,8 +1120,7 @@ class ReductionRoller:
         def is_deferrable(node: torch.fx.Node) -> bool:
             if node.op != "call_function" or self.should_go_in_inner_graph(node):
                 return False
-            if node.target is store or node.target in _ATOMIC_OPS:
-                target = node.args[0]
+            if (target := memory_write_target(node)) is not None:
                 if not isinstance(target, torch.fx.Node):
                     return False
                 val = target.meta.get("val")
@@ -1179,11 +1157,7 @@ class ReductionRoller:
                     cutoff = -1
                     for i, deferred_node in enumerate(deferred):
                         if deferred_node in inputs or (
-                            is_load
-                            and (
-                                deferred_node.target is store
-                                or deferred_node.target in _ATOMIC_OPS
-                            )
+                            is_load and memory_write_target(deferred_node) is not None
                         ):
                             cutoff = i
                     if cutoff >= 0:

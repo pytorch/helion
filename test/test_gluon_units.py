@@ -3284,7 +3284,7 @@ class TestOpaqueWrites(TestCase):
     @skipIfRefEager("checks generated code")
     def test_a_snippet_write_orders_the_roots_streaming_its_tensor(self) -> None:
         """A snippet's tensors are tile accesses of its root, read and written
-        anywhere (``tile_access_targets``): written by the other root, ``w``
+        anywhere (``memory_effects``): written by the other root, ``w``
         streams on a gated ring (behind the dependency waits); written by its
         own root, it is a plain load; unwritten, an ungated ring."""
         x = torch.empty([256, 1024], dtype=torch.bfloat16)

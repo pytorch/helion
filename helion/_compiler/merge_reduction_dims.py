@@ -35,8 +35,7 @@ from .host_function import HostFunction
 from .indexing_strategy import is_block_size_index
 from .loop_dependency_checker import _storage_id
 from .loop_dependency_checker import _storage_ids
-from .loop_dependency_checker import memory_write_target
-from .loop_dependency_checker import opaque_access_target
+from .loop_dependency_checker import memory_effects
 from .runtime_tensor_guards import _tensor_alias_sources
 from .runtime_tensor_guards import register_tensor_alias_specializations
 from .runtime_tensor_guards import runtime_tensors_have_disjoint_storage
@@ -237,14 +236,13 @@ def merge_reduction_dims(graphs: Sequence[GraphInfo]) -> set[int]:
                 excluded_ids: set[int] = set()
                 for info in graphs:
                     for n in info.graph.nodes:
-                        target = memory_write_target(n)
-                        if target is None:
-                            # A raw snippet or a distributed op may write any
-                            # tensor it is given.
-                            target = opaque_access_target(n)
-                        if target is None:
-                            continue
-                        excluded_ids.update(_storage_ids(graphs, info.graph_id, target))
+                        # A raw snippet or a distributed op may write any
+                        # tensor it is given (``memory_effects``).
+                        for target, kind, _opaque in memory_effects(n):
+                            if kind != "read":
+                                excluded_ids.update(
+                                    _storage_ids(graphs, info.graph_id, target)
+                                )
                 excluded = dict.fromkeys(excluded_ids)
                 if excluded:
                     remaining = len(excluded)
