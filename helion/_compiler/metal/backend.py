@@ -1980,7 +1980,7 @@ class MetalBackend(Backend):
             if not any(g.share for g in self.mpp_plan.groups()):
                 raise metal_unsupported(
                     "metal_fragment_share: no fragment matmul has a computed rhs "
-                    "beside a device-view lhs for the SIMD groups to share"
+                    "for the SIMD groups to share"
                 )
             if self.mpp_plan.row_split == 1:
                 raise metal_unsupported(

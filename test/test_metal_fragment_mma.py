@@ -1857,6 +1857,45 @@ class TestFragmentNax(unittest.TestCase):
         atom."""
         _grouped_scales(self, _GROUPED_PAIRS)
 
+    def test_grouped_scales_shared(self) -> None:
+        """``grouped_scale_attention_2d`` with both matmuls' dequantized rhs
+        shared by the SIMD groups splitting the query rows
+        (``metal_fragment_share``): 64 rows over 4 and 2 SIMD groups, and 80
+        over 4, whose second row tile leaves three SIMD groups without rows
+        that still build their share of each tile; codes with a bias and
+        without, V other tensors than K or the same, keys a whole number of
+        key tiles per chunk (4096) or not (4000), bfloat and half.  Against
+        float64, and equal to the same tiles unshared, each SIMD group
+        building its own elements."""
+        cases = [
+            (64, [64, 32], 4, "pairs", False, 4096, torch.bfloat16),
+            (80, [64, 32], 4, "nibbles", True, 4000, torch.bfloat16),
+            (64, [32, 32], 2, "pairs", True, 4000, torch.float16),
+        ]
+        for rows, blocks, split, kind, same, keys, dtype in cases:
+            with self.subTest(rows=rows, blocks=blocks, kind=kind, dtype=dtype):
+                args, ref = grouped_scale_args(keys, kind, same, dtype, DEVICE, rows)
+                args = (*args, 8, GROUPED_KINDS.index(kind))
+                outs = []
+                for share in (True, False):
+                    config = fragment_config(
+                        blocks,
+                        metal_fragment_row_split=split,
+                        metal_fragment_share=share,
+                    )
+                    (o, lse), _, msl = run_with_msl(
+                        grouped_scale_attention_2d, args, config
+                    )
+                    self._assert_nax(msl)
+                    self.assertFalse(fragment_transposed(msl))
+                    self.assertEqual("_frag_share[" in msl, share)
+                    o, lse = cast("torch.Tensor", o), cast("torch.Tensor", lse)
+                    out = combine_chunks(o, lse)
+                    err = ((out - ref).abs().max() / ref.abs().max()).item()
+                    self.assertLess(err, 2e-2)
+                    outs.append((o.cpu(), lse.cpu()))
+                torch.testing.assert_close(outs[0], outs[1], atol=0, rtol=0)
+
     def test_matmul2d_copy_repro(self) -> None:
         """The standalone MSL of ``matmul2d_copy_repro`` with the copies at
         constant indices, as the 16x16 atom's runs make them, against

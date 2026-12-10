@@ -76,10 +76,12 @@ METAL_FRAGMENT_STAGE = "metal_fragment_stage"
 #: dequantized weight, through one threadgroup tile: each builds some of a
 #: step's B fragments, as it would for itself, into the tile, and all read
 #: them back (``fragment_mma.can_share``), so each element is built once per
-#: threadgroup, and the group keeps the lhs view as the MMA's A, its rows (M)
-#: split, rather than the SIMD groups splitting the rhs's rows and each
-#: reloading the lhs.  One barrier per K tile, over two alternating tiles;
-#: off, the default, as before the key.
+#: threadgroup, and the group keeps its lhs as the MMA's A, its rows (M)
+#: split, rather than, beside a lhs view, the SIMD groups splitting the
+#: rhs's rows and each reloading the lhs.  An attention over dequantized keys
+#: and values shares both of its matmuls' rhs.  One barrier per shared run,
+#: over two alternating tiles that every shared run of an element type takes
+#: in turn; off, the default, as before the key.
 METAL_FRAGMENT_SHARE = "metal_fragment_share"
 
 #: How an ``hl.barrier()`` between two roots orders them where each phase-1

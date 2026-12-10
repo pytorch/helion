@@ -900,15 +900,22 @@ def whole_masks(cg: GenerateAST, dims: Iterable[tuple[int, int]]) -> list[str]:
     return names
 
 
-def _share_tile(cg: GenerateAST, dtype: torch.dtype, n: int, k: int) -> _Share:
+def _share_tile(cg: GenerateAST, group: MppGroup) -> _Share:
     """A shared rhs's two threadgroup tiles (:func:`can_share`): their name,
     a row's pitch in elements (the K tile, padded by :data:`SHARE_PAD`), the
     SIMD groups that build them, one per row share
     (``metal_fragment_row_split``, which ``MetalBackend.pre_codegen``
-    requires), and a tile's size; ``n`` is the op's N, a tile's rows.
-    Every SIMD group builds a share of the K tile's B fragments into the
-    tile :data:`SHARE_PHASE` picks and reads all of them back
-    (:func:`_emit_nax_steps`)."""
+    requires), and the elements of each tile.  Every SIMD group builds a
+    share of the K tile's B fragments into the tile :data:`SHARE_PHASE`
+    picks and reads all of them back (:func:`_emit_nax_steps`).
+
+    One pair of tiles serves every shared run of the rhs's element type, each
+    tile sized for the largest run's (:func:`_share_extent`): the runs
+    alternate the pair (:data:`SHARE_PHASE`) in the one order every SIMD group runs
+    them, so a run builds into the tile the previous shared run, of whatever
+    group, did not read, after the barrier that run's build ended in.  A run
+    builds a tile ahead only as its loop's one shared run
+    (:func:`prefetch_loads`)."""
     plan = current_plan()
     if not plan_atom(cg).nax:
         raise metal_unsupported(
@@ -916,12 +923,32 @@ def _share_tile(cg: GenerateAST, dtype: torch.dtype, n: int, k: int) -> _Share:
             f"runs the 8x8 atom ({nax_refusal(cg, plan)})"
         )
     backend = CompileEnvironment.current().backend
-    pitch = k + SHARE_PAD
-    size = n * pitch
-    buf = alloc_threadgroup_buffer(
-        backend.dtype_str(dtype), 2 * size, prefix=SHARE_PREFIX
-    )
+    dtype = group.rhs.dtype
+    key = backend.dtype_str(dtype)
+    if key not in plan.share_bufs:
+        size = max(
+            rows * pitch
+            for rows, pitch in (
+                _share_extent(cg, g)
+                for g in plan.groups()
+                if g.share and g.rhs.dtype == dtype
+            )
+        )
+        buf = alloc_threadgroup_buffer(key, 2 * size, prefix=SHARE_PREFIX)
+        plan.share_bufs[key] = (buf, size)
+    buf, size = plan.share_bufs[key]
+    _, pitch = _share_extent(cg, group)
     return buf, pitch, plan.row_split, size
+
+
+def _share_extent(cg: GenerateAST, group: MppGroup) -> tuple[int, int]:
+    """A shared run's tile rows, its op's N, and their pitch in elements, its
+    K tile padded by :data:`SHARE_PAD`."""
+    m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
+    op = dict(
+        zip((group.m_block, group.n_block), op_dims(group, m, n, cg), strict=True)
+    )
+    return op[group.n_block], k + SHARE_PAD
 
 
 def codegen_fragment_run(
@@ -1037,7 +1064,7 @@ def codegen_fragment_run(
                 tile = (buf, shape, tile_outer, pitch, vector, size, widen)
         share = None
         if side == 1 and group.share:
-            share = _share_tile(cg, operand.dtype, op[group.n_block], k)
+            share = _share_tile(cg, group)
         parts += op_parts
         outers.append(f"[{outer}]")
         sides.append(
@@ -1217,19 +1244,22 @@ def can_share(group: MppGroup) -> bool:
     """Whether the SIMD groups splitting the group's rows can share its rhs
     through one threadgroup tile (``metal_fragment_share``): a rhs each lane
     computes at its elements (a dequantized weight; a few-row activation is
-    a view), not chained, beside an lhs device view, both half or bfloat
-    (the 16x16 atom's operands, :func:`nax_operands`), over a K held as one
-    block.  A shared rhs is built at each run, never hoisted
+    a view), not chained, beside any lhs (a device view; attention's
+    queries loaded before its key loop; P, chained from the scores'
+    fragments, beside dequantized values), both half or bfloat (the 16x16
+    atom's operands, :func:`nax_operands`), over a K held as one block.  A
+    shared rhs is built at each run, never hoisted
     (``mpp_matmul._hoist_invariant``).  Its group then keeps the lhs as the
-    MMA's A, its rows (M) split over the SIMD groups, where a transposed
-    group (:func:`transposed`) splits the rhs's rows and has each SIMD group
-    reload the lhs."""
+    MMA's A, its rows (M) split over the SIMD groups, as a computed lhs's
+    group does unshared, where a transposed group (:func:`transposed`)
+    splits the rhs's rows and has each SIMD group reload the lhs view.  An
+    attention over dequantized keys and values then builds each key's
+    elements once per threadgroup, its row max and sum held as lines
+    (``fragment_lines``)."""
     rhs, lhs = group.rhs, group.lhs
     return (
         rhs.staged
         and rhs.elements is None
-        and not lhs.staged
-        and lhs.view is not None
         and group.k_factor == 1
         and {lhs.dtype, rhs.dtype} in ({torch.float16}, {torch.bfloat16})
     )
@@ -4033,9 +4063,16 @@ def prefetch_loads(
     ]
     # A shared side builds a tile ahead only as the loop's one shared run:
     # the runs' phase flips after each run's reads (``_share_writes``), so a
-    # second run would read the tile the first built ahead.
+    # second run would read the tile the first built ahead, or build its own
+    # over it (every shared run of an element type alternates one pair of
+    # tiles, ``_share_tile``).  Runs nested in the body, under an ``if``,
+    # count too.
     shared_runs = sum(
-        _side_share(cast("ast.For", stmt.body[1])) is not None for stmt in runs
+        isinstance(n, ast.For)
+        and call_name(n.iter) == FRAG_RUN
+        and _side_share(cast("ast.For", n.body[1])) is not None
+        for stmt in body
+        for n in ast.walk(stmt)
     )
     for stmt in runs:
         assert isinstance(stmt.iter, ast.Call)
