@@ -1220,6 +1220,10 @@ class ReductionLowering(InductorLowering):
         env = CompileEnvironment.current()
         if isinstance(reduction_size, sympy.Symbol):
             block_index: int | None = env.get_block_id(reduction_size)
+            if block_index is None:
+                # A tile whose block size is a host value: the dim reads as
+                # that value's symbol (``CompileEnvironment.fixed_block_id``).
+                block_index = env.fixed_block_id(reduction_size)
             if block_index is not None:
                 env.record_reduction_over(block_index)
                 # A registered extent is a config value, not a tile coordinate.
