@@ -5318,6 +5318,11 @@ class TileAccess:
     # (``memory_op_spans``).
     spans: tuple[Span | None, ...] = ()
     data_dims: frozenset[int] = frozenset()
+    # Per dimension, the axis of the op's value along which lane after lane
+    # takes its next index, or None, and the dimensions a scalar indexes
+    # (``memory_op_lanes``): words pack lanes only along a dimension's own axis.
+    lane_axes: tuple[int | None, ...] = ()
+    point_dims: frozenset[int] = frozenset()
 
     def __post_init__(self) -> None:
         """Canonicalize layout values once at the dependency-analysis boundary."""
@@ -5543,7 +5548,8 @@ class TileDependencyGraph:
         return _inband_extent(self.task_families, store, dim, block_size)
 
     def inband_row(self, store: TileAccess, block_size: Callable[[int], int]) -> int:
-        """Consecutive elements each store tile writes, aligned to their count."""
+        """Consecutive elements each store tile writes along its value's last
+        axis, lane after lane, aligned to their count."""
         return _inband_row(self.task_families, store, block_size)
 
     def scatter_position(self, allocation_id: int) -> int | None:
@@ -7502,6 +7508,127 @@ class Span:
         return self.offset, hi if self.end is None else sympy.Min(hi, self.end)
 
 
+def memory_op_ranges(
+    evaluator: _Evaluator, node: torch.fx.Node, shape: Sequence[sympy.Expr]
+) -> tuple[list[object], list[Range | None]]:
+    """The index entries of the memory op ``node`` (``_index_entries``; none
+    for an op that indexes no dimension) and, per dimension of its tensor of
+    ``shape``, the indices one task takes along it (``_index_range``; None
+    where the evaluator has none, everywhere for an index that may leave its
+    dimension), each dimension on its own (``_coupled`` names the dimensions
+    a broadcast index tensor moves together)."""
+    try:
+        index, positions = _index_entries(node, len(shape))
+    except Unsupported:
+        return [], [None] * len(shape)
+    ranges: list[Range | None] = []
+    for entry, size, sizes in itertools.zip_longest(index, shape, positions):
+        try:
+            ranges.append(_index_range(evaluator, node, entry, size, sizes, False))
+        except Unbounded:
+            return index, [None] * len(shape)
+        except Unsupported:
+            ranges.append(None)
+    return index, ranges
+
+
+def memory_op_lanes(node: torch.fx.Node, rank: int) -> tuple[int | None, ...]:
+    """Per dimension of the tensor (of ``rank`` dimensions) of the memory op
+    ``node``, the axis of the op's value (from the right, -1 last) along
+    which lane after lane takes the dimension's next index (``_in_order``);
+    None for one index a task, or any other order.  An index tensor of more
+    than one dimension broadcasts with its neighbors: no axis is known."""
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+
+    index = node.args[1] if len(node.args) > 1 else None
+    if isinstance(index, torch.fx.Node):
+        index = [index]
+    if node.target not in (memory_ops.load, memory_ops.store, *ATOMIC_OPS) or (
+        not isinstance(index, (list, tuple))
+    ):
+        return (None,) * rank, frozenset()
+    entries = [*index]
+    entries += [slice(None)] * (rank - sum(entry is not None for entry in entries))
+    env = CompileEnvironment.current()
+    places: dict[int, int] = {}
+    points: set[int] = set()
+    dim = axes = 0
+    broadcast = False
+    for entry in entries:
+        if entry is None:
+            axes += 1  # a new axis
+            continue
+        value = entry.meta.get("val") if isinstance(entry, torch.fx.Node) else entry
+        if isinstance(value, torch.Tensor) and value.ndim > 1:
+            broadcast = True
+        elif (
+            isinstance(entry, slice)
+            or (isinstance(value, torch.Tensor) and value.ndim == 1)
+            or (isinstance(value, torch.SymInt) and _tile_of(env, value) is not None)
+        ):
+            # An axis of the value: in order, or not.
+            if _in_order(env, entry):
+                places[dim] = axes
+            axes += 1
+        elif isinstance(value, (int, torch.SymInt, torch.Tensor)):
+            points.add(dim)
+        dim += 1
+    if broadcast:
+        places = {}
+    lanes = tuple(places[d] - axes if d in places else None for d in range(rank))
+    return lanes, frozenset(points)
+
+
+def _in_order(env: CompileEnvironment, entry: object) -> bool:
+    """Whether lane after lane of the subscript entry ``entry`` takes the next
+    index: a slice of step 1, a tile, or a one-dimensional tensor that is an
+    iota of step 1 or a tile's indices, plus or minus one value for every
+    lane (through casts)."""
+    if isinstance(entry, slice):
+        return entry.step in (None, 1)
+    if not isinstance(entry, torch.fx.Node):
+        return False
+    from ..language import tile_ops
+
+    value = entry.meta.get("val")
+    if isinstance(value, torch.SymInt):
+        return _tile_of(env, value) is not None
+
+    def uniform(item: object) -> bool:
+        value = item.meta.get("val") if isinstance(item, torch.fx.Node) else item
+        if isinstance(value, torch.Tensor):
+            return all(type(size) is int and size == 1 for size in value.shape)
+        return isinstance(value, (int, torch.SymInt)) and not isinstance(value, bool)
+
+    node: object = entry
+    while isinstance(node, torch.fx.Node):
+        value = node.meta.get("val")
+        if not isinstance(value, torch.Tensor) or value.ndim != 1:
+            return False
+        if node.target is tile_ops.tile_index:
+            return True
+        if node.target is torch.ops.prims.iota.default:
+            return node.kwargs.get("step", 1) == 1
+        operation = _ARITHMETIC.get(node.target)
+        name = getattr(node.target, "__name__", "").split(".")[0]
+        if operation in ("add", "sub") and len(node.args) == 2:
+            if node.kwargs.get("alpha", 1) != 1:
+                return False
+            first, second = node.args
+            if uniform(second):
+                node = first
+            elif operation == "add" and uniform(first):
+                node = second
+            else:
+                return False
+        elif name in _CASTS or name in _PASS_THROUGH:
+            node = node.args[0]
+        else:
+            return False
+    return False
+
+
 def memory_op_spans(
     evaluator: _Evaluator, node: torch.fx.Node, shape: Sequence[sympy.Expr]
 ) -> tuple[tuple[Span | None, ...], frozenset[int]]:
@@ -7509,18 +7636,7 @@ def memory_op_spans(
     ``Span`` (None where its index is no such run, each dimension on its
     own), and the dimensions whose index is data.  ``evaluator`` is
     ``kernel_evaluator(fold=False)``: a loop of one tile keeps its axis."""
-    try:
-        index, positions = _index_entries(node, len(shape))
-    except Unsupported:
-        return (None,) * len(shape), frozenset()
-    ranges: list[Range | None] = []
-    for entry, size, sizes in itertools.zip_longest(index, shape, positions):
-        try:
-            ranges.append(_index_range(evaluator, node, entry, size, sizes, False))
-        except Unbounded:
-            return (None,) * len(shape), frozenset()
-        except Unsupported:
-            ranges.append(None)
+    index, ranges = memory_op_ranges(evaluator, node, shape)
     data = frozenset(
         dim for dim, item in enumerate(ranges) if item and item.kind == "data"
     )
@@ -8988,6 +9104,8 @@ def _inband_extent(
         return extent
     elements = span.elements(block_size)
     offset = sympy.sympify(span.offset)
+    if elements == 1:
+        return 1
     if not elements or not offset.is_Integer:
         return None
     return None if int(offset) % elements else elements
@@ -8998,8 +9116,11 @@ def _inband_row(
     store: TileAccess,
     block_size: Callable[[int], int],
 ) -> int:
-    """``TileDependencyGraph.inband_row``."""
+    """``TileDependencyGraph.inband_row``: one element unless the value's last
+    axis takes the last dimension's indices lane after lane."""
     dim = len(store.tensor_shape) - 1
+    if store.lane_axes[dim:] != (-1,):
+        return 1
     row = _concrete_integer(store.tensor_shape[dim], description="inband shape")
     extent = _inband_extent(task_families, store, dim, block_size) or 1
     stride = _concrete_integer(store.tensor_strides[dim], description="inband stride")
@@ -9570,7 +9691,7 @@ def _tagged_failure(
     first = stores[0]
 
     def subscript(access: TileAccess) -> tuple[object, ...]:
-        return access.spans, access.data_dims
+        return access.spans, access.data_dims, access.lane_axes
 
     # T1: one producer root pushes the same tile to every rank's copy, once per
     # task, through the peer views, directly in the root or in one branch under

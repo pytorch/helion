@@ -501,10 +501,10 @@ def _spans(
     """Per dimension, the elements a task's index spans: a whole dimension or
     a tile of a root axis (None: one element)."""
     spans: list[int | None] = []
-    for span, size in zip(access.spans, shape, strict=True):
+    for dim, (span, size) in enumerate(zip(access.spans, shape, strict=True)):
         if span is not None and span.whole(size):
             elements = size
-        elif span is not None and span.size == 1:
+        elif dim in access.point_dims or (span is not None and span.size == 1):
             elements = 1
         elif span is not None and span.scale() == 1:
             elements = block_size(span.axis)
@@ -628,17 +628,24 @@ def _slab(
     if numel % tile:
         return f"a slab of {numel} elements from tiles of {tile}"
 
-    def vector(strides: Sequence[int], spans: Sequence[int | None]) -> int:
-        """4 or else 2 (16 or 8 bytes) when the access's last range (the
-        value's last dimension) is contiguous in the slab, a multiple of it
-        long, and every other stride keeps that alignment; else 1."""
+    def vector(
+        access: TileAccess, strides: Sequence[int], spans: Sequence[int | None]
+    ) -> int:
+        """4 or else 2 (16 or 8 bytes) when the access's last range is the
+        value's last axis lane after lane, contiguous in the slab, a multiple
+        of it long, and every other stride keeps that alignment; else 1."""
         ranges = [
-            (stride, span)
-            for stride, span in zip(strides, spans, strict=True)
+            (dim, stride, span)
+            for dim, (stride, span) in enumerate(zip(strides, spans, strict=True))
             if span is not None and span > 1
         ]
-        if not ranges or ranges[-1][0] != 1:
+        if (
+            not ranges
+            or ranges[-1][1] != 1
+            or access.lane_axes[ranges[-1][0] : ranges[-1][0] + 1] != (-1,)
+        ):
             return 1
+        ranges = [(stride, span) for _, stride, span in ranges]
         return next(
             (
                 vec
@@ -663,8 +670,8 @@ def _slab(
         numel=numel,
         size=numel // tile,
         vec=min(
-            vector(load_strides, load_spans),
-            *starmap(vector, zip(store_strides, spans[:-1], strict=True)),
+            vector(load, load_strides, load_spans),
+            *starmap(vector, zip(stores, store_strides, spans[:-1], strict=True)),
         ),
     )
 
@@ -715,10 +722,12 @@ def dsmem_slab_facts(
 
     def factors(access: TileAccess) -> tuple[object, ...] | None:
         out: list[object] = []
-        for span, size in zip(access.spans, access.tensor_shape, strict=True):
+        for dim, (span, size) in enumerate(
+            zip(access.spans, access.tensor_shape, strict=True)
+        ):
             if span is not None and span.whole(size):
                 value = factor(size)
-            elif span is not None and span.size == 1:
+            elif dim in access.point_dims or (span is not None and span.size == 1):
                 continue
             elif span is None or span.scale() != 1:
                 return None
