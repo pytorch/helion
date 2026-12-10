@@ -2700,6 +2700,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         self.epilogue_warps = (
             TCGEN05_SPLIT_WARPS if self.split else TCGEN05_EPILOGUE_WARPS
         )
+        # The issuing warp (``lead``): tensor-memory allocation, TMA and
+        # MMA issue, commits.  Warp 0, unless the renderer names another.
+        self.lead_warp = 0
         # Open ``row_guard`` blocks (lane-divergent ``if md_rowok:``): no
         # CTA-wide barrier may be emitted inside one.
         self.row_guards = 0
@@ -2981,6 +2984,10 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         acc = dot.acc
         return acc is not None and strip_new_vars(acc) is not dot.acc_frag
 
+    def lead(self) -> str:
+        """The header of a block only the issuing warp runs."""
+        return f"if md_warp == {self.lead_warp}:"
+
     def prepares(self, dot: Dot) -> bool:
         """The dot's accumulator slot must be written before the issue: a
         rescale, or a fragment accumulated into another slot."""
@@ -3209,7 +3216,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         pid = self.df.pid
         assert isinstance(pid, PersistentProgramIDs)
         with (
-            self.nest("if md_warp == 0:"),
+            self.nest(self.lead()),
             self.nest(f"if {_PRIMS}.elect_sync():"),
             self.nest(f"if md_npid < {pid.total_pids_var}:"),
         ):
@@ -4345,33 +4352,55 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         assert acc is not None and dot.acc_slot is not None
         source, target = dot.acc_slot, dot.slot
         self.hoist_scalars(acc)
-        if source not in loaded:
-            self.emit_ld(source)
-            loaded.add(source)
-        self.evaluator.enter_frag(source)
-        for chunk in range(self.ld_chunks(target)):
-            cols = self.chunk_cols(target, chunk)
-            if prefix is None:
-                name = self.bind(
-                    "md_rs", f"cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
-                )
-            else:
-                name = f"{prefix}{chunk}"
-                self.emit(
-                    f"{name} = cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
-                )
-            for j in range(cols):
-                self.evaluator.reg = (chunk, j)  # type: ignore[assignment]
-                coords = self.element_coords(acc, source, chunk * TCGEN05_LD_COLS + j)
-                value = self.evaluator.evaluate(acc, coords)
-                self.emit(f"{name}[{j}] = cutlass.Float32({value})")
-            self.evaluator.reg = None
-            self.emit_st_array(name, target, chunk)
-        self.evaluator.leave_frag()
-        self.emit(f"{_PRIMS}.tcgen05_wait(kind={_PRIMS}.Tcgen05Wait.STORE)")
-        if prefix is not None:
+        # A rescale in place by a factor of the row (an online softmax's
+        # ``acc * alpha[:, None]``) leaves the slot as it is where every
+        # row of the warp has a factor of exactly 1.0 (``x * 1.0`` is
+        # ``x``): no load, multiply or store.  The registers are then not
+        # the slot's source for the rest of the block.
+        scaled = None
+        if source == target and source not in loaded:
+            scaled = self.rescale_scaled(dot)
+        if scaled is not None:
+            self.evaluator.push()
+        with self.nest(f"if {scaled}:") if scaled is not None else _NoNest():
+            if source not in loaded:
+                self.emit_ld(source)
+                loaded.add(source)
+            self.evaluator.enter_frag(source)
+            for chunk in range(self.ld_chunks(target)):
+                cols = self.chunk_cols(target, chunk)
+                if prefix is None:
+                    name = self.bind(
+                        "md_rs", f"cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
+                    )
+                else:
+                    name = f"{prefix}{chunk}"
+                    self.emit(
+                        f"{name} = cutlass.Array(cutlass.Float32, {cols}, alignment=16)"
+                    )
+                for j in range(cols):
+                    self.evaluator.reg = (chunk, j)  # type: ignore[assignment]
+                    coords = self.element_coords(
+                        acc, source, chunk * TCGEN05_LD_COLS + j
+                    )
+                    value = self.evaluator.evaluate(acc, coords)
+                    self.emit(f"{name}[{j}] = cutlass.Float32({value})")
+                self.evaluator.reg = None
+                self.emit_st_array(name, target, chunk)
+            self.evaluator.leave_frag()
+            self.emit(f"{_PRIMS}.tcgen05_wait(kind={_PRIMS}.Tcgen05Wait.STORE)")
+        if scaled is not None:
+            self.evaluator.pop()
+            loaded.discard(source)
+        elif prefix is not None:
             self.slot_regs[target] = prefix
             loaded.add(target)
+
+    def rescale_scaled(self, dot: Dot) -> str | None:
+        """The warp-uniform predicate under which the in-place rescale of
+        ``dot``'s accumulator changes some row (None: the rescale always
+        runs)."""
+        return None
 
     def derived_pair_coords(
         self, step: Derived, access: Access, col: int
@@ -4818,7 +4847,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 f"md_free = cute.arch.alloc_smem(cutlass.Int64, {tc.stages}, alignment=8)"
             )
         self.emit_barrier_init()
-        with self.nest("if md_warp == 0:"):
+        with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_alloc(md_tslot, {tc.tmem_cols}, group={_PRIMS}.CTAGroup.CTA_1)"
             )
@@ -4918,7 +4947,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # tile issues them here: its predecessor issued every later
             # tile's.
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {self.phase_base} == 0:")
                 if self.phase_base is not None
@@ -5029,7 +5058,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 # published) ``md_efull``: they land under its loop.
                 self.emit_next_tile_epilogue_issue()
             self.teardown_start = len(self.lines)
-        with self.nest("if md_warp == 0:"):
+        with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
             )
@@ -5160,7 +5189,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # ring): nothing is left for the late issue.
             return
         with (
-            self.nest("if md_warp == 0:"),
+            self.nest(self.lead()),
             self.nest(f"if {_PRIMS}.elect_sync():"),
             self.nest(f"if md_npid < {pid.total_pids_var}:"),
         ):
@@ -5409,7 +5438,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
 
         def emit_mmas() -> None:
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5495,7 +5524,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.BEFORE_THREAD_SYNC)"
                 )
             self.emit(self.sync)
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5533,7 +5562,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 # (the next iteration's wait is then immediate).
                 self.emit(f"{_RT}.mbar_wait(md_accb, md_parity)")
                 with (
-                    self.nest("if md_warp == 0:"),
+                    self.nest(self.lead()),
                     self.nest(f"if {_PRIMS}.elect_sync():"),
                     self.nest(f"if {loop} + 1 < {end}:"),
                 ):
@@ -5634,7 +5663,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # (the next iteration's wait is then immediate).
             self.emit(f"{_RT}.mbar_wait(md_accb, md_parity)")
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {loop} + 1 < {end}:"),
             ):
@@ -5796,7 +5825,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # batches, all complete with the acc wait above.
             ahead = tc.stages - 1
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {loop} + {ahead} < {end}:"),
             ):
@@ -5910,7 +5939,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 *(tma_snapshots if batch_index == 0 else []),
                 *self.tma_stores(drains),
             ]
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5998,7 +6027,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             # acc wait is then immediate).
             self.emit(f"{_RT}.mbar_wait(md_accb, md_parity)")
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {loop} + 1 < {end}:"),
             ):
@@ -6010,7 +6039,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
     def emit_epilogue_commit_wait(self) -> None:
         """Warp 0 commits the epilogue MMAs issued so far; every thread
         waits (phase = the number of epilogue commits)."""
-        with self.nest("if md_warp == 0:"), self.nest(f"if {_PRIMS}.elect_sync():"):
+        with self.nest(self.lead()), self.nest(f"if {_PRIMS}.elect_sync():"):
             self.emit(
                 f"{_PRIMS}.tcgen05_commit(md_eacc, group={_PRIMS}.CTAGroup.CTA_1)"
             )
@@ -6108,7 +6137,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 # The first dot after the epilogue passes still needs them
                 # published.
                 self.emit(self.sync)
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )

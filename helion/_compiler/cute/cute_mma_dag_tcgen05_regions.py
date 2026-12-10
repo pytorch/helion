@@ -113,6 +113,7 @@ from .cute_mma_dag import cluster_split_axis
 from .cute_mma_dag import staged_store_reason
 from .cute_mma_dag import streamed_loop_subject
 from .cute_mma_dag_emitter_base import _RUNTIME
+from .cute_mma_dag_emitter_base import _broadcast
 from .cute_mma_dag_emitter_base import _reduce_combine
 from .cute_mma_dag_emitter_base import _shape
 from .cute_mma_dag_tcgen05 import _PRIMS
@@ -185,6 +186,15 @@ EPILOGUE_BARRIER_ID = 1
 # Entries of one warp's vector scratch (the TMEM lane count: a vector never
 # exceeds the fragment rows it is relaid into).
 SCRATCH_ENTRIES = 128
+# The row counts of a single CTA's tcgen05 MMA, and the leading rows of a
+# 128-row result that a 64-row one keeps in the same tensor-memory lanes
+# (rows 16-31 of a 64-row result sit in the second warp's lanes).
+MMA_ROWS = 128
+MMA_HALF_ROWS = 64
+MMA_FEW_ROWS = 16
+# Boxes of a lookahead loop's ring refill past which the epilogue warps
+# share their issue (``emit_ahead_iteration``).
+SPREAD_REFILL_BOXES = 4
 # Scratch copies behind the epilogue warps' for the cluster exchange of row
 # sums along a cluster-split axis: one buffer of ``SCRATCH_ENTRIES`` rows per
 # round parity per CTA of the largest cluster, into which every peer pushes
@@ -3399,6 +3409,15 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # epilogue warp without one has no work (``region_live_rows``;
         # ``md_live`` is the warp's predicate).
         self.live_rows = region_live_rows(program)
+        if self.live_rows is not None and self.epilogue_warps == TCGEN05_EPILOGUE_WARPS:
+            # Rows fill the warps in order, so the last warp is the last to
+            # hold a live row: it issues.  In a tile of few rows (a decode
+            # token) the issue then runs beside the first warp's epilogue
+            # work instead of ahead of it.  (``region_live_rows`` admits no
+            # loop store: the TMA store thread, which sits in warp 0, never
+            # waits inside an issuing block here.)
+            assert not self.loop_store_tma
+            self.lead_warp = TCGEN05_EPILOGUE_WARPS - 1
         self.counted = {
             loop.index
             for loop in program.loops
@@ -4483,9 +4502,23 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
     ) -> None:
         """The issuing thread: every box of ``tiles`` at ``base`` + the tile
         offsets, on ``barrier`` (which expects their bytes already)."""
-        # (The predicates of the boxes' table reads are bound here, ahead of
-        # the boxes, and shared by them.)
-        guards: dict[str, str] = {}
+        for box in self.tma_boxes(tiles, values, barrier, base, hoist=True):
+            self.emit(box)
+
+    def tma_boxes(
+        self,
+        tiles: Sequence[Tcgen05Tile | AuxTile],
+        values: Mapping[int, str],
+        barrier: str,
+        base: str,
+        hoist: bool = False,
+    ) -> list[str]:
+        """The TMA load of every box of ``tiles`` at ``base`` + the tile
+        offsets, on ``barrier``.  With ``hoist`` the predicates of the
+        boxes' table reads are bound here, ahead of the boxes the caller
+        emits next (in its issuing block)."""
+        boxes = []
+        guards: dict[str, str] | None = {} if hoist else None
         for tile in tiles:
             spec = tile.tma or tile.raw_tma
             if spec is None:
@@ -4498,10 +4531,11 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     coords = ", ".join(
                         self.region_tma_coords(spec, values, slab, group, guards)
                     )
-                    self.emit(
+                    boxes.append(
                         f"{_PRIMS}.cp_async_bulk_tensor_shared_cta_global({dst}, "
                         f"{spec.param}.get_ptr(), [{coords}], {barrier})"
                     )
+        return boxes
 
     def emit_ring_issue(self, loop: int, values: Mapping[int, str], count: str) -> None:
         """The ring tiles of iteration ``count`` (the running count) of loop
@@ -4520,7 +4554,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         tiles = self.tc.staged_tiles.get(region, ())
         if not any(tile.tma or tile.raw_tma for tile in tiles):
             return
-        with self.nest("if md_warp == 0:"), self.nest(f"if {_PRIMS}.elect_sync():"):
+        with self.nest(self.lead()), self.nest(f"if {_PRIMS}.elect_sync():"):
             self.emit_tma_group(
                 tiles, self.values, self.sf_name(region), self.tc.staged_tx[region], "0"
             )
@@ -4820,7 +4854,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     if isinstance(step, Derived):
                         self.root_readers_left.discard(step.node)
                 self.maybe_issue_root_group()
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5143,7 +5177,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 rows = self.slot(self.program.frag_slots[store.frag]).rows
                 guard = self.row_limits_guard(access, str(rows - 1), dict(values))
                 assert guard is not None
-                whole[access.node] = self.bind("md_whole", guard)
+                whole[access.node] = self.bind("md_whole", self.warp_flag(guard))
         for store, parity, values in self.drains:
             if store in tma and store.access.node not in whole:
                 continue
@@ -5770,7 +5804,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # the enclosing regions' tiles settle.
             self.wait_latest()
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest("if md_tn == 0:") if ahead_issued else _NoNest(),
             ):
@@ -5859,7 +5893,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 # alone: one ``md_cb`` commit stands for them all (every
                 # batch is done), counted once.
                 with (
-                    self.nest("if md_warp == 0:"),
+                    self.nest(self.lead()),
                     self.nest(f"if {_PRIMS}.elect_sync():"),
                 ):
                     self.emit(
@@ -5902,9 +5936,10 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
     #     iteration i: wait the commit; the epilogue work; barrier; the
     #         batches, then the leading dot of i + 1; commit; refill the slot
     #         iteration i - 1 read with the tiles of slot i + stages - 1 --
-    #         warp 0 issues them (and reads the page ids a row-mapped tile
-    #         takes its boxes' coordinates from) while every thread waits
-    #         for the commit, off the epilogue's path
+    #         the issuing warp, or every warp for its share of a slot of
+    #         many boxes, issues them (and reads the page ids a row-mapped
+    #         tile takes its boxes' coordinates from) while every thread
+    #         waits for the commit, off the epilogue's path
 
     def pre_name(self, loop: int) -> str:
         return f"md_pre{loop}"
@@ -5940,6 +5975,20 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         ``index`` for the iteration whose loop value is ``value`` -- its own
         tiles and, where it is not the last, the leading dot's tiles of the
         next iteration."""
+        expect, more, rest, early = self.ahead_slot(index, value, count, end)
+        self.emit(expect)
+        for box in rest:
+            self.emit(box)
+        with self.nest(f"if {more}:"):
+            for box in early:
+                self.emit(box)
+
+    def ahead_slot(
+        self, index: int, value: str, count: str, end: str
+    ) -> tuple[str, str, list[str], list[str]]:
+        """``emit_ahead_slot``'s statements: the barrier's expect, the
+        predicate of a following iteration, the boxes of the slot's own
+        tiles and those of the following iteration's leading dot."""
         tc = self.tc
         early, rest = self.ahead_tiles(index)
         stage = f"({count}) % {tc.stages}"
@@ -5947,14 +5996,17 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         base = f"{tc.ring_offsets[index]} + ({stage}) * {tc.ring_bytes[index]}"
         following = f"({value} + 1)"
         more = f"{following} < {end}"
-        self.emit(
+        expect = (
             f"{_PRIMS}.mbarrier_arrive_expect_tx({barrier}, cutlass.Int32("
             f"{self.tiles_tx(rest)}) + (cutlass.Int32({self.tiles_tx(early)}) "
             f"if {more} else cutlass.Int32(0)))"
         )
-        self.emit_tma_boxes(rest, {**self.values, index: value}, barrier, base)
-        with self.nest(f"if {more}:"):
-            self.emit_tma_boxes(early, {**self.values, index: following}, barrier, base)
+        return (
+            expect,
+            more,
+            self.tma_boxes(rest, {**self.values, index: value}, barrier, base),
+            self.tma_boxes(early, {**self.values, index: following}, barrier, base),
+        )
 
     def emit_ahead_prologue(
         self, index: int, begin: str, end: str, trip: int | None
@@ -6002,7 +6054,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         self.emit(f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.BEFORE_THREAD_SYNC)")
         self.emit(self.sync)
         with self.nest(f"if {begin} < {end}:") if trip is None else _NoNest():
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -6052,17 +6104,52 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         self.emit_carry_copies(loop)
         # The slot the previous iteration's batches read (done: this
         # iteration waited for their commit) takes the tiles ``stages - 1``
-        # iterations on.  Warp 0 issues them while every thread waits for
-        # this iteration's commit.
+        # iterations on.  The issuing warp issues them while every thread
+        # waits for this iteration's commit.
         ahead = tc.stages - 1
+        value, count = f"({var} + {ahead})", f"{self.counter(index)} + {ahead}"
+        expect, more, rest, early = self.ahead_slot(index, value, count, end)
+        if (
+            self.epilogue_warps != TCGEN05_EPILOGUE_WARPS
+            or len(rest) + len(early) <= SPREAD_REFILL_BOXES
+        ):
+            with (
+                self.nest(self.lead()),
+                self.nest(f"if {_PRIMS}.elect_sync():"),
+                self.nest(f"if {var} + {ahead} < {end}:"),
+            ):
+                self.emit(expect)
+                for box in rest:
+                    self.emit(box)
+                with self.nest(f"if {more}:"):
+                    for box in early:
+                        self.emit(box)
+            return
+        # A slot of many boxes (a row-mapped tile is a box a page, each
+        # reading its page id): issuing them is a quarter microsecond of
+        # one warp, on the path of a tile running alone on its SM.  The
+        # issuing warp keeps the barrier's expect -- its arrival ends the
+        # phase, whichever box lands first -- and every epilogue warp's
+        # elected thread issues a quarter of the boxes.
         with (
-            self.nest("if md_warp == 0:"),
+            self.nest(self.lead()),
             self.nest(f"if {_PRIMS}.elect_sync():"),
             self.nest(f"if {var} + {ahead} < {end}:"),
         ):
-            self.emit_ahead_slot(
-                index, f"({var} + {ahead})", f"{self.counter(index)} + {ahead}", end
-            )
+            self.emit(expect)
+        with (
+            self.nest(f"if md_epi and {var} + {ahead} < {end}:"),
+            self.nest(f"if {_PRIMS}.elect_sync():"),
+        ):
+            for warp in range(TCGEN05_EPILOGUE_WARPS):
+                with self.nest(f"if md_warp == {warp}:"):
+                    for box in rest[warp::TCGEN05_EPILOGUE_WARPS]:
+                        self.emit(box)
+                    mine = early[warp::TCGEN05_EPILOGUE_WARPS]
+                    if mine:
+                        with self.nest(f"if {more}:"):
+                            for box in mine:
+                                self.emit(box)
 
     def last_root_loop(self, loop: Loop) -> bool:
         """Whether ``loop`` is the last top-level loop of the program."""
@@ -6092,7 +6179,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         self.issuing_next = True
         try:
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if md_npid < {pid.total_pids_var}:"),
             ):
@@ -6127,7 +6214,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         self.issuing_next = True
         try:
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if md_npid < {pid.total_pids_var}:"),
             ):
@@ -6277,7 +6364,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.settle_keys({tile.key for tile in pending}, region)
         # The ring prologue fills every slot: the first ``stages`` tiles.
         self.wait_latest()
-        with self.nest("if md_warp == 0:"), self.nest(f"if {_PRIMS}.elect_sync():"):
+        with self.nest(self.lead()), self.nest(f"if {_PRIMS}.elect_sync():"):
             for ahead in range(tc.stages):
                 value = f"({begin} + {ahead})" if ahead else begin
                 values = {**self.values, index: value}
@@ -6292,7 +6379,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # The first iteration's dot, ahead of the loop (the carry init's
         # tensor-memory writes are fenced and behind the barrier).
         self.emit(self.sync)
-        with self.nest("if md_warp == 0:"):
+        with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
             )
@@ -6331,7 +6418,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             )
             # Its ring slot refills with the tile ``stages`` ahead.
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {offset} + {tc.stages} < {end} - {begin}:"),
             ):
@@ -6344,7 +6431,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # half the next dot writes (every epilogue thread arrived on
             # ``md_lke`` behind its loads; a fresh barrier passes the first
             # iteration's wait on the odd parity), then the next dot.
-            with self.nest("if md_warp == 0:"):
+            with self.nest(self.lead()):
                 self.emit(f"{_RT}.mbar_wait(md_lke, ({counter} + 1) & 1)")
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
@@ -6465,7 +6552,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         ahead = max(stages - 1, 1)
         offset = var if begin == "0" else f"({var} - {begin})"
         issue = f"{count} + {ahead}"
-        producer = 1 if fast and self.plan.warps >= 2 else 0
+        producer = 1 if fast and self.plan.warps >= 2 else self.lead_warp
         with (
             self.nest(f"if md_warp == {producer}:"),
             self.nest(f"if {_PRIMS}.elect_sync():"),
@@ -6677,7 +6764,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 if aux_sync:
                     self.emit(self.sync)
                 with (
-                    self.nest("if md_warp == 0:"),
+                    self.nest(self.lead()),
                     self.nest(f"if {_PRIMS}.elect_sync():"),
                     self.nest(f"if {offset} + {ahead} < {end} - {begin}:"),
                 ):
@@ -6708,7 +6795,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             if aux_sync:
                 self.emit(self.sync)
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest(f"if {var} + 1 < {end}:"),
             ):
@@ -6970,7 +7057,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     for stage in range(tc.stages):
                         self.emit(f"{_PRIMS}.mbarrier_arrive(md_empty{loop} + {stage})")
             self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
-        with self.nest("if md_warp == 0:"):
+        with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_alloc(md_tslot, {tc.tmem_cols}, group={_PRIMS}.CTAGroup.CTA_1)"
             )
@@ -7043,7 +7130,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         guard = None
         if program.guard is not None:
             assert not persistent
-            guard = self.bind("md_guard", self.evaluator.evaluate(program.guard, ()))
+            guard = self.bind(
+                "md_guard", self.warp_flag(self.evaluator.evaluate(program.guard, ()))
+            )
         with self.nest(f"if {guard}:") if guard else _NoNest():
             self.emit_root(tc, program)
         if persistent:
@@ -7078,7 +7167,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # No CTA exits while a peer may still read its exchange buffer.
             self.emit("cute.arch.cluster_arrive()")
             self.emit("cute.arch.cluster_wait()")
-        with self.nest("if md_warp == 0:"):
+        with self.nest(self.lead()):
             self.emit(
                 f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
             )
@@ -7087,6 +7176,68 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             )
         assert plan.threads == 32 * tc.warps
         return "\n".join(self.lines) + "\n"
+
+    @staticmethod
+    def warp_flag(test: str) -> str:
+        """A Boolean every lane of a warp agrees on, marked so: computed
+        from loads of the CTA's scalars, it would otherwise make every
+        branch on it a divergent one."""
+        return (
+            "cute.arch.make_warp_uniform("
+            f"cutlass.Int32(1) if {test} else cutlass.Int32(0)) != 0"
+        )
+
+    def rescale_scaled(self, dot: Dot) -> str | None:
+        """``acc_frag * v`` with ``v`` one fp32 value a row (the running
+        maximum's ``alpha`` of an online softmax): whether some row of this
+        warp has ``v != 1.0``, by a warp vote.  The max of a row settles
+        early, so most iterations of a tile of few rows (a decode token: a
+        vote over four live rows) skip the accumulator's load, 128
+        multiplies and store.  The lanes whose row is past the tile's
+        limits or holds no row of its own do not vote."""
+        acc = dot.acc
+        assert acc is not None and dot.acc_slot is not None
+        node = self.program.resolve(acc)
+        if (
+            node.op != "call_function"
+            or node.target is not torch.ops.aten.mul.Tensor
+            or len(node.args) != 2
+            or not all(isinstance(arg, torch.fx.Node) for arg in node.args)
+            or node.meta["val"].dtype != torch.float32
+        ):
+            return None
+        left, right = cast("tuple[Node, Node]", node.args)
+        if self.program.resolve(left) is dot.acc_frag:
+            factor = right
+        elif self.program.resolve(right) is dot.acc_frag:
+            factor = left
+        else:
+            return None
+        value = factor.meta.get("val")
+        if not isinstance(value, torch.Tensor) or value.dtype != torch.float32:
+            return None
+        source = dot.acc_slot
+        first = _broadcast(
+            self.element_coords(acc, source, 0), _shape(node), _shape(factor)
+        )
+        last = _broadcast(
+            self.element_coords(acc, source, self.slot(source).cols - 1),
+            _shape(node),
+            _shape(factor),
+        )
+        if first != last:
+            # (The factor varies along the row.)
+            return None
+        self.evaluator.enter_frag(source)
+        self.evaluator.reg = (0, 0)  # type: ignore[assignment]
+        scale = self.evaluator.evaluate(factor, first)
+        self.evaluator.leave_frag()
+        terms = [f"{scale} != cutlass.Float32(1.0)"]
+        if self.live_rows is not None:
+            terms.insert(0, "md_lrow")
+        if self.half_rows(source) and not self.half_cols(source):
+            terms.insert(0, "md_lane < 16")
+        return f"cute.arch.vote_any_sync({' and '.join(terms)})"
 
     def epi_header(self) -> str:
         """The header of a block of per-row epilogue work: the epilogue
@@ -7105,7 +7256,29 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         )
         guard = self.row_limits_guard(access, first, {})
         assert guard is not None
-        self.emit(f"md_live = {guard}")
+        self.emit(f"md_live = {self.warp_flag(guard)}")
+        # Whether this thread's own row exists.
+        own = self.row_limits_guard(access, self.row_var(0), {})
+        assert own is not None
+        self.emit(f"md_lrow = {own}")
+        if rows != MMA_ROWS:
+            return
+        # A tile whose first sixteen rows are all that exist (a decode
+        # token and its heads) issues 64-row MMAs: rows 0-15 of a 64-row
+        # result sit in the lanes a 128-row one puts them in, and the rows
+        # past them are dead either way.  Half the tensor-core time of a
+        # tile that is one long chain of iterations.
+        sixteenth = self.row_limits_guard(access, str(MMA_FEW_ROWS), {})
+        assert sixteenth is not None
+        self.emit(f"md_few = {self.warp_flag(f'not ({sixteenth})')}")
+        for dot in self.program.dots:
+            if self.plan.size(dot.rows) != rows:
+                continue
+            name = f"md_idesc{self.dot_index[dot.node]}"
+            self.emit(
+                f"{name} = cutlass.Int32(({self.instr_desc(dot, MMA_HALF_ROWS)}).value) "
+                f"if md_few else cutlass.Int32(({self.instr_desc(dot, rows)}).value)"
+            )
 
     def emit_root(self, tc: Tcgen05Plan, program: MmaDagProgram) -> None:
         """The CTA's work: the root TMA group, the program's body and its
@@ -7115,7 +7288,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # its own root group: its predecessor issued every later tile's
             # (``emit_next_tile_root_group``).
             with (
-                self.nest("if md_warp == 0:"),
+                self.nest(self.lead()),
                 self.nest(f"if {_PRIMS}.elect_sync():"),
                 self.nest("if md_tn == 0:") if self.cross_tile else _NoNest(),
             ):
@@ -7142,18 +7315,23 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.emit(self.sync)
             self.flush_drains()
 
+    def instr_desc(self, dot: Dot, rows: int) -> str:
+        """The tcgen05 instruction descriptor of ``dot`` at ``rows`` rows
+        (its own operand dtype and shared-tile majorness)."""
+        dtype = _OPERAND_DTYPE_NAMES[dot.a.dtype]
+        return (
+            f"{_PRIMS}.Tcgen05InstrDesc.build(c_dtype=cutlass.Float32, "
+            f"a_dtype={dtype}, b_dtype={dtype}, n_dim={self.plan.size(dot.cols)}, "
+            f"m_dim={rows}, a_major={int(not self.k_major(dot.a))}, "
+            f"b_major={int(not self.k_major(dot.b))})"
+        )
+
     def emit_instr_descs(self) -> None:
-        """The tcgen05 instruction descriptor of every dot (each at its own
-        operand dtype and shared-tile majorness)."""
+        """The tcgen05 instruction descriptor of every dot."""
         for dot in self.program.dots:
             index = self.dot_index[dot.node]
-            dtype = _OPERAND_DTYPE_NAMES[dot.a.dtype]
-            self.emit(
-                f"md_idesc{index} = {_PRIMS}.Tcgen05InstrDesc.build(c_dtype=cutlass.Float32, "
-                f"a_dtype={dtype}, b_dtype={dtype}, n_dim={self.plan.size(dot.cols)}, "
-                f"m_dim={self.plan.size(dot.rows)}, a_major={int(not self.k_major(dot.a))}, "
-                f"b_major={int(not self.k_major(dot.b))})"
-            )
+            desc = self.instr_desc(dot, self.plan.size(dot.rows))
+            self.emit(f"md_idesc{index} = {desc}")
 
 
 __all__ = [
