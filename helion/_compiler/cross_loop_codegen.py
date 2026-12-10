@@ -59,13 +59,13 @@ from .tile_dependency import CoordinateDomain
 from .tile_dependency import CoordinateRelation
 from .tile_dependency import DenseTaskOrder
 from .tile_dependency import TileDependencyKind
-from .tile_dependency import _access_interval_expression
 from .tile_dependency import _concrete_integer
 from .tile_dependency import _logical_expression_bounds
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import instantiate_coordinate_domains
 from .tile_dependency import nested_logical_axes
 from .tile_dependency import scatter_operands
+from .tile_dependency import task_interval
 from .tile_dependency import tile_dependency_site_id
 from .tile_strategy import L2GroupingProgramIDs
 from .tile_strategy import TileStrategy
@@ -6153,10 +6153,8 @@ def emit_cross_loop_schedule(
         """The row presence word of the tile a task (``coordinates``) of the
         store's root pushes into the mirror (T1: one tile per task)."""
         first: sympy.Expr = sympy.Integer(0)
-        for position, dim in enumerate(store.subscript_dims):
-            interval = _access_interval_expression(
-                store, position=position, domain=root_domains[store.root]
-            )
+        for dim in range(len(store.tensor_shape)):
+            interval = task_interval(store, dim, root_domains[store.root])
             if interval is None:
                 raise TaggedPeerFallback(
                     f"T4: {store.tensor_name}: a skipped task's tile is unknown"

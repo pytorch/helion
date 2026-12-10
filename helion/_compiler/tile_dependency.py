@@ -5699,7 +5699,9 @@ def _access_region(
     access: TileAccess,
     task_family: TaskFamily,
 ) -> AllocationRegion:
-    """Conservatively summarize one root's union of an access."""
+    """Conservatively summarize one root's union of an access: per dimension
+    its span's union (``Span.union``), exact unless masked or its axis also
+    moves another dimension (a diagonal of a box)."""
     if not access.layout_is_symbolically_exact:
         return AllocationRegion(None, False)
     try:
@@ -5721,99 +5723,33 @@ def _access_region(
         return AllocationRegion(None, False)
     if len(shape) != len(strides) or any(size < 0 for size in shape):
         return AllocationRegion(None, False)
-
-    position_by_dim = {
-        dimension: position for position, dimension in enumerate(access.subscript_dims)
-    }
-    if len(position_by_dim) != len(access.subscript_dims) or any(
-        not 0 <= dimension < len(shape) for dimension in position_by_dim
-    ):
-        return AllocationRegion(None, False)
-    # Bounds are per dimension: a tile axis that indexes two dimensions (a
-    # diagonal) covers only part of the box its bounds span.
-    shared_axes = {
-        block_id
-        for block_id in access.subscript_affine_block_ids
-        if block_id is not None
-        and access.subscript_affine_block_ids.count(block_id) > 1
-    }
-
+    spans = access.spans or (None,) * len(shape)
+    axes = [span.axis for span in spans if span is not None]
     bounds: list[tuple[int, int]] = []
     exact_dimensions: list[bool] = []
-    for tensor_dim, size in enumerate(shape):
-        position = position_by_dim.get(tensor_dim)
-        if position is None:
-            bounds.append((0, size))
-            exact_dimensions.append(not access.has_explicit_mask)
-            continue
-        if position >= len(access.subscript_is_full_slice):
-            return AllocationRegion(None, False)
-        if access.subscript_is_full_slice[position]:
-            bounds.append((0, size))
-            exact_dimensions.append(not access.has_explicit_mask)
-            continue
-        if (
-            position >= len(access.subscript_affine_block_ids)
-            or position >= len(access.subscript_index_scales)
-            or position >= len(access.subscript_offsets)
-            or position >= len(access.subscript_is_scalar)
+    for size, span in zip(shape, spans, strict=True):
+        union = None
+        if span is not None and (
+            span.axis is None
+            or (
+                (axis := task_family.axis(span.axis)) is not None
+                and axis.canonical_origin
+            )
         ):
-            return AllocationRegion(None, False)
-        block_id = access.subscript_affine_block_ids[position]
-        offset = access.subscript_offsets[position]
-        axis = task_family.axis(block_id) if block_id is not None else None
-        symbolic_extent = axis.extent if axis is not None else None
-        static_extent = (
-            access.subscript_static_extents[position]
-            if position < len(access.subscript_static_extents)
-            else None
-        )
-        if (
-            axis is None
-            and access.subscript_is_scalar[position]
-            and offset is not None
-            and static_extent == 1
-        ):
-            begin = offset if offset >= 0 else size + offset
-            end = begin + 1
-            if 0 <= begin < end <= size:
-                bounds.append((begin, end))
-                exact_dimensions.append(not access.has_explicit_mask)
-                continue
-        if (
-            axis is None
-            and not access.subscript_is_scalar[position]
-            and offset is not None
-            and static_extent is not None
-        ):
-            begin = offset if offset >= 0 else size + offset
-            end = begin + static_extent
-            if 0 <= begin <= end <= size:
-                bounds.append((begin, end))
-                exact_dimensions.append(not access.has_explicit_mask)
-                continue
-        if (
-            axis is None
-            or not axis.canonical_origin
-            or not isinstance(symbolic_extent, int | sympy.Integer)
-            or symbolic_extent < 0
-            or access.subscript_index_scales[position] != 1
-            or offset is None
-            or access.subscript_is_scalar[position]
-        ):
+            union = span.union(None if span.axis is None else axis.extent)
+        if union is None or not all(sympy.sympify(e).is_Integer for e in union):
             bounds.append((0, size))
             exact_dimensions.append(False)
             continue
-        extent = int(symbolic_extent)
-        begin = offset
-        end = offset + extent
-        if begin < 0 or end > size:
+        begin, end = map(int, union)
+        if not 0 <= begin <= end <= size:
             bounds.append((0, size))
             exact_dimensions.append(False)
             continue
         bounds.append((begin, end))
         exact_dimensions.append(
-            not access.has_explicit_mask and block_id not in shared_axes
+            not access.has_explicit_mask
+            and (span.axis is None or axes.count(span.axis) == 1)
         )
 
     return _allocation_region_from_bounds(
@@ -5828,104 +5764,32 @@ def _access_region(
     )
 
 
-def _access_interval_expression(
-    access: TileAccess,
-    *,
-    position: int,
-    domain: CoordinateDomain,
-    prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
+def task_interval(
+    access: TileAccess, dim: int, domain: CoordinateDomain
 ) -> tuple[sympy.Expr, sympy.Expr] | None:
-    if position >= len(access.subscript_is_full_slice):
+    """The indices one task of ``domain`` takes along dimension ``dim``
+    (``Span``, at the domain's block sizes; unclipped, as codegen's tiles are
+    with their masks), or None.  A domain axis of one tile is coordinate 0,
+    and its tile overshooting the whole dimension from 0 is the dimension."""
+    span = access.spans[dim] if dim < len(access.spans) else None
+    if span is None:
         return None
-    tensor_dimension = access.subscript_dims[position]
-    size = _integer_expression(
-        access.tensor_shape[tensor_dimension],
-        description="access shape",
+    size = sympy.sympify(span.size).xreplace(
+        {block_symbol(b): sympy.sympify(n) for b, n in domain.block_sizes.items()}
     )
-    if access.subscript_is_full_slice[position]:
-        return sympy.Integer(0), size
-    dense_span = (
-        access.subscript_dense_spans[position]
-        if position < len(access.subscript_dense_spans)
-        else None
-    )
-    if dense_span is not None:
-        axis, scale, offset = dense_span
+    lo = span.offset
+    if span.axis is not None:
         counts = domain.axis_count_expressions
-        block_size = domain.block_sizes.get(axis)
-        if scale <= 0 or axis not in counts or block_size is None:
+        if span.axis not in counts:
             return None
-        coordinate: sympy.Expr = (
-            sympy.Integer(0)
-            if sympy.simplify(counts[axis] - 1) == 0
-            else coordinate_axis_symbol(axis)
-        )
-        begin = cast("Any", coordinate) * block_size * scale + offset
-        end = begin + block_size * scale
-        final_end = (
-            (counts[axis] - 1) * block_size * scale + offset + block_size * scale
-        )
-        if offset < 0 or not _is_provably_nonnegative(
-            sympy.simplify(size - final_end), prove_nonnegative
-        ):
-            return None
-        return begin, end
-    if (
-        position >= len(access.subscript_affine_block_ids)
-        or position >= len(access.subscript_index_scales)
-        or position >= len(access.subscript_offsets)
-        or position >= len(access.subscript_is_scalar)
-    ):
-        return None
-    axis = access.subscript_affine_block_ids[position]
-    offset = access.subscript_offsets[position]
-    if axis is None:
-        extent = (
-            1
-            if access.subscript_is_scalar[position]
-            else (
-                access.subscript_static_extents[position]
-                if position < len(access.subscript_static_extents)
-                else None
-            )
-        )
-        if offset is None or extent is None or (offset < 0 and size.free_symbols):
-            return None
-        # pyrefly: ignore [unsupported-operation]
-        normalized_offset = sympy.sympify(offset if offset >= 0 else size + offset)
-        if (
-            normalized_offset.is_nonnegative is not True
-            or (size - normalized_offset - extent).is_nonnegative is not True
-        ):
-            return None
-        return normalized_offset, normalized_offset + extent
-    counts = domain.axis_count_expressions
-    if offset is None or axis not in counts:
-        return None
-    scale = access.subscript_index_scales[position]
-    if scale != 1:
-        return None
-    coordinate: sympy.Expr = (
-        sympy.Integer(0)
-        if sympy.simplify(counts[axis] - 1) == 0
-        else coordinate_axis_symbol(axis)
-    )
-    if access.subscript_is_scalar[position]:
-        begin = coordinate + offset  # pyrefly: ignore[unsupported-operation]
-        return begin, begin + 1
-    block_size = domain.block_sizes.get(axis)
-    if block_size is None:
-        return None
-    if (
-        coordinate == 0
-        and offset == 0
-        # pyrefly: ignore [unsupported-operation]
-        and _is_provably_nonnegative(block_size - size, prove_nonnegative)
-    ):
-        # One tile overshooting the whole dimension: its mask keeps it inside.
-        return sympy.Integer(0), size
-    begin = coordinate * block_size + offset  # pyrefly: ignore[unsupported-operation]
-    return begin, begin + block_size
+        if sympy.simplify(counts[span.axis] - 1) != 0:
+            # pyrefly: ignore [unsupported-operation]
+            lo = lo + coordinate_axis_symbol(span.axis) * size
+        elif lo == 0 and _nonnegative(size - access.tensor_shape[dim]):
+            # One tile overshooting the whole dimension: its mask keeps it in.
+            return sympy.Integer(0), access.tensor_shape[dim]
+    # pyrefly: ignore [unsupported-operation]
+    return lo, lo + size
 
 
 def _element_size(access: TileAccess) -> int | None:
@@ -7575,7 +7439,12 @@ def _rank_free(evaluator: _Evaluator, item: Range, size: sympy.Expr) -> bool:
 
 def block_symbol(block_id: int) -> sympy.Symbol:
     """The size of block ``block_id`` before a config picks it."""
-    return sympy.Symbol(f"block_{block_id}", integer=True, positive=True)
+    symbol = sympy.Symbol(f"block_{block_id}", integer=True, positive=True)
+    _BLOCKS[symbol] = block_id
+    return symbol
+
+
+_BLOCKS: dict[sympy.Basic, int] = {}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7593,6 +7462,47 @@ class Span:
     offset: sympy.Expr
     end: sympy.Expr | None = None
     block: sympy.Expr | None = None
+
+    def whole(self, size: IntegerExpression) -> bool:
+        """Every index of a dimension of ``size``, in every task."""
+        return self.axis is None and self.offset == 0 and _same(self.size, size)
+
+    def tile(self) -> bool:
+        """One tile of its axis's loop a task (the size of its block)."""
+        return self.axis is not None and _same(self.size, self.block)
+
+    def elements(self, block_size: Callable[[int], int]) -> int | None:
+        """``size`` at the block sizes of ``block_size`` (None: no number)."""
+        size = sympy.sympify(self.size)
+        size = size.xreplace(
+            {
+                s: sympy.Integer(block_size(_BLOCKS[s]))
+                for s in size.free_symbols & _BLOCKS.keys()
+            }
+        )
+        return int(size) if size.is_Integer else None
+
+    def union(self, extent: object) -> tuple[sympy.Expr, sympy.Expr] | None:
+        """The indices every tile of its axis takes together, one exact
+        interval (one tile without an axis), for an axis over ``extent``
+        from 0: up to its clip when its tiles reach it (their count times
+        the block reaches the extent), or a whole count of tiles of a fixed
+        block, clipped; None otherwise."""
+        hi = self.offset + self.size
+        if self.axis is not None:
+            if self.block is None or not isinstance(extent, int | sympy.Integer):
+                return None
+            scale = sympy.sympify(self.size) / sympy.sympify(self.block)
+            if (
+                self.end is not None
+                and scale.is_Integer
+                and _nonnegative(self.offset + scale * extent - self.end)
+            ):
+                return self.offset, self.end
+            if not sympy.sympify(self.block).is_Integer:
+                return None
+            hi = self.offset + -(-int(extent) // int(self.block)) * self.size
+        return self.offset, hi if self.end is None else sympy.Min(hi, self.end)
 
 
 def memory_op_spans(
