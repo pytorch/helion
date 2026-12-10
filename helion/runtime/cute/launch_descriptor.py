@@ -428,7 +428,9 @@ def _compiled_dtypes(
             operands = plan.get("input_dtype")
             if operands == "cutlass.TFloat32":
                 operands = "cutlass.Float32"
-            named = [(plan.get("lhs_idx"), operands), (plan.get("rhs_idx"), operands)]
+            lhs_dtype = plan.get("a_source_dtype") or operands
+            rhs_dtype = plan.get("b_source_dtype") or operands
+            named = [(plan.get("lhs_idx"), lhs_dtype), (plan.get("rhs_idx"), rhs_dtype)]
             # a members loop's own operands: its B tensors
             # (``rhs_member_idxs``) or its A tensors (``lhs_member_idxs``),
             # plus 2-CTA dual-B's second B tensor (``rhs2_idx``).

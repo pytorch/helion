@@ -5031,6 +5031,49 @@ def _codegen_cute_store_tcgen05_tile(
     grouped_dynamic_d_tensormap_all_tiles = (
         grouped_dynamic_d_tensormap and not grouped_dynamic_d_tensormap_edge_only
     )
+    # Full interior M,N tiles of a 2-D device-offset output tensor under dynamic
+    # GROUPED_MAILBOX CLC lie wholly inside the current group's slice
+    # [global_m_start, global_m_start + problem_m) and require no per-group
+    # boundary clipping. Because CLC work-stealing switches groups across tiles
+    # frequently, store interior full tiles directly through the immutable
+    # kernel-parameter TMA descriptor shifted by ``global_m_start`` and reserve
+    # dynamic ``update_tensormap`` + ``fence_tensormap_update`` for partial M/N
+    # tail tiles.
+    grouped_mn_immut_full_d = (
+        grouped_dynamic_d_tensormap_all_tiles
+        and grouped_full_coverage_predicate is None
+        and d_tma_uses_rank3_mnl_tensor
+        and not grouped_bounded_output_shift
+        and not grouped_fixed_d_tensormap
+        and not grouped_direct_pointer_metadata
+        and grouped_tail is not None
+        and grouped_tail.device_split_sizes
+        and grouped_tail.mailbox_clc
+        and grouped_tail.orientation is Tcgen05Orientation.MN
+        and not tcgen05_nm_store
+        and not tcgen05_value.transposed_output
+        and not tcgen05_value.output_column_major
+        and radix_layout is None
+        and row_union is None
+        and not has_store_fanout
+        and not is_secondary_store
+        and not has_store_warp
+        and tcgen05_epi_round_subtiles <= 1
+        and tensor.ndim == 2
+        and isinstance(tensor.shape[0], int)
+        and isinstance(tensor.shape[1], int)
+        and tensor.shape[0] <= 0x7FFFFFFF - tcgen05_tma_store_bm
+        and tensor.shape[1] <= 0x7FFFFFFF - tcgen05_tma_store_bn
+    )
+    grouped_immut_d_predicate = (
+        grouped_full_coverage_predicate
+        if grouped_full_coverage_predicate is not None
+        else (
+            df.new_var("tcgen05_grouped_immut_full_d")
+            if grouped_mn_immut_full_d
+            else None
+        )
+    )
 
     def _edge_predicate_expr(coord: str) -> str:
         if segment_store:
@@ -5245,17 +5288,45 @@ def _codegen_cute_store_tcgen05_tile(
                     else static_tile_coord_m
                 )
                 source_coord_n = (
-                    grouped_tail_cta_tile_idx_n
+                    (
+                        f"({grouped_tail_cta_tile_idx_n} * cutlass.Int32({tcgen05_n_subtile_count}) + "
+                        "cutlass.Int32(_tcgen05_msub))"
+                        if tcgen05_n_subtile_count > 1
+                        else grouped_tail_cta_tile_idx_n
+                    )
                     if dynamic_d_tensormap
                     else static_tile_coord_n
                 )
-            if tcgen05_nm_store:
-                coord_m = source_coord_n
-                coord_n = source_coord_m
+            if grouped_mn_immut_full_d and dynamic_d_tensormap:
+                assert grouped_immut_d_predicate is not None
+                d_m_coord_var = df.new_var("tcgen05_grouped_d_m_coord")
+                d_shifted_var = df.new_var("tcgen05_grouped_d_shifted")
+                tile_setup.extend(
+                    [
+                        (
+                            f"{d_m_coord_var} = ("
+                            f"({grouped_tail_global_m_start} + "
+                            f"{source_coord_m} * cutlass.Int32({store_bm})) "
+                            f"if {grouped_immut_d_predicate} else "
+                            f"({source_coord_m} * cutlass.Int32({store_bm})))"
+                        ),
+                        (
+                            f"{d_shifted_var} = cute.domain_offset("
+                            f"({d_m_coord_var}, cutlass.Int32(0), cutlass.Int32(0)), "
+                            f"{gmem_tensor})"
+                        ),
+                    ]
+                )
+                local_gmem_tensor = d_shifted_var
+                tile_coord = f"(cutlass.Int32(0), {source_coord_n}, 0)"
             else:
-                coord_m = source_coord_m
-                coord_n = source_coord_n
-            tile_coord = f"({coord_m}, {coord_n}, 0)"
+                if tcgen05_nm_store:
+                    coord_m = source_coord_n
+                    coord_n = source_coord_m
+                else:
+                    coord_m = source_coord_m
+                    coord_n = source_coord_n
+                tile_coord = f"({coord_m}, {coord_n}, 0)"
         elif row_union is not None and row_union.schedule is not None:
             tile_coord = f"({static_tile_coord_n}, {static_tile_coord_m})"
         else:
@@ -5728,12 +5799,36 @@ def _codegen_cute_store_tcgen05_tile(
             ),
             f"{grouped_d_tensormap_last_group} = cutlass.Int32(-1)",
         ]
+        grouped_mn_immut_d_n_coord = (
+            f"({grouped_tail_cta_tile_idx_n} * cutlass.Int32({tcgen05_n_subtile_count}) + "
+            "cutlass.Int32(_tcgen05_msub))"
+            if tcgen05_n_subtile_count > 1
+            else grouped_tail_cta_tile_idx_n
+        )
+        grouped_mn_immut_d_pred_stmt = (
+            [
+                (
+                    f"{grouped_immut_d_predicate} = ("
+                    f"({grouped_tail_cta_tile_idx_m} + cutlass.Int32(1)) * "
+                    f"cutlass.Int32({tcgen05_tma_store_bm}) <= {grouped_tail_store_problem_m} "
+                    f"and ({grouped_mn_immut_d_n_coord} + cutlass.Int32(1)) * "
+                    f"cutlass.Int32({tcgen05_tma_store_bn}) <= {grouped_tail_problem_n} "
+                    f"and {grouped_tail_global_m_start} >= cutlass.Int32(0) "
+                    f"and {grouped_tail_global_m_start} <= cutlass.Int32({tensor.shape[0]}) - "
+                    f"({grouped_tail_cta_tile_idx_m} + cutlass.Int32(1)) * "
+                    f"cutlass.Int32({tcgen05_tma_store_bm}))"
+                )
+            ]
+            if grouped_mn_immut_full_d
+            else []
+        )
         grouped_d_tensormap_update = [
+            *grouped_mn_immut_d_pred_stmt,
             (
                 f"{grouped_d_tensormap_group_changed} = "
                 + (
-                    f"not {grouped_full_coverage_predicate} and "
-                    if grouped_full_coverage_predicate is not None
+                    f"not {grouped_immut_d_predicate} and "
+                    if grouped_immut_d_predicate is not None
                     else ""
                 )
                 + f"{grouped_tail_metadata_idx} != {grouped_d_tensormap_last_group}"
@@ -7067,49 +7162,42 @@ def _codegen_cute_store_tcgen05_tile(
             pre_cast_stored=rider_pre_cast_var,
         )
 
+    grouped_worklist_epilogue = (
+        tcgen05_value.grouped_epilogue
+        if tcgen05_value.grouped_epilogue is not None
+        and tcgen05_value.grouped_epilogue.sink_kind == "store"
+        else None
+    )
+    grouped_gepi_tile_setup: list[str] = []
+    grouped_gepi_subtile_prelude = ""
+    grouped_gepi_result_var = ""
     ttr_racc_2 = (
         df.new_var("tcgen05_tTR_rAcc_2") if tcgen05_value.grouped_dual_b else None
     )
     ttr_tacc_mn_2 = (
         df.new_var("tcgen05_tTR_tAcc_mn_2") if tcgen05_value.grouped_dual_b else None
     )
-    grouped_dual_b_dag_prelude = ""
-    grouped_dual_b_dag_result = ""
-    if (
-        tcgen05_value.grouped_dual_b
-        and tcgen05_value.grouped_dual_b_dag is not None
-        and tcgen05_value.grouped_dual_b_acc_nodes is not None
-        and tcgen05_value.grouped_dual_b_output_node is not None
-    ):
-        from .pointwise_epilogue import LoweredFxDag
-        from .pointwise_epilogue import emit_fx_dag
+    if grouped_worklist_epilogue is not None:
+        from .grouped_epilogue import render_grouped_store_epilogue_splice
 
-        assert ttr_racc_2 is not None
-        dag = cast("LoweredFxDag", tcgen05_value.grouped_dual_b_dag)
-        acc0_node, acc1_node = tcgen05_value.grouped_dual_b_acc_nodes
-        out_node = tcgen05_value.grouped_dual_b_output_node
-        acc0_v = df.new_var("tcgen05_dual_acc0")
-        acc1_v = df.new_var("tcgen05_dual_acc1")
-        dag_lines: list[str] = [
-            f"        {acc0_v} = {ttr_racc}.load()",
-            f"        {acc1_v} = {ttr_racc_2}.load()",
-        ]
-        bound = emit_fx_dag(
-            dag,
-            {acc0_node: acc0_v, acc1_node: acc1_v},
-            df.new_var,
-            dag_lines,
+        assert grouped_tma is not None
+        (
+            grouped_gepi_tile_setup,
+            grouped_gepi_subtile_prelude,
+            grouped_gepi_result_var,
+        ) = render_grouped_store_epilogue_splice(
+            plan=grouped_worklist_epilogue,
+            df=df,
+            grouped=grouped_tma,
+            value=tcgen05_value,
+            tiled_copy=tiled_copy_t2r,
+            ttr_racc=ttr_racc,
+            epi_tile=epi_tile,
+            epi_tidx=tcgen05_aux_epi_tidx,
             indent="        ",
-            prefix="tcgen05_gpw",
+            ttr_racc_2=ttr_racc_2,
+            n_subtile_count=tcgen05_n_subtile_count,
         )
-        res_v = bound[out_node]
-        out_spec = dag.output_specs[out_node]
-        if out_spec.actual_dtype != tensor.dtype:
-            cast_v = df.new_var("tcgen05_gpw_out")
-            dag_lines.append(f"        {cast_v} = {res_v}.to({target_dtype})")
-            res_v = cast_v
-        grouped_dual_b_dag_prelude = "".join(f"{line}\n" for line in dag_lines)
-        grouped_dual_b_dag_result = res_v
 
     def tma_store_acc_t2r_region_body(
         *, acc_wait: str, allow_aux_chain: bool = False
@@ -7130,7 +7218,8 @@ def _codegen_cute_store_tcgen05_tile(
         carrier = trs_racc
         store_target = trs_rd
         worklist_nm_identity_store = bool(
-            worklist_nm_segment_valid_m_bound
+            grouped_worklist_epilogue is None
+            and worklist_nm_segment_valid_m_bound
             and (epilogue_chain is None or not epilogue_chain.steps)
         )
         early_aux_prelude, late_prelude, rhs = _splice_acc_vec(
@@ -7160,11 +7249,11 @@ def _codegen_cute_store_tcgen05_tile(
         pre_wait_aux = (
             tcgen05_aux_load_placement == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
         )
-        if grouped_dual_b_dag_result:
+        if grouped_worklist_epilogue is not None:
             store_source = (
-                f"{grouped_dual_b_dag_prelude}"
+                f"{grouped_gepi_subtile_prelude}"
                 f"{acc_release}"
-                f"        {ttr_rd}.store({grouped_dual_b_dag_result})\n"
+                f"        {ttr_rd}.store({grouped_gepi_result_var})\n"
             )
         elif worklist_nm_identity_store:
             # Identity-store means the epilogue chain is empty, so
@@ -7314,10 +7403,10 @@ def _codegen_cute_store_tcgen05_tile(
             f"{bsg_sd}[(None, {c_buffer})], "
             f"{bsg_gd}[(None, {tma_store_d_subtile_expr})]{tma_desc_arg})\n"
         )
-        if grouped_full_coverage_predicate is not None:
+        if grouped_immut_d_predicate is not None:
             assert grouped_dynamic_d_tensormap_all_tiles and tma_desc_arg
             tma_copy_line = (
-                f"            if {grouped_full_coverage_predicate}:\n"
+                f"            if {grouped_immut_d_predicate}:\n"
                 f"                cute.copy({tma_store_atom}, "
                 f"{bsg_sd}[(None, {c_buffer})], "
                 f"{bsg_gd}[(None, {tma_store_d_subtile_expr})])\n"
@@ -7627,7 +7716,7 @@ def _codegen_cute_store_tcgen05_tile(
             or tcgen05_m_subtile_count > 1
             or (tcgen05_n_subtile_count > 1 and not allow_n_pair)
             or grouped_dynamic_d_tensormap_edge_only
-            or grouped_full_coverage_predicate is not None
+            or grouped_immut_d_predicate is not None
             or bool(worklist_nm_segment_valid_m_bound)
             or not is_final_store
             or is_secondary_store
@@ -7643,6 +7732,7 @@ def _codegen_cute_store_tcgen05_tile(
         epilogue)."""
         return (
             fragment_epilogue is None
+            and grouped_worklist_epilogue is None
             and not tcgen05_value.grouped_dual_b
             and (epilogue_chain is None or not epilogue_chain.steps)
         )
@@ -8373,6 +8463,7 @@ def _codegen_cute_store_tcgen05_tile(
                 if tcgen05_nm_store and row_union is None
                 else default_store_wave_setup_lines()
             ),
+            *grouped_gepi_tile_setup,
             # Per-aux-step partitioning lines (one chain per auxiliary tensor).
             # No-op when the chain has no aux steps; the TMA path requires an
             # explicit ``thr_copy_t2r`` slice because it consumes the partition
@@ -9279,3 +9370,257 @@ def _codegen_cute_store_tcgen05_tile(
     if row_riders is not None:
         return [*row_riders.prelude, *main_stmts, *post_loop_stmts]
     return [*main_stmts, *post_loop_stmts]
+
+
+def codegen_grouped_scatter_add(state: CodegenState) -> ast.AST | None:
+    """Lower a D-less grouped worklist ``hl.atomic_add`` scatter-add sink
+    directly inside ``store_epilogue`` (reusing its T2R partition conventions
+    and ``grouped_epilogue.emit_grouped_epilogue_aux_and_dag``)."""
+    from ..memory_ops import cute_reduction_vector_layout_aligned
+    from .grouped_epilogue import GROUPED_EPILOGUE_RUNTIME
+    from .grouped_epilogue import emit_grouped_epilogue_aux_and_dag
+    from .grouped_epilogue import ensure_grouped_epilogue_preamble
+
+    node = state.fx_node
+    if node is None:
+        return None
+    value = next(
+        (
+            v
+            for v in state.device_function.cute_state.tcgen05.store_values.values()
+            if v.grouped_epilogue is not None
+            and v.grouped_epilogue.sink_kind == "scatter_add"
+            and v.grouped_epilogue.sink_node is node
+        ),
+        None,
+    )
+    if value is None:
+        return None
+    plan = value.grouped_epilogue
+    assert plan is not None and plan.scatter_index_tensor is not None
+    df = state.device_function
+    df.cute_state.claim_tcgen05_store_site(value, node)
+    matmul_plan = df.cute_state.tcgen05.matmul_plan
+    grouped = matmul_plan.grouped if matmul_plan is not None else None
+    if (
+        matmul_plan is None
+        or grouped is None
+        or not grouped.device_split_sizes
+        or grouped.bounded_output_shift
+        or not value.use_role_local_epi
+        or value.epi_warp_count != 4
+        or value.epi_warp_groups != 1
+        or matmul_plan.m_subtile_count != 1
+        or value.split_k_last
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "grouped scatter-add epilogue requires a device-offset worklist "
+            "with four epilogue warps and no output descriptor shift",
+        )
+    ensure_grouped_epilogue_preamble(df)
+    is_mn = value.orientation is Tcgen05Orientation.MN
+    bm, bn = value.bm, value.bn
+    lifecycle = value.lifecycle_context
+    two_cta = lifecycle.is_two_cta
+    out_name = df.tensor_arg(plan.output_tensor).name
+    tok_name = df.tensor_arg(plan.scatter_index_tensor).name
+    df.placeholder_args.update((out_name, tok_name))
+    n_size = int(plan.output_tensor.shape[1])
+
+    def var(name: str) -> str:
+        return df.new_var(f"tcgen05_scatter_{name}")
+
+    kernel_desc, tacc, shape_tile = var("kernel_desc"), var("tAcc"), var("shape_tile")
+    tcgc, tcgc_planned = var("tCgC"), var("tCgC_planned")
+    tiled_copy, ttr_tacc_base = var("tiled_copy_t2r"), var("tTR_tAcc_base")
+    ttr_racc, ttr_rout = var("tTR_rAcc"), var("tTR_rOut")
+    ttr_tacc_stage, ttr_tacc, ttr_tacc_sub = (
+        var("tTR_tAcc_stage"),
+        var("tTR_tAcc"),
+        var("tTR_tAcc_sub"),
+    )
+    subtile_count, coordinates = var("subtile_count"), var("coords")
+    lane_m0, lane_n0, sub_m, sub_n = (
+        var("lane_m0"),
+        var("lane_n0"),
+        var("sub_m"),
+        var("sub_n"),
+    )
+    rest = value.epilogue_rest_mode
+    transform = "cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout"
+    cta_m = bm // 2 if tcgen05_is_two_cta_m128(is_two_cta=two_cta, bm=bm) else bm
+    env = CompileEnvironment.current()
+
+    hoisted = [
+        (
+            f"{kernel_desc} = type('Tcgen05KernelDesc', (), {{"
+            f"'cta_tile_shape_mnk': ({cta_m}, {bn}, {value.bk}), "
+            f"'c_layout': {value.d_store_layout}, 'c_dtype': cutlass.Float32, "
+            f"'acc_dtype': cutlass.Float32, 'use_2cta_instrs': {two_cta!s}}})()"
+        ),
+        f"{tacc} = {transform}({value.epi_acc_frag_base})",
+    ]
+    if (
+        not env.settings.fast_math
+        and grouped.layout is not None
+        and grouped.m_size is not None
+    ):
+        single_entry = (
+            grouped.device_layout_kind == "split_sizes" or grouped.offsets_implicit_zero
+        )
+        hoisted.append(
+            f"{GROUPED_EPILOGUE_RUNTIME}.scatter_add_row0_zeros_once("
+            f"{out_name}, {grouped.layout}, {int(grouped.count)}, "
+            f"{int(grouped.m_size)}, {n_size}, {single_entry!s})"
+        )
+    tile_rows = f"{grouped.cta_tile_idx_m} * cutlass.Int32({bm if is_mn else bn})"
+    tile_cols = f"{grouped.cta_tile_idx_n} * cutlass.Int32({bn if is_mn else bm})"
+    use_vec4 = is_mn and cute_reduction_vector_layout_aligned(
+        env, plan.output_tensor, 1, 4
+    )
+    body: list[str] = [
+        (
+            f"{shape_tile} = cute.make_tensor({out_name}.iterator, "
+            f"cute.make_layout(({bm}, {bn}), stride=({bn}, 1)))"
+        ),
+        f"{tcgc} = {transform}({value.thr_mma}.partition_C({shape_tile}))",
+        (
+            f"{tcgc_planned} = cute.make_tensor({tcgc}.iterator, cute.append("
+            f"cute.append(cute.append({tcgc}.layout, {rest}), {rest}), {rest}))"
+        ),
+        (
+            f"{tiled_copy}, {ttr_tacc_base}, {ttr_racc} = "
+            "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
+            f"{kernel_desc}, {value.epi_tidx}, {tacc}, {tcgc_planned}, "
+            f"{value.epi_tile}, {two_cta!s})"
+        ),
+        f"{ttr_rout} = cute.make_rmem_tensor({ttr_racc}.shape, cutlass.Float32)",
+    ]
+    if is_mn:
+        body.append(
+            f"assert {GROUPED_EPILOGUE_RUNTIME}.lanes_own_rows({value.tiled_mma}, "
+            f"{tiled_copy}, ({bm}, {bn}), {value.epi_tile}, {2 if two_cta else 1}, "
+            f"{4 if use_vec4 else 1})"
+        )
+    body.append(
+        f"{coordinates} = cute.flat_divide({transform}("
+        f"{value.thr_mma}.partition_C(cute.make_identity_tensor(({bm}, {bn})))), "
+        f"{value.epi_tile})"
+    )
+    if is_mn:
+        body.append(
+            f"{lane_m0}, {lane_n0} = {GROUPED_EPILOGUE_RUNTIME}.lane_subtile_origin("
+            f"{tiled_copy}, {coordinates}, {value.epi_tidx}, cutlass.Int32(0))"
+        )
+    aux_tile_setup, aux_subtile_lines, result_var = emit_grouped_epilogue_aux_and_dag(
+        plan=plan,
+        df=df,
+        grouped=grouped,
+        orientation=value.orientation,
+        bm=bm,
+        bn=bn,
+        epi_tile=value.epi_tile,
+        thr_mma=value.thr_mma,
+        tiled_mma=value.tiled_mma,
+        tiled_copy=tiled_copy,
+        epi_tidx=value.epi_tidx,
+        ttr_racc=ttr_racc,
+        is_two_cta=two_cta,
+        subtile_var="_tcgen05_subtile",
+        indent="        " if is_mn else "    ",
+        shared_coords=(coordinates, lane_m0, lane_n0, sub_m, sub_n),
+    )
+    body.extend(aux_tile_setup)
+
+    row_valid = tok_row = ""
+    if is_mn:
+        row_valid, tok_row = var("row_valid"), var("tok_row")
+        lane_row = f"{tile_rows} + {lane_m0}"
+        g_row = f"{grouped.global_m_start} + {lane_row}"
+        body.extend(
+            [
+                f"{row_valid} = {lane_row} < {grouped.problem_m}",
+                f"{tok_row} = cutlass.Int64(0)",
+                f"if {row_valid}:",
+                (
+                    f"    {tok_row} = cutlass.Int64(({tok_name}.iterator + "
+                    f"cutlass.Int64({g_row}) * cutlass.Int64({tok_name}.layout.stride[0])).load())"
+                ),
+            ]
+        )
+    body.extend(
+        [
+            (
+                f"{ttr_tacc_stage} = {ttr_tacc_base}[(None, None, None, None, None, "
+                f"{lifecycle.acc_consumer_state}.index)]"
+            ),
+            f"{ttr_tacc} = cute.group_modes({ttr_tacc_stage}, 3, cute.rank({ttr_tacc_stage}))",
+            f"{subtile_count} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]))",
+        ]
+    )
+    loop_lines = [
+        f"for _tcgen05_subtile in cutlass.range({subtile_count}, unroll_full=True):",
+        "    if _tcgen05_subtile == 0:",
+        f"        {lifecycle.acc_pipeline}.consumer_wait({lifecycle.acc_consumer_state})",
+        f"    {ttr_tacc_sub} = {ttr_tacc}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]",
+        f"    cute.copy({tiled_copy}, {ttr_tacc_sub}, {ttr_racc})",
+        f"    if _tcgen05_subtile == {subtile_count} - 1:",
+        "        cute.arch.fence_view_async_tmem_load()",
+        "        with cute.arch.elect_one():",
+        f"            {lifecycle.acc_pipeline}.consumer_release({lifecycle.acc_consumer_state})",
+    ]
+    if is_mn:
+        loop_lines.extend(
+            [
+                (
+                    f"    {sub_m}, {sub_n} = {GROUPED_EPILOGUE_RUNTIME}.lane_subtile_origin("
+                    f"{tiled_copy}, {coordinates}, {value.epi_tidx}, cutlass.Int32(_tcgen05_subtile))"
+                ),
+                f"    if {row_valid}:",
+                *aux_subtile_lines,
+                f"        {ttr_rout}.store({result_var})",
+                (
+                    f"        {GROUPED_EPILOGUE_RUNTIME}.scatter_add_row_v4("
+                    f"{out_name}, {tok_row}, {tile_cols} + {sub_n}, {n_size}, "
+                    f"{ttr_rout}, {use_vec4!s})"
+                ),
+            ]
+        )
+    else:
+        loop_lines.extend(
+            [
+                *aux_subtile_lines,
+                f"    {ttr_rout}.store({result_var})",
+                (
+                    f"    {GROUPED_EPILOGUE_RUNTIME}.scatter_add_by_coords_nm("
+                    f"{out_name}, {tok_name}, {tiled_copy}, {coordinates}, "
+                    f"{value.epi_tidx}, cutlass.Int32(_tcgen05_subtile), "
+                    f"{tile_rows}, {tile_cols}, {grouped.global_m_start}, "
+                    f"{grouped.problem_m}, {n_size}, {ttr_rout})"
+                ),
+            ]
+        )
+    body.append(
+        f"if {lifecycle.epi_active}:\n"
+        + textwrap.indent("\n".join(loop_lines), "    ")
+        + "\n"
+        + emit_pipeline_advance(lifecycle.acc_consumer_state, indent="    ")
+    )
+    hoisted_stmts = [statement_from_string(s) for s in hoisted]
+    sync_before = statement_from_string("cute.arch.sync_threads()")
+    sync_after = statement_from_string("cute.arch.sync_threads()")
+    main = statement_from_string(
+        "if True:\n" + textwrap.indent("\n".join(body), "    ")
+    )
+    df.cute_state.register_tcgen05_per_tile_stmts([sync_before, main, sync_after])
+    df.cute_state.register_tcgen05_epi_role_stmts([main])
+    post_loop = [
+        statement_from_string(line)
+        for line in lifecycle.render_store_post_loop_lines(tma_store_pipeline_tail="")
+    ]
+    df.cute_state.register_tcgen05_post_loop_stmts(post_loop)
+    for stmt in (*hoisted_stmts, sync_before, main, sync_after, *post_loop):
+        state.add_statement(stmt)
+    state.codegen.allow_dead_assignments_owned_by_nodes(tuple(plan.owned_nodes))
+    return ast.Constant(value=None)

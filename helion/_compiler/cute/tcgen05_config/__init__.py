@@ -457,6 +457,11 @@ class CuteTcgen05Config:
         self.grouped_source128_search_enabled: bool = False
         self.grouped_ab_k_fusion_supported: bool = False
         self.grouped_d_shift_supported: bool = False
+        self.grouped_a_gather_required: bool = False
+        self.grouped_a_prologue_required: bool = False
+        self.grouped_epilogue: bool = False
+        self.grouped_epilogue_has_aux: bool = False
+        self.grouped_scatter_add: bool = False
         self.grouped_dual_b: bool = False
         # The single logical (M, N) carrier tile admitted for grouped worklist
         # configs on this bind (256x128 by default; narrower only when the bind
@@ -725,6 +730,18 @@ class CuteTcgen05Config:
         return (
             region < len(self.materialized_matmul_k_parts)
             and self.materialized_matmul_k_parts[region] > 1
+        )
+
+    @property
+    def has_worklist_only_grouped_feature(self) -> bool:
+        """True when this bind uses a grouped worklist feature (dual-B,
+        gathered-A, pointwise A-prologue, or pointwise epilogue/scatter-add)
+        whose non-worklist lowering is absent or orders of magnitude slower."""
+        return (
+            self.grouped_a_gather_required
+            or self.grouped_a_prologue_required
+            or self.grouped_dual_b
+            or self.grouped_epilogue
         )
 
 

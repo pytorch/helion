@@ -64,6 +64,9 @@ from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_CLC_SCHEDULER_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_LDST
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
@@ -2341,12 +2344,48 @@ def _grouped_worklist_nm_ab_config_mismatch(
     )
     immutable_tensormaps = _grouped_worklist_immutable_smem(state, config)
     orient_str = str(config.get("tcgen05_grouped_worklist_orientation", "nm"))
+    is_wide_n = orient_str == "mn" and physical_bn == 512
+    smem_bn = 256 if is_wide_n else physical_bn
+    smem_n_subtiles = 2 if is_wide_n else 1
+    grouped_a_coop = (
+        orient_str == "mn"
+        and config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY)
+        == TCGEN05_GROUPED_A_PRODUCER_LDST
+        and profile.cluster_m == 2
+        and config.get("tcgen05_cluster_n", 1) == 2
+        and physical_bm == 256
+        and block_k == 64
+        and not state.grouped_dual_b
+    )
+    decoupled_a_pipeline = (
+        orient_str == "mn"
+        and config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY)
+        == TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+        and profile.cluster_m == 2
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and not grouped_a_coop
+    )
+    has_sched_warp = (
+        config.get(TCGEN05_STRATEGY_CONFIG_KEY)
+        == Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+    )
+    cta_rows = physical_bm // profile.cluster_m
+    pre_rows_cta_rows = (
+        cta_rows
+        if (
+            decoupled_a_pipeline
+            and has_sched_warp
+            and sched_stage_count >= 2
+            and cta_rows % 32 == 0
+        )
+        else 0
+    )
     required_bytes = tcgen05_grouped_worklist_smem_bytes(
         group_count=smem_facts.group_count,
         device_split_sizes=smem_facts.device_split_sizes,
         sched_stage_count=sched_stage_count,
         bm=physical_bm,
-        bn=physical_bn,
+        bn=smem_bn,
         bk=cast("int", block_k),
         dtype_bytes=constraints.dtype_bytes,
         output_dtype_bytes=smem_facts.output_dtype_bytes,
@@ -2364,6 +2403,22 @@ def _grouped_worklist_nm_ab_config_mismatch(
             == Tcgen05PersistenceModel.CLC_PERSISTENT.value
         ),
         grouped_dual_b=state.grouped_dual_b,
+        n_subtile_count=smem_n_subtiles,
+        grouped_a_coop=grouped_a_coop,
+        decoupled_a_pipeline=decoupled_a_pipeline,
+        pre_rows_cta_rows=pre_rows_cta_rows,
+        a_alignment=(
+            1024
+            if orient_str == "mn"
+            and (state.grouped_a_gather_required or state.grouped_a_prologue_required)
+            else 128
+        ),
+        b_alignment=(
+            1024
+            if orient_str != "mn"
+            and (state.grouped_a_gather_required or state.grouped_a_prologue_required)
+            else 128
+        ),
     )
     if required_bytes <= target_capacity_bytes:
         return None

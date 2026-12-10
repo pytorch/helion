@@ -56,6 +56,7 @@ from .warp_atomic import warp_atomic_candidate
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
@@ -221,6 +222,13 @@ def _codegen_common_cute(
     # condition can differ between SIMT threads.  Warp-specialized tcgen05
     # bodies, whose roles no CTA barrier may separate, refuse such atomics
     # (``reject_atomics_beside_warp_roles``).
+    if cute_func == "atomic_add":
+        from .tcgen05.store_epilogue import codegen_grouped_scatter_add
+
+        emitted = codegen_grouped_scatter_add(state)
+        if emitted is not None:
+            return emitted
+
     sem = state.proxy_arg(len(state.ast_args) - 1)
     reject_reads_of_collective_placeholders(state, "an atomic")
     statements = state.codegen.statements_stack[-1]
@@ -263,6 +271,7 @@ def reject_atomics_beside_warp_roles(
     *,
     ctas_per_tile: str | None,
     excluded_nodes: frozenset[torch.fx.Node] = frozenset(),
+    owned_atomics: Collection[torch.fx.Node] = (),
     graphs: Sequence[GraphInfo] | None = None,
 ) -> None:
     """Refuse the kernel's atomics a warp-specialized tcgen05 matmul would misplace.
@@ -282,6 +291,7 @@ def reject_atomics_beside_warp_roles(
     from ..host_function import HostFunction
     from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
+    owned_set = set(owned_atomics)
     target_graphs = (
         HostFunction.current().device_ir.graphs if graphs is None else graphs
     )
@@ -293,6 +303,7 @@ def reject_atomics_beside_warp_roles(
                 or node.target not in ATOMIC_OPS
                 or node in owned_scatter_atomics
                 or node in excluded_nodes
+                or node in owned_set
             ):
                 continue
             name = node.target.__name__

@@ -75,9 +75,14 @@ def key_host_values_pass(
     its tensors lie within reach is not asked here, nor whether the kernel
     is a tcgen05 candidate: the search gate makes a kernel one by proofs
     that ask this answer. Any other bind has no proof
-    (``host_values.CALLER_NOT_KEYED``). When a view of the grouped weights is
-    the only potential consumer, ``CuteBackend.register_search_surface``
-    releases the provisional hold unless the search selects such a view.
+    (``host_values.CALLER_NOT_KEYED``). Under 64-bit row indices with static
+    shapes, ``unheld_host_value`` stays ``CALLER_NOT_KEYED`` for ordinary
+    grouped binds while ``caller_held_without_host_code`` separately records
+    ``key_the_caller() is None`` so grouped A-producer admission
+    (``_grouped_prologue_view_only_held``) can verify the caller. When a view
+    of the grouped weights is the only potential consumer,
+    ``CuteBackend.register_search_surface`` releases the provisional hold
+    unless the search selects such a view.
 
     It runs where the device IR is complete, ahead of everything that plans
     by it; asked before it, the proof holds nothing."""
@@ -87,20 +92,38 @@ def key_host_values_pass(
     state = cute_env_state(env)
     state.unheld_host_value = state.unlisted_host_code
     state.pending_row_view_hold = False
+    state.caller_held_without_host_code = False
+    kind = (
+        _grouped_reach_kind(device_ir)
+        if env.settings.static_shapes and _index_reach_limit(env) is not None
+        else None
+    )
     if state.unheld_host_value is None:
-        kind = (
-            _grouped_reach_kind(device_ir)
-            if env.settings.static_shapes and _index_reach_limit(env) is not None
-            else None
-        )
         state.unheld_host_value = (
             key_the_caller() if kind is not None else CALLER_NOT_KEYED
+        )
+        state.caller_held_without_host_code = state.unheld_host_value is None or (
+            env.settings.static_shapes
+            and _index_reach_limit(env) is None
+            and _grouped_reach_kind(device_ir) is not None
+            and key_the_caller() is None
         )
         # The row-view gate itself needs the provisional reach proof. The
         # completed search surface decides whether any view actually used it.
         state.pending_row_view_hold = (
             kind == "row view" and state.unheld_host_value is None
         )
+    elif (
+        kind is not None
+        or (
+            env.settings.static_shapes
+            and _index_reach_limit(env) is None
+            and _grouped_reach_kind(device_ir) is not None
+        )
+    ) and ".view(" in state.unheld_host_value:
+        # Record caller holding while the live bind is active so the narrow
+        # pointwise-prologue 3-D argument-view check can still verify the caller.
+        state.caller_held_without_host_code = key_the_caller() is None
     if state.unheld_host_value is None and state.keyed_plain_ints:
         # Keep the general reach proof and its default launch treatment.
         # Only an ordinary grouped worklist may opt into these extra facts.
@@ -108,6 +131,11 @@ def key_host_values_pass(
         state.unheld_host_value = (
             f"{ARGUMENT_NOT_AS_CALLED}: {state.keyed_plain_ints[0][1]}"
         )
+    if state.keyed_plain_ints:
+        # Never allow the view-only / 64-bit prologue hold (which emits an
+        # empty integer list in ``check_held_grouped_call``) to bypass
+        # specialized-int launch guards on any branch.
+        state.caller_held_without_host_code = False
 
 
 def index_reach_is_asked(device_ir: DeviceIR) -> bool:

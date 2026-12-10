@@ -9659,7 +9659,11 @@ these labelled lines.
   (`offsets_implicit_zero`), a `GROUPED_MAILBOX` CLC worklist
   (`mailbox_clc`), a grouped dual-B worklist (1-CTA or 2-CTA),
   any worklist on a narrow-carrier bind (`grouped_carrier_bm < 256` or
-  `grouped_carrier_bn < 128`), and a worklist whose panels hold
+  `grouped_carrier_bn < 128`), a worklist with a grouped pointwise epilogue
+  or scatter-add sink (`grouped_epilogue`), a gathered-A or pointwise
+  A-prologue worklist (`tcgen05_grouped_a_producer`), a wide-N
+  (`mma_n=512`) or cooperative N-cluster (`grouped_a_coop`) worklist, and
+  a worklist whose panels hold
   mixed rows (`tcgen05_grouped_mixed_rows`), each with that proof too
   (`cute_mma._worklist_names_layout_type`), and every config of a
   ragged-K grouped GEMM, whose rewritten launch plan names the type

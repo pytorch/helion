@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from .register_producers import RegisterProducerRequest
     from .signed_bitfield import SignedBytePacket
     from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
+    from .tcgen05.grouped_a_producer import GroupedAProducerPlan
+    from .tcgen05.grouped_epilogue import GroupedWorklistEpiloguePlan
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .tcgen05_lifecycle import Tcgen05LifecycleContext
@@ -168,6 +170,10 @@ class CuteTcgen05GroupedPlan:
     # Hardware CLC work stealing over the device-offset scheduler mailbox
     # (``SchedulerFamily.GROUPED_MAILBOX`` with ``is_clc_persistent=True``).
     mailbox_clc: bool = False
+    # Optional gathered-A or pointwise-prologue producer plan (``cpasync``,
+    # ``gather4``, or ``ldst``) for grouped worklists.
+    a_producer_kind: str | None = None
+    a_producer_plan: GroupedAProducerPlan | None = None
 
     def __post_init__(self) -> None:
         assert (self.valid_m is None) == (self.store_m is None)
@@ -474,16 +480,14 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     dual_b: bool = False
     dual_b_source_bn: int = 0
     dual_b_swapped: bool = False
-    # Grouped dual-B shared-A worklist: two rank-3 grouped contractions sharing
-    # A lowered into one stacked ``2 * source_tile_n``-wide UMMA feeding a
-    # cross-accumulator TensorSSA FX DAG (``lower_fx_dag_to_tensorssa``).
+    # Grouped worklist pointwise epilogue (store or D-less scatter-add sink)
+    # composed directly over ``lower_fx_dag_to_tensorssa`` / ``emit_fx_dag``.
+    grouped_epilogue: GroupedWorklistEpiloguePlan | None = None
+    # Grouped dual-B shared-A worklist: TMEM holds ``[acc_0 | acc_1]`` across
+    # ``2 * source_tile_n`` columns while the single output store writes
+    # ``source_tile_n`` columns via ``grouped_epilogue``.
     grouped_dual_b: bool = False
     grouped_dual_b_tiled_mma: str = ""
-    grouped_dual_b_dag: object | None = None
-    grouped_dual_b_acc_nodes: tuple[Node, Node] | None = None
-    grouped_dual_b_output_node: Node | None = None
-    grouped_dual_b_store_node: Node | None = None
-    grouped_dual_b_owned_nodes: frozenset[Node] = frozenset()
 
     @property
     def d_store_layout(self) -> str:
@@ -578,6 +582,13 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # the warp-id order (after the C-input warp) so existing warp ids do not
     # shift.
     store_warp_count: int = 0
+    # Warpgroup-aligned grouped A-producer warps (4, 8, or 16) at warp 8+ so
+    # ``setmaxregister`` stays warpgroup-uniform across epi / ctrl / a_producer.
+    grouped_a_producer_warp_count: int = 0
+    # Cooperative N-cluster A-sharing factor for grouped ldst prologues (1 =
+    # per-CTA, 2 = cluster_n=2 half-row split + DSMEM peer broadcast with warp 7
+    # forwarding a_coop_rx -> M-pair leader a_full).
+    grouped_a_coop_n: int = 1
     persistence_model: str = "static_persistent"
     cluster_n: int = 1
     # K splits per output tile on the cluster's N lanes
@@ -800,6 +811,43 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         )
 
     @property
+    def has_grouped_a_coop_fwd_warp(self) -> bool:
+        return self.grouped_a_coop_n > 1
+
+    @property
+    def grouped_a_coop_fwd_warp_id(self) -> int:
+        assert self.has_grouped_a_coop_fwd_warp
+        assert (
+            self.epi_warp_count == 4
+            and self.ab_load_warp_count == 1
+            and self.scheduler_warp_count <= 1
+            and self.c_input_warp_count == 0
+            and self.store_warp_count == 0
+        )
+        return 7
+
+    @property
+    def has_grouped_a_producer_warps(self) -> bool:
+        return self.grouped_a_producer_warp_count > 0
+
+    @property
+    def grouped_a_producer_warp_begin(self) -> int:
+        base_warps = (
+            self.epi_warp_count
+            + 1
+            + self.ab_load_warp_count
+            + self.scheduler_warp_count
+            + self.c_input_warp_count
+            + self.store_warp_count
+            + (1 if self.has_grouped_a_coop_fwd_warp else 0)
+        )
+        return ((base_warps + 3) // 4) * 4
+
+    @property
+    def grouped_a_producer_warp_end(self) -> int:
+        return self.grouped_a_producer_warp_begin + self.grouped_a_producer_warp_count
+
+    @property
     def role_warp_count(self) -> int:
         return (
             self.epi_warp_count
@@ -808,6 +856,8 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
             + self.scheduler_warp_count
             + self.c_input_warp_count
             + self.store_warp_count
+            + (1 if self.has_grouped_a_coop_fwd_warp else 0)
+            + self.grouped_a_producer_warp_count
         )
 
     @property
@@ -820,6 +870,8 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         # warp occupies the former padding slot and the launch stays at 8.
         # MONOLITHIC keeps its historical 6-warp launch because generated-code
         # golden pins and validated runtime behavior depend on that shape.
+        if self.has_grouped_a_producer_warps:
+            return self.grouped_a_producer_warp_end
         if self.has_scheduler_warp:
             warpgroup = 4
             return (self.role_warp_count + warpgroup - 1) // warpgroup * warpgroup
@@ -1394,6 +1446,40 @@ class CuteDeviceFunctionState:
     @property
     def tcgen05_mma_exec_role_stmt_ids(self) -> frozenset[int]:
         return frozenset(self.tcgen05.mma_exec_role_stmt_ids)
+
+    def register_tcgen05_grouped_a_producer_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark gathered/transformed operand-A producer work for warps 8+."""
+        self.tcgen05.grouped_a_producer_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    def register_tcgen05_grouped_a_producer_role_tail_stmts(
+        self, stmts: Sequence[ast.stmt]
+    ) -> None:
+        """Register once-after-loop tail statements for grouped A-producer warps."""
+        self.tcgen05.grouped_a_producer_role_tail_stmts.extend(stmts)
+
+    def consume_tcgen05_grouped_a_producer_role_tail_stmts(
+        self,
+    ) -> tuple[ast.stmt, ...]:
+        """Take and clear once-after-loop tail statements for grouped A-producer warps."""
+        stmts = tuple(self.tcgen05.grouped_a_producer_role_tail_stmts)
+        self.tcgen05.grouped_a_producer_role_tail_stmts.clear()
+        return stmts
+
+    def register_tcgen05_grouped_a_coop_fwd_role_stmts(
+        self, stmts: Sequence[ast.AST]
+    ) -> None:
+        """Mark cooperative N-cluster A-forwarder work for warp 7."""
+        self.tcgen05.grouped_a_coop_fwd_role_stmt_ids.update(id(stmt) for stmt in stmts)
+
+    @property
+    def tcgen05_grouped_a_coop_fwd_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.grouped_a_coop_fwd_role_stmt_ids)
+
+    @property
+    def tcgen05_grouped_a_producer_role_stmt_ids(self) -> frozenset[int]:
+        return frozenset(self.tcgen05.grouped_a_producer_role_stmt_ids)
 
     def register_tcgen05_epi_role_stmts(self, stmts: Sequence[ast.AST]) -> None:
         """Mark acc consumer and TMEM-to-GMEM store work for epilogue warps."""

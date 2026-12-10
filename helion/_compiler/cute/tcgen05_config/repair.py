@@ -182,6 +182,12 @@ from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUTS
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_GATHER4
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_LDST
+from ..tcgen05_constants import TCGEN05_GROUPED_A_WARP_CHOICES
+from ..tcgen05_constants import TCGEN05_GROUPED_A_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
@@ -363,6 +369,31 @@ def mn_worklist_n_pair_is_whole(n: int, mma_n: int, block_n: int) -> bool:
     return n % (2 * mma_n) == 0 and -(-n // block_n) % 2 == 0
 
 
+def _grouped_mn_ldst_coop_pairs_n(
+    state: CuteTcgen05Config,
+    config: Mapping[str, object],
+    *,
+    n: int,
+    mma_n: int,
+    cluster_m: int,
+    mma_m: int,
+    bk: int,
+) -> bool:
+    """Whether an M,N 2-CTA ``ldst`` cooperative A-sharing tile pairs two N
+    clusters across ``n`` columns (even physical tile count, allowing a partial
+    final tile clipped by TMA)."""
+    return (
+        config.get(TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY)
+        == TCGEN05_GROUPED_A_PRODUCER_LDST
+        and cluster_m == 2
+        and mma_m == 256
+        and bk == 64
+        and not state.grouped_dual_b
+        and mma_n in (256, 512)
+        and -(-n // mma_n) % 2 == 0
+    )
+
+
 def _drop_unproved_n_edge_cluster_n(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -399,7 +430,16 @@ def _drop_unproved_n_edge_cluster_n(
     if config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn":
         profile = resolve_tcgen05_grouped_worklist_mma_profile(config, block_k=bk)
         if profile is not None:
-            if not mn_worklist_n_pair_is_whole(
+            ldst_coop_even_n = _grouped_mn_ldst_coop_pairs_n(
+                state,
+                config,
+                n=cast("int", extents[1]),
+                mma_n=profile.mma_n,
+                cluster_m=profile.cluster_m,
+                mma_m=profile.mma_m,
+                bk=bk,
+            )
+            if not ldst_coop_even_n and not mn_worklist_n_pair_is_whole(
                 cast("int", extents[1]), profile.mma_n, bn
             ):
                 config["tcgen05_cluster_n"] = 1
@@ -4120,18 +4160,36 @@ def _fix_grouped_mn_worklist_search_config(
 
     def pairs(width: object) -> bool:
         # Two N peers walk complete clusters of the physical width, over an
-        # even count of the worklist's logical 128-column tiles (the cluster
-        # grid of the persistent scheduler); codegen checks both on a static
-        # N. A width outside the choices is refused by the validation.
-        return (
+        # even count of the worklist's logical 128-column tiles; cooperative
+        # ldst A-sharing (2-CTA M=256, K=64, mma_n in (256, 512)) additionally
+        # allows partial final N tiles whenever the physical tile count is even.
+        if not (
             type(width) is int
             and width in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
             and bool(static_ns)
-            and all(
-                n is not None
-                and mn_worklist_n_pair_is_whole(n, width, _GROUPED_WORKLIST_BLOCK_N)
-                for n in static_ns
+        ):
+            return False
+        bk_raw = view[0][view[3]]
+        bk_val = bk_raw if type(bk_raw) is int else 0
+        row_val = config.get(row_key, 128)
+        return all(
+            n is not None
+            and (
+                mn_worklist_n_pair_is_whole(n, width, _GROUPED_WORKLIST_BLOCK_N)
+                or (
+                    type(row_val) is int
+                    and _grouped_mn_ldst_coop_pairs_n(
+                        state,
+                        config,
+                        n=n,
+                        mma_n=width,
+                        cluster_m=2,
+                        mma_m=row_val,
+                        bk=bk_val,
+                    )
+                )
             )
+            for n in static_ns
         )
 
     if width_key in config and config[width_key] is None:
@@ -6356,6 +6414,166 @@ def _normalize_grouped_dual_b(
         repaired_bs = list(block_sizes)
         repaired_bs[k_index] = 64
         config["block_sizes"] = repaired_bs
+
+
+def _normalize_grouped_a_producer(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    fix_invalid: bool,
+) -> None:
+    """Validate and repair grouped gathered-A / pointwise-prologue producer knobs
+    and enforce wide-N (``mma_n=512``) admission."""
+    prod_key = TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+    warps_key = TCGEN05_GROUPED_A_WARPS_CONFIG_KEY
+    prod = config.get(prod_key)
+    warps = config.get(warps_key, 0)
+    is_worklist = (
+        config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) == TCGEN05_GROUPED_MODE_WORKLIST_NM
+    )
+    needs_prologue = state.grouped_a_prologue_required
+    needs_gather = state.grouped_a_gather_required or needs_prologue
+    config_view = facts._matmul_config_view(state, config)
+    if config_view is not None:
+        bs_view, _m_idx, _n_idx, k_idx = config_view
+        block_k = bs_view[k_idx] if isinstance(bs_view[k_idx], int) else 64
+    else:
+        raw_bs = config.get("block_sizes")
+        block_k = (
+            raw_bs[2]
+            if state.matmul_block_ids is None
+            and isinstance(raw_bs, list)
+            and len(raw_bs) == 3
+            and isinstance(raw_bs[2], int)
+            else 64
+        )
+    if config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY) == 512 and not (
+        is_worklist
+        and needs_gather
+        and prod
+        in (
+            TCGEN05_GROUPED_A_PRODUCER_LDST,
+            TCGEN05_GROUPED_A_PRODUCER_CPASYNC,
+        )
+        and config.get("tcgen05_grouped_worklist_orientation") == "mn"
+        and config.get("tcgen05_cluster_m", 1) == 2
+        and config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY) == 256
+        and block_k == 64
+        and not state.grouped_dual_b
+        and not state.grouped_scatter_add
+    ):
+        if fix_invalid:
+            config[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = 256
+        else:
+            raise InvalidConfig(
+                "tcgen05_grouped_worklist_mma_n=512 (wide-N) requires an M,N "
+                "2-CTA source_m_tile=256 block_k=64 ldst/cpasync grouped "
+                "gather/prologue worklist (non-dual-B, non-scatter-add)"
+            )
+    # 1-CTA M,N source_m_tile=64 uses 16x256b T2R where lanes do not own
+    # single rows, so grouped pointwise/scatter epilogues (and dual-B epilogues
+    # with aux loads, which assert ``lanes_own_rows``) require bm >= 128.
+    if (
+        is_worklist
+        and state.grouped_epilogue
+        and (not state.grouped_dual_b or state.grouped_epilogue_has_aux)
+        and config.get("tcgen05_grouped_worklist_orientation") == "mn"
+        and config.get("tcgen05_cluster_m", 1) == 1
+        and config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY) == 64
+    ):
+        if fix_invalid:
+            config[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY] = 128
+            config.pop(TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY, None)
+        else:
+            raise InvalidConfig(
+                "grouped epilogue / scatter-add in 1-CTA M,N orientation "
+                "requires tcgen05_grouped_worklist_source_m_tile=128"
+            )
+    if not needs_gather:
+        if prod is None and (warps == 0 or warps is None):
+            config.pop(prod_key, None)
+            config.pop(warps_key, None)
+            return
+        if fix_invalid:
+            config.pop(prod_key, None)
+            config.pop(warps_key, None)
+            return
+        raise InvalidConfig(
+            f"{prod_key}/{warps_key} require a gathered-A or pointwise-prologue "
+            "grouped worklist bind"
+        )
+    if not is_worklist:
+        config.pop(prod_key, None)
+        config.pop(warps_key, None)
+        return
+    allowed_kinds: tuple[object, ...] = (
+        (TCGEN05_GROUPED_A_PRODUCER_LDST,)
+        if needs_prologue
+        else (TCGEN05_GROUPED_A_PRODUCER_CPASYNC, TCGEN05_GROUPED_A_PRODUCER_GATHER4)
+    )
+    if prod not in allowed_kinds:
+        if fix_invalid:
+            prod = (
+                TCGEN05_GROUPED_A_PRODUCER_LDST
+                if needs_prologue
+                else TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+            )
+            config[prod_key] = prod
+        else:
+            raise InvalidConfig(
+                f"{prod_key} must be one of {allowed_kinds} (got {prod!r})"
+            )
+    if prod == TCGEN05_GROUPED_A_PRODUCER_GATHER4:
+        is_1cta_nm = (
+            config.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
+            and config.get("tcgen05_cluster_m", 1) == 1
+        )
+        if not is_1cta_nm:
+            if fix_invalid:
+                config[prod_key] = TCGEN05_GROUPED_A_PRODUCER_CPASYNC
+                config[warps_key] = 8 if config.get("tcgen05_cluster_m", 1) == 2 else 4
+                return
+            raise InvalidConfig(
+                f"{prod_key}='gather4' requires 1-CTA N,M orientation "
+                "(tcgen05_grouped_worklist_orientation='nm', tcgen05_cluster_m=1)"
+            )
+        if warps in (0, None):
+            config.pop(warps_key, None)
+            return
+        if fix_invalid:
+            config.pop(warps_key, None)
+            return
+        raise InvalidConfig(f"{prod_key}='gather4' requires {warps_key}=0")
+    if prod in (
+        TCGEN05_GROUPED_A_PRODUCER_CPASYNC,
+        TCGEN05_GROUPED_A_PRODUCER_LDST,
+    ):
+        mma_n = config.get("tcgen05_grouped_worklist_mma_n")
+        mn_wide_n = (
+            config.get("tcgen05_grouped_worklist_orientation") == "mn"
+            and isinstance(mma_n, int)
+            and mma_n >= 192
+        )
+        if warps not in TCGEN05_GROUPED_A_WARP_CHOICES or warps == 0:
+            if fix_invalid:
+                config[warps_key] = 8 if config.get("tcgen05_cluster_m", 1) == 2 else 4
+                return
+            raise InvalidConfig(
+                f"{prod_key}={prod!r} requires {warps_key} in (4, 8, 16)"
+            )
+        if (
+            mn_wide_n
+            and warps == 16
+            and config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY)
+            != TCGEN05_GROUPED_WORKLIST_WIDE_SOURCE_M_TILE
+        ):
+            if fix_invalid:
+                config[warps_key] = 8
+                return
+            raise InvalidConfig(
+                f"{prod_key}={prod!r} with M,N orientation and mma_n={mma_n} "
+                f"requires {warps_key} <= 8 (24-warp blocks exceed register ceiling)"
+            )
 
 
 def _normalize_grouped_ab_tile_k(
@@ -9329,6 +9547,12 @@ def _fix_target1_tvm_ffi_search_config(
         state, l2_groupings=cast("list[object] | None", config.get("l2_groupings"))
     )
     if not surface._target1_tvm_ffi_promotion_requested(config):
+        return
+    if (
+        config.get(TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY) is not True
+        and config.get(TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY) is not True
+        and surface.is_grouped_epi32_tile(config)
+    ):
         return
     if seed is None:
         config[TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY] = False

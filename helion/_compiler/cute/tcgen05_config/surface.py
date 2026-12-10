@@ -116,6 +116,10 @@ from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
 from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_A_PRODUCER_MODES
+from ..tcgen05_constants import TCGEN05_GROUPED_A_WARP_CHOICES
+from ..tcgen05_constants import TCGEN05_GROUPED_A_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
@@ -1135,6 +1139,7 @@ def prepare_normalization(
     repair._normalize_grouped_d_shift(
         state, config, fix_invalid=fix_invalid, sampled=fix_invalid
     )
+    repair._normalize_grouped_a_producer(state, config, fix_invalid=fix_invalid)
     repair._normalize_grouped_balanced_workers(
         state, config, fix_invalid=fix_invalid, sampled=fix_invalid
     )
@@ -1958,6 +1963,17 @@ def optional_fragments(
         )
     if not for_search or state.grouped_ab_k_fusion_supported:
         fragments[TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY] = EnumFragment((None, 128))
+    if (
+        not for_search
+        or state.grouped_a_gather_required
+        or state.grouped_a_prologue_required
+    ):
+        fragments[TCGEN05_GROUPED_A_PRODUCER_CONFIG_KEY] = EnumFragment(
+            TCGEN05_GROUPED_A_PRODUCER_MODES
+        )
+        fragments[TCGEN05_GROUPED_A_WARPS_CONFIG_KEY] = EnumFragment(
+            TCGEN05_GROUPED_A_WARP_CHOICES
+        )
     if not for_search or (
         state.grouped_d_shift_supported and not state.grouped_operand_row_view
     ):
@@ -2350,7 +2366,46 @@ def optional_fragments(
                     ),
                 }
             )
+    elif for_search and _grouped_epi32_seed_eligible(state):
+        fragments.update(
+            {
+                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY: EnumFragment(
+                    (None, 128), search_choices=(None,)
+                ),
+                TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY: EnumFragment(
+                    (None, 32), search_choices=(None,)
+                ),
+                TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY: EnumFragment(
+                    (None, 32), search_choices=(None,)
+                ),
+            }
+        )
     return fragments
+
+
+def is_grouped_epi32_tile(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` selects the compact ``(128, 32)`` explicit epilogue
+    tile on an M,N 2-CTA ``source_m_tile=256`` grouped worklist (with
+    ``mma_n`` in ``(256, 512)`` and matching ``d_store_box_n=32``)."""
+    return (
+        config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get(TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY)
+        == Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and config.get("tcgen05_cluster_m", 1) == 2
+        and config.get(TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY) == 256
+        and config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY) in (256, 512)
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY) == 128
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_N_KEY) == 32
+        and config.get(TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY) == 32
+    )
+
+
+def _grouped_epi32_seed_eligible(state: CuteTcgen05Config) -> bool:
+    return any(
+        is_grouped_epi32_tile(seed.config)
+        for seed in state.config_spec.compiler_seed_configs
+    )
 
 
 def _target1_tvm_ffi_promotion_requested(config: dict[str, object]) -> bool:
@@ -2656,7 +2711,10 @@ def strategy_autotune_fragments(
     # residual family's production config + runs the full regression sweep,
     # so no passing target can pick it before it is characterized per-family.
     store_warps_choices: tuple[int, ...] = (0,)
-    if direct_entry_seed_eligible:
+    explicit_epi_seed_eligible = (
+        direct_entry_seed_eligible or _grouped_epi32_seed_eligible(state)
+    )
+    if explicit_epi_seed_eligible:
         layout_choices = (
             Tcgen05LayoutStrategy.DEFAULT.value,
             Tcgen05LayoutStrategy.EXPLICIT_EPI_TILE.value,
@@ -2673,7 +2731,7 @@ def strategy_autotune_fragments(
         TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: EnumFragment(
             layout_choices,
             search_choices=(Tcgen05LayoutStrategy.DEFAULT.value,)
-            if direct_entry_seed_eligible
+            if explicit_epi_seed_eligible
             else None,
         ),
         TCGEN05_WARP_SPEC_MMA_WARPS_KEY: EnumFragment((1,)),
@@ -2897,7 +2955,10 @@ def flat_fields(
         lane_store = (
             state.grouped_row_placement
             or state.grouped_worklist_program
+            or state.grouped_a_gather_required
+            or state.grouped_a_prologue_required
             or state.grouped_dual_b
+            or state.grouped_epilogue
             or (
                 state.grouped_device_worklist_supported
                 and (state.grouped_carrier_bm < 256 or state.grouped_carrier_bn < 128)
