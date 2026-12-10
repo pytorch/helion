@@ -2426,10 +2426,11 @@ class TestDerivedInputStorageProvenance(unittest.TestCase):
                 other = x[1:]
                 env.input_sources[other] = LocalSource("other", is_input=True)
                 self.assertIsNone(env.tensor_storage_input_source(view))
-                # Existing alignment selects the sole zero-offset owner, unchanged.
-                self.assertEqual(
-                    env.tensor_descriptor_alignment_source(view), env.input_sources[x]
-                )
+                # Both inputs lie a constant distance from the view, and a later
+                # call may pass them in separate storages: no owner, so no
+                # alignment source (the input at the storage's start no longer
+                # owns its views).
+                self.assertIsNone(env.tensor_descriptor_alignment_source(view))
                 env.input_sources.pop(other)
                 with (
                     patch.object(env.settings, "static_shapes", False),
