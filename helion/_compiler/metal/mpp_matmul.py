@@ -71,6 +71,7 @@ its operands' dims by block (``positional_rebind``).
 from __future__ import annotations
 
 import ast
+import collections
 import contextvars
 import copy
 import dataclasses
@@ -7551,24 +7552,34 @@ def _pipeline_loads(
     value; the first nest's only when each load at the K index is masked
     below the loop's end (:func:`_bounded_on`)."""
     stored = {_store_tensor(x) for s in stmts for x in _stmts(s) if _is_store(x)}
-    return _pipeline_body(stmts, stored, tg_buffers)
+    return _pipeline_body(stmts, stored, tg_buffers, frozenset())
 
 
 def _pipeline_body(
-    stmts: list[ast.stmt], stored: set[str], tg_buffers: frozenset[str]
+    stmts: list[ast.stmt],
+    stored: set[str],
+    tg_buffers: frozenset[str],
+    declared: frozenset[str],
 ) -> list[ast.stmt]:
+    """*stmts* with their K loops pipelined; *declared*, the names declared
+    in the scopes around them (:func:`_pipeline_loop`)."""
     out: list[ast.stmt] = []
     for s in stmts:
         if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
-            s.body = _pipeline_body(s.body, stored, tg_buffers)
-            s.orelse = _pipeline_body(s.orelse, stored, tg_buffers)
+            # A loop declares its variable in its own block.
+            inner = (
+                declared | _defines(s.target) if isinstance(s, ast.For) else declared
+            )
+            s.body = _pipeline_body(s.body, stored, tg_buffers, inner)
+            s.orelse = _pipeline_body(s.orelse, stored, tg_buffers, declared)
         if (
             isinstance(s, ast.For)
-            and (piped := _pipeline_loop(s, stored, tg_buffers)) is not None
+            and (piped := _pipeline_loop(s, stored, tg_buffers, declared)) is not None
         ):
             out.extend(piped)
         else:
             out.append(s)
+        declared |= _always_defines(s)
     return out
 
 
@@ -7629,7 +7640,11 @@ def _unroll_nest(
     every name it assigns renamed per copy (``<name>__<tag><copy>``), or
     None for a nest of anything but assignments, staging writes and lane
     loops of literal extents, or of more than ``_PIPELINE_COPIES`` copies
-    in all (*copies*: those of the loops around *loop*)."""
+    in all (*copies*: those of the loops around *loop*), or with an inner
+    lane loop that assigns a name its parent's copy has bound: the rolled
+    loop carries such a value from lane to lane and out of the inner loop,
+    converted to the type of its first declaration, where each copy names
+    its own."""
     rng = _lane_extent(loop)
     if rng is None:
         return None
@@ -7655,6 +7670,8 @@ def _unroll_nest(
         names[target] = lane
         for x in loop.body:
             if isinstance(x, ast.For):
+                if _stored_names(x) & names.keys():
+                    return None
                 inner = _unroll_nest(x, f"{tag}{t}_", names, copies)
                 if inner is None:
                     return None
@@ -7677,6 +7694,19 @@ def _unroll_nest(
         if len(out) > 64 * _PIPELINE_COPIES:
             return None
     return out
+
+
+def _stored_names(node: ast.AST) -> set[str]:
+    """The names *node* assigns anywhere in it, without its loops' targets,
+    which each loop binds anew."""
+    targets = {id(n.target) for n in ast.walk(node) if isinstance(n, ast.For)}
+    return {
+        n.id
+        for n in ast.walk(node)
+        if isinstance(n, ast.Name)
+        and isinstance(n.ctx, ast.Store)
+        and id(n) not in targets
+    }
 
 
 def _load_slices(
@@ -7716,8 +7746,7 @@ def _load_slices(
             continue
         need.add(i)
         for n in names_read(flat[i]):
-            # The assignment the read sees: the last one before it (a copy
-            # may assign a name again after the load reads it).
+            # The assignment the read sees: the last one before it.
             before = [j for j in defs.get(n, ()) if j < i]
             if before:
                 work.append(before[-1])
@@ -7824,10 +7853,14 @@ def _bounded_on(sl: list[ast.stmt], var: str, end: ast.expr) -> bool:
 
 
 def _pipeline_loop(
-    loop: ast.For, stored: set[str], tg_buffers: frozenset[str]
+    loop: ast.For,
+    stored: set[str],
+    tg_buffers: frozenset[str],
+    declared: frozenset[str] = frozenset(),
 ) -> list[ast.stmt] | None:
     """:func:`_pipeline_loads` of one K loop: the statements that replace
-    it (the first nest's loads of the first tile, then the loop), or None."""
+    it (the first nest's loads of the first tile, then the loop), or None.
+    *declared* are the names declared in the scopes around the loop."""
     k = _k_range(loop)
     if k is None:
         return None
@@ -7870,7 +7903,21 @@ def _pipeline_loop(
         assigned_in_body.update(_defines(s))
         if (a := _assigned(s)) is not None and isinstance(a[1], ast.Constant):
             literal[a[0]] = s
-    literal = {n: s for n, s in literal.items() if times[n] == 1 and n not in live_out}
+    # A name declared around the K loop, or the K index itself, is no
+    # literal: the rolled body assigns it into that declaration, in its type.
+    literal = {
+        n: s
+        for n, s in literal.items()
+        if times[n] == 1 and n not in live_out and n not in declared and n != var
+    }
+    # A nest that assigns a name declared around it (before the K loop, or
+    # before the nest in the K body) assigns into that declaration in the
+    # rolled loop, in its type, and carries the value from lane to lane and
+    # out, where each copy names its own.
+    for i in nests:
+        around = declared | {var} | set().union(*map(_always_defines, loop.body[:i]))
+        if _stored_names(loop.body[i]) & around:
+            return None
     unrolled: dict[int, list[ast.stmt]] = {}
     slices: dict[int, list[ast.stmt]] = {}
     load_ids: dict[int, set[int]] = {}
@@ -7883,6 +7930,24 @@ def _pipeline_loop(
         if found is None:
             return None
         sl, loads = found
+        # A slice assigns each name once: a statement of it that isn't a load
+        # runs again in place, which would see a later assignment's value,
+        # and a second load of a name, moved, would overwrite the first.
+        in_slice = collections.Counter(n for x in sl for n in _defines(x))
+        if any(k > 1 for k in in_slice.values()):
+            return None
+        # A slice statement that reassigns a name an earlier statement outside
+        # the slice assigned would declare it ahead in its own type, where the
+        # rolled loop converts into the first assignment's, and a moved load
+        # would overwrite a value a statement that stays still reads.
+        in_sl = {id(x) for x in sl}
+        assigned_before: set[str] = set()
+        for x in flat:
+            if id(x) in in_sl:
+                if _defines(x) & assigned_before:
+                    return None
+            else:
+                assigned_before |= _defines(x)
         reads = set().union(*map(names_read, sl)) - set().union(*map(_defines, sl))
         outside = reads & assigned_in_body
         if outside - set(literal):
@@ -7914,9 +7979,18 @@ def _pipeline_loop(
             )
             body += consts[first] + at(slices[first], nxt_index)
     loop.body = body
-    prologue = [_plain_copy(x) for x in consts[first]] + at(
-        slices[first], _plain_copy(start)
-    )
+    # The prologue reads the literals the first nest's loads read as their
+    # values: assigned there, they would be declared at the K loop's scope,
+    # which the rolled loop declares them in its body's.
+    first_tile = _plain_copy(slices[first])
+    for literal_stmt in consts[first]:
+        assigned = _assigned(literal_stmt)
+        assert assigned is not None
+        first_tile = [
+            cast("ast.stmt", _substitute(x, assigned[0], assigned[1]))
+            for x in first_tile
+        ]
+    prologue = at(first_tile, _plain_copy(start))
     return [*prologue, loop]
 
 
