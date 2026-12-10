@@ -5598,22 +5598,26 @@ class TileDependencyGraph:
             for dependency in edge.access_dependencies
         )
 
+    def with_dependencies(
+        self, keep: Callable[[AccessDependency], bool]
+    ) -> TileDependencyGraph:
+        """This graph with only the access dependencies ``keep`` selects (an
+        edge left with none goes)."""
+        return dataclasses.replace(
+            self,
+            edges=tuple(
+                dataclasses.replace(edge, access_dependencies=kept)
+                for edge in self.edges
+                if (kept := tuple(d for d in edge.access_dependencies if keep(d)))
+            ),
+        )
+
     def peer_counter_graph(self) -> TileDependencyGraph:
         """The peer_counter dependencies over rank-invariant endpoint accesses."""
-        edges = tuple(
-            dataclasses.replace(edge, access_dependencies=peer)
-            for edge in self.edges
-            if (
-                peer := tuple(
-                    dependency
-                    for dependency in edge.access_dependencies
-                    if self.transport(dependency) == "peer_counter"
-                )
-            )
-        )
+        graph = self.with_dependencies(lambda d: self.transport(d) == "peer_counter")
         endpoints = {
             access_id
-            for edge in edges
+            for edge in graph.edges
             for dependency in edge.access_dependencies
             for access_id in (
                 dependency.producer_access_id,
@@ -5621,14 +5625,13 @@ class TileDependencyGraph:
             )
         }
         return dataclasses.replace(
-            self,
+            graph,
             accesses=tuple(
                 dataclasses.replace(access, rank_invariant=True)
                 if access.access_id in endpoints
                 else access
                 for access in self.accesses
             ),
-            edges=edges,
             # An hl.barrier() orders same-rank dependencies only.
             barrier_starts=frozenset(),
         )
