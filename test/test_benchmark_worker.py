@@ -29,6 +29,7 @@ from typing import Any
 from typing import cast
 import unittest
 from unittest.mock import Mock
+from unittest.mock import call
 from unittest.mock import patch
 
 import pytest
@@ -71,6 +72,7 @@ from helion.autotuner.benchmark_worker import _PhaseReport
 from helion.autotuner.benchmark_worker import _set_job_phase
 from helion.autotuner.benchmark_worker import job_phase
 from helion.autotuner.benchmarking import KernelTraceUnreadable
+from helion.autotuner.benchmarking import _bytes_taken_from_device
 from helion.autotuner.benchmarking import _estimate_runtime_and_warmup
 from helion.autotuner.benchmarking import do_bench
 from helion.autotuner.benchmarking import do_bench_generic
@@ -95,6 +97,7 @@ from helion.runtime.cute.launcher import _create_cute_wrapper
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     import contextlib
 
     from helion.runtime.kernel import CompiledConfig
@@ -534,6 +537,43 @@ class _FakeTimingEvent:
 
     def elapsed_time(self, end_event: _FakeTimingEvent) -> float:
         return self.elapsed_times.pop(0)
+
+
+# Whether allocations on ``DEVICE`` come from PyTorch's caching allocator and
+# its blocks: a CUDA device that is there, the native allocator, caching on
+# (either spelling of the variable turns it off).
+_HAS_CACHING_ALLOCATOR = (
+    torch.cuda.is_available()
+    and DEVICE.type == "cuda"
+    and torch.cuda.get_allocator_backend() == "native"
+    and os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING") != "1"
+    and os.environ.get("PYTORCH_NO_HIP_MEMORY_CACHING") != "1"
+)
+
+
+def _scripted_event_timer(
+    elapsed_times: list[float],
+    flush_buffer: Callable[[], object] = object,
+) -> Any:
+    """``do_bench`` on a stand-in Triton driver, as a patch to enter: each
+    pair of events reads the next of ``elapsed_times``, a flush does nothing
+    and the flush buffer is what ``flush_buffer`` makes."""
+    active = SimpleNamespace()
+    active.get_device_interface = lambda: SimpleNamespace(
+        Event=lambda **kwargs: _FakeTimingEvent(elapsed_times),
+        synchronize=lambda: None,
+    )
+    active.get_empty_cache_for_benchmark = flush_buffer
+    active.clear_cache = lambda cache: None
+    triton_module = ModuleType("triton")
+    triton_module.runtime = SimpleNamespace(driver=SimpleNamespace(active=active))
+    testing_module = ModuleType("triton.testing")
+    testing_module._summarize_statistics = lambda times, quantiles, return_mode: (
+        statistics.median(times)
+    )
+    return patch.dict(
+        sys.modules, {"triton": triton_module, "triton.testing": testing_module}
+    )
 
 
 @pytest.mark.cpu_only
@@ -1451,29 +1491,242 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
             nonlocal invocation_count
             invocation_count += 1
 
-        active = SimpleNamespace()
-        active.get_device_interface = lambda: SimpleNamespace(
-            Event=lambda **kwargs: _FakeTimingEvent(elapsed_times),
-            synchronize=lambda: None,
-        )
-        active.get_empty_cache_for_benchmark = lambda: object()
-        active.clear_cache = lambda cache: None
-        runtime = SimpleNamespace(driver=SimpleNamespace(active=active))
-        triton_module = ModuleType("triton")
-        triton_module.runtime = runtime
-        testing_module = ModuleType("triton.testing")
-        testing_module._summarize_statistics = lambda times, quantiles, return_mode: (
-            statistics.median(times)
-        )
-
-        with patch.dict(
-            sys.modules,
-            {"triton": triton_module, "triton.testing": testing_module},
-        ):
+        with _scripted_event_timer(elapsed_times):
             result = do_bench(fn, warmup=1, rep=3, return_mode="median")
 
         self.assertEqual(invocation_count, 10)
         self.assertAlmostEqual(cast("float", result), 1.0)
+
+    def test_event_probe_is_taken_again_after_a_device_allocation(self) -> None:
+        """A benchmark worker's first candidates: the probe's call waits
+        97 ms on the host for the allocator to take its output's block from
+        the device. The probe is launched again and is no sample: the kernel
+        takes 1 ms and is timed over its window."""
+        invocation_count = 0
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+
+        # the probe, the probe again, the estimate's other four launches and
+        # the window's samples
+        elapsed_times = [98.0, 1.0, 4.0, *[1.0] * 50]
+        # read around the probe, during which the allocator took 1 GB, and
+        # around the four launches
+        taken = Mock(side_effect=[0, 1 << 30, 1 << 30, 1 << 30])
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch("helion.autotuner.benchmarking._bytes_taken_from_device", taken),
+        ):
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=50,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+            )
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        # two probes, four launches, one warm-up call and fifty samples
+        self.assertEqual(invocation_count, 2 + 4 + 1 + 50)
+
+    def test_event_probe_of_a_long_kernel_is_its_sample(self) -> None:
+        """A launch longer than the windows is its own sample: the first one
+        where the allocator held the call's blocks, the one after it where
+        the allocator took memory from the device during the first."""
+        for allocated, launches in ((0, 1), (1 << 30, 2)):
+            with self.subTest(allocated=allocated):
+                fn = Mock()
+                elapsed_times = [150.0, 98.0][-launches:]
+                with (
+                    _scripted_event_timer(elapsed_times),
+                    patch(
+                        "helion.autotuner.benchmarking._bytes_taken_from_device",
+                        Mock(side_effect=[0, allocated]),
+                    ),
+                ):
+                    result = do_bench(
+                        fn,
+                        warmup=1,
+                        rep=50,
+                        return_mode="median",
+                        probe_long_kernel=True,
+                        pre_warmed=True,
+                    )
+
+                self.assertAlmostEqual(cast("float", result), 98.0)
+                self.assertEqual(fn.call_count, launches)
+
+    def test_event_estimate_is_taken_again_after_a_device_allocation(self) -> None:
+        """Without the probe: five launches that waited 100 ms for the
+        allocator would read 21 ms a launch and leave the window one sample.
+        They are taken again and the window has its three."""
+        invocation_count = 0
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+
+        elapsed_times = [105.0, 5.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch(
+                "helion.autotuner.benchmarking._bytes_taken_from_device",
+                Mock(side_effect=[0, 1 << 30]),
+            ),
+        ):
+            result = do_bench(fn, warmup=1, rep=3, return_mode="median")
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        # the setup call, the five launches twice, one warm-up call and
+        # three samples
+        self.assertEqual(invocation_count, 1 + 5 + 5 + 1 + 3)
+
+    def test_ranks_take_the_probe_again_together(self) -> None:
+        """The ranks of a process group launch in lockstep: where a peer's
+        allocator took memory from the device during the probe, a rank whose
+        own allocator held its blocks launches again with it."""
+        fn = Mock()
+        elapsed_times = [98.0, 1.0, 4.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch(
+                "helion.autotuner.benchmarking._bytes_taken_from_device",
+                return_value=0,
+            ),
+            patch(
+                "helion.autotuner.benchmarking.all_ranks_agree",
+                side_effect=[False, True],
+            ) as settled,
+        ):
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=3,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+                process_group_name="workers",
+            )
+
+        self.assertEqual(settled.call_args_list, [call(True, "workers")] * 2)
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        # two probes, four launches, one warm-up call and three samples
+        self.assertEqual(fn.call_count, 2 + 4 + 1 + 3)
+
+    def test_bytes_taken_from_device_ask_the_native_allocator_only(self) -> None:
+        """CUDA before it is initialized has no count, and neither has
+        another allocator, which is not asked for its statistics: a
+        pluggable one raises."""
+        unsupported = RuntimeError(
+            "CUDAPluggableAllocator does not yet support getDeviceStats."
+        )
+        for initialized, backend in (
+            (False, "native"),
+            (True, "pluggable"),
+            (True, "cudaMallocAsync"),
+        ):
+            with (
+                self.subTest(initialized=initialized, backend=backend),
+                patch("torch.cuda.is_initialized", return_value=initialized),
+                patch(
+                    "torch.cuda.get_allocator_backend", return_value=backend
+                ) as asked,
+                patch("torch.cuda.memory_stats", side_effect=unsupported) as stats,
+            ):
+                self.assertEqual(_bytes_taken_from_device(), 0)
+                stats.assert_not_called()
+                # (a build without CUDA has no backend to ask)
+                self.assertEqual(asked.called, initialized)
+        with (
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="native"),
+            patch(
+                "torch.cuda.memory_stats",
+                return_value={"reserved_bytes.all.allocated": 1 << 30},
+            ),
+        ):
+            self.assertEqual(_bytes_taken_from_device(), 1 << 30)
+
+    def test_event_benchmark_under_another_allocator_launches_once(self) -> None:
+        """Under an allocator without the count the timer launches what it
+        always launched, and asks that allocator nothing."""
+        fn = Mock()
+        elapsed_times = [5.0, 1.0, 1.0, 1.0]
+        with (
+            _scripted_event_timer(elapsed_times),
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch("torch.cuda.get_allocator_backend", return_value="pluggable"),
+            patch("torch.cuda.memory_stats", side_effect=RuntimeError) as stats,
+        ):
+            result = do_bench(fn, warmup=1, rep=3, return_mode="median")
+
+        stats.assert_not_called()
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        # the setup call, five launches, one warm-up call and three samples
+        self.assertEqual(fn.call_count, 1 + 5 + 1 + 3)
+
+    @pytest.mark.cuda
+    @unittest.skipUnless(_HAS_CACHING_ALLOCATOR, "requires PyTorch's CUDA allocator")
+    def test_bytes_taken_from_device_rise_with_a_new_segment_only(self) -> None:
+        # In a pool of its own, whose blocks no other test left or takes.
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            before = _bytes_taken_from_device()
+            block = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+            taken = _bytes_taken_from_device()
+            self.assertGreaterEqual(taken - before, 32 << 20)
+            del block
+            # served by the block just given back
+            again = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
+            self.assertEqual(_bytes_taken_from_device(), taken)
+            self.assertEqual(again.numel(), 32 << 20)
+
+    @pytest.mark.cuda
+    @unittest.skipUnless(_HAS_CACHING_ALLOCATOR, "requires PyTorch's CUDA allocator")
+    def test_event_probe_is_taken_again_when_its_call_allocates(self) -> None:
+        """A benchmark worker's candidate on the caching allocator: the flush
+        buffer, taken after the setup call, takes the block that call's
+        output gave back, so the probe's call takes a block from the device,
+        and the probe is launched again."""
+        invocation_count = 0
+
+        def block() -> torch.Tensor:
+            return torch.empty(64 << 20, dtype=torch.uint8, device=DEVICE)
+
+        def fn() -> None:
+            nonlocal invocation_count
+            invocation_count += 1
+            block()  # the kernel's output
+
+        # the probe (which waited for the device), the probe again, the
+        # estimate's other four launches and the window's samples
+        elapsed_times = [98.0, 1.0, 4.0, *[1.0] * 50]
+        # In a pool of its own, whose blocks no other test left or takes. The
+        # flush buffer is as large as the output, so that it takes the
+        # output's block whole whatever the allocator's rule for cutting one.
+        pool = torch.cuda.MemPool()
+        with (
+            torch.cuda.use_mem_pool(pool),
+            _scripted_event_timer(elapsed_times, block),
+        ):
+            fn()  # the worker's setup call
+            result = do_bench(
+                fn,
+                warmup=1,
+                rep=50,
+                return_mode="median",
+                probe_long_kernel=True,
+                pre_warmed=True,
+                l2_flush_mode="call",
+            )
+
+        self.assertAlmostEqual(cast("float", result), 1.0)
+        self.assertEqual(elapsed_times, [])
+        self.assertEqual(invocation_count, 1 + 2 + 4 + 1 + 50)
 
     def test_long_kernel_branch_uses_synchronized_probe(self) -> None:
         run_batch = Mock(return_value=0.1)

@@ -1162,6 +1162,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
         # installs to price the initial population.
         self.batch_configs_started: int = 0
+        # With a pool, whether a config of the batch in progress has compiled
+        # on every rank, as its budget steps learn it (``_budget_step_synced``).
+        self._batch_compiled_on_every_rank: bool = False
         # Render workers (see ``_render_ahead``): the CUDA facts they serve,
         # captured once; whether they were given up (a fork failed, or they
         # kept failing where the parent renders fine); the fork-only failure
@@ -3036,7 +3039,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             args_path=args_path,
         )
 
-    def _budget_step_synced(self, *, protected: bool) -> tuple[bool, bool]:
+    def _budget_step_synced(
+        self, *, protected: bool, compiled_last: bool | None = None
+    ) -> tuple[bool, bool]:
         """Ask the budget hook before a compile or benchmark step.
 
         Returns ``(exceeded, stop)``. ``exceeded`` is whether any rank's hook
@@ -3051,16 +3056,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         collectives would deadlock the group); a protected step still asks
         the hook (a hook that counts or logs sees every step) and still takes
         part in the collective so every rank runs the same number of them.
+        ``protected`` is this rank's reading, of its own measurements, which
+        a failure on one rank only makes differ: the step is protected on
+        every rank when it is on one. ``compiled_last``, for a compile with
+        a pool, is whether this rank compiled the config the batch attempted
+        before this one: that compile is protected only while no config of
+        the batch has compiled on every rank, which is what the batch goes
+        on to time (``compile_unit``).
         Single-process autotune skips the all-gather because
         ``all_gather_object`` returns ``[obj]`` when distributed is not
         initialized.
         """
-        exceeded = any(
-            all_gather_object(
-                self.budget_exceeded_fn(),
-                process_group_name=self.kernel.env.process_group_name,
-            )
+        steps = all_gather_object(
+            (self.budget_exceeded_fn(), protected, compiled_last),
+            process_group_name=self.kernel.env.process_group_name,
         )
+        exceeded = any(step[0] for step in steps)
+        protected = any(step[1] for step in steps)
+        if compiled_last is not None:
+            if all(step[2] for step in steps):
+                self._batch_compiled_on_every_rank = True
+            protected = protected and not self._batch_compiled_on_every_rank
         return exceeded, exceeded and not protected
 
     def _precompile_pool_enabled(self) -> bool:
@@ -3206,14 +3222,26 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         batch still attempts up to ``_BUDGET_EXEMPT_CANDIDATES`` more
         candidates (compiles; with a pool also that many timings of already
         compiled configs, and no further compile once something in the batch
-        is compiled) so a budget that runs out early returns a config when
-        one of those works instead of ``NoConfigFound``; a runtime failure
-        or a compile failure uses one of those attempts. The cutoff is
-        synchronized across the process group via ``_budget_step_synced``.
+        is compiled, on every rank of a process group) so a budget that runs
+        out early returns a config when one of those works instead of
+        ``NoConfigFound``; a runtime failure or a compile failure uses one of
+        those attempts. The cutoff and the exemption are synchronized across
+        the process group via ``_budget_step_synced``: a rank goes on while
+        a peer has nothing measured.
         Without a pool a compiler seed's source is known only once the seed
         itself is compiled: a representative of that source timed earlier
         is not treated as a seed (no timeout retry), the seed is when its
         turn comes.
+
+        The no-viable-config error (see :meth:`BenchmarkProvider.benchmark`)
+        is raised, or kept, when the batch ends: a rank of a process group on
+        which no config compiled first takes part in every collective of the
+        batch, as its peers do. A peer drops the configs that failed on that
+        rank (``peer_compilation_fail``), and the ranks share the error: a
+        rank with no such error of its own raises, or keeps, an
+        ``AutotuneError`` naming a peer's, so the ranks end the search
+        together. (Not ``NoConfigFound``, after which some callers go on: a
+        best-of-K trial, a stage of the LLM-seeded hybrid.)
 
         The precompile-phase wait (``PrecompileFuture.wait_for_all``)
         is not budget-aware: once the compile loop has queued
@@ -3236,6 +3264,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         self._no_viable_config_error = None
         self.batch_configs_started = 0
+        self._batch_compiled_on_every_rank = False
         self.batch_first_compile_error = None
         all_configs = configs
         compiled: dict[int, Callable[..., object]] = {}
@@ -3361,13 +3390,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # Past the budget, a few more candidates still compile while
                 # the search has no successful measurement (streaming times
                 # each at once; with a pool, only while nothing in the batch
-                # is compiled yet, since compiled configs are timed first).
+                # has compiled on every rank yet, since compiled configs are
+                # timed first).
                 protected = (
                     metrics.num_successful_candidate_measurements == 0
                     and exemptions["compile"] < _BUDGET_EXEMPT_CANDIDATES
-                    and (streaming or not compiled)
                 )
-                exceeded, stop = self._budget_step_synced(protected=protected)
+                exceeded, stop = self._budget_step_synced(
+                    protected=protected,
+                    compiled_last=None
+                    if streaming
+                    else bool(attempted) and attempted[-1] in compiled,
+                )
                 if stop:
                     return False
                 if exceeded:
@@ -3479,8 +3513,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     if first_error["value"] is None:
                         first_error["value"] = e
                     if no_viable_config:
-                        if raise_if_no_viable_config:
-                            raise
+                        # Kept, or raised at the end of the batch: a rank
+                        # that raised here would leave its peers waiting in
+                        # the collectives between here and there. (The end
+                        # of the batch finds the error without this, but
+                        # takes the batch's first one.)
                         self._no_viable_config_error = e
                 return True
 
@@ -3878,9 +3915,33 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             and metrics.num_successful_candidate_measurements == 0
             and self._no_viable_config_error is None
         ):
-            if raise_if_no_viable_config:
-                raise first_error["value"]
             self._no_viable_config_error = first_error["value"]
+        if self.batch_configs_started and not compiled:
+            # No config of the batch compiled on every rank, which the ranks
+            # of a process group agree on (``compile_unit``). They share the
+            # no-viable-config error too: a rank with none of its own has a
+            # peer's, so the ranks end the search together, where a rank
+            # that went on waited in collectives the others never join. An
+            # ``AutotuneError`` ends a search as a compile error does; after
+            # ``NoConfigFound`` some callers go on to another trial or stage.
+            own = self._no_viable_config_error
+            reasons = all_gather_object(
+                None if own is None else _first_line(own),
+                process_group_name=self.kernel.env.process_group_name,
+            )
+            on_a_peer = next((reason for reason in reasons if reason is not None), None)
+            if own is None and on_a_peer is not None:
+                self._no_viable_config_error = exc.AutotuneError(
+                    "No config compiled on every rank of the process group; "
+                    f"on a peer rank: {on_a_peer}"
+                )
+        # The one place the no-viable-config error leaves the batch, past
+        # every collective of it: a rank on which nothing compiled has paired
+        # each of them with its peers, as a rank that keeps the error does.
+        no_viable_config_error = self._no_viable_config_error
+        if raise_if_no_viable_config and no_viable_config_error is not None:
+            self._no_viable_config_error = None
+            raise no_viable_config_error
 
         # Repairs discovered in this batch update its positional results. The
         # provider also retains them for the search to apply to members and
