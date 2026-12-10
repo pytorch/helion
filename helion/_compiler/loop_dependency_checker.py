@@ -24,6 +24,7 @@ from .tile_dependency import kernel_evaluator
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from torch.fx.node import Argument
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from .backend import Backend
     from .device_ir import DeviceIR
     from .device_ir import GraphInfo
+    from .host_function import HostFunction
     from .inductor_lowering import CodegenState
     from .tile_dependency import CoordinateDomain
     from .tile_dependency import Range
@@ -440,6 +442,14 @@ def graph_memory_access_storage_ids(
     reads = {a.storage for a in accesses if a.kind != "write"}
     writes = {a.storage for a in accesses if a.kind != "read"}
     return reads - {_THROUGH_POINTERS}, writes - {_THROUGH_POINTERS}
+
+
+def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tensor]:
+    """Rank-zero host tensors an indexed memory operation loads as coordinates
+    (``memory_effects``' coordinate reads; ``host`` is the current one)."""
+    for effect in memory_effects(node):
+        if effect.reach == "coordinate":
+            yield effect.target.meta["val"]
 
 
 def pin_range_num_stages_for_host_aliases(ir: DeviceIR) -> None:
