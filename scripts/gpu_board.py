@@ -41,10 +41,20 @@ while its command runs and releases it afterwards.
 
 A GPU is ``free`` when nothing runs on it, ``mine`` when only this account's
 processes do, ``idle`` when another account's processes sit on it below the
-utilization threshold, and ``busy`` otherwise. ``pick`` takes free GPUs that
-nobody has claimed (this account's other sessions included); ``--shared``
-lets it fall back to idle ones. A ``mine`` GPU is never offered: another
+utilization threshold (or memory in use that no visible process explains:
+someone in a container), and ``busy`` otherwise. ``pick`` takes free GPUs
+that nobody has claimed (this account's other sessions included);
+``--shared`` lets it fall back to idle ones. A GPU with this account's
+processes on it (``mine``, or ``idle`` beside them) is never offered: another
 session of this account is working there.
+
+A monitoring daemon is not use: a process whose name and all four uids are
+those listed in ``MONITORING_DAEMONS`` (root's dynolog holds a small idle
+context on every GPU of the ROCm devservers) counts neither as a process on
+its GPUs nor as an active account, and the memory the driver reports for it
+does not pass for a container's. ``status`` lists the daemons it ignored.
+Any account can give its processes any name, but only root can run one as
+root.
 
 Security: any account can write into the board, so its contents are
 untrusted input. The script opens the directories with O_NOFOLLOW and works
@@ -145,7 +155,7 @@ if TYPE_CHECKING:
 # The script's version: an ISO date, with ".N" for later changes on the same
 # day. Bump it with every change: the published copy is only replaced by a
 # strictly newer version.
-VERSION = "2026-12-04"
+VERSION = "2026-12-06.2"
 # The version of the file formats; see "Compatibility" above.
 PROTOCOL = 1
 DEFAULT_BOARD = Path("/tmp/gpu-board")
@@ -161,6 +171,29 @@ FREE_MEMORY_MIB = 1024
 FULL_MEMORY_FRACTION = 0.9
 # Accounts with a process on a GPU or a claim within this window share the GPUs.
 ACTIVE_WINDOW_SECONDS = 3600.0
+# Monitoring daemons that keep a small context on every GPU without using it,
+# by process name (``Name:`` in /proc/<pid>/status, which the kernel cuts to
+# 15 bytes) and the uid they run as (dynolog: Meta's telemetry daemon, run by
+# root). A process with such a name is ignored only when its real, effective,
+# saved and filesystem uids all are that uid: any account can name its
+# processes anything, and a setuid program it starts keeps its real uid.
+MONITORING_DAEMONS = {"dynolog": 0}
+PROC = Path("/proc")
+# The errors of a sysfs file that is not there: ENOENT to look up one that
+# its driver has not created yet or removed after it was listed, ENODEV to
+# open or read one while it is being removed.
+VANISHED_ERRNOS = frozenset({errno.ENOENT, errno.ENODEV})
+# amdkfd creates a process's directory before its files and a queue's
+# directory before its gpuid, and removes them in the opposite order, so a
+# file can be missing while its directory stands (on a loaded MI350 host,
+# up to tens of milliseconds while a process exits). How long the board
+# reads such a process again while the same file stays missing, from the
+# first read that missed it, before it takes the file for missing telemetry;
+# how long it reads one process again in all, whichever files its reads
+# miss (files that keep coming and going); and how often.
+KFD_SETTLE_SECONDS = 1.0
+KFD_SETTLE_LIMIT_SECONDS = 5.0
+KFD_SETTLE_POLL_SECONDS = 0.001
 PICK_SAMPLES = 3
 SAMPLE_INTERVAL_SECONDS = 0.7
 NVIDIA_SMI_TIMEOUT = 20
@@ -249,22 +282,56 @@ class Gpu:
     # Process count per account, from the last sample.
     processes: dict[str, int] = field(default_factory=dict)
     backend: str = "cuda"
+    # The part of memory_used_mib these processes hold as far as the driver
+    # reports it per process, and how many of them it reported it for.
+    process_memory_mib: int = 0
+    processes_reported: int = 0
+    # The monitoring daemons ignored here (see process_identity), as a
+    # process count per "name (account)", and the part of memory_used_mib
+    # they hold (none for a daemon whose memory the driver does not report).
+    daemons: dict[str, int] = field(default_factory=dict)
+    daemon_memory_mib: int = 0
+    # memory_used_mib read again after the processes were (None: not read
+    # again). The driver reports the device's memory and its processes'
+    # apart, so a process can free memory, or exit with it, between the
+    # two (classify).
+    memory_used_after_mib: int | None = None
+
+    def add_process(
+        self, owner: str, daemon: str | None, memory_mib: int | None
+    ) -> None:
+        """Count a process of ``owner`` holding ``memory_mib`` here (None:
+        not reported); ``daemon`` names an ignored monitoring daemon."""
+        if daemon is not None:
+            label = f"{daemon} ({owner})"
+            self.daemons[label] = self.daemons.get(label, 0) + 1
+            self.daemon_memory_mib += memory_mib or 0
+            return
+        self.processes[owner] = self.processes.get(owner, 0) + 1
+        if memory_mib is not None:
+            self.process_memory_mib += memory_mib
+            self.processes_reported += 1
 
 
 KFD = Path("/sys/class/kfd/kfd")
 DRM = Path("/sys/class/drm")
 
 
-def sample_rocm(owner_of: Callable[[int], str]) -> list[Gpu] | None:
+def sample_rocm(identify: Callable[[int], tuple[str, str | None]]) -> list[Gpu] | None:
     """Read system-wide compute queues and VRAM per PID from amdkfd. DRM
     exposes card utilization and memory. The render minor joins the two
-    interfaces on unpartitioned cards; missing telemetry stops selection."""
+    interfaces on unpartitioned cards; missing telemetry stops selection.
+    A process whose files change while they are read is read again
+    (_kfd_process); one that exits meanwhile is left out, as one that
+    exited before the listing is. Each card's memory in use is read again
+    after the processes (Gpu.memory_used_after_mib)."""
     nodes = KFD / "topology/nodes"
     try:
         node_list = sorted(nodes.iterdir(), key=lambda p: int(p.name))
     except FileNotFoundError:
         return None
     devices: dict[int, Gpu] = {}
+    cards: dict[int, Path] = {}
     for node in node_list:
         gpu_id = int((node / "gpu_id").read_text())
         if not gpu_id:
@@ -274,6 +341,7 @@ def sample_rocm(owner_of: Callable[[int], str]) -> list[Gpu] | None:
         )
         card = DRM / f"renderD{int(props['drm_render_minor'])}" / "device"
         name = card / "product_name"
+        cards[gpu_id] = card
         devices[gpu_id] = Gpu(
             index=len(devices),
             uuid=f"GPU-{int(props['unique_id']):016x}",
@@ -290,26 +358,107 @@ def sample_rocm(owner_of: Callable[[int], str]) -> list[Gpu] | None:
     if len(uuids) != len(devices) or "GPU-0000000000000000" in uuids:
         raise GpuDiscoveryError("AMD GPU UUIDs are missing or ambiguous")
     for process in (KFD / "proc").iterdir():
-        used: set[int] = set()
-        try:
-            for queue in (process / "queues").iterdir():
-                try:
-                    used.add(int((queue / "gpuid").read_text()))
-                except FileNotFoundError:
-                    if queue.exists():
-                        raise
-            for entry in process.iterdir():
-                if entry.name.startswith("vram_") and int(entry.read_text()):
-                    used.add(int(entry.name.removeprefix("vram_")))
-        except FileNotFoundError:
-            if process.exists():
-                raise
-            continue  # PID exited during the sample.
-        owner = owner_of(int(process.name))
+        found = _kfd_process(process)
+        if found is None:
+            continue  # It exited during the sample: as if before it.
+        used, vram = found
+        owner, daemon = identify(int(process.name))
+        if owner == "?" and not _exists(process):
+            continue  # It exited before /proc named its owner.
         for gpu_id in used:
-            gpu = devices[gpu_id]
-            gpu.processes[owner] = gpu.processes.get(owner, 0) + 1
+            size = vram.get(gpu_id)
+            devices[gpu_id].add_process(
+                owner, daemon, None if size is None else size >> 20
+            )
+    for gpu_id, gpu in devices.items():
+        gpu.memory_used_after_mib = int(
+            (cards[gpu_id] / "mem_info_vram_used").read_text()
+        ) // (1 << 20)
     return list(devices.values())
+
+
+def _kfd_process(process: Path) -> tuple[set[int], dict[int, int]] | None:
+    """A KFD process's files as _kfd_process_files reads them, or None for
+    a process that exited while they were read. A file that is not there
+    (VANISHED_ERRNOS) while the process's directory stands is one that
+    amdkfd is creating or removing (see KFD_SETTLE_SECONDS): the process is
+    read again until the read succeeds or the directory is gone. A file
+    that every read misses for KFD_SETTLE_SECONDS from the first read that
+    missed it is one the driver does not provide (a kernel without
+    ``queues/``), and its error stops selection, as every other error of
+    the files does (a permission error, EIO). A read that misses another
+    file than the read before starts that file's time; past
+    KFD_SETTLE_LIMIT_SECONDS of reading one process, whichever file a read
+    misses stops selection as well."""
+    started: float | None = None
+    missing: tuple[object, float] | None = None  # (file, since when)
+    while True:
+        try:
+            return _kfd_process_files(process)
+        except OSError as e:
+            if e.errno not in VANISHED_ERRNOS:
+                raise
+            if not _exists(process):
+                return None
+            now = time.monotonic()
+            if started is None:
+                started = now
+            if missing is None or missing[0] != e.filename:
+                missing = (e.filename, now)
+            if (
+                now - missing[1] >= KFD_SETTLE_SECONDS
+                or now - started >= KFD_SETTLE_LIMIT_SECONDS
+            ):
+                raise
+        time.sleep(KFD_SETTLE_POLL_SECONDS)
+
+
+def _kfd_process_files(process: Path) -> tuple[set[int], dict[int, int]]:
+    """The gpu_ids a KFD process has queues or VRAM on, and its VRAM in
+    bytes per gpu_id, zeros included (a GPU without the file, on a kernel
+    without per-process VRAM counters, has no reported memory)."""
+    used: set[int] = set()
+    vram: dict[int, int] = {}
+    for queue in (process / "queues").iterdir():
+        try:
+            used.add(int(_read_text(queue / "gpuid")))
+        except OSError as e:
+            # A queue whose directory is gone too was destroyed. While the
+            # directory stands, the queue is being created or destroyed:
+            # _kfd_process reads the process again.
+            if e.errno not in VANISHED_ERRNOS or _exists(queue):
+                raise
+    for entry in process.iterdir():
+        if entry.name.startswith("vram_"):
+            gpu_id = int(entry.name.removeprefix("vram_"))
+            vram[gpu_id] = int(_read_text(entry))
+            if vram[gpu_id]:
+                used.add(gpu_id)
+    return used, vram
+
+
+def _read_text(path: Path) -> str:
+    """``path``'s text. An error of the read itself (ENODEV for a sysfs
+    file removed after it was opened) carries no file name; it is raised
+    with ``path``, as an error of the open is, so that _kfd_process times
+    the file and the error names it."""
+    try:
+        return path.read_text()
+    except OSError as e:
+        if e.filename is None:
+            raise OSError(e.errno, e.strerror, str(path)) from e
+        raise
+
+
+def _exists(path: Path) -> bool:
+    """Whether ``path`` exists. Any error but its absence raises: Path.exists
+    of recent Pythons returns False for every error, a permission error
+    among them."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def visible_rocm_indices(gpus: Sequence[Gpu], *, hip_mask: bool) -> list[int]:
@@ -441,40 +590,64 @@ def parse_gpu_csv(text: str) -> list[Gpu]:
     return gpus
 
 
-def parse_process_csv(text: str) -> list[tuple[str, int]]:
-    """Parse ``--query-compute-apps=gpu_uuid,pid`` output as (uuid, pid) pairs."""
-    pairs = []
+def parse_process_csv(text: str) -> list[tuple[str, int, int | None]]:
+    """Parse ``--query-compute-apps=gpu_uuid,pid,used_memory`` output as
+    (uuid, pid, MiB) triples; memory nvidia-smi does not report is None."""
+    triples = []
     for line in text.splitlines():
         parts = [part.strip() for part in line.split(",")]
         if len(parts) < 2 or not parts[1].isdigit():
             continue
-        pairs.append((parts[0], int(parts[1])))
-    return pairs
+        memory = parts[2] if len(parts) > 2 else ""
+        triples.append(
+            (parts[0], int(parts[1]), int(memory) if memory.isdigit() else None)
+        )
+    return triples
+
+
+def process_identity(pid: int) -> tuple[str, str | None]:
+    """The account owning ``pid`` ("?" when /proc does not say) and, when the
+    board ignores the process as a monitoring daemon (MONITORING_DAEMONS:
+    its name, and all four of its uids are the daemon's), that name. Both
+    come from one read of /proc/<pid>/status, which every account can read.
+    Whoever runs a process chooses its name (exec, prctl, /proc/<pid>/comm),
+    and the kernel escapes only newline and backslash in ``Name:``, so the
+    file is read as bytes and split at newlines alone: no name can add a
+    line or fail to decode."""
+    try:
+        status = (PROC / str(pid) / "status").read_bytes()
+    except OSError:
+        return "?", None
+    fields: dict[bytes, bytes] = {}
+    for line in status.split(b"\n"):
+        key, colon, value = line.partition(b":")
+        if colon:
+            fields.setdefault(key, value)
+    words = fields.get(b"Uid", b"").split()
+    if not words or not all(word.isdigit() for word in words):
+        return "?", None
+    uids = [int(word) for word in words]  # real, effective, saved, filesystem
+    name = fields.get(b"Name", b"").removeprefix(b"\t").decode("utf-8", "replace")
+    daemon_uid = MONITORING_DAEMONS.get(name)
+    daemon = len(uids) == 4 and all(uid == daemon_uid for uid in uids)
+    return name_of_uid(uids[0]), name if daemon else None
 
 
 def pid_user(pid: int) -> str:
     """The account owning ``pid``, from /proc (readable for every account)."""
-    try:
-        with open(f"/proc/{pid}/status", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("Uid:"):
-                    uid = int(line.split()[1])
-                    break
-            else:
-                return "?"
-    except OSError:
-        return "?"
-    return name_of_uid(uid)
+    return process_identity(pid)[0]
 
 
 def sample_gpus(
     samples: int = 1,
     interval: float = SAMPLE_INTERVAL_SECONDS,
-    owner_of: Callable[[int], str] = pid_user,
+    identify: Callable[[int], tuple[str, str | None]] = process_identity,
 ) -> list[Gpu] | None:
     """The GPUs with utilization averaged over ``samples`` readings, or None
     on a machine without a supported GPU driver. An unreadable driver
-    raises GpuDiscoveryError so an unknown device cannot be taken as idle."""
+    raises GpuDiscoveryError so an unknown device cannot be taken as idle.
+    ``identify(pid)`` gives the owner of a process on a GPU and the name of
+    an ignored monitoring daemon (process_identity)."""
     readings: list[list[Gpu]] = []
     rocm = False
     for i in range(samples):
@@ -495,7 +668,7 @@ def sample_gpus(
                     "the GPUs' state is unknown"
                 )
             try:
-                amd = sample_rocm(owner_of)
+                amd = sample_rocm(identify)
             except (OSError, ValueError, KeyError) as e:
                 raise GpuDiscoveryError(
                     f"Cannot read AMD GPU state from sysfs: {e}"
@@ -525,7 +698,8 @@ def sample_gpus(
         return gpus
     try:
         processes = _nvidia_smi(
-            "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"
+            "--query-compute-apps=gpu_uuid,pid,used_memory",
+            "--format=csv,noheader,nounits",
         )
         if processes is None:
             # The GPUs answered, so they are there: without their processes
@@ -540,11 +714,30 @@ def sample_gpus(
         # One GPU is not shared, so nothing is decided by who runs on it.
         processes = ""
     by_uuid = {gpu.uuid: gpu for gpu in gpus}
-    for uuid, pid in parse_process_csv(processes):
+    for uuid, pid, memory_mib in parse_process_csv(processes):
         gpu = by_uuid.get(uuid)
         if gpu is not None:
-            user = owner_of(pid)
-            gpu.processes[user] = gpu.processes.get(user, 0) + 1
+            gpu.add_process(*identify(pid), memory_mib)
+    # Where the processes leave FREE_MEMORY_MIB or more unexplained, the
+    # memory is read again (Gpu.memory_used_after_mib); not on a machine
+    # with one GPU, which is not shared. Without an answer the first
+    # reading stands, as it did before the second was taken.
+    if len(gpus) > 1 and any(
+        gpu.memory_used_mib - gpu.process_memory_mib - gpu.daemon_memory_mib
+        >= FREE_MEMORY_MIB
+        for gpu in gpus
+    ):
+        try:
+            again = _nvidia_smi(
+                "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            )
+        except NvidiaSmiError:
+            again = None
+        for reading in parse_gpu_csv(again or ""):
+            gpu = by_uuid.get(reading.uuid)
+            if gpu is not None:
+                gpu.memory_used_after_mib = reading.memory_used_mib
     return gpus
 
 
@@ -1290,8 +1483,12 @@ new restriction. Lease expiry is not proof that cleanup completed.
    hour (`status` prints it). Hold more only while GPUs are free and
    unclaimed, and release when another account asks.
 3. Never start on a GPU another account's job is using (state `busy`). GPUs in
-   state `idle` (another account's process sits there, nearly idle) are for
-   `--shared` only, and never for performance measurement.
+   state `idle` (another account's process sits there, nearly idle, or
+   memory is in use that no visible process explains) are for `--shared`
+   only, and never for performance measurement. The monitoring
+   daemons listed under Files (root's `dynolog` holds a small idle context
+   on every GPU of some hosts) are not use: the script ignores them, so a
+   GPU with nothing else on it is `free`, and `status` lists what it ignored.
 4. One parallel test run per GPU. Autotuning and benchmarks need an idle GPU.
 5. Ask rather than squeeze: `say` what you need and for how long, then wait or
    do other work. During work longer than an hour, read `log` at least hourly
@@ -1324,6 +1521,12 @@ their owner.
 - `claims/` and `chat/` belong to the board directory's owner, who creates
   them (an administrator who makes the board directory creates them too).
 - Processes on a GPU belong to the owner of their pid (`/proc/<pid>/status`).
+  Monitoring daemons are not use: a process whose name there (`Name:`) and
+  uids (`Uid:`: real, effective, saved, filesystem) are {daemons}
+  does not count as a process on its GPUs (a GPU with nothing else on it
+  is free), the memory the driver reports for it does not pass for a
+  container's (memory in use that no process explains makes a GPU idle),
+  and its account is not active for the fair share.
 
 Different versions of the script share this board, so the formats only grow:
 fields keep their names and meanings, readers ignore fields they do not know,
@@ -1332,6 +1535,19 @@ parse, even one with fields you do not understand.
 
 Published with Helion's `scripts/gpu_board.py` version {version}.
 """
+
+
+def bootstrap_doc(root: Path) -> str:
+    """The guide for the board at ``root``, as ``guide`` prints it and the
+    board's owner publishes it."""
+    return BOOTSTRAP_DOC.format(
+        root=root,
+        version=VERSION,
+        daemons=" or ".join(
+            f"`{name}` and all {uid}"
+            for name, uid in sorted(MONITORING_DAEMONS.items())
+        ),
+    )
 
 
 _VERSION_LINE = re.compile(
@@ -1394,7 +1610,7 @@ def _publish_locked(board: BoardDir) -> None:
     files = (
         (
             "AGENTS.md",
-            BOOTSTRAP_DOC.format(root=board.root, version=VERSION),
+            bootstrap_doc(board.root),
             0o644,
         ),
         ("gpu_board.py", Path(__file__).read_text(encoding="utf-8"), 0o755),
@@ -1729,6 +1945,8 @@ class GpuView:
     my_claim: bool  # a live claim of this account, from any of its sessions
     # This account's live claims here from its other sessions.
     sibling_claims: list[Claim] = field(default_factory=list)
+    # This account has processes here (another session of it works there).
+    my_processes: bool = False
 
     def to_json(self) -> dict[str, object]:
         data = asdict(self.gpu)
@@ -1741,19 +1959,54 @@ class GpuView:
         return data
 
     def available(self, state: str) -> bool:
-        """In ``state`` and claimed by nobody, this account included."""
-        return self.state == state and not self.claimed_by and not self.my_claim
+        """In ``state``, claimed by nobody, this account included, and
+        without this account's processes (an ``idle`` GPU can have them
+        beside another account's processes or memory no process explains)."""
+        return (
+            self.state == state
+            and not self.claimed_by
+            and not self.my_claim
+            and not self.my_processes
+        )
 
 
 def classify(gpu: Gpu, me: str) -> str:
     others = {user: n for user, n in gpu.processes.items() if user != me}
+    after = gpu.memory_used_after_mib
     if (
         gpu.utilization >= FREE_UTIL_PERCENT
-        or gpu.memory_used_mib >= FULL_MEMORY_FRACTION * gpu.memory_total_mib
+        or max(gpu.memory_used_mib, after or 0)
+        >= FULL_MEMORY_FRACTION * gpu.memory_total_mib
     ):
         return "busy"
-    # Memory in use without a visible process is someone in a container.
-    if others or (not gpu.processes and gpu.memory_used_mib >= FREE_MEMORY_MIB):
+    # Memory in use that no visible process explains is someone in a
+    # container, beside this account's processes too. KFD and nvidia-smi
+    # report each process's memory, and a monitoring daemon holds only what
+    # is reported for it. A process whose memory is not reported could hold
+    # any of it, so beside one the rule cannot be applied, except where a
+    # daemon is there too: a daemon is ignored only as far as the memory
+    # shows that nothing else is there, so the unreported memory explains
+    # none of it.
+    # Beside this account's processes the device's memory is compared at
+    # the lower of its readings before and after the processes
+    # (Gpu.memory_used_after_mib), so that memory one of them freed, or
+    # held until it exited, between the device's reading and its own does
+    # not turn a GPU that is `mine` into `idle`. The processes' memory is
+    # read once, between the two: memory that one of them gives up after
+    # its own reading leaves the lower reading but is still subtracted, so
+    # it can hide a job of about that size, and the GPU is `mine`, which
+    # `pick` never offers (`run --gpus` takes it). No order of the readings
+    # avoids both errors. Elsewhere the first reading counts: there the
+    # same race could hide a job on a GPU that `pick` offers.
+    unreported = sum(gpu.processes.values()) > gpu.processes_reported
+    explained = gpu.process_memory_mib + gpu.daemon_memory_mib
+    used = gpu.memory_used_mib
+    if after is not None and me in gpu.processes:
+        used = min(used, after)
+    hidden = (not unreported or bool(gpu.daemons)) and (
+        used - explained >= FREE_MEMORY_MIB
+    )
+    if others or hidden:
         return "idle"
     if gpu.processes:
         return "mine"
@@ -1775,7 +2028,16 @@ def build_views(
         holders = sorted({c.user for c in live if gpu.index in c.gpus and c.user != me})
         mine = [c for c in live if gpu.index in c.gpus and c.user == me]
         siblings = [c for c in mine if session is not None and c.session != session]
-        views.append(GpuView(gpu, classify(gpu, me), holders, bool(mine), siblings))
+        views.append(
+            GpuView(
+                gpu,
+                classify(gpu, me),
+                holders,
+                bool(mine),
+                siblings,
+                my_processes=me in gpu.processes,
+            )
+        )
     return views
 
 
@@ -1801,8 +2063,9 @@ def choose(
     views: Sequence[GpuView], count: int, shared: bool, prefer: Sequence[int] = ()
 ) -> list[int]:
     """The best ``count`` GPUs to take: free and unclaimed first (preferred
-    indices, then least memory in use), then idle unclaimed ones if ``shared``.
-    Returns fewer than ``count`` when the board cannot satisfy the request."""
+    indices, then least memory in use), then idle unclaimed ones if ``shared``,
+    none with this account's processes (GpuView.available). Returns fewer
+    than ``count`` when the board cannot satisfy the request."""
     rank = {index: i for i, index in enumerate(prefer)}
 
     def order(view: GpuView) -> tuple[int, float, int, int]:
@@ -1916,6 +2179,15 @@ def render_status(
     for c in live:
         if c.cleanup_unconfirmed:
             lines.append(f"WARNING: this claim {cleanup_warning(c, me)}")
+    daemons: dict[str, list[int]] = {}
+    for v in views:
+        for label in v.gpu.daemons:
+            daemons.setdefault(label, []).append(v.gpu.index)
+    for label, indices in sorted(daemons.items()):
+        lines.append(
+            f"ignored on GPUs {', '.join(map(str, indices))}: {label}, a system "
+            "monitoring daemon (not counted as use)"
+        )
     free = [v.gpu.index for v in views if v.available("free")]
     idle = [v.gpu.index for v in views if v.available("idle")]
     accounts = active_accounts([v.gpu for v in views], claims, me, now)
@@ -2096,8 +2368,8 @@ def gpu_problems(
 ) -> dict[int, str]:
     """Why each of ``gpus`` should not be used: unconfirmed cleanup, another
     account's live claim, a claim of another session, a busy GPU, or (unless
-    ``shared``) another account's idle processes, with whose processes are on
-    it."""
+    ``shared``) another account's idle processes or memory that no visible
+    process explains, with whose processes are on it."""
     problems = {}
     for view in board.views:
         if view.gpu.index not in gpus:
@@ -2117,7 +2389,13 @@ def gpu_problems(
         elif view.state == "busy":
             problems[view.gpu.index] = f"is busy ({owners})"
         elif view.state == "idle" and not shared:
-            problems[view.gpu.index] = f"has idle processes of {owners} (--shared)"
+            others = ", ".join(sorted(u for u in view.gpu.processes if u != board.me))
+            beside = " beside processes of yours" if view.my_processes else ""
+            problems[view.gpu.index] = (
+                f"has idle processes of {others} (--shared)"
+                if others
+                else f"holds memory that no visible process explains{beside} (--shared)"
+            )
     return problems
 
 
@@ -2246,7 +2524,7 @@ def unique_notices(board: BoardDir) -> list[str]:
 
 
 def cmd_guide(args: argparse.Namespace) -> int:
-    print(BOOTSTRAP_DOC.format(root=board_dir(), version=VERSION), end="")
+    print(bootstrap_doc(board_dir()), end="")
     return 0
 
 
@@ -2297,7 +2575,8 @@ def _pick(args: argparse.Namespace) -> tuple[Board, Claim]:
         )
         print(
             "gpu_board: wait and retry, ask on the board (`gpu_board.py say ...`), "
-            "or pass --shared to use an idle GPU that another account's processes sit on.",
+            "or pass --shared to use an idle GPU, where another account's processes "
+            "sit or memory is in use that no visible process explains.",
             file=sys.stderr,
         )
         raise SystemExit(1) from None
@@ -2540,7 +2819,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--shared",
             action="store_true",
-            help="fall back to idle GPUs that another account's processes sit on",
+            help="fall back to idle GPUs: another account's processes sit there, "
+            "or memory that no visible process explains",
         )
         p.add_argument(
             "--prefer",

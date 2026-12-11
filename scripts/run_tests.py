@@ -39,8 +39,9 @@ shared, the board is skipped and that GPU is used). Discovery uses nvidia-smi
 or the AMD KFD/DRM driver and rocminfo. Failed or empty discovery aborts GPU lanes
 before any CPU or GPU test job starts; use ``--lane cpu`` for checks that do not
 need GPU discovery. GPUs named explicitly are refused when another
-account holds a live claim on them, they are busy, or another account's
-processes sit on them (``--shared`` allows idle ones, ``--force`` any). Test
+account holds a live claim on them, they are busy, or they are idle: another
+account's processes sit on them, or memory that no visible process explains
+(``--shared`` allows idle ones, ``--force`` any). Test
 subprocesses get this tree and its pytest-plugin directory on PYTHONPATH, so a
 worktree tests its own helion and loads the runner's node-identity plugin.
 A ``-m`` among the pytest options is combined with the lane's marker. Logs, junit
@@ -601,8 +602,8 @@ def acquire_gpus(
 ) -> list[str]:
     """The GPUs for the GPU lanes, with a claim on the board held until
     ``stack`` closes: the explicit GPUs (refused when another account claims
-    them, they are busy, or another account's processes sit on them without
-    ``--shared``, unless ``--force``), else ``-n`` free GPUs picked and
+    them, they are busy, or they are idle without ``--shared``, unless
+    ``--force``), else ``-n`` free GPUs picked and
     claimed under the board lock."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     cuda_disabled = not args.gpus and visible is not None and not visible.strip()
@@ -1143,7 +1144,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--shared",
         action="store_true",
-        help="let the board pick idle GPUs with other accounts' processes",
+        help="let the board pick idle GPUs: other accounts' processes sit there, "
+        "or memory that no visible process explains",
     )
     parser.add_argument(
         "--force",

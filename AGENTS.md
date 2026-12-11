@@ -280,6 +280,11 @@ shared: skip the board there (`run_tests.py` does so on its own).
   need and for how long (`say`), then wait or do other work; do not start on a
   GPU that another account's job is using. `pick --shared` is for idle GPUs
   only, and never for performance measurement.
+- A system monitoring daemon is not use: the board ignores a process with a
+  listed name that runs as the account listed with it (root's `dynolog`,
+  which holds a small idle context on every GPU of the ROCm devservers), so
+  a GPU with nothing else on it is free and the daemon's account does not
+  lower the fair share. `status` lists what it ignored.
 - An account that keeps bypassing the board is the user's to raise, not yours
   to work around: its jobs start on GPUs that carry someone's claim, or it
   holds more than its fair share with no claim while others queue. (Someone
