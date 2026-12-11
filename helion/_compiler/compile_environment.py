@@ -75,6 +75,17 @@ PreparedGuardFactory = typing.Callable[
     ],
     typing.Callable[[typing.Sequence[object]], bool],
 ]
+# (source projections, expected classifier result, another specialization's
+# source projections and expected result) -> predicate over call args
+GivenPreparedGuardFactory = typing.Callable[
+    [
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+        typing.Sequence[typing.Callable[[typing.Sequence[object]], typing.Hashable]],
+        typing.Hashable,
+    ],
+    typing.Callable[[typing.Sequence[object]], bool],
+]
 # CUDA TMA limits each box dimension to 256 elements. Other descriptor
 # backends have their own legality checks and must not inherit this cap.
 CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE = 256
@@ -219,6 +230,18 @@ class RuntimeInputSpecialization:
     ] = frozenset()
     prepared_guard_factory: PreparedGuardFactory | None = dataclasses.field(
         default=None, compare=False, repr=False
+    )
+    # The key of another specialization of the kernel, and a factory of this
+    # one's prepared guard that may assume that one holds: a prepared call
+    # checks every specialization of its key on each call, so this guard
+    # need only read the facts that one's expected result leaves open.  It
+    # gets that one's source projections and expected result after its own,
+    # and raises ValueError where it does not apply.  Where the call has no
+    # specialization of the key, or that one assumes another in turn (whose
+    # check would then not be whole), ``prepared_guard_factory`` builds the
+    # guard.
+    prepared_guard_given: tuple[str, GivenPreparedGuardFactory] | None = (
+        dataclasses.field(default=None, compare=False, repr=False)
     )
     # Captured objects distinguish otherwise identical classifiers between
     # bindings. Retain them, compare only identity, and never serialize them.

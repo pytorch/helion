@@ -1316,6 +1316,15 @@ def _partition_prepared_extra_guards(
     """
     always_check: list[tuple[Callable[[Sequence[object]], Hashable], Hashable]] = []
     fact_guards: list[Callable[[Sequence[object]], bool]] = []
+    # Every specialization below is checked on each call, by its own fact
+    # guard or classifier, so another one's guard may assume it
+    # (``RuntimeInputSpecialization.prepared_guard_given``).
+    checked = {
+        extractor.specialization_key: (extractor, expected)
+        for extractor, expected in extra_guards
+        if isinstance(extractor, _RuntimeInputSpecializationExtractor)
+        and extractor.specialization_key is not None
+    }
     for extractor, expected in extra_guards:
         if isinstance(extractor, _SpecializationAlias):
             alias_guard = _prepared_alias_guard(extractor, expected, args)
@@ -1325,7 +1334,7 @@ def _partition_prepared_extra_guards(
         if _implied_by_exact_metadata(extractor):
             continue
         guard = (
-            _build_prepared_fact_guard(extractor, expected, args)
+            _build_prepared_fact_guard(extractor, expected, args, checked)
             if isinstance(extractor, _RuntimeInputSpecializationExtractor)
             else None
         )
@@ -1369,7 +1378,41 @@ def _build_prepared_fact_guard(
     extractor: _RuntimeInputSpecializationExtractor,
     expected: Hashable,
     args: tuple[object, ...],
+    checked: Mapping[
+        str, tuple[_RuntimeInputSpecializationExtractor, Hashable]
+    ] = types.MappingProxyType({}),
 ) -> Callable[[Sequence[object]], bool] | None:
+    """The prepared guard of ``extractor``'s specialization, or None.  Where
+    the specialization's guard may assume another one that the call checks
+    too (``checked``, by key) and that one assumes none in turn, so that
+    its own check is whole, that guard; else its standalone guard."""
+    specialization = extractor.specialization
+    given = None if specialization is None else specialization.prepared_guard_given
+    assumed = None if given is None else checked.get(given[0])
+    if (
+        given is not None
+        and assumed is not None
+        and (
+            assumed[0].specialization is None
+            or assumed[0].specialization.prepared_guard_given is None
+        )
+    ):
+        other, other_expected = assumed
+        try:
+            guard = given[1](
+                extractor.source_extractors,
+                expected,
+                other.source_extractors,
+                other_expected,
+            )
+        except ValueError:
+            # The factory does not apply to these specializations.
+            guard = None
+        try:
+            if guard is not None and guard(args):
+                return guard
+        except Exception:
+            pass
     factory = extractor.prepared_guard_factory
     if factory is None:
         return None
