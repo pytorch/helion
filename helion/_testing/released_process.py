@@ -1,4 +1,5 @@
-"""Check that the autotuner released the process object of an exited child."""
+"""Check that the autotuner released the process object of an exited child,
+or a worker and its supervisor."""
 
 from __future__ import annotations
 
@@ -21,3 +22,11 @@ def assert_released(process: mp.process.BaseProcess) -> None:
         return
     with pytest.raises(ValueError, match="process object is closed"):
         process.is_alive()
+
+
+def assert_worker_released(worker: process_utils.SupervisedWorker) -> None:
+    """``worker`` went through ``SupervisedWorker.close``, which let go of
+    its connection and of its supervisor's process object (released then,
+    or once the supervisor has exited)."""
+    assert worker._connection is None
+    assert worker._process is None
