@@ -295,9 +295,11 @@ def ml4_attn_out_tp4(
     )
     output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
     residual_output = torch.empty_like(output)
-    # the all-reduce / norm tasks' columns: 512, from 32 rows 2048 (fewer, larger
-    # tasks)
-    communication_n = 512 * (1 + 3 * (1 - 1 // (1 + rows // 32)))
+    # the all-reduce / norm tasks' columns: 512 up to 8 rows, 1024 at 12-16, 2048
+    # past 16 (fewer, larger tasks: the norm's row sums wait on fewer of them)
+    communication_n = 512 * (
+        1 + (1 - 1 // (1 + rows // 12)) + 2 * (1 - 1 // (1 + rows // 17))
+    )
     norm_tasks = hidden // communication_n
     norm_partial = torch.empty((rows, norm_tasks), dtype=torch.float32, device=dev)
     norm_input = torch.empty((rows, hidden), dtype=torch.float32, device=dev)
