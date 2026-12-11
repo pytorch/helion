@@ -601,6 +601,66 @@ def atomic_write_calls(statement: ast.AST) -> list[ast.Call]:
     return [call for call in _memory_write_calls(statement) if _is_atomic_call(call)]
 
 
+def _is_pure_atomic_subexpr(expr: ast.AST) -> bool:
+    """Whether ``expr`` (a guard test or an operand of an atomic call) has no
+    loads, memory writes, bindings or side-effecting calls."""
+    if (
+        _binding_write_roots(expr)
+        or _memory_load_calls(expr)
+        or _write_calls(expr)
+        or _unclassified_accesses(expr, writes=False)
+        or _unclassified_accesses(expr, writes=True)
+    ):
+        return False
+    return not any(
+        isinstance(
+            node, (ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await, ast.Lambda)
+        )
+        for node in ast.walk(expr)
+    )
+
+
+def _is_relaxed_atomic_add_call(call: ast.Call) -> bool:
+    """Whether ``call`` is a relaxed ``cute.arch.atomic_add`` with pure
+    operands (address, value, keywords)."""
+    if call_path_str(call.func) != "cute.arch.atomic_add":
+        return False
+    sem_ok = any(
+        kw.arg == "sem"
+        and isinstance(kw.value, ast.Constant)
+        and kw.value.value == "relaxed"
+        for kw in call.keywords
+    )
+    if not sem_ok:
+        return False
+    return all(_is_pure_atomic_subexpr(arg) for arg in call.args) and all(
+        _is_pure_atomic_subexpr(kw.value) for kw in call.keywords
+    )
+
+
+def is_relaxed_void_atomic_add_stmt(statement: ast.AST) -> bool:
+    """Whether ``statement`` is a relaxed ``cute.arch.atomic_add`` whose return
+    value is discarded, optionally wrapped in pure single-arm ``if`` guards.
+
+    Such a statement is commutative across parallel lanes of a tile when its
+    target tensor is disjoint from all loads and all other writes in the nest.
+    """
+    current: ast.AST = statement
+    while isinstance(current, ast.If):
+        if (
+            not _is_pure_atomic_subexpr(current.test)
+            or len(current.body) != 1
+            or any(not isinstance(s, ast.Pass) for s in current.orelse)
+        ):
+            return False
+        current = current.body[0]
+    return (
+        isinstance(current, ast.Expr)
+        and isinstance(current.value, ast.Call)
+        and _is_relaxed_atomic_add_call(current.value)
+    )
+
+
 # Calls building thread-local storage, whose subscripts reach no tensor.
 _LOCAL_STORAGE_CALLS = frozenset(
     {
@@ -1802,9 +1862,12 @@ def serial_loop_outside_lanes_keeps_memory(
       span from its address (a packet flush) is declined: only start addresses
       are compared.
 
-    Atomics are the caller's to exclude.  This is one thread's program: the
-    barrier pass declines a body with lane reduction markers whose threads
-    could race on a tensor (``lane_loops/barriers.py``).
+    Non-relaxed or value-returning atomics are the caller's to exclude; a
+    relaxed void ``cute.arch.atomic_add`` whose target is disjoint from all
+    loads and other writes preserves the multiset of ``(address, value)``
+    updates under loop interchange, because no load reads the target.  This is
+    one thread's program: the barrier pass declines a body with lane reduction
+    markers whose threads could race on a tensor (``lane_loops/barriers.py``).
     """
     pairs = proven_disjoint_tensor_pairs
     tensor_names, unchecked = _nest_tensor_names([lane_loop], protected_names)
@@ -1881,6 +1944,10 @@ def serial_loop_outside_lanes_keeps_memory(
     proven_serial_int32 = frozenset(serial_int32_names)
     for index, statement in enumerate(body):
         if not body_writes[index]:
+            continue
+        if is_relaxed_void_atomic_add_stmt(statement):
+            if any(roots is None for roots in body_writes[index]):
+                return "an atomic of the serial loop has no known tensor"
             continue
         calls = _write_calls(statement)
         if len(calls) != 1:

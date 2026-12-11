@@ -576,6 +576,117 @@ def _gelu_erf_exact_expr(
     return 0.5 * x * (1.0 + cute.math.erf(x * GELU_ERF_INV_SQRT2, fastmath=False))
 
 
+# Direct L_inf fit for ``erf(y) ~= tanh(y * (c1 + y^2 * (c3 + y^2 * c5)))``
+# with ``y^2`` capped at 10.0 (``0x41200000``, where ``erf(sqrt(10)) ~= 0.999992``
+# and ``tanh(arg) == 1.0`` in FP32 so large ``|y|`` and ``+-inf`` stay exact
+# ``+-1.0``). Polynomial-fit error evaluated with exact ``torch.tanh`` in FP32
+# vs FP64 ``torch.erf`` over ``[0, 6]`` + ``{10, 100, 1e10, inf}``: max abs
+# error ``3.05e-4`` (at ``y ~= 1.74``), max rel error ``3.10e-4`` (for
+# ``|y| > 1e-3``); hardware ``tanh.approx.f32`` adds up to its documented
+# ``~2^-11`` relative error.
+_ERF_FAST_C1 = 1.1283681560242194
+_ERF_FAST_C3 = 0.10292296942994913
+_ERF_FAST_C5 = -0.000758503302842618
+_ERF_FAST_Y2_MAX_HEX = "0f41200000"  # 10.0f
+
+
+def _min_y2_cap_f32(
+    y2: Float32,
+    *,
+    loc: ir.Location | None,
+    ip: ir.InsertionPoint | None,
+) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [y2.ir_value(loc=loc, ip=ip)],
+            f"min.f32 $0, $1, {_ERF_FAST_Y2_MAX_HEX};",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def erf_exact_f32x2(
+    x: Float32 | cute.TensorSSA,
+    fastmath: bool = False,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Float32 | cute.TensorSSA:
+    """``erf(x)`` evaluated op-major in packed f32x2.
+
+    ``fastmath=False`` evaluates the exact libdevice ``__nv_erff`` polynomial
+    in packed ``f32x2`` (0 ULP vs ``cute.math.erf`` across all FP32, ``-0.0``,
+    NaN, and ``+-inf``).  ``fastmath=True`` (opt-in fused-epilogue fast path;
+    pointwise ``erf`` keeps ``cute.math.erf(..., fastmath=True)``) evaluates
+    the 3-term minimax ``tanh.approx.f32`` approximation directly in ``x``
+    (single MUFU op per element; exact-``tanh`` polynomial-fit max abs error
+    ``<= 3.05e-4`` at ``|x| ~= 1.74``, max rel error ``<= 3.10e-4`` for
+    ``|x| > 1e-3``, exact ``+-1.0`` at ``+-inf``, before ``tanh.approx.f32``'s
+    ``~2^-11`` PTX tolerance).
+    """
+
+    def _fast_scalar(v: Float32 | cute.TensorSSA) -> Float32 | cute.TensorSSA:
+        if isinstance(v, Float32):
+            y2 = _min_y2_cap_f32(v * v, loc=loc, ip=ip)
+        else:
+            y2_raw = v * v
+            y2 = cute.where(y2_raw < 10.0, y2_raw, 10.0)
+        arg = v * (_ERF_FAST_C1 + y2 * (_ERF_FAST_C3 + _ERF_FAST_C5 * y2))
+        return cute.math.tanh(arg, fastmath=True)
+
+    def _chunk(xs: list[_F32Pair]) -> list[_F32Pair]:
+        if const_expr(fastmath):
+            y2s = [
+                (
+                    _min_y2_cap_f32(sq0, loc=loc, ip=ip),
+                    _min_y2_cap_f32(sq1, loc=loc, ip=ip),
+                )
+                for sq0, sq1 in (cute.arch.mul_packed_f32x2(p, p) for p in xs)
+            ]
+            polys = [
+                cute.arch.fma_packed_f32x2(
+                    y2,
+                    (_ERF_FAST_C5, _ERF_FAST_C5),
+                    (_ERF_FAST_C3, _ERF_FAST_C3),
+                )
+                for y2 in y2s
+            ]
+            polys = [
+                cute.arch.fma_packed_f32x2(y2, poly, (_ERF_FAST_C1, _ERF_FAST_C1))
+                for y2, poly in zip(y2s, polys, strict=True)
+            ]
+            args = list(
+                starmap(cute.arch.mul_packed_f32x2, zip(xs, polys, strict=True))
+            )
+            return [
+                (
+                    cute.math.tanh(a0, fastmath=True),
+                    cute.math.tanh(a1, fastmath=True),
+                )
+                for a0, a1 in args
+            ]
+        return _erf_libdevice_chunk(xs, loc=loc, ip=ip)
+
+    return _apply_packed_f32x2(
+        x,
+        _chunk,
+        lambda v: (
+            _fast_scalar(v)
+            if const_expr(fastmath)
+            else cute.math.erf(v, fastmath=False)
+        ),
+        loc=loc,
+        ip=ip,
+    )
+
+
 @dsl_user_op
 def gelu_erf_exact_f32x2(
     x: Float32 | cute.TensorSSA,

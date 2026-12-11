@@ -29,6 +29,7 @@ from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
 from helion._compiler.cute.autotune.heuristics.cute_tcgen05_schedule import (
     CuteTcgen05ScheduleHeuristic,
 )
+from helion._compiler.cute.aux_tensor import stages_through_epi_tma_ring
 from helion._compiler.cute.dense_gemm import prove_dense_gemm_facts
 from helion._compiler.cute.one_cta_pipeline import prove_one_cta_pipeline_facts
 from helion._compiler.cute.tcgen05.search_plan import tcgen05_shape_rejected
@@ -1548,12 +1549,107 @@ def test_small_grid_default_takes_the_128_row_pair() -> None:
     assert config.config["pid_type"] != "flat"
 
 
+@helion.kernel(static_shapes=True, backend="cute")
+def _two_output_dropout_mm_into(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    keep: torch.Tensor,
+    out1: torch.Tensor,
+    out2: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = a.size()
+    n = b.size(1)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        v = torch.where(keep[tile_m, tile_n], acc, 0.0).to(out1.dtype)
+        out1[tile_m, tile_n] = v
+        out2[tile_m, tile_n] = v
+    return out1, out2
+
+
+@helion.kernel(static_shapes=True, backend="cute")
+def _batched_residual_with_shared_r2_mask(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    res: torch.Tensor,
+    mask: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    batch, m, k = a.size()
+    n = b.size(2)
+    for tile_b, tile_m, tile_n in hl.tile([batch, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(
+                acc, a[tile_b.begin, tile_m, tile_k], b[tile_b.begin, tile_k, tile_n]
+            )
+        y = acc + res[tile_b.begin, tile_m, tile_n].to(torch.float32)
+        out[tile_b.begin, tile_m, tile_n] = torch.where(
+            mask[tile_m, tile_n], y, 0.0
+        ).to(out.dtype)
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="cute")
+def _batched_r3_bool_with_shared_r2_mask(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    keep3: torch.Tensor,
+    mask2: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    batch, m, k = a.size()
+    n = b.size(2)
+    for tile_b, tile_m, tile_n in hl.tile([batch, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(
+                acc, a[tile_b.begin, tile_m, tile_k], b[tile_b.begin, tile_k, tile_n]
+            )
+        y = torch.where(keep3[tile_b.begin, tile_m, tile_n], acc, 0.0)
+        out[tile_b.begin, tile_m, tile_n] = torch.where(
+            mask2[tile_m, tile_n], y, 0.0
+        ).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_residual_with_r3_bool_mask(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    residual: torch.Tensor,
+    mask: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    batch, m, k = a.shape
+    n = b.shape[2]
+    for tile_b, tile_m, tile_n in hl.tile([batch, m, n], block_size=[1, None, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(
+                acc, a[tile_b.id, tile_m, tile_k], b[tile_b.id, tile_k, tile_n]
+            )
+        out[tile_b.id, tile_m, tile_n] = torch.where(
+            mask[tile_b.id, tile_m, tile_n],
+            acc + residual[tile_b.id, tile_m, tile_n].to(torch.float32),
+            0.0,
+        ).to(out.dtype)
+    return out
+
+
 def test_boolean_mask_rides_no_staged_ring() -> None:
-    """A boolean mask stays on the direct read (``stages_through_smem_ring``):
-    it is an exact-shape operand for the register mechanisms, but no staged
-    ring carries it, so neither ``epi_tma`` nor the producer warp's ``tma``
-    ring is searched or seeded (their seeds failed codegen), an explicit
-    ``tma`` config is refused, and the default keeps SIMT loads."""
+    """A boolean mask never rides the producer warp's ``tma`` ring (an explicit
+    ``tma`` config is refused and ``_aux_tma_search_enabled`` is False), and
+    sole rank-2 mask kernels keep their measured SIMT default config. A sole
+    row-aligned rank-2 boolean mask is eligible for epilogue-issued ``epi_tma``
+    staging as 1-byte ``cutlass.Uint8``: unaligned strides (``N=5000``) stay
+    off the ring, while a row-aligned mask with a misaligned base enters the
+    ring facts and has ``epi_tma`` turned off via ``exact_aux_tma_provable``
+    while keeping ``fallback_cluster_search_enabled`` True (for both single-
+    and multi-output kernels). Beside a rank-2 or rank-3 non-boolean residual,
+    a rank-2 mask stays off the ring altogether."""
     m, n, k = 8192, 1024, 1024
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
@@ -1586,14 +1682,145 @@ def test_boolean_mask_rides_no_staged_ring() -> None:
             spec.normalize(explicit)
     assert facts is not None
     assert facts.exact_aux_itemsizes == (1,)
-    assert facts.ring_aux_itemsizes == ()
-    assert not surface.epi_tma_search_enabled(state)
+    assert facts.ring_aux_itemsizes == (1,)
+    assert facts.rank2_bool_ring_aux_count == 1
+    assert surface.epi_tma_search_enabled(state)
     assert not surface._aux_tma_search_enabled(state)
-    assert all(
-        seed.config.get("tcgen05_aux_load_mode", "simt") == "simt"
-        for seed in spec.compiler_seed_configs
-    )
     assert config.config.get("tcgen05_aux_load_mode", "simt") == "simt"
+    ep = next(e for e in INDUCTOR_EPILOGUES if e.kernel is dropout_mm_into)
+    with patch(
+        "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+        return_value=148,
+    ):
+        # Unaligned row stride (N=5000, N % 16 != 0) stays off the ring.
+        bound_unaligned = dropout_mm_into._bind_isolated(
+            inductor_epilogue_args(
+                ep, 5000, 5000, 5000, device=CPU_DEVICE, random=False
+            )
+        )
+        u_state = bound_unaligned.config_spec._cute_tcgen05_config
+        u_facts = u_state.pipeline_smem_facts
+        # Row-aligned mask with misaligned base enters ring facts and has
+        # epi_tma turned off by exact_aux_tma_provable while keeping
+        # fallback_cluster_search_enabled True (single- and multi-output).
+        a_b, b_b, _keep_b, out_b = inductor_epilogue_args(
+            ep, 4096, 4096, 1024, device=CPU_DEVICE, random=False
+        )
+        misaligned_keep = torch.empty(
+            (4096, 4112), dtype=torch.bool, device=CPU_DEVICE
+        )[:, 1:4097]
+        bound_misbase = dropout_mm_into._bind_isolated(
+            (a_b, b_b, misaligned_keep, out_b)
+        )
+        mb_state = bound_misbase.config_spec._cute_tcgen05_config
+        bound_two_out = _two_output_dropout_mm_into._bind_isolated(
+            (a_b, b_b, misaligned_keep, out_b, torch.empty_like(out_b))
+        )
+        two_state = bound_two_out.config_spec._cute_tcgen05_config
+        # Batched rank-3 residual beside a shared rank-2 mask (even misaligned)
+        # keeps the mask off the ring so the residual keeps its staged modes.
+        bat_a = torch.empty((4, 512, 128), dtype=torch.bfloat16, device=CPU_DEVICE)
+        bat_b = torch.empty((4, 128, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+        bat_res = torch.empty((4, 512, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+        bat_mask = torch.empty((512, 528), dtype=torch.bool, device=CPU_DEVICE)[
+            :, 1:513
+        ]
+        bat_out = torch.empty((4, 512, 512), dtype=torch.bfloat16, device=CPU_DEVICE)
+        bound_bat = _batched_residual_with_shared_r2_mask._bind_isolated(
+            (bat_a, bat_b, bat_res, bat_mask, bat_out)
+        )
+        bat_state = bound_bat.config_spec._cute_tcgen05_config
+    assert u_facts is not None and u_facts.ring_aux_itemsizes == ()
+    assert not surface.epi_tma_search_enabled(u_state)
+    assert not mb_state.exact_aux_tma_provable
+    assert mb_state.exact_aux_tma_failure_is_rank2_bool_only
+    assert not surface.epi_tma_search_enabled(mb_state)
+    assert surface.fallback_cluster_search_enabled(mb_state)
+    assert two_state.pipeline_smem_facts is None
+    assert not two_state.exact_aux_tma_provable
+    assert two_state.exact_aux_tma_failure_is_rank2_bool_only
+    assert surface.fallback_cluster_search_enabled(two_state)
+    assert bat_state.exact_aux_tma_provable
+    assert surface.epi_tma_search_enabled(bat_state)
+    assert bat_state.pipeline_smem_facts is not None
+    assert bat_state.pipeline_smem_facts.ring_aux_itemsizes == (2,)
+    assert bat_state.pipeline_smem_facts.rank2_bool_ring_aux_count == 0
+    # Batched rank-3 boolean mask beside a shared rank-2 boolean mask (aligned
+    # or misaligned base) keeps the rank-2 mask off the ring so the rank-3
+    # mask keeps its exact baseline epi_tma ring and proof.
+    with patch(
+        "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+        return_value=148,
+    ):
+        r3_keep = torch.empty((4, 512, 512), dtype=torch.bool, device=CPU_DEVICE)
+        for shared_m in (
+            torch.empty((512, 512), dtype=torch.bool, device=CPU_DEVICE),
+            torch.empty((512, 528), dtype=torch.bool, device=CPU_DEVICE)[:, 1:513],
+        ):
+            bound_r3m = _batched_r3_bool_with_shared_r2_mask._bind_isolated(
+                (bat_a, bat_b, r3_keep, shared_m, bat_out)
+            )
+            r3m_state = bound_r3m.config_spec._cute_tcgen05_config
+            assert r3m_state.exact_aux_tma_provable
+            assert surface.epi_tma_search_enabled(r3m_state)
+            assert r3m_state.pipeline_smem_facts is not None
+            assert r3m_state.pipeline_smem_facts.ring_aux_itemsizes == (1,)
+            assert r3m_state.pipeline_smem_facts.rank2_bool_ring_aux_count == 0
+        # Unaligned rank-3 boolean mask (N=520, N % 16 == 8) beside a 16-byte
+        # row-aligned bf16 residual stays off the epi_tma ring so the residual
+        # keeps exact_aux_tma_provable and epi_tma enabled.
+        bat_b_520 = torch.empty((4, 128, 520), dtype=torch.bfloat16, device=CPU_DEVICE)
+        bat_res_520 = torch.empty(
+            (4, 512, 520), dtype=torch.bfloat16, device=CPU_DEVICE
+        )
+        r3_unaligned = torch.empty((4, 512, 520), dtype=torch.bool, device=CPU_DEVICE)
+        bat_out_520 = torch.empty(
+            (4, 512, 520), dtype=torch.bfloat16, device=CPU_DEVICE
+        )
+        bound_r3_un = _batched_r3_bool_with_shared_r2_mask._bind_isolated(
+            (
+                bat_a,
+                bat_b_520,
+                r3_unaligned,
+                torch.empty((512, 520), dtype=torch.bool, device=CPU_DEVICE),
+                bat_out_520,
+            )
+        )
+        r3_un_state = bound_r3_un.config_spec._cute_tcgen05_config
+        assert r3_un_state.exact_aux_tma_provable
+        assert r3_un_state.pipeline_smem_facts is not None
+        assert r3_un_state.pipeline_smem_facts.ring_aux_itemsizes == ()
+        assert not surface.epi_tma_search_enabled(r3_un_state)
+        assert not stages_through_epi_tma_ring(None, r3_unaligned)
+        assert stages_through_epi_tma_ring(None, bat_res_520)
+        # Unaligned-base rank-3 boolean masks (column slice or 1-byte offset
+        # view) stay off the epi_tma ring, so an unaligned-base rank-3 boolean
+        # mask beside a sibling bf16 residual stays on direct reads while the
+        # residual retains exact_aux_tma_provable and explicit epi_tma staging.
+        r3_col_slice = torch.empty((4, 512, 528), dtype=torch.bool, device=CPU_DEVICE)[
+            :, :, 8:520
+        ]
+        r3_byte_offset = torch.empty(
+            4 * 512 * 512 + 1, dtype=torch.bool, device=CPU_DEVICE
+        )[1:].view(4, 512, 512)
+        assert not stages_through_epi_tma_ring(None, r3_col_slice)
+        assert not stages_through_epi_tma_ring(None, r3_byte_offset)
+        for bad_r3_mask in (r3_col_slice, r3_byte_offset):
+            bound_r3_res = _batched_residual_with_r3_bool_mask._bind_isolated(
+                (bat_a, bat_b, bat_res, bad_r3_mask, bat_out)
+            )
+            r3_res_state = bound_r3_res.config_spec._cute_tcgen05_config
+            assert r3_res_state.exact_aux_tma_provable
+            assert surface.epi_tma_search_enabled(r3_res_state)
+            assert r3_res_state.pipeline_smem_facts is not None
+            assert r3_res_state.pipeline_smem_facts.ring_aux_itemsizes == (2,)
+            epi_cfg = dict(
+                bound_r3_res.config_spec.default_config().config,
+                block_sizes=[256, 128, 64],
+                tcgen05_aux_load_mode="epi_tma",
+            )
+            with bound_r3_res.env:
+                bound_r3_res.config_spec.normalize(epi_cfg, _fix_invalid=False)
 
 
 def test_math_bound_residual_pair_default_keeps_simt_loads() -> None:

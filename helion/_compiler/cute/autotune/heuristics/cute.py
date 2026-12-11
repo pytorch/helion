@@ -193,6 +193,7 @@ from ...tcgen05_constants import tcgen05_worklist_program_tile
 from ...thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ...tile_packing import TILES_PER_BLOCK_CHOICES
+from ...transposed_stores import stride_one_dims
 from ...unpadded_rows import unpadded_row_layout
 from ..config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
 from ..config_keys import CUTE_CHUNK_PREPARE_SCHEDULE_KEY
@@ -1465,6 +1466,91 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
             )
         }
 
+    SUBWARP_ROWS_MAX_EXTENT = 64
+
+    @classmethod
+    def subwarp_rows_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """Multi-row multi-warp seeds for short static rows (``extent <= 64``,
+        such as folding GEMM row-reduction partials ``[L, M, N // 128]``).
+
+        When a row takes fewer than 32 threads (``threads = extent // vec < 32``),
+        ``warp_rows_seed_configs`` cannot fire and single-row / small-block seeds
+        launch thousands of underfilled CTAs. Packing ``256 // threads`` (e.g.
+        64 rows x 4 threads/row = 256 threads/CTA, 32-byte packets on SM100)
+        reaches full HBM bandwidth (e.g. 32x4096x32 fold: 11.85 -> 3.35 us on GB300).
+        """
+        spec = env.config_spec
+        rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
+        block_id = rl_spec.block_id
+        extent = _cute_static_block_extent(env, block_id)
+        axes = _row_tile_axes(env, device_ir)
+        if (
+            extent is None
+            or extent < 8
+            or extent > cls.SUBWARP_ROWS_MAX_EXTENT
+            or extent & (extent - 1)
+            or not axes
+        ):
+            return []
+        row_block = axes[-1]
+        row_index = spec.block_sizes.block_id_to_index(row_block)
+        if (
+            block_id not in spec.num_threads.valid_block_ids()
+            or row_block not in spec.num_threads.valid_block_ids()
+            or block_id not in spec.cute_vector_widths.valid_block_ids()
+        ):
+            return []
+        max_loop = spec.max_reduction_loop
+        if max_loop is not None and extent > max_loop:
+            return []
+        dtype = _cute_tile_inner_block_dtype(env, device_ir, block_id)
+        base_vec = _cute_tile_seed_vec_width_for_dtype(dtype)
+        if base_vec <= 1:
+            return []
+        choices = (
+            spec.cute_vector_widths.block_id_lookup(block_id)._fragment(spec).choices
+        )
+        vecs = [base_vec]
+        if _loads_32_byte_packets(spec) and base_vec * 2 in choices:
+            vecs.insert(0, base_vec * 2)
+        seeds: list[Config] = []
+        for vec in vecs:
+            if vec not in choices or extent % vec:
+                continue
+            threads = extent // vec
+            if threads < 2 or threads >= 32 or threads & (threads - 1):
+                continue
+            for cta_threads in (256, 128):
+                rows = cta_threads // threads
+                if not _block_size_value_reachable(spec, row_index, rows):
+                    continue
+                seed = cls.rolled_rows_seed(
+                    spec,
+                    row_index=row_index,
+                    block_id=block_id,
+                    extent=extent,
+                    rows=rows,
+                    threads=threads,
+                    vec=vec,
+                )
+                # Sub-warp short rows (e.g. 32 floats across 4 threads x V=8)
+                # want contiguous blocked packets (LDG.256), not strided scalar
+                # loads: 32x4096x32 fold runs 3.35 us blocked vs 7.71 us strided.
+                if block_id in spec.cute_lane_layouts.valid_block_ids():
+                    seed["cute_lane_layouts"] = _seq_config_list(
+                        spec.cute_lane_layouts, {block_id: "blocked"}
+                    )
+                try:
+                    cfg = Config(**seed)
+                    spec.normalized_config(cfg)
+                except InvalidConfig:
+                    continue
+                if cfg not in seeds:
+                    seeds.append(cfg)
+        return seeds
+
     @classmethod
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
@@ -1504,6 +1590,9 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         for warp_rows in cls.warp_rows_seed_configs(env, device_ir):
             if warp_rows not in seeds:
                 seeds.append(warp_rows)
+        for subwarp_rows in cls.subwarp_rows_seed_configs(env, device_ir):
+            if subwarp_rows not in seeds:
+                seeds.append(subwarp_rows)
         return seeds
 
 
@@ -1598,7 +1687,11 @@ def lane_rows_stay_in_registers(env: CompileEnvironment, device_ir: DeviceIR) ->
     it), so a kernel that needs one is refused in that layout where its
     rolled rows, which walk the row trip by trip, compile.  The barrier
     analysis reads the generated statements; this reads the device IR and
-    fails closed.  It holds when the kernel has a rollable reduction, every
+    fails closed: the one barrier the lane split does place, between its
+    passes, for a stored row that reads no reduction and is read back
+    (``_stores_for_accumulate_pass``), is not told apart here, and such a
+    kernel keeps its rows rolled although that layout compiles.  It holds
+    when the kernel has a rollable reduction, every
     storage the kernel writes is touched by atomics alone (the barrier
     analysis orders no two atomics) or by one store of the grid body and
     nothing else, and every tensor the kernel writes is proven apart from
@@ -6892,6 +6985,10 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         # rows for one vector per CTA), and the seed then runs the reduction
         # in one pass of a clamped chunk.
         ctas = other_ctas * -(-extent // columns)
+        # An empty grid (a size of 0 on another grid dim) launches no CTA,
+        # and the reduction threads divide by the CTAs.
+        if ctas == 0:
+            return None
         reduction_threads = max(
             cls.NARROW_CTA_THREADS // narrow_threads,
             prev_power_of_2(
@@ -7672,31 +7769,6 @@ class CuteRolledRowLoadsFirstHeuristic(AutotunerHeuristic):
         return vec
 
 
-def _unit_dims(tensor: torch.Tensor) -> list[int]:
-    """The dimensions that may be ``tensor``'s stride-1 dimension at every
-    extent: its one dimension of stride 1 or, where a size-1 dimension has
-    stride 1 too, each such size-1 dimension, which PyTorch gives stride 1
-    only innermost (a ``[q, k, heads]`` view of one head has stride 1 on both
-    the heads and the keys).  Which of several size-1 dimensions is the
-    innermost at other extents depends on the layout (the keys of contiguous
-    ``[b, h, 1, 1]`` scores, the heads of a heads-innermost ``[b, 1, q, 1]``
-    bias view), so each is a candidate: a seed that picked one would find its
-    operands at some extents only (``autotune_multi`` needs one search
-    space)."""
-    units = [
-        dim
-        for dim in range(tensor.ndim)
-        if isinstance(stride := tensor.stride(dim), int) and stride == 1
-    ]
-    if len(units) > 1:
-        units = [
-            dim
-            for dim in units
-            if isinstance(size := tensor.shape[dim], int) and size == 1
-        ]
-    return units
-
-
 def _stride_one_loads(
     graph: torch.fx.Graph,
     among: Collection[torch.fx.Node] | None = None,
@@ -7706,8 +7778,8 @@ def _stride_one_loads(
     """``(tensor, sizes, unit_dim)`` for each load in ``graph`` of a tensor
     (each of ``among`` only, when given; each store instead with
     ``stores``) and each dimension ``unit_dim`` that may be its stride-1
-    dimension (``_unit_dims``).  ``sizes`` are the loaded (stored) value's
-    sizes as sympy expressions per dimension of the tensor
+    dimension (``stride_one_dims``).  ``sizes`` are the loaded (stored)
+    value's sizes as sympy expressions per dimension of the tensor
     (``None`` where static, or where a scalar index drops the dimension), so
     a tile's symbol names the dimension it walks.  The subscripts align
     them: a scalar index (``bias[0, ...]``) takes no dimension of the value,
@@ -7754,7 +7826,7 @@ def _stride_one_loads(
             )
         else:
             if position == value.ndim and len(sizes) == tensor.ndim:
-                loads.extend((tensor, sizes, unit) for unit in _unit_dims(tensor))
+                loads.extend((tensor, sizes, unit) for unit in stride_one_dims(tensor))
     return loads
 
 
@@ -8191,6 +8263,79 @@ def _sweep_value_key(
     return memo[node]
 
 
+def _cached_sweep_values(device_ir: DeviceIR, block_id: int) -> int:
+    """The values each lane's sweeps of the looped reduction over
+    ``block_id`` cache for the later ones under ``register`` reloads
+    (``fuse_two_pass_loads``, where a sweep reads what any earlier sweep
+    cached).  A later sweep reads a value an earlier sweep computes from
+    the same operands from a cache instead of computing it again when the
+    transcendentals and pure scalar inline asm its computation includes
+    cost at least ``MIN_SAVED_COST`` instructions, as
+    ``sweep_values.SweepValues.cacheable`` weighs them (three exponentials
+    of one row are three caches: a softmax's output sweep reads the
+    exponentials of its sum sweep; ``e + 1``, ``e + 2`` and ``e + 3`` of
+    one ``e = exp(v)`` are three caches, as ``sweep_values.plan_cut``
+    cuts them; a one-instruction asm is computed again), and so every
+    load of an earlier sweep it still needs besides those: a load it reads
+    only to compute a cached value is not cached.  One cache may hold an
+    expression of several loads, so the count may err high.
+    """
+    from ....device_ir import ReductionLoopGraphInfo
+
+    sweeps = [
+        graph.graph
+        for graph in device_ir.graphs
+        if isinstance(graph, ReductionLoopGraphInfo)
+        and list(graph.block_ids) == [block_id]
+    ]
+    if not sweeps:
+        return 0
+    table: dict[object, int] = {}
+    memo: dict[torch.fx.Node, int] = {}
+    earlier = {_sweep_value_key(node, memo, table) for node in sweeps[0].nodes}
+    cached: set[int] = set()
+    for graph in sweeps[1:]:
+        memo = {}
+        keys = {node: _sweep_value_key(node, memo, table) for node in graph.nodes}
+        # The values the sweeps carry: those whose computation includes
+        # carried operations worth ``MIN_SAVED_COST`` instructions.
+        carried: dict[torch.fx.Node, frozenset[torch.fx.Node]] = {}
+        for node in graph.nodes:
+            own = frozenset((node,)) if _sweep_cost(node) else frozenset()
+            carried[node] = own.union(
+                *(carried.get(arg, frozenset()) for arg in node.all_input_nodes)
+            )
+        heavy = {
+            node
+            for node, ops in carried.items()
+            if sum(map(_sweep_cost, ops)) >= MIN_SAVED_COST
+        }
+        # From the sweep's results and stores back to its inputs.
+        pending = [node for node in graph.nodes if not node.users]
+        seen: set[torch.fx.Node] = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if node.op == "call_function" and (
+                node in heavy
+                or (
+                    node.target is language_load
+                    and isinstance(node.args[0], torch.fx.Node)
+                )
+            ):
+                key = keys[node]
+                if key in earlier:
+                    cached.add(key)
+                    if node in heavy:
+                        # Read from the cache: its operands are not needed.
+                        continue
+            pending.extend(node.all_input_nodes)
+        earlier |= set(keys.values())
+    return len(cached)
+
+
 class CuteReductionLaneJamHeuristic(AutotunerHeuristic):
     """Seed the rows of a row-gathered operand as one thread's jammed lanes
     around a looped row reduction.
@@ -8274,79 +8419,6 @@ class CuteReductionLaneJamHeuristic(AutotunerHeuristic):
         if row_itemsize and lane_operands:
             return (*lane_operands[0], row_itemsize)
         return None
-
-    @staticmethod
-    def _cached_values(device_ir: DeviceIR, block_id: int) -> int:
-        """The values each lane's sweeps of the looped reduction over
-        ``block_id`` cache for the later ones under ``register`` reloads
-        (``fuse_two_pass_loads``, where a sweep reads what any earlier sweep
-        cached).  A later sweep reads a value an earlier sweep computes from
-        the same operands from a cache instead of computing it again when the
-        transcendentals and pure scalar inline asm its computation includes
-        cost at least ``MIN_SAVED_COST`` instructions, as
-        ``sweep_values.SweepValues.cacheable`` weighs them (three exponentials
-        of one row are three caches: a softmax's output sweep reads the
-        exponentials of its sum sweep; ``e + 1``, ``e + 2`` and ``e + 3`` of
-        one ``e = exp(v)`` are three caches, as ``sweep_values.plan_cut``
-        cuts them; a one-instruction asm is computed again), and so every
-        load of an earlier sweep it still needs besides those: a load it reads
-        only to compute a cached value is not cached.  One cache may hold an
-        expression of several loads, so the count may err high.
-        """
-        from ....device_ir import ReductionLoopGraphInfo
-
-        sweeps = [
-            graph.graph
-            for graph in device_ir.graphs
-            if isinstance(graph, ReductionLoopGraphInfo)
-            and list(graph.block_ids) == [block_id]
-        ]
-        if not sweeps:
-            return 0
-        table: dict[object, int] = {}
-        memo: dict[torch.fx.Node, int] = {}
-        earlier = {_sweep_value_key(node, memo, table) for node in sweeps[0].nodes}
-        cached: set[int] = set()
-        for graph in sweeps[1:]:
-            memo = {}
-            keys = {node: _sweep_value_key(node, memo, table) for node in graph.nodes}
-            # The values the sweeps carry: those whose computation includes
-            # carried operations worth ``MIN_SAVED_COST`` instructions.
-            carried: dict[torch.fx.Node, frozenset[torch.fx.Node]] = {}
-            for node in graph.nodes:
-                own = frozenset((node,)) if _sweep_cost(node) else frozenset()
-                carried[node] = own.union(
-                    *(carried.get(arg, frozenset()) for arg in node.all_input_nodes)
-                )
-            heavy = {
-                node
-                for node, ops in carried.items()
-                if sum(map(_sweep_cost, ops)) >= MIN_SAVED_COST
-            }
-            # From the sweep's results and stores back to its inputs.
-            pending = [node for node in graph.nodes if not node.users]
-            seen: set[torch.fx.Node] = set()
-            while pending:
-                node = pending.pop()
-                if node in seen:
-                    continue
-                seen.add(node)
-                if node.op == "call_function" and (
-                    node in heavy
-                    or (
-                        node.target is language_load
-                        and isinstance(node.args[0], torch.fx.Node)
-                    )
-                ):
-                    key = keys[node]
-                    if key in earlier:
-                        cached.add(key)
-                        if node in heavy:
-                            # Read from the cache: its operands are not needed.
-                            continue
-                pending.extend(node.all_input_nodes)
-            earlier |= set(keys.values())
-        return len(cached)
 
     @classmethod
     def _forwarded_caches(cls, env: CompileEnvironment, device_ir: DeviceIR) -> int:
@@ -8457,7 +8529,7 @@ class CuteReductionLaneJamHeuristic(AutotunerHeuristic):
         # so do those of the stores the seed forwards.
         cached = max(
             1,
-            cls._cached_values(device_ir, loop.block_id)
+            _cached_sweep_values(device_ir, loop.block_id)
             + cls._forwarded_caches(env, device_ir),
         )
         # A cache holds a thread's elements of every chunk, a masked last
@@ -15580,7 +15652,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         if host_function is None or not env.config_spec.tcgen05.search_enabled:
             return frozenset()
         from ...cute_mma import host_function_cp_async_a_layouts
-        from ...cute_mma import host_function_exact_aux_tma_provable
+        from ...cute_mma import host_function_exact_aux_tma_proof_status
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
         from ...cute_mma import host_function_matmul_output_staging
@@ -15612,7 +15684,9 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             # search surface, the seeds and the normalizer for an offset,
             # strided or column-major residual / gate view (codegen refuses
             # them with ``TCGEN05_AUX_TMA_ILLEGAL_TENSOR_REASON``).
-            aux_provable = host_function_exact_aux_tma_provable(env, host_function)
+            aux_provable, aux_fail_r2_bool_only = (
+                host_function_exact_aux_tma_proof_status(env, host_function)
+            )
             cp_async_a_layouts = (
                 None
                 if provable
@@ -15653,6 +15727,9 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
                 layout.min_block_k for layout in cp_async_a_layouts
             )
         env.config_spec.tcgen05.exact_aux_tma_provable = aux_provable
+        env.config_spec.tcgen05.exact_aux_tma_failure_is_rank2_bool_only = (
+            aux_fail_r2_bool_only
+        )
         env.config_spec.tcgen05.matmul_output_matches_extents = output_matches
         env.config_spec.tcgen05.matmul_output_staging = output_staging
         return facts

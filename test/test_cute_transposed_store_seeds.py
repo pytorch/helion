@@ -5,11 +5,19 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from typing import cast
 
 import pytest
 import torch
 
 import helion
+from helion import exc
+from helion._compiler.autotuner_heuristics import compiler_seed_configs
+from helion._compiler.cute import staged_stores
+from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
+    CuteTransposedStoreSeedsHeuristic,
+)
+from helion._compiler.cute.autotune.search_surface import enable_cute_proven_bounds
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -18,9 +26,17 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_grid_lane_jam_kernels import centered_rows
+from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
+from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.config_spec import ConfigSpec
+from helion.autotuner.config_spec import ReductionLoopSpec
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterator
+
     from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
@@ -49,6 +65,140 @@ def _pad_and_transpose(
         if not transpose_first:
             out_t[tile_c, tile_r] = value.permute(1, 0)
     return out_t, out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pad_transposed_table(
+    xt: torch.Tensor,
+    column_flags: torch.Tensor,
+    row_flags: torch.Tensor,
+    padded: hl.constexpr,
+    mask: hl.constexpr,
+) -> torch.Tensor:
+    """The shape of better-benchmark's ``pad_vocab`` (``pointwise_644fa7675014``):
+    ``xt``, the permuted view of a ``[cols, rows]`` table, zero-padded to
+    ``padded`` columns.  The load has ``tile_r`` contiguous, the store
+    ``tile_c``, and the load's mask keeps the table's columns.  ``mask``
+    picks the mask: the columns alone as a ``[1, tile_c]`` tensor (0) or a
+    ``[tile_c]`` one (1), with a flag loaded per column (2) or a bound that
+    moves with ``tile_c.begin`` (3), all of them one value along ``tile_r``;
+    or a term computed from ``tile_r``: its index (4), a flag loaded per row
+    (5), its begin (6), a tensor of its size (7)."""
+    rows, cols = xt.shape
+    out = torch.empty([rows, padded], dtype=xt.dtype, device=xt.device)
+    for tile_r, tile_c in hl.tile([rows, padded]):
+        columns = (tile_c.index < cols)[None, :]
+        if mask == 0:
+            kept = columns
+        elif mask == 1:
+            kept = tile_c.index < cols
+        elif mask == 2:
+            kept = columns & (column_flags[tile_c] > 0)[None, :]
+        elif mask == 3:
+            kept = (tile_c.index < cols + tile_c.begin)[None, :]
+        elif mask == 4:
+            kept = columns & (tile_r.index < rows)[:, None]
+        elif mask == 5:
+            kept = columns & (row_flags[tile_r] > 0)[:, None]
+        elif mask == 6:
+            kept = (tile_c.index < cols + tile_r.begin)[None, :]
+        else:
+            ones = hl.full([tile_r], 1, dtype=torch.int32)
+            kept = columns & (ones > 0)[:, None]
+        value = hl.load(xt, [tile_r, tile_c], extra_mask=kept)
+        out[tile_r, tile_c] = torch.where(kept, value, 0.0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pad_transposed_table_in_branches(
+    xt: torch.Tensor,
+    column_flags: torch.Tensor,
+    row_flags: torch.Tensor,
+    padded: hl.constexpr,
+    mask: hl.constexpr,
+) -> torch.Tensor:
+    """``_pad_transposed_table`` with the mask and the load in different
+    graphs: branches that codegen folds away stand between them.  ``mask``
+    picks the form.  The load under a branch, its mask computed before it:
+    the columns (0), with the index of ``tile_r`` (1), with a flag loaded
+    per row and the load in the ``else`` (2); two branches down: the columns
+    (3), a bound that moves with ``tile_r.begin`` (4).  The load after a
+    branch that rebinds its mask: with a flag loaded per column (5), with a
+    bound that moves with ``tile_r.begin`` (6)."""
+    rows, cols = xt.shape
+    out = torch.empty([rows, padded], dtype=xt.dtype, device=xt.device)
+    for tile_r, tile_c in hl.tile([rows, padded]):
+        columns = (tile_c.index < cols)[None, :]
+        if mask == 0:
+            if tile_r.block_size > 1:
+                value = hl.load(xt, [tile_r, tile_c], extra_mask=columns)
+                out[tile_r, tile_c] = torch.where(columns, value, 0.0)
+        elif mask == 1:
+            kept = columns & (tile_r.index < rows - 3)[:, None]
+            if tile_r.block_size > 1:
+                value = hl.load(xt, [tile_r, tile_c], extra_mask=kept)
+                out[tile_r, tile_c] = torch.where(kept, value, 0.0)
+        elif mask == 2:
+            kept = columns & (row_flags[tile_r] > 0)[:, None]
+            if tile_r.block_size > 4096:
+                out[tile_r, tile_c] = 0.0
+            else:
+                value = hl.load(xt, [tile_r, tile_c], extra_mask=kept)
+                out[tile_r, tile_c] = torch.where(kept, value, 0.0)
+        elif mask == 3:
+            if tile_r.block_size > 1:
+                if tile_c.block_size > 1:
+                    value = hl.load(xt, [tile_r, tile_c], extra_mask=columns)
+                    out[tile_r, tile_c] = torch.where(columns, value, 0.0)
+        elif mask == 4:
+            kept = (tile_c.index < cols + tile_r.begin)[None, :]
+            if tile_r.block_size > 1:
+                if tile_c.block_size > 1:
+                    value = hl.load(xt, [tile_r, tile_c], extra_mask=kept)
+                    out[tile_r, tile_c] = torch.where(kept, value, 0.0)
+        else:
+            kept = tile_c.index < cols
+            if tile_c.block_size > 1:
+                if mask == 5:
+                    kept = kept & (column_flags[tile_c] > 0)
+                else:
+                    kept = kept & (tile_c.index < cols + tile_r.begin)
+            value = hl.load(xt, [tile_r, tile_c], extra_mask=kept)
+            out[tile_r, tile_c] = torch.where(kept[None, :], value, 0.0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pad_transposed_table_by_a_tile_scalar(
+    xt: torch.Tensor, padded: hl.constexpr, scalar: hl.constexpr
+) -> torch.Tensor:
+    """``_pad_transposed_table`` with the load under a branch codegen folds
+    away and its mask built there from a scalar of a tile that is computed
+    before the branch.  ``scalar`` picks it: the begin of ``tile_r`` as an
+    integer bound (0), as a float bound (1), as a comparison (2), or the
+    begin of ``tile_c`` (3).  The branch's graph reads an integer and a
+    comparison as symbols, with no input, and captures a float."""
+    rows, cols = xt.shape
+    out = torch.empty([rows, padded], dtype=xt.dtype, device=xt.device)
+    for tile_r, tile_c in hl.tile([rows, padded]):
+        columns = (tile_c.index < cols)[None, :]
+        if scalar == 0:
+            limit = cols + tile_r.begin
+        elif scalar == 1:
+            limit = tile_r.begin * 0.5 + cols
+        elif scalar == 2:
+            limit = tile_r.begin > 0
+        else:
+            limit = cols + tile_c.begin
+        if tile_c.block_size > 1:
+            if scalar == 2:
+                kept = columns & limit
+            else:
+                kept = (tile_c.index < limit)[None, :]
+            value = hl.load(xt, [tile_r, tile_c], extra_mask=kept)
+            out[tile_r, tile_c] = torch.where(kept, value, 0.0)
+    return out
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -556,6 +706,21 @@ def _channels_last_of_a_sum(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_of_either(
+    x: torch.Tensor, y: torch.Tensor, split: hl.constexpr
+) -> torch.Tensor:
+    """The first ``split`` positions of ``x`` and the others of ``y``, stored
+    channels-last: two loads and a selection, nothing computed."""
+    n, channels, plane = x.shape
+    out = torch.empty([n, plane, channels], dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile([n, channels, plane]):
+        first = (tile_s.index < split)[None, None, :]
+        value = torch.where(first, x[tile_n, tile_c, tile_s], y[tile_n, tile_c, tile_s])
+        out[tile_n, tile_s, tile_c] = value.permute(0, 2, 1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _channels_last_and_an_atomic(x: torch.Tensor) -> torch.Tensor:
     """``_to_channels_last`` beside an atomic add of the whole tile."""
     n, channels, plane = x.shape
@@ -565,6 +730,83 @@ def _channels_last_and_an_atomic(x: torch.Tensor) -> torch.Tensor:
         value = x[tile_n, tile_c, tile_s]
         out[tile_n, tile_s, tile_c] = value.permute(0, 2, 1)
         hl.atomic_add(acc, [tile_n, tile_c, tile_s], value.to(torch.float32))
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_in_two_phases(x: torch.Tensor) -> torch.Tensor:
+    """``_to_channels_last``, then the doubled values over it."""
+    n, channels, plane = x.shape
+    out = torch.empty([n, plane, channels], dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile([n, channels, plane]):
+        out[tile_n, tile_s, tile_c] = x[tile_n, tile_c, tile_s].permute(0, 2, 1)
+    hl.barrier()
+    for tile_n, tile_c, tile_s in hl.tile([n, channels, plane]):
+        out[tile_n, tile_s, tile_c] = x[tile_n, tile_c, tile_s].permute(0, 2, 1) * 2
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_by_a_plane(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``x`` in its own layout, every row scaled by an element of ``y``,
+    which is contiguous along the tile of the rows."""
+    out = torch.empty_like(x)
+    for tile_n, tile_c, tile_s, tile_w in hl.tile(x.shape):
+        scale = y[tile_n, tile_c, tile_s]
+        out[tile_n, tile_c, tile_s, tile_w] = (
+            x[tile_n, tile_c, tile_s, tile_w] * scale[:, :, :, None]
+        )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _plane_along_a_fourth_tile(y: torch.Tensor, width: hl.constexpr) -> torch.Tensor:
+    """Every element of ``y`` plus the index along a new last dim of
+    ``width``: no load has the store's four tiles."""
+    n, channels, plane = y.shape
+    out = torch.empty([n, channels, plane, width], dtype=y.dtype, device=y.device)
+    for tile_n, tile_c, tile_s, tile_w in hl.tile([n, channels, plane, width]):
+        value = y[tile_n, tile_c, tile_s]
+        out[tile_n, tile_c, tile_s, tile_w] = (
+            value[:, :, :, None] + tile_w.index[None, None, None, :]
+        ).to(y.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_layouts_summed_in_fp64(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``x`` plus the channels-last ``y``, stored as fp64 in ``x``'s
+    layout."""
+    n, channels, plane = x.shape
+    out = torch.empty([n, channels, plane], dtype=torch.float64, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile([n, channels, plane]):
+        total = x[tile_n, tile_c, tile_s] + y[tile_n, tile_s, tile_c].permute(0, 2, 1)
+        out[tile_n, tile_c, tile_s] = total.to(torch.float64)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stacked_columns(dev_ptrs: torch.Tensor, example: torch.Tensor) -> torch.Tensor:
+    """The tensors a stack tensor names, one per row of the output."""
+    count = hl.specialize(dev_ptrs.size(0))
+    length = example.size(0)
+    out = torch.empty(count, length, dtype=example.dtype, device=dev_ptrs.device)
+    for tile in hl.tile(length):
+        tensors = hl.stacktensor_like(example, dev_ptrs[:])
+        out[:, tile] = tensors[tile]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stored_both_ways(x: torch.Tensor) -> torch.Tensor:
+    """Sums of two elements of each row of ``x``, stored along both tiles
+    of the square they fill."""
+    n, k = x.shape
+    out = torch.empty([n, k, k], dtype=x.dtype, device=x.device)
+    for tile_n, tile_a, tile_b in hl.tile([n, k, k]):
+        value = x[tile_n, tile_a][:, :, None] + x[tile_n, tile_b][:, None, :]
+        out[tile_n, tile_a, tile_b] = value
+        out[tile_n, tile_b, tile_a] = value.permute(0, 2, 1)
     return out
 
 
@@ -597,6 +839,22 @@ def _channels_last_masked(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_masked_positions(
+    x: torch.Tensor, keep: hl.constexpr
+) -> torch.Tensor:
+    """``_to_channels_last`` with an extra mask on the store that keeps the
+    first ``keep`` positions: a mask of tile indexes, which computes nothing
+    of the values."""
+    n, channels, plane = x.shape
+    out = torch.zeros([n, plane, channels], dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile([n, channels, plane]):
+        value = x[tile_n, tile_c, tile_s].permute(0, 2, 1)
+        kept = (tile_s.index < keep)[None, :, None]
+        hl.store(out, [tile_n, tile_s, tile_c], value, extra_mask=kept)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _from_channels_last_masked_load(
     x: torch.Tensor, keep: hl.constexpr
 ) -> torch.Tensor:
@@ -608,6 +866,47 @@ def _from_channels_last_masked_load(
         kept = (tile_c.index < keep)[None, None, :]
         value = hl.load(x, [tile_n, tile_s, tile_c], extra_mask=kept)
         out[tile_n, tile_c, tile_s] = value.permute(0, 2, 1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _from_channels_last_literal_mask(
+    x: torch.Tensor, mask: hl.constexpr
+) -> torch.Tensor:
+    """``_from_channels_last`` with ``mask`` written for the load's extra
+    mask: a literal (``True``, ``False``), or none."""
+    n, plane, channels = x.shape
+    out = torch.empty([n, channels, plane], dtype=x.dtype, device=x.device)
+    for tile_n, tile_s, tile_c in hl.tile([n, plane, channels]):
+        value = hl.load(x, [tile_n, tile_s, tile_c], extra_mask=mask)
+        out[tile_n, tile_c, tile_s] = value.permute(0, 2, 1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_copy_literal_mask(x: torch.Tensor, mask: hl.constexpr) -> torch.Tensor:
+    """A transposed copy in two tiles, with ``mask`` written for the load's
+    extra mask: a literal (``True``, ``False``), or none."""
+    rows, cols = x.shape
+    out = torch.empty([cols, rows], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([rows, cols]):
+        value = hl.load(x, [tile_r, tile_c], extra_mask=mask)
+        out[tile_c, tile_r] = value.permute(1, 0)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _from_channels_last_padded(x: torch.Tensor, pad: hl.constexpr) -> torch.Tensor:
+    """``_from_channels_last`` into rows zero-padded by ``pad`` positions:
+    the load's mask keeps the positions the activation has, which the tile
+    of the store's contiguous dim indexes (better-benchmark's
+    ``transpose_key_pad_tokens``, ``pointwise_2db21af13668``)."""
+    n, plane, channels = x.shape
+    out = torch.empty([n, channels, plane + pad], dtype=x.dtype, device=x.device)
+    for tile_n, tile_s, tile_c in hl.tile([n, plane + pad, channels]):
+        kept = (tile_s.index < plane)[None, :, None]
+        value = hl.load(x, [tile_n, tile_s, tile_c], extra_mask=kept)
+        out[tile_n, tile_c, tile_s] = torch.where(kept, value, 0.0).permute(0, 2, 1)
     return out
 
 
@@ -726,14 +1025,98 @@ def _batched_scale(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _padded_keys(x: torch.Tensor, pad: hl.constexpr) -> torch.Tensor:
+    """``[B, heads, D, S]`` contiguous along ``D`` (a view of ``[B, S, heads,
+    D]``) copied into rows of ``S + pad`` positions, zero in the padding:
+    better-benchmark's ``transpose_key_pad_tokens``
+    (``pointwise_2db21af13668``)."""
+    batch, heads, dim, seq = x.shape
+    out = torch.empty([batch, heads, dim, seq + pad], dtype=x.dtype, device=x.device)
+    for tile_b, tile_h, tile_d, tile_s in hl.tile([batch, heads, dim, seq + pad]):
+        kept = (tile_s.index < seq)[None, None, None, :]
+        value = hl.load(x, [tile_b, tile_h, tile_d, tile_s], extra_mask=kept)
+        out[tile_b, tile_h, tile_d, tile_s] = torch.where(kept, value, 0.0)
+    return out
+
+
+def _keys(
+    batch: int, heads: int, dim: int, seq: int, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """The argument of ``_padded_keys``: ``[batch, heads, dim, seq]``."""
+    return torch.empty(batch, seq, heads, dim, dtype=dtype).permute(0, 2, 3, 1)
+
+
+def _rows_of_a_wider_buffer(
+    batch: int,
+    rows: int,
+    columns: int,
+    *,
+    gap: int,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """A ``[batch, rows, columns]`` view whose batch elements lie ``gap``
+    elements apart in a wider buffer: the strides inside a batch element
+    are a contiguous tensor's, the batch dim's is the caller's."""
+    size = rows * columns
+    buffer = torch.empty(batch, size + gap, dtype=dtype)
+    return buffer[:, :size].view(batch, rows, columns)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _padded_keys_through_fp32(x: torch.Tensor, pad: hl.constexpr) -> torch.Tensor:
+    """``_padded_keys`` with the conversions of better-benchmark's port: the
+    loaded value goes to fp32 for the selection and back."""
+    batch, heads, dim, seq = x.shape
+    out = torch.empty([batch, heads, dim, seq + pad], dtype=x.dtype, device=x.device)
+    for tile_b, tile_h, tile_d, tile_s in hl.tile([batch, heads, dim, seq + pad]):
+        kept = (tile_s.index < seq)[None, None, None, :]
+        value = hl.load(x, [tile_b, tile_h, tile_d, tile_s], extra_mask=kept)
+        value = torch.where(kept, value.to(torch.float32), 0.0)
+        out[tile_b, tile_h, tile_d, tile_s] = value.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_of_gelu(x: torch.Tensor) -> torch.Tensor:
+    """``_channels_last`` of ``gelu(x)``: a layout change that computes."""
+    n, channels, plane = x.shape
+    out = torch.empty([n, plane, channels], dtype=x.dtype, device=x.device)
+    for tile_n, tile_c, tile_s in hl.tile([n, channels, plane]):
+        value = torch.nn.functional.gelu(x[tile_n, tile_c, tile_s])
+        out[tile_n, tile_s, tile_c] = value.permute(0, 2, 1)
+    return out
+
+
+def _search(bound: BoundKernel) -> dict[str, tuple[object, ...]]:
+    """The fields of the search space with what the search tries of each."""
+    return {
+        cast("str", row[0]): row[1:]
+        for row in bound.config_spec.structural_fingerprint()
+    }
+
+
 def _batched_seeds(bound: BoundKernel) -> list[dict[str, object]]:
-    """The seeds of a batched layout change: the only ones that lead the
-    loop order with the second tile and pin the default store policy."""
+    """The single-axis seeds of a batched layout change: default store policy,
+    loop order set, and exactly one vectorized axis."""
     return [
         dict(seed.config)
         for seed in bound.config_spec.compiler_seed_configs
         if seed.config.get("cute_store_policy") == "default"
         and "loop_orders" in seed.config
+        and sum(1 for w in seed.config.get("cute_vector_widths", ()) if w > 1) == 1
+    ]
+
+
+def _register_transpose_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    """The 2D register-tile transpose seeds: default store policy, loop order
+    set, and two vectorized axes (both load and store contiguous dims)."""
+    return [
+        dict(seed.config)
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("cute_store_policy") == "default"
+        and "loop_orders" in seed.config
+        and sum(1 for w in seed.config.get("cute_vector_widths", ()) if w > 1) == 2
     ]
 
 
@@ -1116,8 +1499,9 @@ def test_load_packet_seeds_need_packets_the_lowering_proves() -> None:
             # apart: packets off their alignment.
             (_cast_both_ways, (offset, out_t)),
             (_cast_both_ways, (torch.empty(1001, 260)[:, :256], out_t)),
-            # A mask is not proven uniform over a packet, nor a scalar added
-            # to the tile's index along the rows a multiple of it.
+            # A mask computed from the packets' tile is not proven uniform
+            # over a packet, nor a scalar added to the tile's index along
+            # the rows a multiple of it.
             (_pad_and_transpose, (x, 256, True)),
             (_shifted_cast_both_ways, (torch.empty(1001, 264), out_t, True)),
             # No static extent to prove the packets on.
@@ -1206,6 +1590,195 @@ def test_load_packet_seeds_need_packets_the_lowering_proves() -> None:
             assert "cute.arch.load(" in code
 
 
+def _table_args(dtype: torch.dtype, mask: int) -> tuple[object, ...]:
+    """``_pad_transposed_table`` on the permuted view of a ``[1001, 256]``
+    table, padded to 1008 columns."""
+    return (
+        torch.empty(1001, 256, dtype=dtype).permute(1, 0),
+        torch.empty(1008, dtype=torch.int32),
+        torch.empty(256, dtype=torch.int32),
+        1008,
+        mask,
+    )
+
+
+@pytest.mark.parametrize("mask", [0, 1, 2, 3])
+def test_a_mask_over_the_stores_tile_keeps_the_load_packet_seed(mask: int) -> None:
+    """The shape of ``pointwise_644fa7675014``, small: the permuted view of a
+    bf16 ``[1001, 256]`` table padded to 1008 columns.  The load's mask
+    keeps the table's columns: it reads the tile of the store's contiguous
+    dim and nothing of the tile the load has contiguous, so it is one value
+    over each packet of the load, the lowering keeps the packets, and the
+    kernel gets the load-packet seed: two packet threads along the load's
+    tile, four 32-byte packets each, 32 threads along the padded rows.
+    However the mask is built from the columns: a ``[1, tile_c]`` tensor, a
+    ``[tile_c]`` one, with a flag loaded per column (an element load of its
+    own beside the packet), or with a bound that moves with the tile's
+    begin.  An fp32 table has 8 elements to the packet and tiles half as
+    long."""
+    bf16 = torch.bfloat16
+    with cpu_render_target():
+        bound = cpu_bind(_pad_transposed_table, _table_args(bf16, mask))
+        (seed,) = _load_packet_seeds(bound)
+        assert seed == {
+            "block_sizes": [128, 32],
+            "num_threads": [2, 32],
+            "cute_vector_widths": [16, 1],
+            "cute_lane_layouts": ["strided", "blocked"],
+            "loop_orders": [[0, 1]],
+        }
+        code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+        # Two packet threads on thread axis 0, 32 padded rows on axis 1; the
+        # table is loaded in packets, under the mask, and in no other way.
+        assert "block=(2, 32, 1)" in code
+        assert code.count("cute.arch.load(xt.iterator + ") == 1
+        assert "(xt.iterator + " not in code.replace(
+            "cute.arch.load(xt.iterator + ", ""
+        )
+        assert code.count(".load()") == (1 if mask == 2 else 0)
+
+        bound = cpu_bind(_pad_transposed_table, _table_args(torch.float32, mask))
+        (seed,) = _load_packet_seeds(bound)
+        assert seed["block_sizes"] == [64, 32]
+        assert seed["num_threads"] == [2, 32]
+        assert seed["cute_vector_widths"] == [8, 1]
+
+
+@pytest.mark.parametrize("mask", [4, 5, 6, 7])
+def test_a_mask_computed_from_the_loads_tile_gets_no_load_packet_seed(
+    mask: int,
+) -> None:
+    """A seed does not prove a mask that is computed from the tile of the
+    load's contiguous dim uniform over a packet, whatever the lowering makes
+    of it at a given extent: a term over the tile's index, a flag loaded per
+    row, a bound that moves with the tile's begin (the mask tensor has the
+    columns' shape and reads the tile through a scalar), a tensor created
+    with the tile's size.  The kernel keeps its other seeds: with the
+    tile's index in the mask they are the seeds of the twin whose mask
+    reads the columns alone, but that one."""
+    with cpu_render_target():
+        bound = cpu_bind(_pad_transposed_table, _table_args(torch.bfloat16, mask))
+        assert _NAME in bound.config_spec.autotuner_heuristics
+        assert _load_packet_seeds(bound) == []
+        if mask == 4:
+            twin = cpu_bind(_pad_transposed_table, _table_args(torch.bfloat16, 0))
+            (seed,) = _load_packet_seeds(twin)
+            assert [
+                dict(s.config) for s in bound.config_spec.compiler_seed_configs
+            ] == [
+                dict(s.config)
+                for s in twin.config_spec.compiler_seed_configs
+                if dict(s.config) != seed
+            ]
+
+
+@pytest.mark.parametrize("mask", [True, False])
+def test_a_literal_mask_counts_as_a_mask_of_the_load(mask: bool) -> None:
+    """A literal written for a load's ``extra_mask`` is no node of the graph:
+    it stays the Python value among the load's arguments, and the seeds have
+    nothing to follow.  It counts as a mask (the load's lowering takes a
+    mask tensor only, so no config of such a kernel renders and a seed would
+    prove nothing about it).  A bf16 ``[1001, 256]`` copied transposed, into
+    rows that no packet divides, keeps the heuristic and every seed of the
+    copy without a mask but the load-packet seed.  Reading the literal as a
+    node raised inside the guard that drops a heuristic, and the kernel lost
+    the heuristic's seeds without a word."""
+    x = torch.empty(1001, 256, dtype=torch.bfloat16)
+    with cpu_render_target():
+        bound = cpu_bind(_transposed_copy_literal_mask, (x, mask))
+        assert _NAME in bound.config_spec.autotuner_heuristics
+        assert _load_packet_seeds(bound) == []
+        twin = cpu_bind(_transposed_copy_literal_mask, (x, None))
+        (seed,) = _load_packet_seeds(twin)
+        assert seed["cute_vector_widths"] == [1, 16]
+        assert [dict(s.config) for s in bound.config_spec.compiler_seed_configs] == [
+            dict(s.config)
+            for s in twin.config_spec.compiler_seed_configs
+            if dict(s.config) != seed
+        ]
+
+
+@pytest.mark.parametrize("mask", [0, 3, 5])
+def test_a_mask_from_another_graph_over_the_stores_tile_keeps_the_seed(
+    mask: int,
+) -> None:
+    """The load and its mask need not share a graph.  A mask over the
+    columns that is computed before a branch codegen folds away, the load
+    under it, one branch down or two, reaches the load's graph as a capture;
+    one that such a branch rebinds, with a flag loaded per column, reaches
+    the load after it as the branch's result.  Neither reads the tile the
+    load has contiguous: the kernel gets the load-packet seed and its config
+    loads the table in packets."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _pad_transposed_table_in_branches, _table_args(torch.bfloat16, mask)
+        )
+        (seed,) = _load_packet_seeds(bound)
+        assert seed["block_sizes"] == [128, 32]
+        assert seed["num_threads"] == [2, 32]
+        code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+        assert code.count("cute.arch.load(xt.iterator + ") == 1
+        assert "(xt.iterator + " not in code.replace(
+            "cute.arch.load(xt.iterator + ", ""
+        )
+
+
+@pytest.mark.parametrize("mask", [1, 2, 4, 6])
+def test_a_mask_from_another_graph_that_reads_the_loads_tile_gets_no_seed(
+    mask: int,
+) -> None:
+    """What a mask reads is followed out of the load's graph.  Computed
+    before a folded branch from the index of the tile the load has
+    contiguous, or from a flag loaded per row (the load in the ``else``),
+    it is a capture of the branch, and the seed's config would load the
+    table element by element; two branches up, moving with the tile's
+    begin, it is a capture of a capture.  Rebound under a branch to move
+    with the tile's begin, it is the branch's result.  None gets the
+    load-packet seed, as the same masks get none in the load's own graph
+    (``test_a_mask_computed_from_the_loads_tile_gets_no_load_packet_seed``)."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _pad_transposed_table_in_branches, _table_args(torch.bfloat16, mask)
+        )
+        assert _NAME in bound.config_spec.autotuner_heuristics
+        assert _load_packet_seeds(bound) == []
+        if mask in (1, 2):
+            twin = cpu_bind(
+                _pad_transposed_table_in_branches, _table_args(torch.bfloat16, 0)
+            )
+            (seed,) = _load_packet_seeds(twin)
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**seed))
+            )
+            assert "cute.arch.load(xt.iterator + " not in code
+
+
+@pytest.mark.parametrize("scalar", [0, 1, 2, 3])
+def test_a_mask_built_from_a_tile_scalar_of_another_graph(scalar: int) -> None:
+    """A tile's begin (its end, extent, count and id likewise) is a symbol
+    of its own, and a graph that did not compute it reads it without an
+    input: a bound that moves with the begin of the load's tile, computed
+    before a folded branch as an integer or as a comparison, reaches the
+    mask under the branch that way (as a float it is a capture of the
+    branch) and still counts as reading the tile, so the load gets no
+    load-packet seed.  The begin of the store's tile keeps the seed, whose
+    config loads the table in packets."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _pad_transposed_table_by_a_tile_scalar,
+            (torch.empty(1001, 256, dtype=torch.bfloat16).permute(1, 0), 1008, scalar),
+        )
+        assert _NAME in bound.config_spec.autotuner_heuristics
+        seeds = _load_packet_seeds(bound)
+        if scalar != 3:
+            assert seeds == []
+            return
+        (seed,) = seeds
+        assert seed["num_threads"] == [2, 32]
+        code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+        assert code.count("cute.arch.load(xt.iterator + ") == 1
+
+
 def test_the_load_packet_seed_leaves_the_search_space_as_it_was() -> None:
     """The seed opens no knob: a load it declines (one element into its
     storage) has the search space of one it serves."""
@@ -1288,24 +1861,28 @@ def test_a_store_that_takes_no_packets_gets_packets_of_the_load() -> None:
         assert _NAME in spec.autotuner_heuristics
         seeds = _batched_seeds(bound)
         # 32 position threads beside one and two threads of 32-byte packets
-        # and two of 16-byte ones.
+        # and two of 16-byte ones, plus 64 position threads beside two of
+        # 32-byte packets for rows > 32 elements.
         assert [seed["block_sizes"] for seed in seeds] == [
             [1, 32, 16],
             [1, 32, 32],
             [1, 32, 16],
+            [2, 64, 32],
         ]
         assert [seed["num_threads"] for seed in seeds] == [
             [1, 32, 1],
             [1, 32, 2],
             [1, 32, 2],
+            [2, 64, 2],
         ]
         assert [seed["cute_vector_widths"] for seed in seeds] == [
             [1, 1, 16],
             [1, 1, 16],
             [1, 1, 8],
+            [1, 1, 16],
         ]
         # The store's contiguous tile, the positions, leads here too.
-        assert [seed["loop_orders"] for seed in seeds] == [[[1, 2, 0]]] * 3
+        assert [seed["loop_orders"] for seed in seeds] == [[[1, 2, 0]]] * 4
         generation = spec.create_config_generation()
         transferred = [
             dict(config.config) for _, config in generation.seed_flat_config_pairs()
@@ -1317,14 +1894,17 @@ def test_a_store_that_takes_no_packets_gets_packets_of_the_load() -> None:
         assert "cutlass.range_constexpr(16)" in code
         assert "_cute_store_u16_vec(" not in code
 
-        # Before SM100 the 16-byte packets alone.
+        # Before SM100 the 16-byte packets alone (32- and 64-position wide-store).
         bound = cpu_bind(
             _from_channels_last,
             (torch.empty(4, 49, 96, dtype=torch.bfloat16),),
             capability=(9, 0),
         )
         seeds = _batched_seeds(bound)
-        assert [seed["cute_vector_widths"] for seed in seeds] == [[1, 1, 8]]
+        assert [seed["cute_vector_widths"] for seed in seeds] == [
+            [1, 1, 8],
+            [1, 1, 8],
+        ]
 
         # A load one element into its storage holds no aligned packet.
         offset = torch.empty(4 * 49 * 96 + 1, dtype=torch.bfloat16)[1:]
@@ -1356,6 +1936,7 @@ def test_both_sides_packets_seed_the_stores_first() -> None:
         [1, 1, 16],
         [1, 1, 16],
         [1, 1, 8],
+        [1, 1, 16],
     ]
 
 
@@ -1525,7 +2106,10 @@ def test_batched_seeds_need_tiles_that_begin_on_a_packet() -> None:
 
         bound = cpu_bind(_from_channels_last_window, (last, wide, 8, 104))
         seeds = _batched_seeds(bound)
-        assert [seed["cute_vector_widths"] for seed in seeds] == [[1, 1, 8]]
+        assert [seed["cute_vector_widths"] for seed in seeds] == [
+            [1, 1, 8],
+            [1, 1, 8],
+        ]
         code = bound.to_code(
             bound.config_spec.normalized_config(helion.Config(**seeds[0]))
         )
@@ -1535,13 +2119,35 @@ def test_batched_seeds_need_tiles_that_begin_on_a_packet() -> None:
         assert _NAME not in bound.config_spec.autotuner_heuristics
 
 
+def test_both_sides_packets_seed_2d_register_transpose() -> None:
+    """When both load and store contiguous dims hold >=8B packets (e.g.
+    channels-last [4, 48, 96] -> [4, 96, 48]), ``_register_transpose_seeds``
+    plants 2D vector configs (load-contiguous first, store-contiguous second)
+    that lower via ``hoist_transposed_vector_loads`` with zero shared memory."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _from_channels_last, (torch.empty(4, 48, 96, dtype=torch.bfloat16),)
+        )
+        reg_seeds = _register_transpose_seeds(bound)
+        assert reg_seeds
+        assert reg_seeds[0]["cute_vector_widths"] == [1, 8, 16]
+        assert reg_seeds[0]["loop_orders"] == [[2, 1, 0]]
+        code = bound.to_code(
+            bound.config_spec.normalized_config(helion.Config(**reg_seeds[0]))
+        )
+        assert "_reg2d_vec" in code
+        assert "_cute_store_u16_vec(" in code
+        assert "alloc_smem(" not in code
+
+
 def test_a_masked_load_gets_no_packets_of_its_own() -> None:
     """A masked load keeps a packet only where its mask is uniform over the
     packet: the first 40 of 96 channels end inside a 32-byte packet, whose
     channels the lowering then loads one by one.  A seed does not prove a
-    mask, so a masked load gets no load-packet seed (rows of 50 positions
-    hold no packets of the store).  The packets of the store's tile do not
-    depend on it: rows of 48 positions keep the three store seeds."""
+    mask that is computed from the packets' own tile, so such a load gets no
+    load-packet seed (rows of 50 positions hold no packets of the store).
+    The packets of the store's tile do not depend on it: rows of 48
+    positions keep the three store seeds."""
     bf16 = torch.bfloat16
     with cpu_render_target():
         bound = cpu_bind(
@@ -1564,6 +2170,154 @@ def test_a_masked_load_gets_no_packets_of_its_own() -> None:
         assert code.count("_cute_store_u16_vec(") == 1
 
 
+@pytest.mark.parametrize("mask", [True, False])
+def test_a_literal_mask_counts_as_a_mask_of_a_batched_load(mask: bool) -> None:
+    """The batched seeds read a load's mask as the rank-2 ones do
+    (``test_a_literal_mask_counts_as_a_mask_of_the_load``), and the staged
+    store's floors read it once more behind the seeds, outside the guard
+    that drops a heuristic which raises: a literal read as a node failed the
+    bind there.  The kernel binds, and gets what a load under a mask of its
+    own tile gets (``test_a_masked_load_gets_no_packets_of_its_own``): no
+    seed where the store holds no packets, the three store seeds where it
+    does, and no staged seed.  Without a mask it has the three load seeds
+    and the staged seed as well."""
+    bf16 = torch.bfloat16
+    stores = [[1, 16, 1], [1, 16, 1], [1, 8, 1]]
+    loads = [[1, 1, 16], [1, 1, 16], [1, 1, 8]]
+    with cpu_render_target():
+        bound = cpu_bind(
+            _from_channels_last_literal_mask, (torch.empty(4, 50, 96, dtype=bf16), mask)
+        )
+        assert _NAME not in bound.config_spec.autotuner_heuristics
+
+        x = torch.empty(4, 48, 96, dtype=bf16)
+        bound = cpu_bind(_from_channels_last_literal_mask, (x, mask))
+        assert [seed["cute_vector_widths"] for seed in _batched_seeds(bound)] == stores
+        assert _staged_seeds(bound) == []
+
+        twin = cpu_bind(_from_channels_last_literal_mask, (x, None))
+        assert [seed["cute_vector_widths"] for seed in _batched_seeds(twin)] == [
+            *stores,
+            *loads,
+        ]
+        assert len(_staged_seeds(twin)) == 1
+
+
+def test_a_mask_over_the_stores_tile_keeps_the_batched_load_seeds() -> None:
+    """The shape of ``pointwise_2db21af13668``'s key, small: a channels-last
+    activation of 49 positions stored channel-first into rows padded to 50,
+    which hold no packet.  The load's mask keeps the activation's positions:
+    it reads the tile of the store's contiguous dim and nothing of the
+    channels, so it is one value over each packet of channels, the lowering
+    keeps the packets, and the kernel gets the load seeds of the unpadded
+    copy (``test_a_store_that_takes_no_packets_gets_packets_of_the_load``),
+    whose configs render one predicated packet load.  The last seed is the
+    wide-load seed of ``_register_transpose_seeds`` (64 store threads beside
+    a store dim that takes no packet of 8 bytes or more), which renders the
+    same load."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _from_channels_last_padded,
+            (torch.empty(4, 49, 96, dtype=torch.bfloat16), 1),
+        )
+        spec = bound.config_spec
+        seeds = _batched_seeds(bound)
+        assert [seed["block_sizes"] for seed in seeds] == [
+            [1, 32, 16],
+            [1, 32, 32],
+            [1, 32, 16],
+            [2, 64, 32],
+        ]
+        assert [seed["num_threads"] for seed in seeds] == [
+            [1, 32, 1],
+            [1, 32, 2],
+            [1, 32, 2],
+            [2, 64, 2],
+        ]
+        assert [seed["cute_vector_widths"] for seed in seeds] == [
+            [1, 1, 16],
+            [1, 1, 16],
+            [1, 1, 8],
+            [1, 1, 16],
+        ]
+        for seed in seeds:
+            code = bound.to_code(spec.normalized_config(helion.Config(**seed)))
+            assert code.count("cute.arch.load(x.iterator + ") == 1
+            assert ".load()" not in code
+
+
+def test_a_batch_tile_without_a_thread_per_element_gets_no_batched_seed() -> None:
+    """A batch of 512 is searched from blocks of 16, and a CTA of 512 threads
+    has 16 for the batch tile beside 32 threads of the two other tiles, 8
+    beside 64.  With fewer threads than elements the batch tile's lanes run
+    in a loop inside the vector loop, where the lowering loads and stores
+    them one by one, so the shapes with 64 threads get no seed there: NCHW
+    to channels-last keeps two of its three store-packet seeds and one of
+    its three load-packet seeds, and a channels-last activation stored into
+    padded rows (the shape of ``pointwise_2db21af13668``'s key) one
+    load-packet seed under its mask, beside the wide-load seed of
+    ``_register_transpose_seeds``.  Each seed that is planted renders its
+    packets.  A batch of 64, searched from blocks of 2, keeps every shape,
+    the wide-load seed's included."""
+    bf16 = torch.bfloat16
+    with cpu_render_target():
+        bound = cpu_bind(_channels_last, (torch.empty(512, 96, 48, dtype=bf16),))
+        spec = bound.config_spec
+        seeds = _batched_seeds(bound)
+        assert [seed["block_sizes"] for seed in seeds] == [
+            [16, 32, 16],
+            [16, 32, 8],
+            [16, 32, 16],
+        ]
+        assert [seed["num_threads"] for seed in seeds] == [
+            [16, 2, 16],
+            [16, 4, 8],
+            [16, 32, 1],
+        ]
+        for seed, stored in zip(seeds, (True, True, False), strict=True):
+            code = bound.to_code(spec.normalized_config(helion.Config(**seed)))
+            assert code.count("_cute_store_u16_vec(") == (1 if stored else 0)
+            assert code.count("cute.arch.load(") == (0 if stored else 1)
+
+        bound = cpu_bind(
+            _from_channels_last_padded, (torch.empty(512, 49, 96, dtype=bf16), 1)
+        )
+        seed, wide = _batched_seeds(bound)
+        assert seed["block_sizes"] == [16, 32, 16]
+        assert seed["num_threads"] == [16, 32, 1]
+        assert seed["cute_vector_widths"] == [1, 1, 16]
+        assert wide["num_threads"] == [2, 64, 2]
+        for planted in (seed, wide):
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**planted))
+            )
+            assert code.count("cute.arch.load(x.iterator + ") == 1
+            assert ".load()" not in code
+
+        bound = cpu_bind(
+            _from_channels_last_padded, (torch.empty(64, 49, 96, dtype=bf16), 1)
+        )
+        seeds = _batched_seeds(bound)
+        assert [seed["block_sizes"] for seed in seeds] == [
+            [2, 32, 16],
+            [2, 32, 32],
+            [2, 32, 16],
+            [2, 64, 32],
+        ]
+        assert [seed["num_threads"] for seed in seeds] == [
+            [2, 32, 1],
+            [2, 32, 2],
+            [2, 32, 2],
+            [2, 64, 2],
+        ]
+        for seed in seeds:
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**seed))
+            )
+            assert code.count("cute.arch.load(x.iterator + ") == 1
+            assert ".load()" not in code
+
+
 def test_a_shifted_subscript_gets_no_packets_of_its_own() -> None:
     """A subscript that adds a scalar to a tile's index reads as the tile in
     the access's fact, and the lowering of a tile's lane packets admits it
@@ -1577,6 +2331,7 @@ def test_a_shifted_subscript_gets_no_packets_of_its_own() -> None:
     bf16 = torch.bfloat16
     store_seeds = [[1, 16, 1], [1, 16, 1], [1, 8, 1]]
     load_seeds = [[1, 1, 16], [1, 1, 16], [1, 1, 8]]
+    wide_load_seeds = [*load_seeds, [1, 1, 16]]
     with cpu_render_target():
         x = torch.empty(4, 96, 48, dtype=bf16)
         for lane, shape in ((True, (4, 48, 112)), (False, (4, 50, 96))):
@@ -1584,7 +2339,7 @@ def test_a_shifted_subscript_gets_no_packets_of_its_own() -> None:
                 _channels_last_shifted_store, (x, torch.empty(shape, dtype=bf16), lane)
             )
             seeds = _batched_seeds(bound)
-            assert [seed["cute_vector_widths"] for seed in seeds] == load_seeds
+            assert [seed["cute_vector_widths"] for seed in seeds] == wide_load_seeds
             code = bound.to_code(
                 bound.config_spec.normalized_config(helion.Config(**seeds[0]))
             )
@@ -1784,6 +2539,1695 @@ def test_a_staged_load_packet_seed_keeps_block_floors_and_three_thread_axes() ->
         )
 
 
+# A transposed store beside a looped row reduction (``_rolled_seeds``).
+
+
+_centered_rows_transposed = helion.kernel(
+    centered_rows_transposed,
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copied_rows_transposed(x: torch.Tensor, out_t: torch.Tensor) -> torch.Tensor:
+    """Whole rows stored transposed: a full slice and no reduction of it."""
+    rows, _ = x.shape
+    for tile_r in hl.tile(rows):
+        out_t[:, tile_r] = (x[tile_r, :] * 2).permute(1, 0)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sums_transposed(
+    x: torch.Tensor, out: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """A column kernel: the tile is the contiguous dim of the load and of
+    ``out``, and only the transposed store walks the reduced rows."""
+    _, columns = x.shape
+    sums = torch.empty([columns], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(columns):
+        v = x[:, tile_c].to(torch.float32)
+        out[:, tile_c] = v.to(out.dtype)
+        out_t[tile_c, :] = v.permute(1, 0).to(out_t.dtype)
+        sums[tile_c] = torch.sum(v, dim=0)
+    return sums
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_into_their_input(x: torch.Tensor, out_t: torch.Tensor) -> None:
+    """The rows are stored back where they were loaded."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[:, tile_r] = centered.permute(1, 0).to(out_t.dtype)
+        x[tile_r, :] = centered.to(x.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_even_rows_transposed(
+    x: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """The transposed store has an ``extra_mask`` that differs per row."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        even = (tile_r.index % 2 == 0)[None, :]
+        hl.store(
+            out_t,
+            [slice(None), tile_r],
+            centered.permute(1, 0).to(out_t.dtype),
+            extra_mask=even,
+        )
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_batched_rows_transposed(
+    x: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """Two root tiles: the store has rank 3."""
+    batch, rows, n = x.shape
+    for tile_b, tile_r in hl.tile([batch, rows]):
+        v = x[tile_b, tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[tile_b, :, tile_r] = centered.permute(0, 2, 1).to(out_t.dtype)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_transposed_beside_a_loop(
+    x: torch.Tensor, out_t: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """A device loop's tile takes a block size and threads of its own."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[:, tile_r] = centered.permute(1, 0).to(out_t.dtype)
+        for tile_n in hl.tile(n):
+            out[tile_r, tile_n] = x[tile_r, tile_n] * 2
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_transposed_and_an_atomic(
+    x: torch.Tensor, out_t: torch.Tensor, counts: torch.Tensor
+) -> torch.Tensor:
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        total = torch.sum(v, dim=-1)
+        out_t[:, tile_r] = (v - total[:, None] / n).permute(1, 0).to(out_t.dtype)
+        hl.atomic_add(counts, [tile_r.index % 4], total)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_transposed_from_three(
+    x: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """Rows 3 to ``rows - 13``, 80 of 96: the row tiles begin at 3, where no
+    packet of ``out_t`` starts aligned."""
+    rows, n = x.shape
+    for tile_r in hl.tile(3, rows - 13):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[:, tile_r] = centered.permute(1, 0).to(out_t.dtype)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_transposed_one_over(
+    x: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """Every row is stored one column of ``out_t`` to the right of its own:
+    the store's subscript is the tile's index plus a scalar."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[:, tile_r.index + 1] = centered.permute(1, 0).to(out_t.dtype)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_transposed_and_a_copy(
+    x: torch.Tensor, out_t: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """A second root loop, with a tile of its own."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[:, tile_r] = centered.permute(1, 0).to(out_t.dtype)
+    for tile_m in hl.tile(y.size(0)):
+        y[tile_m] = y[tile_m] * 2
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_transposed_plus_a_narrow_sum(
+    x: torch.Tensor, y: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """``y``'s 16 columns are a second reduction dim, with threads of its
+    own."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        narrow = torch.sum(y[tile_r, :].to(torch.float32), dim=-1, keepdim=True)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n + narrow
+        out_t[:, tile_r] = centered.permute(1, 0).to(out_t.dtype)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _centered_rows_of_any_count_transposed(
+    x: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """The rows' length is specialized, their count is not."""
+    n = hl.specialize(x.size(1))
+    hl.specialize(out_t.size(0))
+    for tile_r in hl.tile(x.size(0)):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[:, tile_r] = centered.permute(1, 0).to(out_t.dtype)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _argmax_rows_transposed(
+    x: torch.Tensor, out_t: torch.Tensor, best: torch.Tensor
+) -> torch.Tensor:
+    """The rows' reduction is an argmax, which reduces in warps of at most
+    32 threads and keeps its lanes rolled."""
+    rows, _ = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        best[tile_r] = torch.argmax(v, dim=-1)
+        out_t[:, tile_r] = (v * 2).permute(1, 0).to(out_t.dtype)
+    return out_t
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_rows_scattered(
+    x: torch.Tensor, index: torch.Tensor, out_t: torch.Tensor
+) -> torch.Tensor:
+    """The rows are scattered along the reduced dim: an index tensor where
+    the transposed store has its full slice."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[index[:], tile_r] = centered.permute(1, 0).to(out_t.dtype)
+    return out_t
+
+
+def _rolled_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    """The seeds that jam the rows of a looped reduction's tile."""
+    return [
+        dict(seed.config)
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("cute_grid_lane_jam")
+    ]
+
+
+def _transposed_rows(
+    rows: int = 64,
+    columns: int = 2048,
+    dtype: torch.dtype = torch.bfloat16,
+    out_t: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``_centered_rows_transposed``'s arguments: ``[rows, columns]`` rows
+    and outputs, ``out_t`` a contiguous ``[columns, rows]`` by default."""
+    if out_t is None:
+        out_t = torch.empty(columns, rows, dtype=dtype)
+    x = torch.empty(rows, columns, dtype=dtype)
+    return x, out_t, torch.empty_like(x)
+
+
+def _transposed_stores(code: str) -> tuple[int, int]:
+    """``out_t``'s packet stores and scalar stores in ``code``."""
+    lines = [line.strip() for line in code.splitlines()]
+    return (
+        sum("_vec(out_t.iterator" in line for line in lines),
+        sum(line.startswith("(out_t.iterator") for line in lines),
+    )
+
+
+def _rolled_code(bound: BoundKernel, seed: dict[str, object]) -> str:
+    """``bound``'s code under ``seed``, which names its layout: no lane loop
+    is left."""
+    code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+    assert "for lane_0 in range(" not in code
+    return code
+
+
+def test_a_rolled_transposed_store_gets_a_packet_of_rows_per_thread() -> None:
+    """The rows of a column are adjacent in ``out_t``: every thread takes
+    eight bf16 rows, a 16-byte packet, as lanes the jam interleaves into
+    the reduction's loop and stores as one packet, and the CTA's 1024
+    threads run along the columns, one element each."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows())
+        spec = bound.config_spec
+        assert _NAME in spec.autotuner_heuristics
+        (seed,) = _rolled_seeds(bound)
+        assert seed == {
+            "block_sizes": [8],
+            "num_threads": [1, 1024],
+            "reduction_loops": [1024],
+            "cute_vector_widths": [1, 1],
+            "cute_lane_layouts": ["blocked", "blocked"],
+            # The second sweep reads the first one's loads from registers.
+            "cute_reduction_reloads": ["register"],
+            "cute_grid_lane_jam": True,
+        }
+        # The seed opens the knob to the search, and survives its transfer.
+        assert spec._flat_fields()["cute_grid_lane_jam"].search_choices == (
+            False,
+            True,
+        )
+        generation = ConfigGeneration(spec)
+        config = helion.Config(**seed)
+        _flat, roundtrip = generation.canonicalize_flat(generation.flatten(config))
+        assert roundtrip in [seed for _, seed in generation.seed_flat_config_pairs()]
+        code = _rolled_code(bound, seed)
+    assert "block=(1024, 1, 1)" in code
+    assert _transposed_stores(code) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("args", "lanes"),
+    [
+        # Four fp32 rows are a packet.
+        (_transposed_rows(dtype=torch.float32), 4),
+        # The lanes divide the rows: 72, 62 and 63 of them, and 60 where
+        # the columns of ``out_t`` stay 64 elements apart.
+        (_transposed_rows(72), 8),
+        (_transposed_rows(62), 2),
+        (_transposed_rows(63), 1),
+        (_transposed_rows(1), 1),
+        (
+            _transposed_rows(
+                60, out_t=torch.empty(2048, 64, dtype=torch.bfloat16)[:, :60]
+            ),
+            4,
+        ),
+        # They need not divide the columns ``out_t`` has beside the rows.
+        (
+            _transposed_rows(out_t=torch.empty(2048, 72, dtype=torch.bfloat16)[:, :68]),
+            8,
+        ),
+        # Columns of ``out_t`` 68 elements apart: every other one starts
+        # eight bytes into a 16-byte packet.
+        (
+            _transposed_rows(out_t=torch.empty(2048, 68, dtype=torch.bfloat16)[:, :64]),
+            4,
+        ),
+        # ``out_t`` two bytes into its storage: no packet is aligned.
+        (
+            _transposed_rows(out_t=torch.empty(2048, 65, dtype=torch.bfloat16)[:, 1:]),
+            1,
+        ),
+        # Elements of one and of eight bytes are stored one by one.
+        (_transposed_rows(dtype=torch.int8), 1),
+        (_transposed_rows(dtype=torch.float64), 1),
+    ],
+    # One case per way a packet is no packet of the jam's: the dtype, the
+    # rows it has to divide (down to a single lane, apart from the layout,
+    # and not the tensor's width), the stride between columns and the
+    # tensor's base.
+    ids=[
+        "fp32",
+        "72_rows",
+        "62_rows",
+        "63_rows",
+        "1_row",
+        "60_rows_64_apart",
+        "68_wide",
+        "odd_stride",
+        "offset",
+        "int8",
+        "fp64",
+    ],
+)
+def test_the_rolled_seed_takes_the_lanes_the_jam_stores_as_a_packet(
+    args: tuple[torch.Tensor, ...], lanes: int
+) -> None:
+    """Fewer lanes where a 16-byte packet is none of the jam's, down to one
+    (a row per CTA): the seed is planted at every static shape and dtype,
+    so the knob it opens is searchable at each of them."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        reference = cpu_bind(_centered_rows_transposed, _transposed_rows())
+        bound = cpu_bind(_centered_rows_transposed, args)
+        (seed,) = _rolled_seeds(bound)
+        assert seed["block_sizes"] == [lanes]
+        assert (
+            bound.config_spec.structural_fingerprint()
+            == reference.config_spec.structural_fingerprint()
+        )
+        code = _rolled_code(bound, seed)
+    # The lanes' stores are one packet.
+    assert _transposed_stores(code) == ((1, 0) if lanes > 1 else (0, 1))
+
+
+@pytest.mark.parametrize(
+    ("columns", "threads", "reload"),
+    [(500, 512, "register"), (16, 16, "register"), (50257, 1024, "gmem")],
+)
+def test_the_rolled_seed_runs_the_threads_along_the_reduced_dim(
+    columns: int, threads: int, reload: str
+) -> None:
+    """One element per thread and trip, a row shorter than the CTA in one
+    masked trip; a row of 50 trips reloads from memory (eight lanes of 50
+    cached elements do not fit the jam's registers)."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows(columns=columns))
+        (seed,) = _rolled_seeds(bound)
+        assert seed["num_threads"] == [1, threads]
+        assert seed["reduction_loops"] == [threads]
+        assert seed["cute_reduction_reloads"] == [reload]
+        code = _rolled_code(bound, seed)
+    assert _transposed_stores(code) == (1, 0)
+
+
+def test_a_row_too_short_to_loop_takes_one_lane() -> None:
+    """Four columns are fewer than a looped reduction's smallest chunk: the
+    row's reduction is persistent, with no loop to jam the rows into, so
+    the seed is a row per CTA."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows(columns=4))
+        (seed,) = _rolled_seeds(bound)
+        assert seed["block_sizes"] == [1]
+        code = _rolled_code(bound, seed)
+    assert _transposed_stores(code) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    ("columns", "twin"), [(2500, True), (2048, False), (500, False)]
+)
+def test_a_rolled_seed_with_a_partial_last_chunk_has_a_proven_bounds_twin(
+    columns: int, twin: bool
+) -> None:
+    """Where the kernel has ``cute_proven_bounds`` and the row's chunks
+    leave a partial last one, the seed has a twin under the knob: its
+    complete chunks run apart, without their bounds predicates.  A row of
+    whole chunks, or of one masked chunk, has nothing to peel."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows(columns=columns))
+        (plain,) = _rolled_seeds(bound)
+        host = bound.host_function
+        assert host is not None
+        with bound.env:
+            enable_cute_proven_bounds(bound.config_spec)
+            seeds = [
+                dict(seed.config)
+                for seed in CuteTransposedStoreSeedsHeuristic.get_seed_configs(
+                    bound.env, host.device_ir
+                )
+                if seed.config.get("cute_grid_lane_jam")
+            ]
+        if not twin:
+            assert seeds == [plain]
+            return
+        assert seeds == [plain, plain | {"cute_proven_bounds": True}]
+        code = _rolled_code(bound, seeds[0])
+        peeled = _rolled_code(bound, seeds[1])
+    # The complete chunks' packet and the masked last chunk's.
+    assert _transposed_stores(code) == (1, 0)
+    assert _transposed_stores(peeled) == (2, 0)
+
+
+def test_rows_copied_transposed_are_seeded_without_a_reduction() -> None:
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        x, out_t, _ = _transposed_rows()
+        bound = cpu_bind(_copied_rows_transposed, (x, out_t))
+        (seed,) = _rolled_seeds(bound)
+        assert seed["block_sizes"] == [8]
+        code = _rolled_code(bound, seed)
+    assert _transposed_stores(code) == (1, 0)
+
+
+def test_rows_from_a_tile_begin_of_three_take_one_lane() -> None:
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        x, out_t, _ = _transposed_rows(96)
+        bound = cpu_bind(_centered_rows_transposed_from_three, (x, out_t))
+        (seed,) = _rolled_seeds(bound)
+    assert seed["block_sizes"] == [1]
+
+
+def test_rows_of_a_symbolic_count_get_no_rolled_seed() -> None:
+    """No lanes are proven to divide a symbolic count of rows."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        x, out_t, _ = _transposed_rows()
+        bound = cpu_bind(_centered_rows_of_any_count_transposed, (x, out_t))
+        host = bound.host_function
+        assert host is not None
+        heuristic = CuteTransposedStoreSeedsHeuristic
+        with bound.env:
+            (store,) = heuristic._rolled_stores(bound.env, host.device_ir)
+            assert heuristic._rolled_lanes(bound.env, host.device_ir, store) is None
+        assert _rolled_seeds(bound) == []
+        fields = bound.config_spec._flat_fields()
+        assert fields["cute_grid_lane_jam"].search_choices == (False,)
+
+
+def test_a_pinned_reduction_loop_gets_no_rolled_seed() -> None:
+    """A pinned slot's dim stays persistent: there is no loop to jam the
+    rows into."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows())
+        spec = bound.config_spec
+        host = bound.host_function
+        assert host is not None
+        heuristic = CuteTransposedStoreSeedsHeuristic
+        with bound.env:
+            assert len(heuristic._rolled_stores(bound.env, host.device_ir)) == 1
+            (slot,) = spec.reduction_loops
+            spec.reduction_loops[0] = ReductionLoopSpec(
+                block_id=slot.block_id,
+                size_hint=slot.size_hint,
+                persistent_reason="rolled by older versions",
+            )
+            assert heuristic._rolled_stores(bound.env, host.device_ir) == []
+
+
+def test_a_kernel_without_the_jam_knob_gets_no_rolled_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The seed turns ``cute_grid_lane_jam`` on: where the kernel's spec
+    does not take the key, a config that names it is invalid."""
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_centered_rows_transposed, _transposed_rows())
+        spec = bound.config_spec
+        host = bound.host_function
+        assert host is not None
+        heuristic = CuteTransposedStoreSeedsHeuristic
+        with bound.env:
+            assert len(heuristic._rolled_stores(bound.env, host.device_ir)) == 1
+            takes = type(spec).supports_config_key
+            monkeypatch.setattr(
+                type(spec),
+                "supports_config_key",
+                lambda self, key: key != "cute_grid_lane_jam" and takes(self, key),
+            )
+            assert heuristic._rolled_stores(bound.env, host.device_ir) == []
+
+
+def test_no_rolled_seed_where_its_layout_does_not_render() -> None:
+    """By the kernel's structure: no transposed store, a column kernel
+    (nothing it loads has the reduced dim contiguous), a store into a
+    loaded tensor, an ``extra_mask``, a shifted subscript, a second root
+    tile, a second root loop, a device loop's tile, a second reduction dim,
+    an atomic, an argmax, a scatter along the reduced dim, and a kernel of
+    dynamic shapes."""
+    x, out_t, out = _transposed_rows()
+    bf16 = torch.bfloat16
+    batched = torch.empty(2, 64, 2048, dtype=bf16)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        for kernel, args in (
+            (
+                helion.kernel(centered_rows, backend="cute", static_shapes=True),
+                (x, out),
+            ),
+            (_column_sums_transposed, (x, out, out_t)),
+            (_centered_rows_into_their_input, (x, out_t)),
+            (_centered_even_rows_transposed, (x, out_t)),
+            (
+                _centered_rows_transposed_one_over,
+                (x, torch.empty(2048, 65, dtype=bf16)),
+            ),
+            (
+                _centered_batched_rows_transposed,
+                (batched, torch.empty(2, 2048, 64, dtype=bf16)),
+            ),
+            (_centered_rows_transposed_and_a_copy, (x, out_t, torch.empty(4096))),
+            (_centered_rows_transposed_beside_a_loop, (x, out_t, out)),
+            (
+                _centered_rows_transposed_plus_a_narrow_sum,
+                (x, torch.empty(64, 16, dtype=bf16), out_t),
+            ),
+            (_centered_rows_transposed_and_an_atomic, (x, out_t, torch.empty(4))),
+            (
+                _argmax_rows_transposed,
+                (x, out_t, torch.empty(64, dtype=torch.int64)),
+            ),
+            (
+                _centered_rows_scattered,
+                (x, torch.empty(2048, dtype=torch.int64), out_t),
+            ),
+            (
+                helion.kernel(
+                    centered_rows_transposed, backend="cute", static_shapes=False
+                ),
+                (x, out_t, out),
+            ),
+        ):
+            bound = cpu_bind(kernel, args)
+            assert _rolled_seeds(bound) == [], kernel.name
+            fields = bound.config_spec._flat_fields()
+            assert fields["cute_grid_lane_jam"].search_choices == (False,)
+
+
+# ---------------------------------------------------------------------------
+# A batched layout change whose stores the block stages
+# ---------------------------------------------------------------------------
+
+_SEARCHED = ("enum", "False", "True", "search", "False", "True")
+_NO_UNROLL = ("enum", "1", "2", "4", "8", "16", "search", "1")
+
+
+def _fingerprint(spec: ConfigSpec) -> tuple[tuple[str | int, ...], ...]:
+    """``spec``'s structural fingerprint without the entry of
+    ``cute_staged_load``, which is offered where a load runs along another
+    tile than a store (``transposed_load_sites``): that test reads the
+    extents, so where every dim inside the batch dims has extent 1 the knob
+    is not offered, and ``autotune_multi`` refuses such a shape beside
+    another (KNOWN_GAPS.md, ``staged-load-offer-splits-autotune-multi-by-shape``).
+    The fields the batched structure opens read none."""
+    return tuple(
+        row for row in spec.structural_fingerprint() if row[0] != "cute_staged_load"
+    )
+
+
+# Channels-last activations: rows of 96 channels, then 60 channels and 50
+# positions (no packet and no block divide them), 24 channels beside rows of
+# 289 positions, rows of 2100, and one position, one channel or one of each
+# (every stride is 1 there).
+_LAYOUT_SHAPES = (
+    (4, 48, 96),
+    (3, 50, 60),
+    (5, 289, 24),
+    (7, 2100, 32),
+    (4, 1, 96),
+    (4, 48, 1),
+    (4, 1, 1),
+)
+
+
+def test_a_batched_layout_change_offers_the_staged_store_at_every_shape() -> None:
+    """The kernel's structure opens ``cute_staged_store`` and, for several
+    packets of the load's tile per thread, ``cute_vloop_sink``, and leaves
+    ``cute_lane_unroll`` as it was, with one search space at every shape
+    apart from ``cute_staged_load`` (``_fingerprint``)."""
+    with cpu_render_target():
+        bounds = [
+            cpu_bind(_from_channels_last, (torch.empty(shape, dtype=torch.bfloat16),))
+            for shape in _LAYOUT_SHAPES
+        ]
+        for bound in bounds:
+            assert bound.config_spec.cute_staged_batched_store_sites
+            search = _search(bound)
+            assert search["cute_staged_store"] == ()
+            assert search["cute_vloop_sink"] == _SEARCHED
+            assert search["cute_lane_unroll"] == _NO_UNROLL
+            assert _fingerprint(bound.config_spec) == _fingerprint(
+                bounds[0].config_spec
+            )
+            spec = bound.config_spec
+            config = spec.normalized_config(
+                helion.Config(
+                    **{**spec.default_config().config, "cute_staged_store": True}
+                )
+            )
+            assert config.config["cute_staged_store"] is True
+
+
+# The kernels of the structure, each with the static shapes its search space
+# is compared at: batch, channel and position counts with and without a
+# packet or a block dividing them, and extents of 1 in every dim, alone and
+# together.  A tensor whose dims inside the batch dims all have extent 1 has
+# every stride 1, a permuted view as one in its own order, so no reading of
+# strides keeps the padded keys at ``(4, 1, 1, 49)`` and ``(4, 1, 1, 1)``
+# together and a same-layout copy at those shapes apart from them.
+_SITE_SHAPES: dict[str, tuple[tuple[int, ...], ...]] = {
+    "from channels last": (
+        (4, 48, 96),
+        (8, 48, 96),
+        (4, 96, 96),
+        (4, 48, 192),
+        (4, 50, 96),
+        (4, 48, 100),
+        (3, 50, 60),
+        (5, 289, 24),
+        (7, 2100, 32),
+        (4, 48, 8),
+        (4, 2, 96),
+        (4, 48, 2),
+        (1, 48, 96),
+        (4, 1, 96),
+        (4, 48, 1),
+        (4, 1, 1),
+        (512, 49, 384),
+    ),
+    "to channels last": (
+        (4, 96, 64),
+        (8, 96, 64),
+        (4, 96, 48),
+        (4, 100, 50),
+        (4, 384, 289),
+        (128, 768, 289),
+        (4, 2, 64),
+        (4, 96, 2),
+        (1, 96, 64),
+        (4, 1, 64),
+        (4, 96, 1),
+    ),
+    "padded keys": (
+        (512, 16, 32, 49),
+        (256, 16, 32, 49),
+        (512, 8, 32, 49),
+        (512, 16, 64, 49),
+        (512, 16, 32, 100),
+        (40, 6, 32, 49),
+        (40, 5, 16, 49),
+        (4096, 16, 32, 49),
+        (512, 16, 32, 300),
+        (512, 16, 24, 49),
+        (2, 2, 2, 2),
+        (1, 16, 32, 49),
+        (512, 1, 32, 49),
+        (512, 16, 1, 49),
+        (512, 16, 32, 1),
+        (4, 1, 1, 49),
+        (4, 1, 1, 1),
+    ),
+    "two loads": (
+        (4, 48, 96),
+        (8, 50, 100),
+        (3, 50, 60),
+        (4, 48, 1),
+        (4, 1, 96),
+    ),
+    "NCHW to NHWC": (
+        (4, 96, 8, 8),
+        (4, 96, 1, 1),
+        (4, 96, 1, 8),
+        (4, 96, 8, 1),
+        (4, 1, 8, 8),
+        (1, 96, 8, 8),
+        (4, 1, 1, 8),
+        (4, 1, 8, 1),
+        (4, 1, 1, 1),
+        (3, 60, 5, 7),
+    ),
+    "the same layout": (
+        (4, 96, 48),
+        (3, 50, 60),
+        (4, 1, 48),
+        (4, 96, 1),
+        (4, 1, 1),
+    ),
+    # An input expanded along one dim: its stride there is 0 where the dim
+    # has several elements and a plain tensor's where it has one.
+    "the same layout, dim 0 expanded": (
+        (1, 96, 48),
+        (4, 96, 48),
+        (4, 1, 48),
+    ),
+    "the same layout, dim 1 expanded": (
+        (4, 1, 48),
+        (4, 96, 48),
+    ),
+    "from channels last, dim 0 expanded": (
+        (1, 48, 96),
+        (4, 48, 96),
+    ),
+    "from channels last, dim 2 expanded": (
+        (4, 48, 1),
+        (4, 48, 96),
+    ),
+}
+
+
+def _site_call(
+    kind: str, shape: tuple[int, ...]
+) -> tuple[helion.Kernel, tuple[object, ...]]:
+    """The kernel of ``_SITE_SHAPES[kind]`` and its arguments at ``shape``."""
+    bf16 = torch.bfloat16
+    if kind == "padded keys":
+        return _padded_keys, (_keys(*shape), 7)
+    kind, _, expanded = kind.partition(", dim ")
+    if expanded:
+        held = list(shape)
+        held[int(expanded[0])] = 1
+        x = torch.empty(held, dtype=bf16).expand(shape)
+    else:
+        x = torch.empty(shape, dtype=bf16)
+    if kind == "two loads":
+        return _channels_last_of_a_sum, (x, torch.empty_like(x), False)
+    kernel = {
+        "from channels last": _from_channels_last,
+        "to channels last": _channels_last,
+        "NCHW to NHWC": _nchw_to_nhwc,
+        "the same layout": _batched_scale,
+    }[kind]
+    return kernel, (x,)
+
+
+# One case per kernel of ``_SITE_SHAPES`` and, for the expanded inputs, per
+# dim whose stride changes with its extent.
+@pytest.mark.parametrize("kind", list(_SITE_SHAPES))
+def test_the_search_space_is_the_same_at_every_shape(kind: str) -> None:
+    """``autotune_multi`` takes a kernel's shapes together only when their
+    search spaces are equal (it compares ``structural_fingerprint``): every
+    shape of ``_SITE_SHAPES`` is a site, with one fingerprint per kernel
+    apart from ``cute_staged_load`` (``_fingerprint``), whatever the strides
+    its tensors bind to there, a broadcast input's stride of 0 among them."""
+    with cpu_render_target():
+        fingerprints = set()
+        for shape in _SITE_SHAPES[kind]:
+            kernel, args = _site_call(kind, shape)
+            spec = cpu_bind(kernel, args).config_spec
+            assert spec.cute_staged_batched_store_sites, shape
+            fingerprints.add(_fingerprint(spec))
+        assert len(fingerprints) == 1
+
+
+def test_a_kernel_that_keeps_its_layout_has_the_knobs_too() -> None:
+    """The admission reads no stride: a copy in the layout it was loaded in
+    has the structure of a layout change, so the staged store is offered
+    and the sink searched there too; its default config with the knob set
+    is accepted."""
+    with cpu_render_target():
+        for kernel, args in (
+            (_batched_scale, (torch.empty(4, 96, 48, dtype=torch.bfloat16),)),
+            (
+                _scaled_by_a_plane,
+                (
+                    torch.empty(4, 6, 48, 96, dtype=torch.bfloat16),
+                    torch.empty(4, 6, 48, dtype=torch.bfloat16),
+                ),
+            ),
+        ):
+            bound = cpu_bind(kernel, args)
+            spec = bound.config_spec
+            assert spec.cute_staged_batched_store_sites
+            search = _search(bound)
+            assert search["cute_staged_store"] == ()
+            assert search["cute_vloop_sink"] == _SEARCHED
+            config = spec.normalized_config(
+                helion.Config(
+                    **{**spec.default_config().config, "cute_staged_store": True}
+                )
+            )
+            assert config.config["cute_staged_store"] is True
+
+
+# One case per condition of ``staged_batched_store_sites``.
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no load over the store's tiles",
+        "a load over other tiles only",
+        "rank 2",
+        "dynamic shapes",
+        "a second stored tensor",
+        "two phases",
+        "in place",
+        "an atomic",
+        "int8",
+        "fp64",
+        "fp64 from bf16 loads",
+    ],
+)
+def test_the_staged_store_is_not_offered_off_the_structure(case: str) -> None:
+    """Each leaves the search space as it was and rejects the knob: two
+    stores along two tiles without a load of their tiles, a plane spread
+    along a fourth tile (its load has three of the store's four tiles), a
+    rank-2 transposed store (its rows are as long as the tile is wide),
+    dynamic shapes, a second stored tensor (another loop's), a second
+    phase, a store into the tensor the kernel loads, a kernel that is not
+    pointwise, and dtypes the staged flush has no packets of (stored from
+    loads of those dtypes, and fp64 from bf16 loads)."""
+    bf16 = torch.bfloat16
+    kernel, args = {
+        "no load over the store's tiles": (
+            _stored_both_ways,
+            (torch.empty(4, 48, dtype=bf16),),
+        ),
+        "a load over other tiles only": (
+            _plane_along_a_fourth_tile,
+            (torch.empty(4, 6, 48, dtype=bf16), 96),
+        ),
+        "rank 2": (_scaled_transpose, (torch.empty(96, 512),)),
+        "dynamic shapes": (
+            _channels_last_dynamic,
+            (torch.empty(4, 96, 48, dtype=bf16),),
+        ),
+        "a second stored tensor": (
+            _channels_last_beside_a_loop,
+            (torch.empty(4, 96, 48, dtype=bf16), torch.empty(64, dtype=bf16)),
+        ),
+        "two phases": (
+            _channels_last_in_two_phases,
+            (torch.empty(4, 96, 48, dtype=bf16),),
+        ),
+        "in place": (
+            _channels_last_in_place,
+            (torch.empty(4, 48, 48, dtype=bf16), True),
+        ),
+        "an atomic": (
+            _channels_last_and_an_atomic,
+            (torch.empty(4, 96, 48, dtype=bf16),),
+        ),
+        "int8": (_from_channels_last, (torch.empty(4, 48, 96, dtype=torch.int8),)),
+        "fp64": (_from_channels_last, (torch.empty(4, 48, 96, dtype=torch.float64),)),
+        "fp64 from bf16 loads": (
+            _two_layouts_summed_in_fp64,
+            (torch.empty(4, 96, 48, dtype=bf16), torch.empty(4, 48, 96, dtype=bf16)),
+        ),
+    }[case]
+    with cpu_render_target():
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        assert not spec.cute_staged_batched_store_sites
+        search = _search(bound)
+        assert "cute_staged_store" not in search
+        assert search["cute_vloop_sink"][-2:] == ("search", "False")
+        with pytest.raises(exc.InvalidConfig, match="cute_staged_store requires"):
+            spec.normalized_config(
+                helion.Config(
+                    **{**spec.default_config().config, "cute_staged_store": True}
+                )
+            )
+
+
+def test_a_stack_tensor_access_has_no_layout_to_read() -> None:
+    """A load through ``hl.stacktensor_like`` names a tuple, not a traced
+    tensor: the kernel binds, and it is no site."""
+    args = (
+        torch.zeros(4, dtype=torch.uint64),
+        torch.empty(4, dtype=torch.bfloat16),
+    )
+    with cpu_render_target():
+        spec = cpu_bind(_stacked_columns, args).config_spec
+        assert spec.pointwise_facts
+        assert not spec.cute_staged_batched_store_sites
+
+
+# ---------------------------------------------------------------------------
+# The seed of a batched layout change whose stores the block stages
+# ---------------------------------------------------------------------------
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_ahead_of_the_batch(x: torch.Tensor) -> torch.Tensor:
+    """Channels-last ``[N, S, C]`` into ``[C, N, S]``: the batch dim lies
+    between the channels and the positions of the output."""
+    n, plane, channels = x.shape
+    out = torch.empty([channels, n, plane], dtype=x.dtype, device=x.device)
+    for tile_n, tile_s, tile_c in hl.tile([n, plane, channels]):
+        out[tile_c, tile_n, tile_s] = x[tile_n, tile_s, tile_c].permute(2, 0, 1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _channels_last_shifted_back(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """The channels of ``x`` from 16 on, stored channels-last from the
+    first channel of ``out`` on: tiles that begin at 16 and a store
+    subscript that adds -16 to the tile's index."""
+    n, channels, plane = x.shape
+    for tile_n, tile_c, tile_s in hl.tile([0, 16, 0], [n, channels, plane]):
+        value = x[tile_n, tile_c, tile_s].permute(0, 2, 1)
+        out[tile_n, tile_s, tile_c.index + (-16)] = value
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _from_channels_last_in_channel_tiles(
+    x: torch.Tensor, smallest: hl.constexpr
+) -> torch.Tensor:
+    """``_from_channels_last`` with channel tiles of ``smallest`` or more."""
+    n, plane, channels = x.shape
+    out = torch.empty([n, channels, plane], dtype=x.dtype, device=x.device)
+    block_c = hl.register_block_size(smallest, 2048)
+    for tile_n, tile_s, tile_c in hl.tile(
+        [n, plane, channels], block_size=[None, None, block_c]
+    ):
+        out[tile_n, tile_c, tile_s] = x[tile_n, tile_s, tile_c].permute(0, 2, 1)
+    return out
+
+
+def _staged_seeds(bound: BoundKernel) -> list[dict[str, object]]:
+    """The seeds that stage their stores."""
+    return [
+        dict(seed.config)
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("cute_staged_store")
+    ]
+
+
+def _renders_staged(bound: BoundKernel, seed: dict[str, object]) -> bool:
+    """Whether ``seed``'s code is the layout the staged seed names: every
+    block stages (a shared-memory image and its barrier, no direct store of
+    the output) and the loads are packets (no element load)."""
+    code = bound.to_code(bound.config_spec.normalized_config(helion.Config(**seed)))
+    return (
+        "cute.arch.alloc_smem(" in code
+        and "cute.arch.sync_threads()" in code
+        and ".load()" not in code
+        and code.count("(out.iterator + ")
+        == code.count("cute.arch.store(out.iterator + ")
+    )
+
+
+def test_the_staged_seed_opens_no_knob() -> None:
+    """The shapes of ``test_a_batched_layout_change_offers_the_staged_store_
+    at_every_shape``: the seed is planted at the first and declined at the
+    others, which that test shows to share its search space."""
+    with cpu_render_target():
+        assert [
+            len(
+                _staged_seeds(
+                    cpu_bind(
+                        _from_channels_last,
+                        (torch.empty(shape, dtype=torch.bfloat16),),
+                    )
+                )
+            )
+            for shape in _LAYOUT_SHAPES
+        ] == [1, 0, 0, 0, 0, 0, 0]
+
+
+def test_a_layout_change_beside_other_loads_gets_the_knob_without_the_seed() -> None:
+    """Two loads stored channels-last, at a shape where one load gets the
+    seed: the staged store can stage it, so the knob is offered, but the
+    seed is proven for a pure layout change, one load and one store.  The
+    sum of two loads computes; the selection between two loads moves values
+    only and is declined for its second load."""
+    x = torch.empty(4, 96, 64, dtype=torch.bfloat16)
+    with cpu_render_target():
+        assert len(_staged_seeds(cpu_bind(_channels_last, (x,)))) == 1
+        for kernel, last in (
+            (_channels_last_of_a_sum, False),
+            (_channels_last_of_either, 32),
+        ):
+            bound = cpu_bind(kernel, (x, torch.empty_like(x), last))
+            assert bound.config_spec.cute_staged_batched_store_sites
+            assert "cute_staged_store" in _search(bound)
+            assert _staged_seeds(bound) == []
+
+
+def test_a_pure_layout_change_gets_the_staged_seed_last() -> None:
+    """The keys of ``pointwise_2db21af13668``: rows of 32 bf16 (64 bytes)
+    loaded, rows of 56 stored.  Four packet threads hold a row and two heads
+    sit behind them on thread axis 1 (a cache line per row of eight
+    threads); 16 token threads take four tokens each, strided, with the
+    V-loop sunk under them; the batch tile has one element, under the
+    occupancy floor of a batch of 512, which the heuristic lowers."""
+    with cpu_render_target():
+        bound = cpu_bind(_padded_keys, (_keys(512, 16, 32, 49), 7))
+        spec = bound.config_spec
+        seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
+        (seed,) = _staged_seeds(bound)
+        assert seeds[-1] == seed
+        assert seed == {
+            "block_sizes": [1, 2, 32, 64],
+            "num_threads": [1, 2, 4, 16],
+            "cute_vector_widths": [1, 1, 8, 1],
+            "cute_lane_layouts": ["blocked", "blocked", "blocked", "strided"],
+            "loop_orders": [[2, 1, 3, 0]],
+            "cute_vloop_sink": True,
+            "cute_staged_store": True,
+        }
+        # The batch tile's sizes: 1 to 512, where the floor kept 16 and up.
+        fragment = spec.block_sizes.block_id_lookup(0)._fragment(spec)
+        assert (fragment.low, fragment.high) == (1, 512)
+        code = bound.to_code(spec.normalized_config(helion.Config(**seed)))
+        # 4096 blocks of 4 x 2 x 16 threads.
+        assert "(4096,), x, out, block=(4, 2, 16)" in code
+        # One predicated 16-byte packet per token lane, no element load.
+        assert code.count("_cute_load_v16b_if(") == 1
+        assert "for lane_3 in range(4):" in code
+        assert ".load()" not in code
+        # Every store staged: 2 heads x 32 rows x 56 and seven gaps of a
+        # packet, one after each packet thread's 8 rows.
+        assert "= cute.arch.alloc_smem(cutlass.BFloat16, 3640, alignment=16)" in code
+        assert code.count("(out.iterator + ") == code.count(
+            "cute.arch.store(out.iterator + "
+        )
+        assert (
+            "+ cutlass.Int32(1 * cutlass.Int32(cute.arch.thread_idx()[0]) + "
+            "4 * cutlass.Int32(cute.arch.thread_idx()[1])) * 8).store(" in code
+        )
+        assert "// cutlass.Uint32(56)) * 1) * 8" in code
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args", "seed"),
+    [
+        # Rows of 64 elements: eight packet threads hold a line themselves.
+        (
+            _padded_keys,
+            (_keys(40, 6, 64, 49), 7),
+            {
+                "block_sizes": [1, 1, 64, 64],
+                "num_threads": [1, 1, 8, 16],
+                "cute_vector_widths": [1, 1, 8, 1],
+                "loop_orders": [[2, 3, 0, 1]],
+            },
+        ),
+        # Six heads: two divide them.  Rows of 16 fp32 (four packets).
+        (
+            _padded_keys,
+            (_keys(40, 6, 16, 49, torch.float32), 7),
+            {
+                "block_sizes": [1, 2, 16, 64],
+                "num_threads": [1, 2, 4, 16],
+                "cute_vector_widths": [1, 1, 4, 1],
+                "loop_orders": [[2, 1, 3, 0]],
+            },
+        ),
+        # Rows of 96 in blocks of four packets: no block holds a whole row,
+        # so the heads behind it continue no row of threads.
+        (
+            _padded_keys,
+            (_keys(40, 6, 96, 49), 7),
+            {
+                "block_sizes": [1, 1, 32, 64],
+                "num_threads": [1, 1, 4, 16],
+                "cute_vector_widths": [1, 1, 8, 1],
+                "loop_orders": [[2, 3, 0, 1]],
+            },
+        ),
+        # Five heads: no two of them side by side; the row's four packet
+        # threads read half a line.
+        (
+            _padded_keys,
+            (_keys(40, 5, 32, 49), 7),
+            {
+                "block_sizes": [1, 1, 32, 64],
+                "num_threads": [1, 1, 4, 16],
+                "cute_vector_widths": [1, 1, 8, 1],
+                "loop_orders": [[2, 3, 0, 1]],
+            },
+        ),
+        # Three tiles: 96 channels in blocks of four packets, the positions
+        # (the store's tile, whose threads follow) continuing the rows.
+        (
+            _from_channels_last,
+            (torch.empty(4, 48, 96, dtype=torch.bfloat16),),
+            {
+                "block_sizes": [1, 64, 32],
+                "num_threads": [1, 16, 4],
+                "cute_vector_widths": [1, 1, 8],
+                "loop_orders": [[2, 1, 0]],
+            },
+        ),
+        # The first 96 of the loaded tensor's 128 channels: the tile's rows
+        # of 96, in blocks of four packets as above (blocks of eight would
+        # divide 128 and leave the tile a partial block).
+        (
+            _from_channels_last_window,
+            (
+                torch.empty(4, 48, 128, dtype=torch.bfloat16),
+                torch.empty(4, 96, 48, dtype=torch.bfloat16),
+                0,
+                96,
+            ),
+            {
+                "block_sizes": [1, 64, 32],
+                "num_threads": [1, 16, 4],
+                "cute_vector_widths": [1, 1, 8],
+                "loop_orders": [[2, 1, 0]],
+            },
+        ),
+        # Rows of one packet: eight rows of the plane side by side.
+        (
+            _nchw_to_nhwc,
+            (torch.empty(4, 96, 8, 8, dtype=torch.bfloat16),),
+            {
+                "block_sizes": [1, 128, 8, 8],
+                "num_threads": [1, 32, 8, 1],
+                "cute_vector_widths": [1, 1, 1, 8],
+                "loop_orders": [[3, 2, 1, 0]],
+            },
+        ),
+    ],
+)
+def test_the_staged_seed_lays_the_packet_threads_along_the_loads_rows(
+    kernel: helion.Kernel, args: tuple[object, ...], seed: dict[str, object]
+) -> None:
+    with cpu_render_target():
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        (found,) = _staged_seeds(bound)
+        assert {key: found[key] for key in seed} == seed
+        code = bound.to_code(spec.normalized_config(helion.Config(**found)))
+        # Packet loads only, and no direct store: every block stages.
+        assert ".load()" not in code
+        assert "cute.arch.alloc_smem(" in code
+        assert code.count("(out.iterator + ") == code.count(
+            "cute.arch.store(out.iterator + "
+        )
+
+
+# One case per condition of ``_staged_layout`` (the block's thread count,
+# the index limit and the grid's block limit have tests of their own): the
+# grid is its conditions.
+@pytest.mark.parametrize(
+    "case",
+    [
+        "a kernel that computes",
+        "a mask over the loaded rows",
+        "no block divides the row",
+        "a quarter line",
+        "the image past half the budget",
+        "an unaligned output",
+        "an output in the input's storage",
+        "a strided output",
+        "rows of a wider buffer",
+        "the batch inside the block's rows",
+        "the batch inside a block of whole rows",
+        "a window of a dim",
+        "a store shifted back onto its dim",
+        "a masked store",
+        "a third thread axis past 64",
+        "a store tile of two elements",
+        "a smallest block past the seed's",
+        "a grid past the budget",
+    ],
+)
+def test_no_staged_seed_where_its_layout_would_not_render(case: str) -> None:
+    """The knob stays offered and the seed is not planted: a gelu between
+    the load and the store (its code calls what the staged store's proof
+    does not know, which only a render would show; the batch tile keeps its
+    occupancy floor of 8), a load masked
+    along its own tile (no packets), 48 positions per row (blocks of 64 and
+    32 do not divide them, a block of 16 reads a quarter line), rows of 16
+    with five heads (one row of two packet threads), 400 positions of 32
+    channels (25600 bytes of image), an output one element into its
+    storage, one that overlaps the input's storage, one of every second row
+    of a buffer (the block's rows are not back to back), one whose batch
+    elements are four elements apart in a wider buffer (a block's span
+    then starts off a packet; the batch tile keeps its occupancy floor of
+    16), an output with the
+    batch dim between the channels and the positions (three blocks of
+    channels: one batch element of a block is no span; nor is it with all
+    32 channels in the block and four batch elements), the first 64 of 128
+    channels (tiles that do not cover the output's dim), channels 16 to 112
+    stored from channel 0 on (they cover it through a shifted subscript),
+    a store under an ``extra_mask`` over the first 40 positions (what it
+    leaves out is a hole in the block's span; the batch tile keeps its
+    occupancy floor of 8), 300
+    positions behind two heads' rows (128 threads of the store's tile on
+    the third thread axis, which takes 64), two channels (a thread's two
+    packets are adjacent in the output and stored as a row vector, so the
+    block stages nothing; the batch tile keeps its occupancy floor of 16),
+    channel tiles of 64 and up where the seed's hold 32, and a batch of
+    4096 (32768 blocks of one batch element and two heads, which keeps the
+    occupancy floor up)."""
+    bf16 = torch.bfloat16
+    shared = torch.empty(2 * 4 * 96 * 64, dtype=bf16)
+    kernel, args = {
+        "a kernel that computes": (
+            _channels_last_of_gelu,
+            (torch.empty(256, 96, 64, dtype=bf16),),
+        ),
+        "a mask over the loaded rows": (
+            _from_channels_last_masked_load,
+            (torch.empty(4, 48, 96, dtype=bf16), 90),
+        ),
+        "no block divides the row": (
+            _channels_last,
+            (torch.empty(4, 96, 48, dtype=bf16),),
+        ),
+        "a quarter line": (_padded_keys, (_keys(40, 5, 16, 49), 7)),
+        "the image past half the budget": (
+            _from_channels_last,
+            (torch.empty(4, 400, 32, dtype=bf16),),
+        ),
+        "an unaligned output": (
+            _channels_last_into,
+            (
+                torch.empty(4, 96, 64, dtype=bf16),
+                torch.empty(4 * 64 * 96 + 1, dtype=bf16)[1:].view(4, 64, 96),
+            ),
+        ),
+        "an output in the input's storage": (
+            _channels_last_into,
+            (
+                shared[: 4 * 96 * 64].view(4, 96, 64),
+                shared[4 * 96 * 32 : 4 * 96 * 96].view(4, 64, 96),
+            ),
+        ),
+        "a strided output": (
+            _channels_last_into,
+            (
+                torch.empty(4, 96, 64, dtype=bf16),
+                torch.empty(4, 128, 96, dtype=bf16)[:, ::2],
+            ),
+        ),
+        "rows of a wider buffer": (
+            _channels_last_into,
+            (
+                torch.empty(1024, 96, 128, dtype=bf16),
+                _rows_of_a_wider_buffer(1024, 128, 96, gap=4),
+            ),
+        ),
+        "the batch inside the block's rows": (
+            _channels_ahead_of_the_batch,
+            (torch.empty(4, 48, 96, dtype=bf16),),
+        ),
+        "the batch inside a block of whole rows": (
+            _channels_ahead_of_the_batch,
+            (torch.empty(4, 48, 32, dtype=bf16),),
+        ),
+        "a window of a dim": (
+            _from_channels_last_window,
+            (
+                torch.empty(3, 48, 128, dtype=bf16),
+                torch.empty(3, 128, 48, dtype=bf16),
+                0,
+                64,
+            ),
+        ),
+        "a store shifted back onto its dim": (
+            _channels_last_shifted_back,
+            (torch.empty(4, 112, 64, dtype=bf16), torch.empty(4, 64, 96, dtype=bf16)),
+        ),
+        "a masked store": (
+            _channels_last_masked_positions,
+            (torch.empty(256, 96, 64, dtype=bf16), 40),
+        ),
+        "a third thread axis past 64": (_padded_keys, (_keys(40, 6, 16, 293), 7)),
+        "a store tile of two elements": (
+            _channels_last,
+            (torch.empty(8192, 2, 64, dtype=bf16),),
+        ),
+        "a smallest block past the seed's": (
+            _from_channels_last_in_channel_tiles,
+            (torch.empty(4, 48, 96, dtype=bf16), 64),
+        ),
+        "a grid past the budget": (_padded_keys, (_keys(4096, 16, 32, 49), 7)),
+    }[case]
+    with cpu_render_target():
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        assert spec.cute_staged_batched_store_sites
+        assert _staged_seeds(bound) == []
+        floor = {
+            "a grid past the budget": 16,
+            "a kernel that computes": 8,
+            "a masked store": 8,
+            "a store tile of two elements": 16,
+            "rows of a wider buffer": 16,
+        }.get(case)
+        if floor is not None:
+            fragment = spec.block_sizes.block_id_lookup(0)._fragment(spec)
+            assert fragment.low == floor
+            assert spec.cute_staged_lowered_floors == ()
+
+
+def test_the_staged_seed_is_planted_for_the_twins_of_the_declined() -> None:
+    """The neighbours of ``test_no_staged_seed_where_its_layout_would_not_
+    render``'s cases that the seed serves, each rendered: each condition
+    decides alone."""
+    bf16 = torch.bfloat16
+    with cpu_render_target():
+        for kernel, args in (
+            (_from_channels_last, (torch.empty(4, 48, 96, dtype=bf16),)),
+            (_channels_last, (torch.empty(4, 96, 64, dtype=bf16),)),
+            (_padded_keys, (_keys(40, 6, 16, 49), 7)),
+            (_from_channels_last, (torch.empty(4, 380, 32, dtype=bf16),)),
+            (
+                _channels_last_into,
+                (
+                    torch.empty(4, 96, 64, dtype=bf16),
+                    torch.empty(4, 64, 96, dtype=bf16),
+                ),
+            ),
+            (_channels_ahead_of_the_batch, (torch.empty(1, 48, 32, dtype=bf16),)),
+            (
+                _from_channels_last_in_channel_tiles,
+                (torch.empty(4, 48, 96, dtype=bf16), 32),
+            ),
+            (_padded_keys, (_keys(1024, 16, 32, 49), 7)),
+            # The masked store's kernel without the mask, 150 positions
+            # behind the two heads' rows (64 threads on the third axis),
+            # three channels (one thread of four lanes, one masked), batch
+            # elements a whole packet apart in a wider buffer, and the
+            # padded keys through the port's dtype conversions.
+            (_channels_last, (torch.empty(256, 96, 64, dtype=bf16),)),
+            (_padded_keys, (_keys(40, 6, 16, 143), 7)),
+            (_padded_keys_through_fp32, (_keys(40, 6, 16, 49), 7)),
+            (_channels_last, (torch.empty(8192, 3, 64, dtype=bf16),)),
+            (
+                _channels_last_into,
+                (
+                    torch.empty(1024, 96, 128, dtype=bf16),
+                    _rows_of_a_wider_buffer(1024, 128, 96, gap=8),
+                ),
+            ),
+        ):
+            bound = cpu_bind(kernel, args)
+            (seed,) = _staged_seeds(bound)
+            code = bound.to_code(
+                bound.config_spec.normalized_config(helion.Config(**seed))
+            )
+            # Every block stages, from packet loads.
+            assert "cute.arch.alloc_smem(" in code, args
+            assert ".load()" not in code, args
+            assert code.count("(out.iterator + ") == code.count(
+                "cute.arch.store(out.iterator + "
+            ), args
+
+
+def test_a_planted_staged_seed_stages_on_the_callers_layouts() -> None:
+    """Outputs and inputs whose batch elements lie apart in a wider buffer
+    (``_rows_of_a_wider_buffer``): strides of the caller's, outside a
+    block's span.  The seed is planted where every block's span starts on
+    a packet, each planted seed renders staged, and where none is planted
+    no floor comes down.  One case per value of an axis: the gap between
+    the output's batch elements (none, part of a packet, whole packets,
+    whole packets and one element), the elements of a packet (eight bf16,
+    four fp32), a batch of four and one of 1024 with a floored batch tile,
+    the gap on the input (the load's packet proof holds it to whole
+    packets), and an empty batch."""
+    bf16, fp32 = torch.bfloat16, torch.float32
+    with cpu_render_target():
+        for batch, dtype, out_gap, in_gap, planted in (
+            (4, bf16, 0, 0, True),
+            (4, bf16, 1, 0, False),
+            (4, bf16, 4, 0, False),
+            (4, bf16, 8, 0, True),
+            (4, bf16, 4097, 0, False),
+            (1024, bf16, 4, 0, False),
+            (1024, bf16, 4096, 0, True),
+            (4, fp32, 2, 0, False),
+            (4, fp32, 4, 0, True),
+            (4, bf16, 0, 1, False),
+            (4, bf16, 0, 8, True),
+            (0, bf16, 0, 0, False),
+        ):
+            case = (batch, dtype, out_gap, in_gap)
+            _channels_last_into.reset()
+            bound = cpu_bind(
+                _channels_last_into,
+                (
+                    _rows_of_a_wider_buffer(batch, 96, 128, gap=in_gap, dtype=dtype),
+                    _rows_of_a_wider_buffer(batch, 128, 96, gap=out_gap, dtype=dtype),
+                ),
+            )
+            spec = bound.config_spec
+            seeds = _staged_seeds(bound)
+            assert len(seeds) == planted, case
+            assert all(_renders_staged(bound, seed) for seed in seeds), case
+            if not planted:
+                assert spec.cute_staged_lowered_floors == (), case
+            if batch == 1024:
+                low = spec.block_sizes.block_id_lookup(0)._fragment(spec).low
+                assert low == (1 if planted else 16), case
+    _channels_last_into.reset()
+
+
+@pytest.fixture
+def reset_under_patch() -> Iterator[Callable[[helion.Kernel], None]]:
+    """Reset one of the module's kernels for a bind under a monkeypatch, and
+    once more when the test ends, passed or failed: a kernel that a failed
+    assertion left bound under the patch would fail the tests that bind it
+    afterwards in the same worker."""
+    kernels: list[helion.Kernel] = []
+
+    def reset(kernel: helion.Kernel) -> None:
+        kernel.reset()
+        kernels.append(kernel)
+
+    yield reset
+    for kernel in kernels:
+        kernel.reset()
+
+
+def test_the_staged_seed_keeps_to_the_seeds_block(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+) -> None:
+    """150 positions of two heads' rows: 64 token threads behind the eight
+    packet threads' rows, the 512 threads of a seed's block.  (At today's
+    shared-memory budget the image's bound implies it: a smaller block
+    shows the condition.)"""
+    args = (_keys(40, 6, 32, 143), 7)
+    with cpu_render_target():
+        (seed,) = _staged_seeds(cpu_bind(_padded_keys, args))
+        assert seed["num_threads"] == [1, 2, 4, 64]
+        monkeypatch.setattr(CuteTransposedStoreSeedsHeuristic, "SEED_CTA_THREADS", 256)
+        reset_under_patch(_padded_keys)
+        assert _staged_seeds(cpu_bind(_padded_keys, args)) == []
+
+
+@pytest.mark.parametrize("raised", ["before", "since"])
+def test_the_staged_seed_lowers_no_floor_of_another_surface(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+    raised: str,
+) -> None:
+    """Padded keys of 1024 batch elements: the seed's block of one batch
+    element lies under the occupancy floor, which comes down once the
+    seeds are planted (the direct seeds are sized at the floor's block of
+    16).  Under a floor of two that another surface raised before the
+    occupancy floor, or one it has raised to 32 since, the seed is not
+    planted and the tile's floor stays."""
+    args = (_keys(1024, 16, 32, 49), 7)
+    occupancy_floor = ConfigSpec.raise_grid_block_minimums
+
+    def raise_minimums(spec: ConfigSpec) -> None:
+        batch = spec.block_sizes.block_id_lookup(0)
+        if raised == "before":
+            batch.autotuner_min = 2
+        occupancy_floor(spec)
+        if raised == "since":
+            batch.autotuner_min = 32
+
+    with cpu_render_target():
+        bound = cpu_bind(_padded_keys, args)
+        spec = bound.config_spec
+        batch = spec.block_sizes.block_id_lookup(0)
+        assert batch.occupancy_floor == (1, 16)
+        assert batch._fragment(spec).low == 1
+        (seed,) = _staged_seeds(bound)
+        assert seed["block_sizes"][0] == 1
+        # The other seeds keep the floor's block, as without the staged seed.
+        direct = _batched_seeds(bound)
+        assert direct
+        assert {seed["block_sizes"][0] for seed in direct} == {16}
+
+        monkeypatch.setattr(ConfigSpec, "raise_grid_block_minimums", raise_minimums)
+        reset_under_patch(_padded_keys)
+        bound = cpu_bind(_padded_keys, args)
+        spec = bound.config_spec
+        batch = spec.block_sizes.block_id_lookup(0)
+        assert spec.cute_staged_batched_store_sites
+        assert _staged_seeds(bound) == []
+        assert batch._fragment(spec).low == {"before": 16, "since": 32}[raised]
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape", "floor"),
+    [
+        (_from_channels_last, (512, 49, 384), 16),
+        (_channels_last, (256, 96, 64), 8),
+        (_nchw_to_nhwc, (256, 96, 8, 8), 16),
+    ],
+)
+def test_the_staged_seed_leaves_every_other_seed_as_it_was(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+    kernel: helion.Kernel,
+    shape: tuple[int, ...],
+    floor: int,
+) -> None:
+    """The heuristics size their seeds from the search floor they see
+    (``cute_pointwise_vec`` its batch tile), so the floor under the staged
+    seed comes down after all of them: the other seeds, in their order, are
+    the ones planted without the staged seed, which comes last of its
+    heuristic's, and the search then starts the batch tile at one.  A
+    second round of seeding (``compiler_seed_configs`` on the bound kernel)
+    plants the seeds of the first."""
+    args = (torch.empty(shape, dtype=torch.bfloat16),)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
+        (staged,) = _staged_seeds(bound)
+        batch = spec.block_sizes.block_id_lookup(0)
+        assert batch.occupancy_floor == (1, floor)
+        assert batch._fragment(spec).low == 1
+        assert staged["block_sizes"][0] == 1
+
+        # A second round of seeding on the bound kernel starts from the
+        # floors of the first: the same seeds, the staged one among them.
+        with bound.env, bound.host_function:
+            again = compiler_seed_configs(bound.env, bound.host_function.device_ir)
+        assert [dict(seed.config) for seed in again] == seeds
+        assert batch._fragment(spec).low == 1
+
+        monkeypatch.setattr(
+            CuteTransposedStoreSeedsHeuristic,
+            "_staged_layout",
+            classmethod(lambda cls, env, device_ir: None),
+        )
+        reset_under_patch(kernel)
+        bound = cpu_bind(kernel, args)
+        spec = bound.config_spec
+        assert spec.block_sizes.block_id_lookup(0)._fragment(spec).low == floor
+        without = [dict(seed.config) for seed in spec.compiler_seed_configs]
+        assert _staged_seeds(bound) == []
+        assert [seed for seed in seeds if seed != staged] == without
+        assert {seed["block_sizes"][0] for seed in without} >= {floor}
+
+
+def test_no_floor_is_lowered_with_the_heuristics_disabled() -> None:
+    """``disable_autotuner_heuristics`` plants no seed, so the batch tile of
+    the padded keys keeps its occupancy floor."""
+    unseeded = helion.kernel(
+        _padded_keys.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        disable_autotuner_heuristics=True,
+    )
+    with cpu_render_target():
+        bound = cpu_bind(unseeded, (_keys(1024, 16, 32, 49), 7))
+        spec = bound.config_spec
+        batch = spec.block_sizes.block_id_lookup(0)
+        assert spec.cute_staged_batched_store_sites
+        assert not spec.compiler_seed_configs
+        assert batch.occupancy_floor == (1, 16)
+        assert batch._fragment(spec).low == 16
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape", "dtype", "site", "floor"),
+    [
+        (_batched_scale, (512, 49, 384), torch.float64, False, 16),
+        (_channels_last_masked, (256, 96, 64), torch.bfloat16, True, 8),
+    ],
+)
+def test_a_floor_another_surface_lowered_stays_down(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+    kernel: helion.Kernel,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    site: bool,
+    floor: int,
+) -> None:
+    """A round of seeding puts back the floors the staged seed lowered and
+    no other.  A batch tile's floor that another surface lowered after the
+    occupancy floor was raised (as the resident-reduction seeds lower one)
+    stays down, in the first round and in a second: on an fp64 copy, which
+    is no site, and on a masked store of the staged-store class, where the
+    seed is not planted."""
+    occupancy_floor = ConfigSpec.raise_grid_block_minimums
+
+    def raise_then_lower(spec: ConfigSpec) -> None:
+        occupancy_floor(spec)
+        spec.block_sizes.block_id_lookup(0).drop_occupancy_floor()
+
+    monkeypatch.setattr(ConfigSpec, "raise_grid_block_minimums", raise_then_lower)
+    reset_under_patch(kernel)
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (torch.empty(shape, dtype=dtype),))
+        spec = bound.config_spec
+        batch = spec.block_sizes.block_id_lookup(0)
+        assert bool(spec.cute_staged_batched_store_sites) == site
+        assert _staged_seeds(bound) == []
+        assert batch.occupancy_floor == (1, floor)
+        assert batch._fragment(spec).low == 1
+        with bound.env, bound.host_function:
+            compiler_seed_configs(bound.env, bound.host_function.device_ir)
+        assert batch._fragment(spec).low == 1
+
+
+def test_no_floor_is_lowered_where_the_seed_is_not_planted(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+) -> None:
+    """A heuristic whose seeds fail plants none (``compiler_seed_configs``
+    goes on to the next one): the batch tile of the padded keys keeps its
+    occupancy floor."""
+
+    def fail(
+        cls: type[CuteTransposedStoreSeedsHeuristic], env: object, device_ir: object
+    ) -> list[helion.Config]:
+        raise RuntimeError("no seeds")
+
+    monkeypatch.setattr(
+        CuteTransposedStoreSeedsHeuristic, "get_seed_configs", classmethod(fail)
+    )
+    reset_under_patch(_padded_keys)
+    with cpu_render_target():
+        bound = cpu_bind(_padded_keys, (_keys(1024, 16, 32, 49), 7))
+        spec = bound.config_spec
+        batch = spec.block_sizes.block_id_lookup(0)
+        assert spec.cute_staged_batched_store_sites
+        assert _staged_seeds(bound) == []
+        assert batch.occupancy_floor == (1, 16)
+        assert batch._fragment(spec).low == 16
+
+
+@pytest.mark.parametrize("tensor", ["stored", "loaded"])
+def test_the_staged_seed_keeps_every_index_below_the_index_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+    tensor: str,
+) -> None:
+    """The staged store's proof holds every index to 32 bits, a masked
+    lane's too, in both tensors, by their own strides.  Stored: the last
+    block of the padded keys reaches element 39 x 10752 + 5 x 1792 + 31 x
+    56 + 63 = 430087 of the output (56 positions in a block of 64).
+    Loaded: channels-last from batch elements 4096 elements apart in a
+    wider buffer reaches element 3 x 16384 + 127 x 128 + 127 = 65535 of the
+    input (96 channels in a block of 128), past the output's 49183.  The
+    limit is the staged store's own (``span_layout`` asks it for the seed
+    and for the proof): one more than the reach is planted and renders
+    staged, the reach itself is not planted."""
+    kernel, args, reach = {
+        "stored": (_padded_keys, (_keys(40, 6, 32, 49), 7), 430087),
+        "loaded": (
+            _channels_last_into,
+            (
+                _rows_of_a_wider_buffer(4, 96, 128, gap=4096),
+                torch.empty(4, 128, 96, dtype=torch.bfloat16),
+            ),
+            65535,
+        ),
+    }[tensor]
+    with cpu_render_target():
+        for limit, planted in ((reach + 1, 1), (reach, 0)):
+            monkeypatch.setattr(staged_stores, "_INDEX_RANGE", (-limit, limit))
+            reset_under_patch(kernel)
+            bound = cpu_bind(kernel, args)
+            seeds = _staged_seeds(bound)
+            assert len(seeds) == planted
+            assert all(_renders_staged(bound, seed) for seed in seeds)
+
+
+def test_the_staged_seed_keeps_to_the_grid_the_staged_store_takes(
+    monkeypatch: pytest.MonkeyPatch,
+    reset_under_patch: Callable[[helion.Kernel], None],
+) -> None:
+    """The staged store declines a grid past its block limit
+    (``grid_admitted``, asked for the seed and for the pass), under an
+    occupancy floor or not: one batch element of three blocks of two heads
+    is three blocks, and the seed lowers no floor for them."""
+    args = (_keys(1, 6, 32, 49), 7)
+    with cpu_render_target():
+        for limit, planted in ((3, 1), (2, 0)):
+            monkeypatch.setattr(staged_stores, "_MAX_BLOCKS", limit)
+            reset_under_patch(_padded_keys)
+            bound = cpu_bind(_padded_keys, args)
+            seeds = _staged_seeds(bound)
+            assert len(seeds) == planted
+            assert all(_renders_staged(bound, seed) for seed in seeds)
+            assert bound.config_spec.cute_staged_lowered_floors == ()
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
@@ -1841,6 +4285,29 @@ class TestCuteTransposedStoreSeeds(TestCase):
         torch.testing.assert_close(padded[:, :200], x.to(bf16).t(), rtol=0, atol=0)
 
     @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
+    def test_the_load_packet_seed_under_a_column_mask_is_bitwise_torch(self) -> None:
+        # The permuted view of a [1001, 256] table padded to 1008 columns:
+        # the last tile of 32 columns holds 16, seven of them padding.  The
+        # mask of the table's columns alone, and with a flag per column
+        # that drops every third one.
+        flags = (torch.arange(1008, device=DEVICE) % 3 != 0).to(torch.int32)
+        row_flags = torch.ones(256, device=DEVICE, dtype=torch.int32)
+        for dtype in (torch.bfloat16, torch.float32):
+            table = torch.randn(1001, 256, device=DEVICE).to(dtype)
+            padded = torch.nn.functional.pad(table.t(), (0, 7))
+            for mask in (0, 2):
+                args = (table.permute(1, 0), flags, row_flags, 1008, mask)
+                (seed,) = _load_packet_seeds(_pad_transposed_table.bind(args))
+                code, out = code_and_output(_pad_transposed_table, args, **seed)
+                assert "cute.arch.load(xt.iterator + " in code
+                expected = (
+                    padded
+                    if mask == 0
+                    else torch.where(flags.bool()[None, :], padded, 0.0)
+                )
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
     def test_batched_seeds_are_bitwise_torch(self) -> None:
         # Partial tiles along both lane dims: 80 bf16 channels in tiles of
         # 32 (the last tile holds one of its two packets), 72 fp32 channels
@@ -1865,8 +4332,9 @@ class TestCuteTransposedStoreSeeds(TestCase):
             [1, 1, 16],
             [1, 1, 16],
             [1, 1, 8],
+            [1, 1, 16],
         ]
-        for seed in seeds[:2]:
+        for seed in (*seeds[:2], seeds[3]):
             code, out = code_and_output(_from_channels_last, (x,), **seed)
             assert "cute.arch.load(" in code
             torch.testing.assert_close(out, x.permute(0, 2, 1), rtol=0, atol=0)
@@ -1892,6 +4360,28 @@ class TestCuteTransposedStoreSeeds(TestCase):
             torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
+    def test_batched_load_seeds_under_a_position_mask_are_bitwise_torch(self) -> None:
+        # 50 positions (tiles of 32: the last holds 18) padded to 51 and 80
+        # channels in packets of 16 and of 8 (two threads: the last tile of
+        # 32 channels holds one of its two packets).  The last seed is the
+        # wide-load seed of ``_register_transpose_seeds``.
+        x = torch.randn(3, 50, 80, device=DEVICE).to(torch.bfloat16)
+        expected = torch.nn.functional.pad(x.permute(0, 2, 1), (0, 1))
+        args = (x, 1)
+        seeds = _batched_seeds(_from_channels_last_padded.bind(args))
+        assert [seed["cute_vector_widths"] for seed in seeds] == [
+            [1, 1, 16],
+            [1, 1, 16],
+            [1, 1, 8],
+            [1, 1, 16],
+        ]
+        assert seeds[-1]["num_threads"] == [2, 64, 2]
+        for seed in seeds:
+            code, out = code_and_output(_from_channels_last_padded, args, **seed)
+            assert "cute.arch.load(x.iterator + " in code
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
     def test_seeds_beside_a_shifted_subscript_are_bitwise_torch(self) -> None:
         # The packets of the other side beside a subscript that adds a
         # scalar to a tile's index: the load's under a store 16 channels
@@ -1912,6 +4402,7 @@ class TestCuteTransposedStoreSeeds(TestCase):
                 [1, 1, 16],
                 [1, 1, 16],
                 [1, 1, 8],
+                [1, 1, 16],
             ]
             code, out = code_and_output(_channels_last_shifted_store, args, **seeds[1])
             assert "cute.arch.load(" in code
@@ -1991,11 +4482,12 @@ class TestCuteTransposedStoreSeeds(TestCase):
 
         last = values.permute(0, 2, 1).contiguous()
         args = (last, torch.zeros(3, 128, 50, device=DEVICE, dtype=bf16), 8, 96)
-        (seed,) = _batched_seeds(_from_channels_last_window.bind(args))
-        assert seed["cute_vector_widths"] == [1, 1, 8]
-        code, out = code_and_output(_from_channels_last_window, args, **seed)
-        assert "cute.arch.load(" in code
-        torch.testing.assert_close(out, expected.permute(0, 2, 1), rtol=0, atol=0)
+        seeds = _batched_seeds(_from_channels_last_window.bind(args))
+        assert [s["cute_vector_widths"] for s in seeds] == [[1, 1, 8], [1, 1, 8]]
+        for seed in seeds:
+            code, out = code_and_output(_from_channels_last_window, args, **seed)
+            assert "cute.arch.load(" in code
+            torch.testing.assert_close(out, expected.permute(0, 2, 1), rtol=0, atol=0)
 
         args = (values, torch.zeros(3, 50, 128, device=DEVICE, dtype=bf16), 0, 96)
         wide = _batched_seeds(_channels_last_window.bind(args))[0]
@@ -2021,3 +4513,119 @@ class TestCuteTransposedStoreSeeds(TestCase):
         assert "_cta_image" in code
         expected = (x.float() - mean[:, :, :, None, :, :]).to(torch.bfloat16)
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    def test_the_rolled_seed_is_bitwise_the_default_config(self) -> None:
+        """The seed's jammed rows and packets against the default config
+        (a row per CTA), bf16 and fp32, a masked last chunk of columns."""
+        for dtype, columns in ((torch.bfloat16, 2048), (torch.float32, 1500)):
+            x = torch.randn(64, columns, device=DEVICE).to(dtype)
+            outputs = []
+            for seeded in (False, True):
+                out_t = torch.full((columns, 64), -7.0, device=DEVICE, dtype=dtype)
+                out = torch.full((64, columns), -7.0, device=DEVICE, dtype=dtype)
+                args = (x, out_t, out)
+                config = {}
+                if seeded:
+                    (config,) = _rolled_seeds(_centered_rows_transposed.bind(args))
+                code, _ = code_and_output(_centered_rows_transposed, args, **config)
+                assert ("_vec(out_t.iterator" in code) == seeded
+                outputs.append((out_t, out))
+            (default_t, default), (seeded_t, seeded_out) = outputs
+            torch.testing.assert_close(seeded_out, default, rtol=0, atol=0)
+            torch.testing.assert_close(seeded_t, default_t, rtol=0, atol=0)
+            torch.testing.assert_close(seeded_t, seeded_out.t(), rtol=0, atol=0)
+            reference = x.double() - x.double().mean(-1, keepdim=True)
+            torch.testing.assert_close(
+                seeded_out.double(), reference, rtol=2e-2, atol=2e-2
+            )
+
+    def test_staged_layout_changes_are_bitwise_torch(self) -> None:
+        # Padded keys with the packet threads along the loaded rows and the
+        # V-loop sunk under four token lanes.  Five batch elements of six
+        # heads in blocks of two heads: every store staged.  Blocks of four
+        # heads: the last holds two and keeps its direct stores.  Two batch
+        # elements of two heads are no span of the output: direct stores.
+        layout: dict[str, object] = {
+            "cute_vector_widths": [1, 1, 8, 1],
+            "cute_lane_layouts": ["blocked", "blocked", "blocked", "strided"],
+            "loop_orders": [[2, 1, 3, 0]],
+            "cute_vloop_sink": True,
+            "cute_staged_store": True,
+        }
+        x = torch.randn(5, 49, 6, 32, device=DEVICE).to(torch.bfloat16)
+        x = x.permute(0, 2, 3, 1)
+        expected = torch.nn.functional.pad(x, (0, 7))
+        for blocks, threads, staged, direct in (
+            ([1, 2, 32, 64], [1, 2, 4, 16], True, 0),
+            ([1, 4, 32, 64], [1, 4, 4, 16], True, 1),
+            ([2, 2, 32, 64], [2, 2, 4, 8], False, 1),
+        ):
+            code, out = code_and_output(
+                _padded_keys, (x, 7), block_sizes=blocks, num_threads=threads, **layout
+            )
+            assert ("cute.arch.sync_threads()" in code) == staged
+            # The staged images carry gaps (``_bank_spread``).
+            assert ("// cutlass.Uint32(" in code) == staged
+            assert (
+                code.count("(out.iterator + ")
+                - code.count("cute.arch.store(out.iterator + ")
+                == direct
+            )
+            assert ".load()" not in code
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        # fp32 channels-last into rows of 50 positions (a masked tail in the
+        # tile of 64), four-element packets.
+        x = torch.randn(3, 50, 96, device=DEVICE)
+        code, out = code_and_output(
+            _from_channels_last,
+            (x,),
+            block_sizes=[1, 64, 16],
+            num_threads=[1, 16, 4],
+            cute_vector_widths=[1, 1, 4],
+            cute_lane_layouts=["blocked", "strided", "blocked"],
+            loop_orders=[[2, 1, 0]],
+            cute_vloop_sink=True,
+            cute_staged_store=True,
+        )
+        assert "cute.arch.sync_threads()" in code
+        torch.testing.assert_close(out, x.permute(0, 2, 1), rtol=0, atol=0)
+
+    def test_the_staged_seed_is_bitwise_torch(self) -> None:
+        # Padded keys: five batch elements and six heads in blocks of one
+        # and two, rows of 32 bf16 and of 16 fp32 in packets of 16 bytes,
+        # 49 positions padded to 56 in a tile of 64 (four token lanes per
+        # thread, the last ones masked), every store staged in an image
+        # with gaps.
+        for dtype, dim in ((torch.bfloat16, 32), (torch.float32, 16)):
+            x = torch.randn(5, 49, 6, dim, device=DEVICE).to(dtype).permute(0, 2, 3, 1)
+            args = (x, 7)
+            (seed,) = _staged_seeds(_padded_keys.bind(args))
+            assert seed["num_threads"] == [1, 2, 4, 16]
+            code, out = code_and_output(_padded_keys, args, **seed)
+            assert "cute.arch.sync_threads()" in code
+            assert "// cutlass.Uint32(" in code
+            assert code.count("(out.iterator + ") == code.count(
+                "cute.arch.store(out.iterator + "
+            )
+            expected = torch.nn.functional.pad(x, (0, 7))
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        # Three tiles, both ways: 96 channels in blocks of 32 beside 50
+        # positions (a masked tail in the tile of 64), and 64 positions
+        # beside 96 channels in a tile of 128.
+        x = torch.randn(3, 50, 96, device=DEVICE).to(torch.bfloat16)
+        (seed,) = _staged_seeds(_from_channels_last.bind((x,)))
+        code, out = code_and_output(_from_channels_last, (x,), **seed)
+        assert "cute.arch.sync_threads()" in code
+        torch.testing.assert_close(out, x.permute(0, 2, 1), rtol=0, atol=0)
+        x = torch.randn(3, 96, 64, device=DEVICE).to(torch.bfloat16)
+        (seed,) = _staged_seeds(_channels_last.bind((x,)))
+        code, out = code_and_output(_channels_last, (x,), **seed)
+        assert "cute.arch.sync_threads()" in code
+        torch.testing.assert_close(out, x.permute(0, 2, 1), rtol=0, atol=0)
+        # Four tiles: rows of one packet, eight rows of the plane side by
+        # side.
+        x = torch.randn(3, 96, 8, 8, device=DEVICE).to(torch.bfloat16)
+        (seed,) = _staged_seeds(_nchw_to_nhwc.bind((x,)))
+        code, out = code_and_output(_nchw_to_nhwc, (x,), **seed)
+        assert "cute.arch.sync_threads()" in code
+        torch.testing.assert_close(out, x.permute(0, 2, 3, 1), rtol=0, atol=0)

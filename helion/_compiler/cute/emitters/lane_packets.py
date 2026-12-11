@@ -574,9 +574,10 @@ class LanePacketEmitter:
 
         Replaces the per-lane scalar ``(ptr).store(value)`` inside the
         constexpr V-loop with an append onto a compile-time Python list, and
-        splices ONE ``_cute_store_u16_vec(base_ptr, vals)`` (bf16/fp16;
-        ``_cute_store_u32_vec`` for fp32) flush AFTER the V-loop, emitting an
-        ST.64/ST.128 instead of V scalar stores.  ``mask_expr`` predicates the
+        splices ONE packet flush AFTER the V-loop (``_cute_store_u16_vec`` for
+        bf16/fp16, ``_cute_store_u32_vec`` for fp32, and
+        ``_cute_store_fp8e4m3fn_vec`` / ``_cute_store_fp8e5m2_vec`` for FP8),
+        emitting a single aligned vector store instead of V scalar stores.  ``mask_expr`` predicates the
         whole flush, so the caller passes only terms uniform across the V
         lanes.  With ``packed_values`` the flush converts a whole signed byte
         packet at once, so the site appends nothing: it binds the packet under
@@ -593,10 +594,17 @@ class LanePacketEmitter:
         if packed_values is None:
             init_stmt = statement_from_string(f"{list_var} = []")
             lane_body.insert(context.vloop_position(), init_stmt)
-        carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
-        flush_helper = (
-            "_cute_store_u32_vec" if dtype.itemsize == 4 else "_cute_store_u16_vec"
-        )
+        if dtype is torch.float8_e4m3fn:
+            carrier = None
+            flush_helper = "_cute_store_fp8e4m3fn_vec"
+        elif dtype is torch.float8_e5m2:
+            carrier = None
+            flush_helper = "_cute_store_fp8e5m2_vec"
+        else:
+            carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
+            flush_helper = (
+                "_cute_store_u32_vec" if dtype.itemsize == 4 else "_cute_store_u16_vec"
+            )
         flush_values = (
             list_var if packed_values is None else packed_values.flush_operand(list_var)
         )
@@ -610,6 +618,8 @@ class LanePacketEmitter:
         lane_body.insert(context.vloop_position() + 1 + site_index, flush_stmt)
         if packed_values is not None:
             body_stmt = statement_from_string(f"{list_var} = {packed_values.carrier}")
+        elif carrier is None:
+            body_stmt = statement_from_string(f"{list_var}.append({value_expr})")
         else:
             body_stmt = statement_from_string(
                 f"{list_var}.append(({value_expr}).bitcast({carrier}))"
@@ -910,14 +920,15 @@ def _cute_register_reduction_unroll_vec_store(
     value_expr: str,
     mask_expr: str | None,
     dtype: torch.dtype = torch.float16,
+    *,
+    lane_axis_pos: int | None = None,
 ) -> ast.stmt | None:
     """Reduction-lane variant of ``_cute_register_tile_unroll_vec_store``.
 
-    Consume sweeps of rolled reductions (layernorm / rmsnorm epilogues)
-    store one fp16/bf16 element per constexpr V-loop iter; this collects
-    the V per-lane values into a compile-time list and flushes them with a
-    single ``_cute_store_u16_vec`` after the V-loop (ST.64/ST.128 instead
-    of V scalar 2-byte stores).
+    Consume sweeps of rolled reductions store one fp16/bf16/fp32/fp8 element
+    per constexpr V-loop iter; this collects the V per-lane values into a
+    compile-time list and flushes them with one packet helper after the V-loop
+    instead of V scalar stores.
 
     ``mask_expr`` predicates the whole flush, so the caller passes only terms
     that are uniform across the V lanes: an outer row mask, the chunk-level
@@ -931,14 +942,11 @@ def _cute_register_reduction_unroll_vec_store(
     ):
         return None
     emitter = LanePacketEmitter(context)
-    # The inner reduction-axis index_expr is the last entry (same layout as
-    # ``_cute_register_unroll_vec_hoist``).
+    lane_pos = len(index_exprs) - 1 if lane_axis_pos is None else lane_axis_pos
     return emitter.flush_store(
         state,
         tensor_name=tensor_name,
-        base_ptr_expr=emitter.base_pointer(
-            tensor_name, index_exprs, len(index_exprs) - 1
-        ),
+        base_ptr_expr=emitter.base_pointer(tensor_name, index_exprs, lane_pos),
         value_expr=value_expr,
         mask_expr=mask_expr,
         dtype=dtype,

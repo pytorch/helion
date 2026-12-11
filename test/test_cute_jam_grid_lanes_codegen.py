@@ -5,9 +5,10 @@ the whole tile body, device loops included.  With the knob,
 ``cute/jam_grid_lanes.py`` unrolls that loop and jams the lanes' copies of
 each statement side by side: the lanes' loads of consecutive elements of a
 stride-1 dimension become one vector load (T5's heads-innermost bias: the
-eight heads of a key in 16 bytes) and the lanes' shared-memory reduces one
-fragment reduce.  A lane loop whose lanes are not provably independent keeps
-the knob-off code.
+eight heads of a key in 16 bytes), their stores of such elements packet
+stores (the rows of a column of a transposed output) and the lanes'
+shared-memory reduces one fragment reduce.  A lane loop whose lanes are not
+provably independent keeps the knob-off code.
 """
 
 from __future__ import annotations
@@ -30,9 +31,11 @@ from helion._compiler.cute.autotune.heuristics.cute import (
     CuteJammedColumnStoreHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute import CuteReductionLaneJamHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import _cached_sweep_values
 from helion._compiler.device_ir import ReductionLoopGraphInfo
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_grid_lane_jam_kernels import CENTERED_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import HEAD_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import ROW_NORM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCALAR_ROWS_CONFIG
@@ -41,6 +44,8 @@ from helion._testing.cute_grid_lane_jam_kernels import TRANSPOSED_SUM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import bias_softmax
 from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter
 from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter_twice
+from helion._testing.cute_grid_lane_jam_kernels import centered_rows
+from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
 from helion._testing.cute_grid_lane_jam_kernels import doubled_rows_plus_one
 from helion._testing.cute_grid_lane_jam_kernels import head_bias
 from helion._testing.cute_grid_lane_jam_kernels import head_bias_softmax_bwd
@@ -373,6 +378,259 @@ def test_jam_interleaves_rows_that_share_no_packet() -> None:
     assert "_jam_vec" not in on
     for lane in range(4):
         assert f"indices_0_lane{lane} = tile_offset_0 + cutlass.Int32({lane})" in on
+
+
+def _centered_rows_code(rows: int = 64, **knobs: object) -> str:
+    """``centered_rows`` on ``rows`` bf16 rows of 512 columns at
+    ``CENTERED_ROWS_CONFIG`` with ``knobs``."""
+    kernel = helion.kernel(centered_rows, backend="cute", static_shapes=True)
+    x = torch.empty(rows, 512, dtype=torch.bfloat16)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(kernel, (x, torch.empty_like(x)))
+        return bound.to_code(
+            bound.config_spec.normalized_config(
+                helion.Config(**{**CENTERED_ROWS_CONFIG, **knobs})
+            )
+        )
+
+
+def test_jam_interleaves_the_rows_of_a_flattened_tile() -> None:
+    # No device loop: the one-axis row tile lays out flattened and addresses
+    # its tensors by a copy of the lane index.  The jam interleaves the eight
+    # rows into both sweeps of the looped reduction and batches their sums.
+    off = _centered_rows_code()
+    assert "for lane_0 in range(8)" in off
+    assert "indices_0 = offsets_0" in off
+    on = _centered_rows_code(cute_grid_lane_jam=True)
+    assert "for lane_0 in range(8)" not in on
+    assert on.count("_cute_grouped_reduce_shared_two_stage_fragment(") == 1
+    for lane in range(8):
+        assert f"offsets_0_lane{lane} = offsets_base_0 + cutlass.Int32({lane})" in on
+        # One load of the row per sweep and one store, each addressed by the
+        # lane index where the rolled loop read its copy.
+        assert on.count(f"x.iterator + cutlass.Int32(offsets_0_lane{lane})") == 2
+        assert on.count(f"out.iterator + cutlass.Int32(offsets_0_lane{lane})") == 1
+
+
+def test_a_masked_flattened_row_tile_keeps_its_lanes() -> None:
+    # 60 rows in tiles of eight: the last tile's lanes are masked, and a
+    # masked-off lane's accesses may point at a shared fallback element.
+    code = _centered_rows_code(rows=60, cute_grid_lane_jam=True)
+    assert "for lane_0 in range(8)" in code
+
+
+def _transposed_rows_code(
+    out_t: torch.Tensor | None = None,
+    *,
+    rows: int = 64,
+    columns: int = 512,
+    dtype: torch.dtype = torch.bfloat16,
+    **knobs: object,
+) -> str:
+    """``centered_rows_transposed`` with the jam at ``CENTERED_ROWS_CONFIG``
+    and ``knobs``, storing ``[rows, columns]`` ``dtype`` rows transposed into
+    ``out_t`` (a contiguous ``[columns, rows]`` by default)."""
+    kernel = helion.kernel(centered_rows_transposed, backend="cute", static_shapes=True)
+    if out_t is None:
+        out_t = torch.empty(columns, rows, dtype=dtype)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        args = (
+            torch.empty(rows, columns, dtype=dtype),
+            out_t,
+            torch.empty(rows, columns, dtype=dtype),
+        )
+        bound = cpu_bind(kernel, args)
+        config = {**CENTERED_ROWS_CONFIG, "cute_grid_lane_jam": True, **knobs}
+        return bound.to_code(
+            bound.config_spec.normalized_config(helion.Config(**config))
+        )
+
+
+def _stores_of(code: str, tensor: str) -> tuple[list[str], int]:
+    """``tensor``'s packet stores in ``code``, as source lines, and the
+    number of its scalar stores."""
+    lines = [line.strip() for line in code.splitlines()]
+    return (
+        [line for line in lines if f"_vec({tensor}.iterator" in line],
+        sum(
+            1
+            for line in lines
+            if line.startswith(f"({tensor}.iterator") and ".store(" in line
+        ),
+    )
+
+
+def test_jammed_rows_store_their_transposed_elements_as_a_packet() -> None:
+    # The eight rows of a column are adjacent in ``out_t``: one 16-byte
+    # packet at the first lane's row replaces the lanes' eight stores.  The
+    # rows' elements of ``out`` are a row apart and stay one store a lane.
+    code = _transposed_rows_code()
+    assert "for lane_0 in range(8)" not in code
+    (packet,), scalar = _stores_of(code, "out_t")
+    assert scalar == 0
+    assert packet.startswith(
+        "_cute_store_u16_vec(out_t.iterator + cutlass.Int32(rindex_1) * "
+        "cutlass.Int32(out_t.layout.stride[0]) + cutlass.Int32(offsets_0_lane0) * "
+        "cutlass.Int32(out_t.layout.stride[1]), ["
+    )
+    # Each element of the packet is ``<operand>.bitcast(cutlass.Uint16)``,
+    # whose operand is its lane's value converted to BF16 by one or two
+    # ``cutlass.BFloat16(...)`` calls (``cutlass.BFloat16(v_5_lane0)``,
+    # ``cutlass.BFloat16(cutlass.BFloat16(v_5_lane0))``), and the lanes
+    # stand in their order: another conversion (``cutlass.Float16``) would
+    # store other bits into the BF16 output.
+    call = ast.parse(packet).body[0]
+    assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call)
+    elements = call.value.args[1]
+    assert isinstance(elements, ast.List)
+    lanes = []
+    for element in elements.elts:
+        assert isinstance(element, ast.Call), packet
+        assert isinstance(element.func, ast.Attribute), packet
+        assert element.func.attr == "bitcast", packet
+        assert [ast.unparse(arg) for arg in element.args] == ["cutlass.Uint16"]
+        operand = element.func.value
+        conversions = 0
+        while (
+            isinstance(operand, ast.Call)
+            and ast.unparse(operand.func) == "cutlass.BFloat16"
+            and len(operand.args) == 1
+        ):
+            operand = operand.args[0]
+            conversions += 1
+        assert conversions in (1, 2), packet
+        assert isinstance(operand, ast.Name), packet
+        lanes.append(operand.id)
+    assert lanes == [f"v_5_lane{lane}" for lane in range(8)], packet
+    assert _stores_of(code, "out") == ([], 8)
+    # Without the jam each lane stores its element of every column.
+    rolled = _transposed_rows_code(cute_grid_lane_jam=False)
+    assert _stores_of(rolled, "out_t") == ([], 1)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "lanes", "helper", "packets"),
+    [
+        (torch.bfloat16, 16, "_cute_store_u16_vec", 2),
+        (torch.bfloat16, 4, "_cute_store_u16_vec", 1),
+        (torch.float16, 8, "_cute_store_u16_vec", 1),
+        (torch.float32, 8, "_cute_store_u32_vec", 2),
+        (torch.int16, 8, "_cute_store_u16_vec", 1),
+        (torch.int32, 4, "_cute_store_u32_vec", 1),
+        (torch.int8, 8, None, 0),
+        (torch.float64, 8, None, 0),
+        (torch.int64, 8, None, 0),
+    ],
+    ids=[
+        "bf16x16",
+        "bf16x4",
+        "fp16x8",
+        "fp32x8",
+        "int16x8",
+        "int32x4",
+        "int8",
+        "fp64",
+        "int64",
+    ],
+)
+def test_the_transposed_packets_follow_the_element_size(
+    dtype: torch.dtype, lanes: int, helper: str | None, packets: int
+) -> None:
+    # A packet holds up to 16 bytes of lanes of a two- or four-byte element;
+    # elements of one and of eight bytes keep their scalar stores.
+    code = _transposed_rows_code(dtype=dtype, block_sizes=[lanes])
+    assert f"for lane_0 in range({lanes})" not in code
+    stored, scalar = _stores_of(code, "out_t")
+    assert len(stored) == packets
+    assert scalar == (0 if packets else lanes)
+    assert all(line.startswith(f"{helper}(") for line in stored)
+
+
+@pytest.mark.parametrize(
+    "out_t",
+    [
+        # Rows that start two bytes into a packet.
+        torch.empty(512, 65, dtype=torch.bfloat16)[:, 1:],
+        # Columns 68 elements apart: every other column starts eight bytes
+        # into a packet.
+        torch.empty(512, 68, dtype=torch.bfloat16)[:, :64],
+    ],
+    ids=["offset", "odd_stride"],
+)
+def test_transposed_stores_into_an_unaligned_layout_stay_scalar(
+    out_t: torch.Tensor,
+) -> None:
+    code = _transposed_rows_code(out_t)
+    assert "for lane_0 in range(8)" not in code
+    assert _stores_of(code, "out_t") == ([], 8)
+
+
+def test_transposed_packets_keep_the_chunk_mask_of_a_partial_row() -> None:
+    # 500 columns in chunks of 256: the last chunk's stores are masked, by a
+    # mask every lane shares, and the packet takes their place under it.
+    code = _transposed_rows_code(columns=500)
+    assert _stores_of(code, "out_t")[1] == 0
+    lines = [
+        line.strip()
+        for line in code.splitlines()
+        if not line.strip().startswith("# src[")
+    ]
+    at = next(i for i, line in enumerate(lines) if line.startswith("_cute_store_"))
+    assert lines[at - 1] == "if mask_1:"
+    assert lines[at + 1] == "else:"
+
+
+@pytest.mark.parametrize(
+    ("knobs", "lanes"),
+    [
+        ({"rows": 60}, 8),
+        ({"block_sizes": [32]}, 32),
+        ({"cute_lane_layouts": ["blocked", "strided"]}, 8),
+    ],
+    ids=["partial_last_tile", "more_than_sixteen_lanes", "strided_lanes"],
+)
+def test_rows_the_jam_keeps_rolled_store_one_element_each(
+    knobs: dict[str, object], lanes: int
+) -> None:
+    # A masked last tile, more lanes than the jam copies and lanes it does
+    # not recognize as ``base + lane`` keep the lane loop, and its stores.
+    code = _transposed_rows_code(**knobs)  # type: ignore[arg-type]
+    assert f"for lane_0 in range({lanes})" in code
+    assert _stores_of(code, "out_t") == ([], 1)
+
+
+@pytest.mark.parametrize(
+    "knobs",
+    [
+        {"block_sizes": [16], "num_threads": [2, 64]},
+        {"cute_vector_widths": [4, 1]},
+        {"cute_reduction_reloads": ["register"]},
+        {"cute_lane_unroll": 2},
+    ],
+    ids=["thread_rows", "column_packets", "register_reloads", "lane_unroll"],
+)
+def test_transposed_packets_at_other_shapes_of_the_rows(
+    knobs: dict[str, object],
+) -> None:
+    # Two threads of eight rows each, four columns per thread and trip, a
+    # second sweep served from registers, loads unrolled ahead of the body:
+    # each still stores the eight rows of a column as one packet.
+    code = _transposed_rows_code(**knobs)  # type: ignore[arg-type]
+    assert "for lane_0 in range(8)" not in code
+    stored, scalar = _stores_of(code, "out_t")
+    assert (len(stored), scalar) == (1, 0)
+
+
+def test_the_store_policy_leaves_the_jams_packets_alone() -> None:
+    # ``cute_store_policy`` renames the flushes of the vector lanes (the
+    # rows' eight-column packets of ``out``), not the packets of the jam.
+    code = _transposed_rows_code(
+        cute_store_policy="streaming",
+        cute_vector_widths=[8, 1],
+        num_threads=[1, 32],
+    )
+    assert code.count("_cute_store_u16x8_streaming(out.iterator") == 8
+    assert len(_stores_of(code, "out_t")[0]) == 1
 
 
 @pytest.mark.parametrize("overlapping", [False, True])
@@ -803,8 +1061,7 @@ def test_a_three_sweep_softmax_counts_the_exponentials_its_output_reads() -> Non
         host = bound.host_function
         assert host is not None
         loop = bound.config_spec.reduction_loops[0]
-        heuristic = CuteReductionLaneJamHeuristic
-        assert heuristic._cached_values(host.device_ir, loop.block_id) == 3
+        assert _cached_sweep_values(host.device_ir, loop.block_id) == 3
         seed = _jam_seed(bound)
         assert seed is not None
         assert seed.config["cute_reduction_reloads"] == ["gmem"]
@@ -813,7 +1070,7 @@ def test_a_three_sweep_softmax_counts_the_exponentials_its_output_reads() -> Non
 
 
 def _sweeps_cache(*sweeps: Callable[[torch.fx.Graph], torch.fx.Node]) -> int:
-    """``_cached_values`` of a looped reduction whose sweeps each output the
+    """``_cached_sweep_values`` of a looped reduction whose sweeps each output the
     node their builder adds to a graph."""
     graphs = []
     for graph_id, build in enumerate(sweeps):
@@ -825,7 +1082,7 @@ def _sweeps_cache(*sweeps: Callable[[torch.fx.Graph], torch.fx.Node]) -> int:
             )
         )
     device_ir = SimpleNamespace(graphs=graphs)
-    return CuteReductionLaneJamHeuristic._cached_values(device_ir, 1)
+    return _cached_sweep_values(device_ir, 1)
 
 
 def test_the_cache_count_compares_a_shared_operand_once() -> None:
@@ -895,8 +1152,7 @@ def test_values_built_from_one_exponential_are_cached_each() -> None:
         host = bound.host_function
         assert host is not None
         loop = bound.config_spec.reduction_loops[0]
-        heuristic = CuteReductionLaneJamHeuristic
-        assert heuristic._cached_values(host.device_ir, loop.block_id) == 3
+        assert _cached_sweep_values(host.device_ir, loop.block_id) == 3
         seed = _jam_seed(bound)
         assert seed is not None
         assert seed.config["cute_reduction_reloads"] == ["gmem"]

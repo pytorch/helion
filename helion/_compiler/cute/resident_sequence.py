@@ -63,6 +63,7 @@ _GLOBALS = frozenset(
         "range",
         "float",
         "int",
+        "abs",
         *_CUTE_CACHE_LOAD_HELPER_NAMES,
         _MARKER,
     }
@@ -367,6 +368,8 @@ def _memory_roots(
                 "_cute_store_u16_vec",
                 "_cute_store_u32_vec",
                 "_cute_store_u64_vec",
+                "_cute_store_fp8e4m3fn_vec",
+                "_cute_store_fp8e5m2_vec",
             }:
                 writes.add(_pointer_root(node.args[0]))
             elif (
@@ -377,6 +380,7 @@ def _memory_roots(
                     "cutlass.range_constexpr",
                     "float",
                     "int",
+                    "abs",
                     "ir.VectorType.get",
                 }
                 or path is not None

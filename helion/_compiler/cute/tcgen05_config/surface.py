@@ -147,6 +147,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KE
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
 from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CLC
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
@@ -157,6 +158,7 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CHOICES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_SEARCH_CHOICES
+from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -510,6 +512,35 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
             and _tile_in_fragments(fragments, (128, 128, 64))
         )
     m, n, k = cast("tuple[int, int, int]", extents)
+
+    def _tile_ok() -> bool:
+        if _tile_in_fragments(fragments, (128, 64, 64)):
+            return True
+        tf = state.tile_factor
+        if tf is None and not state.staged_epilogue:
+            return False
+
+        def _axis_reaches(axis: int, value: int) -> bool:
+            frag = fragments[axis]
+            if frag.low <= value <= frag.high:
+                return True
+            if tf is not None and (
+                (axis == 0 and tf.axis == "m") or (axis == 1 and tf.axis == "n")
+            ):
+                unit = tf.logical_size * tf.paired_scale
+                return any(unit * f == value for f in tf.allowed_factors)
+            if tf is not None and axis == 1 and tf.secondary_block_id is not None:
+                return any(
+                    tf.secondary_logical_size * f == value for f in tf.allowed_factors
+                )
+            return False
+
+        return (
+            (_axis_reaches(0, 128) or _axis_reaches(0, 256))
+            and any(_axis_reaches(1, bn) for bn in (64, 128, 256))
+            and _axis_reaches(2, 64)
+        )
+
     return (
         # a batch of matrices over an M edge, an N edge or a K tail, which the
         # batched pair's TMA loads zero-fill and its 3-D TMA store clips
@@ -521,7 +552,7 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
             or unbatched_pair128_m_edge_admitted(state)
             or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0)
         )
-        and _tile_in_fragments(fragments, (128, 64, 64))
+        and _tile_ok()
     )
 
 
@@ -658,7 +689,10 @@ def allow_cluster_m2_search(
     edge_pair128_only: bool = False,
     whole_k: bool = False,
 ) -> None:
-    if state.has_col_reduction_sink:
+    if (
+        state.has_col_reduction_sink
+        and state.matmul_fixed_block_sizes[0] == TCGEN05_ONE_CTA_MAX_BLOCK_M
+    ):
         return
     assert static_k > 0, "static_k is required for cluster_m=2 K-cap checks"
     assert max_k_tiles > 0, "cluster_m=2 max K tiles must be positive"
@@ -688,7 +722,7 @@ def _aux_tma_edge_search_enabled(state: CuteTcgen05Config) -> bool:
         and state.exact_aux_tma_provable
         and not state.matmul_has_leading_passthrough
         # an operand the producer's ring carries (not only a boolean mask)
-        and not facts.exact_aux_mask_only(state)
+        and not facts.producer_ring_aux_mask_only(state)
         and constraints is not None
         and constraints.allow_edge_k_tail_family
     )
@@ -708,7 +742,7 @@ def _aux_tma_full_tile_search_enabled(state: CuteTcgen05Config) -> bool:
         and state.exact_aux_tma_provable
         and not state.matmul_has_leading_passthrough
         # an operand the producer's ring carries (not only a boolean mask)
-        and not facts.exact_aux_mask_only(state)
+        and not facts.producer_ring_aux_mask_only(state)
         and constraints is not None
         and not constraints.allow_edge_k_tail_family
         and not constraints.one_wave_only
@@ -844,7 +878,13 @@ def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
         and state.grouped_worklist_smem_facts is None
         and (
             not state.non_broadcast_aux_kernel_detected
-            or (state.exact_shape_aux_kernel_detected and state.exact_aux_tma_provable)
+            or (
+                state.exact_shape_aux_kernel_detected
+                and (
+                    state.exact_aux_tma_provable
+                    or state.exact_aux_tma_failure_is_rank2_bool_only
+                )
+            )
         )
     )
 
@@ -1307,7 +1347,7 @@ def allow_ab_stages_three_search(
         dtype_bytes=dtype_bytes,
         per_cta_smem_budget_bytes=budget_bytes,
         output_dtype_bytes=(
-            output_dtype_bytes if output_dtype_bytes in (2, 4) else None
+            output_dtype_bytes if output_dtype_bytes in (1, 2, 4) else None
         ),
         output_stores=max(1, output_stores),
     )
@@ -1717,12 +1757,20 @@ def optional_fragments(
     cluster_n_choices: tuple[int, ...] = (
         (1, 2) if not for_search or cluster_n_searchable else (1,)
     )
-    if for_search and (
-        state.config_spec.has_explicit_pdl or state.has_col_reduction_sink
-    ):
+    if for_search and state.has_col_reduction_sink:
+        # Column-reduction sinks run 128-row-per-CTA tiles (cluster_m=1 with
+        # bm=128, or cluster_m=2 with bm=256 when M is not fixed to 128 and
+        # already permitted by cluster_m_search_choices).  2-CTA schedules pair
+        # each CTA with its M-peer (cta_rank ^ 1), so cluster_n=2 (2x2) is
+        # valid whenever cluster_m=2 is permitted.
+        if state.matmul_fixed_block_sizes[0] == TCGEN05_ONE_CTA_MAX_BLOCK_M:
+            cluster_m_choices = (1,)
+            cluster_n_choices = (1,)
+        elif 2 not in cluster_m_choices:
+            cluster_n_choices = (1,)
+    if for_search and state.config_spec.has_explicit_pdl:
         # Pin unrestricted defaults and N-edge cluster facts as well as
-        # heuristic-restricted choices: explicit markers own one launch, and
-        # column-reduction sinks reduce 128 rows inside a single CTA.
+        # heuristic-restricted choices: explicit markers own one launch.
         cluster_m_choices = cluster_n_choices = (1,)
     if for_search:
         # Pinned (``TCGEN05_NUM_EPI_WARPS_SEARCH_CHOICES``) unless the
@@ -1844,6 +1892,10 @@ def optional_fragments(
         "tcgen05_num_epi_warps": num_epi_warps_fragment,
         TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: EnumFragment(l2_swizzle_choices),
     }
+    if state.tile_factor is not None:
+        fragments[TCGEN05_TILE_FACTOR_CONFIG_KEY] = EnumFragment(
+            state.tile_factor.allowed_factors
+        )
     split_k_choices = split_k_search_choices(state)
     if not for_search or split_k_choices:
         # Run each output tile's K loop on this many CTAs (the flat
@@ -2324,7 +2376,8 @@ def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
     """Whether ``tcgen05_aux_load_mode="epi_tma"`` is on the search surface.
 
     The epilogue-issued aux ring needs an exact-shape rank-2 or rank-3
-    auxiliary operand of any non-bool dtype (``exact_shape_aux_kernel_detected``);
+    auxiliary operand (including rank-3 boolean masks, staged as 1-byte
+    ``Uint8``; sole row-aligned rank-2 boolean masks also stage as ``Uint8``);
     every per-config condition (static full tiles, the standard TMA-store
     epilogue, the SMEM budget) is judged by ``_normalize_epi_tma`` on the
     sample.
@@ -2333,7 +2386,7 @@ def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
         state.search_enabled
         and state.exact_shape_aux_kernel_detected
         and state.exact_aux_tma_provable
-        # an operand the ring carries (not only a boolean mask)
+        # an operand the epi_tma ring carries (not only an excluded mask)
         and not facts.exact_aux_mask_only(state)
     )
 

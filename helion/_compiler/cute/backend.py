@@ -102,6 +102,7 @@ from .state import new_env_state
 from .target_facts import validate_grid_yz
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from .tcgen05_prologue import ALTERNATE_PROLOGUE_IMPORT
 from .tcgen05_prologue import PROLOGUE_RUNTIME_IMPORT
@@ -268,13 +269,22 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_atomic_min_float32",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
+        "_cute_erf_exact_f32x2",
         "_cute_exp_exact_f32x2",
         "_cute_gelu_erf_exact_f32x2",
         "_cute_gelu_tanh_exact_f32x2",
         "_cute_log1p_exact_f32x2",
         "_cute_sigmoid_approx_ftz_f32",
         "_cute_silu_exact_f32x2",
+        "_cute_stg_v2_f32",
         "_cute_tanh_exact_f32x2",
+        "_cute_ctc_ldg_u32",
+        "_cute_ctc_ldg_u32x2",
+        "_cute_ctc_ldg_u32x4",
+        "_cute_ctc_ldg_f32x4_to_e4m3x4",
+        "_cute_ctc_ldg_f32x2_to_bf16x2",
+        "_cute_ctc_ldg_f32x2_to_fp16x2",
+        "_cute_ctc_stg_u32x4",
     }
 )
 # The ``cute`` entry points through which a body partitions a tile across
@@ -968,17 +978,47 @@ def _detect_specialized_mma_loop(
         candidates[0][1], config, inactive_root_block_ids=inactive_root_block_ids
     )
     assert root_mn_block_ids is not None
-    root_layout = _specialized_mma_root_thread_layout(root_mn_block_ids, config)
-    if root_layout is None:
-        return False
-    (
-        bm,
-        bn,
-        root_m_threads,
-        root_n_threads,
-        root_m_threads_explicit,
-        root_n_threads_explicit,
-    ) = root_layout
+    fixed_n = candidates[0][1].operands.rhs.rhs_fixed_n
+    if fixed_n is not None:
+        from .cute_mma import _tcgen05_root_m_threads
+        from .cute_mma import _tcgen05_root_n_threads
+
+        bm_raw = env.block_sizes[root_mn_block_ids[0]].from_config(config)
+        if not isinstance(bm_raw, int):
+            return False
+        if fixed_n.tiled_n_block_id is not None:
+            bn_raw = env.block_sizes[fixed_n.tiled_n_block_id].from_config(config)
+            if not isinstance(bn_raw, int):
+                return False
+            bm, bn = bm_raw, 2 * bn_raw
+        else:
+            bm, bn = bm_raw, fixed_n.width
+        m_req = env.config_spec.num_threads.config_get(
+            config.num_threads, root_mn_block_ids[0], 0
+        )
+        n_req = (
+            env.config_spec.num_threads.config_get(
+                config.num_threads, root_mn_block_ids[1], 0
+            )
+            if root_mn_block_ids[1] >= 0
+            else 0
+        )
+        root_m_threads_explicit = m_req > 0
+        root_n_threads_explicit = n_req > 0
+        root_m_threads = m_req if m_req > 0 else _tcgen05_root_m_threads(bm, bn)
+        root_n_threads = n_req if n_req > 0 else _tcgen05_root_n_threads(bn)
+    else:
+        root_layout = _specialized_mma_root_thread_layout(root_mn_block_ids, config)
+        if root_layout is None:
+            return False
+        (
+            bm,
+            bn,
+            root_m_threads,
+            root_n_threads,
+            root_m_threads_explicit,
+            root_n_threads_explicit,
+        ) = root_layout
     (bk,) = block_sizes
     if not isinstance(bk, int):
         return False
@@ -1955,6 +1995,18 @@ class CuteBackend(Backend):
                 f"{TCGEN05_SPLIT_K_CONFIG_KEY} > 1 requires the flat one-CTA "
                 "tcgen05 GEMM pipeline, which this kernel did not take"
             )
+        tile_factor_val = fn.config.get(TCGEN05_TILE_FACTOR_CONFIG_KEY, 1)
+        if (
+            isinstance(tile_factor_val, int)
+            and not isinstance(tile_factor_val, bool)
+            and tile_factor_val > 1
+            and not fn.cute_state.tcgen05.tile_factor_applied
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{TCGEN05_TILE_FACTOR_CONFIG_KEY} > 1 requires a tcgen05 staged "
+                "or reduction-sink epilogue, which this config did not take",
+            )
         grid_multiplier = fn.cute_state.lanes.launch_grid_multiplier
         item_group = fn.cute_state.lanes.attention_item_group
         if item_group != 1:
@@ -2021,8 +2073,11 @@ class CuteBackend(Backend):
         self, result: torch.fx.Node, source: torch.fx.Node, dims: tuple[int, ...]
     ) -> bool:
         from .full_reduction_owner import defer_full_logical_reduction
+        from .tcgen05.row_reduction import defer_2d_tile_reduction_sink
 
-        return defer_full_logical_reduction(result, source, dims)
+        return defer_full_logical_reduction(
+            result, source, dims
+        ) or defer_2d_tile_reduction_sink(result, source, dims)
 
     @property
     def warns_fast_math_unused(self) -> bool:
@@ -2544,9 +2599,15 @@ class CuteBackend(Backend):
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
         from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
         from .device_state import DEFERRED_TCGEN05_ROW_SCATTER
+        from .tcgen05.row_reduction import TCGEN05_2D_SINK_OWNER_KEY
 
         cute_state = cg.device_function.cute_state
         if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
+            staged = cute_state.tcgen05_staged_epilogue(
+                cg.device_function.codegen.codegen_graphs, node
+            )
+            if staged is not None and node in staged.owned_nodes:
+                return DEFERRED_TCGEN05_ROW_REDUCTION
             sink = cute_state.tcgen05_row_reduction_sink(
                 cg.device_function.codegen.codegen_graphs, node
             )
@@ -2557,6 +2618,12 @@ class CuteBackend(Backend):
             )
             if scatter_sink is not None and node in scatter_sink.owned:
                 return DEFERRED_TCGEN05_ROW_SCATTER
+        if node.meta.get(TCGEN05_2D_SINK_OWNER_KEY) is not None:
+            raise exc.BackendUnsupported(
+                self.name,
+                "multi-dimensional 2-D tile reduction was deferred for a "
+                "tcgen05 matmul epilogue sink that did not claim it",
+            )
         if cute_state.has_tcgen05_fragment_epilogue_plan:
             if cute_state.is_deferred_tcgen05_fragment_epilogue_node(node):
                 return DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
@@ -2849,9 +2916,17 @@ class CuteBackend(Backend):
 
         env = CompileEnvironment.current()
         m_axis = block_ids.index(specialized_mma_plan.m_block_id)
-        n_axis = block_ids.index(specialized_mma_plan.n_block_id)
+        n_axis = (
+            block_ids.index(specialized_mma_plan.n_block_id)
+            if specialized_mma_plan.n_block_id >= 0
+            else None
+        )
         m_block_size = block_sizes[m_axis]
-        n_block_size = block_sizes[n_axis]
+        n_block_size = (
+            specialized_mma_plan.fixed_n_width
+            if specialized_mma_plan.fixed_n_width is not None
+            else (block_sizes[n_axis] if n_axis is not None else None)
+        )
         # The generic SIMT budget above can resolve an automatic
         # M axis before this specialized plan is known. Preserve
         # the original auto setting: that temporary width is not
@@ -2868,18 +2943,19 @@ class CuteBackend(Backend):
             and isinstance(n_block_size, int)
             else num_threads_config[m_axis]
         )
-        root_n_threads = (
-            _tcgen05_root_n_threads(
-                int(n_block_size),
-                epi_warp_groups=launch_epi_warp_groups_knob(config),
-            )
-            if original_num_threads_config[n_axis] == 0
-            and isinstance(n_block_size, int)
-            else num_threads_config[n_axis]
-        )
         result = list(num_threads_config)
         result[m_axis] = root_m_threads
-        result[n_axis] = root_n_threads
+        if n_axis is not None:
+            root_n_threads = (
+                _tcgen05_root_n_threads(
+                    int(n_block_size),
+                    epi_warp_groups=launch_epi_warp_groups_knob(config),
+                )
+                if original_num_threads_config[n_axis] == 0
+                and isinstance(n_block_size, int)
+                else num_threads_config[n_axis]
+            )
+            result[n_axis] = root_n_threads
         return result
 
     def free_iota_reductions(
@@ -3933,9 +4009,17 @@ class CuteBackend(Backend):
                 "select_small_alloc_class as _cute_select_small_alloc_class"
             ),
             "_cute_aux_copy_layout": "from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout",
+            "_cute_erf_exact_f32x2": (
+                "from helion._compiler.cute.epilogue_helpers import "
+                "erf_exact_f32x2 as _cute_erf_exact_f32x2"
+            ),
             "_cute_exp_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "exp_exact_f32x2 as _cute_exp_exact_f32x2"
+            ),
+            "_cute_stg_v2_f32": (
+                "from helion._compiler.cute.device.ptx import "
+                "stg_v2_f32 as _cute_stg_v2_f32"
             ),
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
@@ -4003,6 +4087,10 @@ class CuteBackend(Backend):
             "_cute_grouped_reduce_cluster_warp_online_pair": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster_warp_online_pair",
             "_cute_grouped_reduce_cluster_online_pair": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster_online_pair",
             "_cute_store_shared_remote_x4": "from helion._compiler.cute.cluster_helpers import store_shared_remote_x4 as _cute_store_shared_remote_x4",
+            "_cute_cluster_load_remote_f32": "from helion._compiler.cute.cluster_helpers import load_shared_remote_f32 as _cute_cluster_load_remote_f32",
+            "_cute_fence_release_shared_cluster": "from helion._compiler.cute.cluster_helpers import fence_release_shared_cluster as _cute_fence_release_shared_cluster",
+            "_cute_mbar_arrive_relaxed_cluster": "from helion._compiler.cute.cluster_helpers import mbar_arrive_relaxed_cluster as _cute_mbar_arrive_relaxed_cluster",
+            "_cute_mbar_wait_shared_cluster": "from helion._compiler.cute.cluster_helpers import mbar_wait_shared_cluster as _cute_mbar_wait_shared_cluster",
             "_cute_issue_clc_query_nomulticast": "from helion._compiler.cute.clc_helpers import issue_clc_query_nomulticast as _cute_issue_clc_query_nomulticast",
             "_cute_python_mod": "from helion._compiler.cute.integer_helpers import python_mod as _cute_python_mod",
             "_cute_flex_tanh": "from helion._compiler.cute.flex_score_mod_runtime import tanh_f32 as _cute_flex_tanh",
@@ -4057,6 +4145,13 @@ class CuteBackend(Backend):
             "_cute_store_u32x4_l2_evict_last": "from helion._compiler.cute.l2_policy import store_u32x4_l2_evict_last as _cute_store_u32x4_l2_evict_last",
             "_cute_store_u16x8_streaming": "from helion._compiler.cute.l2_policy import store_u16x8_streaming as _cute_store_u16x8_streaming",
             "_cute_store_u32x4_streaming": "from helion._compiler.cute.l2_policy import store_u32x4_streaming as _cute_store_u32x4_streaming",
+            "_cute_ctc_stg_u32x4": "from helion._compiler.cute.l2_policy import store_u32x4 as _cute_ctc_stg_u32x4",
+            "_cute_ctc_ldg_u32": "from helion._compiler.cute.l2_policy import load_u32_evict_first as _cute_ctc_ldg_u32",
+            "_cute_ctc_ldg_u32x2": "from helion._compiler.cute.l2_policy import load_u32x2_evict_first as _cute_ctc_ldg_u32x2",
+            "_cute_ctc_ldg_u32x4": "from helion._compiler.cute.l2_policy import load_u32x4_evict_first as _cute_ctc_ldg_u32x4",
+            "_cute_ctc_ldg_f32x4_to_e4m3x4": "from helion._compiler.cute.l2_policy import load_f32x4_to_e4m3x4_evict_first as _cute_ctc_ldg_f32x4_to_e4m3x4",
+            "_cute_ctc_ldg_f32x2_to_bf16x2": "from helion._compiler.cute.l2_policy import load_f32x2_to_bf16x2_evict_first as _cute_ctc_ldg_f32x2_to_bf16x2",
+            "_cute_ctc_ldg_f32x2_to_fp16x2": "from helion._compiler.cute.l2_policy import load_f32x2_to_fp16x2_evict_first as _cute_ctc_ldg_f32x2_to_fp16x2",
             "_cute_store_fp8e4m3fn_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e4m3fn_vec_streaming as _cute_store_fp8e4m3fn_vec_streaming",
             "_cute_store_fp8e5m2_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e5m2_vec_streaming as _cute_store_fp8e5m2_vec_streaming",
             "_cute_toolkit_grid_sync": "from helion._compiler.cute.cooperative_grid_op import toolkit_grid_sync as _cute_toolkit_grid_sync",
@@ -6496,6 +6591,7 @@ class CuteBackend(Backend):
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:
+        from .coalesced_transpose_copy import lower_coalesced_transpose_copy
         from .direct_affine_lowering import try_lower_direct_affine_root
         from .ordered_column_sum import lower_ordered_columns
         from .single_row_publication import partition_row_publication
@@ -6503,6 +6599,8 @@ class CuteBackend(Backend):
         from .warp_row_partition import partition_row_sums
 
         record_root_read_axes(codegen, grid_state, body)
+        if lower_coalesced_transpose_copy(codegen, grid_state, body):
+            return True
         if lower_ordered_columns(codegen, grid_state, body):
             return True
         partition_row_sums(codegen, grid_state, body)
@@ -6939,6 +7037,11 @@ class CuteBackend(Backend):
         from .lane_loops.markers import required_lane_reduce_owners
 
         return required_lane_reduce_owners(body)
+
+    def uniform_comparison_placeholder(
+        self, device_function: DeviceFunction
+    ) -> str | None:
+        return device_function.cute_state.uniform_comparison_marker
 
     def check_lane_loop_nest(self, state: DeviceLoopState) -> None:
         from .lane_loops.nest_check import check_lane_loop_nest

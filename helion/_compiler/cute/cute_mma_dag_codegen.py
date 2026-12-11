@@ -3590,6 +3590,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             if store.loop == loop.index and store.source == "carry_in":
                 self.emit_store(store)
         self.emit_region(loop.steps, loop.index, written)
+        if loop.index in self.early_prologues and loop.index not in self.early_issued:
+            # No step after the nested loop issued the next iteration's
+            # prologue (``emit_region``): the iteration's end does.
+            self.emit_early_prologue(loop.index)
         self.emit_carry_copies(loop)
         # The side loads of this iteration's own body load the next
         # iteration's values here (``prefetch_level``).

@@ -210,26 +210,34 @@ class TestCuteTcgen05EpiloguePackedF32x2(TestCase):
                 out[tm, tn] = (acc * 2.0).to(torch.bool) if from_float else acc <= 0.0
             return out
 
-        for label, fn, fn_args in (
-            (
-                "scalar_clamp",
-                mm_scalar_clamp,
-                (a, w, torch.empty((), dtype=torch.float32)),
-            ),
-            ("bare_bool", mm_bool_out, (a, w, False)),
+        with (
+            self.subTest(case="bare_bool"),
+            tcgen05_target(),
+            patch_target_facts(num_sm=152),
         ):
-            with (
-                self.subTest(case=label),
-                tcgen05_target(),
-                patch_target_facts(num_sm=152),
-            ):
-                bound_refused = helion.kernel(
-                    fn, backend="cute", static_shapes=True
-                )._bind_isolated(fn_args)
-                seeds_refused = bound_refused.config_spec.autotune_seed_configs()
-                self.assertTrue(seeds_refused)
-                with self.assertRaises(exc.BackendUnsupported):
-                    bound_refused.to_code(seeds_refused[0].config)
+            bound_refused = helion.kernel(
+                mm_bool_out, backend="cute", static_shapes=True
+            )._bind_isolated((a, w, False))
+            seeds_refused = bound_refused.config_spec.autotune_seed_configs()
+            self.assertTrue(seeds_refused)
+            with self.assertRaises(exc.BackendUnsupported):
+                bound_refused.to_code(seeds_refused[0].config)
+
+        # Scalar-only extremum (torch.clamp on rank-0 scalar tensor) is now
+        # supported via PointwiseLowering scalar fmax/fmin.
+        with (
+            self.subTest(case="scalar_clamp"),
+            tcgen05_target(),
+            patch_target_facts(num_sm=152),
+        ):
+            bound_clamp = helion.kernel(
+                mm_scalar_clamp, backend="cute", static_shapes=True
+            )._bind_isolated((a, w, torch.empty((), dtype=torch.float32)))
+            seeds_clamp = bound_clamp.config_spec.autotune_seed_configs()
+            self.assertTrue(seeds_clamp)
+            code_clamp = bound_clamp.to_code(seeds_clamp[0].config)
+            self.assertIn("tcgen05_tma_store", code_clamp)
+            self.assertIn("cute.arch.fmax(", code_clamp)
 
         # Explicit float -> torch.bool terminal cast is now supported via uint8 TMA store.
         with (

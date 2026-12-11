@@ -40,6 +40,7 @@ from ..dense_aligned_n import carrier_n
 from ..dense_aligned_n import dense_aligned_n_block_m
 from ..dense_aligned_n import dense_aligned_n_block_ms
 from ..dense_aligned_n import dense_aligned_n_defaults
+from ..dense_aligned_n import dense_aligned_n_fp8_general_pair256
 from ..dense_aligned_n import dense_aligned_n_mn_b_width
 from ..dense_aligned_n import dense_aligned_n_plan
 from ..dense_aligned_n import dense_aligned_n_sixteen_bit
@@ -99,6 +100,7 @@ from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_PERSISTENT_BLOCKED
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -193,11 +195,15 @@ def register_mma_analysis(
     explicit_epi_tile_compatible: bool,
     leading_work_multiplier: int = 1,
     fixed_block_sizes: tuple[int | None, int | None, int | None] = (None, None, None),
+    fixed_n_width: int | None = None,
 ) -> None:
     """Record semantic axes from the structurally accepted MMA candidate."""
     assert state.matmul_block_ids is None, "tcgen05 MMA analysis registered twice"
     state.matmul_block_ids = (m_block_id, n_block_id, k_block_id)
     state.matmul_compile_time_static_extents = compile_time_static_extents
+    if fixed_n_width is not None:
+        m_f, _, k_f = fixed_block_sizes
+        fixed_block_sizes = (m_f, fixed_n_width, k_f)
     state.matmul_fixed_block_sizes = fixed_block_sizes
     state.matmul_input_dtype = input_dtype
     state.matmul_has_leading_passthrough = has_leading_passthrough
@@ -639,6 +645,23 @@ def materialized_operand_pdl_supported(
     )
 
 
+def _widened_fixed_tile(
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    axis_pos: int,
+    fixed: int,
+) -> int:
+    tf = state.tile_factor
+    if tf is not None:
+        factor = config.get(TCGEN05_TILE_FACTOR_CONFIG_KEY, 1)
+        if isinstance(factor, int) and not isinstance(factor, bool) and factor > 1:
+            if (axis_pos == 0 and tf.axis == "m") or (axis_pos == 1 and tf.axis == "n"):
+                return tf.logical_size * tf.paired_scale * factor
+            if axis_pos == 1 and tf.secondary_block_id is not None:
+                return tf.secondary_logical_size * factor
+    return fixed
+
+
 def _matmul_config_view(
     state: CuteTcgen05Config,
     config: dict[str, object],
@@ -684,7 +707,7 @@ def _matmul_config_view(
                 return None
             view_blocks: list[object] = list(block_sizes)
             resolved: list[int] = []
-            for index, fixed in specs:
+            for axis_pos, (index, fixed) in enumerate(specs):
                 if index is not None:
                     if index >= len(block_sizes):
                         return None
@@ -692,7 +715,9 @@ def _matmul_config_view(
                 else:
                     assert fixed is not None
                     resolved.append(len(view_blocks))
-                    view_blocks.append(fixed)
+                    view_blocks.append(
+                        _widened_fixed_tile(state, config, axis_pos, fixed)
+                    )
             return view_blocks, resolved[0], resolved[1], resolved[2]
     if indices is None:
         return None
@@ -714,14 +739,14 @@ def _matmul_config_tiles(
     specs = _matmul_axis_specs(state)
     if specs is not None and isinstance(block_sizes, list):
         tiles: list[object] = []
-        for index, fixed in specs:
+        for axis_pos, (index, fixed) in enumerate(specs):
             if index is not None:
                 if index >= len(block_sizes):
                     return None
                 tiles.append(block_sizes[index])
             else:
                 assert fixed is not None
-                tiles.append(fixed)
+                tiles.append(_widened_fixed_tile(state, config, axis_pos, fixed))
         return tiles[0], tiles[1], tiles[2]
     if (
         state.matmul_block_ids is None
@@ -762,27 +787,39 @@ def region_has_exact_aux(state: CuteTcgen05Config, region: int) -> bool:
 
 
 def region_has_ring_aux(state: CuteTcgen05Config, region: int) -> bool:
-    """Whether GEMM launch ``region``'s epilogue reads an operand a staged
-    aux ring (``tma``, ``epi_tma``) carries: an exact-shape one other
-    than a boolean mask, which stays on the direct read
-    (``stages_through_epi_tma_ring``); False without the single-output
-    allocation proof that records it."""
+    """Whether GEMM launch ``region``'s epilogue reads an operand the
+    epilogue-issued ``epi_tma`` aux ring carries: any exact-shape operand
+    admitted by ``stages_through_epi_tma_ring`` (including rank-3 boolean
+    masks and sole row-aligned rank-2 boolean masks staged as
+    ``cutlass.Uint8``); False
+    without the single-output allocation proof that records it."""
     facts = _region_output_facts(state, region)
     return facts is not None and bool(facts.ring_aux_itemsizes)
 
 
+def producer_ring_aux_mask_only(state: CuteTcgen05Config) -> bool:
+    """Whether the kernel's exact-shape operands are all excluded from the
+    producer-warp ``tma`` ring (``stages_through_smem_ring``, which excludes
+    boolean masks and rank-3 tensors even though ``epi_tma`` stages them)."""
+    rowvec = state.rowvec_aux_facts
+    return (
+        rowvec is not None
+        and bool(rowvec.exact_aux_itemsizes)
+        and not rowvec.producer_ring_aux_itemsizes
+    )
+
+
 def exact_aux_mask_only(state: CuteTcgen05Config) -> bool:
-    """Whether the kernel's exact-shape operands are all boolean masks,
-    which no staged aux ring (``tma``, ``epi_tma``) carries: a mask stays
-    on the direct read (``stages_through_epi_tma_ring``), so codegen would
-    find nothing to stage. The single-output allocation proof answers,
-    else the row-vector store facts (computed for every analyzed store, a
-    second output's too). False without facts, and without exact-shape
+    """Whether the kernel's exact-shape operands are all excluded from the
+    epilogue-issued ``epi_tma`` ring (``stages_through_epi_tma_ring``, which
+    stages rank-3 boolean masks and sole row-aligned rank-2 boolean masks as
+    ``cutlass.Uint8`` while keeping unaligned-stride or companion rank-2 masks
+    on direct register reads). The single-output allocation proof
+    answers, else the row-vector store facts (computed for every analyzed store,
+    a second output's too). False without facts, and without exact-shape
     operands -- so ``not exact_aux_mask_only()`` alone does not mean an
     operand rides the ring: each staged mode's gate also requires
-    ``exact_shape_aux_kernel_detected`` (a bias-only kernel's codegen
-    refuses the producer ring; a kernel with no auxiliary read ignores
-    the mode)."""
+    ``exact_shape_aux_kernel_detected``."""
     facts = state.pipeline_smem_facts
     if facts is not None:
         return bool(facts.exact_aux_itemsizes) and not facts.ring_aux_itemsizes
@@ -1050,7 +1087,27 @@ def _matmul_search_bounds(
     ):
         if _config_block_index(state, axis) is None:
             assert fixed is not None
-            bounds.append((fixed, fixed))
+            tf = state.tile_factor
+            if tf is not None and tf.block_id == axis and tf.allowed_factors:
+                unit = tf.logical_size * tf.paired_scale
+                bounds.append(
+                    (
+                        unit * min(tf.allowed_factors),
+                        unit * max(tf.allowed_factors),
+                    )
+                )
+            elif (
+                tf is not None and tf.secondary_block_id == axis and tf.allowed_factors
+            ):
+                sec_unit = tf.secondary_logical_size
+                bounds.append(
+                    (
+                        sec_unit * min(tf.allowed_factors),
+                        sec_unit * max(tf.allowed_factors),
+                    )
+                )
+            else:
+                bounds.append((fixed, fixed))
             continue
         spec = state.config_spec.block_sizes.block_id_lookup(axis)
         if spec.bounded_by_block_id is not None:
@@ -1657,6 +1714,18 @@ def _dense_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
     return admitted[0] if admitted else dense_aligned_n_block_m(facts.input_dtype)
 
 
+def _dense_aligned_n_fp8_general_pair256(state: CuteTcgen05Config) -> bool:
+    """Whether ``state`` uses the FP8 general-epilogue 256-row aligned-N path."""
+    facts = state.dense_gemm_facts
+    return (
+        facts is not None
+        and dense_aligned_n_fp8_general_pair256(
+            facts.input_dtype, extended_epilogue=facts.extended_epilogue
+        )
+        and TCGEN05_TWO_CTA_BLOCK_M in _dense_aligned_n_block_ms(state)
+    )
+
+
 def _dense_aligned_n_block_ms(state: CuteTcgen05Config) -> tuple[int, ...]:
     """The family's pair Ms (``dense_aligned_n_block_ms``) inside the search's
     M bounds, the default first: the pair Ms its search keeps when it samples
@@ -1674,9 +1743,11 @@ def _dense_aligned_n_block_ms(state: CuteTcgen05Config) -> tuple[int, ...]:
             n=facts.shape[1],
             output_column_major=facts.output_column_major,
             plain_epilogue=facts.plain_epilogue,
+            extended_epilogue=facts.extended_epilogue,
             m_paired=_dense_aligned_n_m_paired(state),
         )
         if low <= bm <= high
+        and not (state.has_col_reduction_sink and bm != TCGEN05_TWO_CTA_BLOCK_M)
     )
 
 
@@ -1693,6 +1764,11 @@ def _dense_aligned_n_surface(
         batched=dense is not None and dense.batch is not None,
     )
     _drop_inactive_direct_entry_controls(state, values)
+    if values.get("cute_split_k_schedule") == "legacy":
+        # ``split_k_cluster_config.normalize_cluster_schedule`` drops the
+        # legacy default; keeping it here would break repair fixed-point when
+        # an aligned-N trial falls back to ``tile_n=0``.
+        values.pop("cute_split_k_schedule", None)
     if state.dense_gemm_facts is not None and state.dense_gemm_facts.leading_batch:
         # (``dense_aligned_n_plan``: a batch keeps its own grid order)
         values.pop("loop_orders")
@@ -1844,6 +1920,19 @@ def _dense_aligned_n_width_plans(
     ):
         return
     yield from _dense_aligned_n_proved_plans(state, width)
+    if (
+        search
+        and _dense_aligned_n_fp8_general_pair256(state)
+        and any(
+            ranked == width
+            for _cost, ranked in _dense_aligned_n_clipped_ranking(
+                state, TCGEN05_TWO_CTA_BLOCK_M, search=True
+            )
+        )
+    ):
+        yield from _dense_aligned_n_proved_plans(
+            state, width, block_m=TCGEN05_TWO_CTA_BLOCK_M
+        )
     m_pair = 2 * TCGEN05_TWO_CTA_BLOCK_M
     if (
         search
@@ -1918,6 +2007,14 @@ def _dense_aligned_n_proved_plans(
     if block_m is None:
         block_m = _dense_aligned_n_block_m(state)
     sixteen_bit = _dense_aligned_n_sixteen_bit(state)
+    fp8_pair256 = (
+        facts is not None
+        and dense_aligned_n_fp8_general_pair256(
+            facts.input_dtype, extended_epilogue=facts.extended_epilogue
+        )
+        and block_m == TCGEN05_TWO_CTA_BLOCK_M
+    )
+    pair256_clipped_ok = sixteen_bit or fp8_pair256
     if (
         not state.search_enabled
         or facts is None
@@ -1933,9 +2030,10 @@ def _dense_aligned_n_proved_plans(
             and not dense_aligned_n_mn_b_width(width, facts.input_dtype.itemsize)
         )
         # dense_aligned_n_plan needs a physical width that divides N and
-        # pair-M tiles that divide M (the 16-bit pair: its TMA store clips
-        # a partial last N tile, and a partial last M tile over whole K
-        # tiles); skip widths that cannot qualify.
+        # pair-M tiles that divide M (the 16-bit pair and FP8 256-row pair:
+        # their TMA stores clip a partial last N tile, and 16-bit clips a
+        # partial last M tile over whole K tiles); skip widths that cannot
+        # qualify.
         or (
             facts.shape[0] % block_m
             and not (
@@ -1943,7 +2041,7 @@ def _dense_aligned_n_proved_plans(
                 and facts.shape[2] % DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K == 0
             )
         )
-        or (facts.shape[1] % width and not sixteen_bit)
+        or (facts.shape[1] % width and not pair256_clipped_ok)
         or not _tcgen05_mma_impl_allowed()
     ):
         return
@@ -1963,8 +2061,14 @@ def _dense_aligned_n_proved_plans(
         and bool(state.pipeline_smem_facts.ring_aux_itemsizes)
     ):
         aux_modes = (TCGEN05_AUX_LOAD_MODE_SIMT, TCGEN05_AUX_LOAD_MODE_EPI_TMA)
-    for bk in (DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,) if sixteen_bit else (64, 128):
-        for acc_stages in (2,) if sixteen_bit else (2, 1):
+    bks = (
+        (DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,)
+        if sixteen_bit
+        else ((128,) if fp8_pair256 else (64, 128))
+    )
+    acc_choices = (2,) if pair256_clipped_ok else (2, 1)
+    for bk in bks:
+        for acc_stages in acc_choices:
             for aux_mode in aux_modes:
                 values: dict[str, Any] = {
                     **_dense_aligned_n_surface(state, acc_stages=acc_stages),
@@ -2043,12 +2147,14 @@ def _dense_aligned_n_clipped_widths(
     facts = state.dense_gemm_facts
     bounds = _dense_aligned_n_bounds(state)
     default_block_m = _dense_aligned_n_block_m(state)
+    fp8_pair256_search = search and _dense_aligned_n_fp8_general_pair256(state)
     if (
         facts is None
         or bounds is None
         or default_block_m is None
-        # FP8 takes whole N tiles only (``dense_aligned_n_plan``)
-        or not _dense_aligned_n_sixteen_bit(state)
+        # FP8 M128 takes whole N tiles only; FP8 M256 clipped search is
+        # admitted separately (``dense_aligned_n_plan``).
+        or (not _dense_aligned_n_sixteen_bit(state) and not fp8_pair256_search)
     ):
         return frozenset()
     # everything the proofs below read
@@ -2063,11 +2169,14 @@ def _dense_aligned_n_clipped_widths(
     cached = state._dense_aligned_n_clipped_cache.get(search)
     if cached is not None and cached[0] == key:
         return cached[1]
+    rank_block_ms = (
+        (TCGEN05_TWO_CTA_BLOCK_M,)
+        if fp8_pair256_search and not _dense_aligned_n_sixteen_bit(state)
+        else (_dense_aligned_n_block_ms(state) if search else (default_block_m,))
+    )
     widths = frozenset(
         width
-        for block_m in (
-            _dense_aligned_n_block_ms(state) if search else (default_block_m,)
-        )
+        for block_m in rank_block_ms
         for _cost, width in _dense_aligned_n_clipped_ranking(
             state, block_m, search=search
         )
@@ -2627,14 +2736,22 @@ def project_dense_aligned_n_codegen(state: CuteTcgen05Config, config: Config) ->
         )
     assert specs is not None
     blocks = list(config.block_sizes)
-    for (index, fixed), value in zip(specs, plan.physical_tile, strict=True):
+    for axis_pos, ((index, fixed), value) in enumerate(
+        zip(specs, plan.physical_tile, strict=True)
+    ):
         if index is not None:
             blocks[index] = value
-        elif fixed != value:
-            raise InvalidConfig(
-                f"physical N projection tile {plan.physical_tile} conflicts with "
-                f"pinned block size {fixed}"
+        else:
+            effective_fixed = (
+                _widened_fixed_tile(state, config.config, axis_pos, fixed)
+                if isinstance(fixed, int)
+                else fixed
             )
+            if effective_fixed != value:
+                raise InvalidConfig(
+                    f"physical N projection tile {plan.physical_tile} conflicts with "
+                    f"pinned block size {effective_fixed}"
+                )
     return Config.from_dict(config.config | {"block_sizes": blocks})
 
 

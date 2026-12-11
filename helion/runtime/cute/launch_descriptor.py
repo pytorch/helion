@@ -433,11 +433,20 @@ def _compiled_dtypes(
             output = (
                 "cutlass.Boolean"
                 if bool(plan.get("d_bool_storage"))
-                else plan.get("output_dtype")
+                else (
+                    "cutlass.Uint8"
+                    if bool(plan.get("d_fp4_storage"))
+                    else plan.get("output_dtype")
+                )
             )
             named = [(plan.get("d_idx"), output)]
         elif kind == "tcgen05_aux_tma":
-            named = [(plan.get("c_idx"), plan.get("input_dtype"))]
+            aux_dtype = (
+                "cutlass.Boolean"
+                if bool(plan.get("c_bool_storage"))
+                else plan.get("input_dtype")
+            )
+            named = [(plan.get("c_idx"), aux_dtype)]
         elif kind in ATTENTION_PLAN_KINDS:
             attention = plan.get("dtype")
             named = [

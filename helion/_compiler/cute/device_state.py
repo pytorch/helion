@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from .published_scalars import PublishedScalarRequest
     from .register_producers import RegisterProducerRequest
     from .signed_bitfield import SignedBytePacket
+    from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
     from .tcgen05_lifecycle import Tcgen05LifecycleContext
@@ -1066,13 +1067,29 @@ class CuteDeviceFunctionState:
         plan = self.tcgen05.fragment_epilogue_plan
         return plan is not None and node in plan.owned_nodes
 
+    def tcgen05_staged_epilogue(
+        self, graphs: Sequence[GraphInfo], node: Node
+    ) -> Tcgen05StagedEpilogue | None:
+        """The unified staged/sub-group epilogue plan of a registered tcgen05
+        matmul whose store or owned node ``node`` is."""
+        from .tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+
+        tcgen05 = self.tcgen05
+        for anchor in tcgen05.matmul_fx_nodes - tcgen05.staged_epilogues.keys():
+            plan = analyze_tcgen05_staged_epilogue(graphs, anchor)
+            tcgen05.staged_epilogues[anchor] = plan
+            if plan is not None:
+                for owned in (*plan.all_store_nodes, *plan.owned_nodes):
+                    tcgen05.staged_epilogue_of[owned] = plan
+        return tcgen05.staged_epilogue_of.get(node)
+
     def tcgen05_row_reduction_sink(
         self, graphs: Sequence[GraphInfo], node: Node
     ) -> Tcgen05RowReductionSink | None:
         """The row-reduction sink of a registered tcgen05 matmul whose store
         or owned node ``node`` is. A matmul registers before its epilogue
         lowers, so the sinks of each are analyzed once, when first asked."""
-        from .cute_mma import _trace_mma_to_stores
+        from .cute_mma import _trace_mma_tile_stores
         from .tcgen05.row_reduction import tcgen05_row_reduction_rides
         from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
@@ -1085,7 +1102,7 @@ class CuteDeviceFunctionState:
                     tcgen05.row_reduction_sink_of[owned] = sink
             if sinks:
                 rides = tcgen05_row_reduction_rides(
-                    sinks, _trace_mma_to_stores(anchor, list(graphs)) or ()
+                    sinks, tuple(_trace_mma_tile_stores(anchor, list(graphs)) or ())
                 )
                 tcgen05.row_reduction_rides.update(rides)
                 for sink in sinks:

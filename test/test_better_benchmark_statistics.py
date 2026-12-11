@@ -509,6 +509,12 @@ def test_the_block_moments_are_taken_about_a_pivot(repro: str) -> None:
     assert torch.isfinite(partials[0][:2, INFINITY]).all()
 
 
+# A port's forward compiles up to four kernels cold.  On CI's Intel GPU job,
+# which gives a test 60 s, the slowest port lost its worker three times when
+# two jobs shared one machine (pytest-timeout exits the worker, which xdist
+# reports as a crash with no traceback): the limit the A10G, MI350X and CuTe
+# jobs give every test.
+@pytest.mark.timeout(180)
 @onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", list(PORTS))
 def test_forward_returns_the_graphs_statistics_rounded_once(repro: str) -> None:

@@ -51,7 +51,12 @@ _CASTS = {
         "Float64",
     )
 }
-_STORES = {"_cute_store_u16_vec", "_cute_store_u32_vec"}
+_STORES = {
+    "_cute_store_u16_vec",
+    "_cute_store_u32_vec",
+    "_cute_store_fp8e4m3fn_vec",
+    "_cute_store_fp8e5m2_vec",
+}
 _COLLECTIVES = {
     "cute.arch.sync_threads",
     "cute.arch.warp_reduction_sum",

@@ -35,6 +35,8 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.cute.memory_ops import bool_reduction_row_blocks
+from helion._testing import DEVICE
+from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_sweep_kernels import scaled_workspace_config
@@ -156,6 +158,126 @@ def test_written_tensor_stays_behind_the_raw_barrier() -> None:
     assert _loads(reduce, "grad") == (1, 0)
     assert "cute.arch.sync_threads()" in consume
     assert _loads(consume, "grad") == (0, 1)
+
+
+def _two_loop_raw_hoist(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    out0: torch.Tensor,
+    out1: torch.Tensor,
+) -> None:
+    """Two sibling inner ``hl.tile`` loops where loop 1 writes ``out0`` and
+    loop 2 reads ``out0`` back while writing only disjoint ``out1``."""
+    for tile_b in hl.tile(x.size(0), block_size=1):
+        for tile_n in hl.tile(x.size(1)):
+            out0[tile_b, tile_n] = x[tile_b, tile_n] * 2.0
+        for tile_n in hl.tile(x.size(1)):
+            out1[tile_b, tile_n] = out0[tile_b, tile_n] + scale[tile_b, tile_n]
+
+
+def _two_loop_raw_aliased(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    out0: torch.Tensor,
+) -> None:
+    """Loop 2 both reads and overwrites ``out0``, so its RAW barrier cannot
+    hoist above loop 2."""
+    for tile_b in hl.tile(x.size(0), block_size=1):
+        for tile_n in hl.tile(x.size(1)):
+            out0[tile_b, tile_n] = x[tile_b, tile_n] * 2.0
+        for tile_n in hl.tile(x.size(1)):
+            out0[tile_b, tile_n] = out0[tile_b, tile_n] + scale[tile_b, tile_n]
+
+
+def test_sibling_tile_loop_raw_barrier_hoists_only_when_loop_writes_disjoint() -> None:
+    # Disjoint loop 2 hoists ``sync_threads()`` above loop 2 (zero barriers
+    # inside either ``for`` loop) and vectorizes ``out0`` loads in loop 2.
+    k_disjoint = helion.kernel(_two_loop_raw_hoist, backend="cute", static_shapes=True)
+    args_d = (
+        torch.empty(4, 4096, dtype=torch.float32),
+        torch.empty(4, 4096, dtype=torch.float32),
+        torch.empty(4, 4096, dtype=torch.float32),
+        torch.empty(4, 4096, dtype=torch.float32),
+    )
+    with mock_cuda_unavailable():
+        bound_d = cpu_bind(k_disjoint, args_d)
+        cfg_d = bound_d.config_spec.normalized_config(
+            helion.Config(
+                block_sizes=[512, 512],
+                num_threads=[128, 128],
+                cute_vector_widths=[1, 4, 4],
+            )
+        )
+        code_d = bound_d.to_code(cfg_d)
+    assert code_d.count("cute.arch.sync_threads()") == 1, code_d
+    tree_d = ast.parse(code_d)
+    kdef_d = next(
+        n
+        for n in tree_d.body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("_helion_")
+    )
+    loops_d = [n for n in kdef_d.body if isinstance(n, ast.For)]
+    assert len(loops_d) == 2
+    assert all("cute.arch.sync_threads()" not in ast.unparse(lp) for lp in loops_d), (
+        code_d
+    )
+    assert "cute.arch.load(out0.iterator" in ast.unparse(loops_d[1]), code_d
+
+    # When loop 2 writes ``out0`` itself, the barrier stays inside loop 2.
+    k_alias = helion.kernel(_two_loop_raw_aliased, backend="cute", static_shapes=True)
+    args_a = (
+        torch.empty(4, 4096, dtype=torch.float32),
+        torch.empty(4, 4096, dtype=torch.float32),
+        torch.empty(4, 4096, dtype=torch.float32),
+    )
+    with mock_cuda_unavailable():
+        bound_a = cpu_bind(k_alias, args_a)
+        cfg_a = bound_a.config_spec.normalized_config(
+            helion.Config(
+                block_sizes=[512, 512],
+                num_threads=[128, 128],
+                cute_vector_widths=[1, 4, 4],
+            )
+        )
+        code_a = bound_a.to_code(cfg_a)
+    tree_a = ast.parse(code_a)
+    kdef_a = next(
+        n
+        for n in tree_a.body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("_helion_")
+    )
+    loops_a = [n for n in kdef_a.body if isinstance(n, ast.For)]
+    assert any("cute.arch.sync_threads()" in ast.unparse(lp) for lp in loops_a), code_a
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_sibling_tile_loop_raw_barrier_hoist_matches_eager() -> None:
+    """GPU numerics check for hoisting a sibling ``hl.tile`` loop's RAW
+    barrier into ``outer_prefix``."""
+    torch.manual_seed(0)
+    a = torch.randn(4, 4096, device=DEVICE, dtype=torch.bfloat16)
+    b = torch.randn(4, 4096, device=DEVICE, dtype=torch.bfloat16)
+    mid = torch.empty_like(a)
+    dst = torch.empty_like(a)
+    k = helion.kernel(
+        _two_loop_raw_hoist, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    bound = k.bind((a, b, mid, dst))
+    cfg = bound.config_spec.normalized_config(
+        helion.Config(
+            block_sizes=[1024, 1024],
+            num_threads=[128, 128],
+            cute_vector_widths=[1, 8, 8],
+        )
+    )
+    code = bound.to_code(cfg)
+    assert code.count("cute.arch.sync_threads()") == 1, code
+    bound.compile_config(cfg)(a, b, mid, dst)
+    expected_mid = (a.float() * 2.0).to(torch.bfloat16)
+    expected_dst = (expected_mid.float() + b.float()).to(torch.bfloat16)
+    torch.testing.assert_close(mid, expected_mid)
+    torch.testing.assert_close(dst, expected_dst)
 
 
 def test_register_reloads_serve_the_consume_sweep_from_the_packets() -> None:

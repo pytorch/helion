@@ -47,12 +47,14 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import shape_env_var_hints
 from ..inductor_lowering_extra import patch_inductor_lowerings
 from . import grouped_static_tail
+from .aux_tensor import _tcgen05_aux_detector_mma_nodes
 from .aux_tensor import host_function_has_tcgen05_aux_kernel_pattern
 from .aux_tensor import host_function_has_tcgen05_col_reduction_sink
 from .aux_tensor import host_function_has_tcgen05_exact_shape_aux_kernel_pattern
 from .aux_tensor import host_function_has_tcgen05_non_broadcast_aux_load
 from .aux_tensor import host_function_matmul_has_non_tcgen05_operand
 from .aux_tensor import host_function_tcgen05_aux_loads_on_every_store
+from .aux_tensor import host_function_tcgen05_col_reduction_sink_count
 from .aux_tensor import host_function_tcgen05_rowvec_aux_facts
 from .block_scaled_config import batched_projection_shape
 from .block_scaled_config import possible_row_placement
@@ -63,6 +65,8 @@ from .tcgen05.row_scatter import tcgen05_row_scatter_owned_atomics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    import torch
 
     from ...autotuner.config_spec import ConfigSpec
     from ...runtime.config import Config
@@ -180,19 +184,33 @@ def record_host_structural_facts(
         CompileEnvironment.current().settings.split_k_reduction
     )
     # Codegen refuses an atomic beside the warp roles
-    # (``reject_atomics_beside_warp_roles``); the seeds read this. Relaxed
-    # ``hl.atomic_add`` row-scatter sinks run inside the epilogue warp role,
-    # so they do not count as stray atomics beside the roles.
-    owned_scatter_atomics = tcgen05_row_scatter_owned_atomics(
-        host_function.device_ir.graphs
-    )
-    config_spec.tcgen05.kernel_has_atomics = any(
-        node.op == "call_function"
-        and node.target in ATOMIC_OPS
-        and node not in owned_scatter_atomics
-        for graph in host_function.device_ir.graphs
-        for node in graph.graph.nodes
-    )
+    # (``reject_atomics_beside_warp_roles``), except relaxed ``hl.atomic_add``
+    # row-scatter sinks and row-reduction sinks owned by the epilogue role.
+    if host_function.device_ir.has_atomic_ops():
+        from .cute_mma import _host_function_tma_proof_scope
+        from .tcgen05.row_reduction import tcgen05_row_reduction_atomic_nodes
+
+        graphs = host_function.device_ir.graphs
+        owned_atomic_sinks: set[torch.fx.Node] = set(
+            tcgen05_row_scatter_owned_atomics(graphs)
+        )
+        mma_nodes = list(_tcgen05_aux_detector_mma_nodes(graphs))
+        if len(mma_nodes) == 1:
+            with _host_function_tma_proof_scope(
+                CompileEnvironment.current(), host_function
+            ):
+                owned_atomic_sinks.update(
+                    tcgen05_row_reduction_atomic_nodes(graphs, mma_nodes)
+                )
+        config_spec.tcgen05.kernel_has_atomics = any(
+            node.op == "call_function"
+            and node.target in ATOMIC_OPS
+            and node not in owned_atomic_sinks
+            for graph in graphs
+            for node in graph.graph.nodes
+        )
+    else:
+        config_spec.tcgen05.kernel_has_atomics = False
     config_spec.tcgen05.exact_shape_aux_kernel_detected = (
         host_function_has_tcgen05_exact_shape_aux_kernel_pattern(host_function)
     )
@@ -216,6 +234,14 @@ def record_host_structural_facts(
     config_spec.tcgen05.has_col_reduction_sink = (
         host_function_has_tcgen05_col_reduction_sink(host_function)
     )
+    config_spec.tcgen05.col_reduction_sink_count = (
+        host_function_tcgen05_col_reduction_sink_count(host_function)
+    )
+    if (
+        config_spec.tcgen05.has_col_reduction_sink
+        and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128
+    ):
+        config_spec.tcgen05.cluster_m2_search_constraints = None
 
 
 def begin_codegen(bound: BoundKernel[Any]) -> None:

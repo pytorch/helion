@@ -500,10 +500,10 @@ class Config(Mapping[str, object]):
                 sign and payload bits) a NaN result is: without the selects
                 an fp32 chain over widened half-precision lanes can run in
                 half-precision instructions.  Off by default;
-                offered to the autotuner on pointwise kernels (no reduction,
-                matmul or atomic) with a load through a computed or gathered
-                coordinate or with an ``extra_mask``, and elsewhere rejected
-                (an explicit False is dropped).
+                offered to the autotuner on kernels without a matmul that
+                have a load through a computed or gathered coordinate or
+                with an ``extra_mask``, and elsewhere rejected (an explicit
+                False is dropped).
             cute_fmnmx_extrema: Lower an fp32 ``torch.maximum`` /
                 ``torch.minimum`` (and the ``relu`` and ``clamp`` beside it)
                 to the single NaN-propagating instruction the extremum
@@ -675,12 +675,19 @@ class Config(Mapping[str, object]):
                 shapes; a block with a partial tile keeps its direct stores,
                 and where the proof fails the code is the knob-off code.
                 One barrier and ``tile elements x element size`` bytes of
-                shared memory per block (at most 48 KiB).  Off by default;
+                shared memory per block, plus gaps of one to four packets
+                where the output's own layout would send a warp's stores to
+                one shared-memory bank (rows a multiple of 128 bytes apart):
+                at most 48 KiB, gaps included.  Off by default;
                 offered to the autotuner on kernels with static shapes that
                 gather a flattened tensor along one tile and store along
-                another (bf16, fp16, fp32, int16 or int32 tensors), without
-                a matmul, and elsewhere rejected (an explicit False is
-                dropped).
+                another, and on pointwise kernels that store one tensor of
+                rank 3 or more, every dim a tile's, beside a load over the
+                same tiles (the structure of a layout change such as NCHW
+                to channels-last, which the knob is for; there the
+                autotuner searches ``cute_vloop_sink`` too), for bf16, fp16,
+                fp32, int16 or int32 tensors, without a matmul, and
+                elsewhere rejected (an explicit False is dropped).
             cute_staged_load: Stage transposed loads and uncoalesced scalar
                 stores of a pointwise kernel through shared-memory images of
                 each block's footprint: for staged inputs, the block copies

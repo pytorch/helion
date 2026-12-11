@@ -97,9 +97,20 @@ def carrier_n(physical_n: int) -> int:
     return 1 << (physical_n - 1).bit_length()
 
 
+def dense_aligned_n_fp8_general_pair256(
+    input_dtype: torch.dtype, *, extended_epilogue: bool
+) -> bool:
+    """Whether an FP8 GEMM uses the 256-row CTA-pair aligned-N path
+    (``bm=256, bk=128``): general fused epilogues (``extended_epilogue=True``)
+    only, leaving plain and scale-only FP8 GEMMs on the 128-row pair."""
+    return input_dtype == torch.float8_e4m3fn and extended_epilogue
+
+
 def dense_aligned_n_block_m(input_dtype: torch.dtype) -> int | None:
-    """Pair M of the family: the paired M128 FP8 instruction (64 rows per
-    CTA), or the paired M256 instruction for 16-bit inputs (128 rows per CTA)."""
+    """Default pair M of the family: the paired M128 FP8 instruction (64 rows
+    per CTA; general FP8 fused epilogues also admit the M256 pair via
+    ``dense_aligned_n_block_ms``), or the paired M256 instruction for 16-bit
+    inputs (128 rows per CTA)."""
     if input_dtype == torch.float8_e4m3fn:
         return 128
     if dense_aligned_n_sixteen_bit(input_dtype):
@@ -113,12 +124,15 @@ def dense_aligned_n_block_ms(
     n: int,
     output_column_major: bool,
     plain_epilogue: bool,
+    extended_epilogue: bool = False,
     m_paired: bool = False,
 ) -> tuple[int, ...]:
     """Every pair M of the family, the default (``dense_aligned_n_block_m``)
-    first. A plain 16-bit pair over a row-major output whose N one pair tile
-    spans (at most 256 columns) also runs the paired M128 instruction, each
-    CTA 64 rows of the tile (as the 128-row pairs of
+    first. FP8 general fused epilogues (``extended_epilogue=True``) also run
+    the 256-row CTA pair (``bm=256, bk=128``), leaving plain and scale-only
+    FP8 GEMMs on the 128-row pair. A plain 16-bit pair over a row-major output
+    whose N one pair tile spans (at most 256 columns) also runs the paired M128
+    instruction, each CTA 64 rows of the tile (as the 128-row pairs of
     ``tcgen05_config.repair.plain_pair128_widths`` do, plain GEMMs only),
     where the 256-row pairs read A once per N tile but quantize M or the wave
     badly. bf16 25216x192x768
@@ -154,6 +168,10 @@ def dense_aligned_n_block_ms(
         return ()
     block_ms = [block_m]
     sixteen_bit = dense_aligned_n_sixteen_bit(input_dtype)
+    if dense_aligned_n_fp8_general_pair256(
+        input_dtype, extended_epilogue=extended_epilogue
+    ):
+        block_ms.append(TCGEN05_TWO_CTA_BLOCK_M)
     sixteen_bit_plain = sixteen_bit and plain_epilogue
     if sixteen_bit_plain and (output_column_major or n <= TCGEN05_TWO_CTA_BLOCK_N):
         block_ms.append(TCGEN05_TWO_CTA_BLOCK_M // 2)
@@ -1006,6 +1024,7 @@ def dense_aligned_n_plan(
             n=facts.shape[1],
             output_column_major=facts.output_column_major,
             plain_epilogue=facts.plain_epilogue,
+            extended_epilogue=facts.extended_epilogue,
             m_paired=m_paired,
         )
     )
@@ -1031,6 +1050,14 @@ def dense_aligned_n_plan(
     acc_stages = config.get("tcgen05_acc_stages", 2)
     store_mode = config.get("tcgen05_c_store_mode", "normal")
     sixteen_bit = dense_aligned_n_sixteen_bit(facts.input_dtype)
+    fp8_pair256 = (
+        dense_aligned_n_fp8_general_pair256(
+            facts.input_dtype, extended_epilogue=facts.extended_epilogue
+        )
+        and block_m == TCGEN05_TWO_CTA_BLOCK_M
+        and bk == 128
+    )
+    pair256_clipped_ok = sixteen_bit or fp8_pair256
     if (
         # N-paired aligned-N tiles (256 x 2*subtile_n, e.g. 256x352 = 2x176):
         # plain 16-bit unbatched K-major-B CtaGroup.TWO pairs with whole M and
@@ -1084,7 +1111,12 @@ def dense_aligned_n_plan(
         # subtile, ``cute_mma``'s M-paired envelope).
         or (m % bm and not (sixteen_bit and k % bk == 0))
         or (block_m == 2 * TCGEN05_TWO_CTA_BLOCK_M and (m % bm or acc_stages != 2))
-        or (n % width and not sixteen_bit)
+        or (n % width and not pair256_clipped_ok)
+        or (
+            facts.input_dtype == torch.float8_e4m3fn
+            and (facts.extended_epilogue or block_m == TCGEN05_TWO_CTA_BLOCK_M)
+            and not fp8_pair256
+        )
         or k < bk
         or (
             facts.batch is not None
@@ -1119,7 +1151,7 @@ def dense_aligned_n_plan(
     # A/B-load warps run (``cute_mma._build_shared_ring_producer``).
     pinned.pop("tcgen05_warp_spec_ab_load_warps")
     is_clc_aligned = False
-    if sixteen_bit:
+    if pair256_clipped_ok:
         pinned.pop("l2_groupings")
         n_tiles = -(-n // width)
         double_edge = facts.rhs_k_major and m % bm != 0
@@ -1215,7 +1247,7 @@ def dense_aligned_n_plan(
     has_rowvec_accounting = smem_facts is not None or rowvec_facts is not None
     aux_load_placement = config.get("tcgen05_aux_load_placement", "post_acc_wait")
     if (
-        sixteen_bit
+        pair256_clipped_ok
         and not facts.plain_epilogue
         and (
             aux_load_placement == "post_acc_wait"

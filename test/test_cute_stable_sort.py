@@ -7,7 +7,6 @@ import copy
 import pytest
 import torch
 
-from test.cute_population_contracts import _target
 from test.test_cute_topk import _allocating_topk
 from test.test_cute_topk import _has_register_selection
 
@@ -18,6 +17,7 @@ from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import tcgen05_target as _target
 from helion._testing.cute_fragment_models import _simulate_network_topk_fragment
 import helion.language as hl
 
@@ -95,6 +95,57 @@ def test_stable_sort_row_owner(descending: bool) -> None:
     assert _has_register_selection(source)
     assert "topk_native_key" not in source
     assert source.count("@cute.kernel") == 1
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.parametrize("descending", [False, True])
+def test_rank_sort_orders_nans_above_numbers(descending: bool) -> None:
+    """A slice takes the ordinary lowering's rank sort. A NaN compares false
+    with everything, so float ranks take terms of their own: a NaN is above
+    every number and equal to another NaN. Integers rank by the compares
+    alone. test_indexing.py runs the order on a GPU."""
+
+    def order(x: torch.Tensor, descending: hl.constexpr):
+        indices = torch.empty(
+            (x.size(0), x.size(1) // 2), dtype=torch.int64, device=x.device
+        )
+        for row in hl.tile(x.size(0)):
+            _, index = torch.sort(x[row, 1::2], dim=-1, descending=descending)
+            indices[row, :] = index
+        return indices
+
+    def code(dtype: torch.dtype) -> str:
+        kernel = helion.kernel(
+            order, backend="cute", static_shapes=True, autotune_effort="none"
+        )
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
+            bound = cpu_bind(kernel, (torch.empty((3, 16), dtype=dtype), descending))
+            return bound.to_code(bound.config_spec.default_config())
+
+    compare = ">" if descending else "<"
+    number, nan = (
+        ("sort_candidate_nan", "sort_probe_nan")
+        if descending
+        else ("sort_probe_nan", "sort_candidate_nan")
+    )
+    floats = code(torch.float32)
+    assert "sort_candidate_nan = sort_candidate != sort_candidate" in floats
+    assert "sort_probe_nan = sort_probe != sort_probe" in floats
+    assert (
+        f"sort_first = sort_probe {compare} sort_candidate or "
+        f"({nan} and (not {number}))" in floats
+    )
+    assert (
+        "sort_tied = sort_probe == sort_candidate or "
+        "(sort_probe_nan and sort_candidate_nan)" in floats
+    )
+    assert "sort_before = sort_first or (sort_tied and sort_j < sort_k)" in floats
+    integers = code(torch.int32)
+    assert "_nan" not in integers
+    assert (
+        f"sort_before = sort_probe {compare} sort_candidate or "
+        "(sort_probe == sort_candidate and sort_j < sort_k)" in integers
+    )
 
 
 @skipUnlessCuteAvailable("requires CuTe DSL")

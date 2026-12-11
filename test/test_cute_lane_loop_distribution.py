@@ -33,6 +33,7 @@ import logging
 import re
 import textwrap
 from typing import TYPE_CHECKING
+from typing import cast
 
 import pytest
 import sympy
@@ -45,11 +46,18 @@ from test.test_cute_scan_lowering import _segment_scan_reverse
 import helion
 from helion import exc
 from helion._compiler.ast_read_writes import HELION_ACCESS_REGIONS_ATTR
+from helion._compiler.ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
+from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from helion._compiler.ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from helion._compiler.cute.block_uniform import block_uniform
 from helion._compiler.cute.lane_loops import placement as lane_placement
+from helion._compiler.cute.lane_loops import root_passes as lane_root_passes
 from helion._compiler.cute.lane_loops.barriers import add_thread_barriers
+from helion._compiler.cute.lane_loops.markers import HELION_LANE_KEPT_ATTR
+from helion._compiler.cute.lane_loops.markers import _create_lane_loop
+from helion._compiler.cute.lane_loops.markers import _lane_reduce_marker_expr
 from helion._compiler.cute.lane_loops.placement import check_full_nest
+from helion._compiler.cute.lane_loops.placement import place_kept_lane_loops
 from helion._compiler.cute.lane_loops.statements import LOGGER_NAME
 from helion._compiler.cute.lane_loops.statements import LanePlacement
 from helion._compiler.cute.lane_loops.statements import LaneScope
@@ -59,15 +67,18 @@ from helion._compiler.cute.lane_loops.statements import _assigns_a_collective_re
 from helion._compiler.cute.lane_loops.statements import _is_packet_call
 from helion._compiler.cute.lane_loops.statements import _packets
 from helion._compiler.cute.lane_loops.statements import _tensor_mentions
+from helion._compiler.cute.lane_loops.statements import read_placeholders
 from helion._compiler.device_ir import ReductionLoopGraphInfo
 from helion._testing import DEVICE
 from helion._testing import code_and_output
+from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import is_barrier
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 from helion.language import _tracing_ops
 
@@ -4858,6 +4869,110 @@ def test_helper_call_in_a_device_loop_repeated_per_lane_rejects_the_config() -> 
         check_full_nest([loop], [_threaded_column_scopes()[0]], rename_groups={})
 
 
+_SECOND_LOOP = """\
+for tile_offset_3 in range(cutlass.Int32(0), cutlass.Int32(256), cutlass.Int32(_BLOCK_SIZE_3)):
+    indices_3 = tile_offset_3 + cutlass.Int32(cute.arch.thread_idx()[0])
+{body}
+"""
+_CROSS_THREAD_SUM = (
+    "total = _cute_grouped_reduce_shared_two_stage(v_1 * w_1, 'sum', "
+    "cutlass.Float32(0), dot_lane, dot_lane_in_group, dot_lane_mod_pre, "
+    "pre=1, group_span=64, group_count=4)\n"
+)
+_REPEATS_AFTER_A_STORE = (
+    "a lane-invariant load of x would repeat after a per-lane store to it "
+    "once per lane_0 from a loop repeated whole"
+)
+
+
+@pytest.mark.parametrize(
+    ("second", "reason"),
+    [
+        pytest.param(
+            f"v_1 = {_pointer('x', 'tile_offset_0', 'tile_offset_3')}.load()\n"
+            f"w_1 = {_pointer('y', 'indices_0', 'indices_3')}.load()\n"
+            + _CROSS_THREAD_SUM
+            + f"{_pointer('out', 'indices_0', 'indices_3')}.store(total)\n",
+            None,
+            id="loads_x",
+        ),
+        pytest.param(
+            f"v_1 = {_pointer('x', 'tile_offset_0', 'tile_offset_3')}.load()\n"
+            f"w_1 = {_pointer('y', 'indices_0', 'indices_3')}.load()\n"
+            + _CROSS_THREAD_SUM
+            + f"{_pointer('x', 'indices_0', 'indices_3')}.store(total)\n",
+            _REPEATS_AFTER_A_STORE,
+            id="stores_to_x",
+        ),
+        pytest.param(
+            f"v_1 = {_pointer('x', 'tile_offset_0', 'tile_offset_3')}.load()\n"
+            f"w_1 = {_pointer('y', 'indices_0', 'indices_3')}.load()\n"
+            f"total = _helper({_pointer('x', 'indices_0', 'indices_3')}, w_1)\n"
+            f"{_pointer('out', 'indices_0', 'indices_3')}.store(total)\n",
+            _REPEATS_AFTER_A_STORE,
+            id="hands_x_to_a_helper",
+        ),
+        pytest.param(
+            f"v_1 = {_pointer('x', 'tile_offset_0', 'tile_offset_3')}.load()\n"
+            f"total = _helper({_pointer('y', 'indices_0', 'indices_3')}, v_1)\n"
+            f"{_pointer('out', 'indices_0', 'indices_3')}.store(total)\n",
+            _REPEATS_AFTER_A_STORE,
+            id="hands_y_to_a_helper",
+        ),
+        pytest.param(
+            f"p_1 = {_pointer('x', 'indices_0', 'indices_3')}\n"
+            f"v_1 = {_pointer('x', 'tile_offset_0', 'tile_offset_3')}.load()\n"
+            f"w_1 = {_pointer('y', 'indices_0', 'indices_3')}.load()\n"
+            + _CROSS_THREAD_SUM
+            + "total = _helper(p_1, total)\n"
+            + f"{_pointer('out', 'indices_0', 'indices_3')}.store(total)\n",
+            _REPEATS_AFTER_A_STORE,
+            id="sums_and_hands_a_kept_pointer_to_a_helper",
+        ),
+        pytest.param(
+            f"v_1 = {_pointer('x', 'tile_offset_0', 'tile_offset_3')}.load()\n"
+            "while v_1 > 0.0:\n"
+            "    v_1 = v_1 - 1.0\n"
+            f"{_pointer('out', 'indices_0', 'indices_3')}.store(v_1)\n",
+            _REPEATS_AFTER_A_STORE,
+            id="of_an_unknown_form",
+        ),
+    ],
+)
+def test_a_pinned_loop_beside_a_loop_repeated_whole_is_read_by_its_accesses(
+    second: str, reason: str | None
+) -> None:
+    # The first loop runs whole in every pass of the row lane loop and loads
+    # ``x`` at the tile's row, the same element in every pass.  The loop
+    # after it is pinned: by a cross-thread sum, whose operands are register
+    # values (the matmul contribution of the flex-attention example, whose
+    # two key-value loops each load ``key``), by a helper of unknown purity,
+    # or by a form the pass does not know.  A loop pinned only by such sums
+    # has no access out of sight: one that only loads ``x`` leaves the
+    # repeated load what it was, and one that stores to ``x`` is refused for
+    # the store.  A loop pinned by anything else counts as reading and
+    # writing every tensor it mentions, whatever the helper names: handed
+    # ``x``, handed ``y`` beside a load of ``x``, handed a pointer to ``x``
+    # that a register kept (beside a sum), or of an unknown form, it stays
+    # refused.
+    first = _REPEATED_LOOP.format(
+        body=textwrap.indent(
+            f"v = {_pointer('x', 'tile_offset_0', 'tile_offset_2')}.load()\n"
+            f"{_pointer('out', 'indices_0', 'indices_2')}.store(v)\n",
+            "    ",
+        )
+    )
+    loops = ast.parse(
+        first + _SECOND_LOOP.format(body=textwrap.indent(second, "    "))
+    ).body
+    scopes = [_threaded_column_scopes()[0]]
+    if reason is None:
+        check_full_nest(loops, scopes, rename_groups={})
+        return
+    with pytest.raises(exc.BackendUnsupported, match=reason):
+        check_full_nest(loops, scopes, rename_groups={})
+
+
 @pytest.mark.parametrize(
     ("read", "expected"),
     [
@@ -9001,3 +9116,1789 @@ def test_full_slice_stores_in_two_root_loops_match_torch_and_triton(
         torch.testing.assert_close(delta2, expected[1], rtol=1e-3, atol=1e-2)
         assert torch.all(dq == 0), backend
         assert torch.all(dq2 == 0), backend
+
+
+# ---------------------------------------------------------------------------
+# Statements of a tile loop that are per tile, not per lane
+# ---------------------------------------------------------------------------
+#
+# A tile's lane loops are built around the whole body, and the check that
+# moves the per-tile statements out of them, or rejects the nest, let three
+# kinds of nests through:
+#
+# - A body that held a ``_helion_lane_reduce`` placeholder was neither
+#   checked nor redistributed.  The reduction of a nested device loop over
+#   that loop's own tile is such a placeholder until the root exit, so a
+#   statement beside the nested loop ran once per lane of its tile whatever
+#   it read: a carried update advanced once per element.
+# - The check read a loop or branch of the body as one statement: every name
+#   it assigned counted as per lane when anything in it read the lane, and a
+#   carried update fed by its per-tile result passed as a per-lane one.
+# - A lane loop that the lane split keeps whole was checked for the readers
+#   of its reduction only.
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiles_counted_after_the_sums(x: torch.Tensor) -> torch.Tensor:
+    """Each element's sum of products with its row, times the number of
+    column tiles up to its own: the count advances after the nested loop."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            run = run + 1.0
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiles_counted_ahead_of_the_sums(x: torch.Tensor) -> torch.Tensor:
+    """The same values from a count that advances ahead of the nested loop,
+    which reads it."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            run = run + 1.0
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b] * run[:, None]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            out[tile_m, tile_a] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_sums_added_up(x: torch.Tensor) -> torch.Tensor:
+    """The same values again: the carry adds up the row's sum, which the
+    nested loop computes once per column tile without reading the tile."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            total = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                total = total + x[tile_m, tile_b].sum(-1)
+            run = run + total
+            out[tile_m, tile_a] = x[tile_m, tile_a] * run[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_sum_carried_by_the_outer_loop(x: torch.Tensor) -> torch.Tensor:
+    """And again: the nested loop's running sum is the outer loop's carry."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            for tile_b in hl.tile(n):
+                run = run + x[tile_m, tile_b].sum(-1)
+            out[tile_m, tile_a] = x[tile_m, tile_a] * run[:, None]
+    return out
+
+
+def _counted_pair_sums(x: torch.Tensor, block: int) -> torch.Tensor:
+    """What the four kernels above store with column tiles of ``block``."""
+    expected = x * x.sum(-1, keepdim=True)
+    for count, start in enumerate(range(0, x.size(1), block), start=1):
+        expected[:, start : start + block] *= count
+    return expected
+
+
+def _nested_reduction_code(
+    kernel: object, args: tuple[object, ...], **config: object
+) -> tuple[str, helion.Config]:
+    """``kernel`` at its default config with ``config`` over it."""
+    with cpu_render_target():
+        bound = cpu_bind(kernel, args)
+        chosen = bound.config_spec.default_config()
+        chosen.config.update(config)
+        return bound.to_code(chosen), chosen
+
+
+def _assignments(node: ast.AST, name: str) -> list[ast.Assign]:
+    return [
+        child
+        for child in ast.walk(node)
+        if isinstance(child, ast.Assign)
+        and any(ast.unparse(target) == name for target in child.targets)
+    ]
+
+
+def _pair_sum_input(shape: tuple[int, int]) -> torch.Tensor:
+    # Small integers: every sum is exact in fp32 and in the interpreter's
+    # doubles.
+    generator = torch.Generator().manual_seed(shape[1])
+    return torch.randint(-3, 4, shape, generator=generator).float()
+
+
+# Each kernel is another dependence between the carry and the nested loop
+# (update after it, update ahead of it and read by it, update from its
+# result, update inside it); each config another nest: the default of a
+# 16 x 16 input (one tile of 16 lanes per loop on the row's thread) and
+# three tiles of four lanes.
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        _tiles_counted_after_the_sums,
+        _tiles_counted_ahead_of_the_sums,
+        _row_sums_added_up,
+        _row_sum_carried_by_the_outer_loop,
+    ],
+    ids=["after", "ahead", "from_the_sum", "inside"],
+)
+@pytest.mark.parametrize(
+    ("shape", "config"),
+    [
+        ((16, 16), {}),
+        ((4, 12), {"block_sizes": [4, 4, 4], "num_threads": [4, 1, 1]}),
+    ],
+    ids=["default", "three_tiles"],
+)
+def test_carried_update_beside_a_nested_reduction_runs_once_per_tile(
+    kernel: object, shape: tuple[int, int], config: dict[str, object]
+) -> None:
+    x = _pair_sum_input(shape)
+    code, chosen = _nested_reduction_code(kernel, (x,), **config)
+    assert chosen.config["block_sizes"] == config.get("block_sizes", [16, 16, 16])
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    # The column tile's elements are lanes of one thread, and the carry is
+    # assigned outside them.
+    (lane_loop,) = _loops(function, "lane_1")
+    assert not _assignments(lane_loop, "run"), code
+    actual, launches = execute_pointwise_thread_program(code, (x,))
+    assert launches == [(shape[0], 1, 1)]
+    expected = _counted_pair_sums(x, chosen.config["block_sizes"][1])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_nested_reduction_that_reads_no_lane_leaves_the_lane_loop() -> None:
+    # The row's sum does not change with the column: the nested loop runs
+    # once per column tile, ahead of the tile's lanes, and the carry's
+    # update follows it there.
+    code, _ = _nested_reduction_code(_row_sums_added_up, (torch.empty(16, 16),))
+    function = _kernel_function(code)
+    (lane_loop,) = _loops(function, "lane_1")
+    (nested,) = _loops(function, "tile_offset_2")
+    assert not _loops(lane_loop, "tile_offset_2"), code
+    (outer,) = _loops(function, "tile_offset_1")
+    assert outer.body.index(nested) < outer.body.index(lane_loop), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _highest_tile_sum_so_far(x: torch.Tensor) -> torch.Tensor:
+    """A carried maximum of a value of each column tile: repeated once per
+    lane it was the same value."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        top = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            total = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                total = total + x[tile_m, tile_b].sum(-1)
+            top = torch.maximum(top, total * (tile_a.begin - 4))
+            out[tile_m, tile_a] = x[tile_m, tile_a] * top[:, None]
+    return out
+
+
+def test_carried_maximum_beside_a_nested_reduction_leaves_the_lane_loop() -> None:
+    # The check does not know a maximum from a sum: the update is a carried
+    # one, and it leaves the lane loop like the others.
+    code, _ = _nested_reduction_code(_highest_tile_sum_so_far, (torch.empty(16, 16),))
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    (lane_loop,) = _loops(function, "lane_1")
+    assert len(_assignments(function, "top")) == 2, code
+    assert not _assignments(lane_loop, "top"), code
+
+
+def test_carried_update_leaves_a_vector_lane_loop_beside_a_nested_reduction() -> None:
+    # Four columns per packet: the lanes are the iterations of the packet's
+    # trace-time loop, and the update stands ahead of the thread's packets.
+    code, _ = _nested_reduction_code(
+        _tiles_counted_after_the_sums,
+        (torch.empty(4, 16),),
+        block_sizes=[4, 8, 8],
+        num_threads=[1, 2, 1],
+        cute_vector_widths=[1, 4, 1],
+    )
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    (vloop,) = _loops(function, "vec_lane_1")
+    (lane_loop,) = _loops(function, "lane_1")
+    assert any(node is vloop for node in ast.walk(lane_loop))
+    assert _loops(vloop, "tile_offset_2"), code
+    assert not _assignments(lane_loop, "run"), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_sums_over_the_first_output(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``out[r] = sum(x[r]) + out[0]``, the first element as it was before
+    the row tile stored anything."""
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        total = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            total = total + x[tile_m, tile_n].sum(-1)
+        first = out[0]
+        out[tile_m] = total + first
+    return out
+
+
+def test_root_body_beside_a_nested_reduction_is_redistributed_when_inexact() -> None:
+    # One thread walks the four rows: left in their lane loop, the load of
+    # ``out[0]`` read in the second row what the first row stored.
+    x = _pair_sum_input((4, 16))
+    out = torch.arange(4, dtype=torch.float32) + 1
+    code, _ = _nested_reduction_code(
+        _row_sums_over_the_first_output,
+        (x, out),
+        block_sizes=[4, 16],
+        num_threads=[1, 1],
+    )
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    (lane_loop,) = _loops(function, "lane_0")
+    (first,) = _assignments(function, "first")
+    assert not _assignments(lane_loop, "first"), code
+    assert function.body.index(first) < function.body.index(lane_loop)
+    actual, _launches = execute_pointwise_thread_program(code, (x, out.clone()))
+    torch.testing.assert_close(actual, x.sum(-1) + out[0], rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pair_sums_halved(x: torch.Tensor) -> torch.Tensor:
+    """No carry: the constant the store multiplies by reads no lane, and
+    repeats without harm."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            out[tile_m, tile_a] = acc * 0.5
+    return out
+
+
+def test_exact_nest_beside_a_nested_reduction_stays_whole() -> None:
+    # A nest that is the tile program is emitted as it always was, every
+    # statement in every lane loop: the generated code of the kernels that
+    # were right does not change.
+    code, _ = _nested_reduction_code(_pair_sums_halved, (torch.empty(16, 16),))
+    function = _kernel_function(code)
+    (outer,) = _loops(function, "tile_offset_1")
+    (lane_loop,) = outer.body
+    assert lane_loop in _loops(function, "lane_1")
+    assert any(
+        isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value == 0.5
+        for node in lane_loop.body
+    ), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiles_and_elements_counted_in_a_branch(
+    x: torch.Tensor, hits: torch.Tensor, flag: int
+) -> torch.Tensor:
+    """``_tiles_counted_after_the_sums`` with the count under a host-scalar
+    branch that also counts every element once, atomically."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            if flag > 0:
+                run = run + 1.0
+                hl.atomic_add(hits, [tile_m, tile_a], 1.0)
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out
+
+
+def test_carried_update_in_a_branch_with_a_per_lane_atomic_runs_once_per_tile() -> None:
+    # The branch holds an atomic per element, so it stays in the lane loop,
+    # and the lane split is the one to judge that atomic.  What else the
+    # branch does is the check's: the count beside the atomic advanced once
+    # per element while the whole statement was left out of the check.
+    x = _pair_sum_input((4, 12))
+    hits = torch.zeros(4, 12)
+    code, _ = _nested_reduction_code(
+        _tiles_and_elements_counted_in_a_branch,
+        (x, hits, 1),
+        block_sizes=[4, 4, 4],
+        num_threads=[4, 1, 1],
+    )
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    actual, launches = execute_pointwise_thread_program(code, (x, hits, 1))
+    assert launches == [(4, 1, 1)]
+    torch.testing.assert_close(actual, _counted_pair_sums(x, 4), rtol=0, atol=0)
+    torch.testing.assert_close(hits, torch.ones(4, 12), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pair_sums_over_the_count_before(
+    x: torch.Tensor, count: torch.Tensor
+) -> torch.Tensor:
+    """Each element's sum of products with its row, times one more than the
+    count its column tile's first element had before the tile counted its
+    elements."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_a in hl.tile(n):
+            first = count[tile_m, tile_a.begin]
+            hl.atomic_add(count, [tile_m, tile_a], 1.0)
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            out[tile_m, tile_a] = acc * (first[:, None] + 1.0)
+    return out
+
+
+def test_load_ahead_of_a_per_lane_atomic_on_its_tensor_leaves_the_lane_loop() -> None:
+    # The atomic is per element and the lane split's to judge; the load
+    # ahead of it is not.  Repeated in the lane loop it read, from the
+    # second lane on, what the first lane's atomic had added.
+    x = _pair_sum_input((4, 16))
+    count = torch.zeros(4, 16)
+    code, _ = _nested_reduction_code(
+        _pair_sums_over_the_count_before,
+        (x, count),
+        block_sizes=[4, 4, 4],
+        num_threads=[4, 1, 1],
+    )
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    actual, _ = execute_pointwise_thread_program(code, (x, count))
+    torch.testing.assert_close(actual, x * x.sum(-1, keepdim=True), rtol=0, atol=0)
+    torch.testing.assert_close(count, torch.ones(4, 16), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pair_sums_over_the_first_column(x: torch.Tensor) -> torch.Tensor:
+    """Each element's sum of products with its row, times the row's first
+    element."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            first = x[tile_m, 0]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            out[tile_m, tile_a] = acc * first[:, None]
+    return out
+
+
+def test_load_of_a_tensor_the_nested_reduction_only_loads_stays_in_the_nest() -> None:
+    # The first column's load is the same in every lane, and so is a load
+    # repeated beside loads: the nest is the tile program and stays as it
+    # was built.  Read as a statement of unknown effects, the nested loop
+    # counted as storing to ``x``, and the load was moved out for nothing.
+    x = _pair_sum_input((16, 16))
+    code, _ = _nested_reduction_code(_pair_sums_over_the_first_column, (x,))
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    (tile_loop,) = _loops(function, "tile_offset_1")
+    (lane_loop,) = tile_loop.body
+    assert isinstance(lane_loop, ast.For) and ast.unparse(lane_loop.target) == "lane_1"
+    actual, _ = execute_pointwise_thread_program(code, (x,))
+    expected = x * x.sum(-1, keepdim=True) * x[:, :1]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pair_sums_in_place(x: torch.Tensor) -> torch.Tensor:
+    """The tile's store goes to the tensor the nested loop reduces."""
+    m, n = x.size()
+    for tile_m in hl.tile(m):
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            x[tile_m, tile_a] = acc * 0.5
+    return x
+
+
+def test_store_into_the_tensor_a_nested_reduction_loads_rejects_the_config() -> None:
+    # The program loads the whole row for every element of the tile before
+    # it stores any; one thread walking the tile's elements stores the first
+    # before the second one's nested loop loads it.  No placement of whole
+    # statements orders that: the config is rejected, as it was with
+    # ``hl.grid`` for the nested loop, instead of compiled to the full nest.
+    with pytest.raises(
+        exc.BackendUnsupported,
+        match="(?s)not the tile program: a lane-invariant load of x would repeat "
+        "after a per-lane store to it once per lane_1 from a loop repeated whole"
+        ".*does not give the tile program either",
+    ):
+        _nested_reduction_code(_pair_sums_in_place, (torch.empty(16, 16),))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_sums_added_up_beside_pair_sums(x: torch.Tensor) -> torch.Tensor:
+    """The nested loop computes the row's sum, which the carry adds up,
+    beside each element's sum of products."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            total = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+                total = total + vb.sum(-1)
+            run = run + total
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_sums_added_up_beside_products(x: torch.Tensor) -> torch.Tensor:
+    """The same values without a reduction: an ``hl.grid`` loop adds up the
+    row's elements beside each element's products with them."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            total = hl.zeros([tile_m], dtype=torch.float32)
+            for b in hl.grid(n):
+                vb = x[tile_m, b]
+                acc = acc + va * vb[:, None]
+                total = total + vb
+            run = run + total
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_sums_added_up_in_a_branch_beside_pair_sums(
+    x: torch.Tensor, flag: int
+) -> torch.Tensor:
+    """``_row_sums_added_up_beside_pair_sums`` with the nested loop and the
+    carry's update under a host-scalar branch."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            total = hl.zeros([tile_m], dtype=torch.float32)
+            if flag > 0:
+                for tile_b in hl.tile(n):
+                    vb = x[tile_m, tile_b]
+                    acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+                    total = total + vb.sum(-1)
+                run = run + total
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _first_column_added_up_in_a_branch(x: torch.Tensor, flag: int) -> torch.Tensor:
+    """No nested loop: a host-scalar branch doubles the tile's elements and
+    advances the carry by the row's first element."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            if flag > 0:
+                acc = va * 2.0
+                run = run + x[tile_m, 0]
+            else:
+                acc = va
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out
+
+
+def _counted_first_column_products(x: torch.Tensor, block: int) -> torch.Tensor:
+    expected = 2.0 * x * x[:, :1]
+    for count, start in enumerate(range(0, x.size(1), block), start=1):
+        expected[:, start : start + block] *= count
+    return expected
+
+
+@pytest.mark.parametrize(
+    ("kernel", "extra", "config", "reference"),
+    [
+        (
+            _row_sums_added_up_beside_pair_sums,
+            (),
+            {"block_sizes": [4, 4, 4], "num_threads": [4, 1, 1]},
+            lambda x: _counted_pair_sums(x, 4) * x.sum(-1, keepdim=True),
+        ),
+        (
+            _row_sums_added_up_beside_products,
+            (),
+            {"block_sizes": [4, 4], "num_threads": [4, 1]},
+            lambda x: _counted_pair_sums(x, 4) * x.sum(-1, keepdim=True),
+        ),
+        (
+            _first_column_added_up_in_a_branch,
+            (1,),
+            {"block_sizes": [4, 4], "num_threads": [4, 1]},
+            lambda x: _counted_first_column_products(x, 4),
+        ),
+        # The loop is one statement of the branch, and its per-tile result
+        # is still told from its per-lane one.
+        (
+            _row_sums_added_up_in_a_branch_beside_pair_sums,
+            (1,),
+            {"block_sizes": [4, 4, 4], "num_threads": [4, 1, 1]},
+            lambda x: _counted_pair_sums(x, 4) * x.sum(-1, keepdim=True),
+        ),
+    ],
+    ids=["nested_reduction", "nested_grid_loop", "branch", "nested_loop_in_a_branch"],
+)
+def test_carried_update_fed_by_a_statement_with_per_lane_results_is_per_tile(
+    kernel: object,
+    extra: tuple[int, ...],
+    config: dict[str, object],
+    reference: Callable[[torch.Tensor], torch.Tensor],
+) -> None:
+    # The loop or branch reads the lane, so it stays in the lane loop and
+    # the update that reads its per-tile result with it.  The value the
+    # carry had before the tile is taken ahead of the lanes: every lane
+    # then assigns the tile's value, where it advanced once per lane before.
+    x = _pair_sum_input((4, 12))
+    code, _ = _nested_reduction_code(kernel, (x, *extra), **config)
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    (lane_loop,) = _loops(function, "lane_1")
+    (outer,) = _loops(function, "tile_offset_1")
+    (entry,) = [
+        node
+        for node in _assignments(outer, "run_copy_0") + _assignments(outer, "run_copy")
+        if ast.unparse(node.value) == "run"
+    ]
+    assert entry in outer.body, code
+    assert outer.body.index(entry) < outer.body.index(lane_loop)
+    actual, launches = execute_pointwise_thread_program(code, (x, *extra))
+    assert launches == [(4, 1, 1)]
+    torch.testing.assert_close(actual, reference(x), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiles_counted_beside_weighted_sums(x: torch.Tensor) -> torch.Tensor:
+    """Three tile loops deep: the middle loop counts its tiles, weights the
+    innermost loop's sums by the count and reduces them over its own tile."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            run = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                part = hl.zeros([tile_m, tile_a, tile_b], dtype=torch.float32)
+                for tile_c in hl.tile(n):
+                    vc = x[tile_m, tile_c]
+                    part = part + (
+                        va[:, :, None, None]
+                        * vb[:, None, :, None]
+                        * vc[:, None, None, :]
+                    ).sum(-1)
+                run = run + 1.0
+                acc = acc + (part * run[:, None, None]).sum(-1)
+            out[tile_m, tile_a] = acc
+    return out
+
+
+def _weighted_triple_sums(x: torch.Tensor, block: int) -> torch.Tensor:
+    """``_tiles_counted_beside_weighted_sums`` with middle tiles of ``block``."""
+    total = x.sum(-1, keepdim=True)
+    weighted = torch.zeros_like(total)
+    for count, start in enumerate(range(0, x.size(1), block), start=1):
+        weighted += count * x[:, start : start + block].sum(-1, keepdim=True)
+    return x * total * weighted
+
+
+_KEPT_LANE_LOOP_CONFIG = {"block_sizes": [4, 8, 8, 8], "num_threads": [1, 4, 4, 4]}
+
+
+def test_per_tile_update_leaves_a_lane_loop_the_lane_split_keeps_whole() -> None:
+    # The middle loop reduces over its own tile, so its nest is the lane
+    # split's.  The innermost loop's sum is a cross-thread one here, which
+    # the split cannot run twice: it keeps the lane loop whole, each lane
+    # adding its share to ``acc``, and looked only at the readers of that
+    # share.  The count beside it is now moved ahead of the kept loop.
+    code, _ = _nested_reduction_code(
+        _tiles_counted_beside_weighted_sums,
+        (torch.empty(4, 16),),
+        **_KEPT_LANE_LOOP_CONFIG,
+    )
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    (lane_loop,) = _loops(function, "lane_2")
+    assert _loops(lane_loop, "tile_offset_3"), code
+    assert not _assignments(lane_loop, "run"), code
+    # ... and the lanes still add up their shares inside it.
+    assert _assignments(lane_loop, "acc"), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_sums_added_up_beside_pair_sums(x: torch.Tensor) -> torch.Tensor:
+    """The carry adds up the sums of the column tiles themselves."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            run = run + va.sum(-1)
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out
+
+
+def test_own_block_partial_in_a_vector_lane_loop_that_keeps_its_lanes_is_rejected() -> (
+    None
+):
+    # The vector lane loop holds the nested loop's reduction, one result per
+    # lane, so its lanes are not folded; the reduction over the loop's own
+    # block then combines one lane of every thread, and the store read that
+    # partial.  The fold skipped such a loop altogether.
+    with pytest.raises(
+        exc.BackendUnsupported,
+        match="reduction over a vector lane loop's own block left in the "
+        "loop, which reduces another block as well and keeps its lanes",
+    ):
+        _nested_reduction_code(
+            _tile_sums_added_up_beside_pair_sums,
+            (torch.empty(4, 16),),
+            block_sizes=[4, 8, 8],
+            num_threads=[1, 2, 1],
+            cute_vector_widths=[1, 4, 1],
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiles_counted_twice(
+    x: torch.Tensor, tiles: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_tiles_counted_after_the_sums`` with an atomic count of the row's
+    column tiles."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            run = run + 1.0
+            hl.atomic_add(tiles, [tile_m], 1.0)
+            out[tile_m, tile_a] = acc * run[:, None]
+    return out, tiles
+
+
+def _atomic_statements(node: ast.AST) -> list[ast.AST]:
+    return [
+        child
+        for child in ast.walk(node)
+        if isinstance(child, ast.Call) and "atomic_add" in ast.unparse(child.func)
+    ]
+
+
+def test_atomic_beside_the_carried_update_runs_once_per_tile_outside_the_lanes() -> (
+    None
+):
+    code, _ = _nested_reduction_code(
+        _tiles_counted_twice, (torch.empty(16, 16), torch.empty(16))
+    )
+    function = _kernel_function(code)
+    _defined_before_use(function)
+    (lane_loop,) = _loops(function, "lane_1")
+    assert not _assignments(lane_loop, "run"), code
+    # The placement leaves the atomic outside the loop its values ignore:
+    # no first-lane guard is needed.
+    assert len(_atomic_statements(function)) == 1
+    assert not _atomic_statements(lane_loop), code
+    assert "lane_1 == 0" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiles_counted_atomically(
+    x: torch.Tensor, tiles: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The atomic count without the carry."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                acc = acc + (va[:, :, None] * vb[:, None, :]).sum(-1)
+            hl.atomic_add(tiles, [tile_m], 1.0)
+            out[tile_m, tile_a] = acc
+    return out, tiles
+
+
+def test_atomic_alone_beside_a_nested_reduction_stays_the_lane_splits() -> None:
+    # Nothing else of the nest repeats with an effect: the nest stays whole
+    # and the split issues the atomic at the first lane, as it did.
+    code, _ = _nested_reduction_code(
+        _tiles_counted_atomically, (torch.empty(16, 16), torch.empty(16))
+    )
+    function = _kernel_function(code)
+    (lane_loop,) = _loops(function, "lane_1")
+    (guard,) = [
+        node
+        for node in lane_loop.body
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "lane_1 == 0"
+    ]
+    assert len(_atomic_statements(guard)) == 1, code
+
+
+def _lane_reduce_body(source: str, lanes: dict[str, str]) -> list[ast.AST]:
+    """``source`` parsed, each ``for`` over a name of ``lanes`` marked as the
+    lane loop of that entry's lane variable."""
+    body = cast("list[ast.AST]", ast.parse(textwrap.dedent(source)).body)
+    for statement in body:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.For) and ast.unparse(node.target) in lanes:
+                setattr(
+                    node, HELION_LANE_LOOP_VAR_ATTR, lanes[ast.unparse(node.target)]
+                )
+    return body
+
+
+def _reduce_marker(owner: str | None) -> str:
+    return _lane_reduce_marker_expr(
+        "v", "sum", "cutlass.Float32(0)", 1, owner_lane=owner
+    )
+
+
+def test_placeholders_read_are_nested_reductions_and_uniform_comparisons() -> None:
+    nested = f"""
+        acc = cutlass.Float32(0.0)
+        for tile_offset_2 in range(0, 16, 16):
+            for lane_2 in range(16):
+                v = x.load()
+                total = cutlass.Float32({_reduce_marker("lane_2")})
+                acc = acc + total
+        """
+
+    def calls(body: list[ast.AST], name: str) -> frozenset[int]:
+        return frozenset(
+            id(node)
+            for statement in body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == name
+        )
+
+    body = _lane_reduce_body(nested, {"lane_2": "lane_2"})
+    reductions = calls(body, "_helion_lane_reduce")
+    assert len(reductions) == 1
+    assert read_placeholders(body) == reductions
+    # Read as a register computation, the nested loop is a statement the
+    # placement may move; as a placeholder it is one of unknown effects.
+    assert _analyze(1, body[1], {}).pinned
+    assert not _analyze(1, body[1], {}, reduces=reductions).pinned
+    # A reduction over a lane loop around the body (the split rebuilds that
+    # loop's whole nest), an unowned one, one in the vector lane of a loop
+    # around the body, and any other placeholder keep the body as it was.
+    assert read_placeholders(_lane_reduce_body(nested, {})) is None
+    for source in (
+        f"total = cutlass.Float32({_reduce_marker('lane_1')})",
+        nested.replace("owner_lane='lane_2'", "owner_lane='lane_1'"),
+        nested.replace(", owner_lane='lane_2'", ""),
+        nested + "packet = _helion_pending_collective_mma(acc)\n",
+    ):
+        assert read_placeholders(_lane_reduce_body(source, {"lane_2": "lane_2"})) is (
+            None
+        ), source
+    # The comparison of an ``hl.rand`` draw, under the name the device
+    # function gave its placeholder, is the comparison of its operands
+    # wherever it stands; read as that, its statement is a register
+    # computation the placement may move.  Without that name the call is
+    # some other placeholder.
+    drawn = "keep = _helion_uniform_gt(word, uniform, 0.1)\n"
+    both = _lane_reduce_body(nested + drawn, {"lane_2": "lane_2"})
+    comparisons = calls(both, "_helion_uniform_gt")
+    assert len(comparisons) == 1
+    assert read_placeholders(both) is None
+    assert read_placeholders(both, "_helion_uniform_gt_1") is None
+    assert read_placeholders(both, "_helion_uniform_gt") == (
+        calls(both, "_helion_lane_reduce") | comparisons
+    )
+    assert _analyze(2, both[2], {}).pinned
+    comparison = _analyze(2, both[2], {}, reduces=comparisons)
+    assert not comparison.pinned and comparison.register_only
+    assert {"word", "uniform"} <= comparison.reads
+    # No placeholder at all: nothing to read.
+    assert read_placeholders(_lane_reduce_body("v = x.load()", {})) == frozenset()
+
+
+def _row_lane_scope(*, masked: bool = False) -> LaneScope:
+    """One row lane loop of eight lanes on a thread, with its tile mask when
+    ``masked``."""
+    scope = _threaded_column_scopes()[0]
+    if not masked:
+        return scope
+    return dataclasses.replace(
+        scope,
+        names=scope.names | {"mask_0"},
+        setup=(*scope.setup, *ast.parse("mask_0 = indices_0 < 10").body),
+        masks=frozenset({"mask_0"}),
+    )
+
+
+def _placed(placement: list[ast.AST | LanePlacement] | None) -> list[object]:
+    """The statements of a placement as text, a lane loop as the list of its own."""
+    assert placement is not None
+    return [
+        _placed(item.items) if isinstance(item, LanePlacement) else ast.unparse(item)
+        for item in placement
+    ]
+
+
+_PER_LANE_STORE_OF_A_TIMES_C = f"{_pointer('out', 'indices_0')}.store(a * c)"
+# A device loop that adds up one value per lane (``a``) and one per tile
+# (``t``), and an update of the carried ``c`` by the second.
+_LOOP_WITH_BOTH_RESULTS = f"""\
+c_copy = c
+a = cutlass.Float32(0.0)
+t = cutlass.Float32(0.0)
+for tile_offset_2 in range(cutlass.Int32(0), cutlass.Int32(4)):
+    a_copy = a
+    t_copy = t
+    v = {_pointer("x", "indices_0", "tile_offset_2")}.load()
+    w = {_pointer("y", "tile_offset_2")}.load()
+    a = a_copy + v
+    t = t_copy + w
+c = c_copy + t
+{_PER_LANE_STORE_OF_A_TIMES_C}
+"""
+# A branch that assigns a per-lane value and updates the carried ``c``.
+_BRANCH_WITH_BOTH_RESULTS = f"""\
+c_copy = c
+v = {_pointer("x", "indices_0")}.load()
+if flag:
+    a = v * 2.0
+    c = c_copy + s
+else:
+    a = v
+{_PER_LANE_STORE_OF_A_TIMES_C}
+"""
+# The loop under a branch, which holds the update too.
+_LOOP_WITH_BOTH_RESULTS_IN_A_BRANCH = f"""\
+c_copy = c
+a = cutlass.Float32(0.0)
+t = cutlass.Float32(0.0)
+if flag:
+    for tile_offset_2 in range(cutlass.Int32(0), cutlass.Int32(4)):
+        a_copy = a
+        t_copy = t
+        v = {_pointer("x", "indices_0", "tile_offset_2")}.load()
+        w = {_pointer("y", "tile_offset_2")}.load()
+        a = a_copy + v
+        t = t_copy + w
+    c = c_copy + t
+{_PER_LANE_STORE_OF_A_TIMES_C}
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "update"),
+    [
+        (_LOOP_WITH_BOTH_RESULTS, "c = c_copy \\+ t updates the loop-carried c"),
+        (
+            _BRANCH_WITH_BOTH_RESULTS,
+            "c = c_copy \\+ s updates the loop-carried c .* inside a branch",
+        ),
+        (
+            _LOOP_WITH_BOTH_RESULTS_IN_A_BRANCH,
+            "c = c_copy \\+ t updates the loop-carried c .* inside a branch",
+        ),
+    ],
+    ids=["loop", "branch", "loop_in_a_branch"],
+)
+def test_per_tile_result_of_a_statement_with_per_lane_results_is_no_per_lane_value(
+    source: str, update: str
+) -> None:
+    # Rule level.  The loop or branch reads the lane, and every name it
+    # assigned counted as changing with the lane: the update of the carry
+    # by its per-tile result passed as a per-lane one, and the full nest as
+    # the tile program.  It repeats once per lane ...
+    body: list[ast.AST] = list(ast.parse(source).body)
+    scope = _row_lane_scope()
+    with pytest.raises(exc.BackendUnsupported, match=f"not the tile program: {update}"):
+        check_full_nest(body, [scope], rename_groups={})
+    # ... unless the carry's value from before the tile is taken ahead of
+    # the lanes, as the placement does: the update, which cannot leave the
+    # loop (it reads what the loop computes), then assigns the same value
+    # in every lane.
+    placement = lane_placement.distribute_lane_loops(body, [scope], rename_groups={})
+    assert _placed(placement)[0] == "c_copy = c"
+    (inside,) = _placed(placement)[1:]
+    assert isinstance(inside, list) and _PER_LANE_STORE_OF_A_TIMES_C in inside
+
+
+def test_loop_in_a_branch_changes_with_the_lane_when_one_of_its_statements_does() -> (
+    None
+):
+    # Rule level.  Nothing is carried here: the loop under the branch adds
+    # up a value per lane and a value per tile from zero in every lane, so
+    # the full nest is the tile program.  The loop changes with the lane
+    # because one of its statements does; judged by its per-tile statement
+    # it would be a lane-invariant statement that depends on its own
+    # result, and the nest would be taken apart for nothing.
+    source = _LOOP_WITH_BOTH_RESULTS_IN_A_BRANCH.replace("c_copy = c\n", "").replace(
+        "    c = c_copy + t\n", ""
+    )
+    assert "c_copy" not in source
+    body: list[ast.AST] = list(ast.parse(source).body)
+    scope = _row_lane_scope()
+    assert lane_placement.full_nest_inexactness(body, [scope], rename_groups={}) is None
+
+
+def test_statement_of_a_branch_that_reads_only_the_tile_mask_repeats() -> None:
+    # Rule level.  The tile mask skips a statement in the lanes past the
+    # tile's end and changes nothing in the others, so under a branch too a
+    # load that reads nothing else of the lane is the same load in every
+    # lane: from the second lane on it reads the element the first lane's
+    # pass stored.
+    source = f"""\
+if flag:
+    s = {_pointer("x", "tile_offset_1")}.load() if mask_0 else cutlass.Float32(0.0)
+    {_pointer("x", "indices_0")}.store(s)
+"""
+    body: list[ast.AST] = list(ast.parse(source).body)
+    reason = lane_placement.full_nest_inexactness(
+        body, [_row_lane_scope(masked=True)], rename_groups={}
+    )
+    assert reason is not None
+    assert "lane-invariant load of x" in reason and "inside a branch" in reason
+
+
+def test_nest_that_is_exact_with_its_nested_reduction_read_is_kept() -> None:
+    # Rule level.  ``s`` starts from a load that is the same in every lane
+    # and takes a per-lane term under a branch, so its load cannot leave the
+    # loop; the nested loop reduces over ``x`` and reads no lane.  Repeated
+    # per lane, the load reads what it read and the nested loop adds up
+    # what it added up: the nest is the tile program.  With the nested loop
+    # taken for a statement that may store to ``x``, the load counted as
+    # repeating after a store, and the body, which has no other nest, was
+    # rejected.
+    source = f"""
+        s = {_pointer("x", "tile_offset_1")}.load()
+        acc = cutlass.Float32(0.0)
+        for tile_offset_2 in range(0, 16, 16):
+            for lane_2 in range(16):
+                v = {_pointer("x", "lane_2")}.load()
+                total = cutlass.Float32({_reduce_marker("lane_2")})
+                acc = acc + total
+        if flag:
+            s = s + {_pointer("y", "indices_0")}.load()
+        {_pointer("out", "indices_0")}.store(acc * s)
+        """
+    body = _lane_reduce_body(source, {"lane_2": "lane_2"})
+    scope = _row_lane_scope()
+    assert lane_placement.full_nest_inexactness(body, [scope], rename_groups={}) is None
+    assert lane_placement.distribute_lane_loops(body, [scope], rename_groups={}) is None
+
+
+def test_update_beside_an_atomic_left_to_the_lane_split_is_checked() -> None:
+    # Rule level: beside a nested reduction, a branch that counts its row
+    # once (an atomic uniform along the row's lanes, which the lane split
+    # issues at their first lane) and advances the tile loop's carry.  The
+    # atomic's repetition is the split's to judge; the update's is not.
+    source = f"""
+        c_copy = c
+        acc = cutlass.Float32(0.0)
+        for tile_offset_2 in range(0, 16, 16):
+            for lane_2 in range(16):
+                v = {_pointer("x", "lane_2")}.load()
+                total = cutlass.Float32({_reduce_marker("lane_2")})
+                acc = acc + total
+        if flag:
+            c = c_copy + 1.0
+            cute.arch.atomic_add((counts.iterator + cute.crd2idx((tile_offset_1,), counts.layout)).llvm_ptr, val=1, sem='relaxed')
+        {_pointer("out", "indices_0")}.store(acc * c)
+        """
+    scope = _row_lane_scope()
+
+    def body(branch: str = "") -> list[ast.AST]:
+        statements = _lane_reduce_body(
+            source.replace("            c = c_copy + 1.0\n", branch),
+            {"lane_2": "lane_2"},
+        )
+        for statement in statements:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(
+                    "atomic_add"
+                ):
+                    setattr(
+                        node, HELION_ATOMIC_UNIFORM_LANES_ATTR, frozenset({"lane_0"})
+                    )
+        return statements
+
+    reason = lane_placement.full_nest_inexactness(
+        body("            c = c_copy + 1.0\n"), [scope], rename_groups={}
+    )
+    assert reason is not None and "would repeat once per lane_0" in reason
+    # The count alone is left to the split, as it was.
+    assert (
+        lane_placement.full_nest_inexactness(body(), [scope], rename_groups={}) is None
+    )
+
+
+def _atomic_add(tensor: str, index: str) -> str:
+    return (
+        f"cute.arch.atomic_add(({tensor}.iterator + cute.crd2idx(({index},), "
+        f"{tensor}.layout)).llvm_ptr, val=1.0, sem='relaxed')"
+    )
+
+
+# A store through a pointer of unknown origin (a stack tensor's member).
+_MAKE_PTR_STORE = (
+    "(cute.make_ptr(cutlass.Float32, cutlass.Int64(addr), cute.AddressSpace.gmem)"
+    " + cutlass.Int32(indices_0)).store(acc)"
+)
+
+
+# The table of the load exemption (KNOWN_GAPS.md,
+# cute-load-behind-per-lane-atomics-reads-early-lanes): a per-lane branch that
+# writes ``buf`` (rows), then a lane-invariant load of one element of ``buf``.
+# The rule: the load is exempt only when every write to ``buf`` in the branch
+# is an atomic call; a plain store to ``buf`` beside them keeps the conflict,
+# whichever element either addresses, in either spelling of a store (the
+# pointer's method, the free ``cute.arch.store``, through a pointer the
+# branch binds from the tensor's iterator, at any offset), and a store whose
+# tensor no name tells (``cute.make_ptr`` of an address) keeps it for every
+# tensor.
+_EXEMPTION_WRITES = {
+    "atomic": [_atomic_add("buf", "indices_0")],
+    "atomic_and_store_same": [
+        _atomic_add("buf", "indices_0"),
+        f"{_pointer('buf', 'indices_0')}.store(acc)",
+    ],
+    "atomic_and_store_other": [
+        _atomic_add("buf", "indices_0 + 8"),
+        f"{_pointer('buf', 'indices_0')}.store(acc)",
+    ],
+    "store": [f"{_pointer('buf', 'indices_0')}.store(acc)"],
+    "two_atomics": [
+        _atomic_add("buf", "indices_0"),
+        _atomic_add("buf", "indices_0 + 8"),
+    ],
+    "atomic_elsewhere_and_store": [
+        _atomic_add("hits", "indices_0"),
+        f"{_pointer('buf', 'indices_0')}.store(acc)",
+    ],
+    "atomic_and_arch_store": [
+        _atomic_add("buf", "indices_0 + 8"),
+        f"cute.arch.store({_pointer('buf', 'indices_0')}, acc)",
+    ],
+    "atomic_and_unnamed_store": [
+        _atomic_add("buf", "indices_0 + 8"),
+        f"ptr = {_pointer('buf', 'indices_0')}",
+        "ptr.store(acc)",
+    ],
+    # The offset names a tensor (`offsets`), the base does not.
+    "atomic_and_store_at_a_named_offset": [
+        _atomic_add("buf", "indices_0 + 8"),
+        f"ptr = {_pointer('buf', 'indices_0')}",
+        "(ptr + offsets[0]).store(acc)",
+    ],
+    # A pointer of unknown origin (a stack tensor's member pointer).
+    "atomic_and_store_through_make_ptr": [
+        _atomic_add("buf", "indices_0 + 8"),
+        _MAKE_PTR_STORE.replace("cutlass.Int32(indices_0)", "offsets[0]"),
+    ],
+}
+_EXEMPT_WRITES = {"atomic", "two_atomics"}
+
+
+@pytest.mark.parametrize("loaded", ["tile_offset_0", "tile_offset_0 + 1"])
+@pytest.mark.parametrize("writes", list(_EXEMPTION_WRITES))
+def test_load_behind_atomics_is_exempt_only_where_atomics_alone_write(
+    writes: str, loaded: str
+) -> None:
+    # Rule level, beside a nested reduction.  The element loaded (the first
+    # lane's, which only the first lane writes, or the second lane's) does not
+    # decide: the check cannot tell them apart, and the exemption covers both
+    # (the entry lists the second).
+    branch = "\n".join(f"    {line}" for line in _EXEMPTION_WRITES[writes])
+    source = (
+        "acc = cutlass.Float32(0.0)\n"
+        "for tile_offset_2 in range(0, 16, 16):\n"
+        "    for lane_2 in range(16):\n"
+        f"        v = {_pointer('x', 'lane_2')}.load()\n"
+        f"        total = cutlass.Float32({_reduce_marker('lane_2')})\n"
+        "        acc = acc + total\n"
+        f"if flag:\n{branch}\n"
+        f"w = {_pointer('buf', loaded)}.load()\n"
+        f"{_pointer('out', 'indices_0')}.store(acc * w)\n"
+    )
+    body = _lane_reduce_body(source, {"lane_2": "lane_2"})
+    reason = lane_placement.full_nest_inexactness(
+        body, [_row_lane_scope()], rename_groups={}
+    )
+    if writes in _EXEMPT_WRITES:
+        assert reason is None, reason
+    elif writes == "atomic_and_store_through_make_ptr":
+        # Behind the placeholder the store writes every tensor: the first
+        # conflict found is the nested reduction's load of ``x``.
+        assert reason is not None and "lane-invariant load of x" in reason, reason
+    else:
+        assert reason is not None and "lane-invariant load of buf" in reason, reason
+
+
+# A store through a pointer held in a name writes the tensor whose iterator
+# the body binds the name from (``_held_pointer_tensors``), in the store's
+# branch or in another statement ahead of it, so a lane-invariant load of
+# that tensor after the per-lane stores is refused as it is behind a store
+# spelled through the tensor's name.  A pointer of another origin
+# (``cute.make_ptr`` of an address: a stack tensor's member) names no tensor
+# and is read as on origin/main in a root body (KNOWN_GAPS.md,
+# cute-held-pointer-store-touches-no-tensor).
+_HELD_POINTER_STORES = {
+    "named": ["if flag:", f"    {_pointer('buf', 'indices_0')}.store(acc)"],
+    "iterator_in_the_branch": [
+        "if flag:",
+        f"    ptr = {_pointer('buf', 'indices_0')}",
+        "    ptr.store(acc)",
+    ],
+    "iterator_in_another_statement": [
+        f"ptr = {_pointer('buf', 'indices_0')}",
+        "if flag:",
+        "    ptr.store(acc)",
+    ],
+    "iterator_at_a_named_offset": [
+        "if flag:",
+        f"    ptr = {_pointer('buf', 'tile_offset_0')}",
+        "    (ptr + lane_offsets[lane_0]).store(acc)",
+    ],
+    "make_ptr": ["if flag:", f"    {_MAKE_PTR_STORE}"],
+}
+
+
+@pytest.mark.parametrize("store", list(_HELD_POINTER_STORES))
+def test_a_store_through_a_pointer_bound_from_a_tensor_writes_that_tensor(
+    store: str,
+) -> None:
+    source = "\n".join(
+        [
+            "acc = cutlass.Float32(7.0)",
+            *_HELD_POINTER_STORES[store],
+            f"w = {_pointer('buf', 'tile_offset_0 + 1')}.load()",
+            f"{_pointer('out', 'indices_0')}.store(acc * w)",
+        ]
+    )
+    body: list[ast.AST] = list(ast.parse(source).body)
+    if store == "make_ptr":
+        lane_placement.distribute_lane_loops(
+            body, [_row_lane_scope()], rename_groups={}
+        )
+        return
+    with pytest.raises(
+        exc.BackendUnsupported, match="lane-invariant load of buf would repeat"
+    ):
+        lane_placement.distribute_lane_loops(
+            body, [_row_lane_scope()], rename_groups={}
+        )
+
+
+# In a body that origin/main leaves whole (here behind the placeholder of a
+# nested reduction, which the distribution reads; also a lane loop the lane
+# split keeps whole and a root body whose lane loop a reverse scan reversed)
+# a store whose tensor no name tells writes every tensor of the body, so no
+# placement there relies on what it does not write.  Without the nested
+# reduction the body is a root body, read as on origin/main.
+@pytest.mark.parametrize("nested", [True, False], ids=["behind_a_placeholder", "root"])
+def test_a_store_of_unknown_origin_writes_every_tensor_where_origin_main_kept_the_nest(
+    nested: bool,
+) -> None:
+    reduction = (
+        "for tile_offset_2 in range(0, 16, 16):\n"
+        "    for lane_2 in range(16):\n"
+        f"        v = {_pointer('x', 'lane_2')}.load()\n"
+        f"        total = cutlass.Float32({_reduce_marker('lane_2')})\n"
+        "        acc = acc + total\n"
+        if nested
+        else ""
+    )
+    source = (
+        "acc = cutlass.Float32(0.0)\n"
+        f"{reduction}"
+        f"if flag:\n    {_MAKE_PTR_STORE}\n"
+        f"w = {_pointer('buf', 'tile_offset_0 + 1')}.load()\n"
+        f"{_pointer('out', 'indices_0')}.store(acc * w)\n"
+    )
+    body = _lane_reduce_body(source, {"lane_2": "lane_2"})
+    reason = lane_placement.full_nest_inexactness(
+        body, [_row_lane_scope()], rename_groups={}
+    )
+    if nested:
+        # Every tensor: the nested reduction's load of ``x`` conflicts first.
+        assert reason is not None and "lane-invariant load of x" in reason, reason
+    else:
+        assert reason is None, reason
+
+
+def test_a_kept_lane_loop_reads_a_store_of_unknown_origin_as_writing_every_tensor() -> (
+    None
+):
+    # The kept loop's own per-tile load of ``buf`` after a store through a
+    # pointer of unknown origin is refused, not placed ahead of the stores.
+    loop = _kept_lane_loop(
+        "index = base + cutlass.Int32(lane)\n"
+        "acc_copy = acc\n"
+        f"v = {_pointer('x', 'index')}.load()\n"
+        "ptr = cute.make_ptr(cutlass.Float32, cutlass.Int64(addr), cute.AddressSpace.gmem)\n"
+        "(ptr + cutlass.Int32(index)).store(v)\n"
+        f"w = {_pointer('buf', 'base + 1')}.load()\n"
+        f"{_SHARE.format(value='v * w')}\n"
+        "acc = acc_copy + share\n"
+    )
+    with pytest.raises(exc.BackendUnsupported, match="buf"):
+        place_kept_lane_loops([loop], rename_groups={}, masks=())
+
+
+def test_entry_copy_of_a_carry_selected_by_the_lanes_mask_stays_in_the_loop() -> None:
+    # The update's value is zero in the lanes past the tile's end: it is not
+    # the same in every lane, so the copy of the carry is no per-tile
+    # statement and the nest is rejected, as before.
+    body: list[ast.AST] = list(
+        ast.parse(
+            "c_copy = c\n"
+            "t = w if mask_0 else cutlass.Float32(0)\n"
+            "c = c_copy + t\n"
+            f"{_pointer('out', 'indices_0')}.store(c)\n"
+        ).body
+    )
+    with pytest.raises(
+        exc.BackendUnsupported, match="c = c_copy \\+ t updates the loop-carried c"
+    ):
+        lane_placement.distribute_lane_loops(
+            body, [_row_lane_scope(masked=True)], rename_groups={}
+        )
+
+
+_REDEFINED_IN_A_BRANCH = f"""\
+s = {_pointer("scale", "tile_offset_1")}.load()
+if flag:
+    s = s * 2.0
+{_pointer("out", "indices_0")}.store(s)
+"""
+_SUMMED_AFRESH = f"""\
+t = cutlass.Float32(0.0)
+for tile_offset_2 in range(cutlass.Int32(0), cutlass.Int32(4)):
+    t_copy = t
+    w = {_pointer("y", "tile_offset_2")}.load()
+    t = t_copy + w
+{_pointer("out", "indices_0")}.store(t)
+"""
+
+
+@pytest.mark.parametrize(
+    "source", [_REDEFINED_IN_A_BRANCH, _SUMMED_AFRESH], ids=["branch", "loop"]
+)
+def test_statement_reading_a_name_its_own_pass_defined_repeats_without_effect(
+    source: str,
+) -> None:
+    # Rule level.  ``s = s * 2.0`` and ``t = t_copy + w`` read a value the
+    # same lane's pass assigned just before: every lane starts afresh.
+    # Both nests were rejected as depending on their own result, which they
+    # do only when the value comes from before the pass (the "carried" case
+    # of ``test_repeated_if_depends_only_on_values_from_before_it``).
+    body: list[ast.AST] = list(ast.parse(source).body)
+    check_full_nest(body, [_row_lane_scope()], rename_groups={})
+
+
+_SHARE = (
+    "share = cutlass.Float32(_cute_grouped_reduce_warp({value}, 'sum', "
+    "cutlass.Float32(0), tid, pre=1, group_span=4))"
+)
+
+
+def _kept_lane_loop(source: str) -> ast.For:
+    """A lane loop of four lanes as the lane split keeps it whole, its
+    reduction finalized into ``share`` lane by lane."""
+    loop = _create_lane_loop("lane", 4, list(ast.parse(source).body))
+    setattr(loop, HELION_LANE_KEPT_ATTR, frozenset({"share"}))
+    return loop
+
+
+def test_kept_lane_loop_gives_up_its_per_tile_statements() -> None:
+    # Rule level.  The split proves that the readers of ``share`` add the
+    # lanes' shares up; the count of the tiles beside them is none of its
+    # business and repeated once per lane.
+    loop = _kept_lane_loop(
+        "index = base + cutlass.Int32(lane)\n"
+        "n_copy = n\n"
+        "acc_copy = acc\n"
+        f"v = {_pointer('x', 'index')}.load()\n"
+        "n = n_copy + 1.0\n"
+        f"{_SHARE.format(value='v * n')}\n"
+        "acc = acc_copy + share\n"
+    )
+    result = place_kept_lane_loops([loop], rename_groups={}, masks=())
+    assert [ast.unparse(node) for node in result[:-1]] == [
+        "n_copy = n",
+        "n = n_copy + 1.0",
+    ]
+    assert result[-1] is loop
+    assert not hasattr(loop, HELION_LANE_KEPT_ATTR)
+    assert not _assignments(loop, "n") and len(_assignments(loop, "acc")) == 1
+
+
+def test_kept_lane_loop_adds_up_a_share_that_is_the_same_in_every_lane() -> None:
+    # A lane's share is added once per lane whatever it is computed from:
+    # ``acc`` is no per-tile update although nothing it reads reads the lane.
+    loop = _kept_lane_loop(
+        f"acc_copy = acc\n{_SHARE.format(value='w')}\nacc = acc_copy + share\n"
+    )
+    body = list(loop.body)
+    assert place_kept_lane_loops([loop], rename_groups={}, masks=()) == [loop]
+    assert loop.body == body
+
+
+def test_kept_lane_loop_without_an_exact_placement_is_rejected() -> None:
+    # The program stores every lane's element of ``x``, loads the first one
+    # and stores it to every lane's element of ``out``: the load belongs
+    # after the lanes' stores to ``x`` and ahead of their stores to ``out``.
+    loop = _kept_lane_loop(
+        "index = base + cutlass.Int32(lane)\n"
+        "acc_copy = acc\n"
+        f"v = {_pointer('y', 'index')}.load()\n"
+        f"{_SHARE.format(value='v')}\n"
+        "acc = acc_copy + share\n"
+        f"{_pointer('x', 'index')}.store(v)\n"
+        f"first = {_pointer('x', 'base')}.load()\n"
+        f"{_pointer('out', 'index')}.store(first)\n"
+    )
+    with pytest.raises(
+        exc.BackendUnsupported,
+        match="a lane-invariant load of x would repeat .* a per-lane store to it",
+    ):
+        place_kept_lane_loops([loop], rename_groups={}, masks=())
+
+
+def test_kept_lane_loop_check_orders_a_load_through_another_view() -> None:
+    # Rule level.  Every lane stores its share through ``a``; the tile's
+    # first element is loaded through ``b`` and stored, times the count of
+    # the tiles, to every lane's element of ``out``.  When ``b`` views the
+    # storage of ``a`` the load reads, from the second lane on, what the
+    # first lane stored, and no placement of whole statements helps.  The
+    # check sees that through its groups alone: as two tensors the load
+    # leaves the loop with the count.
+    source = (
+        "index = base + cutlass.Int32(lane)\n"
+        "run_copy = run\n"
+        "acc_copy = acc\n"
+        f"v = {_pointer('y', 'index')}.load()\n"
+        f"{_SHARE.format(value='v')}\n"
+        "acc = acc_copy + share\n"
+        f"{_pointer('a', 'index')}.store(share)\n"
+        f"first = {_pointer('b', 'base')}.load()\n"
+        "run = run_copy + 1.0\n"
+        f"{_pointer('out', 'index')}.store(first * run)\n"
+    )
+    loop = _kept_lane_loop(source)
+    result = place_kept_lane_loops([loop], rename_groups={}, masks=())
+    assert result[-1] is loop
+    assert f"first = {_pointer('b', 'base')}.load()" in [
+        ast.unparse(node) for node in result[:-1]
+    ]
+    with pytest.raises(
+        exc.BackendUnsupported,
+        match="a lane-invariant load of a would repeat .* a per-lane store to it",
+    ):
+        place_kept_lane_loops(
+            [_kept_lane_loop(source)], rename_groups={"b": "a"}, masks=()
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiles_counted_beside_weighted_sums_of_a_view(x: torch.Tensor) -> torch.Tensor:
+    """``_tiles_counted_beside_weighted_sums`` with the innermost loop
+    reading its row through a view the host takes of ``x``: a second
+    argument of the device function on the same storage."""
+    m, n = x.size()
+    view = x.view(m, n)
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        for tile_a in hl.tile(n):
+            va = x[tile_m, tile_a]
+            acc = hl.zeros([tile_m, tile_a], dtype=torch.float32)
+            run = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_b in hl.tile(n):
+                vb = x[tile_m, tile_b]
+                part = hl.zeros([tile_m, tile_a, tile_b], dtype=torch.float32)
+                for tile_c in hl.tile(n):
+                    vc = view[tile_m, tile_c]
+                    part = part + (
+                        va[:, :, None, None]
+                        * vb[:, None, :, None]
+                        * vc[:, None, None, :]
+                    ).sum(-1)
+                run = run + 1.0
+                acc = acc + (part * run[:, None, None]).sum(-1)
+            out[tile_m, tile_a] = acc
+    return out
+
+
+def test_kept_lane_loop_check_gets_the_arguments_that_share_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The check of a lane loop that the lane split keeps whole runs on the
+    # finished body, from the root passes.  It gets the groups the nest
+    # check of a body under construction gets: an argument that views
+    # another's storage counts as that argument.
+    args = (torch.empty(4, 16),)
+    # Bound once before the patch: the first bind reloads modules.
+    _nested_reduction_code(
+        _tiles_counted_beside_weighted_sums_of_a_view, args, **_KEPT_LANE_LOOP_CONFIG
+    )
+    seen: list[dict[str, str]] = []
+    checked = lane_root_passes.place_kept_lane_loops
+
+    def recording(
+        body: list[ast.AST], *, rename_groups: dict[str, str], masks: frozenset[str]
+    ) -> list[ast.AST]:
+        seen.append(dict(rename_groups))
+        return checked(body, rename_groups=rename_groups, masks=masks)
+
+    monkeypatch.setattr(lane_root_passes, "place_kept_lane_loops", recording)
+    code, _ = _nested_reduction_code(
+        _tiles_counted_beside_weighted_sums_of_a_view, args, **_KEPT_LANE_LOOP_CONFIG
+    )
+    # Both calls, around the lane split, and the split kept a loop for them.
+    assert len(seen) == 2, code
+    assert all(groups.get("view") == "x" for groups in seen), seen
+    (lane_loop,) = _loops(_kernel_function(code), "lane_2")
+    assert _assignments(lane_loop, "acc"), code
+
+
+# Twelve cases.  Each kernel is placed another way (the update moved out
+# alone; moved out ahead of a nested loop that reads it; the nested loop
+# moved out with the update; the nested loop's own carry), and each config
+# is another kind of lane loop to leave (serial lanes, lanes beside threads
+# with a cross-thread reduction inside, the lanes of a packet).
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        _tiles_counted_after_the_sums,
+        _tiles_counted_ahead_of_the_sums,
+        _row_sums_added_up,
+        _row_sum_carried_by_the_outer_loop,
+    ],
+    ids=["after", "ahead", "from_the_sum", "inside"],
+)
+@pytest.mark.parametrize(
+    ("shape", "config"),
+    [
+        # The default config: serial lanes on the row's thread.
+        ((16, 16), {}),
+        # Two lanes per thread, the nested reduction across threads.
+        ((4, 250), {"block_sizes": [4, 8, 8], "num_threads": [1, 4, 4]}),
+        # Four columns per packet.
+        (
+            (4, 250),
+            {
+                "block_sizes": [4, 128, 128],
+                "num_threads": [1, 32, 32],
+                "cute_vector_widths": [1, 4, 1],
+            },
+        ),
+    ],
+    ids=["default", "threads", "vector"],
+)
+def test_carried_update_beside_a_nested_reduction_matches_reference(
+    kernel: object, shape: tuple[int, int], config: dict[str, object]
+) -> None:
+    x = torch.randint(-3, 4, shape, device=CUDA_DEVICE).float()
+    bound = kernel.bind((x,))  # pyrefly: ignore [missing-attribute]
+    chosen = bound.config_spec.default_config()
+    chosen.config.update(config)
+    actual = bound.compile_config(chosen)(x)
+    expected = _counted_pair_sums(x, chosen.config["block_sizes"][1])
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("kernel", "extra", "shape", "config", "reference"),
+    [
+        # The nested loop's two sums at the default config: serial lanes.
+        (
+            _row_sums_added_up_beside_pair_sums,
+            (),
+            (16, 16),
+            {},
+            lambda x: _counted_pair_sums(x, 16) * x.sum(-1, keepdim=True),
+        ),
+        # ... and with threads along both column tiles.
+        (
+            _row_sums_added_up_beside_pair_sums,
+            (),
+            (4, 40),
+            {"block_sizes": [4, 8, 8], "num_threads": [1, 4, 4]},
+            lambda x: _counted_pair_sums(x, 8) * x.sum(-1, keepdim=True),
+        ),
+        (
+            _row_sums_added_up_beside_products,
+            (),
+            (4, 40),
+            {"block_sizes": [4, 8], "num_threads": [1, 4]},
+            lambda x: _counted_pair_sums(x, 8) * x.sum(-1, keepdim=True),
+        ),
+        # The branch in a vector lane loop.
+        (
+            _first_column_added_up_in_a_branch,
+            (1,),
+            (4, 250),
+            {
+                "block_sizes": [4, 128],
+                "num_threads": [1, 32],
+                "cute_vector_widths": [1, 4],
+            },
+            lambda x: _counted_first_column_products(x, 128),
+        ),
+        # The lane loop the lane split keeps whole.
+        (
+            _tiles_counted_beside_weighted_sums,
+            (),
+            (4, 16),
+            _KEPT_LANE_LOOP_CONFIG,
+            lambda x: _weighted_triple_sums(x, 8),
+        ),
+    ],
+    ids=[
+        "nested_reduction_default",
+        "nested_reduction_threads",
+        "nested_grid_loop",
+        "branch_vector",
+        "kept_lane_loop",
+    ],
+)
+def test_per_tile_update_that_stays_in_or_beside_the_lane_loop_matches_reference(
+    kernel: object,
+    extra: tuple[int, ...],
+    shape: tuple[int, int],
+    config: dict[str, object],
+    reference: Callable[[torch.Tensor], torch.Tensor],
+) -> None:
+    x = _pair_sum_input(shape).to(CUDA_DEVICE)
+    bound = kernel.bind((x, *extra))  # pyrefly: ignore [missing-attribute]
+    chosen = bound.config_spec.default_config()
+    chosen.config.update(config)
+    actual = bound.compile_config(chosen)(x, *extra)
+    torch.testing.assert_close(actual, reference(x), rtol=0, atol=0)
+
+
+# --- A body holding the comparison of an ``hl.rand`` draw -------------------
+#
+# ``hl.rand(...) > p`` stays a placeholder call until the scope of ``p`` is
+# known; a body holding one used to keep its lane nest unchecked.
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    cute_rng_stream="word0",
+)
+def _tiles_counted_beside_a_dropout_mask(
+    x: torch.Tensor, seeds: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``out[r, c] = x[r, c] * k`` in the ``k``-th column tile where the mask
+    keeps the element, 0 elsewhere; ``cnt[r]`` the number of column tiles."""
+    m, n = x.size()
+    out = torch.empty_like(x)
+    cnt = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            keep = hl.rand([tile_m, tile_n], seed=seeds[0]) > 0.1
+            run = run + 1.0
+            out[tile_m, tile_n] = (
+                keep.to(torch.float32) * x[tile_m, tile_n] * run[:, None]
+            )
+        cnt[tile_m] = run
+    return out, cnt
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    cute_rng_stream="word0",
+)
+def _tiles_counted_beside_a_dropout_mask_in_a_branch(
+    x: torch.Tensor, seeds: torch.Tensor, flag: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_tiles_counted_beside_a_dropout_mask`` under a host-scalar branch."""
+    m, n = x.size()
+    out = torch.zeros_like(x)
+    cnt = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        run = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_n in hl.tile(n):
+            if flag > 0:
+                keep = hl.rand([tile_m, tile_n], seed=seeds[0]) > 0.1
+                run = run + 1.0
+                out[tile_m, tile_n] = (
+                    keep.to(torch.float32) * x[tile_m, tile_n] * run[:, None]
+                )
+        cnt[tile_m] = run
+    return out, cnt
+
+
+_DROPOUT_SEEDS = torch.tensor([123456789, 987654321], dtype=torch.int64)
+_DROPOUT_CONFIGS = [
+    {"block_sizes": [4, 128], "num_threads": [4, 32]},
+    {"block_sizes": [4, 64], "num_threads": [4, 8], "cute_vector_widths": [1, 4]},
+]
+
+
+@pytest.mark.parametrize("config", _DROPOUT_CONFIGS, ids=["lanes", "vector_lanes"])
+def test_carried_update_beside_a_dropout_mask_leaves_the_lane_loop(
+    config: dict[str, object],
+) -> None:
+    code, _ = _nested_reduction_code(
+        _tiles_counted_beside_a_dropout_mask,
+        (torch.empty(8, 250), _DROPOUT_SEEDS),
+        **config,
+    )
+    # The kernel, not the cutoff helper the comparison's lowering defines.
+    (function,) = [
+        node
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef)
+        and [ast.unparse(decorator) for decorator in node.decorator_list]
+        == ["cute.kernel"]
+    ]
+    _defined_before_use(function)
+    (lane_loop,) = _loops(function, "lane_1")
+    # The draw and its comparison are per element; the counter is per tile.
+    assert "_helion_uniform_span" in ast.unparse(lane_loop), code
+    assert not _assignments(lane_loop, "run"), code
+    (tile_loop,) = _loops(function, "tile_offset_1")
+    assert len(_assignments(tile_loop, "run")) == 1, code
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    cute_rng_stream="word0",
+)
+def _first_element_added_beside_a_dropout_mask(
+    x: torch.Tensor, seeds: torch.Tensor
+) -> torch.Tensor:
+    """Adds the first element of each tile to the tile's elements in place;
+    ``out`` is the result where the mask keeps the element, 0 elsewhere."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        keep = hl.rand([tile], seed=seeds[0]) > 0.1
+        first = x[tile.begin]
+        x[tile] = x[tile] + first
+        out[tile] = keep.to(torch.float32) * x[tile]
+    return out
+
+
+def test_tile_uniform_load_beside_a_dropout_mask_leaves_a_root_lane_loop() -> None:
+    # A root body, with one thread walking the eight elements of the tile.
+    # The comparison of the draw is a placeholder until its pass runs; the
+    # body is checked all the same, and the load of the tile's first
+    # element, which the per-element stores overwrite, stands ahead of the
+    # lane loop.  Left in the loop it read, from the second lane on, what
+    # the first lane had stored.
+    code, _ = _nested_reduction_code(
+        _first_element_added_beside_a_dropout_mask,
+        (torch.empty(256), _DROPOUT_SEEDS),
+        block_sizes=[8],
+        num_threads=[1],
+    )
+    (function,) = [
+        node
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef)
+        and [ast.unparse(decorator) for decorator in node.decorator_list]
+        == ["cute.kernel"]
+    ]
+    _defined_before_use(function)
+    (lane_loop,) = _loops(function, "lane_0")
+    assert "_helion_uniform_span" in ast.unparse(lane_loop), code
+    assert len(_assignments(function, "first")) == 1, code
+    assert not _assignments(lane_loop, "first"), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("kernel", "extra"),
+    [
+        (_tiles_counted_beside_a_dropout_mask, ()),
+        (_tiles_counted_beside_a_dropout_mask_in_a_branch, (1,)),
+    ],
+    ids=["plain", "branch"],
+)
+@pytest.mark.parametrize("config", _DROPOUT_CONFIGS, ids=["lanes", "vector_lanes"])
+def test_carried_update_beside_a_dropout_mask_counts_the_tiles(
+    kernel: object, extra: tuple[int, ...], config: dict[str, object]
+) -> None:
+    generator = torch.Generator().manual_seed(0)
+    x = (torch.rand(8, 250, generator=generator) + 0.5).to(CUDA_DEVICE)
+    arguments = (x, _DROPOUT_SEEDS.to(CUDA_DEVICE), *extra)
+    bound = kernel.bind(arguments)  # pyrefly: ignore [missing-attribute]
+    chosen = bound.config_spec.default_config()
+    chosen.config.update(config)
+    out, cnt = bound.compile_config(chosen)(*arguments)
+    block = cast("list[int]", config["block_sizes"])[1]
+    tile = (torch.arange(250, device=CUDA_DEVICE) // block + 1).float()
+    kept = out == x * tile
+    assert bool((kept | (out == 0)).all())
+    assert 0.85 < float(kept.float().mean()) < 0.95
+    torch.testing.assert_close(cnt, torch.full_like(cnt, float(tile[-1])))

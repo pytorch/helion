@@ -116,6 +116,23 @@ class TritonBackend(Backend):
     def name(self) -> str:
         return "triton"
 
+    def supports_parallel_render(self) -> bool:
+        # The built-in Triton code generation reads only the device facts the
+        # render pool captures. A subclass says so for its own: Gluon and
+        # TileIR were not measured, and a backend registered through
+        # ``helion.backend_api`` may keep state in its code generation hooks,
+        # which a forked worker would not hand back to the parent.
+        return type(self) is TritonBackend
+
+    def render_registers_specializations(self) -> bool:
+        # The built-in backend has no code generation hooks that register
+        # anything on the kernel. The state a render leaves that later
+        # renders are known to read (``render_pool.shape_env_state``: shape
+        # state, a new reduction block, a new import of the host function)
+        # keeps the render pool from handing its source over. A subclass
+        # says so for its own hooks.
+        return type(self) is not TritonBackend
+
     @property
     def uses_triton_compiler(self) -> bool:
         return True

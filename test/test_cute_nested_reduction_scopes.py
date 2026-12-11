@@ -536,6 +536,56 @@ def test_physical_reshape_reduction_requires_complete_execution(mode: str) -> No
             validate_lane_reduce_owners(body)
 
 
+_PER_THREAD_FLAG = "cute.arch.thread_idx()[1] < 4"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("ahead", "renames", "accepted"),
+    [
+        # A statement ahead of the guard binds the guard's variable per
+        # thread, under another spelling of its rename group.
+        (f"flag_1 = {_PER_THREAD_FLAG}", {"flag_1": "flag"}, False),
+        (f"if end > 2:\n    flag_1 = {_PER_THREAD_FLAG}", {"flag_1": "flag"}, False),
+        (
+            f"for offset in range(end):\n    flag_1 = {_PER_THREAD_FLAG}",
+            {"flag_1": "flag"},
+            False,
+        ),
+        # No group joins the two names: another variable.
+        (f"flag_1 = {_PER_THREAD_FLAG}", {}, True),
+        # The other spelling is bound to a value every thread has.
+        ("flag_1 = end > 2", {"flag_1": "flag"}, True),
+    ],
+    ids=["assignment", "branch", "loop", "another_variable", "uniform_value"],
+)
+def test_physical_reshape_reduction_reads_its_guard_as_a_variable(
+    ahead: str, renames: dict[str, str], accepted: bool
+) -> None:
+    marker = _lane_reduce_marker_expr(
+        "value",
+        "sum",
+        "cutlass.Float32(0)",
+        32,
+        group_pre=1,
+        group_span=8,
+        group_lane_expr="lane_index",
+        owner_lane="synthetic",
+    )
+    statement = _body(f"reduced = cutlass.Float32({marker})")[0]
+    *_, branch = body = _body(f"{ahead}\nif flag:\n    pass")
+    assert isinstance(branch, ast.If)
+    branch.body = [statement]
+    resolve_pruned_lane_owners(
+        body,
+        {},
+        physical_fallbacks={"synthetic": (1, 8, "lane_index")},
+        uniform_names={"end", "flag"},
+        rename_groups=renames,
+    )
+    assert (_find_lane_reduce_call(statement) is None) == accepted
+
+
 @pytest.mark.parametrize(
     "mode",
     [

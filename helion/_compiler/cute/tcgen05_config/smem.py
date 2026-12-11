@@ -62,7 +62,7 @@ from ..tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_CLC_SCHEDULER_SMEM_BYTES
-from ..tcgen05_constants import TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
+from ..tcgen05_constants import TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
@@ -94,6 +94,7 @@ from ..tcgen05_constants import tcgen05_c_smem_bytes_per_cta
 from ..tcgen05_constants import tcgen05_cluster_split_k
 from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
+from ..tcgen05_constants import tcgen05_col_reduction_exchange_bytes
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
 from ..tcgen05_constants import tcgen05_fixed_smem_overhead_bytes
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
@@ -988,8 +989,13 @@ def default_layout_smem_bytes(
             else facts.producer_ring_aux_itemsizes
         )
         if ring_itemsizes:
-            ring_tile_m, ring_tile_n = tcgen05_default_epilogue_tile_size(
-                bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
+            ring_tile_m, ring_tile_n = (
+                (epi_tile_m, epi_tile_n)
+                if aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                and epi_subtile_n is not None
+                else tcgen05_default_epilogue_tile_size(
+                    bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
+                )
             )
             aux_ring_bytes = tcgen05_aux_ring_smem_bytes_per_cta(
                 epi_tile_m=ring_tile_m,
@@ -1007,14 +1013,19 @@ def default_layout_smem_bytes(
         + stage_bytes
         + aux_ring_bytes
         + mailbox_bytes
-        # the bm=128 pair's row-reduction hand-off, or the single-CTA 128-row
-        # column-reduction warp-exchange buffer
+        # the bm=128 pair's row-reduction hand-off, or the 128-row-per-CTA
+        # column-reduction warp-exchange buffer (plus 2-CTA sync barriers)
         + (
             state.pipeline_smem_facts.exchange_bytes
             if state.pipeline_smem_facts is not None and cluster_m == 2 and bm == 128
             else (
-                TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
-                if state.has_col_reduction_sink and cluster_m == 1 and bm == 128
+                tcgen05_col_reduction_exchange_bytes(bn, state.col_reduction_sink_count)
+                + (TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES if cluster_m == 2 else 0)
+                if state.has_col_reduction_sink
+                and (
+                    (cluster_m == 1 and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M)
+                    or (cluster_m == 2 and bm == TCGEN05_TWO_CTA_BLOCK_M)
+                )
                 else 0
             )
         )

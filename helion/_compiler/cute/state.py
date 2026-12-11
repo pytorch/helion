@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
     from .tcgen05.dual_b import DualBMatch
+    from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
     from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05.row_scatter import Tcgen05RowScatterSink
@@ -501,9 +502,24 @@ class CuteTcgen05State:
         default_factory=dict
     )
     emitted_row_scatter_stores: set[Node] = dataclasses.field(default_factory=set)
-    # Shared SMEM exchange buffer reused across all axis=0 column-reduction
-    # sinks and subtiles of a kernel (TCGEN05_COL_REDUCTION_EXCHANGE_BYTES).
+    # Per-tile SMEM exchange buffer sized by
+    # ``tcgen05_col_reduction_exchange_bytes(bn, col_sink_count)`` (4 warps * bn
+    # floats per column sink), plus cluster sync barriers/phase for 2-CTA
+    # (bm=256) column reductions.
     col_reduction_exchange_var: str | None = None
+    col_reduction_exchange_capacity: int = 0
+    col_reduction_ready_mbar_var: str | None = None
+    col_reduction_done_mbar_var: str | None = None
+    col_reduction_phase_var: str | None = None
+    # Unified staged/sub-group TMEM epilogues (``tcgen05.epilogue_dag``):
+    # keyed by matmul anchor and by every store/owned node, plus emitted stores.
+    staged_epilogues: dict[Node, Tcgen05StagedEpilogue | None] = dataclasses.field(
+        default_factory=dict
+    )
+    staged_epilogue_of: dict[Node, Tcgen05StagedEpilogue] = dataclasses.field(
+        default_factory=dict
+    )
+    emitted_staged_stores: set[Node] = dataclasses.field(default_factory=set)
     matmul_plan: CuteTcgen05MatmulPlan | None = None
     # The FX graph of the K loop whose product registered ``matmul_plan``.
     matmul_plan_graph: torch.fx.Graph | None = None
@@ -615,6 +631,7 @@ class CuteTcgen05State:
     # codegen rejects the config otherwise.
     program_id_divisor: int = 1
     split_k_applied: bool = False
+    tile_factor_applied: bool = False
 
 
 @dataclasses.dataclass
@@ -758,16 +775,13 @@ class CuteLaneState:
     # device function emit one mbarrier fence + cluster arrive/wait
     # after the preamble (covering every site's mbarrier init).
     simt_cluster_reduce_sites: int = 0
-    # Lane loops claimed by a register/shuffle ``hl.associative_scan``
-    # lowering, mapped to the direction (``True`` = reverse) their lanes
-    # are visited in.  A second scan over the same lane loop must agree
-    # or it falls back to the serial lowering (see ``cute/scan_ops.py``).
-    scan_lane_directions: dict[str, bool] = dataclasses.field(default_factory=dict)
     # Constexpr V-loop variables that enclose a reduction over ANOTHER block
     # (``s[tile] = x[tile, :].sum(-1)`` with a vector width on ``tile``):
     # each V lane is a different output element, so
     # ``cute/hoist_warp_reduce.py`` must not fold the lanes into one
-    # accumulator before the cross-thread reduce.
+    # accumulator before the cross-thread reduce.  The V-loop is a tile's or
+    # that of a kept full-slice dim's reduction strategy
+    # (``out[tile, :] = x[tile, :, :].sum(-1)`` with vector lanes on the row).
     unfoldable_vec_lanes: set[str] = dataclasses.field(default_factory=set)
     # Matmul ``dot_acc`` running sums whose K-loop carry is only exact
     # once ``hoist_lane_invariant_chunk_recurrence`` restructures it to
@@ -809,6 +823,13 @@ class CuteLaneState:
     # warp reduce takes a raw thread-index expression), so the lane
     # variable is the primary key.
     lane_fold_reduce_sites: dict[str, set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    # The same sites with the value each reduces (``fold_site_identity``),
+    # which the key leaves out: ``hoist_warp_reduce`` refuses a lane loop
+    # it does not fold that keeps one of them, and a reduce of another
+    # block with the same key is not one.
+    lane_fold_site_identities: dict[str, set[tuple[str, str]]] = dataclasses.field(
         default_factory=dict
     )
     resident_reduction_layouts: dict[str, ResidentReductionLayout] = dataclasses.field(

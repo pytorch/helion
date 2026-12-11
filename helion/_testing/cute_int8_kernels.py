@@ -37,6 +37,36 @@ def nibble_linear(
     return out
 
 
+def nibble_linear_folded(
+    codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """``nibble_linear`` with each block's scaled fold inside the one-trip
+    nested loop, right after its dots: nothing follows the nested loop in the
+    group loop's body.  The same products are summed in the same order, so
+    the result is bit-identical to ``nibble_linear``'s."""
+    m = codes.size(0)
+    k = hl.specialize(codes.size(1))
+    n = qdata.size(0)
+    blocks = k // 256
+    codes_v = codes.view(m, blocks, 2, 128)
+    qdata_v = qdata.view(n, blocks, 128)
+    out = torch.empty([m, n], dtype=torch.float32, device=codes.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for b in hl.grid(blocks):
+            group = scale[tile_n, b].to(torch.float32)
+            for tile_j in hl.tile(128, block_size=128):
+                dot = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+                packed = qdata_v[tile_n, b, tile_j]
+                lo = ((packed & 15).to(torch.int32) * 16 - 128).to(torch.int8)
+                hi = ((packed >> 4).to(torch.int32) * 16 - 128).to(torch.int8)
+                dot = hl.dot(codes_v[tile_m, b, 0, tile_j], lo.T, acc=dot)
+                dot = hl.dot(codes_v[tile_m, b, 1, tile_j], hi.T, acc=dot)
+                acc = acc + dot.to(torch.float32) * group[None, :]
+        out[tile_m, tile_n] = acc
+    return out
+
+
 def nibble_linear_fixed_layout(
     codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:

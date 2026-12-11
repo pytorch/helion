@@ -2547,16 +2547,25 @@ class _BranchLocalPersistentVectorizer:
     def _fp8_lane_value(
         self, value: ast.expr, dtype: str, loop_body: list[ast.stmt]
     ) -> ast.expr | None:
-        """The input of the store's FP8 cast; the flush helper converts it.
+        """The input of the store's FP8 cast or bitcast; the flush helper converts it.
 
         When that input is a single-use ``name = <dtype>(x)`` of this loop,
         collect ``x`` instead so FP32/FP16/BF16 lanes reach the vector
         conversion; ``name = x`` keeps the value from the assignment's position.
-        Returns ``None`` for a value that is not an FP8 cast, which keeps the
-        scalar stores.  ``memory_ops`` wraps every FP8 store value in the cast,
-        so a copied E4M3FN value (a raw ``Uint8`` load) still reaches the
-        helper, which converts it the way the scalar store does.
+        A copied E4M3FN load arrives wrapped as ``(x).bitcast(<dtype>)`` so its
+        raw ``Uint8`` bits are preserved without ``arith.uitofp``; keep that
+        bitcast expression so the flush helper packs the FP8 lanes directly.
+        Returns ``None`` for any other form, which keeps the scalar stores.
         """
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "bitcast"
+            and len(value.args) == 1
+            and not value.keywords
+            and ast.unparse(value.args[0]) == dtype
+        ):
+            return value
         if not (
             isinstance(value, ast.Call)
             and ast.unparse(value.func) == dtype

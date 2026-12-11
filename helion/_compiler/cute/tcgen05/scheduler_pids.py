@@ -954,6 +954,25 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 # by B multicast). Put axis 1 on scheduler dim 0 so both pairs
                 # receive the same axis-0 tile and consecutive axis-1 tiles.
                 return (1, 0)
+            t5 = (
+                CompileEnvironment.current().config_spec.tcgen05
+                if CompileEnvironment.has_current()
+                else None
+            )
+            matmul_ids = t5.matmul_block_ids if t5 is not None else None
+            if (
+                t5 is not None
+                and t5.staged_epilogue
+                and t5.matmul_fixed_block_sizes[1] is not None
+                and matmul_ids is not None
+                and len(self.pid_info) == 2
+                and matmul_ids[0] == self.pid_info[1].block_id
+                and matmul_ids[1] == self.pid_info[0].block_id
+            ):
+                # Outer grid ordered (N, M) for fixed-N staged epilogues
+                # (e.g. ``hl.tile([h, m])``): map M onto scheduler dim 0 (CTA
+                # pair) and N onto dim 1 (A multicast).
+                return (1, 0)
             return identity
         if self._tcgen05_batch_raster() == TCGEN05_BATCH_RASTER_SLOWEST:
             return (1, 2, 0)

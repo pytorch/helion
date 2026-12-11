@@ -38,7 +38,14 @@ if TYPE_CHECKING:
 __all__ = [
     "L2_EVICT_LAST_STORE_ABI_VERSION",
     "fixed_l2_evict_last_store_policy_supported",
+    "load_f32x2_to_bf16x2_evict_first",
+    "load_f32x2_to_fp16x2_evict_first",
+    "load_f32x4_to_e4m3x4_evict_first",
+    "load_u32_evict_first",
+    "load_u32x2_evict_first",
+    "load_u32x4_evict_first",
     "store_u16x8_streaming",
+    "store_u32x4",
     "store_u32x4_streaming",
 ]
 
@@ -75,6 +82,9 @@ _ASM_STORE_V4_B32_L2_EVICT_LAST = (
     "st.global.L2::cache_hint.v4.u32 [$0], {$1,$2,$3,$4}, $5;"
 )
 _L2_EVICT_LAST_POLICY = 0x14F0000000000000
+# Plain 128-bit coalesced global store (normal L2 write-back allocation so an
+# immediate consumer such as a block-scaled GEMM can hit the output in L2).
+_ASM_STORE_V4_U32 = "st.global.v4.u32 [$0], {$1,$2,$3,$4};"
 # The ``.cs`` (cache streaming) operator: evict-first at L1 and L2, so an
 # output written once does not displace the inputs the next launch re-reads.
 # Portable PTX (no policy descriptor).
@@ -302,3 +312,201 @@ def store_u32x4_streaming(ptr: object, values: list[object]) -> None:
     """Store one 16-byte Uint32 fragment as a streaming (evict-first) store."""
 
     _store_u32x4_streaming(ptr, values)
+
+
+def _load_u32_words_evict_first(
+    ptr: object,
+    words: int,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> list[ir.Value]:
+    """Load ``words`` aligned 32-bit words with ``L1::evict_first`` /
+    ``L2::evict_first`` and a ``~{memory}`` clobber for PDL ordering safety."""
+    addr = ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    u32 = cutlass.Uint32.mlir_type
+    res_ty = llvm.StructType.get_literal([u32] * words) if words > 1 else u32
+    res = llvm.inline_asm(
+        res_ty,
+        [addr],
+        _policy_assembly(words, "l1_l2_first"),
+        ",".join(["=r"] * words + ["l", "~{memory}"]),
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    if words == 1:
+        return [res]
+    return [llvm.extractvalue(u32, res, [i], loc=loc, ip=ip) for i in range(words)]
+
+
+@dsl_user_op
+def load_u32_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> cutlass.Uint32:
+    """Coalesced 4-byte ``Uint32`` load with ``L1/L2::evict_first``."""
+    return cutlass.Uint32(_load_u32_words_evict_first(ptr, 1, loc=loc, ip=ip)[0])
+
+
+@dsl_user_op
+def load_u32x2_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> tuple[cutlass.Uint32, cutlass.Uint32]:
+    """Coalesced 8-byte ``v2.b32`` load with ``L1/L2::evict_first``."""
+    w0, w1 = _load_u32_words_evict_first(ptr, 2, loc=loc, ip=ip)
+    return cutlass.Uint32(w0), cutlass.Uint32(w1)
+
+
+@dsl_user_op
+def load_u32x4_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> tuple[cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32]:
+    """Coalesced 16-byte ``v4.b32`` load with ``L1/L2::evict_first``."""
+    w0, w1, w2, w3 = _load_u32_words_evict_first(ptr, 4, loc=loc, ip=ip)
+    return (
+        cutlass.Uint32(w0),
+        cutlass.Uint32(w1),
+        cutlass.Uint32(w2),
+        cutlass.Uint32(w3),
+    )
+
+
+@dsl_user_op
+def load_f32x4_to_e4m3x4_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> cutlass.Uint32:
+    """Coalesced 16-byte ``f32x4`` load packed into 4 ``e4m3fn`` bytes."""
+    f32 = cutlass.Float32.mlir_type
+    i16 = cutlass.Int16.mlir_type
+    i32 = cutlass.Uint32.mlir_type
+    f = [
+        llvm.bitcast(f32, w, loc=loc, ip=ip)
+        for w in _load_u32_words_evict_first(ptr, 4, loc=loc, ip=ip)
+    ]
+    lo = llvm.inline_asm(
+        i16,
+        [f[1], f[0]],
+        "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $2;",
+        "=h,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    hi = llvm.inline_asm(
+        i16,
+        [f[3], f[2]],
+        "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $2;",
+        "=h,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo32 = llvm.zext(i32, lo, loc=loc, ip=ip)
+    hi32 = llvm.zext(i32, hi, loc=loc, ip=ip)
+    return cutlass.Uint32(lo32) | (cutlass.Uint32(hi32) << cutlass.Uint32(16))
+
+
+@dsl_user_op
+def load_f32x2_to_bf16x2_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> cutlass.Uint32:
+    """Coalesced 8-byte ``f32x2`` load packed into 2 ``bf16`` lanes."""
+    f32 = cutlass.Float32.mlir_type
+    i32 = cutlass.Uint32.mlir_type
+    f0, f1 = [
+        llvm.bitcast(f32, w, loc=loc, ip=ip)
+        for w in _load_u32_words_evict_first(ptr, 2, loc=loc, ip=ip)
+    ]
+    packed = llvm.inline_asm(
+        i32,
+        [f1, f0],
+        "cvt.rn.bf16x2.f32 $0, $1, $2;",
+        "=r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(packed)
+
+
+@dsl_user_op
+def load_f32x2_to_fp16x2_evict_first(
+    ptr: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> cutlass.Uint32:
+    """Coalesced 8-byte ``f32x2`` load packed into 2 ``fp16`` lanes."""
+    f32 = cutlass.Float32.mlir_type
+    i32 = cutlass.Uint32.mlir_type
+    f0, f1 = [
+        llvm.bitcast(f32, w, loc=loc, ip=ip)
+        for w in _load_u32_words_evict_first(ptr, 2, loc=loc, ip=ip)
+    ]
+    packed = llvm.inline_asm(
+        i32,
+        [f1, f0],
+        "cvt.rn.f16x2.f32 $0, $1, $2;",
+        "=r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(packed)
+
+
+@dsl_user_op
+def store_u32x4(
+    ptr: object,
+    w0: cutlass.Uint32,
+    w1: cutlass.Uint32,
+    w2: cutlass.Uint32,
+    w3: cutlass.Uint32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """Coalesced 16-byte ``v4.u32`` global store with ``~{memory}`` for PDL safety."""
+    address = ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [
+            address,
+            w0.ir_value(loc=loc, ip=ip),
+            w1.ir_value(loc=loc, ip=ip),
+            w2.ir_value(loc=loc, ip=ip),
+            w3.ir_value(loc=loc, ip=ip),
+        ],
+        _ASM_STORE_V4_U32,
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import errno
 import functools
 import itertools
 import json
@@ -838,6 +839,70 @@ def test_page_touch_probe_is_not_observable_where_a_margin_hides_a_read(
             assert not touches.observable
             with pytest.raises(AssertionError, match="pages left the CPU"):
                 touches.require_inside("the tensor")
+    except SkipTest as skip:  # the pagemap opens: the probe has to read it
+        pytest.fail(f"the probe does not see this host's pages: {skip}")
+    finally:
+        driver.mapping.close()
+
+
+# Linux's MADV_PAGEOUT (asm-generic/mman-common.h; glibc's bits/mman-linux.h
+# defines it too). Python's mmap here does not name it.
+_MADV_PAGEOUT = 21
+
+
+def _pagemap_entry(address: int) -> int:
+    with open("/proc/self/pagemap", "rb") as pagemap:
+        pagemap.seek(address // mmap.PAGESIZE * 8)
+        return int.from_bytes(pagemap.read(8), "little")
+
+
+@pytest.mark.skipif(not _pagemap_opens(), reason="needs /proc/self/pagemap")
+def test_page_touch_probe_keeps_a_page_the_kernel_paged_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page that the kernel reclaims under memory pressure is not present
+    either, but its entry says swapped: it went to no device, and the probe
+    counts it as the CPU's, in the tensor and in either margin. Counted as
+    gone, reclaim on a loaded host between ``reset`` and ``touches`` read as
+    pages that a kernel had touched. ``MADV_PAGEOUT`` reclaims them here."""
+    driver = _HostDriver(0)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", driver)
+    monkeypatch.setattr(cuda_page_touch, "torch", _HostTorch())
+
+    def read_on_device(address: int, device: torch.device) -> None:
+        driver.take(address - address % mmap.PAGESIZE, 1)  # the byte's page
+
+    monkeypatch.setattr(cuda_page_touch, "_read_on_device", read_on_device)
+    page = mmap.PAGESIZE
+    block = cuda_page_touch.UVM_BLOCK_BYTES
+    try:
+        with cuda_page_touch.tensor_at_block_end((4, 128)) as probe:
+            # Behind the end, in front of the tensor's block, and the tensor's.
+            for address in (
+                probe.end + page,
+                probe.end - block - page,
+                probe.end - page,
+            ):
+                try:
+                    driver.mapping.madvise(_MADV_PAGEOUT, address - driver.start, page)
+                except OSError as error:
+                    if error.errno != errno.EINVAL:
+                        raise
+                    # A kernel without the advice, or a locked mapping.
+                    pytest.skip(f"madvise refuses MADV_PAGEOUT here: {error}")
+                entry = _pagemap_entry(address)
+                if entry >> 63 & 1:
+                    pytest.skip("MADV_PAGEOUT left the page in memory (no swap?)")
+                assert entry >> 62 & 1  # a swap entry
+            assert probe.touches() == cuda_page_touch.PageTouches(
+                tensor_pages=0,
+                past_end_pages=0,
+                past_end_reach=0,
+                front_pages=0,
+                front_reach=0,
+                front_seen=True,
+                behind_seen=True,
+            )
     except SkipTest as skip:  # the pagemap opens: the probe has to read it
         pytest.fail(f"the probe does not see this host's pages: {skip}")
     finally:

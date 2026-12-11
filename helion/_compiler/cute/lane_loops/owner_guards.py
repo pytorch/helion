@@ -45,8 +45,19 @@ def _is_proven_uniform_name(name: str, uniform_names: set[str]) -> bool:
     return name in uniform_names or name.startswith(("_BLOCK_SIZE_", "_RDIM_SIZE_"))
 
 
-def _update_proven_uniform_names(stmt: ast.AST, uniform_names: set[str]) -> None:
-    """Track simple assignments proven uniform across the CUDA thread block."""
+def _update_proven_uniform_names(
+    stmt: ast.AST,
+    uniform_names: set[str],
+    rename_groups: Mapping[str, str] | None,
+) -> None:
+    """Track simple assignments proven uniform across the CUDA thread block.
+
+    A name is one spelling of its variable; ``rename_groups`` maps the
+    spellings to one name (a loop assigns ``flag_1``, its loop-output name,
+    and the code behind the loop reads ``flag``).  A statement that binds a
+    name to a value not proven uniform leaves the variable unproven under
+    every spelling.
+    """
     from ...ast_read_writes import ReadWrites
 
     rw = ReadWrites.from_ast(stmt)
@@ -54,16 +65,18 @@ def _update_proven_uniform_names(stmt: ast.AST, uniform_names: set[str]) -> None
     if not writes:
         return
     source = ast.unparse(stmt)
-    if not isinstance(stmt, ast.Assign) or any(
-        name in source for name in _CUTE_THREAD_VARYING_INTRINSICS
+    if (
+        isinstance(stmt, ast.Assign)
+        and not any(name in source for name in _CUTE_THREAD_VARYING_INTRINSICS)
+        and all(_is_proven_uniform_name(name, uniform_names) for name in rw.reads)
     ):
-        uniform_names.difference_update(writes)
-        return
-    reads = set(rw.reads)
-    if all(_is_proven_uniform_name(name, uniform_names) for name in reads):
         uniform_names.update(writes)
-    else:
-        uniform_names.difference_update(writes)
+        return
+    groups = rename_groups or {}
+    unproven = {groups.get(name, name) for name in writes}
+    uniform_names.difference_update(
+        [name for name in uniform_names if groups.get(name, name) in unproven]
+    )
 
 
 def _thread_axes_read_by(

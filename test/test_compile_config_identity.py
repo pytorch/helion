@@ -107,22 +107,55 @@ def test_real_compile_cache_distinguishes_publicly_equal_configs(bound, first, s
 def test_primed_render_and_parent_rerender_keep_exact_config_identity(bound):
     kernel, render = bound
     negative, positive = config(-0.0), config(0.0)
-    kernel.prime_rendered_code(
-        negative, f"def {kernel.kernel.name}():\n    return -0.0\n"
-    )
-    token = _SEARCHING_CANDIDATES.set(True)
-    try:
-        positive_fn = kernel.compile_config(positive)
-        negative_fn = kernel.compile_config(negative)
-    finally:
-        _SEARCHING_CANDIDATES.reset(token)
-    assert_exact(positive_fn(), 0.0)
-    assert_exact(negative_fn(), -0.0)
-    assert render.call_count == 1
-    assert kernel.compile_config(positive) is positive_fn
-    assert render.call_count == 1
-    assert_exact(kernel.compile_config(negative)(), -0.0)
-    assert render.call_count == 2
+    # The render-only mark of a backend whose renders register
+    # specializations: its primed config is rendered again before it runs.
+    with patch.object(
+        kernel.env.backend, "render_registers_specializations", return_value=True
+    ):
+        kernel.prime_rendered_code(
+            negative, f"def {kernel.kernel.name}():\n    return -0.0\n"
+        )
+        token = _SEARCHING_CANDIDATES.set(True)
+        try:
+            positive_fn = kernel.compile_config(positive)
+            negative_fn = kernel.compile_config(negative)
+        finally:
+            _SEARCHING_CANDIDATES.reset(token)
+        assert_exact(positive_fn(), 0.0)
+        assert_exact(negative_fn(), -0.0)
+        assert render.call_count == 1
+        assert kernel.compile_config(positive) is positive_fn
+        assert render.call_count == 1
+        assert_exact(kernel.compile_config(negative)(), -0.0)
+        assert render.call_count == 2
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_primed_render_is_the_kernel_that_runs_where_no_render_registers(bound):
+    kernel, render = bound
+    negative = config(-0.0)
+    # A backend whose renders register nothing on the kernel (Triton) keeps
+    # the kernel it loads from a worker's source: the load publishes the
+    # guard facts, and nothing is rendered again outside the search.
+    with (
+        patch.object(
+            kernel.env.backend, "render_registers_specializations", return_value=False
+        ),
+        patch.object(kernel, "_publish_guarded_input_facts") as publish,
+    ):
+        kernel.prime_rendered_code(
+            negative, f"def {kernel.kernel.name}():\n    return -0.0\n"
+        )
+        token = _SEARCHING_CANDIDATES.set(True)
+        try:
+            negative_fn = kernel.compile_config(negative)
+        finally:
+            _SEARCHING_CANDIDATES.reset(token)
+        publish.assert_called_once_with()
+        assert negative not in kernel._render_only_configs
+        assert kernel.compile_config(negative) is negative_fn
+        assert_exact(negative_fn(), -0.0)
+        assert render.call_count == 0
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")

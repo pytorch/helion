@@ -22,12 +22,30 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import code_and_output
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_row_scan_after_column_bumps,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_row_scan_with_column_counts,
+)
 from helion._testing.cute_reverse_scan_kernels import reverse_scan_then_centering
 from helion._testing.cute_reverse_scan_kernels import (
     reverse_scan_then_centering_with_totals,
 )
 from helion._testing.cute_reverse_scan_kernels import reverse_scan_then_column_sums
 from helion._testing.cute_reverse_scan_kernels import reverse_scan_then_row_sums
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_scans_in_two_loops_over_one_block,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    reverse_then_forward_scans_in_two_loops_over_one_block,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    root_reverse_row_scan_after_column_bumps,
+)
+from helion._testing.cute_reverse_scan_kernels import (
+    root_reverse_row_scan_with_column_counts,
+)
 import helion.language as hl
 
 pytest.importorskip("cutlass")
@@ -165,6 +183,26 @@ _reverse_scan_then_centering = helion.kernel(
 )
 _reverse_scan_then_centering_with_totals = helion.kernel(
     reverse_scan_then_centering_with_totals, backend="cute", static_shapes=True
+)
+_reverse_scans_in_two_loops_over_one_block = helion.kernel(
+    reverse_scans_in_two_loops_over_one_block, backend="cute", static_shapes=True
+)
+_reverse_then_forward_scans_in_two_loops_over_one_block = helion.kernel(
+    reverse_then_forward_scans_in_two_loops_over_one_block,
+    backend="cute",
+    static_shapes=True,
+)
+_reverse_row_scan_with_column_counts = helion.kernel(
+    reverse_row_scan_with_column_counts, backend="cute", static_shapes=True
+)
+_root_reverse_row_scan_with_column_counts = helion.kernel(
+    root_reverse_row_scan_with_column_counts, backend="cute", static_shapes=True
+)
+_reverse_row_scan_after_column_bumps = helion.kernel(
+    reverse_row_scan_after_column_bumps, backend="cute", static_shapes=True
+)
+_root_reverse_row_scan_after_column_bumps = helion.kernel(
+    root_reverse_row_scan_after_column_bumps, backend="cute", static_shapes=True
 )
 
 
@@ -310,6 +348,119 @@ def test_scan_sharing_a_lane_loop_with_a_row_reduction(
     assert _SERIAL_RESCAN in code
     torch.testing.assert_close(out, _flipped_cumsum(x, 1, 128), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(total, x.sum(1), rtol=1e-4, atol=1e-4)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_cumsum_reverse_counted(x: torch.Tensor, hits: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i in hl.tile(x.size(0)):
+        out[i, :] = hl.cumsum(x[i, :], dim=1, reverse=True)
+        hl.atomic_add(hits, [i], 1.0)
+    return out
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("columns", [250, 1000])
+def test_atomic_beside_a_reverse_scan_counts_each_row_once(columns: int) -> None:
+    # The default config walks 8 (or 32) elements of the row per thread, from
+    # the last one down; the count is once per row, not once per element.
+    x = torch.randn(8, columns, device=DEVICE)
+    hits = torch.zeros(8, device=DEVICE)
+    code, out = _run(_row_cumsum_reverse_counted, (x, hits))
+    assert re.search(r"for synthetic_lane_\d+ in range\(\d+, -1, -1\):", code)
+    torch.testing.assert_close(hits, torch.ones_like(hits), rtol=0, atol=0)
+    torch.testing.assert_close(
+        out, _flipped_cumsum(x, 1, columns), rtol=1e-4, atol=1e-3
+    )
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("second_reverse", [True, False])
+def test_scans_in_two_loops_over_one_block_match_the_reference(
+    second_reverse: bool,
+) -> None:
+    # One thread walks the eight columns in each of two loops over one
+    # registered block size; each loop's scan runs its own lane loop its way.
+    x = torch.randn(4, 8, device=DEVICE)
+    y = torch.randn(4, 8, device=DEVICE)
+    _code, (first, second) = _run(
+        _reverse_scans_in_two_loops_over_one_block
+        if second_reverse
+        else _reverse_then_forward_scans_in_two_loops_over_one_block,
+        (x, y),
+        block_sizes=[8, 1],
+        num_threads=[1, 1],
+    )
+    torch.testing.assert_close(first, _flipped_cumsum(x, 1, 8), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(
+        second,
+        _blockwise_cumsum(y, 1, 8, reverse=second_reverse),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("rows", [4, 3], ids=["full", "partial"])
+@pytest.mark.parametrize("root", [False, True], ids=["device_loop", "root"])
+def test_count_kept_in_a_reversed_lane_loop_counts_each_column_once(
+    root: bool, rows: int
+) -> None:
+    # One thread walks a 4 x 4 tile, the rows from the last one down; the
+    # count per column stays in that row loop and is issued in its first
+    # iteration, lane 3, which lies outside the partial tile.
+    x = torch.randn(rows, 3, device=DEVICE)
+    if root:
+        hits = torch.zeros(3, device=DEVICE)
+        code, out = _run(
+            _root_reverse_row_scan_with_column_counts,
+            (x, hits),
+            block_sizes=[4, 4],
+            num_threads=[1, 1],
+        )
+    else:
+        hits = torch.zeros(1, 3, device=DEVICE)
+        code, out = _run(
+            _reverse_row_scan_with_column_counts,
+            (x[None], hits),
+            block_sizes=[1, 4, 4],
+            num_threads=[1, 1, 1],
+        )
+    assert re.search(r"if .*\blane_\d == 3:", code)
+    torch.testing.assert_close(hits, torch.ones_like(hits), rtol=0, atol=0)
+    torch.testing.assert_close(
+        out.reshape(rows, 3), _flipped_cumsum(x, 0, 4), rtol=1e-4, atol=1e-4
+    )
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("root", [False, True], ids=["device_loop", "root"])
+def test_bump_kept_in_a_reversed_lane_loop_reaches_the_scan(root: bool) -> None:
+    # The bump of the tile's last row stands ahead of the scan, which reads
+    # that row first: issued in the row loop's first iteration, it is in
+    # every suffix sum.
+    x = torch.randn(4, 4, device=DEVICE)
+    bumped = x.clone()
+    bumped[3] += 1.0
+    if root:
+        code, out = _run(
+            _root_reverse_row_scan_after_column_bumps,
+            (x,),
+            block_sizes=[4, 4],
+            num_threads=[1, 1],
+        )
+    else:
+        code, out = _run(
+            _reverse_row_scan_after_column_bumps,
+            (x[None],),
+            block_sizes=[1, 4, 4],
+            num_threads=[1, 1, 1],
+        )
+    assert re.search(r"if .*\blane_\d == 3:", code)
+    torch.testing.assert_close(x, bumped, rtol=0, atol=0)
+    torch.testing.assert_close(
+        out.reshape(4, 4), _flipped_cumsum(bumped, 0, 4), rtol=1e-4, atol=1e-4
+    )
 
 
 @skipIfNotCUDA()

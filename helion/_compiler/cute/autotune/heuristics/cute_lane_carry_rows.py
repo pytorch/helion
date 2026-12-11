@@ -8,6 +8,7 @@ from typing import cast
 
 import torch
 
+from .....language.atomic_ops import atomic_add as language_atomic_add
 from .....language.memory_ops import load as language_load
 from .....language.memory_ops import store as language_store
 from .....runtime.config import Config
@@ -77,9 +78,11 @@ def _nest_facts(
 
     * The kernel is a grid tile around one device loop over
       ``loop_block_id`` and nothing else: no branch, no further loop.
-    * Its operations are plain ones (``_PLAIN_LANGUAGE_MODULES``).
+    * Its operations are plain ones (``_PLAIN_LANGUAGE_MODULES``), plus
+      relaxed void ``hl.atomic_add`` statements inside the device loop.
     * The loop carries values (which may read a row reduction) and stores
-      something computed from a reduction along the row.
+      (via ``hl.store`` or relaxed void ``hl.atomic_add``) something computed
+      from a reduction along the row.
     * Every tensor it loads is proven apart from every one it stores, and
       so are the tensors of two stores of the loop and of one of the loop
       and one after it, by the storage rule the lowering applies
@@ -106,19 +109,25 @@ def _nest_facts(
     for info in device_ir.graphs:
         for node in info.graph.nodes:
             module = getattr(node.target, "__module__", "") or ""
-            if (
-                node.op == "call_function"
-                and module.startswith("helion.language")
-                and (
-                    module not in _PLAIN_LANGUAGE_MODULES
-                    or (
-                        module == "helion.language.memory_ops"
-                        and node.target not in (language_load, language_store)
+            if node.op == "call_function" and module.startswith("helion.language"):
+                if (
+                    node.target is language_atomic_add
+                    and info is loops[0]
+                    and not node.users
+                    and (
+                        node.args[3]
+                        if len(node.args) > 3
+                        else node.kwargs.get("sem", "relaxed")
                     )
-                )
-            ):
-                return None
-    accesses = host_tensor_accesses(device_ir)
+                    == "relaxed"
+                ):
+                    continue
+                if module not in _PLAIN_LANGUAGE_MODULES or (
+                    module == "helion.language.memory_ops"
+                    and node.target not in (language_load, language_store)
+                ):
+                    return None
+    accesses = host_tensor_accesses(device_ir, include_atomic_add=True)
     if accesses is None:
         return None
     loop_stores = accesses.stored(loops[0].graph_id)
@@ -143,7 +152,9 @@ def _nest_facts(
         for value in cast("list[object]", node.args[0])
         if isinstance(value, torch.fx.Node)
     ]
-    stores = [node for node in nodes if node.target is language_store]
+    stores = [
+        node for node in nodes if node.target in (language_store, language_atomic_add)
+    ]
     if not carried or not any(inputs(node) & reductions for node in stores):
         return None
     return not any(inputs(node) & folds for node in stores)
