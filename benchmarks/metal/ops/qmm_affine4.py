@@ -7,9 +7,11 @@ group_size=64, bits=4)`` writes and an LLM's linears hold at 4 bits.
 
 - helion: one kernel for every row count, ``affine_qmm_rounded``: the LLM
   study's ``affine_qmm`` with the weight rounded to x's dtype from 4 rows,
-  as MLX's neural-accelerator kernels round it, written for this benchmark
-  (its docstring says why).  The autotuner picks its tiles and its Metal lowering
-  per shape.  It reads the words as int16 (a zero-copy view).
+  as MLX's neural-accelerator kernels round it, and the study's mat-vec
+  form (``affine_qmv``) below 4 rows, as MLX runs its mat-vec kernels
+  there, written for this benchmark (its docstring says why).  The
+  autotuner picks its tiles and its Metal lowering per shape.  It reads
+  the words as int16 (a zero-copy view).
 - mlx: ``mx.quantized_matmul``, MLX's hand-written quantized mat-vec and
   mat-mat Metal kernels.
 - torch_eager: dequantizes W to fp16 and multiplies (PyTorch has no MPS

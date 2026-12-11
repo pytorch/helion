@@ -46,7 +46,7 @@ def affine_qmm(
     This is the kernel as the study's ExecuTorch program runs it.  The
     benchmark's qmm_affine4 runs ``affine_qmm_rounded``
     (``_affine_qmm_rounded.py``), a copy of it that rounds the weight to x's
-    dtype from 4 rows."""
+    dtype from 4 rows and takes ``affine_qmv``'s mat-vec form below them."""
     m, k = x.size()
     n, kw = w.size()
     bits = 16 * kw // k

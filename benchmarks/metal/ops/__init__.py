@@ -40,8 +40,8 @@ this package (``_grouped_gemm_grid``) rather than the example's, so that its
 config chooses the launch, and it reads the groups' row offsets as an
 input built outside timing (see ``grouped_gemm.py``); qmm_affine4's runs
 ``_affine_qmm_rounded`` rather than the LLM study's ``affine_qmm``, so that
-its cells of 4 rows or more multiply fp16 operands as MLX's do on an M5 (see
-its docstring);
+its cells of 4 rows or more multiply fp16 operands as MLX's do on an M5 and
+its 1-row cells take a mat-vec form as MLX's do (see its docstring);
 and int4_gemm's runs ``_int4_gemm_metal``, the example's kernel without the
 zero fill of its output.
 """

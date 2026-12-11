@@ -1004,15 +1004,17 @@ class TestHarness(unittest.TestCase):
                     args = (t.to("mps") for t in (x, w, scales, biases))
                     got = kernel(*args).cpu().double()
                 torch.testing.assert_close(got, expected, rtol=1e-2, atol=2e-2)
-            # From 4 rows, the copied decode feeds fp16 operands.
+            # Below 4 rows the benchmark's kernel takes the mat-vec form; from
+            # 4, the copied decode feeds fp16 operands.
             rounded = _affine_qmm_rounded.affine_qmm_rounded
-            x4 = x.repeat(2, 1)
-            with patch.object(rounded.settings, "autotune_effort", "none"):
-                args = (t.to("mps") for t in (x4, w, scales, biases))
-                got = rounded(*args).cpu().double()
-            torch.testing.assert_close(
-                got, expected.repeat(2, 1), rtol=1e-2, atol=2e-2
-            )
+            for reps in (1, 2):
+                xr = x.repeat(reps, 1)
+                with patch.object(rounded.settings, "autotune_effort", "none"):
+                    args = (t.to("mps") for t in (xr, w, scales, biases))
+                    got = rounded(*args).cpu().double()
+                torch.testing.assert_close(
+                    got, expected.repeat(reps, 1), rtol=1e-2, atol=2e-2
+                )
 
     def test_qmm_affine4_rounds_its_weight_from_4_rows(self) -> None:
         """qmm_affine4's kernel multiplies x by the weight rounded to fp16 from
