@@ -14,6 +14,7 @@ from ...language._decorators import is_api_func
 from ...language._tracing_ops import _get_symnode
 from ...language._tracing_ops import symnode_value
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _symint_sympy_expr
 from ..device_function import DeviceFunction
 from ..device_function import find_block_size_symbols
 from ..host_function import HostFunction
@@ -43,11 +44,13 @@ def _static_integer(value: object) -> int | None:
             value = value.meta.get("val")
             # Another scalar prints a reduction dim's symbol as the dim's
             # extent (``user_sympy_expr``), not its chunk or padded size.
-            if isinstance(value, torch.SymInt) and any(
-                CompileEnvironment.current().block_sizes[block_id].reduction
-                for block_id in find_block_size_symbols(value._sympy_())[0].values()
-            ):
-                return None
+            if isinstance(value, torch.SymInt):
+                block_ids = find_block_size_symbols(_symint_sympy_expr(value))[0]
+                if any(
+                    CompileEnvironment.current().block_sizes[block_id].reduction
+                    for block_id in block_ids.values()
+                ):
+                    return None
     if isinstance(value, int):
         return value
     if isinstance(value, torch.SymInt):
