@@ -2190,6 +2190,8 @@ def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
         "ple_prep_tp1",
         "ple_commit_tp1",
         "embed_tp1",
+        "gdn_tp1",
+        "commit_tp1",
     ],
 )
 def test_qwen3_8_megakernels_check(name: str) -> None:
@@ -2199,6 +2201,12 @@ def test_qwen3_8_megakernels_check(name: str) -> None:
     ops = "sglang.kernels.ops."
     needs = {
         "ple_commit_tp1": [ops + "mamba.mamba_state_scatter_triton"],
+        "gdn_tp1": [
+            ops + "attention.fla.layernorm_gated",
+            ops + "attention.linear.gdn_replayssm_spec_decode",
+            ops + "mamba.causal_conv1d_triton",
+        ],
+        "commit_tp1": [ops + "attention.linear.gdn_replayssm_spec_decode"],
     }
     if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("the Qwen3.8 megakernels need an SM100-family GPU")
