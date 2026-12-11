@@ -12,6 +12,8 @@ per process so configs can be pinned independently per implementation.
       --case 00_forward --provider triton --mode autotune --effort full
   python benchmarks/cute/example_case_bench.py --module rope --shape 2 \
       --case 00_forward --provider baselines --impl torch.compile
+  python benchmarks/cute/example_case_bench.py --module paged_attention \
+      --shape 3 --provider cute --mode autotune --effort full --drop-configs
 
 ``--pin KERNEL=JSON`` pins one Helion kernel (``examples.<module>.<fn>`` or the
 bare function name) to a config; ``--pin-from`` reads the ``bound_kernels``
@@ -60,6 +62,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--effort", default="full", help="Autotune effort")
     parser.add_argument("--seed", type=int, default=None, help="Autotune seed")
+    parser.add_argument(
+        "--drop-configs",
+        action="store_true",
+        help="Clear the configs= lists of the example's decorators, so that "
+        "--mode autotune searches the whole space instead of choosing among "
+        "the listed configs (examples/paged_attention.py lists four)",
+    )
     parser.add_argument("--pin", action="append", default=[], metavar="KERNEL=JSON")
     parser.add_argument("--pin-from", type=Path, default=None)
     parser.add_argument("--reps", type=int, default=5)
@@ -184,6 +193,9 @@ def main() -> None:
     torch.set_grad_enabled(case.mode == "backward")
     kernels = example_kernels(args.module)
     if args.provider in {"cute", "triton"}:
+        if args.drop_configs:
+            for kernel in kernels.values():
+                kernel.configs = []
         if args.mode == "pinned":
             pin_configs(args, kernels)
         elif args.mode == "default":
