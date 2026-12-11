@@ -141,7 +141,10 @@ def _indexing():
 
 
 @helion.kernel(
-    static_shapes=False,
+    # Static shapes: the window's rows are a plain int in the host code, so the
+    # several-request forms below are Python branches (the one-request device code
+    # is the same as with every size specialized).
+    static_shapes=True,
     backend="gluon",
     triton_do_not_specialize=False,
     # One persistent CTA per SM with a 4-deep TMA ring under dynamic dispatch.
@@ -233,13 +236,19 @@ def qwen3_5_moe_tp4(
     shared_intermediate = shared_twice // 2
     assert experts == 512 and top_k <= 16
     assert intermediate == 256 and packed_intermediate == 128
-    # Token rows padded to a power of two: the routing table's rows.
-    assert rows <= 8
-    padded_rows = 8
-    slots = rows * top_k
+    # Token rows padded to a multiple of 8: the routing table's rows (two a routing
+    # task). Arithmetic on the size, not a conditional: Helion types both branches,
+    # and a conditional on the symbolic size makes an unbacked symbol.
+    assert rows <= 64
+    padded_rows = (rows + 7) // 8 * 8
+    # The window's distinct experts: at most its picks, and at most the experts.
+    slots = min(rows * top_k, experts)
     # K steps of 512 FP4 values: 256 packed bytes and 32 scales per row.
     w13_steps = packed_hidden // 256
     w13_tiles = twice_intermediate // 128
+    # Over 32 token lanes (5+ requests) two W13 tiles a task: the expert's lookup
+    # and the task's claim once for two tiles (flash-mr 1bf362830's form).
+    w13_tasks = w13_tiles // 2 if token_lanes(rows) > 32 else w13_tiles
     w2_tiles = hidden // 256
     w2_part_tiles = w2_tiles // 4
     w2_rows = w2.view(experts, w2_tiles, 256, packed_intermediate)
@@ -480,7 +489,7 @@ def qwen3_5_moe_tp4(
     # activation of the tile's 64 intermediates for every token of the window.
     # Tiles first: an expert's four tiles go to four workers, and the distinct
     # experts fill the leading tasks (the others find no expert).
-    for p_tile, p_t, p_j in hl.tile([w13_tiles, rows, slots], block_size=[1, None, 1]):
+    for p_tile, p_t, p_j in hl.tile([w13_tasks, rows, slots], block_size=[1, None, 1]):
         p_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
         p_counts = popcount(p_words)
         p_before = hl.cumsum(p_counts, dim=0) - p_counts
@@ -489,43 +498,92 @@ def qwen3_5_moe_tp4(
         if p_j.begin < p_distinct:
             p_expert = expert_of(p_words, p_counts, p_before, p_j.begin)
             p_alpha = alpha1[p_expert]
-            p_acc = hl.zeros([128, p_t], dtype=torch.float32)
-            for p_s in hl.tile(w13_steps, block_size=1):
-                p_acc = hl.dot_scaled(
-                    w13_view[
-                        p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
-                    ],
-                    scale_tile(
-                        w13_scale[p_expert, p_tile.begin * w13_steps + p_s.begin, :, :]
-                    ),
-                    "e2m1",
-                    input_q_steps[p_t, p_s.begin, :].T,
-                    input_scale_steps[p_t, p_s.begin, :],
-                    "e2m1",
-                    acc=p_acc,
-                    out_dtype=torch.float32,
+            # (the SwiGLU stays inline: in a helper function its FP4_MAX division
+            # folds to a multiplication, other rounding than the served image's)
+            if w13_tasks == w13_tiles:
+                p_acc = hl.zeros([128, p_t], dtype=torch.float32)
+                for p_s in hl.tile(w13_steps, block_size=1):
+                    p_acc = hl.dot_scaled(
+                        w13_view[
+                            p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
+                        ],
+                        scale_tile(
+                            w13_scale[
+                                p_expert, p_tile.begin * w13_steps + p_s.begin, :, :
+                            ]
+                        ),
+                        "e2m1",
+                        input_q_steps[p_t, p_s.begin, :].T,
+                        input_scale_steps[p_t, p_s.begin, :],
+                        "e2m1",
+                        acc=p_acc,
+                        out_dtype=torch.float32,
+                    )
+                p_tokens = p_acc.size(1)
+                # [T, 4 blocks, half, up/gate, m] -> [T, 4, m, half, up/gate]
+                p_pre = (
+                    (p_acc.T * p_alpha)
+                    .reshape(p_tokens, 4, 2, 2, 8)
+                    .permute(0, 1, 4, 2, 3)
                 )
-            p_tokens = p_acc.size(1)
-            # [T, 4 blocks, half, up/gate, m] -> [T, 4, m, half, up/gate]
-            p_pre = (
-                (p_acc.T * p_alpha).reshape(p_tokens, 4, 2, 2, 8).permute(0, 1, 4, 2, 3)
-            )
-            p_up, p_gate = hl.split(p_pre)
-            p_act = p_gate * torch.sigmoid(p_gate) * p_up
-            p_block_scale = (
-                torch.amax(torch.abs(p_act.reshape(p_tokens, 4, 16)), dim=-1)
-                * p_global_scale
-                / FP4_MAX
-            ).to(torch.float8_e4m3fn)
-            p_actual = p_block_scale.to(torch.float32)
-            p_divisor = torch.where(p_actual > 0, p_actual, 1.0)
-            p_low, p_high = hl.split(
-                fp4_nibble(p_act * p_global_scale / p_divisor[:, :, None, None])
-            )
-            activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = (
-                p_low | p_high << 4
-            ).to(torch.uint8)
-            activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_block_scale
+                p_up, p_gate = hl.split(p_pre)
+                p_act = p_gate * torch.sigmoid(p_gate) * p_up
+                p_block_scale = (
+                    torch.amax(torch.abs(p_act.reshape(p_tokens, 4, 16)), dim=-1)
+                    * p_global_scale
+                    / FP4_MAX
+                ).to(torch.float8_e4m3fn)
+                p_actual = p_block_scale.to(torch.float32)
+                p_divisor = torch.where(p_actual > 0, p_actual, 1.0)
+                p_low, p_high = hl.split(
+                    fp4_nibble(p_act * p_global_scale / p_divisor[:, :, None, None])
+                )
+                activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = (
+                    p_low | p_high << 4
+                ).to(torch.uint8)
+                activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_block_scale
+            else:  # two tiles a task
+                for p_u in hl.tile(2, block_size=1):
+                    p_w = p_tile.begin * 2 + p_u.begin
+                    p_acc = hl.zeros([128, p_t], dtype=torch.float32)
+                    for p_s in hl.tile(w13_steps, block_size=1):
+                        p_acc = hl.dot_scaled(
+                            w13_view[
+                                p_expert, p_w * 128 + hl.arange(128), p_s.begin, :
+                            ],
+                            scale_tile(
+                                w13_scale[p_expert, p_w * w13_steps + p_s.begin, :, :]
+                            ),
+                            "e2m1",
+                            input_q_steps[p_t, p_s.begin, :].T,
+                            input_scale_steps[p_t, p_s.begin, :],
+                            "e2m1",
+                            acc=p_acc,
+                            out_dtype=torch.float32,
+                        )
+                    p_tokens = p_acc.size(1)
+                    # [T, 4 blocks, half, up/gate, m] -> [T, 4, m, half, up/gate]
+                    p_pre = (
+                        (p_acc.T * p_alpha)
+                        .reshape(p_tokens, 4, 2, 2, 8)
+                        .permute(0, 1, 4, 2, 3)
+                    )
+                    p_up, p_gate = hl.split(p_pre)
+                    p_act = p_gate * torch.sigmoid(p_gate) * p_up
+                    p_block_scale = (
+                        torch.amax(torch.abs(p_act.reshape(p_tokens, 4, 16)), dim=-1)
+                        * p_global_scale
+                        / FP4_MAX
+                    ).to(torch.float8_e4m3fn)
+                    p_actual = p_block_scale.to(torch.float32)
+                    p_divisor = torch.where(p_actual > 0, p_actual, 1.0)
+                    p_low, p_high = hl.split(
+                        fp4_nibble(p_act * p_global_scale / p_divisor[:, :, None, None])
+                    )
+                    activation_q_groups[p_j.begin, p_t, p_w, :, :] = (
+                        p_low | p_high << 4
+                    ).to(torch.uint8)
+                    activation_scale_groups[p_j.begin, p_t, p_w, :] = p_block_scale
 
     # Shared down projection (FP8).
     for sd_tile_n, sd_tile_t in hl.tile([hidden, rows], block_size=[128, None]):
@@ -576,16 +634,36 @@ def qwen3_5_moe_tp4(
                 # cover one 32-column block).
                 q_values = (q_acc.T * q_alpha).to(torch.bfloat16)
                 q_phys = hl.arange(256)
-                q_hidden = (q_phys // 32) * 32 + (q_phys % 8) * 4 + (q_phys % 32) // 8
-                hl.store(
-                    routed_rows,
-                    [
-                        (q_t.index * pick_lanes_n + q_where)[:, None],
-                        (q_row_tile * 256 + q_hidden)[None, :],
-                    ],
-                    q_values,
-                    extra_mask=q_used[:, None],
-                )
+                if padded_rows <= 8:
+                    q_hidden = (
+                        (q_phys // 32) * 32 + (q_phys % 8) * 4 + (q_phys % 32) // 8
+                    )
+                    hl.store(
+                        routed_rows,
+                        [
+                            (q_t.index * pick_lanes_n + q_where)[:, None],
+                            (q_row_tile * 256 + q_hidden)[None, :],
+                        ],
+                        q_values,
+                        extra_mask=q_used[:, None],
+                    )
+                else:
+                    # (several requests) the values in hidden order in registers
+                    # ([T, 8 blocks, 4 c, 8 m] -> [T, 8, m, c]): contiguous columns,
+                    # 16-byte row stores rather than a 2-byte store per (token, row)
+                    # (flash-mr f4f83b598)
+                    q_tokens = q_values.size(0)
+                    hl.store(
+                        routed_rows,
+                        [
+                            (q_t.index * pick_lanes_n + q_where)[:, None],
+                            (q_row_tile * 256 + q_phys)[None, :],
+                        ],
+                        q_values.reshape(q_tokens, 8, 4, 8)
+                        .permute(0, 1, 3, 2)
+                        .reshape(q_tokens, 256),
+                        extra_mask=q_used[:, None],
+                    )
 
     # Each token's top-k rows, weighted in pick order, plus the gated shared.
     for partial_tile_t, partial_tile_n in hl.tile([rows, hidden], block_size=[1, None]):
@@ -651,8 +729,89 @@ def qwen3_5_moe_tp4(
     )
 
 
-# The verify window the checks and timings use (speculative-num-draft-tokens).
-TOKENS = 7
+# The pointer accesses of ``_POINTER_OPS`` as (kind, tensor) pairs: the configs of
+# several requests' rows derive their ``indexing`` from the bound kernel by name.
+_POINTER_NAMES = frozenset(tuple(op.split(" ", 1)) for op in _POINTER_OPS.values())
+
+
+def token_lanes(rows: int) -> int:
+    """The MMA token lanes of ``rows`` window rows (8 at one request; a power of
+    two over 8)."""
+    return 8 if rows <= 8 else 1 << (rows - 1).bit_length()
+
+
+def mk_config(bound) -> helion.Config:
+    """The config for ``bound``'s rows: one request's (<= 8 rows) is the kernel's
+    own, the served B=1 image. Several requests' rows (16 / 32 / 64 lanes): the
+    token tiles of the router, the shared expert and the routed W13 / W2 at the
+    lanes, so each weight tile streams once for every row; the input quant a row
+    a task over 32 lanes; the ring 4 deep up to
+    32 lanes, 3 at 64 (shared memory); the routing's bitmaps and the norm's row
+    sums through global memory (the replicated routing would run every token's
+    top-k on each cluster); ``indexing`` by tensor name (``_POINTER_NAMES``)."""
+    base = qwen3_5_moe_tp4.configs[0]
+    rows = bound.fake_args[0].size(0)
+    if rows <= 8:
+        return base
+    lanes = token_lanes(rows)
+    spec = bound.config_spec
+    count = len(spec.default_config().config["indexing"])
+    indexing = ["tensor_descriptor"] * count
+    for fact in spec.memory_op_facts:
+        if (fact.kind, fact.tensor_name) in _POINTER_NAMES:
+            indexing[fact.indexing_index] = "pointer"
+    blocks = list(base.config["block_sizes"])
+    for i in (0, 3, 7):  # router, shared gate / up and shared down token tiles
+        blocks[i] = max(16, lanes)
+    for i in (6, 9):  # routed W13 and W2 token tiles
+        blocks[i] = lanes
+    # Over 32 lanes the input quant takes a whole row a task: at 32 groups a task
+    # its 8 tasks a row came before the routing in claim order and held the W13
+    # stream's start (timeline 3138664: W13 from 14.0 us at 56 rows). 3138963:
+    # 56 rows -2.8 us; at 28 rows 4x the groups +0.3 (kept at 32).
+    if lanes > 32:
+        blocks[2] = 256
+    config = dict(base.config)
+    config.update(
+        block_sizes=blocks,
+        num_stages=4 if lanes <= 32 else 3,
+        indexing=indexing,
+        cross_loop_dsmem=[False] * len(base.config["cross_loop_dsmem"]),
+    )
+    return helion.Config(**config)
+
+
+# The same source without the one-request config, for several requests' rows (the
+# fixed config's cluster transports do not hold there; ``mk_config`` derives theirs).
+_qwen3_5_moe_tp4_rows = helion.kernel(
+    qwen3_5_moe_tp4.fn,
+    static_shapes=True,
+    backend="gluon",
+    triton_do_not_specialize=False,
+    ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
+)
+
+
+def compile_kernel(args: tuple):
+    """``qwen3_5_moe_tp4`` compiled for ``args`` with ``mk_config`` (once per
+    binding)."""
+    from pretuned_kernels.megakernels._ring_config import compiled
+
+    kernel = qwen3_5_moe_tp4 if args[0].size(0) <= 8 else _qwen3_5_moe_tp4_rows
+    return compiled(kernel, mk_config, args)
+
+
+def _call(*args: object):
+    """The kernel on ``args``: its own config at one request's rows, ``mk_config``'s
+    at several requests' (``compile_kernel``)."""
+    if args[0].size(0) <= 8:
+        return qwen3_5_moe_tp4(*args)
+    return compile_kernel(args)(*args)
+
+
+# The verify window the checks and timings use (speculative-num-draft-tokens; Q35_ROWS
+# = several requests' rows, e.g. 7 B).
+TOKENS = int(os.environ.get("Q35_ROWS", "7"))
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -688,17 +847,20 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     norm_weight = (1 + 0.1 * torch.randn(shape.hidden, generator=g, device=device)).to(
         torch.bfloat16
     )
-    cases["spread, T=5"] = torch.randn(5, shape.hidden, generator=g, device=device)
+    short = 5 if TOKENS <= 8 else TOKENS - 3
+    cases[f"spread, T={short}"] = torch.randn(
+        short, shape.hidden, generator=g, device=device
+    )
     partials = {
         tokens: symmetric_partials(tokens, shape.hidden, group.group_name, device)
-        for tokens in (TOKENS, 5)
+        for tokens in (TOKENS, short)
     }
     weight_args = _setup.kernel_weight_args(weights, shape)
     ok = True
     for name, xf in cases.items():
         tokens = xf.size(0)
         x, res = xf.to(torch.bfloat16), residual[:tokens]
-        out = qwen3_5_moe_tp4(
+        out = _call(
             x, *weight_args, res, norm_weight, partials[tokens][0], group.group_name
         )
         torch.cuda.synchronize()
@@ -739,7 +901,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         output, residual_output = all_reduce_norm(partial, res, norm_weight, NORM_EPS)
         ok &= report(rows, "residual_out", out[1], residual_output, 2e-2)
         ok &= report(rows, "output", out[0], output, 2e-2)
-        again = qwen3_5_moe_tp4(
+        again = _call(
             x, *weight_args, res, norm_weight, partials[tokens][1], group.group_name
         )
         deterministic = torch.equal(again[0], out[0])
@@ -791,7 +953,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
     def launch(i: int) -> tuple[torch.Tensor, ...]:
         # The same input every layer, which each layer's router routes its own way.
-        return qwen3_5_moe_tp4(
+        return _call(
             x, *args[i], residual, norm_weight, partials[i % 2], group.group_name
         )
 
