@@ -1890,13 +1890,23 @@ class PeerState:
         replicates over the threads, each copy storing again).  A publication
         (``SyncRole`` release)."""
         world = len(self.bases)
+        stored = device_function.new_var("tile_dependency_every_rank", dce=False)
+        device_function.sync_roles[stored] = SyncRole("release")
+        if _compat.is_hip():
+            # One masked release-sys atomic per peer: the asm stored to every
+            # base from one instruction, a tuple evaluates one call per base
+            # (the variable only anchors the sync role).
+            calls = ", ".join(
+                f"helion_dist_utils._sys_xchg({base} + ({offset}), "
+                f"tl.cast({value}, tl.uint64), tl.arange(0, {threads}) == 0, True)"
+                for base in self.bases
+            )
+            return statement_from_string(f"{stored} = ({calls})")
         stores = " ".join(
             f"@p st.relaxed.sys.global.u64 [${i + 1}], ${world + 1};"
             for i in range(world)
         )
         addresses = ", ".join(f"{base} + ({offset})" for base in self.bases)
-        stored = device_function.new_var("tile_dependency_every_rank", dce=False)
-        device_function.sync_roles[stored] = SyncRole("release")
         return statement_from_string(
             f"{stored} = tl.inline_asm_elementwise("
             f"'{{ .reg .pred p; setp.ne.b32 p, ${world + 2}, 0; {stores} "
@@ -3758,18 +3768,49 @@ def emit_cross_loop_schedule(
                     key = f"tl.where({membership}, {key}, 0)"
                     target = f"tl.where({membership}, {target}, 0)"
                 token = device_function.new_var("tile_dependency_peer_token", dce=False)
-                statements.append(
-                    statement_from_string(
-                        f"{token} = tl.inline_asm_elementwise("
-                        "asm='{ .reg .pred p; .reg .b64 v; PEER_WAIT: "
-                        "ld.acquire.sys.global.u64 v, [$1]; setp.lt.u64 p, v, $2; "
-                        "@p bra PEER_WAIT; bar.warp.sync 0xffffffff; "
-                        f"{fence}mov.u32 $0, 0; }}', constraints='=r,l,l', "
-                        f"args=[{peer_keys} + {peer_key_word(plan, key)}, "
-                        f"tl.cast({target}, tl.uint64)], dtype=tl.int32, "
-                        "is_pure=False, pack=1)"
+                if _compat.is_hip():
+                    # No PTX acquire spin or warp-sync broadcast on AMD:
+                    # poll the peer counter with a zero-add acquire atomic
+                    # at system scope (the store being awaited comes from a
+                    # peer GPU; a volatile load is not guaranteed current
+                    # across GPUs) and reconverge with the portable CTA
+                    # barrier.  The wait's value is the constant 0 the asm
+                    # form returns, which gates the task's PID.
+                    spin = (
+                        f"tl.atomic_add({peer_keys} + {peer_key_word(plan, key)}, "
+                        "0, sem='acquire', scope='sys')"
                     )
-                )
+                    poll = device_function.new_var(
+                        "tile_dependency_peer_poll", dce=False
+                    )
+                    statements.extend(
+                        [
+                            statement_from_string(f"{poll} = {spin}"),
+                            create(
+                                ast.While,
+                                test=expr_from_string(
+                                    f"{poll} < tl.cast({target}, tl.uint64)"
+                                ),
+                                body=[statement_from_string(f"{poll} = {spin}")],
+                                orelse=[],
+                            ),
+                            statement_from_string(f"{token} = 0"),
+                            statement_from_string("tl.debug_barrier()"),
+                        ]
+                    )
+                else:
+                    statements.append(
+                        statement_from_string(
+                            f"{token} = tl.inline_asm_elementwise("
+                            "asm='{ .reg .pred p; .reg .b64 v; PEER_WAIT: "
+                            "ld.acquire.sys.global.u64 v, [$1]; setp.lt.u64 p, v, $2; "
+                            "@p bra PEER_WAIT; bar.warp.sync 0xffffffff; "
+                            f"{fence}mov.u32 $0, 0; }}', constraints='=r,l,l', "
+                            f"args=[{peer_keys} + {peer_key_word(plan, key)}, "
+                            f"tl.cast({target}, tl.uint64)], dtype=tl.int32, "
+                            "is_pure=False, pack=1)"
+                        )
+                    )
                 tokens.append(token)
                 device_function.sync_roles[token] = SyncRole("wait", zero=True)
                 device_function.spin_ends.add(token)
