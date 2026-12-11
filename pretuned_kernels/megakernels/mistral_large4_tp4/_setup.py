@@ -281,16 +281,21 @@ def out_reference(
     q, kv_cache, topk, w: dict, scale: float, shape: AttnShape = ATTN_SHAPE
 ):
     """The sparse MLA (BF16, as the trtllm kernel returns it), the value
-    up-projection (BF16 bmm) and this rank's o_proj partial: SGLang's small-M
-    block-FP8 o_proj (``fp8_small_m_linear``, W8A16: the BF16 activation against
-    the dequantized weight, FP32 accumulate, BF16)."""
+    up-projection (BF16 bmm) and this rank's o_proj partial: up to 16 rows SGLang's
+    small-M block-FP8 o_proj (``fp8_small_m_linear``, W8A16: the BF16 activation
+    against the dequantized weight, FP32 accumulate, BF16), past 16 its DeepGEMM
+    W8A8 (``block_fp8_linear``)."""
     from pretuned_kernels.megakernels.glm5_3_tp4._setup import sparse_mla_reference
 
     attn = sparse_mla_reference(q, kv_cache, topk, scale=scale, kv_lora=shape.kv_lora)
     attn = attn.to(torch.bfloat16)
     v = torch.einsum("thl,hvl->thv", attn.float(), w["w_uv"].float()).to(torch.bfloat16)
-    wo = fp8_block_dequant(w["o_proj"], w["o_scale"])
-    partial = (v.reshape(v.size(0), -1).float() @ wo.T).to(torch.bfloat16)
+    flat = v.reshape(v.size(0), -1)
+    if flat.size(0) <= 16:
+        wo = fp8_block_dequant(w["o_proj"], w["o_scale"])
+        partial = (flat.float() @ wo.T).to(torch.bfloat16)
+    else:
+        partial = block_fp8_linear(flat, w["o_proj"], w["o_scale"])
     return attn, v, partial
 
 

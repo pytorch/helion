@@ -1,29 +1,30 @@
 # ruff: noqa: ANN001, ANN201
 # pyrefly: ignore-errors
-"""Mistral-Large-4 attention output side for a TP4 speculative-verify window (one
-request, T <= 8 tokens), from the FP8 MLA queries and the indexer's top-k to the
-MoE's input, as one persistent Gluon megakernel (``glm5_3_attn_out_tp4``'s
-structure).
+"""Mistral-Large-4 attention output side for a TP4 speculative-verify step (1-16
+requests' windows of 4 rows, T <= 64 tokens), from the FP8 MLA queries and the
+indexer's top-k to the MoE's input, as one persistent Gluon megakernel
+(``glm5_3_attn_out_tp4``'s structure).
 
 Per rank: 16 heads. The roots:
 
 - splits: per (token, split of 64 top-k picks; 128 past 4 rows), the sparse MLA
-  over the picked slots of the raw FP8 MLA cache (the layer's, or its KV provider's)
-  with swapped operands (slots as the MMA rows, heads as its columns): QK over the
-  576 dims (a NoPE layer's rope dims are zero in the query and the cache), the
-  softmax (log2 domain, the layer's scale), P (E4M3, times 256; 448 for 128 picks)
-  V over the 512 latent dims; BF16 partials and the log2-sum-exp2 per head (FP32).
-- value up-projection with the splits' merge: per (head, up to 2 tokens: W_UV's and
-  o_proj's tasks then fit one wave side by side), W_UV (128 value rows) over the
-  512 latent dims of the tokens' split partials (one MMA), each token's combined
-  by their normalized log2-sum-exp2 weights, BF16; and the
-  values as o_proj's MXFP8 operands: hi = E4M3 over each 32-group's E8M0 scale, lo
-  = E4M3 of the remainder over its own (hi + lo: each value to ~2^-8 of its
-  group's largest, about BF16's rounding of it).
+  over the picked slots of the raw FP8 MLA cache (the layer's, or its KV
+  provider's) with swapped operands (slots as the MMA rows, heads as its columns):
+  QK over the 576 dims (a NoPE layer's rope dims are zero in the query and the
+  cache), the softmax (log2 domain, the layer's scale), P (E4M3, times 256; 448
+  for 128 picks) V over the 512 latent dims; BF16 partials and the log2-sum-exp2
+  per head (FP32); a split without picks (a short context's tail) gathers nothing.
+- value up-projection with the splits' merge: per (head, up to 4 tokens), W_UV
+  (128 value rows) over the 512 latent dims of the tokens' split partials (one
+  MMA), each token's combined by their normalized log2-sum-exp2 weights, BF16;
+  and the values as o_proj's MXFP8 operand: up to 16 rows (SGLang's small-M W8A16
+  o_proj) hi = E4M3 over each 32-group's E8M0 scale and lo = E4M3 of the
+  remainder over its own (hi + lo: each value to ~2^-8 of its group's largest,
+  about BF16's rounding of it); past 16 (its DeepGEMM W8A8) E4M3 with a UE8M0
+  scale per 128.
 - o_proj: block FP8 [6144, 2048] (its block scales as MXFP8 bytes) against the
-  values (SGLang's small-M W8A16 kernel keeps the activation BF16): per 128-row
-  tile and K chunk of 8 heads, one block-scaled MMA a K step over the hi and lo
-  operands as 32 columns, the halves summed (FP32 partials).
+  values: per 128-row tile and K chunk of 8 heads, one block-scaled MMA a K step
+  over the operand's rows (hi and lo: their halves summed), FP32 partials.
 - publish: per (token, 512 columns), the chunks' partials summed in order, BF16
   (the GEMM output), into this rank's symmetric partial.
 - the all-reduce (rank order, FP32) + residual and the post-attention RMSNorm.
@@ -72,6 +73,7 @@ from pretuned_kernels.megakernels.inkling2_small._common import _scale_tile
 from pretuned_kernels.megakernels.mistral_large4_tp4 import _setup
 from pretuned_kernels.megakernels.mistral_large4_tp4._setup import NORM_EPS
 from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import fp8_ue8m0_groups
+from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import mx_rows
 from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import nvfp4_pairs
 from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import route_softmax
 import torch
@@ -112,11 +114,14 @@ def mk_config(bound) -> helion.Config:
     """``CONFIG`` with the ring's indexing and warp specialization derived from
     ``bound``; the split tasks' cp.async pipe takes one slot (one wave of them:
     no next task to prefetch), which leaves shared memory for the gathered latent
-    rows."""
+    rows. Past 16 rows the ring takes 2 slots (o_proj's value operand of 2 R
+    columns grows a slot past the shared memory at 3)."""
     default = bound.config_spec.default_config().config
     stages = [0] * len(default["range_num_stages"])
     stages[0] = 2
     config = dict(CONFIG)
+    if mx_rows(int(bound.fake_args[0].size(0))) > 16:
+        config["num_stages"] = 2
     # Lamport for every in-band transport of the binding (the all-reduce, and with
     # ``route`` the ranks' router terms).
     config["cross_loop_inband_protocol"] = ["lamport"] * len(
@@ -165,9 +170,10 @@ def ml4_attn_out_tp4(
     o_proj,  # [6144, 2048] e4m3
     o_mx,  # [48, 8, 8, 128] uint8: its E8M0 scale bytes per (row, 32 columns), K steps of 256
     # o_proj's MXFP8 value operands (``scratch``: zero once; rows past the window
-    # stay zero, nothing writes them)
-    vq8,  # [32, 2048] e4m3: hi rows 0-15, lo rows 16-31
-    vqs_steps,  # [8, 8, 32] uint8: their E8M0 bytes, a K step's [32 rows, 8 groups]
+    # stay zero, nothing writes them) in R = ml4_moe_tp4.mx_rows(T) rows each: up
+    # to 16 rows hi and lo (SGLang's W8A16 o_proj), past 16 one (its DeepGEMM W8A8)
+    vq8,  # [V, 2048] e4m3: hi rows [0, R) (, lo rows [R, 2 R)); V = 2 R or R
+    vqs_steps,  # [8, 8, V] uint8: their E8M0 bytes, a K step's [V rows, 8 groups]
     scale_log2: float,  # the layer's softmax scale * log2(e)
     residual,  # [T, 6144] bf16
     norm_weight,  # [6144] bf16: post_attention_layernorm
@@ -178,13 +184,13 @@ def ml4_attn_out_tp4(
     router_hilo,  # [256, 2048 + 1536] bf16: [Q_r | W'_slice r] hi / lo per 64 experts
     symmetric_router,  # [T, 128] fp32 symmetric memory: this rank's router term
     moe_scales,  # [2] fp32: routed input global scale, routed activation global scale
-    topk_ids,  # [8, 4] int32 out
-    topk_weights,  # [8, 4] fp32 out
-    token_experts,  # [8, 4] int32 out: the picks as a bitmap of the 128 experts
+    topk_ids,  # [L, 4] int32 out (L = ml4_moe_tp4.lanes(T))
+    topk_weights,  # [L, 4] fp32 out
+    token_experts,  # [L, 4] int32 out: the picks as a bitmap of the 128 experts
     input_q,  # [T, 3072] uint8 out: the routed experts' NVFP4 input
     input_scale,  # [T, 384] e4m3 out
-    xq8,  # [16, 6144] e4m3 out: the shared expert's FP8 input (rows past T stay 0)
-    xs8,  # [24, 8, 16] uint8 out: its E8M0 bytes (ml4_moe_tp4's layout)
+    xq8,  # [R, 6144] e4m3 out: the shared expert's FP8 input (rows past T stay 0)
+    xs8,  # [24, 8, R] uint8 out: its E8M0 bytes (ml4_moe_tp4's layout)
     rank: int,  # this rank's index in the group: its residual slice r
     group_name: hl.ProcessGroupName,
     route: hl.constexpr = False,
@@ -236,47 +242,62 @@ def ml4_attn_out_tp4(
     v_head, kv_lora = w_uv.shape[1:]
     hidden, q_width = o_proj.shape
     rope_dim = qk_dim - kv_lora
-    assert rows <= 16 and heads in (8, 16) and qk_dim == 576 and kv_lora == 512
+    assert rows <= 64 and heads in (8, 16) and qk_dim == 576 and kv_lora == 512
     assert q_width == heads * v_head and v_head == 128
     dev = residual.device
-    # Splits of 64 picks (32 a token) up to 4 tokens; past 4 (more requests'
-    # windows), 128 picks (16 a token); one token: 32 picks. (Arithmetic on the
-    # specialized row count.)
-    longer = (rows + 11) // 16
-    split_n = 64 * (1 + longer) // (1 + 2 // (rows + 1))
+    # Splits of 64 picks (32 a token) at one request's 4 rows; past them (more
+    # requests' windows), 128 picks (16 a token). (Arithmetic on the specialized
+    # row count: a comparison here is symbolic.)
+    longer = 1 - 1 // (1 + rows // 5)
+    split_n = 64 * (1 + longer)
     splits = top_k // split_n
     p_scale = 256.0 + 192.0 * longer
     assert splits * split_n == top_k
     padded_rows = 1 << (rows - 1).bit_length()
+    assert rows % 4 == 0
     # the splits' BF16 partials per head, rows token * splits + split (a W_UV
-    # task's tokens are one box of them)
+    # task's tokens are one box of them; a split no row picked from stays unwritten:
+    # the merge weights it 0)
     att_ws = torch.empty(
         (heads, padded_rows * splits, kv_lora), dtype=torch.bfloat16, device=dev
     )
     lse_ws = torch.empty((padded_rows, splits, heads), dtype=torch.float32, device=dev)
     # W_UV tasks of 64 split columns (2 tokens of 32 splits, 4 of 16; one
     # head's 128 columns: at 4 rows W_UV's and o_proj's tasks fit one wave of
-    # workers side by side)
-    uv_tokens = max(1, min(padded_rows, 64 // splits))
+    # workers side by side); from 32 rows 128 (half the tasks, each a longer
+    # stream)
+    uv_columns = 64 * (2 - 1 // (1 + rows // 32))
+    uv_tokens = max(1, min(padded_rows, uv_columns // splits))
     attn_v = torch.empty((rows, heads, v_head), dtype=torch.bfloat16, device=dev)
-    # o_proj: FP8 K steps of 256 (8 E8M0 bytes a row), two chunks of 8 heads.
+    # o_proj: FP8 K steps of 256 (8 E8M0 bytes a row), K chunks of 8 heads (of 4
+    # past 16 rows: more tasks for the longer value operand).
     op_steps = q_width // 256
-    op_chunk_steps = op_steps // 2
+    op_chunks = 2 + 2 * (1 - 1 // (1 + rows // 17))
+    op_chunk_steps = op_steps // op_chunks
     op_view = o_proj.view(hidden, op_steps, 256)
-    # the values' hi / lo MXFP8 operand by K step
-    vq8_steps = vq8.view(32, op_steps, 256)
-    vqs_rows = vqs_steps.view(op_steps * 32, 8)
-    # the two K chunks' partials, rows of chunk 0 then of chunk 1
-    op_partials = torch.empty((2 * rows, hidden), dtype=torch.float32, device=dev)
-    op_part0 = op_partials[:rows]
-    op_part1 = op_partials[rows:]
+    # the values' MXFP8 operand by K step (R rows each half), as SGLang's o_proj:
+    # W8A16 up to 16 rows (the values as hi + lo halves), past 16 DeepGEMM's W8A8
+    # (the values in FP8 with a UE8M0 scale per 128: one half)
+    vrows = max(16, padded_rows)
+    hilo = 1 - 1 // (1 + 16 // rows)
+    vq_rows = (1 + hilo) * vrows
+    assert vq8.size(0) == vq_rows
+    vq8_steps = vq8.view(vq_rows, op_steps, 256)
+    vqs_rows = vqs_steps.view(op_steps * vq_rows, 8)
+    # the K chunks' partials, rows of chunk 0, then of chunk 1, ...
+    op_partials = torch.empty(
+        (op_chunks * rows, hidden), dtype=torch.float32, device=dev
+    )
+    op_parts = op_partials.view(op_chunks, rows, hidden)
 
     remote_partials = torch.ops.symm_mem.get_remote_tensors(
         symmetric_partial, group_name
     )
     output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
     residual_output = torch.empty_like(output)
-    communication_n = 512
+    # the all-reduce / norm tasks' columns: 512, from 32 rows 2048 (fewer, larger
+    # tasks)
+    communication_n = 512 * (1 + 3 * (1 - 1 // (1 + rows // 32)))
     norm_tasks = hidden // communication_n
     norm_partial = torch.empty((rows, norm_tasks), dtype=torch.float32, device=dev)
     norm_input = torch.empty((rows, hidden), dtype=torch.float32, device=dev)
@@ -324,37 +345,45 @@ def ml4_attn_out_tp4(
 
     # Sparse MLA splits: one block of picks of one token's top-k (no online
     # rescaling), swapped operands: S^T = K q^T over the latent and the rope dims,
-    # O^T = V^T P^T.
+    # O^T = V^T P^T. A block without picks (a short context's tail) gathers nothing:
+    # its log2-sum-exp2 -inf, its partials unwritten (the merge weights it 0).
     for sp_t, sp_s in hl.tile([rows, splits], block_size=[1, 1]):
         sp_token = sp_t.begin
-        sp_q_lat = q[sp_token, :, :kv_lora]
-        sp_q_rope = q[sp_token, :, kv_lora:]
         slot = topk[sp_token, sp_s.begin * split_n + hl.arange(split_n)]
         valid = slot >= 0
-        # An unused pick (-1) reads the row at its top-k position (its P is 0).
-        safe = torch.where(valid, slot, sp_s.begin * split_n + hl.arange(split_n))
-        key_lat = hl.load(kv_cache, [safe[:, None], hl.arange(kv_lora)[None, :]])
-        key_rope = hl.load(
-            kv_cache, [safe[:, None], (kv_lora + hl.arange(rope_dim))[None, :]]
-        )
-        scores = hl.dot(key_lat, sp_q_lat.T, out_dtype=torch.float32)
-        scores = hl.dot(key_rope, sp_q_rope.T, acc=scores, out_dtype=torch.float32)
-        scores = torch.where(valid[:, None], scores * scale_log2, float("-inf"))
-        sp_max = torch.amax(scores, dim=0)
-        safe_max = torch.where(sp_max == float("-inf"), 0.0, sp_max)
-        prob = torch.exp2(scores - safe_max[None, :])
-        sp_sum = torch.sum(prob, dim=0)
-        acc = hl.dot(
-            key_lat.T, (prob * p_scale).to(torch.float8_e4m3fn), out_dtype=torch.float32
-        )
-        seen = sp_sum > 0.0
-        safe_sum = torch.where(seen, sp_sum, 1.0)
-        att_ws[:, sp_token * splits + sp_s.begin, :] = (
-            acc / (p_scale * safe_sum[None, :])
-        ).T.to(torch.bfloat16)
-        lse_ws[sp_token, sp_s.begin, :] = torch.where(
-            seen, safe_max + torch.log2(safe_sum), float("-inf")
-        )
+        if torch.sum(valid.to(torch.int32)) > 0:
+            sp_q_lat = q[sp_token, :, :kv_lora]
+            sp_q_rope = q[sp_token, :, kv_lora:]
+            # An unused pick (-1) reads the row at its top-k position (its P is 0).
+            safe = torch.where(valid, slot, sp_s.begin * split_n + hl.arange(split_n))
+            key_lat = hl.load(kv_cache, [safe[:, None], hl.arange(kv_lora)[None, :]])
+            key_rope = hl.load(
+                kv_cache, [safe[:, None], (kv_lora + hl.arange(rope_dim))[None, :]]
+            )
+            scores = hl.dot(key_lat, sp_q_lat.T, out_dtype=torch.float32)
+            scores = hl.dot(key_rope, sp_q_rope.T, acc=scores, out_dtype=torch.float32)
+            scores = torch.where(valid[:, None], scores * scale_log2, float("-inf"))
+            sp_max = torch.amax(scores, dim=0)
+            safe_max = torch.where(sp_max == float("-inf"), 0.0, sp_max)
+            prob = torch.exp2(scores - safe_max[None, :])
+            sp_sum = torch.sum(prob, dim=0)
+            acc = hl.dot(
+                key_lat.T,
+                (prob * p_scale).to(torch.float8_e4m3fn),
+                out_dtype=torch.float32,
+            )
+            seen = sp_sum > 0.0
+            safe_sum = torch.where(seen, sp_sum, 1.0)
+            att_ws[:, sp_token * splits + sp_s.begin, :] = (
+                acc / (p_scale * safe_sum[None, :])
+            ).T.to(torch.bfloat16)
+            lse_ws[sp_token, sp_s.begin, :] = torch.where(
+                seen, safe_max + torch.log2(safe_sum), float("-inf")
+            )
+        else:
+            lse_ws[sp_token, sp_s.begin, :] = hl.full(
+                [heads], float("-inf"), dtype=torch.float32
+            )
 
     # Value up-projection per (head, up to 4 tokens) over the tokens' split
     # partials (one MMA: their splits as its columns), each token's splits merged
@@ -381,50 +410,85 @@ def ml4_attn_out_tp4(
                 ].T,
                 acc=uv_acc,
             )
+        # (a split no row picked from: weight 0, its partials unwritten)
         uv_v = torch.sum(
-            uv_acc.reshape(v_head, uv_tokens, splits) * uv_w[None, :, :], dim=2
+            torch.where(
+                uv_w[None, :, :] > 0.0,
+                uv_acc.reshape(v_head, uv_tokens, splits) * uv_w[None, :, :],
+                0.0,
+            ),
+            dim=2,
         )
         uv_v = uv_v.T.to(torch.bfloat16)
-        attn_v[uv_t, uv_h.begin, :] = uv_v
-        uv_g = uv_v.to(torch.float32).reshape(uv_tokens * 4, 32)
-        uv_hi, uv_hs = fp8_e8m0_rows(uv_g)
-        uv_lo, uv_ls = fp8_e8m0_rows(uv_g - uv_hi.to(torch.float32) * uv_hs[:, None])
         uv_rows = uv_t.begin + hl.arange(uv_tokens)
         uv_live = (uv_rows < rows)[:, None]
         uv_cols = (uv_h.begin * v_head + hl.arange(v_head))[None, :]
-        hl.store(
-            vq8,
-            [uv_rows[:, None], uv_cols],
-            uv_hi.reshape(uv_tokens, v_head),
-            extra_mask=uv_live,
-        )
-        hl.store(
-            vq8,
-            [16 + uv_rows[:, None], uv_cols],
-            uv_lo.reshape(uv_tokens, v_head),
-            extra_mask=uv_live,
-        )
         # (a head's 128 columns: 4 of its K step's 8 groups)
-        uv_srow = (uv_h.begin // 2 * 32 + uv_rows)[:, None]
+        uv_srow = (uv_h.begin // 2 * vq_rows + uv_rows)[:, None]
         uv_g4 = (uv_h.begin % 2 * 4 + hl.arange(4))[None, :]
-        hl.store(
-            vqs_rows,
-            [uv_srow, uv_g4],
-            e8m0_bytes(uv_hs).reshape(uv_tokens, 4),
-            extra_mask=uv_live,
-        )
-        hl.store(
-            vqs_rows,
-            [16 + uv_srow, uv_g4],
-            e8m0_bytes(uv_ls).reshape(uv_tokens, 4),
-            extra_mask=uv_live,
-        )
+        if hilo:
+            attn_v[uv_t, uv_h.begin, :] = uv_v
+            uv_g = uv_v.to(torch.float32).reshape(uv_tokens * 4, 32)
+            uv_hi, uv_hs = fp8_e8m0_rows(uv_g)
+            uv_lo, uv_ls = fp8_e8m0_rows(
+                uv_g - uv_hi.to(torch.float32) * uv_hs[:, None]
+            )
+            hl.store(
+                vq8,
+                [uv_rows[:, None], uv_cols],
+                uv_hi.reshape(uv_tokens, v_head),
+                extra_mask=uv_live,
+            )
+            hl.store(
+                vq8,
+                [vrows + uv_rows[:, None], uv_cols],
+                uv_lo.reshape(uv_tokens, v_head),
+                extra_mask=uv_live,
+            )
+            hl.store(
+                vqs_rows,
+                [uv_srow, uv_g4],
+                e8m0_bytes(uv_hs).reshape(uv_tokens, 4),
+                extra_mask=uv_live,
+            )
+            hl.store(
+                vqs_rows,
+                [vrows + uv_srow, uv_g4],
+                e8m0_bytes(uv_ls).reshape(uv_tokens, 4),
+                extra_mask=uv_live,
+            )
+        else:
+            # one 128-group a head and token: its UE8M0 byte for the 4 groups of 32
+            uv_q8, uv_e8 = fp8_ue8m0_groups(
+                uv_v.to(torch.float32).reshape(uv_tokens, 1, 128)
+            )
+            # the values o_proj reads (the router fold's operand: its terms match
+            # the FP8 product)
+            attn_v[uv_t, uv_h.begin, :] = (
+                uv_q8.to(torch.float32).reshape(uv_tokens, v_head)
+                * (uv_e8.to(torch.int32) << 23)
+                .view(torch.float32)
+                .reshape(uv_tokens, 1)
+            ).to(torch.bfloat16)
+            hl.store(
+                vq8,
+                [uv_rows[:, None], uv_cols],
+                uv_q8.reshape(uv_tokens, v_head),
+                extra_mask=uv_live,
+            )
+            hl.store(
+                vqs_rows,
+                [uv_srow, uv_g4],
+                uv_e8.reshape(uv_tokens, 1)
+                + hl.zeros([uv_tokens, 4], dtype=torch.uint8),
+                extra_mask=uv_live,
+            )
 
     # o_proj per (128-row tile, K chunk of 8 heads): one block-scaled MMA a K step
-    # over the values' 32 columns (hi rows 0-15, lo 16-31; rows past the window
-    # zero), the hi and lo halves summed -> FP32 partials
-    for op_tile, op_c in hl.tile([hidden // 128, 2], block_size=[1, 1]):
-        op_acc = hl.zeros([128, 32], dtype=torch.float32)
+    # over the values' V columns (hi rows [0, R), lo [R, 2 R); rows past the
+    # window zero), the hi and lo halves summed -> FP32 partials
+    for op_tile, op_c in hl.tile([hidden // 128, op_chunks], block_size=[1, 1]):
+        op_acc = hl.zeros([128, vq_rows], dtype=torch.float32)
         for op_s in hl.tile(op_chunk_steps, block_size=1):
             op_step = op_c.begin * op_chunk_steps + op_s.begin
             op_acc = hl.dot_scaled(
@@ -432,23 +496,24 @@ def ml4_attn_out_tp4(
                 _scale_tile(o_mx[op_tile.begin, op_step, :, :], 2),
                 "e4m3",
                 vq8_steps[:, op_step, :].permute(1, 0),
-                vqs_steps[op_step, :, :].reshape(32, 8),
+                vqs_steps[op_step, :, :].reshape(vq_rows, 8),
                 "e4m3",
                 acc=op_acc,
                 out_dtype=torch.float32,
             )
-        op_y = torch.sum(op_acc.reshape(128, 2, 16), dim=1)
+        op_y = torch.sum(op_acc.reshape(128, 1 + hilo, vrows), dim=1)
         hl.store(
             op_partials,
             [
-                (op_c.begin * rows + hl.arange(16))[:, None],
+                (op_c.begin * rows + hl.arange(vrows))[:, None],
                 (op_tile.begin * 128 + hl.arange(128))[None, :],
             ],
             op_y.permute(1, 0),
-            extra_mask=(hl.arange(16) < rows)[:, None],
+            extra_mask=(hl.arange(vrows) < rows)[:, None],
         )
     # The router fold's attention term per (64 experts' hi + lo rows, head): Q_r
-    # over the head's values (BF16, as o_proj's W8A16 reads them).
+    # over the head's values as o_proj reads them (BF16 up to 16 rows, past 16
+    # their FP8 copies).
     for rq_e, rq_h, rq_t in hl.tile(
         [2 * experts, heads, rows], block_size=[128, 1, None]
     ):
@@ -472,9 +537,10 @@ def ml4_attn_out_tp4(
             symmetric_router[rp_token, :] = rp_sum
     # the chunks' sum in order, BF16 (SGLang's o_proj output), published
     for pub_t, pub_n in hl.tile([rows, hidden], block_size=[1, communication_n]):
-        symmetric_partial[pub_t, pub_n] = (
-            op_part0[pub_t, pub_n] + op_part1[pub_t, pub_n]
-        ).to(torch.bfloat16)
+        pub_sum = op_parts[0, pub_t, pub_n]
+        for pub_c in hl.static_range(1, op_chunks):
+            pub_sum = pub_sum + op_parts[pub_c, pub_t, pub_n]
+        symmetric_partial[pub_t, pub_n] = pub_sum.to(torch.bfloat16)
     # Each token's sum of the ranks' router terms (in rank order), a root of its
     # own: the terms land long before the all-reduce ends.
     for rs_t in hl.tile(rows, block_size=1):
@@ -531,15 +597,20 @@ def ml4_attn_out_tp4(
             input_scale[
                 norm_token, norm_tile_n.begin // 16 + hl.arange(quant_groups)
             ] = nq_bs.reshape(quant_groups)
-            nq_q8, nq_e8 = fp8_ue8m0_groups(nq_x.reshape(1, 4, 128))
+            nq_q8, nq_e8 = fp8_ue8m0_groups(
+                nq_x.reshape(1, communication_n // 128, 128)
+            )
             xq8[norm_token, norm_tile_n] = nq_q8.reshape(communication_n)
+            nq_steps = communication_n // 256
             nq_bytes = (
-                nq_e8.reshape(2, 2)[:, :, None] + hl.zeros([2, 2, 4], dtype=torch.uint8)
-            ).reshape(2, 8)
+                nq_e8.reshape(nq_steps, 2)[:, :, None]
+                + hl.zeros([nq_steps, 2, 4], dtype=torch.uint8)
+            ).reshape(nq_steps, 8)
             hl.store(
                 xs8_flat,
                 [
-                    (norm_tile_n.begin // 256 + hl.arange(2))[:, None] * (mx_rows * 8)
+                    (norm_tile_n.begin // 256 + hl.arange(nq_steps))[:, None]
+                    * (mx_rows * 8)
                     + norm_token * 8
                     + hl.arange(8)[None, :]
                 ],
@@ -572,20 +643,22 @@ def compile_kernel(args: tuple):
     return compiled(ml4_attn_out_tp4, mk_config, args)
 
 
-# The served windows: 4 rows a request (DSpark gamma 3 + 1), 1-4 requests.
-TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16").split(","))
+# The served windows: 4 rows a request (DSpark gamma 3 + 1), 1-16 requests.
+TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16,32,64").split(","))
 SCALE_LOG2 = _setup.SOFTMAX_SCALE * math.log2(math.e)
 
 
 @functools.cache
-def scratch(device, heads: int = 16) -> dict[str, torch.Tensor]:
-    """o_proj's value operands for every launch on ``device`` (zero once: rows past
-    the window stay zero, nothing writes them)."""
+def scratch(device, heads: int = 16, tokens: int = 4) -> dict[str, torch.Tensor]:
+    """o_proj's value operands for every launch of ``tokens`` rows on ``device``
+    (zero once: rows past the window stay zero, nothing writes them)."""
     q_width = heads * 128
+    # hi and lo rows up to 16 rows (W8A16), one past (W8A8)
+    vq_rows = mx_rows(tokens) * (2 if tokens <= 16 else 1)
     return {
-        "vq8": torch.zeros(32, q_width, dtype=torch.float8_e4m3fn, device=device),
+        "vq8": torch.zeros(vq_rows, q_width, dtype=torch.float8_e4m3fn, device=device),
         "vqs_steps": torch.zeros(
-            q_width // 256, 8, 32, dtype=torch.uint8, device=device
+            q_width // 256, 8, vq_rows, dtype=torch.uint8, device=device
         ),
     }
 
@@ -668,7 +741,7 @@ def launch_args(
         w["w_uv"],
         w["o_proj"],
         w["o_mx"],
-        *scratch(residual.device, w["w_uv"].size(0)).values(),
+        *scratch(residual.device, w["w_uv"].size(0), c["q"].size(0)).values(),
         SCALE_LOG2,
         residual,
         norm_weight,
@@ -733,6 +806,10 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             _, v, partial = _setup.out_reference(
                 c["q"], c["kv_cache"], c["topk"], w, _setup.SOFTMAX_SCALE, shape
             )
+            if tokens > 16:
+                # past 16 rows the values as o_proj reads them (FP8, UE8M0 per 128)
+                q8v, s8v = _setup.fp8_group_quant(v.reshape(tokens, -1))
+                v = _setup.fp8_group_dequant(q8v, s8v).to(torch.bfloat16).view_as(v)
             rows = []
             ok &= report(rows, "value rows", out[2], v, 2e-2)
             output, residual_output = all_reduce_norm(
@@ -776,7 +853,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 ok &= report(
                     rows, "input (FP8)", head["xq8"][:tokens].float(), q8.float(), 2e-2
                 )
-                e8 = head["xs8"].view(-1, 16, 8)[:, :tokens, ::4]  # [steps, T, 2]
+                # [steps, T, 2]
+                e8 = head["xs8"].view(-1, head["xs8"].size(-1), 8)[:, :tokens, ::4]
                 got_s = torch.exp2(
                     e8.permute(1, 0, 2).reshape(tokens, -1).float() - 127
                 )
@@ -809,7 +887,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
 
 
 def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
-    """Cold-weight timing at the served window (context 8192): ``LAYERS``
+    """Cold-weight timing at the served windows (``CONTEXT``, default 1024 and
+    8192: every row's picks the same slots, or 2048 random ones each): ``LAYERS``
     distinct weight copies (default 16) back to back, ``REPS`` times in one CUDA
     graph; without and with the next MoE's head (``ROUTE`` = 0,1)."""
     rank = group.rank()
@@ -823,8 +902,8 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     ]
     norm_weight = torch.ones(shape.hidden, device=device, dtype=torch.bfloat16)
     results = {}
-    for tokens in TOKENS:
-        context = int(os.environ.get("CONTEXT", "8192"))
+    contexts = [int(c) for c in os.environ.get("CONTEXT", "1024,8192").split(",")]
+    for tokens, context in [(t, c) for t in TOKENS for c in contexts]:
         c = _setup.make_cache(tokens, context, shape, seed=11 + rank, device=device)
         g = torch.Generator(device=device).manual_seed(3)
         residual = torch.randn(tokens, shape.hidden, generator=g, device=device).to(
@@ -878,7 +957,10 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
                     f"rank{rank} T={tokens} context={context} route={route} "
                     f"us/launch med {median:.2f} min {minimum:.2f}"
                 )
-            results[(tokens, route)] = {"latency_us": median, "min_latency_us": minimum}
+            results[(tokens, context, route)] = {
+                "latency_us": median,
+                "min_latency_us": minimum,
+            }
     return results
 
 

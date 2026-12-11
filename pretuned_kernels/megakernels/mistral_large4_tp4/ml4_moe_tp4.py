@@ -1,7 +1,7 @@
 # ruff: noqa: ANN001, ANN201, ANN202
 # pyrefly: ignore-errors
-"""Mistral-Large-4 NVFP4 MoE sublayer for a TP4 speculative-verify step (1-4
-requests' windows of 4 rows: T <= 16 tokens, in 8 or 16 token lanes) as one
+"""Mistral-Large-4 NVFP4 MoE sublayer for a TP4 speculative-verify step (1-16
+requests' windows of 4 rows: T <= 64 tokens, in 8-64 token lanes) as one
 persistent Gluon megakernel, with the TP all-reduce, the residual
 add and the next layer's input RMSNorm folded into its tail: from the FFN's
 input (the post-attention RMSNorm output) to the next layer's attention input
@@ -95,20 +95,32 @@ import helion.language as hl
 
 
 def lanes(tokens: int) -> int:
-    """The window's token lanes: 8 (1-2 requests of 4 rows), 16 (3-4): the routing's
-    rows and the routed GEMMs' token columns (one task a weight tile over every
-    row)."""
-    assert tokens <= 16
-    return 8 * (1 + (tokens - 1) // 8)
+    """The window's token lanes, a power of two from 8 (2 requests of 4 rows) to
+    64: the routing's rows and the routed GEMMs' token columns (one task a weight
+    tile over every row)."""
+    assert tokens <= 64
+    return max(8, 1 << (tokens - 1).bit_length())
 
 
-MX_ROWS = 16  # the MXFP8 MMAs' token columns (block-scaled e4m3 MMAs take N >= 16)
+# the MXFP8 MMAs' fewest token columns (block-scaled e4m3 MMAs take N >= 16)
+MX_ROWS = 16
+
 TOP_K = 4
 ROUTE_LANES = 128  # the routing's expert lanes (128 experts)
 WORDS = ROUTE_LANES // 32  # int32 words of a token's expert bitmap
 ROUTER_CHUNKS = 16  # the router's K splits
 SHARED_CHUNKS = 4  # the shared gate / up K splits
 W2_PART_TILES = 2  # routed W2: 128-row tiles per task
+
+
+def mx_rows(tokens: int) -> int:
+    """The shared expert's MXFP8 token columns: the lanes, at least ``MX_ROWS``."""
+    return max(MX_ROWS, lanes(tokens))
+
+
+def slots(tokens: int) -> int:
+    """The routed GEMMs' distinct-expert slots: every pick, at most every expert."""
+    return min(tokens * TOP_K, ROUTE_LANES)
 
 
 def _expert_of(words, counts, before, j):
@@ -196,17 +208,19 @@ def ml4_moe_tp4(
     router_partials,  # [L, 16, 128] fp32 (L = lanes(T): 8 or 16)
     input_q,  # [T, 3072] uint8: routed NVFP4 input
     input_scale,  # [T, 384] e4m3
-    xq8,  # [16, 6144] e4m3: the shared expert's FP8 input (rows past T stay 0)
-    xs8,  # [24, 8, 16] uint8: its E8M0 bytes per (row, 32 columns), a K step's
-    # [16 rows, 8 groups] as [8, 16] (a tensor-descriptor box)
+    xq8,  # [M, 6144] e4m3: the shared expert's FP8 input (M = mx_rows(T); rows
+    # past T stay 0)
+    xs8,  # [24, 8, M] uint8: its E8M0 bytes per (row, 32 columns), a K step's
+    # [M rows, 8 groups] as [8, M] (a tensor-descriptor box)
     topk_ids,  # [L, 4] int32
     topk_weights,  # [L, 4] fp32
     token_experts,  # [L, 4] int32
-    shared_partials,  # [4, 16, 3072] fp32
-    sact_q,  # [16, 1536] e4m3: the shared down's FP8 input (rows past T stay 0)
-    sact_s,  # [6, 8, 16] uint8 (as xs8)
-    activation_q,  # [4 T, T, 768] uint8: slot j = the j-th distinct expert
-    activation_scale,  # [4 T, T, 96] e4m3
+    shared_partials,  # [4, M, 3072] fp32
+    sact_q,  # [M, 1536] e4m3: the shared down's FP8 input (rows past T stay 0)
+    sact_s,  # [6, 8, M] uint8 (as xs8)
+    activation_q,  # [S, T, 768] uint8: slot j = the j-th distinct expert (S =
+    # slots(T) = min(4 T, 128))
+    activation_scale,  # [S, T, 96] e4m3
     routed_output,  # [24, 4, T, 256] bf16: each pick's W2 row, by (part, pick)
     shared_output,  # [T, 6144] bf16
     symmetric_partial,  # [T, 6144] bf16 symmetric memory: this rank's MoE partial
@@ -232,14 +246,14 @@ def ml4_moe_tp4(
     shared_intermediate = shared_twice // 2
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     top_k = 4
-    padded_rows = 8 * (1 + (tokens - 1) // 8)  # lanes(tokens)
-    mx_rows = 16
+    padded_rows = max(8, 1 << (tokens - 1).bit_length())  # lanes(tokens)
+    mx_rows = xq8.size(0)
     shared_chunks = 4
     w2_part_tiles = 2
     assert experts == 128 and topk_ids.size(1) == top_k
     assert token_experts.size(1) == 4 and tokens <= padded_rows <= mx_rows
     assert router_partials.size() == (padded_rows, router_chunks, 128)
-    slots = tokens * top_k
+    slots = min(tokens * top_k, experts)
     # Routed K steps of 512 FP4 values: 256 packed bytes and 32 scales per row.
     w13_steps = packed_hidden // 256
     w13_tiles = twice_intermediate // 128
@@ -572,13 +586,16 @@ def mk_config(bound) -> helion.Config:
     """The dot operands of ``RING_LOADS`` through the TMA ring, every other
     access by pointer; one persistent CTA per SM claiming tasks root by root;
     the ring roots and their loops warp-specialized; the all-reduce in band
-    (Lamport). Every positional list is derived from the bound kernel."""
+    (Lamport). Every positional list is derived from the bound kernel. Ring slots:
+    4, past 16 token lanes 3 (a slot's token operands grow with the lanes: four
+    of 32 or 64 lanes overrun the shared memory)."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
+    tokens = int(bound.fake_args[0].size(0))
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=4,
+        num_stages=4 if lanes(tokens) <= 16 else 3,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
@@ -597,22 +614,22 @@ def scratch(device: torch.device, tokens: int, hidden: int) -> dict[str, torch.T
     def z(*size: int, dtype=f32):
         return torch.zeros(*size, device=device, dtype=dtype)
 
-    slots = tokens * TOP_K
+    mx = mx_rows(tokens)
     parts = hidden // 128 // W2_PART_TILES
     return {
         "router_partials": z(lanes(tokens), ROUTER_CHUNKS, ROUTE_LANES),
         "input_q": z(tokens, hidden // 2, dtype=u8),
         "input_scale": z(tokens, hidden // 16, dtype=e4m3),
-        "xq8": z(MX_ROWS, hidden, dtype=e4m3),
-        "xs8": z(hidden // 256, 8, MX_ROWS, dtype=u8),
+        "xq8": z(mx, hidden, dtype=e4m3),
+        "xs8": z(hidden // 256, 8, mx, dtype=u8),
         "topk_ids": z(lanes(tokens), TOP_K, dtype=torch.int32),
         "topk_weights": z(lanes(tokens), TOP_K),
         "token_experts": z(lanes(tokens), WORDS, dtype=torch.int32),
-        "shared_partials": z(SHARED_CHUNKS, MX_ROWS, 2 * SI),
-        "sact_q": z(MX_ROWS, SI, dtype=e4m3),
-        "sact_s": z(SI // 256, 8, MX_ROWS, dtype=u8),
-        "activation_q": z(slots, tokens, N // 2, dtype=u8),
-        "activation_scale": z(slots, tokens, N // 16, dtype=e4m3),
+        "shared_partials": z(SHARED_CHUNKS, mx, 2 * SI),
+        "sact_q": z(mx, SI, dtype=e4m3),
+        "sact_s": z(SI // 256, 8, mx, dtype=u8),
+        "activation_q": z(slots(tokens), tokens, N // 2, dtype=u8),
+        "activation_scale": z(slots(tokens), tokens, N // 16, dtype=e4m3),
         "routed_output": z(
             parts, TOP_K, tokens, W2_PART_TILES * 128, dtype=torch.bfloat16
         ),
@@ -685,11 +702,23 @@ def compile_kernel(args: tuple):
 
 # ---------------------------- check and timing (torch.distributed.run)
 
-# The served verify windows: 4 rows a request (DSpark gamma 3 + 1), 1-4 requests.
-TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16").split(","))
+# The served verify windows: 4 rows a request (DSpark gamma 3 + 1), 1-16 requests.
+TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16,32,64").split(","))
 # Distinct experts of a window per row count (uniform routing: ~15.3 at 4 rows,
-# ~28 at 8, ~51 at 16; at most 4 a row).
-DISTINCT = {4: (8, 13, 16), 8: (16, 24, 32), 16: (32, 48, 64)}
+# ~28 at 8, ~51 at 16, ~81 at 32, ~111 at 64; at most 4 a row).
+DISTINCT = {
+    4: (8, 13, 16),
+    8: (16, 24, 32),
+    16: (32, 48, 64),
+    32: (48, 80, 112),
+    64: (80, 112, 128),
+}
+
+
+def distinct_counts(tokens: int) -> tuple[int, ...]:
+    """``DISTINCT``'s counts at ``tokens`` (else half and all of its picks)."""
+    picks = min(4 * tokens, ROUTE_LANES)
+    return DISTINCT.get(tokens, (picks // 2, picks))
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -714,7 +743,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         norm_weight = (1 + 0.1 * torch.randn(H, generator=g, device=device)).to(
             torch.bfloat16
         )
-        for i, distinct in enumerate(DISTINCT[T]):
+        for i, distinct in enumerate(distinct_counts(T)):
             gx = torch.Generator(device=device).manual_seed(10 * i + 3)
             x = torch.randn(T, H, generator=gx, device=device).to(torch.bfloat16)
             w = dict(weights, router=_setup.window_router(x, distinct, shape, seed=i))
@@ -841,7 +870,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
             torch.empty(T, H, device=device, dtype=torch.bfloat16),
         )
         modes = [m == "1" for m in os.environ.get("PREROUTED", "0").split(",")]
-        counts = env_counts or DISTINCT[T]
+        counts = env_counts or distinct_counts(T)
         for distinct, prerouted in [(d, m) for d in counts for m in modes]:
             calls = []
             for i, w in enumerate(weights):

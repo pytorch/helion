@@ -1,6 +1,6 @@
 # ruff: noqa: ANN001, ANN201
 # pyrefly: ignore-errors
-"""Mistral-Large-4 DSA indexer for a speculative-verify step (1-4 requests'
+"""Mistral-Large-4 DSA indexer for a speculative-verify step (1-16 requests'
 windows of 4 rows), from the layer input to every row's logits over its request's
 keys, as one persistent Gluon megakernel (``glm5_3_indexer_tp4``'s structure); the
 top-2048
@@ -64,6 +64,7 @@ from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_indexer_tp4 import page_logi
 from pretuned_kernels.megakernels.inkling2_small._common import _scale_tile
 from pretuned_kernels.megakernels.mistral_large4_tp4 import _setup
 from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import fp8_ue8m0_groups
+from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import mx_rows
 import torch
 import torch.distributed as dist
 
@@ -81,13 +82,16 @@ CONFIG = {
     "num_sm_multiplier": 1,
     "num_stages": 4,
 }
-MX_ROWS = 16
 
 
 def mk_config(bound) -> helion.Config:
     """``CONFIG`` with the ring's indexing and warp specialization derived from
-    ``bound``."""
-    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
+    ``bound``; past 32 rows 3 ring slots (a slot's token operand grows with the
+    rows: 4 overrun the shared memory)."""
+    config = dict(CONFIG)
+    if mx_rows(int(bound.fake_args[0].size(0))) > 32:
+        config["num_stages"] = 3
+    return helion.Config(**config, **ring_config_fields(bound, RING_LOADS))
 
 
 @helion.kernel(
@@ -102,16 +106,17 @@ def ml4_indexer_tp4(
     ln_bias,  # [6144] f32
     wq_b,  # [4096, 6144] e4m3: per head 128 rows (rope 64 | nope 64)
     wq_mx,  # [32, 24, 8, 128] uint8: their E8M0 scale bytes per (row, 32 columns)
-    gates,  # [16, 32] f32: the front's head gates (BF16 values, SSMax applied)
+    gates,  # [R, 32] f32: the front's head gates (BF16 values, SSMax applied; R =
+    # ml4_moe_tp4.mx_rows(T), a power of two)
     cos_sin,  # [max_position, 64] f32: the indexer's rotary table, cos (32) | sin (32)
     positions,  # [T] int64
     cache_keys,  # [pages, 66, 128] e4m3: the index-K cache's keys (rows 0-63)
     cache_scales,  # [pages, 2112] f32: the same cache's key scales (2048 + j)
     page_table,  # [T, W] int32: each row's request's pages (SGLang's per-row table)
     lengths,  # [T] int32: row i's key count (its context + its window up to row i)
-    xq8,  # [16, 6144] e4m3: scratch, the normed input in FP8 (rows past T stay 0)
-    xs8,  # [24, 8, 16] uint8: scratch, its E8M0 bytes per (row, 32 columns), a K step's
-    # [16 rows, 8 groups] as [8, 16] (a tensor-descriptor box)
+    xq8,  # [R, 6144] e4m3: scratch, the normed input in FP8 (rows past T stay 0)
+    xs8,  # [24, 8, R] uint8: scratch, its E8M0 bytes per (row, 32 columns), a K step's
+    # [R rows, 8 groups] as [8, R] (a tensor-descriptor box)
     weight_scale: float,  # softmax_scale * heads ** -0.5
 ):
     hl.specialize(x.size())
@@ -146,7 +151,7 @@ def ml4_indexer_tp4(
     head_dim = wq_b.size(0) // heads
     pages_w = page_table.size(1)
     mx_rows = xq8.size(0)
-    # 1-4 requests' windows of 4 rows (DSpark's verify window; fewer rows: one
+    # 1-16 requests' windows of 4 rows (DSpark's verify window; fewer rows: one
     # request's)
     window = min(rows, 4)
     requests = rows // window
@@ -163,11 +168,11 @@ def ml4_indexer_tp4(
         (b_chunks, mx_rows, heads * head_dim), dtype=torch.float32, device=dev
     )
     q_parts_heads = q_parts.view(b_chunks, mx_rows, heads, head_dim)
-    # The queries, scales and logits in 16 rows, the logits in groups of 2 rows of
+    # The queries, scales and logits in R rows, the logits in groups of 2 rows of
     # a request (a [keys, 2 * heads] MMA and its epilogue each); rows past
     # ``rows`` are never read back.
     row_groups = (window + 1) // 2
-    rows_pad = 16
+    rows_pad = mx_rows
     q8 = torch.empty((rows_pad, heads, head_dim), dtype=torch.float8_e4m3fn, device=dev)
     q8_rows = q8.view(rows_pad * heads, head_dim)
     q_scale = torch.empty((rows_pad, heads), dtype=torch.float32, device=dev)
@@ -188,7 +193,7 @@ def ml4_indexer_tp4(
     # pass of sums; each task its own copy), its columns normed (BF16), then FP8
     # with a UE8M0 scale per 128
     for ln_t, ln_g in hl.tile([rows, hidden], block_size=[1, 1024]):
-        ln_lanes = hl.arange(16)
+        ln_lanes = hl.arange(mx_rows)
         if torch.amax(hl.load(lengths, [ln_lanes], extra_mask=ln_lanes < rows)) > top_k:
             ln_token = ln_t.begin
             ln_sum = hl.zeros([1], dtype=torch.float32)
@@ -229,7 +234,7 @@ def ml4_indexer_tp4(
 
     # q: per (head, K chunk), MXFP8 MMAs -> FP32 partials
     for qb_h, qb_c in hl.tile([heads, b_chunks], block_size=[1, 1]):
-        qb_lanes = hl.arange(16)
+        qb_lanes = hl.arange(mx_rows)
         if torch.amax(hl.load(lengths, [qb_lanes], extra_mask=qb_lanes < rows)) > top_k:
             qb_acc = hl.zeros([head_dim, mx_rows], dtype=torch.float32)
             for qb_s in hl.tile(b_chunk_steps, block_size=1):
@@ -294,7 +299,8 @@ def ml4_indexer_tp4(
     # logits per work item (``glm5_3_indexer_tp4``'s schedule), each request's
     # items over every task
     for lg_w in hl.tile(logit_tasks, block_size=1):
-        for lg_b in hl.static_range(requests):
+        for lg_bt in hl.tile(requests, block_size=1):
+            lg_b = lg_bt.begin
             lg_len = lengths[lg_b * window + window - 1]
             lg_pages = torch.where(lg_len > top_k, (lg_len + page - 1) // page, 0)
             lg_ipp = torch.where(lg_pages * row_groups <= logit_tasks, row_groups, 1)
@@ -331,23 +337,29 @@ def compile_kernel(args: tuple):
     return compiled(ml4_indexer_tp4, mk_config, args)
 
 
-# The served verify steps: 1-4 requests' windows of 4 rows; per step the
+# The served verify steps: 1-16 requests' windows of 4 rows; per step the
 # requests' contexts (a window's last row at most 2048 keys: SGLang's top-k takes
 # them all).
-TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16").split(","))
+TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16,32,64").split(","))
 CONTEXTS = {
     4: ((1980,), (8000,)),
     8: ((1980, 8000), (5000, 3000)),
     16: ((1980, 8000, 300, 5000), (1000, 2000, 1500, 600)),
+    32: ((1980, 8000, 300, 5000, 2600, 700, 4100, 1200), (1000,) * 8),
+    64: (
+        (1980, 8000, 300, 5000, 2600, 700, 4100, 1200) * 2,
+        (900, 1500, 2000, 600) * 4,
+    ),
 }
 WIDE_PAGES = 3170
 
 
-def scratch(device) -> dict:
+def scratch(device, tokens: int = 4) -> dict:
     hidden = _setup.HIDDEN
+    rows = mx_rows(tokens)
     return {
-        "xq8": torch.zeros(MX_ROWS, hidden, dtype=torch.float8_e4m3fn, device=device),
-        "xs8": torch.zeros(hidden // 256, 8, MX_ROWS, dtype=torch.uint8, device=device),
+        "xq8": torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=device),
+        "xs8": torch.zeros(hidden // 256, 8, rows, dtype=torch.uint8, device=device),
     }
 
 
@@ -374,7 +386,7 @@ def _inputs(tokens: int, contexts, width: int, seed: int, device) -> dict:
         base += p["cache"].size(0)
     g = torch.Generator(device=device)
     g.manual_seed(seed + 3)
-    gates = torch.zeros(MX_ROWS, 32, device=device)
+    gates = torch.zeros(mx_rows(tokens), 32, device=device)
     gates[:tokens] = (
         torch.randn(tokens, 32, generator=g, device=device).to(torch.bfloat16).float()
     )
@@ -426,9 +438,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     w = _setup.indexer_weights(seed=5, device=device)
-    s = scratch(device)
     ok = True
     for tokens in TOKENS:
+        s = scratch(device, tokens)
         cases = [(c, 0) for c in CONTEXTS[tokens]] + [(CONTEXTS[tokens][0], WIDE_PAGES)]
         for contexts, width in cases:
             inp = _inputs(tokens, contexts, width, 11 + contexts[0], device)
@@ -501,9 +513,9 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "8"))
     reps = int(os.environ.get("REPS", "4"))
-    s = scratch(device)
     results = {}
     for tokens in TOKENS:
+        s = scratch(device, tokens)
         for context in [
             int(c) for c in os.environ.get("CONTEXT", "1024,8192").split(",")
         ]:

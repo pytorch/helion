@@ -1,7 +1,7 @@
 # ruff: noqa: ANN001, ANN201
 # pyrefly: ignore-errors
-"""Mistral-Large-4 MLA prologue for a TP4 speculative-verify window (one request,
-T <= 16 tokens), from the layer's input RMSNorm output to the FP8 queries, the
+"""Mistral-Large-4 MLA prologue for a TP4 speculative-verify step (1-16 requests'
+windows of 4 rows, T <= 64 tokens), from the layer's input RMSNorm output to the FP8 queries, the
 window's MLA cache rows and its index keys, as one persistent Gluon megakernel
 (``glm5_3_attn_front_tp4``'s structure; no q-LoRA: q_proj projects the hidden
 states directly).
@@ -70,6 +70,7 @@ from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_front_tp4 import (
 from pretuned_kernels.megakernels.inkling2_small._common import _scale_tile
 from pretuned_kernels.megakernels.mistral_large4_tp4 import _setup
 from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import fp8_ue8m0_groups
+from pretuned_kernels.megakernels.mistral_large4_tp4.ml4_moe_tp4 import mx_rows
 import torch
 import torch.distributed as dist
 
@@ -87,14 +88,16 @@ CONFIG = {
     "num_sm_multiplier": 1,
     "num_stages": 3,
 }
-# The MXFP8 MMA's token columns (rows past the window are zero).
-MX_ROWS = 16
 
 
 def mk_config(bound) -> helion.Config:
     """``CONFIG`` with the ring's indexing and warp specialization derived from
-    ``bound``."""
-    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
+    ``bound``; past 16 rows 2 ring slots (a slot's token operands grow with the
+    rows: 3 overrun the shared memory)."""
+    config = dict(CONFIG)
+    if mx_rows(int(bound.fake_args[0].size(0))) > 16:
+        config["num_stages"] = 2
+    return helion.Config(**config, **ring_config_fields(bound, RING_LOADS))
 
 
 @helion.kernel(
@@ -122,10 +125,11 @@ def ml4_attn_front_tp4(
     idx_cos_sin,  # [max_position, 64] f32: the indexer's rotary table (identity: NoPE)
     idx_keys,  # [pages, 66, 128] e4m3: the index-K cache's keys (rows 0-63)
     idx_scales,  # [pages, 2112] f32: the same cache's key scales (2048 + j)
-    xq8,  # [16, 6144] e4m3: scratch, the FP8 input (rows past T stay 0)
-    xs8,  # [24, 8, 16] uint8: scratch, its E8M0 bytes per (row, 32 columns), a K step's
-    # [16 rows, 8 groups] as [8, 16] (a tensor-descriptor box)
-    gates,  # [16, 32] f32: the indexer's head gates (BF16 values), the indexer kernel's input
+    # scratch in R = ml4_moe_tp4.mx_rows(T) rows (the MXFP8 MMAs' token columns)
+    xq8,  # [R, 6144] e4m3: scratch, the FP8 input (rows past T stay 0)
+    xs8,  # [24, 8, R] uint8: scratch, its E8M0 bytes per (row, 32 columns), a K step's
+    # [R rows, 8 groups] as [8, R] (a tensor-descriptor box)
+    gates,  # [R, 32] f32: the indexer's head gates (BF16 values), the indexer kernel's input
 ):
     hl.specialize(hidden_states.size())
     hl.specialize(hidden_states.stride())
@@ -260,7 +264,9 @@ def ml4_attn_front_tp4(
         )
 
     # kv: the kv weight's 64-row tiles per K chunk -> FP32 partials
-    for kv_r, kv_c, kv_t in hl.tile([kv_n, a_chunks, rows], block_size=[64, 1, 16]):
+    for kv_r, kv_c, kv_t in hl.tile(
+        [kv_n, a_chunks, rows], block_size=[64, 1, mx_rows]
+    ):
         kv_acc = hl.zeros([kv_r, kv_t], dtype=torch.float32)
         for kv_k in hl.tile(a_chunk_k, block_size=128):
             kv_acc = hl.dot(
@@ -284,7 +290,9 @@ def ml4_attn_front_tp4(
             .to(torch.float32)
         )
         ab_acc = hl.zeros([ab_l, mx_rows], dtype=torch.float32)
-        for ab_k in hl.tile(nope, block_size=64):
+        # (K blocks of 64, of 32 at 64 rows: the six partials' operand pipes
+        # of [rows, block] FP32 fit the shared memory)
+        for ab_k in hl.tile(nope, block_size=64 // (1 + mx_rows // 64)):
             ab_q = q_heads[0, :, ab_h.begin, ab_k]
             for ab_c in hl.static_range(1, q_chunks):
                 ab_q = ab_q + q_heads[ab_c, :, ab_h.begin, ab_k]
@@ -462,8 +470,8 @@ def compile_kernel(args: tuple):
     return compiled(ml4_attn_front_tp4, mk_config, args)
 
 
-# The served windows: 4 rows a request (DSpark gamma 3 + 1), 1-4 requests.
-TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16").split(","))
+# The served windows: 4 rows a request (DSpark gamma 3 + 1), 1-16 requests.
+TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16,32,64").split(","))
 # (RoPE, stores its KV, own indexer): the layer kinds the model has.
 KINDS = (
     (True, True, True),  # e.g. layer 0
@@ -474,13 +482,15 @@ KINDS = (
 MAX_POSITION = 32768
 
 
-def scratch(device) -> dict:
-    """The per-launch scratch (zeroed once: rows past the window stay zero)."""
+def scratch(device, tokens: int = 4) -> dict:
+    """The per-launch scratch of ``tokens`` rows (zeroed once: rows past the window
+    stay zero)."""
     hidden = _setup.HIDDEN
+    rows = mx_rows(tokens)
     return {
-        "xq8": torch.zeros(MX_ROWS, hidden, dtype=torch.float8_e4m3fn, device=device),
-        "xs8": torch.zeros(hidden // 256, 8, MX_ROWS, dtype=torch.uint8, device=device),
-        "gates": torch.zeros(MX_ROWS, 32, dtype=torch.float32, device=device),
+        "xq8": torch.zeros(rows, hidden, dtype=torch.float8_e4m3fn, device=device),
+        "xs8": torch.zeros(hidden // 256, 8, rows, dtype=torch.uint8, device=device),
+        "gates": torch.zeros(rows, 32, dtype=torch.float32, device=device),
     }
 
 
@@ -555,9 +565,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     relative RMS, a second launch bitwise equal."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
-    s = scratch(device)
     ok = True
     for tokens in TOKENS:
+        s = scratch(device, tokens)
         for kind in KINDS:
             li = layer_inputs(kind, tokens, seed=100 + rank, device=device)
             args = kernel_args(li, s)
@@ -611,9 +621,9 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "8"))
     reps = int(os.environ.get("REPS", "4"))
-    s = scratch(device)
     results = {}
     for tokens in TOKENS:
+        s = scratch(device, tokens)
         for kind in KINDS[: int(os.environ.get("KINDS", str(len(KINDS))))]:
             lis = [
                 layer_inputs(kind, tokens, seed=1000 * i + rank, device=device)
