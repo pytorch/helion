@@ -5815,6 +5815,8 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
         def maybe_crash(
             self: LocalBenchmarkProvider,
             fn: CompiledConfig,
+            *,
+            config: Config | None = None,
         ) -> AccuracyCheckResult | None:
             call_count[0] += 1
             # Crash exactly once, early: every induced crash costs a ~5s worker
@@ -5831,7 +5833,7 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
                     _RaiseRuntimeError("an illegal memory access was encountered"),
                     timeout=float(self.settings.autotune_benchmark_timeout),
                 )
-            return original(self, fn)
+            return original(self, fn, config=config)
 
         inplace_add = _inplace_add_kernel(32, 64, 128)
 
@@ -5878,7 +5880,10 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
             return result
 
         def spy_check(
-            self: LocalBenchmarkProvider, fn: CompiledConfig
+            self: LocalBenchmarkProvider,
+            fn: CompiledConfig,
+            *,
+            config: Config | None = None,
         ) -> AccuracyCheckResult | None:
             check_jobs.append(
                 (
@@ -5886,7 +5891,7 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
                     self._precompile_baseline_post_args_path,
                 )
             )
-            result = original_check(self, fn)
+            result = original_check(self, fn, config=config)
             assert result is not None, "the accuracy check fell back in-process"
             return result
 
