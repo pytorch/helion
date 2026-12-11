@@ -27,7 +27,13 @@ returns the gradients directly.  ``HELION_KERNELS`` lists the Helion kernels
 Deliberate differences from the dashboard: forward inputs do not require
 grad (TritonBench's do, which adds autograd bookkeeping to eager calls);
 ``eager`` is the example's baseline rather than TritonBench's (e.g. softmax's
-is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written); and
+is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written); the
+``helion`` of gemm, layer_norm, rms_norm, rope and softmax calls the
+example's forward kernel itself (``matmul``, ``layer_norm_fwd``,
+``rms_norm_fwd``, ``rope_fwd``, ``softmax_two_pass``) rather than its
+``torch.autograd.Function`` wrapper, as ``eager`` and ``mlx`` call plain ops,
+while layer_norm-bwd and rms_norm-bwd keep the wrapper, which the harness
+differentiates; and
 every kernel uses the same timing budgets, where ``benchmarks/run.py`` raises
 gemm's ``--rep`` to 3000 ms; and grouped_gemm's ``helion`` runs a kernel of
 this package (``_grouped_gemm_grid``) rather than the example's, so that its

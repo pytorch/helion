@@ -11,6 +11,7 @@ from . import layer_norm as fwd
 from helion._testing import import_example
 
 _examples_layer_norm = import_example("layer_norm")
+layer_norm = _examples_layer_norm.layer_norm
 layer_norm_bwd = _examples_layer_norm.layer_norm_bwd
 layer_norm_fwd = _examples_layer_norm.layer_norm_fwd
 
@@ -38,5 +39,9 @@ def reference(
 
 
 eager = fwd.eager
-helion = fwd.helion
 mlx = fwd.mlx
+
+
+def helion(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    # The example's autograd wrapper: the harness differentiates it.
+    return layer_norm(x, [x.shape[-1]], weight, bias, fwd.EPS)

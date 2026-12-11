@@ -13,7 +13,6 @@ import torch
 from helion._testing import import_example
 
 _examples_rope = import_example("rope")
-rope = _examples_rope.rope
 rope_fwd = _examples_rope.rope_fwd
 rope_pytorch = _examples_rope.rope_pytorch
 
@@ -65,7 +64,7 @@ def eager(
 def helion(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return rope(q, k, cos, sin)
+    return rope_fwd(q, k, cos, sin)
 
 
 def mlx(

@@ -11,7 +11,6 @@ from . import f64
 from helion._testing import import_example
 
 _examples_layer_norm = import_example("layer_norm")
-layer_norm = _examples_layer_norm.layer_norm
 layer_norm_fwd = _examples_layer_norm.layer_norm_fwd
 
 if TYPE_CHECKING:
@@ -47,7 +46,7 @@ def eager(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Te
 
 
 def helion(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
-    return layer_norm(x, [x.shape[-1]], weight, bias, EPS)
+    return layer_norm_fwd(x, [x.shape[-1]], weight, bias, EPS)[0]
 
 
 def mlx(x: mx.array, weight: mx.array, bias: mx.array) -> mx.array:

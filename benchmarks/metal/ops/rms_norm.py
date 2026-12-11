@@ -10,7 +10,6 @@ from . import f64
 from helion._testing import import_example
 
 _examples_rms_norm = import_example("rms_norm")
-rms_norm = _examples_rms_norm.rms_norm
 rms_norm_fwd = _examples_rms_norm.rms_norm_fwd
 rms_norm_pytorch = _examples_rms_norm.rms_norm_pytorch
 
@@ -42,7 +41,7 @@ def eager(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def helion(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return rms_norm(x, weight, eps=EPS)
+    return rms_norm_fwd(x, weight, EPS)[0]
 
 
 def mlx(x: mx.array, weight: mx.array) -> mx.array:
