@@ -824,6 +824,7 @@ class MetalBackend(Backend):
         from .partial_reduction_heuristic import MetalThreadedPartialReductionHeuristic
         from .pointwise_heuristic import MetalNDPointwiseHeuristic
         from .pointwise_heuristic import MetalPointwiseHeuristic
+        from .row_carry_heuristic import MetalRowCarryHeuristic
         from .row_reduction_heuristic import MetalCountedRowScanHeuristic
         from .row_reduction_heuristic import MetalRereadRowHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
@@ -858,6 +859,7 @@ class MetalBackend(Backend):
             MetalSplitReductionHeuristic,
             MetalSliceEpilogueHeuristic,
             MetalThreadedPartialReductionHeuristic,
+            MetalRowCarryHeuristic,
         )
 
     _ACC_TYPE: ClassVar[dict[torch.dtype, str]] = {
