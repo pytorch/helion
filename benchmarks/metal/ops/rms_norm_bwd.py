@@ -11,6 +11,7 @@ from . import rms_norm as fwd
 from helion._testing import import_example
 
 _examples_rms_norm = import_example("rms_norm")
+rms_norm = _examples_rms_norm.rms_norm
 rms_norm_bwd = _examples_rms_norm.rms_norm_bwd
 rms_norm_fwd = _examples_rms_norm.rms_norm_fwd
 
@@ -38,5 +39,9 @@ def reference(
 
 
 eager = fwd.eager
-helion = fwd.helion
 mlx = fwd.mlx
+
+
+def helion(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # The example's autograd wrapper: the harness differentiates it.
+    return rms_norm(x, weight, eps=fwd.EPS)

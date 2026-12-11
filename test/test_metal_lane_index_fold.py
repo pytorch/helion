@@ -9,7 +9,6 @@ import re
 import textwrap
 import unittest
 
-from benchmarks.metal.ops._llm_kernels import q6k_qmm
 import pytest
 import torch
 
@@ -17,6 +16,7 @@ import helion
 from helion._compiler.metal.lane_index_fold import fold_lane_loops
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
+from helion._testing.metal_q6k import q6k_dequant_mm
 
 # Metal codegen only: other backends' CPU lanes skip the module.
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
@@ -117,15 +117,16 @@ class TestFoldLaneLoops(unittest.TestCase):
 
 class TestQ6kScalar(unittest.TestCase):
     def test_lane_terms(self) -> None:
-        """q6k_matmul's scalar lowering (``q6k_qmm``) at 8 and 16 positions
-        a thread: in its K lane loop every super-block, half and quarter
-        term folds, and only the positions' own terms read the lane."""
+        """The Q6_K test kernel's scalar lowering (``q6k_dequant_mm``) at 8
+        and 16 positions a thread: in its K lane loop every super-block,
+        half and quarter term folds, and only the positions' own terms read
+        the lane."""
         x = torch.randn(1, 1024, dtype=torch.float16)
         w = torch.randint(0, 255, (16, 4 * 210), dtype=torch.uint8)
         for block_k, threads in ((256, 32), (512, 32), (512, 64)):
             with self.subTest(block_k=block_k, threads=threads):
                 msl = render_msl(
-                    q6k_qmm,
+                    q6k_dequant_mm,
                     (x, w),
                     helion.Config(
                         block_sizes=[1, 16, block_k],
