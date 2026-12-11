@@ -65,15 +65,17 @@ def conv_silu(x, state2, conv_weight, state_row0, channels, lanes, live):
 
 
 def store_conv_window(
-    x, state2, window2, state_row0, window_row0, channels, lanes, live
+    x, state2, window2, state_row0, window_row0, channels, lanes, live, ok=None
 ):
     """The deduplicated verify window row ``[state[1], state[2], x_0 .. x_{T-1}]``
-    of ``channels`` (SGLang's commit restores the accepted step's state from it)."""
+    of ``channels`` (SGLang's commit restores the accepted step's state from it);
+    ``ok`` False (a padding request): no row."""
     two = hl.arange(2)
     hl.store(
         window2,
         [(window_row0 + channels)[:, None], two[None, :]],
         hl.load(state2, [(state_row0 + channels)[:, None], (two + 1)[None, :]]),
+        extra_mask=None if ok is None else ok & (two[None, :] >= 0),
     )
     hl.store(
         window2,
