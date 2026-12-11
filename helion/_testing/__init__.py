@@ -1083,6 +1083,16 @@ def skipIfNotCUDA() -> Callable[[Callable], Callable]:
     )
 
 
+def skipUnlessCudaBuilt() -> Callable[[Callable], Callable]:
+    """Skip a test that traces a fake CUDA device (``cuda_metadata_trace``)
+    on a torch built without CUDA, such as the XPU and CPU wheels: views of a
+    fake CUDA tensor need the CUDA build's device guard."""
+    return unittest.skipUnless(
+        torch.backends.cuda.is_built(),
+        "traces a fake CUDA device, which this torch build lacks",
+    )
+
+
 Device = typing.Literal["cuda", "rocm", "xpu", "mtia"]
 
 _DEVICE_CHECKS: dict[Device, Callable[[], bool]] = {

@@ -55,6 +55,7 @@ from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cuda_metadata_trace
@@ -1624,6 +1625,7 @@ class TestReadOnlyAllocations(TestCase):
                 bound = cpu_bind(_two_roots_reading, (scratch, x))
                 self.assertEqual(self._read_only(bound, 1), expected)
 
+    @skipUnlessCudaBuilt()
     @pytest.mark.usefixtures("fake_group")
     def test_symmetric_memory_is_never_read_only(self) -> None:
         """Mapped peer views, and the local of a group whose views are not

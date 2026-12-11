@@ -30,6 +30,7 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from helion._compat import gluon_api_available
 from helion._testing import skipIfRefEagerMark
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing.triton_codegen import SM100_DEVICE_PROPERTIES
 from helion._testing.triton_codegen import gluon_cpu_codegen
 from helion.runtime.settings import _get_backend
@@ -594,6 +595,7 @@ def test_qwen3_5_pinned_slots(name: str) -> None:
     assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
 
 
+@skipUnlessCudaBuilt()
 @_needs_gluon
 def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
     """The search never proposes ``cross_loop_dsmem`` (a hand override): the

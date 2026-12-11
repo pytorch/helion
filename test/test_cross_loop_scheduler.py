@@ -49,6 +49,7 @@ from helion._testing import TestCase
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.distributed_kernels import fake_group as fake_group
 from helion._testing.distributed_kernels import scatter_after_local_kernel
@@ -218,6 +219,7 @@ def _reads_the_upper_bytes_of_the_written_half(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@skipUnlessCudaBuilt()
 @skipUnlessBackends(["triton"])
 @skipIfTileIR("TileIR does not support barrier operations")
 @skipIfRefEager("tile dependencies are built only in compiled mode")
