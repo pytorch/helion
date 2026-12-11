@@ -467,7 +467,7 @@ class TestAxisSplit(TestCase):
                     *((index, False) for index in loads),
                 ]:
                     kernel.note_unit_strides(index(**kernel.symbols), itemsize)
-                    kernel.note_axis_divisors(index(**kernel.symbols), output)
+                    kernel.note_axis_divisors(index(**kernel.symbols), output, itemsize)
                 found = kernel.axis_splits()
                 if not found or then is None:
                     return found, None
@@ -628,18 +628,18 @@ class TestAxisSplit(TestCase):
         )
         self.assertEqual(self.split({"z0_": 64, **sizes}, many)[0], [])
 
-    def test_loads_alone_do_not_split(self):
+    def test_unpaired_or_non_contiguous_loads_do_not_split(self):
         # A broadcast copy of [2048, 12, 257] to [8, 256, 12, 257] (G02's
-        # sum_7ba9dcb96142_39dafa96): the load reads in0[x + 257*(z % 256)],
-        # the store is a tile store. Split, only the load would turn into a
-        # tile, and the graph's other kernels drew slower configs (x0.944 of
-        # its helion time); a store's index must divide the axis.
+        # sum_7ba9dcb96142_39dafa96): the load reads in0[x + 257*(z % 256)]
+        # (no z // 256 and stride 257), while the store is a tile store.
+        # Unpaired or non-contiguous load-only divisions stay unsplit.
         sizes = {"z0_": 2048, "y": 12, "x": 257}
         load = lambda z0_, y, x: x + 257 * ModularIndexing(z0_, 1, 256)  # noqa: E731
         store = lambda z0_, y, x: x + 257 * y + 3084 * z0_  # noqa: E731
         self.assertEqual(self.split(sizes, store, loads=[load])[0], [])
-        # Two loads dividing y of 768 by 256 (a Longformer band copy), with
-        # tile stores: no split either.
+        # A Longformer band copy whose load divides y of 768 by 256 with
+        # non-contiguous remainder stride 2052 (neither 1 nor extent(x)=513):
+        # no split either.
 
         def band(y, x):
             return x + 513 * FloorDiv(y, 256) + 2052 * ModularIndexing(y, 1, 256)
@@ -650,6 +650,78 @@ class TestAxisSplit(TestCase):
         )
         # The same division in a store splits.
         self.assertEqual(self.split(sizes, load, loads=[store])[0], [("z0_", [256])])
+
+    def test_paired_contiguous_load_splits(self):
+        # A reshaped permute-copy load whose remainder is contiguous (unit
+        # stride, or stride equal to a unit-stride innermost axis's extent) and
+        # packet-aligned splits its axis even when the store is a tile store:
+        # 1) load in0[(z % 16) + 16*x + 1024*(z // 16) + 16384*y] (bf16).
+        sizes = {"z0_": 256, "y": 512, "x": 64}
+        store = lambda z0_, y, x: x + 64 * y + 32768 * z0_  # noqa: E731
+        load = lambda z0_, y, x: (  # noqa: E731
+            ModularIndexing(z0_, 1, 16) + 16 * x + 1024 * FloorDiv(z0_, 16) + 16384 * y
+        )
+        found, split = self.split(sizes, store, loads=[load], then=load, itemsize=2)
+        self.assertEqual(found, [("z0_", [16])])
+        self.assertEqual(
+            split,
+            (
+                "1024*w + 16*x + 16384*y + z",
+                ("w_", "z0_", "y", "x"),
+                [16, 16, 512, 64],
+            ),
+        )
+        # 2) load in0[x + 128*(z % 128) + 16384*y + 262144*(z // 128)] (bf16):
+        # remainder stride equals extent(x) == 128 while x has unit stride.
+        sizes2 = {"z0_": 4096, "y": 16, "x": 128}
+        store2 = lambda z0_, y, x: x + 128 * y + 2048 * z0_  # noqa: E731
+        load2 = lambda z0_, y, x: (  # noqa: E731
+            x
+            + 128 * ModularIndexing(z0_, 1, 128)
+            + 16384 * y
+            + 262144 * FloorDiv(z0_, 128)
+        )
+        found2, split2 = self.split(
+            sizes2, store2, loads=[load2], then=load2, itemsize=2
+        )
+        self.assertEqual(found2, [("z0_", [128])])
+        self.assertEqual(
+            split2,
+            (
+                "262144*w + x + 16384*y + 128*z",
+                ("w_", "z0_", "y", "x"),
+                [32, 128, 16, 128],
+            ),
+        )
+        # 3) A paired load whose remainder is smaller than a 16-byte packet
+        # (2 bf16 = 4 bytes) does not split.
+        load_small = lambda z0_, y, x: (  # noqa: E731
+            ModularIndexing(z0_, 1, 2) + 2 * x + 128 * FloorDiv(z0_, 2) + 16384 * y
+        )
+        self.assertEqual(
+            self.split(sizes, store, loads=[load_small], itemsize=2)[0], []
+        )
+
+    def test_permute_copy_load_splits_axis_end_to_end(self):
+        # End-to-end Inductor codegen check: a 4D permute-copy whose load
+        # divides tile_z into paired quotient/contiguous-remainder terms splits
+        # into a 4-axis view loop with no // or % in the emitted Helion source.
+        def permute_copy(x):
+            return x.permute(1, 3, 0, 2).clone(memory_format=torch.contiguous_format)
+
+        sources = helion_sources(
+            permute_copy, cuda_tensor(32, 16, 64, 16, dtype=torch.bfloat16)
+        )
+        self.assertTrue(
+            any(
+                "for tile_w, tile_z, tile_y, tile_x in hl.tile([16, 16, 32, 64]):"
+                in source
+                and "in0[tile_w, tile_z, tile_y, tile_x]" in source
+                and "//" not in source
+                and "%" not in source
+                for source in sources
+            )
+        )
 
 
 class TestSegmentLoopView(TestCase):
