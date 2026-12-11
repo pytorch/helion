@@ -7038,6 +7038,11 @@ class CuteBackend(Backend):
 
         return required_lane_reduce_owners(body)
 
+    def uniform_comparison_placeholder(
+        self, device_function: DeviceFunction
+    ) -> str | None:
+        return device_function.cute_state.uniform_comparison_marker
+
     def check_lane_loop_nest(self, state: DeviceLoopState) -> None:
         from .lane_loops.nest_check import check_lane_loop_nest
 

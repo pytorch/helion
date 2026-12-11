@@ -10,8 +10,12 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.cute.indexing import is_cute_direct_iota_index
 from helion._compiler.cute.indexing import is_cute_unit_stride_iota_index
+from helion._compiler.cute.lane_loops.markers import _create_lane_loop
+from helion._compiler.cute.lane_loops.split import _lift_lane_invariant_if
+from helion._compiler.cute.lane_loops.split import split_lane_loop_reductions
 from helion._testing import DEVICE
 from helion._testing import onlyBackends
 import helion.language as hl
@@ -190,8 +194,6 @@ class TestLaneGuardLifting(unittest.TestCase):
 
     @staticmethod
     def _guarded_lane_reduction(*, thread_dependent: bool = False) -> ast.For:
-        from helion._compiler.cute.lane_loops.markers import _create_lane_loop
-
         condition = (
             "cutlass.Int32(cute.arch.thread_idx()[0]) == 0"
             if thread_dependent
@@ -211,26 +213,32 @@ class TestLaneGuardLifting(unittest.TestCase):
 
     def test_lane_guard_requires_uniform_external_dependencies(self) -> None:
         """A guard is not lifted when an external value is not proven uniform."""
-        from helion import exc
-        from helion._compiler.cute.lane_loops.split import _lift_lane_invariant_if
-        from helion._compiler.cute.lane_loops.split import split_lane_loop_reductions
-
         loop = self._guarded_lane_reduction()
         self.assertIsNone(_lift_lane_invariant_if(loop, "lane", {"cutlass"}))
         with self.assertRaisesRegex(exc.BackendUnsupported, "thread uniformity"):
             split_lane_loop_reductions([loop])
 
+    @pytest.mark.cpu_only
+    def test_lane_guard_reads_a_variable_bound_under_another_spelling(self) -> None:
+        """A statement ahead of the loop binds the guard's variable per thread,
+        under another spelling of its rename group."""
+        ahead = ast.parse(
+            "external_flag_1 = cutlass.Int32(cute.arch.thread_idx()[0]) == 0"
+        ).body
+        with self.assertRaisesRegex(exc.BackendUnsupported, "thread uniformity"):
+            split_lane_loop_reductions(
+                [*ahead, self._guarded_lane_reduction()],
+                uniform_names={"external_flag"},
+                rename_groups={"external_flag_1": "external_flag"},
+            )
+
     def test_lane_guard_rejects_thread_dependent_condition(self) -> None:
         """A CUDA-thread-dependent guard cannot enclose a collective."""
-        from helion._compiler.cute.lane_loops.split import _lift_lane_invariant_if
-
         loop = self._guarded_lane_reduction(thread_dependent=True)
         self.assertIsNone(_lift_lane_invariant_if(loop, "lane", {"cutlass", "cute"}))
 
     def test_lane_guard_empty_branch_preserves_lane_prefix(self) -> None:
         """Lifting an empty branch keeps unconditional per-lane statements."""
-        from helion._compiler.cute.lane_loops.split import _lift_lane_invariant_if
-
         loop = self._guarded_lane_reduction()
         lifted = _lift_lane_invariant_if(
             loop,

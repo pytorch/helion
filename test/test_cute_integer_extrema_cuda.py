@@ -6,7 +6,11 @@ reduction now compares int32 and int16 through unsigned keys.  Int8 keeps its
 signed chain, which is right as ptxas compiles it today: its cases are here
 so that a toolchain that breaks it fails a test.  The extrema of one
 expression are a chain as well: the maximum and the minimum of a register
-region lost a negation the same way."""
+region lost a negation the same way.
+
+Two tests are about bool tensors instead: the elementwise maximum of two
+bools is their or and the minimum their and, and a register region reads its
+bool inputs as Booleans."""
 
 from __future__ import annotations
 
@@ -25,6 +29,8 @@ from helion._testing.integer_extremum_kernels import SEQUENCE
 from helion._testing.integer_extremum_kernels import SEQUENCE_FOUR_WARPS
 from helion._testing.integer_extremum_kernels import TWO_WARPS
 from helion._testing.integer_extremum_kernels import adversarial_rows
+from helion._testing.integer_extremum_kernels import bool_extrema
+from helion._testing.integer_extremum_kernels import register_bool_extrema
 from helion._testing.integer_extremum_kernels import register_maxima_of_negated
 from helion._testing.integer_extremum_kernels import register_minima_of_negated
 from helion._testing.integer_extremum_kernels import row_argmin_of_negated
@@ -148,6 +154,37 @@ def test_sequence_maxima_combine_across_four_warps(dtype: torch.dtype) -> None:
     expected = x.to(torch.float32) - top[:, None]
     out = _with_layout(rows_minus_maxima_of_negated, "sequence_four_warps")(x)
     assert torch.equal(out, expected)
+
+
+def test_the_extrema_of_two_bools_equal_eager() -> None:
+    """``torch.maximum``, ``torch.minimum``, ``torch.fmax``, ``torch.fmin``
+    and a clamp by a tensor from below and from above, of bools: the DSL's
+    extremum orders one-bit values as signed ones, True below False, so each
+    returned the other extremum (where the operands differ)."""
+    position = torch.arange(72, device=DEVICE)
+    x, y = position % 3 == 0, position % 2 == 0
+    expected = torch.stack(
+        [
+            torch.maximum(x, y),
+            torch.minimum(x, y),
+            torch.fmax(x, y),
+            torch.fmin(x, y),
+            torch.clamp(x, min=y),
+            torch.clamp(x, max=y),
+        ]
+    )
+    assert torch.equal(bool_extrema(x, y), expected)
+
+
+def test_the_extrema_of_a_bool_register_region_equal_eager() -> None:
+    """Three bool ``[16, 4, 8]`` tensors, the second with its groups swapped
+    in pairs: a register region, which did not compile over bool tensors (it
+    stored the raw bytes it read into Boolean registers)."""
+    position = torch.arange(16 * 4 * 8, device=DEVICE).reshape(16, 4, 8)
+    a, b, c = position % 3 == 0, position % 2 == 0, position % 5 == 0
+    peer = b[:, torch.arange(4, device=DEVICE) ^ 1, :]
+    expected = torch.maximum(torch.minimum(a, peer), c)
+    assert torch.equal(register_bool_extrema(a, b, c), expected)
 
 
 @pytest.mark.parametrize(

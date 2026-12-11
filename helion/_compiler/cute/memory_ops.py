@@ -155,6 +155,7 @@ from .tcgen05.store_epilogue import _codegen_cute_store_tcgen05_tile
 from .tcgen05.worklist_program_store import codegen_worklist_program_store
 from .tile_ops import cute_masked_block_end
 from .tile_ops import cute_tile_begin_expr
+from .topk_store_mask import cute_topk_store_mask_lane
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -4363,12 +4364,14 @@ def _try_splice_tcgen05_grouped_tail_epilogue(
 @dataclasses.dataclass(frozen=True)
 class _TopkStoreLanes:
     """A store of a ``topk`` result: each thread's ``k`` lanes hold its
-    selected values (``cute_topk_lane_expr`` counts them), so the store is
-    guarded by ``lane < k`` and, past a partial tile, ``bound``."""
+    selected values (``cute_topk_lane_expr`` counts them, along the block
+    ``sorted_row``), so the store is guarded by ``lane < k`` and, past a
+    partial tile, ``bound``."""
 
     lane_expr: str
     k: int
     bound: str | None
+    sorted_row: int
 
     @property
     def mask(self) -> str:
@@ -4550,7 +4553,12 @@ def _store_access_site(
                 index_exprs, topk_bound = _cute_topk_store_index_exprs(
                     state, tensor, index_exprs, value_node, topk_lane_expr
                 )
-                topk = _TopkStoreLanes(topk_lane_expr, topk_k, topk_bound)
+                topk = _TopkStoreLanes(
+                    topk_lane_expr,
+                    topk_k,
+                    topk_bound,
+                    value_node.args[0].meta["cute_sort_axis"].block_id,
+                )
     # A full slice the value did not re-address is masked by the axis that
     # supplies its address, as a load's is (``_cute_resolve_full_slices``).
     mask_subscript = _cute_resolve_full_slices(
@@ -5363,6 +5371,11 @@ def _(state: CodegenState) -> ast.AST:
     _cute_tag_access_regions(assign_expr, site.tensor_name, site.regions)
     if topk is not None:
         topk_mask = topk.mask
+        mask_lane = cute_topk_store_mask_lane(
+            state, tensor, subscript, topk.lane_expr, topk.k, topk.sorted_row
+        )
+        if mask_lane is not None:
+            topk_mask = f"{topk_mask} and {mask_lane}"
         site.mask_expr = (
             topk_mask
             if site.mask_expr is None

@@ -36,6 +36,18 @@ FAST_MATH_LOGISTIC_RECIPROCAL_TEMPLATE = (
 )
 
 
+def bool_extremum_expr(reduction_type: str, a: str, b: str) -> str:
+    """``max`` / ``min`` of two ``cutlass.Boolean`` values ``a`` and ``b``:
+    their disjunction / conjunction.
+
+    A Boolean is one bit, and the DSL's integer extremum compares it as a
+    signed number: True, the bit pattern of -1, is below False, so
+    ``cute.math.max`` of two bools is their conjunction and ``cute.math.min``
+    their disjunction."""
+    assert reduction_type in ("max", "min")
+    return f"({a}) | ({b})" if reduction_type == "max" else f"({a}) & ({b})"
+
+
 # The signed integer dtypes whose chains of maxima or minima ptxas compiles
 # with one operand's negation lost (``VIMNMX3`` for Int32, its packed 16-bit
 # form ``VIMNMX3.S16x2`` for Int16), each with the unsigned dtype of its

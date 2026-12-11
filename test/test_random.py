@@ -765,6 +765,37 @@ class TestRandom(RefEagerTestBase, TestCase):
             out_i2, out_i, msg="Same seed should produce identical outputs"
         )
 
+    @onlyBackends(["triton", "cute"])
+    def test_sort_of_rand_samples(self):
+        """``torch.sort`` of ``hl.rand`` samples, values that no load produced:
+        a random permutation per column, with the sorted dim leading and the
+        tile last, is eager's stable order of the samples the kernel drew."""
+
+        @helion.kernel(static_shapes=True)
+        def random_order(
+            x: torch.Tensor, seed: int
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            samples = torch.zeros_like(x)
+            order = torch.zeros(x.shape, dtype=torch.int16, device=x.device)
+            count, columns = x.shape
+            for tile in hl.tile(columns):
+                sample = hl.rand([count, tile], seed=seed)
+                _, index = torch.sort(sample.permute(1, 0), dim=-1)
+                samples[:, tile] = sample
+                order[:, tile] = index.permute(1, 0).to(order.dtype)
+            return samples, order
+
+        x = torch.ones(8, 37, device=DEVICE)
+        code, (samples, order) = code_and_output(
+            random_order, (x, 1337), block_sizes=[4]
+        )
+        _assert_uses_philox(self, code)
+        self.assertTrue(torch.all(samples >= 0.0))
+        self.assertTrue(torch.all(samples < 1.0))
+        self.assertGreater(samples.unique().numel(), samples.numel() // 2)
+        expected = torch.sort(samples.permute(1, 0), dim=-1, stable=True).indices
+        self.assertTrue(torch.equal(order.to(torch.int64), expected.permute(1, 0)))
+
 
 @onlyBackends(["triton", "cute"])
 @skipIfRefEager("compiled RNG parity checks are not applicable in ref eager mode")

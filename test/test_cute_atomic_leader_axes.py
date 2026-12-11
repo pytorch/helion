@@ -26,6 +26,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion.autotuner import EnumFragment
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -127,6 +128,103 @@ _CASES = [
     (_add_beside_sum, [1, 1], 1024, 64, "(1024, 1, 1)"),
     (_add_beside_sum, [16, 16], 1024, 64, "(64, 16, 1)"),
 ]
+
+
+def _add_at_offsets_of_the_tile(hits: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(hits, [tile_r.begin + 3, tile_c.begin + 1], 1.0)
+    return hits
+
+
+def _add_at_a_host_scalar(hits: torch.Tensor, x: torch.Tensor, k: int) -> torch.Tensor:
+    for _tile_r, _tile_c in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(hits, [k, 0], 1.0)
+    return hits
+
+
+def _add_a_column_at_offsets_of_the_tile(
+    hits: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(
+            hits, [tile_r.begin + 3, tile_c.begin + 1], x[tile_r, tile_c.begin]
+        )
+    return hits
+
+
+def _add_a_column_beside_a_tile_begin(
+    hits: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(hits, [tile_r.begin, tile_c.begin + 1], x[tile_r, tile_c.begin])
+    return hits
+
+
+def _add_a_host_scalar_at_offsets_of_the_tile(
+    hits: torch.Tensor, x: torch.Tensor, k: int
+) -> torch.Tensor:
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        hl.atomic_add(hits, [tile_r.begin + 3, tile_c.begin + 1], k)
+    return hits
+
+
+def _add_at_a_tunable_of_the_loop(hits: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    for _tile_r, _tile_c in hl.tile([x.size(0), x.size(1)]):
+        column = hl.register_tunable("column", EnumFragment((2, 3)))
+        hl.atomic_add(hits, [0, column], 1.0)
+    return hits
+
+
+# The kernels whose atomic names one element and adds one number a tile, and
+# those that add a column of the tile.
+_OFFSET_NUMBERS = [
+    _add_at_offsets_of_the_tile,
+    _add_at_a_host_scalar,
+    _add_a_host_scalar_at_offsets_of_the_tile,
+    _add_at_a_tunable_of_the_loop,
+]
+_OFFSET_COLUMNS = [
+    _add_a_column_at_offsets_of_the_tile,
+    _add_a_column_beside_a_tile_begin,
+]
+_WITH_A_HOST_SCALAR = (_add_at_a_host_scalar, _add_a_host_scalar_at_offsets_of_the_tile)
+
+
+def _offset_args(fn: object, device: torch.device | str) -> tuple[object, ...]:
+    """A target with room for the offsets, and 16 x 32 values in 4 x 4
+    tiles of 4 x 8."""
+    x = (torch.arange(16 * 32, device=device) % 7 + 1.0).reshape(16, 32)
+    hits = torch.zeros(20, 36, device=device)
+    return (hits, x, 2) if fn in _WITH_A_HOST_SCALAR else (hits, x)
+
+
+def _offset_expected(fn: object, x: torch.Tensor) -> torch.Tensor:
+    """What one application a tile, or one an element of the column, leaves."""
+    expected = torch.zeros(20, 36)
+    for row in range(0, 16, 4):
+        for col in range(0, 32, 8):
+            column = float(x[row : row + 4, col].sum())
+            if fn is _add_at_a_host_scalar:
+                expected[2, 0] += 1.0
+            elif fn is _add_at_a_tunable_of_the_loop:
+                expected[0, 2] += 1.0
+            elif fn is _add_at_offsets_of_the_tile:
+                expected[row + 3, col + 1] += 1.0
+            elif fn is _add_a_host_scalar_at_offsets_of_the_tile:
+                expected[row + 3, col + 1] += 2.0
+            elif fn is _add_a_column_at_offsets_of_the_tile:
+                expected[row + 3, col + 1] += column
+            else:
+                expected[row, col + 1] += column
+    return expected
+
+
+def _offset_configs(fn: object) -> list[helion.Config]:
+    tunables = {"column": 2} if fn is _add_at_a_tunable_of_the_loop else {}
+    return [
+        helion.Config(block_sizes=[4, 8], **tunables),
+        helion.Config(block_sizes=[4, 8], num_threads=[1, 4], **tunables),
+    ]
 
 
 def _kernel(fn: object) -> helion.Kernel:
@@ -262,10 +360,140 @@ def test_an_atomic_result_ahead_of_an_arange_axis_declines() -> None:
         )
 
 
+def _doubled_rows_then_added_rows(
+    x: torch.Tensor, y: torch.Tensor, first: torch.Tensor, second: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        first[tile, :] = x[tile, :] * 2
+    for tile in hl.tile(y.size(0)):
+        hl.atomic_add(second, [tile, slice(None)], y[tile, :])
+    return first
+
+
+def _added_rows_then_doubled_rows(
+    x: torch.Tensor, y: torch.Tensor, first: torch.Tensor, second: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        hl.atomic_add(first, [tile, slice(None)], x[tile, :])
+    for tile in hl.tile(y.size(0)):
+        second[tile, :] = y[tile, :] * 2
+    return first
+
+
+def _two_row_code(
+    fn: object, columns: tuple[int, int], static_shapes: bool, blocks: list[int]
+) -> str:
+    """The code of a kernel of two root loops over rows of ``columns``."""
+    x, y = torch.randn(10, columns[0]), torch.randn(64, columns[1])
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=static_shapes, autotune_effort="none"
+    )
+    args = (x, y, torch.zeros_like(x), torch.zeros_like(y))
+    with mock_cuda_unavailable():
+        return cpu_bind(kernel, args).to_code(helion.Config(block_sizes=blocks))
+
+
+@pytest.mark.parametrize(
+    ("fn", "columns", "static_shapes", "blocks"),
+    [
+        # The atomic's row is the narrower one: a thread for each element at
+        # the default config, two threads that walk eight lanes with tiles
+        # of four rows.
+        (_doubled_rows_then_added_rows, (32, 16), True, [1, 1]),
+        (_doubled_rows_then_added_rows, (32, 16), False, [1, 1]),
+        (_doubled_rows_then_added_rows, (32, 16), True, [4, 4]),
+        # The wider one, and the row of the first loop.
+        (_doubled_rows_then_added_rows, (16, 32), True, [1, 1]),
+        (_added_rows_then_doubled_rows, (32, 16), True, [1, 1]),
+    ],
+    ids=["narrower", "narrower-symbolic", "narrower-lanes", "wider", "first-loop"],
+)
+def test_an_atomic_along_a_row_beside_another_loops_row_is_refused(
+    fn: object, columns: tuple[int, int], static_shapes: bool, blocks: list[int]
+) -> None:
+    """Root loops share one launch, and each loop's row is laid out before
+    any body.  The row of the other loop sits on the thread axis of the
+    atomic's own row with other threads, and the atomic does not index it:
+    the axis counted as one that the atomic does not vary along, and its
+    leader guard left the atomic to the first thread of the row.  Of the
+    64 x 16 elements only one column was added to at the default config
+    (960 elements left out), and every second column with tiles of four."""
+    with pytest.raises(
+        exc.BackendUnsupported, match="only the first thread of that axis"
+    ):
+        _two_row_code(fn, columns, static_shapes, blocks)
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_an_atomic_along_a_row_as_wide_as_the_other_loops_row_compiles(
+    static_shapes: bool,
+) -> None:
+    """Rows of one width run on the same threads of the axis: the atomic
+    varies along it, and no thread of the axis is held back."""
+    code = _two_row_code(_doubled_rows_then_added_rows, (32, 32), static_shapes, [1, 1])
+    assert "block=(32, 1, 1)" in code, code
+    (guards,) = _atomic_conditions(code)
+    assert "cute.arch.thread_idx()[0] == 0" not in guards, code
+
+
+@pytest.mark.parametrize("fn", _OFFSET_NUMBERS)
+def test_an_atomic_at_a_number_computed_for_the_tile_runs_on_one_thread(
+    fn: object,
+) -> None:
+    """``tile.begin + 3``, a host scalar and a tunable that the loop's body
+    declares are one number for every thread of the tile, as ``tile.begin``
+    is, and so is a host scalar as the value: the atomic names one element
+    and adds one number, and the leader of each thread axis issues it.  Only
+    a tile attribute by itself counted as such an index and only a literal
+    as such a value, so every thread of an axis issued the atomic: 32
+    additions a tile of 4 x 8 for one."""
+    with mock_cuda_unavailable():
+        code = cpu_bind(_kernel(fn), _offset_args(fn, "cpu")).to_code(
+            _offset_configs(fn)[0]
+        )
+    assert "block=(4, 8, 1)" in code, code
+    (guards,) = _atomic_conditions(code)
+    assert {
+        "cute.arch.thread_idx()[0] == 0",
+        "cute.arch.thread_idx()[1] == 0",
+    } <= guards, code
+
+
+@pytest.mark.parametrize("fn", _OFFSET_COLUMNS)
+def test_an_atomic_at_a_number_computed_for_the_tile_varies_along_its_value(
+    fn: object,
+) -> None:
+    """A column of the tile as the value keeps a thread for each of its
+    elements, and the launch has no thread along the other tile.  Beside a
+    ``tile.begin`` by itself (``[tile_r.begin, tile_c.begin + 1]``) the
+    column's axis had that attribute's leader guard, and only the column's
+    first element was added."""
+    with mock_cuda_unavailable():
+        code = cpu_bind(_kernel(fn), _offset_args(fn, "cpu")).to_code(
+            _offset_configs(fn)[0]
+        )
+    assert "block=(4, 1, 1)" in code, code
+    (guards,) = _atomic_conditions(code)
+    assert "cute.arch.thread_idx()[0] == 0" not in guards, code
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestCuteAtomicLeaderAxes(TestCase):
+    def test_an_atomic_at_a_number_computed_for_the_tile_adds_once(self) -> None:
+        # Threads along both tiles, and lanes along the first with four
+        # threads along the second (the first kernel alone: one more launch).
+        cases = [(fn, _offset_configs(fn)[0]) for fn in _OFFSET_NUMBERS]
+        cases += [(fn, _offset_configs(fn)[0]) for fn in _OFFSET_COLUMNS]
+        cases.append((_OFFSET_NUMBERS[0], _offset_configs(_OFFSET_NUMBERS[0])[1]))
+        for fn, config in cases:
+            with self.subTest(fn=fn.__name__, config=str(config)):
+                args = _offset_args(fn, DEVICE)
+                hits = _kernel(fn).bind(args).compile_config(config)(*args)
+                expected = _offset_expected(fn, args[1].cpu())
+                torch.testing.assert_close(hits.cpu(), expected)
+
     def test_atomics_beside_a_row_sum_add_once(self) -> None:
         for fn, blocks, rows, sum_rows, _launch in _CASES:
             x = torch.randn(rows, device=DEVICE)

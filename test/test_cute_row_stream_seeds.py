@@ -21,7 +21,6 @@ import pytest
 import torch
 
 import helion
-from helion import exc
 from helion._compiler.cute.autotune.heuristics import cute_row_stream_retention
 from helion._compiler.cute.autotune.heuristics.cute_lane_unrolled_warp_rows import (
     CuteLaneUnrolledWarpRowsHeuristic,
@@ -354,16 +353,23 @@ def test_a_row_held_in_registers_is_no_carrier_where_stores_are_read_back() -> N
     )
     spec = bound.config_spec
     # The first row seed with threads and lanes of its own holds the row in
-    # registers, and the code generator refuses it here: the barrier between
-    # the workspace's store and its read has no place in the lane passes.
+    # registers.  The search's model of the rows the lane passes can hold
+    # fails closed for a kernel that reads back what it stores, though the
+    # lane split has a place for this kernel's barrier: between its passes,
+    # with the workspace's store in the first one.
     held = next(
         seed
         for seed in spec.compiler_seed_configs
         if cute_row_stream_retention._is_carrier(seed)
     )
     assert held.config["reduction_loops"] == [None]
-    with pytest.raises(exc.BackendUnsupported, match="lane-invariant statement"):
-        bound.to_code(spec.normalized_config(held))
+    assert not spec.cute_register_lane_rows
+    before, barrier, after = bound.to_code(spec.normalized_config(held)).partition(
+        "cute.arch.sync_threads()"
+    )
+    assert barrier and "sync_threads" not in after
+    assert "_cute_store_u32_vec(workspace.iterator" in before
+    assert "cute.arch.load(workspace.iterator" in after
     # So it carries no twin: the twins are those of the two rolled rows
     # behind it, a twin per stream, and they compile.
     twins = _retention_seeds(bound)

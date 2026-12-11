@@ -884,6 +884,63 @@ def test_a_load_after_a_bound_atomic_waits_at_a_barrier(cpu_only: None) -> None:
     assert atomic < barrier < load
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _atomic_then_load_of_the_second_column(
+    x: torch.Tensor, count: torch.Tensor
+) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.zeros(n, dtype=torch.float32, device=x.device)
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    for tile_n in hl.tile(n, block_size=block_n):
+        old = hl.atomic_add(
+            count, [tile_n], hl.full([tile_n], 1.0, dtype=torch.float32)
+        )
+        second = count[tile_n.id * block_n + 1]
+        acc = old * second
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc += torch.sum(x[tile_m, tile_n].to(torch.float32), dim=0)
+        out[tile_n] = acc
+    return out
+
+
+def test_a_load_of_a_later_lanes_element_after_the_atomics_runs_per_lane(
+    cpu_only: None,
+) -> None:
+    """KNOWN_GAPS.md, cute-load-behind-per-lane-atomics-reads-early-lanes:
+    ``second = count[tile_n.id * B + 1]`` after ``hl.atomic_add(count,
+    [tile_n], 1)``, four columns per thread.  The load stands in the
+    columns' lane loop behind each lane's atomic and barrier, so the first
+    lane loads the element that the second lane's atomic bumps before that
+    atomic runs, where the program loads it after every atomic of the
+    tile."""
+    x = torch.empty(1024, 1024, dtype=torch.bfloat16)
+    count = torch.empty(1024, dtype=torch.float32)
+    code = _cpu_code(
+        _atomic_then_load_of_the_second_column,
+        (x, count),
+        **_sink_config(block_sizes=[1024, 16], num_threads=[1, 4], vec=[1, 4]),
+    )
+    assert "add = 1 + _BLOCK_SIZE_1 * tile_id" in code
+    (loop,) = [
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "vec_lane_1"
+        and any("cute.arch.atomic_add(" in ast.unparse(stmt) for stmt in node.body)
+    ]
+    lines = [ast.unparse(stmt) for stmt in loop.body]
+    atomic = next(i for i, line in enumerate(lines) if "atomic_add(" in line)
+    barrier = lines.index("cute.arch.sync_threads()")
+    load = next(
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("second = (count.iterator + cutlass.Int32(add)")
+    )
+    assert atomic < barrier < load
+
+
 def test_a_gathered_value_is_not_recomputed_after_the_atomic(cpu_only: None) -> None:
     """``before = gather(count[tile_n], local_lane)`` then
     ``hl.atomic_add(count, [tile_n], 1)``: the gather lowers to

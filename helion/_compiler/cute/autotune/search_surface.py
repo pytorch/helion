@@ -1080,8 +1080,8 @@ def _cute_config_forms_lane_unrolled_row(
     order across threads (``ConfigSpec.cute_register_lane_rows``: it reads
     back storage it stores, touches a tensor it stores into a second time,
     or writes a tensor that may share a buffer with another it accesses): a
-    row held in registers on lanes has no
-    place for the thread barrier, the code generator refuses it, and the
+    row held in registers on lanes has a
+    place for few thread barriers, the flag fails closed, and the
     rolled row the config meant before this rule compiles.
     ``_normalize_cute_lane_knobs`` keeps the knob for an
     admitted row, so the normalized config names it and normalizes to

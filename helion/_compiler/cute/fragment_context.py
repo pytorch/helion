@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field
+import functools
 import math
 import operator
 from types import MappingProxyType
@@ -56,6 +57,7 @@ from .fragment_storage import aligned_shared_bytes
 from .fragment_storage import configured_fragment_expr
 from .fragment_storage import metadata_guarded
 from .handler_ops import integer_to_float_expr
+from .handler_ops import kernel_has_signed_integer_extrema
 from .local_atomic_registers import MAX_SLOTS
 from .local_atomic_registers import local_atomic_register_chains
 from .private_scalar_loops import private_scalar_loop_nodes
@@ -231,8 +233,26 @@ def _fragment_logical_shape(
     broadcast those extents; layout changes must prove the same logical mapping.
     Unknown captures and padding-changing reshapes decline. Indexed-load
     domains are proved only for the opt-in bounded gather path.
+
+    A tile's index and a squeeze have a shape only in a kernel that takes no
+    signed-integer extremum
+    (``handler_ops.kernel_has_signed_integer_extrema``); the same holds for
+    inline assembly in the row of a sort or top-k
+    (``_static_selection_extent``).
+    The backend keys the chains of such extrema that it recognizes, and an
+    unkeyed chain returns wrong elements (KNOWN_GAPS.md,
+    ptxas-signed-extrema-chains).  These three producers make sorts, top-ks
+    and bounded gathers provable that were not, and until that gap is closed
+    they add none to a kernel that can hold such a chain.  The unit is the
+    kernel, not the row: a chain's links and the row need not meet in one
+    proof, since a loop's body is a graph of its own and a gather's source
+    and index are proved apart.
     """
     memo: dict[Node, tuple[sympy.Expr, ...] | None] = {}
+
+    @functools.cache
+    def kernel_has_extrema() -> bool:
+        return kernel_has_signed_integer_extrema(node)
 
     def dimension(value: object) -> sympy.Expr:
         if isinstance(value, Node):
@@ -326,6 +346,10 @@ def _fragment_logical_shape(
             return tuple(sizes)
         if target is torch.ops.prims.iota.default:
             return (dimension(source.args[0]),)
+        if target is tile_ops.tile_index:
+            # One coordinate per element of the tile: the block's extent, as
+            # a load subscripted by the tile reports it.
+            return None if kernel_has_extrema() else (dimension(source.args[0]),)
         if target in (creation_ops.full, torch.ops.aten.full.default):
             return tuple(
                 dimension(size) for size in cast("list[object]", source.args[0])
@@ -385,6 +409,31 @@ def _fragment_logical_shape(
         if target is torch.ops.aten.unsqueeze.default:
             axis = cast("int", source.args[1]) % (len(first) + 1)
             return (*first[:axis], sympy.Integer(1), *first[axis:])
+        if target in (
+            torch.ops.aten.squeeze.default,
+            torch.ops.aten.squeeze.dim,
+            torch.ops.aten.squeeze.dims,
+        ):
+            # A squeeze drops the axes it names whose size is one and keeps
+            # every other coordinate, as the emitter's singleton view does.
+            physical = fake_shape(cast("torch.Tensor", tensors[0].meta["val"]))
+            if len(physical) != len(first) or kernel_has_extrema():
+                return None
+            if target is torch.ops.aten.squeeze.default:
+                named = list(range(len(first)))
+            else:
+                dims = source.args[1]
+                named = [
+                    cast("int", dim) % max(len(first), 1)
+                    for dim in (dims if isinstance(dims, (list, tuple)) else [dims])
+                ]
+            dropped = {axis for axis in named if first and physical[axis] == 1}
+            if (
+                any(first[axis] != 1 for axis in dropped)
+                or len(first) - len(dropped) != value.ndim
+            ):
+                return None
+            return tuple(size for axis, size in enumerate(first) if axis not in dropped)
         if target in (
             torch.ops.aten.view.default,
             torch.ops.aten.reshape.default,
@@ -468,8 +517,15 @@ def _fragment_logical_shape(
 def _static_selection_extent(env: CompileEnvironment, source: Node) -> int | None:
     # An integer row index removes a dimension; a remaining full slice
     # still has its source tensor's logical width (including unpadded tails).
+    # Inline assembly gives the row a length where a tile's index and a
+    # squeeze have one (``_fragment_logical_shape``): in a kernel that takes
+    # no signed-integer extremum.
     shape = _fragment_logical_shape(
-        env, source, scalar_indexed_loads=True, tensor_indexed_loads=True
+        env,
+        source,
+        scalar_indexed_loads=True,
+        tensor_indexed_loads=True,
+        pure_inline_asm=not kernel_has_signed_integer_extrema(source),
     )
     if not shape:
         return None

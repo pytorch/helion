@@ -5,7 +5,9 @@ body in ``codegen.device_function.body``; this runs, in order, the resident
 materializations, the pruned-owner resolution, the lane-loop sinking into
 uniform branches, the nested-reduction normalization, the owner validation,
 the lane / serial-loop interchange, the two-pass lane split, the marker
-restore, the chunk-recurrence hoist and the grid vector-loop sink.  The
+restore, the chunk-recurrence hoist and the grid vector-loop sink; a lane
+loop that the interchange or the split keeps whole is checked and placed
+right after either (``place_kept_lane_loops``).  The
 order is a compatibility invariant (each pass recognizes the shapes the
 previous ones leave behind); the pipeline replaces the
 ``backend.name == "cute"`` block ``GenerateAST.visit_For`` used to hold.
@@ -26,6 +28,7 @@ from ...ast_read_writes import ReadWrites
 from ...ast_read_writes import dead_assignment_elimination
 from ...ast_read_writes import dead_expression_elimination
 from ...compile_environment import CompileEnvironment
+from ...tile_strategy import _rename_groups
 from ..passes.hoist_chunk_recurrence import hoist_lane_invariant_chunk_recurrence
 from ..passes.pipeline import _reload_modes
 from ..register_tile_admission import RegisterTileOptions
@@ -34,6 +37,7 @@ from .defer_tile_reductions import defer_tile_reductions
 from .markers import has_lane_reduce_markers
 from .markers import restore_unprocessed_lane_reduce_markers
 from .markers import validate_lane_reduce_owners
+from .placement import place_kept_lane_loops
 from .split import interchange_lane_outside_serial_reductions
 from .split import sink_lane_loops_into_uniform_branches
 from .split import split_lane_loop_reductions
@@ -125,6 +129,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             codegen.device_function.cute_state.lanes.reshape_lane_fallbacks,
             physical_fallbacks=codegen.device_function.cute_state.lanes.reshape_physical_fallbacks,
             uniform_names=lane_uniform_names,
+            rename_groups=lane_rename_groups,
         )
         codegen.device_function.body = sink_lane_loops_into_uniform_branches(
             list(codegen.device_function.body),
@@ -169,6 +174,25 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     # (``_interchange_one_lane_loop`` keeps a nest without
     # one as is), so the scan above still decides.
     if lane_markers:
+        # Reading a tile mask skips a statement in the lanes past the tile's
+        # end without making its values depend on the lane
+        # (``LaneScope.masks``).
+        tile_masks = frozenset[str]().union(
+            *(
+                strategy.tile_mask_names()
+                for strategy in codegen.device_function.tile_strategy.strategies
+            )
+        )
+        # A lane loop the interchange kept whole, ahead of the split, which
+        # may clone it into the branches of a guard.  Like the nest check
+        # of a body under construction, the check keys memory on the
+        # argument that owns the storage: a load through one view of it
+        # meets a store through another.
+        codegen.device_function.body = place_kept_lane_loops(
+            list(codegen.device_function.body),
+            rename_groups=_rename_groups(codegen.device_function),
+            masks=tile_masks,
+        )
         validate_lane_reduce_owners(list(codegen.device_function.body))
         knobs = codegen.device_function.config.config
         codegen.device_function.body = split_lane_loop_reductions(
@@ -195,6 +219,13 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
         # incomplete per-lane input cannot stand in for a reduction.
         codegen.device_function.body = restore_unprocessed_lane_reduce_markers(
             list(codegen.device_function.body)
+        )
+        # The split proves the readers of a reduction it keeps in its lane
+        # loop; what else that loop repeats is checked here.
+        codegen.device_function.body = place_kept_lane_loops(
+            list(codegen.device_function.body),
+            rename_groups=_rename_groups(codegen.device_function),
+            masks=tile_masks,
         )
         if knobs.get("cute_defer_tile_reduce") is True:
             # Combine a carried tile sum across the threads once, after its
