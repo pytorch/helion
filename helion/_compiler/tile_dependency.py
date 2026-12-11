@@ -3000,6 +3000,7 @@ def _monotonicity(expression: sympy.Expr, symbol: sympy.Symbol) -> int | None:
         )
         direction = _monotonicity(varying[0], symbol) if len(varying) == 1 else None
         # A number of unknown sign (or 0) gives no direction.
+        # pyrefly: ignore [missing-attribute]
         sign = 1 if constant.is_positive else -1 if constant.is_negative else None
         if direction is None or not constant.is_number or sign is None:
             return None
@@ -5681,6 +5682,7 @@ def _access_region(
                 and axis.canonical_origin
             )
         ):
+            # pyrefly: ignore [missing-attribute]
             union = span.union(None if span.axis is None else axis.extent)
         if union is None or not all(sympy.sympify(e).is_Integer for e in union):
             bounds.append((0, size))
@@ -5694,6 +5696,7 @@ def _access_region(
         bounds.append((begin, end))
         exact_dimensions.append(
             not access.has_explicit_mask
+            # pyrefly: ignore[bad-argument-type, missing-attribute]
             and (span.axis is None or axes.count(span.axis) == 1)
         )
 
@@ -6026,13 +6029,16 @@ def _mod(expression: sympy.Expr, unit: int) -> sympy.Expr:
 
     def dividend(factor: sympy.Expr) -> sympy.Expr:
         divisor = factor.args[1] if factor.func is PythonMod else None
+        # pyrefly: ignore [bad-argument-type]
         if divisor is not None and divisor.is_Integer and int(divisor) % m == 0:
+            # pyrefly: ignore [bad-return]
             return factor.args[0]
         return factor
 
     rest = sympy.expand(
         sympy.Add(
             *(
+                # pyrefly: ignore [bad-argument-type]
                 sympy.Mul(*map(dividend, sympy.Mul.make_args(term)))
                 for term in sympy.Add.make_args(sympy.expand(rest))
             )
@@ -6279,8 +6285,8 @@ class _Evaluator:
         if coordinate is None:
             # Every tile of a loop the task runs whole.
             return Range(
-                # pyrefly: ignore [unsupported-operation]
                 origin,
+                # pyrefly: ignore [unsupported-operation]
                 origin + self.extent(block_id),
                 1,
                 "bounded",
@@ -6389,6 +6395,7 @@ class _Evaluator:
         begin = origin + coordinate * self.block(block_id)
         if not _holds(begin, self.domain):
             raise Unsupported("a tile id of a negative begin")
+        # pyrefly: ignore [bad-return]
         return FloorDiv(begin, self.block(block_id))
 
     def scalar(self, value: object) -> Range:
@@ -6424,6 +6431,7 @@ class _Evaluator:
             if expression.is_Symbol:
                 return varying[0]
             raise Unsupported("an expression of a loop the task runs whole")
+        # pyrefly: ignore [no-matching-overload]
         replacements.update(self.renames)
         result = expression.xreplace(replacements)
         if not (result.free_symbols and result.free_symbols <= self.constants):
@@ -6435,6 +6443,7 @@ class _Evaluator:
                 if piece.is_Atom or isinstance(piece, (sympy.Add, sympy.Mul)):
                     continue
                 if isinstance(piece, sympy.Pow) and piece.exp.is_Integer:
+                    # pyrefly: ignore [unsupported-operation]
                     if piece.exp >= 0:
                         continue
                 if not all(
@@ -6476,6 +6485,7 @@ class _Evaluator:
             return result
         if dtype.is_floating_point or dtype.is_complex or dtype is torch.bool:
             return result
+        # pyrefly: ignore [bad-argument-type]
         ring = _ARITHMETIC.get(node.target) in ("add", "sub", "mul") or (
             node.target in (_ATEN.neg.default, operator.neg)
         )
@@ -6576,12 +6586,15 @@ class _Evaluator:
         try:
             origin = self.origin(block_id)
             extent = self.extent(block_id)
+            # pyrefly: ignore [unsupported-operation]
             spans = [(origin, origin + extent)]
             # A tile's end passes through a begin plus the block; the count,
             # cdiv(end - begin, block), through end - begin plus the block.
             if node.target is tile_ops.tile_end:
+                # pyrefly: ignore [unsupported-operation]
                 spans = [(origin, origin + extent + self.block(block_id) - 1)]
             elif node.target is tile_ops.tile_count:
+                # pyrefly: ignore [unsupported-operation]
                 spans.append((extent, extent + self.block(block_id) - 1))
         except Unsupported:
             return False
@@ -6674,6 +6687,7 @@ class _Evaluator:
                     spread = fixed > 0 and all(o.is_Integer for o in others)
                     bound = info.max // fixed if spread else info.max
                     key = self.renames.get(size, size)
+                    # pyrefly: ignore [bad-specialization]
                     self._uppers[key] = min(
                         self._uppers.get(key, sympy.Integer(info.max)),
                         sympy.Integer(bound),
@@ -6748,7 +6762,7 @@ class _Evaluator:
                 return Range.at(self.block(block_id))
             if target is tile_ops.tile_count:
                 block = self.block(block_id)
-                # pyrefly: ignore [unsupported-operation]
+                # pyrefly: ignore[bad-argument-type, unsupported-operation]
                 return Range.at(FloorDiv(self.extent(block_id) + block - 1, block))
             begin = self.tile_begin(block_id)
             if target is tile_ops.tile_begin:
@@ -7005,6 +7019,7 @@ def kernel_evaluator(
                 if fixed is None
                 else env.definition_constants(fixed).xreplace(renames)
             )
+            # pyrefly: ignore [unsupported-operation]
             if fixed is not None and _nonnegative(fixed - 1):
                 blocks[info.block_id] = fixed
         elif sizes and info.block_id in sizes:
@@ -7039,6 +7054,7 @@ def kernel_evaluator(
         elif count.is_Integer and block.is_Integer:
             count = sympy.Integer(-(-int(count) // int(block)))
         # The tiles never outnumber the extent; an empty loop issues nothing.
+        # pyrefly: ignore [unsupported-operation]
         count = count if _nonnegative(count - 1) else sympy.Max(count, 1)
         if count == 1 and not fold:
             # A loop of one tile keeps its coordinate (an upper bound).
@@ -7057,6 +7073,7 @@ def _device_symbols(env: CompileEnvironment) -> dict[sympy.Basic, sympy.Expr]:
     return {
         symbol: sympy.Symbol(symbol.name, integer=True, nonnegative=True)
         for symbol in shape_env_var_hints(env.shape_env)
+        # pyrefly: ignore [missing-attribute]
         if symbol.is_positive
     }
 
@@ -7182,6 +7199,7 @@ def index_position_sizes(index: Sequence[object]) -> list[tuple[object, ...] | N
         shape = env.tensor_indexer_broadcast_shape(tensors)
 
         def one(size: object) -> bool:
+            # pyrefly: ignore [bad-argument-type]
             return env.size_hint(size) == 1
 
         # Codegen's Cartesian group (tensors of at most one dim of more than
@@ -7441,6 +7459,7 @@ class Span:
         from 0: up to its clip when its tiles reach it (their count times
         the block reaches the extent), or a whole count of tiles of a fixed
         block, clipped; None otherwise."""
+        # pyrefly: ignore [unsupported-operation]
         hi = self.offset + self.size
         if self.axis is not None:
             if self.block is None or not isinstance(extent, int | sympy.Integer):
@@ -7449,11 +7468,13 @@ class Span:
             if (
                 self.end is not None
                 and scale is not None
+                # pyrefly: ignore [unsupported-operation]
                 and _nonnegative(self.offset + scale * extent - self.end)
             ):
                 return self.offset, self.end
             if not sympy.sympify(self.block).is_Integer:
                 return None
+            # pyrefly: ignore [unsupported-operation]
             hi = self.offset + -(-int(extent) // int(self.block)) * self.size
         return self.offset, hi if self.end is None else sympy.Min(hi, self.end)
 
@@ -7562,7 +7583,9 @@ def _in_order(env: CompileEnvironment, entry: object) -> bool:
         if node.target is tile_ops.tile_index:
             return True
         if node.target is torch.ops.prims.iota.default:
+            # pyrefly: ignore [bad-return]
             return node.kwargs.get("step", 1) == 1
+        # pyrefly: ignore [bad-argument-type]
         operation = _ARITHMETIC.get(node.target)
         name = getattr(node.target, "__name__", "").split(".")[0]
         if operation in ("add", "sub") and len(node.args) == 2:
@@ -7623,6 +7646,7 @@ def memory_op_spans(
                 size.xreplace(names),
                 offset.xreplace(names),
                 None if item.cap is None else item.cap.xreplace(names),
+                # pyrefly: ignore [bad-argument-type]
                 None if axis is None else evaluator.blocks.get(axis),
             )
         )

@@ -1788,6 +1788,7 @@ def _stale(peer_epoch: str, polls: list[InbandPoll]) -> str:
         "tl.sum((" + " | ".join(stale(poll) for poll in group) + ").to(tl.int32))"
         for group in _by_group(polls).values()
     )
+    # pyrefly: ignore [bad-argument-type]
     return _vote_or(flags, polls[0].threads)
 
 

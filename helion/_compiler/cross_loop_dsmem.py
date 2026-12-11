@@ -508,6 +508,7 @@ def _spans(
         elif dim in access.point_dims or (span is not None and span.size == 1):
             elements = 1
         elif span is not None and span.scale() == 1:
+            # pyrefly: ignore [bad-argument-type]
             elements = block_size(span.axis)
             if elements is None:
                 return "an index that is no whole dimension, tile or element"
@@ -603,6 +604,7 @@ def _slab(
     # slab; of one the load reads a tile of, its place in that tile.
     whole = {
         dim
+        # pyrefly: ignore [bad-argument-type]
         for dim, (span, size) in enumerate(zip(load.spans, shapes[-1], strict=True))
         if span is not None and span.whole(size)
     }

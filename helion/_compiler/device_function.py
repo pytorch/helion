@@ -2219,6 +2219,7 @@ class DeviceFunction:
         from .tile_dependency import _coupled
         from .tile_dependency import memory_op_ranges
 
+        # pyrefly: ignore [missing-attribute]
         fake = node.args[0].meta["val"]
         assert isinstance(fake, torch.Tensor)
         index, ranges = memory_op_ranges(

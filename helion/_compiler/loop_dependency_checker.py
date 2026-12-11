@@ -453,6 +453,7 @@ def implicit_index_reads(node: Node, host: HostFunction) -> Iterator[torch.Tenso
     (``memory_effects``' coordinate reads; ``host`` is the current one)."""
     for effect in memory_effects(node):
         if effect.reach == "coordinate":
+            # pyrefly: ignore [missing-attribute]
             yield effect.target.meta["val"]
 
 
@@ -1153,11 +1154,15 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
             continue  # one tile: no two iterations differ on it
         held = _earlier(one, varying, (block_id,), evaluator)
         coordinate = coordinate_axis_symbol(block_id)
+        # pyrefly: ignore [unsupported-operation]
         on = {coordinate: coordinate + 1 + coordinate_axis_symbol(_distance(block_id))}
         if not (
+            # pyrefly: ignore [bad-argument-type]
             any(_disjoint(a.xreplace(held).xreplace(on), b, domain) for a, b in pairs)
             and any(
-                _disjoint(a.xreplace(held), b.xreplace(on), domain) for a, b in pairs
+                # pyrefly: ignore [bad-argument-type]
+                _disjoint(a.xreplace(held), b.xreplace(on), domain)
+                for a, b in pairs
             )
         ):
             return False
@@ -1206,6 +1211,7 @@ def _earlier(
     for item in dims:
         for bound in (item.lo, item.hi, *(() if item.cap is None else (item.cap,))):
             for symbol in bound.free_symbols - result.keys():
+                # pyrefly: ignore [bad-argument-type]
                 axis = axes.get(symbol)
                 origin = getattr(origins.get(symbol), "origin", None)
                 if axis is not None:
@@ -1224,6 +1230,7 @@ def _disjoint(first: Range, second: Range, domain: CoordinateDomain) -> bool:
     """Whether two footprint ranges never meet at any point of ``domain``:
     one ends before the other begins."""
     return any(
+        # pyrefly: ignore [unsupported-operation]
         _holds(high.lo - low.end, domain)
         for low, high in ((first, second), (second, first))
     )

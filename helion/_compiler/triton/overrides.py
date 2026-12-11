@@ -74,7 +74,9 @@ class HelionTritonOverrides(TritonOverrides):
             and divisor is not None
             and divisor.point
             and _nonnegative(dividend.lo)
+            # pyrefly: ignore [unsupported-operation]
             and _nonnegative(divisor.lo - 1)
+            # pyrefly: ignore [unsupported-operation]
             and _nonnegative(torch.iinfo(val.dtype).max - divisor.lo)
         )
 

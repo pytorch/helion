@@ -2306,21 +2306,25 @@ def _pushed_share(
         offset = None if span is None else sympy.sympify(span.offset)
         if elements is None or offset is None or not offset.is_Integer:
             return None
+        # pyrefly: ignore [missing-attribute]
         if span.axis is None:
             # The same run in every task: the whole dimension, or a static
             # index or vector, e.g. ``start + hl.arange(n)``.
             bounds.append((int(offset), int(offset) + elements))
             continue
         # Whole tiles of a root axis: tile c covers offset + [c, c + 1) * elements.
+        # pyrefly: ignore [bad-argument-type]
         axis = family.axis(span.axis)
         extent = axis.extent if axis is not None else None
         if not (
             axis is not None
             and axis.canonical_origin
             and isinstance(extent, int | sympy.Integer)
+            # pyrefly: ignore [bad-argument-type]
             and int(extent) % block_size(span.axis) == 0
         ):
             return None
+        # pyrefly: ignore [bad-argument-type]
         count = int(extent) // block_size(span.axis)
         bounds.append((int(offset), int(offset) + count * elements))
     shares = [dim for dim, size in enumerate(shape) if bounds[dim] != (0, size)]
