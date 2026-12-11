@@ -37,6 +37,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
+from helion._testing import xfailIfTileIR
 import helion.language as hl
 
 datadir = Path(__file__).parent / "data"
@@ -401,6 +402,7 @@ class TestLoops(RefEagerTestBase, TestCase):
     @xfailIfPallas(
         "Pallas lowers only statically counted while loops (StaticLoopUnroller)"
     )
+    @xfailIfTileIR("tileir produces wrong results for a zero-trip while loop")
     def test_inplace_ops_on_while_loop_carries(self) -> None:
         """An in-place op in a ``while`` body updates the value the loop carries
         out, and its result bound to a second name (``result = total.add_(1.0)``)
@@ -643,7 +645,6 @@ class TestLoops(RefEagerTestBase, TestCase):
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfLowVRAM("Test requires high VRAM for [128, 128, 128, 128] tensors")
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @skipIfXPU("worker crash on XPU")
     def test_3d_device_loop3(self):
         x = torch.randn([128, 128, 128, 128], device=DEVICE)
@@ -689,7 +690,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, torch.sigmoid(x) * x, rtol=1e-3, atol=1e-3)
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     @xfailIfPallasTpu(
         "emit_pipeline + block_ptr indexing fails Mosaic alignment proof "
         "on the trailing 16-block dim (E2003)"
@@ -737,7 +737,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, args[0])
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_loop_arg_block(self):
         @helion.kernel(config={"block_sizes": [], "indexing": "block_ptr"})
         def fn(x: torch.Tensor, block_size: int) -> torch.Tensor:
@@ -849,7 +848,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, args[0][:, : args[1][0].item()].sum(-1))
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_data_dependent_bounds2(self):
         @helion.kernel()
         def fn(x: torch.Tensor, end: torch.Tensor) -> torch.Tensor:
@@ -1046,7 +1044,6 @@ class TestLoops(RefEagerTestBase, TestCase):
             return
         torch.testing.assert_close(result, y.sum(dim=-1))
 
-    @skipIfTileIR("Result mismatch with tileir backend")
     def test_register_block_size_codegen_size_hint(self):
         @helion.kernel(static_shapes=True)
         def kernel_fixed_block_size(
@@ -1098,7 +1095,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected)
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_reorder_with_register_block_size(self):
         @helion.kernel(
             config={
@@ -1120,7 +1116,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, args[0] + 1)
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_l2_grouping_with_register_block_size(self):
         @helion.kernel(
             config={

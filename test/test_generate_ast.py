@@ -15,7 +15,6 @@ from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfTileIR
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -290,7 +289,6 @@ class TestGenerateAst(RefEagerTestBase, TestCase):
         else:
             self.assertIn("cutlass.BFloat16", code)
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_sigmoid_scalar_autocast(self):
         @helion.kernel(
             config=helion.Config(
@@ -328,7 +326,6 @@ class TestGenerateAst(RefEagerTestBase, TestCase):
 
         torch.testing.assert_close(result, expected, atol=1e-1, rtol=1e-1)
 
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_fast_sigmoid(self):
         @helion.kernel(
             config=helion.Config(
@@ -372,7 +369,6 @@ class TestGenerateAst(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, expected, atol=1e-1, rtol=1e-1)
 
     @skipIfRefEager("codegen pins")
-    @skipIfTileIR("the approximate divide is Triton-only; TileIR keeps the exact form")
     def test_fast_math_division(self):
         """``fast_math`` lowers plain fp32 (and upcast half-precision) divisions to
         the approximate ``fast_dividef`` on the Triton backend; without the

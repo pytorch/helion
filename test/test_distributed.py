@@ -45,7 +45,6 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 from helion._testing.distributed_kernels import TAGGED_RING
 from helion._testing.distributed_kernels import fake_world
@@ -1613,7 +1612,6 @@ class TestDistributedGating(CommonTestCase):
 
     @unittest.skipUnless(_HAS_SYMM_MEM_DETECT, "requires symm_mem.is_symm_mem_tensor")
     @skipIfRefEager("barrier pid_type restriction only materializes in compiled mode")
-    @skipIfTileIR("TileIR does not support barrier operations")
     def test_barrier_kernel_restricts_pid_but_keeps_multiplier(self) -> None:
         # A barrier inside a distributed process forces persistent pid_types but
         # is NOT a symm-mem signal, so max_num_sm_multiplier must stay unclamped.

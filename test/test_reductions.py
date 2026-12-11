@@ -2182,7 +2182,6 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(counts, expected_counts)
 
     @onlyBackends(["triton", "cute"])
-    @skipIfTileIR("TileIR has no barrier to keep the load behind the rolled store")
     def test_rolled_row_store_read_back_outside_the_loops(self):
         # ``y[row, 0]`` is loaded outside the loops, and was placed ahead of
         # the loop storing the row, so ``out`` got the old ``y[row, 0]``.
@@ -2892,7 +2891,6 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, ref)
 
     @skipIfPallas("barrier and persistent_blocked not supported on Pallas")
-    @skipIfTileIR("TileIR does not support barrier operations")
     @skipIfMetal("hl.barrier() requires a persistent pid_type, unsupported on Metal")
     def test_reduction_loop_with_multiple_rdims(self):
         """Test that reduction_loops works when there are multiple reduction dimensions."""

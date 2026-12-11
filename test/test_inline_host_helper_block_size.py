@@ -1590,7 +1590,6 @@ def _rows_over_a_helper_block(x: torch.Tensor) -> torch.Tensor:
 # block (4096 / 512 = 8 at split 8), not the 8192 fallback hint, which made
 # every config one stage and pinned the tunable.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 @pytest.mark.parametrize(
     ("split", "unroll", "num_warps", "stages"),
     [(8, 2, 1, 3), (8, 4, 1, 2), (2, 2, 1, 1), (8, 2, 4, 1)],
@@ -1626,7 +1625,6 @@ def _rows_over_a_scalar_block(x: torch.Tensor, bs: int) -> torch.Tensor:
 # A block over a scalar argument has no size the clamp may count by: one
 # warp has no hazard and keeps the stages asked for, and more warps keep one.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 @pytest.mark.parametrize(("num_warps", "stages"), [(1, 3), (4, 1)])
 def test_range_clamp_without_a_blocks_size(num_warps: int, stages: int) -> None:
     with cpu_render_target():
@@ -1654,7 +1652,6 @@ def _rows_over_a_derived_size_block(x: torch.Tensor, y: torch.Tensor) -> torch.T
 # With more than one warp the clamp keeps one stage whatever the block, so it
 # reads no block size and keys no input size it would read.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 def test_multi_warp_range_clamp_keys_no_size() -> None:
     kernel = helion.kernel(_rows_over_a_derived_size_block, static_shapes=False)
     config = helion.Config(
@@ -1674,7 +1671,6 @@ def test_multi_warp_range_clamp_keys_no_size() -> None:
 # On one warp the clamp counts by the bound size's block, a heuristic, so it
 # keys no size: another size shares the bound kernel.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("TileIR does not pipeline ranges")
 def test_one_warp_range_clamp_keys_no_size() -> None:
     kernel = helion.kernel(_rows_over_a_derived_size_block, static_shapes=False)
     config = helion.Config(
@@ -1707,7 +1703,6 @@ def _swizzle_gather_over_a_helper_block(
 # block; reading it with int() pinned the tunable to 8192, and later configs
 # passed that block.
 @skipUnlessBackends(["triton"])
-@skipIfTileIR("hint is emitted by the Triton pointer indexing strategy")
 def test_contiguity_proof_reads_a_helper_block_unpinned() -> None:
     with cpu_render_target():
         bound = cpu_bind(

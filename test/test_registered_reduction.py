@@ -8,7 +8,6 @@ import torch.nn.functional as F
 import helion
 from helion._testing import DEVICE
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing.registered_reduction import partitioned_copy_sum
 from helion._testing.registered_reduction import registered_chunk_max
@@ -17,7 +16,6 @@ from helion._testing.registered_reduction import registered_chunk_max
 # The Triton allowlist includes TileIR, which needs its own barrier skip.
 @skipUnlessBackends(["triton", "cute"])
 @skipIfRefEager("requires compiled configurations")
-@skipIfTileIR("TileIR does not support barrier operations")
 def test_materialized_registered_reduction_sizes():
     x = (torch.arange(7 * 11, device=DEVICE).reshape(7, 11) % 13 - 6).float()
     bound = partitioned_copy_sum.bind((x,))

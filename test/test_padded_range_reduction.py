@@ -793,7 +793,6 @@ def run_broadcast(left, right, out, *, _launcher=None):
 
 
 @onlyBackends(["triton"])
-@helion._testing.skipIfTileIR("runs a Triton interpreter callback")
 @helion._testing.skipIfRefEager("executes generated raw Triton statements")
 def test_raw_local_keeps_its_value_beside_a_forward_scan(tmp_path, monkeypatch):
     @helion.kernel(static_shapes=True, autotune_effort="none")
@@ -828,7 +827,6 @@ def test_raw_local_keeps_its_value_beside_a_forward_scan(tmp_path, monkeypatch):
 
 
 @onlyBackends(["triton"])
-@helion._testing.skipIfTileIR("runs a Triton interpreter callback")
 @helion._testing.skipIfRefEager("executes the generated inline and scan functions")
 def test_normalized_scan_callback_leaves_an_inline_secondary_unchanged(
     tmp_path, monkeypatch
@@ -1088,7 +1086,6 @@ def test_bfloat16_extrema_order_subnormals_in_both_denormal_modes(tmp_path) -> N
 
 
 @onlyBackends(["triton"])
-@helion._testing.skipIfTileIR("exercises the Triton bf16 comparison helper")
 @helion._testing.skipIfRefEager("interprets the compiled Triton reduction helper")
 def test_bfloat16_extrema_keep_a_subnormal_in_an_fp32_tuple_slot(tmp_path) -> None:
     cap = torch.full((2, 2), 0x8040, dtype=torch.uint16).view(torch.bfloat16)
@@ -1200,7 +1197,6 @@ def test_interpreted_bfloat16_suffix_adds_values_instead_of_word_encodings(
 
 
 @onlyBackends(["triton"])
-@helion._testing.skipIfTileIR("checks Intel Triton's physical padding word")
 @helion._testing.skipIfRefEager("inspects generated Triton code")
 def test_xpu_transports_a_rounded_negative_zero_as_an_integer(monkeypatch) -> None:
     args, _, _ = next(
@@ -1261,7 +1257,6 @@ def test_kernel_named_hasattr_keeps_the_scan_and_extremum_handle_checks(
 
 
 @onlyBackends(["triton"])
-@helion._testing.skipIfTileIR("checks Intel Triton's physical padding word")
 @helion._testing.skipIfRefEager("inspects generated Triton code")
 def test_xpu_bfloat16_product_masks_each_padded_axis_once(monkeypatch) -> None:
     @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)

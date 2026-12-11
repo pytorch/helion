@@ -1051,7 +1051,6 @@ class TestMisc(RefEagerTestBase, TestCase):
         torch.testing.assert_close(kernel_returns_scalars(x, 10, 20), (20, 60))
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfTileIR("TileIR does not support block_ptr indexing")
     def test_tuple_literal_subscript(self):
         @helion.kernel
         def tuple_literal_index_kernel(inp_tuple) -> torch.Tensor:

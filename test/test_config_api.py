@@ -2766,7 +2766,8 @@ class TestHardwareConfigSpecRanges(TestCase):
         self.assertEqual(num_stages.high, 4)
 
     def test_flat_config_uses_tileir_ranges_when_tileir(self) -> None:
-        """Test that flat_config uses TileIR ranges (4-4, 1-10) when on TileIR backend."""
+        """Test that flat_config searches TileIR num_warps from 1 to 32 (default 4)
+        and num_stages from 0 to 10 (default 1)."""
         from helion._compiler.triton.backend import TileIRBackend
         from helion.autotuner.config_fragment import NumWarpsFragment
         from helion.autotuner.config_spec import ConfigSpec
@@ -2786,13 +2787,22 @@ class TestHardwareConfigSpecRanges(TestCase):
             ),
         ):
             config_spec = ConfigSpec(backend=TileIRBackend())
-            config_spec.flat_config(capture_fn)
+            default = config_spec.flat_config(capture_fn)
 
         num_warps = captured["num_warps"]
+        assert isinstance(num_warps, NumWarpsFragment)
 
-        # TileIR uses fixed num_warps of 4
-        self.assertEqual(num_warps.low, 4)
-        self.assertEqual(num_warps.high, 4)
+        # TileIR searches every worker warp count CUDA Tile accepts.
+        self.assertEqual(num_warps.low, 1)
+        self.assertEqual(num_warps.high, 32)
+        self.assertEqual(num_warps.default(), 4)
+
+        num_stages = config_spec._num_stages_fragment()
+        assert isinstance(num_stages, EnumFragment)
+        self.assertEqual(sorted(num_stages.choices), list(range(11)))
+        self.assertEqual(default["num_stages"], 1)
+        # A config that omits num_stages gets the same default.
+        self.assertEqual(config_spec.normalized_config({})["num_stages"], 1)
 
     def test_eviction_policy_choices_do_not_leak_mocked_amd_state(self) -> None:
         """Mocked AMD capability detection should not poison later Triton specs."""

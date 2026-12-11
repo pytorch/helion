@@ -29,7 +29,6 @@ import helion
 from helion._compiler.loop_dependency_checker import intra_loop_raw_reread_block_ids
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessTritonBarriers
 from helion._testing.cute_codegen import cpu_bind
@@ -365,7 +364,6 @@ def test_an_add_whose_old_value_is_used_follows_a_barrier() -> None:
     assert first < code.index("tl.debug_barrier()") < code.rindex("tl.atomic_add")
 
 
-@skipIfTileIR("TileIR runs no intra-loop barrier walk")
 @skipIfRefEager("ref-eager mode builds no device IR")
 def test_a_load_after_an_atomic_rereads_only_where_atomics_count() -> None:
     # The walk behind the marker and the warp-specialization pinning counts

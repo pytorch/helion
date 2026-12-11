@@ -1405,11 +1405,6 @@ class TileIRBackend(TritonBackend):
     def codegen_name(self) -> str:
         return "triton"
 
-    @property
-    def pads_small_matmul_dims(self) -> bool:
-        # The block-size overshoot was never enabled for TileIR.
-        return False
-
     def supports_config_key(self, key: str) -> bool:
         # Override TritonBackend/Backend rejections for tileir-specific tunables
         if key in {"num_ctas", "occupancy"}:

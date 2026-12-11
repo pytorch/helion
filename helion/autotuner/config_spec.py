@@ -970,6 +970,9 @@ def fit_thread_count(threads: int, block_size: int) -> int:
 
 DEFAULT_NUM_WARPS = 4
 DEFAULT_NUM_STAGES = 1
+# CUDA Tile takes ``num_warps`` as its ``num_worker_warps_per_cta`` hint,
+# a power of two from 1 to 32.
+TILEIR_MAX_NUM_WARPS = 32
 # setmaxnreg's per-thread register range (``worker_registers``).
 MIN_REGISTERS, MAX_REGISTERS = 24, 256
 VALID_CROSS_LOOP_PIPELINES = ("barrier", "static", "dynamic")
@@ -2678,7 +2681,14 @@ class ConfigSpec:
 
     def _num_stages_fragment(self) -> ConfigSpecFragment:
         if self.backend_name == "tileir":
-            return EnumFragment(choices=tuple(range(1, 11)))
+            # 0 emits no latency hint; 1 to 10 become the latency hint. The
+            # first choice is the default. 0 is not the default: without the
+            # hint a load may move past a store through an aliasing argument,
+            # which TileIR does not order.
+            default = self._default_num_stages()
+            return EnumFragment(
+                choices=(default, *(s for s in range(11) if s != default))
+            )
         if supports_amd_cdna_tunables():
             return IntegerFragment(1, 4, self._default_num_stages())
         if self.backend_name == "metal":
@@ -4455,8 +4465,9 @@ class ConfigSpec:
         # Scalar fields (ConfigSpecFragment)
         is_tileir = self.backend_name == "tileir"
         if is_tileir:
-            # TileIR: num_warps is unused (fixed at 4), num_stages has wider range
-            num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(4, 4)
+            num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(
+                1, TILEIR_MAX_NUM_WARPS, DEFAULT_NUM_WARPS
+            )
         elif supports_amd_cdna_tunables():
             num_warps_fragment = NumWarpsFragment(1, 16, DEFAULT_NUM_WARPS)
         else:
