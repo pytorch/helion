@@ -1,9 +1,10 @@
 """Lane loops whose index arithmetic folds (``metal/lane_index_fold.py``)
-on the GPU: llama.cpp's Q6_K mat-vec (``q6k_qmm``) on its scalar lowering,
-at 8 and 16 positions a thread on one and two SIMD groups, equals torch to
-fp32 rounding (each weight dequantized exactly and rounded to fp16, as the
-kernel rounds it, then summed in float64).  ``test_metal_lane_index_fold``
-checks that these configs' lane loops fold."""
+on the GPU: q6k_matmul's Q6_K kernel (``q6k_qmm``) at two rows, its matmul
+form, on its scalar lowering at 8 and 16 positions a thread on one and two
+SIMD groups.  The kernel accumulates in float32 and rounds its output to
+fp16; the test matches a float64 reference of the same fp16-rounded weights
+to within 2e-3.  ``test_metal_lane_index_fold`` checks that these configs'
+lane loops fold."""
 
 from __future__ import annotations
 

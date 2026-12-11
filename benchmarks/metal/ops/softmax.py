@@ -10,7 +10,6 @@ import torch.nn.functional as F
 from helion._testing import import_example
 
 _examples_softmax = import_example("softmax")
-softmax_fwd_bwd = _examples_softmax.softmax_fwd_bwd
 softmax_two_pass = _examples_softmax.softmax_two_pass
 
 if TYPE_CHECKING:
@@ -36,7 +35,7 @@ def eager(x: torch.Tensor) -> torch.Tensor:
 
 
 def helion(x: torch.Tensor) -> torch.Tensor:
-    return softmax_fwd_bwd(x)
+    return softmax_two_pass(x)
 
 
 def mlx(x: mx.array) -> mx.array:
