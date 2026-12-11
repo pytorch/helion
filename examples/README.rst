@@ -64,6 +64,7 @@ Attention Operations
 ~~~~~~~~~~~~~~~~~~~~
 
 - :doc:`attention.py <attention>`: Scaled dot-product attention mechanism
+- :doc:`mla_attention.py <mla_attention>`: Multi-head latent attention (unequal Q/K vs V width)
 - :doc:`fp8_attention.py <fp8_attention>`: Attention mechanism using FP8 precision
 - :doc:`blackwell_attention.py <blackwell_attention>`: Attention optimized for Blackwell architecture
 - :doc:`flex_attention.py <flex_attention>`: Flex attention with score modification and block masking

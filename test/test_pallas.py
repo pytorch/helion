@@ -209,6 +209,16 @@ def pallas_matmul_broadcast_bias(
 
 
 @helion.kernel(backend="pallas", static_shapes=True)
+def pallas_matmul_non_pow2_n(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m = x.size(0)
+    n = y.size(0)
+    out = torch.empty([n, m], device=x.device, dtype=torch.float32)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_n, tile_m] = (x[tile_m, :] @ y[tile_n, :].T).T
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
 def pallas_matmul_bf16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """bf16 matmul kernel mirroring the perf harness's helion variant.
 
@@ -4936,6 +4946,14 @@ class TestPallas(TestCase):
         # The bias block_spec_info must have None for dim 0 (not a grid index).
         self.assertIn("(None, 1)", code)
 
+    def test_dot_extent_below_min_dot_size_stays_a_power_of_two(self) -> None:
+        # N indexes rows in both y and out, so memory alignment requires only 8.
+        # The dot must raise that minimum to 16 for the 20-element extent.
+        x = torch.empty(16, 16, device=DEVICE, dtype=torch.float32)
+        y = torch.empty(20, 16, device=DEVICE, dtype=torch.float32)
+        spec = pallas_matmul_non_pow2_n.bind((x, y)).config_spec
+        self.assertEqual(spec.block_sizes[1].min_size, 16)
+
     def test_pallas_launcher_fast_path_hits_on_repeat_invocations(self) -> None:
         """Repeat calls on a cached static-shape kernel take the launcher fast path.
 
@@ -5147,10 +5165,12 @@ class TestPallas(TestCase):
                 out[tile_m, tile_n] = acc
             return out
 
+        # With entries in {-1, 0, 1}, all 256-term sums are exact in bf16
+        # regardless of the CPU interpreter's dot accumulation order.
         torch.manual_seed(0)
-        x = torch.randn(256, 256, device=DEVICE, dtype=torch.bfloat16)
+        x = torch.randint(-1, 2, (256, 256), device=DEVICE).bfloat16()
         torch.manual_seed(1)
-        y = torch.randn(256, 256, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randint(-1, 2, (256, 256), device=DEVICE).bfloat16()
 
         bound = _matmul_output_meta_pin.bind((x, y))
         config = bound.config_spec.default_config()
@@ -5165,15 +5185,14 @@ class TestPallas(TestCase):
         self.assertTrue(owners, "Output meta placeholder was not cached.")
         cached_meta = owners[0]._helion_output_meta_cache_0
 
-        # Repeat calls must reuse the same placeholder object and keep the output.
-        n_repeats = 10
-        for _ in range(n_repeats):
-            result = compiled_fn(x, y)
+        # Alternate inputs to catch a stale result even if the placeholder is reused.
+        for lhs, expected in ((-x, -reference), (x, reference)) * 5:
+            result = compiled_fn(lhs, y)
             self.assertTrue(
-                torch.equal(result, reference),
+                torch.equal(result, expected),
                 "Output diverged after cached meta-placeholder reuse "
                 f"(max_abs_diff="
-                f"{(result.float() - reference.float()).abs().max().item()}).",
+                f"{(result.float() - expected.float()).abs().max().item()}).",
             )
             self.assertIs(
                 owners[0]._helion_output_meta_cache_0,
