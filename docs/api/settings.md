@@ -451,8 +451,9 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    Cap the number of concurrent Triton precompile subprocesses. ``None`` (default) uses the machine CPU count.
    Also the number of render workers (CuTe, Triton) alive at once; unset, they default to the CPUs the process
    may run on, divided by the autotuning processes on the node, capped at 32. With ``1`` Triton has no render
-   workers and generates candidate code serially. A render worker that does not exit within a bounded wait after
-   it was killed is given up with a warning and no longer counts.
+   workers and generates candidate code serially. A render or precompile worker that does not exit within a bounded wait after
+   it was killed is given up with a warning and no longer counts: more processes than this may then be alive, and a
+   precompile worker of ``autotune_precompile="spawn"`` among them may still hold device memory.
    Controlled by ``HELION_AUTOTUNE_PRECOMPILE_JOBS``.
    When using ``"spawn"`` precompile mode, Helion may automatically lower this cap if free GPU memory is limited.
 

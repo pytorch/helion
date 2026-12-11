@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections import OrderedDict
 import contextlib
+import errno
 import functools
 import gc
 import importlib
@@ -35,7 +36,8 @@ from torch._inductor.runtime.triton_compat import PTXASError
 
 from helion._argument_device import _find_argument_device
 from helion._testing import onlyBackends
-from helion._testing.released_process import assert_released
+from helion._testing.released_process import assert_worker_released
+from helion._testing.released_process import recorded_workers
 from helion._testing.search_harness import mock_search
 from helion._utils import triton_is_available
 from helion.autotuner import benchmark_provider as benchmark_provider_module
@@ -71,95 +73,66 @@ _HAS_FORK = "fork" in mp.get_all_start_methods()
 
 def _fork_futures(
     tmpdir: str, precompiler: Callable[[], object], count: int, *, jobs: int
-) -> tuple[list[PrecompileFuture], list[mp.process.BaseProcess]]:
-    """``count`` fork-mode precompile futures, not started, whose children
-    run ``precompiler``, in a queue of ``jobs``; and their process objects."""
+) -> list[PrecompileFuture]:
+    """``count`` fork-mode precompile futures, not started, whose workers
+    run ``precompiler``, in a queue of ``jobs``."""
     settings = Settings(autotune_precompile="fork", autotune_log_level=logging.CRITICAL)
     context = PrecompileContext(settings, AutotuningLogger(settings), Mock(), (), jobs)
     futures = []
-    processes = []
     for index in range(count):
         result_path = os.path.join(tmpdir, f"result_{index}.pkl")
-        process = mp.get_context("fork").Process(
-            target=_run_kernel_in_subprocess_fork,
-            args=(precompiler, Config(), None, result_path, ""),
-        )
-        process.daemon = True
-        processes.append(process)
         futures.append(
             PrecompileFuture(
                 ctx=context,
                 config=Config(),
-                process=process,
+                launch=(
+                    "fork",
+                    _run_kernel_in_subprocess_fork,
+                    (precompiler, Config(), None, result_path, ""),
+                ),
                 timeout=600,
                 result_path=result_path,
             )
         )
-    return futures, processes
+    return futures
 
 
-def _join_exited(process: mp.process.BaseProcess) -> None:
-    """Wait for a child that exits by itself, with a deadline: a child that
-    does not is killed, and the test fails instead of hanging its shard."""
-    process.join(60)
-    if process.is_alive():
-        process.kill()
-        process.join(60)
-        raise AssertionError("the precompile child did not exit")
+def _wait_exited(future: PrecompileFuture) -> None:
+    """Wait for a worker that exits by itself, with a deadline: the test
+    fails instead of hanging its shard."""
+    assert future.worker is not None
+    assert future.worker.wait(60), "the precompile worker did not exit"
 
 
 @pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
 def test_children_that_exit_at_once_are_closed_before_the_next_starts() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        futures, processes = _fork_futures(tmpdir, gc.collect, 4, jobs=1)
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        recorded_workers(precompile_future_module) as workers,
+    ):
+        futures = _fork_futures(tmpdir, gc.collect, 4, jobs=1)
         open_at_start: list[int] = []
         start = PrecompileFuture.start
 
         def start_and_exit(future: PrecompileFuture) -> None:
-            """A child that has exited by the time the queue looks at it."""
-            open_at_start.append(
-                sum(f.process is not None and f.started for f in futures)
-            )
-            # Closed by now, not only dropped by its future (where closing
-            # is safe; ``assert_released``).
-            for earlier in processes[: futures.index(future)]:
-                assert_released(earlier)
+            """A worker that has exited by the time the queue looks at it."""
+            open_at_start.append(sum(f.worker is not None for f in futures))
+            # Let go of by now, not only dropped by its future.
+            assert len(workers) == futures.index(future)
+            for earlier in workers:
+                assert_worker_released(earlier)
             start(future)
-            assert future.process is not None
-            _join_exited(future.process)
+            _wait_exited(future)
 
         with patch.object(PrecompileFuture, "start", start_and_exit):
             results = PrecompileFuture.wait_for_all(futures)
     assert results == [True] * 4
-    # One job at a time: no exited child's process object (two pipe
-    # descriptors each) is still open when the next child starts.
+    # One job at a time: no exited worker (a connection and its supervisor's
+    # process object) is still held when the next worker starts.
     assert open_at_start == [0] * 4
     assert [future.exitcode for future in futures] == [0] * 4
-    for process in processes:
-        assert_released(process)
-
-
-@pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
-def test_exited_child_is_dropped_unclosed_where_close_is_not_thread_safe() -> None:
-    # Before Python 3.12 another thread's ``Process.start`` reads ``_popen``
-    # of the children it listed, which ``close`` sets to None: the process
-    # object is dropped there, and its descriptors go with the last reference.
-    with (
-        tempfile.TemporaryDirectory() as tmpdir,
-        patch.object(process_utils, "_CLOSE_IS_THREAD_SAFE", False),
-    ):
-        futures, processes = _fork_futures(tmpdir, gc.collect, 1, jobs=1)
-        assert PrecompileFuture.wait_for_all(futures) == [True]
-    (future,) = futures
-    assert future.process is None and future.exitcode == 0
-    process = processes.pop()
-    assert process.is_alive() is False  # not closed
-    # The finalizer that closes the object's two pipe descriptors
-    # (multiprocessing.popen_fork) runs when the last reference goes.
-    finalizer = process._popen.finalizer  # type: ignore[attr-defined]
-    assert finalizer.still_active()
-    del process
-    assert not finalizer.still_active()
+    for worker in workers:
+        assert_worker_released(worker)
 
 
 def _raise_value_error() -> None:
@@ -170,31 +143,28 @@ def _die_from_a_signal() -> None:
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def _release_a_child_with_sigchld_ignored() -> None:
+def _precompile_with_sigchld_ignored() -> None:
     """Fork target: a process that ignores SIGCHLD, where the system reaps
-    a child itself and no exit status is to be had, releases an exited
-    child; exits 0 when that neither raises nor leaves the child on
-    ``multiprocessing``'s list."""
+    its children itself and tells it no exit status, releases an exited
+    child and runs precompiles; exits 0 when all is as it should be."""
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     child = mp.get_context("fork").Process(target=os._exit, args=(0,))
     child.start()
     child.join(30)
+    # ``Process.close`` refuses a child it does not know to have exited:
+    # it is dropped, and not left on ``multiprocessing``'s list.
     process_utils.release_exited_process(child)
     kept = child in mp.process._children  # pyrefly: ignore[missing-attribute]
     if kept or child.exitcode is not None:
         os._exit(1)
-    if not hasattr(os, "waitid"):
-        # Missing on macOS before Python 3.13: an exited child is not seen
-        # there, and its precompile runs to its deadline.
-        os._exit(0)
-    # A precompile there is seen to exit all the same (the system is asked
-    # whether the child is still one), well before its deadline, and settled
-    # by its result: one that compiled succeeds, one that raised fails, and
-    # one that left none died, as a child seen to die from a signal.
+    # A precompile there has its exit code all the same, well before its
+    # deadline: the worker's supervisor reaps it, not this process. One
+    # that compiled succeeds, one that raised fails, and one that left no
+    # result died from its signal.
     outcomes = []
     for precompiler in (gc.collect, _raise_value_error, _die_from_a_signal):
         with tempfile.TemporaryDirectory() as tmpdir:
-            (future,), _ = _fork_futures(tmpdir, precompiler, 1, jobs=1)
+            (future,) = _fork_futures(tmpdir, precompiler, 1, jobs=1)
             future.timeout = 60
             started = time.monotonic()
             PrecompileFuture.wait_for_all([future])
@@ -203,124 +173,134 @@ def _release_a_child_with_sigchld_ignored() -> None:
                 future.failure_reason,
                 future.exitcode,
                 future.ran_child,
-                future.process,
+                future.worker,
                 time.monotonic() - started < 30,
                 future.died_without_result,
+                future.exit_signal,
                 type(future.failure_error()).__name__,
             )
         )
     completed = outcomes == [
-        ("ok", None, True, None, True, False, "NoneType"),
-        ("error", None, True, None, True, False, "ValueError"),
-        ("error", None, True, None, True, True, "ChildProcessError"),
+        ("ok", 0, True, None, True, False, None, "NoneType"),
+        ("error", 1, True, None, True, False, None, "ValueError"),
+        (
+            "error",
+            -signal.SIGKILL,
+            True,
+            None,
+            True,
+            True,
+            signal.SIGKILL,
+            "ChildProcessError",
+        ),
     ]
-    if not completed:
-        os._exit(2)
-    # A failed child's group is killed also when reporting its error raises:
-    # the future is failed by then, and ``_cancel_all`` would pass it over.
-    killed: list[tuple[int, int]] = []
-    consume = PrecompileFuture._consume_result
-
-    def consume_and_raise(future: PrecompileFuture, **kwargs: bool) -> None:
-        consume(future, **kwargs)
-        raise RuntimeError("the report failed")
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        (future,), _ = _fork_futures(tmpdir, _raise_value_error, 1, jobs=1)
-        future.timeout = 60
-        raised = None
-        with (
-            patch.object(PrecompileFuture, "_consume_result", consume_and_raise),
-            patch.object(
-                precompile_future_module,
-                "signal_process_group",
-                lambda pid, sig: killed.append((pid, sig)),
-            ),
-        ):
-            try:
-                future()
-            except RuntimeError as e:
-                raised = str(e)
-    # The report's error reaches the caller, after the kill.
-    settled = raised == "the report failed" and killed == [
-        (future._released_pid, signal.SIGKILL)
-    ]
-    os._exit(0 if settled else 3)
+    os._exit(0 if completed else 2)
 
 
 @pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
-def test_child_without_an_exit_status_is_dropped_unclosed() -> None:
-    # ``Process.close`` refuses a child it does not know to have exited.
-    process = mp.get_context("fork").Process(
-        target=_release_a_child_with_sigchld_ignored
-    )
+def test_precompiles_where_sigchld_is_ignored() -> None:
+    process = mp.get_context("fork").Process(target=_precompile_with_sigchld_ignored)
     process.start()
-    _join_exited(process)
+    process.join(120)
+    if process.is_alive():
+        process.kill()
+        process.join(60)
+        raise AssertionError("the precompiles did not finish")
     assert process.exitcode == 0
 
 
 @pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
 def test_child_that_exited_between_steps_is_closed_before_its_replacement() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        futures, processes = _fork_futures(tmpdir, gc.collect, 2, jobs=1)
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        recorded_workers(precompile_future_module) as workers,
+    ):
+        futures = _fork_futures(tmpdir, gc.collect, 2, jobs=1)
         first, second = futures
         first.start()
-        _join_exited(processes[0])
+        _wait_exited(first)
         start = PrecompileFuture.start
-        first_open_at_start: list[bool] = []
+        first_held_at_start: list[bool] = []
 
         def record_start(future: PrecompileFuture) -> None:
-            first_open_at_start.append(first.process is not None)
-            assert_released(processes[0])
+            first_held_at_start.append(first.worker is not None)
+            assert_worker_released(workers[0])
             start(future)
 
         with patch.object(PrecompileFuture, "start", record_start):
             results = PrecompileFuture.wait_for_all(futures)
     assert results == [True, True]
-    assert first_open_at_start == [False]
-    for process in processes:
-        assert_released(process)
+    assert first_held_at_start == [False]
+    for worker in workers:
+        assert_worker_released(worker)
 
 
 @pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
 def test_launch_failure_is_not_masked_when_the_future_is_completed() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-        futures, _ = _fork_futures(tmpdir, gc.collect, 1, jobs=1)
-        (future,) = futures
+        (future,) = _fork_futures(tmpdir, gc.collect, 1, jobs=1)
         error = OSError("Resource temporarily unavailable")
         with (
             patch.object(
-                precompile_future_module, "start_without_collection", side_effect=error
+                precompile_future_module, "SupervisedWorker", side_effect=error
             ),
             pytest.raises(OSError) as caught,
         ):
             future()
-    # On origin/main, completing the future signalled the process that never
-    # started, and the AttributeError of that replaced the OSError.
     assert caught.value is error
     assert future.ok is False and future.phase == "done"
-    # No child: released without an exit code or a process group to kill.
-    assert future.exitcode is None and future._released_pid is None
+    # No worker: released without an exit code.
+    assert future.exitcode is None and future.worker is None
     assert not future.ran_child
+
+
+@pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
+def test_worker_that_its_supervisor_cannot_fork_is_a_launch_failure() -> None:
+    # The supervisor starts; its fork of the worker fails. That is known
+    # only afterwards, and raised then, as a launch that fails at once is.
+    error = OSError(errno.EAGAIN, "Resource temporarily unavailable")
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        patch.object(process_utils, "_fork_worker", side_effect=error),
+    ):
+        futures = _fork_futures(tmpdir, gc.collect, 2, jobs=1)
+        with pytest.raises(ChildProcessError, match="temporarily unavailable"):
+            try:
+                PrecompileFuture.wait_for_all(futures)
+            finally:
+                first, second = futures
+                # The queue cancelled what it had not started.
+                assert (first.ok, second.ok) == (False, False)
+    assert first.phase == "done" and first.failure_reason == "error"
+    assert first.exitcode is None and not first.ran_child
+    assert first.worker is None and second.worker is None
+
+
+@pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
+def test_batch_leaves_no_supervisor_to_be_reaped() -> None:
+    # The supervisors of the workers released last exit after their
+    # release, and no later one may come to reap them: the batch waits.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        futures = _fork_futures(tmpdir, gc.collect, 3, jobs=3)
+        assert PrecompileFuture.wait_for_all(futures) == [True] * 3
+    assert process_utils._retired_supervisors == []
 
 
 @pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
 def test_child_seen_exited_by_the_queue_keeps_its_compile_time() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-        futures, _ = _fork_futures(tmpdir, gc.collect, 1, jobs=1)
-        (future,) = futures
+        (future,) = _fork_futures(tmpdir, gc.collect, 1, jobs=1)
         assert future.phase == "queued"
         future.start()
-        assert future.process is not None
-        _join_exited(future.process)
-        # Until the queue has seen that the child exited.
+        _wait_exited(future)
+        # Until the queue has seen that the worker exited.
         assert future.phase == "running"
         future._reap_exited()
         assert future.phase == "released"
         ended = future.end_time
         assert ended is not None
         # Completed and reported later, in the queue's turn for it: the
-        # compile time is still the child's.
+        # compile time is still the worker's.
         time.sleep(0.05)
         assert future._mark_complete() is True
     assert future.phase == "done"
@@ -333,28 +313,59 @@ def _leave_a_grandchild(endpoint: int, group_path: str) -> None:
     Path(group_path).write_text(f"{child.pid} {os.getpgid(child.pid)}")
 
 
-def _release_then_interrupt(process: mp.process.BaseProcess) -> None:
-    process_utils.release_exited_process(process)
-    raise KeyboardInterrupt
+def _close_then_interrupt(worker: process_utils.SupervisedWorker, timeout: float = 0.0):
+    """Ctrl-C at the end of a worker's first ``close``."""
+    done = process_utils.SupervisedWorker.close(worker, timeout)
+    if vars(worker).setdefault("interrupted_once", True):
+        worker.interrupted_once = False  # pyrefly: ignore[missing-attribute]
+        raise KeyboardInterrupt
+    return done
 
 
-@pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
-@pytest.mark.parametrize(
-    "interrupted,session_denied", [(False, False), (True, False), (False, True)]
+def _interrupt_then_close(worker: process_utils.SupervisedWorker, timeout: float = 0.0):
+    """Ctrl-C in a worker's first ``close``, before its connection is
+    closed."""
+    if vars(worker).setdefault("interrupted_once", True):
+        worker.interrupted_once = False  # pyrefly: ignore[missing-attribute]
+        raise KeyboardInterrupt
+    return process_utils.SupervisedWorker.close(worker, timeout)
+
+
+@pytest.mark.skipif(
+    not _HAS_FORK or not hasattr(os, "waitid"),
+    reason="requires the fork start method, and os.waitid for the supervisor "
+    "to see the worker's exit before it reaps it",
 )
-def test_cancel_kills_what_a_child_the_queue_released_left_behind(
-    interrupted: bool, session_denied: bool
+@pytest.mark.parametrize(
+    "interrupted,session_denied",
+    [(None, False), ("after", False), ("before", False), (None, True)],
+)
+def test_what_a_child_left_behind_is_killed_before_the_queue_releases_it(
+    interrupted: str | None, session_denied: bool
 ) -> None:
-    """The group remains cancellable after the queue releases the worker.
-
-    On Python 3.12+, the interrupted release can leave a closed process
-    object whose PID is no longer readable.
+    """Nothing of a worker's process group is left to kill once the worker
+    has exited, so a future that the queue released needs no group to
+    cancel: also when the release was interrupted (before or after the
+    worker's connection closed; the cancel that follows closes it), and
+    where the worker's supervisor gets no session of its own.
     """
     parent, endpoint = socket.socketpair()
-    with tempfile.TemporaryDirectory() as tmpdir, parent, endpoint:
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        parent,
+        endpoint,
+        recorded_workers(
+            precompile_future_module,
+            **{
+                None: {},
+                "after": {"close": _close_then_interrupt},
+                "before": {"close": _interrupt_then_close},
+            }[interrupted],
+        ) as workers,
+    ):
         parent.settimeout(30)
         group_path = os.path.join(tmpdir, "group")
-        futures, processes = _fork_futures(
+        futures = _fork_futures(
             tmpdir,
             functools.partial(_leave_a_grandchild, endpoint.fileno(), group_path),
             1,
@@ -368,45 +379,64 @@ def test_cancel_kills_what_a_child_the_queue_released_left_behind(
         ):
             future.start()
         endpoint.close()
-        _join_exited(processes[0])
-        worker_pid = processes[0].pid
+        _wait_exited(future)
+        (worker,) = workers
         grandchild, group = map(int, Path(group_path).read_text().split())
-        assert group == worker_pid, (worker_pid, grandchild, group)
-        if interrupted:
-            with (
-                patch.object(
-                    precompile_future_module,
-                    "release_exited_process",
-                    _release_then_interrupt,
-                ),
-                pytest.raises(KeyboardInterrupt),
-            ):
-                future._reap_exited()
-        else:
-            future._reap_exited()
-        assert future.exitcode == 0 and future.phase == "released"
-        # The worker has exited. Its grandchild is the sole peer of this
-        # socket, and a reply proves it is still running before cancellation.
-        parent.sendall(b"r")
-        assert parent.recv(1) == b"r"
-        PrecompileFuture._cancel_all(futures)
+        assert group == worker.pid, (worker.pid, grandchild, group)
+        # The worker's grandchild was the sole peer of this socket: it was
+        # killed before the worker's exit was told.
         try:
             assert parent.recv(1) == b""
         except TimeoutError:
             pytest.fail(
-                f"grandchild {grandchild} in group {group} survived cancellation "
-                f"of worker {worker_pid} (phase={future.phase}, ok={future.ok})"
+                f"grandchild {grandchild} in group {group} survived the exit "
+                f"of worker {worker.pid}"
             )
+        if interrupted:
+            with pytest.raises(KeyboardInterrupt):
+                future._reap_exited()
+            # Kept until a release completes: the cancel below makes it.
+            assert future.exitcode == 0 and future.worker is worker
+            assert (worker._connection is None) == (interrupted == "after")
+        else:
+            future._reap_exited()
+            assert future.exitcode == 0 and future.phase == "released"
+        with patch.object(os, "killpg") as killpg, patch.object(os, "kill") as kill:
+            PrecompileFuture._cancel_all(futures)
+        # This process signals no one, least of all by a number it kept.
+        killpg.assert_not_called()
+        kill.assert_not_called()
     assert future.ok is False
-    assert_released(processes[0])
+    assert_worker_released(worker)
+
+
+@pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
+@pytest.mark.parametrize("close", [_interrupt_then_close, _close_then_interrupt])
+def test_a_future_waited_for_alone_lets_go_of_its_worker_when_interrupted(
+    close: Callable[..., object],
+) -> None:
+    """The single-future path (the accuracy baseline's) has no batch to
+    cancel it: an interrupt in the release of its worker, before or after
+    the worker's connection closed, still leaves nothing open."""
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        recorded_workers(precompile_future_module, close=close) as workers,
+    ):
+        (future,) = _fork_futures(tmpdir, gc.collect, 1, jobs=1)
+        with pytest.raises(KeyboardInterrupt):
+            future()
+    (worker,) = workers
+    assert future.worker is None and future.phase == "done"
+    assert_worker_released(worker)
 
 
 @pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
 def test_cancelled_children_are_closed() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        futures, processes = _fork_futures(
-            tmpdir, functools.partial(time.sleep, 600), 3, jobs=2
-        )
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        recorded_workers(precompile_future_module) as workers,
+    ):
+        futures = _fork_futures(tmpdir, functools.partial(time.sleep, 600), 3, jobs=2)
         running, queued = futures[:2], futures[2]
         try:
             for future in running:
@@ -415,13 +445,68 @@ def test_cancelled_children_are_closed() -> None:
             PrecompileFuture._cancel_all(futures)
     assert [future.ok for future in futures] == [False] * 3
     assert [future.phase for future in futures] == ["done"] * 3
-    # The killed children's process objects are closed, their exit codes
-    # kept; a child that never started has none.
-    for future, process in zip(running, processes[:2], strict=True):
-        assert future.process is None
+    # The killed workers are let go of, their exit codes kept; a worker
+    # that never started has none.
+    assert len(workers) == 2
+    for future, worker in zip(running, workers, strict=True):
+        assert future.worker is None
         assert future.exitcode == -signal.SIGKILL
-        assert_released(process)
+        assert_worker_released(worker)
     assert queued.exitcode is None
+
+
+@pytest.mark.skipif(not _HAS_FORK, reason="requires the fork start method")
+def test_workers_that_outlive_their_kill_are_given_up_with_a_warning() -> None:
+    # Stuck where no signal reaches them (the fsync of a result, the
+    # device driver's teardown): the queue does not wait for them without
+    # a deadline, at a timeout or at a cancellation.
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        recorded_workers(
+            precompile_future_module,
+            kill=lambda self: None,
+            terminate=lambda self: None,
+        ) as workers,
+        patch.object(precompile_future_module, "_REAP_TIMEOUT_SECONDS", 0.5),
+        patch.object(precompile_future_module, "_TERM_GRACE_SECONDS", 0.2),
+    ):
+        futures = _fork_futures(tmpdir, functools.partial(time.sleep, 600), 3, jobs=3)
+        log = Mock()
+        futures[0].ctx.log = log
+        timed_out = futures[0]
+        for future in futures:
+            future.start()
+        timed_out.timeout = 0.0
+        started = time.monotonic()
+        assert timed_out() is False
+        assert timed_out.failure_reason == "timeout"
+        # One deadline for the cancelled, not one each.
+        cancel = PrecompileFuture.cancel
+        deadlines: list[float | None] = []
+
+        def record_deadline(
+            future: PrecompileFuture, deadline: float | None = None
+        ) -> None:
+            deadlines.append(deadline)
+            cancel(future, deadline)
+
+        with patch.object(PrecompileFuture, "cancel", record_deadline):
+            PrecompileFuture._cancel_all(futures)
+        # (the two that were not completed yet)
+        assert len(deadlines) == 2 and deadlines[0] is not None
+        assert len(set(deadlines)) == 1
+        assert time.monotonic() - started < 5.0
+        assert [future.ok for future in futures] == [False] * 3
+        given_up = [
+            call.args[0]
+            for call in log.warning.call_args_list
+            if "did not exit" in call.args[0]
+        ]
+        assert len(given_up) == 3
+        # No exit code is to be had of them.
+        assert [future.exitcode for future in futures] == [None] * 3
+        for worker in workers:
+            assert_worker_released(worker)
 
 
 def test_precompile_warning_formats_message_and_preserves_exception(capsys) -> None:
@@ -486,7 +571,7 @@ def test_precompile_diagnostics_follow_error_policy(
         future = PrecompileFuture.create(
             context, Config(), Mock(side_effect=error), (), "unused-result", None
         )
-    assert future.ok is False and future.process is None
+    assert future.ok is False and future.worker is None
     output = capsys.readouterr().err
     assert ("Helion autotuner precompile error" in output) is visible
     assert ("Traceback (most recent call last):" in output) is visible
@@ -574,7 +659,7 @@ class _FailingCompileBatch:
         self.attempts = Path(tmpdir) / "compile_attempts"
         self.attempts.touch()
         self.futures: list[PrecompileFuture] = []
-        self.processes: list[mp.process.BaseProcess | None] = []
+        self.workers: list[process_utils.SupervisedWorker] = []
         self.jit_fn = _jit_function(self.compile_kernel)
         self.search = mock_search(
             Settings(
@@ -608,11 +693,11 @@ class _FailingCompileBatch:
 
         def record_future(config: Config, fn: object) -> PrecompileFuture:
             self.futures.append(create_future(config, fn))
-            self.processes.append(self.futures[-1].process)
             return self.futures[-1]
 
         with (
             _precompiler_launch(),
+            recorded_workers(precompile_future_module) as self.workers,
             patch.object(
                 provider, "_create_precompile_future", side_effect=record_future
             ),
@@ -831,11 +916,10 @@ class TestPrecompileFailures(unittest.TestCase):
         self.assertEqual((result.status, result.perf), ("error", math.inf))
         (future,) = batch.futures
         assert future.remote_error is not None
-        # The exited child's process object is closed; its exit code is kept.
-        self.assertIsNone(future.process)
-        (process,) = batch.processes
-        assert process is not None
-        assert_released(process)
+        # The exited worker is let go of; its exit code is kept.
+        self.assertIsNone(future.worker)
+        (worker,) = batch.workers
+        assert_worker_released(worker)
         self.assertEqual(future.exitcode, 1)
         self.assertIsNotNone(result.compile_time)
         self.assertEqual(future.failure_reason, "error")
@@ -913,7 +997,7 @@ class TestPrecompileFailures(unittest.TestCase):
 
         self.assertEqual((result.status, result.perf), ("error", math.inf))
         (future,) = batch.futures
-        self.assertIsNone(future.process)
+        self.assertIsNone(future.worker)
         self.assertIsNone(future.exitcode)
         # No child ran, so there is no compile time to report.
         self.assertIsNone(result.compile_time)
@@ -956,11 +1040,10 @@ class TestPrecompileFailures(unittest.TestCase):
         self.assertEqual((result.status, result.perf), ("error", math.inf))
         (future,) = batch.futures
         assert future.remote_error is not None
-        # The exited child's process object is closed; its exit code is kept.
-        self.assertIsNone(future.process)
-        (process,) = batch.processes
-        assert process is not None
-        assert_released(process)
+        # The exited worker is let go of; its exit code is kept.
+        self.assertIsNone(future.worker)
+        (worker,) = batch.workers
+        assert_worker_released(worker)
         self.assertEqual(future.exitcode, 1)
         self.assertIsNotNone(result.compile_time)
         self.assertEqual(future.remote_error.classification, "raise")
@@ -999,11 +1082,10 @@ class TestPrecompileFailures(unittest.TestCase):
         self.assertEqual((result.status, result.perf), ("timeout", math.inf))
         (future,) = batch.futures
         self.assertEqual(future.failure_reason, "timeout")
-        # A killed child's process object is closed too.
-        self.assertIsNone(future.process)
-        (process,) = batch.processes
-        assert process is not None
-        assert_released(process)
+        # A killed worker is let go of too.
+        self.assertIsNone(future.worker)
+        (worker,) = batch.workers
+        assert_worker_released(worker)
         self.assertIsNotNone(future.exitcode)
         self.assertIsNotNone(result.compile_time)
         # Compiled at most once, in the child (on a loaded host the deadline
@@ -1040,7 +1122,7 @@ class TestPrecompileFailures(unittest.TestCase):
 
         self.assertEqual((result.status, result.perf), ("error", math.inf))
         (future,) = batch.futures
-        self.assertIsNone(future.process)
+        self.assertIsNone(future.worker)
         self.assertIsNone(future.exitcode)
         # No child ran, so there is no compile time to report.
         self.assertIsNone(result.compile_time)

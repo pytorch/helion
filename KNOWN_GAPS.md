@@ -9689,65 +9689,6 @@ these labelled lines.
   of such a kernel for Inductor does not take the pick for apart from the
   tensors it loads).
 
-## precompile-released-process-group-identity
-
-- Area: POSIX autotuning, between a compiler worker's release by the
-  precompile queue and the completion or cancellation of its future.
-- What is wrong: The future retains the numeric group ID after its worker
-  has been reaped. If the group has also finished, the system may assign
-  that number to a different process group. Two paths can signal it:
-  cancelling the released future, and completing one whose exit status
-  was taken by another reaper when its compile result failed or was
-  missing. The latter also runs when SIGCHLD is ignored. Either signal
-  can reach processes outside this compile. On Linux
-  at `6c1191562`, a real worker that started no grandchildren was joined
-  and released. With the group-signal function replaced by a recorder,
-  cancellation still requested the original numeric ID. No group was
-  signalled in this check.
-- Since: `8eec2eff2` (#4891).
-- Why deferred: A fix needs ownership of the process group from launch
-  through the final cleanup decision, across both fork and spawn workers.
-  The queue currently releases completed worker descriptors before starting
-  another compile. Multiprocessing can also reap children during a new
-  process start, and callers can ignore SIGCHLD or reap a child themselves.
-  Merely postponing the queue's own wait cannot keep the identity alive in
-  those cases. Changing the worker lifetime requires preserving bounded
-  descriptors, parallel queue scheduling and cancellation of live compiler
-  descendants across these existing entry points.
-- Pinned by: in `test/test_precompile_shim.py`, the live-grandchild
-  cancellation test covers a group with a surviving member.
-  `test_child_without_an_exit_status_is_dropped_unclosed` records the
-  cleanup signal requested during ordinary completion after an outside
-  reaper consumed the exit status. The numeric-ID reuse window has no
-  direct test.
-
-## precompile-timeout-signals-a-reaped-group
-
-- Area: the precompile queue's timeout branch
-  (`PrecompileFuture._mark_complete`), POSIX.
-- What is wrong: a compiler worker that passes its deadline is sent
-  SIGTERM and joined for up to 10 seconds, which reaps it as soon as it
-  has exited. Its process group is then sent SIGKILL
-  (`signal_process_tree`), for what the worker started and left in the
-  group. When the worker went at the SIGTERM and nothing is left in its
-  group, the reap has freed the group's ID before that SIGKILL, and the
-  system may have given the number to a new process group, which
-  `os.killpg` then signals. The window is the time between the reap and
-  the SIGKILL, and takes the process IDs to wrap around to the worker's
-  within it; it was read from the code and not reproduced.
-  (`precompile-released-process-group-identity` holds the queue's other
-  paths to a freed group ID.)
-- Since: `f0cfc58c1` (#3341). The render pool's timeout had the same
-  sequence and no longer has it: a render worker's group is signalled by
-  its supervisor (`process_utils.SupervisedWorker`), the one process that
-  reaps the worker.
-- Why deferred: the queue has to give its workers the same supervisor,
-  which changes how it starts, waits for, completes and cancels every
-  compile: the rework of the queue's ownership of its workers that
-  `precompile-released-process-group-identity` and
-  `precompile-reap-has-no-deadline` wait for as well.
-- Pinned by: none.
-
 ## render-history-changes-source
 
 - Area: code generation for kernels bound with `static_shapes=False`
@@ -9814,62 +9755,6 @@ these labelled lines.
   `test/test_render_worker_sources.py::TestRenderWorkerSources::test_workers_give_the_sources_of_a_batch_rendered_in_turn`
   (the three workers forked before the first render resolved the size are
   stale): it pins the change of the shape state, not that of the source.
-
-## precompile-reap-has-no-deadline
-
-- Area: the precompile queue's reaps of the children it kills or waits
-  for (`PrecompileFuture.cancel`, the timeout branch of
-  `PrecompileFuture._mark_complete`, and `PrecompileFuture.__call__`, which
-  the baseline precompile uses), fork and spawn mode, every backend with a
-  precompile pool.
-- What is wrong: after it kills a child's process group with SIGKILL, the
-  parent reaps the child with `process.join()` and no timeout
-  (`PrecompileFuture.cancel`, the timeout branch of `_mark_complete`). The
-  join returns once the kernel has torn the child down. A child that stays
-  in an uninterruptible state (a device driver that does not finish its
-  teardown) is never reaped, and the search hangs in the join, past every
-  autotune timeout and budget and with no message that the reap stalled
-  (the timeout branch, with failure reports on, has warned "SIGKILL
-  required" before; `cancel` says nothing).
-  The joins that are given a timeout above zero do not bound the wait
-  either: `process.join(self.seconds_left())` in
-  `PrecompileFuture.__call__` and `process.join(10)` after the SIGTERM of
-  the timeout branch.
-  `multiprocessing`'s `Popen.wait(timeout)` waits that long for the
-  child's sentinel only; once the sentinel reads end-of-file it calls
-  `waitpid` without `WNOHANG`, unless the timeout is zero (CPython 3.13,
-  `multiprocessing/popen_fork.py`). A
-  child that has closed its descriptors and is still in teardown holds
-  that call, for any timeout above zero. A spawn-mode precompile child
-  runs the kernel on the device. A fork-mode child never touches the
-  driver, but it can stall in uninterruptible I/O (the `fsync` of its
-  result file in `_write_result_file`), which holds the reap after
-  SIGKILL in the same way.
-  The benchmark worker bounds the same wait
-  (`benchmark_worker._wait_for_exit`, whose docstring records a teardown
-  that held such a `waitpid` for over a minute on a loaded GPU): it polls
-  instead of blocking, refuses another worker while the killed one's
-  sentinel stays open, and otherwise starts one beside it after a further
-  bounded wait, with a warning. The render pool bounds its waits for a
-  killed worker too (`SupervisedWorker.wait`,
-  `RenderFuture._reap_killed`): a worker holds no device state, so one
-  that outlives its kill is given up with a warning, and its supervisor
-  exits without it.
-  The timed join is reproduced with `multiprocessing` alone: a fork child
-  that runs `os.closerange(3, 256); time.sleep(2)` holds the parent's
-  `process.join(0.5)` for 2.0s (CPython 3.13.17). A child that stays
-  stuck after SIGKILL was not staged; that part is from reading.
-- Since: on `main` when the entry was added.
-- Why deferred: a deadline on the reap needs a policy for the child that
-  outlives it, and a timeout on the joins is not one (see above): the
-  wait has to poll without blocking, as the benchmark worker's does. The
-  child's process object cannot be closed while it lives, it may still
-  hold device memory, and the queue would have to track it and decide
-  whether to start further precompiles beside it (the benchmark worker
-  does both, depending on the child's sentinel).
-  That is a redesign of the queue's accounting of its children and a new
-  behavior of the search, which is the user's decision.
-- Pinned by: none.
 
 ## metal-loop-counter-overflows-int
 

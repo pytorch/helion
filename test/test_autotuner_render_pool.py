@@ -402,19 +402,25 @@ def _kill_if_there(pid: int) -> None:
 def _precompile_once(result_path: str) -> int | None:
     """Run a fork-mode precompile worker whose precompiler collects garbage,
     started by ``PrecompileFuture.start``; the worker's exit code."""
-    process = mp.get_context("fork").Process(
-        target=precompile_future_module._run_kernel_in_subprocess_fork,
-        args=(gc.collect, helion.Config(), None, result_path, ""),
-    )
-    PrecompileFuture(
+    future = PrecompileFuture(
         ctx=Mock(),
         config=helion.Config(),
-        process=process,
+        launch=(
+            "fork",
+            precompile_future_module._run_kernel_in_subprocess_fork,
+            (gc.collect, helion.Config(), None, result_path, ""),
+        ),
         timeout=60,
         result_path=result_path,
-    ).start()
-    _join(process, 60)
-    return process.exitcode
+    )
+    future.start()
+    worker = future.worker
+    assert worker is not None
+    try:
+        assert worker.wait(60)
+        return worker.exitcode
+    finally:
+        worker.close()
 
 
 class _RecordedPools:
