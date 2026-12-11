@@ -9,7 +9,6 @@ import functools
 import hashlib
 import inspect
 import logging
-import marshal
 import math
 from math import inf
 import os
@@ -19,6 +18,7 @@ import re
 import statistics
 import sys
 import time
+import types
 from typing import TYPE_CHECKING
 from typing import Callable
 from typing import Literal
@@ -382,7 +382,71 @@ class _AutotunableKernel(Protocol):
         ...
 
 
-_CODE_OBJECT_RE = re.compile(r"<code object .+?, line \d+>")
+# A code object's text in a key: as Python prints it (with its address, its
+# file and its first line), or as a key that outlives the process writes it
+# (``_code_text``).
+_CODE_OBJECT_RE = re.compile(r"<code object .+?(?:, line \d+|, sha256 [0-9a-f]{64})>")
+
+
+def _code_constant(value: object) -> object:
+    """A constant of a code object as ``_code_digest`` reads it: a code object
+    of a nested function by its digest, a tuple and a frozenset by their
+    items (a frozenset's sorted: strings hash anew in each process, and so
+    does the order of a set of them), any other constant by its type and
+    its repr."""
+    kind = type(value)
+    if kind is types.CodeType:
+        return "code", _code_digest(cast("types.CodeType", value))
+    if kind is tuple:
+        items = cast("tuple[object, ...]", value)
+        return "tuple", tuple(_code_constant(item) for item in items)
+    if kind is frozenset:
+        members = cast("frozenset[object]", value)
+        return "frozenset", tuple(
+            sorted((_code_constant(item) for item in members), key=repr)
+        )
+    return kind.__qualname__, repr(value)
+
+
+def _code_digest(code: types.CodeType) -> str:
+    """SHA-256 of a code object as it compares, without its place in a file.
+
+    Code objects compare by their contents and by where they stand (their
+    first line and line table; not their file's name). The digest reads the
+    contents: the code's name, argument counts and flags, bytecode
+    (``co_code``, without the running interpreter's specializations),
+    constants, the global and attribute names it reads, the names of its
+    variables (a keyword argument binds by its parameter's name) and its
+    exception table. So a function has one digest in every process and at
+    every line of every file, and a function that computes something else
+    has another.
+    """
+    exception_table = b""
+    if sys.version_info >= (3, 11):
+        exception_table = code.co_exceptiontable
+    identity = (
+        code.co_name,
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_flags,
+        code.co_code,
+        tuple(_code_constant(value) for value in code.co_consts),
+        code.co_names,
+        code.co_varnames,
+        code.co_cellvars,
+        code.co_freevars,
+        exception_table,
+    )
+    return hashlib.sha256(
+        repr(identity).encode("utf-8", "backslashreplace")
+    ).hexdigest()
+
+
+def _code_text(code: types.CodeType) -> str:
+    """A code object as a key that outlives the process prints it: its name
+    and ``_code_digest``, where its repr has its address."""
+    return f"<code object {code.co_name}, sha256 {_code_digest(code)}>"
 
 
 def normalize_autotune_seed_configs(
@@ -487,7 +551,7 @@ def _python_function_cache_policy_impl(
     seen.add(id(callback))
     try:
         module_sha256 = _file_sha256(source_file)
-        code_sha256 = hashlib.sha256(marshal.dumps(callback.__code__)).hexdigest()
+        code_sha256 = _code_digest(callback.__code__)
         closure = tuple(cell.cell_contents for cell in (callback.__closure__ or ()))
         closure_vars = inspect.getclosurevars(callback)
     except (OSError, TypeError, ValueError):
@@ -526,11 +590,12 @@ def _autotune_search_acf_cache_policy(paths: Sequence[str]) -> tuple[object, ...
 def _normalize_spec_key_str(s: str) -> str:
     """Normalize a specialization_key string for cache comparison.
 
-    Applied to both the ``str()`` that put() stores and the ``str()`` of the
-    live key, so the two sides can only differ where this function differs.
-    Replaces code object repr strings with a stable '<code>' sentinel,
-    allowing FROM_BEST_AVAILABLE to match function arguments based
-    on their closure values only, ignoring code object identity.
+    Applied to both the text that put() stores and the text of the live key
+    (``CacheKeyBase.field_text``), so the two sides can only differ where
+    this function differs. Replaces code objects, as Python prints them and
+    as that text writes them, with a stable '<code>' sentinel, allowing
+    FROM_BEST_AVAILABLE to match function arguments based on their closure
+    values only, ignoring code object identity.
     """
     return _CODE_OBJECT_RE.sub("<code>", s)
 
@@ -1646,11 +1711,14 @@ class BaseSearch(BaseAutotuner):
             inner_kernel, "_base_specialization_key"
         ):
             return hardware, None
+        from .base_cache import _field_text
+
         spec_key = inner_kernel._base_specialization_key(self.args)
-        # Compare in the exact form put() stores: str() of the raw key.
-        # Normalizing the key as an object tree is not equivalent: pytree
-        # rebuilds torch.Size as a plain tuple, which reprs differently.
-        specialization_key = _normalize_spec_key_str(str(spec_key))
+        # Compare in the exact form put() stores: the str of the raw key as
+        # it outlives the process (``_field_text``). Normalizing the key as
+        # an object tree is not equivalent: pytree rebuilds torch.Size as a
+        # plain tuple, which reprs differently.
+        specialization_key = _normalize_spec_key_str(_field_text(spec_key))
 
         return hardware, specialization_key
 
