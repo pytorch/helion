@@ -814,6 +814,8 @@ class MetalBackend(Backend):
             MetalStrictRowScanHeuristic,
             # Bounded search measures leading compiler seeds first. Try the
             # narrower output-stream layout before the general packed seeds.
+            # Its seed is a promoted default too, which the promotions below
+            # replace where they match (MetalStreamingReductionHeuristic's).
             MetalOutputRowStreamHeuristic,
             MetalGridRowReductionHeuristic,
             MetalRowReductionHeuristic,
