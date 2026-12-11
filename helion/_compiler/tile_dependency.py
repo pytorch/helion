@@ -61,9 +61,13 @@ _MAX_RELATION_PRODUCT_STATES = 65_536
 # A memory bound on peer state: the tagged words each rank pushes per buffer, which
 # bounds its mailbox (two parities per rank; past it a buffer is no inband
 # candidate, R7), and a kernel's tagged mirrors (two parities in every rank's
-# state; past it a config with mirrors on tagged words is refused). Inband still
-# beat peer counters at 26 MB (16-token TP4 logits).
-_INBAND_PUSH_BYTES = 1 << 25
+# state; past it a config with mirrors on tagged words is refused). Sized for the
+# Muse TP4 layer's expert exchange at 4 and 8 requests (about 72 and 151 MB of
+# mirrors), where tagged beat peer counters by 44-49 us a layer at 4. Inband
+# still beat peer counters at 26 MB (16-token TP4 logits). The roadmap is
+# legality alone, with peer state that does not fit symmetric memory failing as
+# out of resources.
+_INBAND_PUSH_BYTES = 1 << 28
 DependencyObligation = tuple[int, int | None, int | None]
 # Local counters, tagged data pushed to every rank, counters every rank sees, or
 # tagged words a producer pushes into every rank's mirror of its tile.
@@ -9011,7 +9015,7 @@ def _inband_failure(
     if _misses_a_polled_rank(region, peer_loads, task_families, exact=False):
         return "R6: peer loads read the whole buffer of each polled rank"
     if 8 * world_size * numel > _INBAND_PUSH_BYTES:
-        return "R7: each rank pushes at most 32 MiB of tagged words"
+        return f"R7: each rank pushes at most {_INBAND_PUSH_BYTES >> 20} MiB of tagged words"
     # Every rank then reads each scatter row it may have to fetch from the owner.
     if scatter and not all(
         runs_at_root(load) and not load.has_explicit_mask for load in peer_loads
