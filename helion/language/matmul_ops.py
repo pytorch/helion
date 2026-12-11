@@ -244,7 +244,8 @@ def enforce_dot_requirements(
     from ..autotuner.config_spec import SMALL_DIM_BLOCK_SIZE_OVERSHOOT
 
     env = CompileEnvironment.current()
-    floor = min_dot_size(lhs.device, *(mma_dtypes or (lhs.dtype, rhs.dtype)))
+    lhs_dtype, rhs_dtype = mma_dtypes or (lhs.dtype, rhs.dtype)
+    floor = min_dot_size(lhs.device, lhs_dtype, rhs_dtype, env.backend_name)
     # The default config keeps min_dot_size; the search may go below it where
     # the backend's lowerings take smaller tiles.
     search = env.backend.min_dot_search_size(floor)

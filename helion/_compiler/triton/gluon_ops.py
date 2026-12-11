@@ -2119,7 +2119,8 @@ def padded_k(node: torch.fx.Node) -> int | None:
         for i in matmul_operand_positions()[node.target]
     )
     k = concrete_extents(a.shape)[-1]
-    min_k = min_dot_size(CompileEnvironment.current().device, a.dtype, b.dtype)[2]
+    env = CompileEnvironment.current()
+    min_k = min_dot_size(env.device, a.dtype, b.dtype, env.backend_name)[2]
     return min_k if k < min_k else None
 
 

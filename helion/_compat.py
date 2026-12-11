@@ -287,13 +287,11 @@ if triton_is_available():
 
     @functools.cache
     def _min_dot_size(
-        device: torch.device, lhs: torch.dtype, rhs: torch.dtype
+        device: torch.device, lhs: torch.dtype, rhs: torch.dtype, backend: str
     ) -> tuple[int, int, int]:
         # Helion's Pallas backend always targets TPU's Mosaic MXU, even in
         # interpret mode where the actual device is "cpu".
-        from .runtime.settings import _get_backend
-
-        if _get_backend() == "pallas":
+        if backend == "pallas":
             # TPU Mosaic MXU tile: (8, 128) sublane × lane.
             # pl.dot(lhs[M,K], rhs[K,N]) needs M>=8, K>=128, N>=128.
             return (8, 128, 128)
@@ -380,11 +378,9 @@ else:
         raise RuntimeError("triton is not installed")
 
     def _min_dot_size(  # type: ignore[misc]
-        device: torch.device, lhs: torch.dtype, rhs: torch.dtype
+        device: torch.device, lhs: torch.dtype, rhs: torch.dtype, backend: str
     ) -> tuple[int, int, int]:
-        from .runtime.settings import _get_backend
-
-        if _get_backend() == "pallas":
+        if backend == "pallas":
             return (8, 128, 128)
         return (16, 16, 16)
 
@@ -480,10 +476,10 @@ def _target_device_capability(index: int) -> tuple[int, int]:
 
 
 def min_dot_size(
-    device: torch.device, lhs: torch.dtype, rhs: torch.dtype
+    device: torch.device, lhs: torch.dtype, rhs: torch.dtype, backend: str
 ) -> tuple[int, int, int]:
     # call private func we can patch in testing
-    return _min_dot_size(device, lhs, rhs)
+    return _min_dot_size(device, lhs, rhs, backend)
 
 
 def is_hip() -> bool:
