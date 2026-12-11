@@ -66,6 +66,7 @@ from .._compiler.autotuner_heuristics import register_compiler_coverage_groups
 from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import registry_generation
 from .._compiler.compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
+from .._compiler.compile_environment import STORAGE_BASE_ALIGNMENT
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.compile_environment import _concrete_tensor_satisfies_alignment_guard
 from .._compiler.compile_environment import _is_supported_tensor_input_source
@@ -1016,11 +1017,12 @@ class PreparedMetadataSpecializationExtractor:
 @dataclasses.dataclass(frozen=True, eq=False)
 class _TensorDescriptorAlignmentExtractor:
     """Whether a host-descriptor tensor's base pointer meets its alignment
-    guard.  Prepared metadata guards do not cover base pointers, so this runs
-    on every call."""
+    guard on the input ``source``.  Prepared metadata guards do not cover base
+    pointers, so this runs on every call."""
 
     extract_tensor: Callable[[Sequence[object]], Hashable]
     requires_zero_storage_offset: bool
+    source: Source
 
     def __call__(self, args: Sequence[object]) -> Hashable:
         tensor = self.extract_tensor(args)
@@ -1035,6 +1037,34 @@ class _TensorDescriptorAlignmentExtractor:
         return _concrete_tensor_satisfies_alignment_guard(
             tensor, self.requires_zero_storage_offset
         )
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _StorageBaseAlignmentExtractor:
+    """Whether the storage base of the input ``source`` is 16-byte aligned
+    (``STORAGE_BASE_ALIGNMENT``).  Runs on every call."""
+
+    extract_tensor: Callable[[Sequence[object]], Hashable]
+    source: Source
+
+    def __call__(self, args: Sequence[object]) -> Hashable:
+        tensor = self.extract_tensor(args)
+        tensor_type = type(tensor)
+        if tensor_type is torch.Tensor or tensor_type is torch.nn.Parameter:
+            storage = cast("torch.Tensor", tensor).untyped_storage()
+            return storage.data_ptr() % 16 == 0
+        return _concrete_tensor_satisfies_alignment_guard(
+            tensor, STORAGE_BASE_ALIGNMENT
+        )
+
+
+def _alignment_guard_key(extractor: object) -> tuple[Source, bool | str] | None:
+    """The ``tensor_descriptor_alignment_guards`` key an extractor checks."""
+    if isinstance(extractor, _TensorDescriptorAlignmentExtractor):
+        return extractor.source, extractor.requires_zero_storage_offset
+    if isinstance(extractor, _StorageBaseAlignmentExtractor):
+        return extractor.source, STORAGE_BASE_ALIGNMENT
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2746,6 +2776,31 @@ class Kernel(Generic[_R]):
                     self._fast_dispatch_schemas = {}
             return holds
 
+    def _unpublished_specializations(
+        self, bound_kernel: BoundKernel, signature: tuple[Hashable, ...]
+    ) -> list[Callable[[Sequence[object]], Hashable]]:
+        """A new binding's extractors that the signature's published key
+        lacks: runtime input facts its trace discovered, and alignment guards,
+        which differ between bindings of one signature (the key does not tell
+        views of one tensor from separate allocations)."""
+        pending = bound_kernel._pending_runtime_specialization_keys
+        published = self._specialize_extra.get(signature)
+        guards: set[tuple[Source, bool | str] | None] = set()
+        if published is not None and signature == bound_kernel._base_spec_key:
+            guards = set(bound_kernel.env.tensor_descriptor_alignment_guards)
+            guards -= {_alignment_guard_key(extractor) for extractor in published}
+        if not pending and not guards:
+            return []
+        return [
+            extractor
+            for extractor in bound_kernel._specialize_extra()
+            if _alignment_guard_key(extractor) in guards
+            or (
+                isinstance(extractor, _RuntimeInputSpecializationExtractor)
+                and extractor.specialization_key in pending
+            )
+        ]
+
     def _publish_guard_facts(
         self,
         bound_kernel: BoundKernel,
@@ -3352,17 +3407,14 @@ class Kernel(Generic[_R]):
                     # No nonce or growing cache: opaque identity decisions get
                     # a fresh unmanaged binding for this exact invocation.
                     return bound_kernel
-                if created and bound_kernel._pending_runtime_specialization_keys:
-                    extensions: list[Callable[[Sequence[object]], Hashable]] = [
-                        extractor
-                        for extractor in bound_kernel._specialize_extra()
-                        if isinstance(extractor, _RuntimeInputSpecializationExtractor)
-                        and extractor.specialization_key
-                        in bound_kernel._pending_runtime_specialization_keys
-                    ]
+                if created and (
+                    extensions := self._unpublished_specializations(
+                        bound_kernel, signature
+                    )
+                ):
                     # Publish only after construction succeeds. The existing
                     # extension path invalidates cached/prepared schemas and
-                    # evicts earlier bindings whose new facts are unknown.
+                    # evicts the signature's other bindings.
                     self._extend_bound_kernel_specializations(
                         bound_kernel, signature, extensions, args, creating=True
                     )
@@ -5831,15 +5883,15 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 PreparedMetadataSpecializationExtractor(td_layout_extractor)
             )
 
-        for (source, view), guard in sorted(
+        for (source, mode), guard in sorted(
             tensor_descriptor_alignment_guards.items(),
             key=lambda item: repr(item[0]),
         ):
             # Prepared metadata guards do not cover base pointers: key one when a
-            # candidate config reads the input (``view``: a view derived from
-            # it) through a descriptor, when the native packed MXFP8 lowering
-            # does whatever ``indexing`` says, or when a candidate config gives
-            # some prefetch the box form.
+            # candidate config reads the input (or a view derived from it, or
+            # one of a storage it shares) through a descriptor, when the
+            # native packed MXFP8 lowering does whatever ``indexing`` says, or
+            # when a candidate config gives some prefetch the box form.
             descriptor = (
                 bool(guard.memory_op_indices or guard.atomic_op_indices)
                 and guard_is_active(guard)
@@ -5853,7 +5905,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             )
             if descriptor or prefetch:
                 extractors.append(
-                    _TensorDescriptorAlignmentExtractor(make_extractor(source), view)
+                    _StorageBaseAlignmentExtractor(make_extractor(source), source)
+                    if mode == STORAGE_BASE_ALIGNMENT
+                    else _TensorDescriptorAlignmentExtractor(
+                        make_extractor(source), mode, source
+                    )
                 )
 
         for key, specialization in sorted(

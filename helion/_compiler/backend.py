@@ -402,10 +402,10 @@ class Backend(abc.ABC):
 
     @property
     def orders_overlapping_inputs(self) -> bool:
-        """Whether the barrier walks order accesses through tensor arguments
-        that overlap at runtime as accesses of one storage
-        (``CompileEnvironment.input_storage_aliases``), so the cache key
-        partitions tensor arguments by overlap rather than by identity
+        """Whether the barrier walks and the tile dependencies order accesses
+        through tensor arguments that overlap at runtime as accesses of one
+        storage (``CompileEnvironment.input_storage_aliases``), so the cache
+        key partitions tensor arguments by overlap rather than by identity
         (``_overlap_aliases``)."""
         return False
 
@@ -769,6 +769,13 @@ class Backend(abc.ABC):
         rather than 1, and a tensor descriptor's box may exceed the tensor
         (TMA zero-fills a load's excess and drops a store's) and, along the
         contiguous dimension, 256 elements (issued as several boxes)."""
+        return False
+
+    @property
+    def tma_row_gathers(self) -> bool:
+        """Whether a tensor-descriptor load of the rows an index tensor names
+        lowers to a TMA gather (``descriptor_call("gather", ...)`` of the rows
+        and the column box's start; ``indexing_strategy._row_gather``)."""
         return False
 
     @property

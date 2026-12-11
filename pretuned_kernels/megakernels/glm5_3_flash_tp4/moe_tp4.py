@@ -99,6 +99,7 @@ W2_PARTS = 8  # routed W2 tasks per expert (4 tiles of 128 rows each)
 @helion.kernel(
     static_shapes=True,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )

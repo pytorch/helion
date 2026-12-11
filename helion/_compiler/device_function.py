@@ -48,6 +48,7 @@ from .host_function import NoCurrentFunction
 from .host_function import float_rounding
 from .host_function import named_symbol
 from .lane_loop_context import LaneLoopContext
+from .loop_dependency_checker import reaches_through_pointers
 from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from .source_location import SyntheticLocation
@@ -462,14 +463,21 @@ class DeviceFunction:
         self.arguments: list[Argument] = []
         self.preamble: list[ast.AST] = []
         self.body: list[ast.AST] = []
+        # The pre-wait loops' entry loop (``ForEachProgramID.codegen_pre_wait``):
+        # it runs before the grid wait, ahead of the preamble.
+        self.pre_wait: list[ast.stmt] = []
+        # Its statements as emitted (with the preamble ones it reads), which
+        # a ring lifts out of its partitions (``gluon_ring``).
+        self.pre_wait_block: list[ast.stmt] = []
         self._grid_length_checks: set[str] = set()
         self._host_grid_operands: dict[sympy.Expr, str] = {}
         self.signed_host_grid_bounds: set[sympy.Expr] = set()
         self.host_grid_size_exprs: set[sympy.Expr] = set()
         self._device_grid_products: dict[sympy.Expr, str] = {}
         self._tensor_args: dict[torch.Tensor, TensorArg] = {}
+        # By (tensor, box, swizzle, host-built, rows of a gather's buffer).
         self._tensor_descriptor_args: dict[
-            tuple[torch.Tensor, str, bool | None, bool], TensorDescriptorArg
+            tuple[torch.Tensor, str, bool | None, bool, int], TensorDescriptorArg
         ] = {}
         self.prefetch_map_args: dict[tuple[torch.Tensor, tuple[int, ...]], str] = {}
         self._expr_args: dict[sympy.Expr, NumericArgument] = {}
@@ -604,6 +612,14 @@ class DeviceFunction:
         # resident root's tasks as a block of their own on a resident persistent
         # grid; dynamic packet dispatch launches a program per task.
         self.cross_loop_dispatch: CrossLoopDispatchMode | None = None
+        # The root graphs (``device_ir.root_ids``) of whose tasks a worker of the
+        # megakernel schedule runs at most one a launch: resident roots of one
+        # wave under static or claimed dispatch (a worker's first task is its
+        # only one), in no claim group (a group's worker may run any of its
+        # roots' tasks) and no cluster transport (replicated producers step by
+        # the cluster size; other cluster roles are conservatively left out).
+        # The ring sizes its accumulator rings by them (``gluon_ring._acc_depth``).
+        self.single_task_roots: frozenset[int] = frozenset()
         # Cross-grid polling is safe in isolation only when the required worker
         # cohort can reside together. The launcher validates exact compiled
         # occupancy, but does not reserve capacity against concurrent streams.
@@ -1421,6 +1437,10 @@ class DeviceFunction:
         ``placeholder_to_outer_arg`` returns nodes of the originals)."""
         return [*self.codegen.codegen_graphs, *HostFunction.current().device_ir.graphs]
 
+    def graph_info(self, graph: torch.fx.Graph) -> GraphInfo:
+        """The ``graph_infos`` entry of ``graph``."""
+        return next(info for info in self.graph_infos() if info.graph is graph)
+
     def async_store_drain(self) -> list[ast.stmt]:
         """Complete this thread's TMA global writes before a cross-thread sync."""
         if not self.uses_async_proxy_global:
@@ -1457,6 +1477,53 @@ class DeviceFunction:
         the proxy fence orders them before a later TMA write.  A TMA store
         among them needs ``async_store_drain`` first."""
         return [statement_from_string("tl.debug_barrier()"), *self.async_load_fence()]
+
+    def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
+        """Drop ``fence.proxy.async.global`` from each drain or wait whose
+        covers (``SyncRole.covers``) miss every allocation the async proxy
+        orders: those this kernel both writes and reaches through a TMA
+        descriptor.  Every other access is generic, or never conflicts with
+        a write, so such a sync orders no cross-proxy pair.  Unknown keeps
+        every fence: a store through a stack tensor's device pointers, or a
+        written or TMA-accessed tensor behind an ambiguous SSA join.  (Tensor
+        arguments that overlap at run time are one allocation,
+        ``_allocation``.)  Descriptors exist only once every root is emitted,
+        hence this late pass."""
+        if not self.uses_async_proxy_global:
+            return
+        from .cross_loop_codegen import _allocation
+        from .cross_loop_codegen import _written_targets
+
+        targets = _written_targets()
+        if any(reaches_through_pointers(t) for t in targets):
+            return  # device pointers may name any allocation
+        state = HostFunction.current().compiler_state
+        written = [t.meta["val"] for t in targets]
+        described = [key[0] for key in self._tensor_descriptor_args]
+        if any(state.ssa_source(t) is None for t in (*written, *described)):
+            return  # an ambiguous SSA join: unknown allocation
+        written_ids = {_allocation(t) for t in written}
+        described_ids = {_allocation(t) for t in described}
+        proxied = described_ids & written_ids
+        scoped: set[str] = set()
+        kept: set[str] = set()
+        for name, role in self.sync_roles.items():
+            free = role.covers is not None and role.covers.isdisjoint(proxied)
+            (scoped if free else kept).update(self.variable_aliases(name))
+        scoped -= kept  # a final rename may merge names
+        fence = "fence.proxy.async.global; "
+        roots = [
+            definition,
+            *(s for _, _, body, _ in self.triton_outlined_helpers for s in body),
+            *(r.scalar for r in self.sync_roles.values() if r.scalar is not None),
+        ]
+        for node in (n for root in roots for n in ast.walk(root)):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in scoped for t in node.targets
+            ):
+                for const in ast.walk(node.value):
+                    if isinstance(const, ast.Constant) and isinstance(const.value, str):
+                        const.value = const.value.replace(fence, "")
 
     def note_tma_store(self, *, warp_specialized: bool) -> None:
         """Record a TMA global store or reduction for async_store_drain."""
@@ -1591,9 +1658,12 @@ class DeviceFunction:
         *,
         ring_swizzle: bool | None = None,
         force_host: bool = False,
+        gather_rows: int = 0,
     ) -> TensorDescriptorArg:
         """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
-        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales."""
+        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales;
+        ``gather_rows``: a TMA gather's, its one-row box laid out for that many
+        rows (``indexing_strategy._row_gather``)."""
         host_function = HostFunction.current()
         block_size_expr = ", ".join(map(self.literal_expr, block_size))
         # A gluon plain descriptor is the ring's swizzled one: one per box (an
@@ -1604,12 +1674,13 @@ class DeviceFunction:
             force_host
             or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
         )
-        key = (fake_value, block_size_expr, swizzle, use_host)
+        key = (fake_value, block_size_expr, swizzle, use_host, gather_rows)
         if key not in self._tensor_descriptor_args:
             origin = host_function.tensor_argument_origin(fake_value)
             desc_name = self.new_var(
                 origin.suggest_var_name()
                 + ("_desc" if ring_swizzle is None else "_ring_desc")
+                + ("_gather" if gather_rows else "")
             )
             env = CompileEnvironment.current()
 
@@ -1668,6 +1739,8 @@ class DeviceFunction:
                 else:
                     descriptor = "_helion_ring.ring_descriptor("
                 ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
+                if gather_rows:
+                    ring_layout += f", gather_rows={gather_rows}"
                 arg = TensorDescriptorArg(
                     desc_name,
                     fake_value,
@@ -1975,27 +2048,39 @@ class DeviceFunction:
                 else "the launch runs no root's tasks as a block of its own (a "
                 "static or claimed persistent schedule does)",
             )
+        entry_ops = [
+            statement_from_string(backend.pdl_instruction(op)) for op in env.pdl_entry
+        ]
+        # The pre-wait loops run between the entry ops before the wait and the
+        # wait (source order), ahead of the preamble.
+        pre_wait = self._pre_wait_statements()
+        self.pre_wait_block = pre_wait
+        at = env.pdl_pre_wait_at if pre_wait else len(entry_ops)
         entry = [
             *(
                 [self.prefetch_code_statement()]
                 if None in env.prefetch_code_sites or unplaced
                 else []
             ),
-            *[
-                statement_from_string(backend.pdl_instruction(op))
-                for op in env.pdl_entry
-            ],
+            *entry_ops[:at],
         ]
+        entry_after = entry_ops[at:]
         exit_ops = list(env.pdl_exit)
         if self.pdl_trigger_placed:
             exit_ops.remove("launch_dependents")
         exit_ = [statement_from_string(backend.pdl_instruction(op)) for op in exit_ops]
         # A backend that places the markers itself takes them in the body.
         in_body = backend.places_pdl_markers
+        # Outside the body, the entry ops after the pre-wait loops go where
+        # this marker is.
+        marker = create(ast.Pass) if pre_wait and not in_body else None
         kernel_body: list[ast.stmt] = cast(
             "list[ast.stmt]",
             [
                 *(entry if in_body else []),
+                *pre_wait,
+                *(entry_after if in_body else []),
+                *([marker] if marker is not None else []),
                 *scalar_preamble,
                 *self.preamble,
                 *self.body,
@@ -2010,7 +2095,9 @@ class DeviceFunction:
             constexpr_to_inline=constexpr_to_inline,
             wrapper_only_params=wrapper_only_params,
             bounded_cache_request=bounded_cache_request,
-            body_start=(len(entry) if in_body else 0)
+            body_start=(len(entry) + len(entry_after) if in_body else 0)
+            + len(pre_wait)
+            + (marker is not None)
             + len(scalar_preamble)
             + len(self.preamble),
         )
@@ -2029,13 +2116,19 @@ class DeviceFunction:
             ),
             self.variable_renames(),
         )
+        self.scope_proxy_fences(definition)
         trailing = backend.finalize_kernel_def(definition, prefix, body_context)
         definition.body = backend.pipeline_loops(definition.body, self)
         if not in_body:
             # Explicit entry/exit markers surround the final body: backend
             # schedule rewrites must neither move the wait past memory nor
             # release earlier than an explicit exit trigger.
-            definition.body = [*entry, *definition.body, *exit_]
+            body = definition.body
+            at = 0
+            if marker is not None:
+                at = next(i for i, statement in enumerate(body) if statement is marker)
+                body = [*body[:at], *body[at + 1 :]]
+            definition.body = [*entry, *body[:at], *entry_after, *body[at:], *exit_]
         return [*prefix, definition, *trailing]
 
     def proven_disjoint_tensor_pairs(self) -> set[frozenset[str]]:
@@ -2254,13 +2347,43 @@ class DeviceFunction:
         call_statement._is_kernel_call = True
         return call_statement
 
+    def set_pre_wait(self, statements: list[ast.stmt]) -> None:
+        self.pre_wait = statements
+
+    def _pre_wait_statements(self) -> list[ast.stmt]:
+        """The entry loop with the preamble statements it reads (copies, in
+        order), all of which run before the grid wait: none may load."""
+        if not self.pre_wait:
+            return []
+        rw = ReadWrites.from_list(self.pre_wait)
+        needed = set(rw.reads) - set(rw.writes)
+        taken: list[ast.stmt] = []
+        for statement in reversed(cast("list[ast.stmt]", self.preamble)):
+            statement_rw = ReadWrites.from_list([statement])
+            if needed.isdisjoint(statement_rw.writes):
+                continue
+            for node in ast.walk(statement):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and (
+                        "load" in node.func.attr
+                        or "store" in node.func.attr
+                        or node.func.attr.startswith("atomic")
+                    )
+                ):
+                    raise exc.PdlPreWaitLoop("its indices read a loaded value")
+            taken.append(cast("ast.stmt", clone_ast(statement)))
+            needed |= set(statement_rw.reads)
+        return [*reversed(taken), *self.pre_wait]
+
     def dead_code_elimination(self) -> None:
         """
         Remove variables that are not used in the function body.
         """
 
         rename_groups = self.variable_renames()
-        rw = ReadWrites.from_list([*self.preamble, *self.body])
+        rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
         while True:
             # An unchanged body reads and writes exactly what ``rw`` recorded,
             # so the fixed point is reached without recounting it.
@@ -2268,9 +2391,13 @@ class DeviceFunction:
             changed |= dead_assignment_elimination(self.preamble, self.dce_vars, 1, rw)
             changed |= dead_lane_loop_elimination(self.body, rename_groups)
             changed |= dead_lane_loop_elimination(self.preamble, rename_groups)
+            if self.pre_wait:
+                changed |= dead_assignment_elimination(
+                    cast("list[ast.AST]", self.pre_wait), self.dce_vars, 1, rw
+                )
             if not changed:
                 break
-            rw = ReadWrites.from_list([*self.preamble, *self.body])
+            rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
 
         # Drop unused args, but keep placeholder_args (fusion-injected tensor
         # pointers referenced only by placeholder strings, not the AST body).

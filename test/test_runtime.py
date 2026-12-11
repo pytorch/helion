@@ -183,13 +183,13 @@ class TestRuntimeGetNumSm(unittest.TestCase):
             patch.object(
                 triton_launcher,
                 "_cluster_capacity",
-                side_effect=lambda index, size: (index, size),
+                side_effect=lambda index, size: 10 * (index + 1) * size,
             ),
             patch("torch.cuda.current_device", return_value=1),
         ):
             for device, expected in (
-                (torch.device("cuda"), (1, 4)),
-                (torch.device("cuda", 0), (0, 4)),
+                (torch.device("cuda"), 80),
+                (torch.device("cuda", 0), 40),
             ):
                 self.assertEqual(
                     triton_launcher.get_cluster_capacity(device, 4), expected

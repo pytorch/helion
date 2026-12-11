@@ -2058,8 +2058,15 @@ class TestWorklistScaffolding(TestCase):
     worklist is refused as before."""
 
     def _plans_no_worklist(
-        self, function: object, scaffolding: str, *more: object
+        self, function: object, scaffolding: str | None, *more: object
     ) -> None:
+        # ``None``: the named worklist is refused for its K loop's place.
+        refusal = (
+            "has the K loop inside another loop or a branch"
+            if scaffolding is None
+            else rf"the worklist scaffolding \({scaffolding}\) the schedule replaces "
+            "feeds statements beside the matmul"
+        )
         with _bound_host_worklist(function, *more) as bound:
             spec = bound.config_spec
             default = spec.default_config()
@@ -2068,11 +2075,7 @@ class TestWorklistScaffolding(TestCase):
             self.assertNotIn(
                 "tcgen05", bound.to_code(default, output_origin_lines=False)
             )
-            with self.assertRaisesRegex(
-                exc.BackendUnsupported,
-                rf"the worklist scaffolding \({scaffolding}\) the schedule replaces "
-                "feeds statements beside the matmul",
-            ):
+            with self.assertRaisesRegex(exc.BackendUnsupported, refusal):
                 bound.to_code(_config(**_NAMED_WORKLIST), output_origin_lines=False)
 
     @skipUnlessTcgen05RuntimeNPtx
@@ -2085,12 +2088,9 @@ class TestWorklistScaffolding(TestCase):
 
     @skipUnlessTcgen05RuntimeNPtx
     def test_a_tile_body_under_a_branch_plans_no_worklist(self) -> None:
-        # The record is read inside the branch: its fields are results of
-        # the branch's body.
-        self._plans_no_worklist(
-            _worklist_body_under_a_record_test,
-            "g, load_rows, row_index, start, store_rows",
-        )
+        # The record is read inside the branch, which the device decides and
+        # the K loop stands under.
+        self._plans_no_worklist(_worklist_body_under_a_record_test, None)
 
     @skipUnlessTcgen05RuntimeNPtx
     def test_a_second_store_of_the_row_index_plans_no_worklist(self) -> None:

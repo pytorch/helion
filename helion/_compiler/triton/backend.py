@@ -1046,6 +1046,9 @@ class TritonBackend(Backend):
                 if peer is not None and peer.mirrors:
                     shares = tuple(peer.mirrors[i].share for i in sorted(peer.mirrors))
                     out.append(f"_persistent_state_rank_shares={shares!r}")
+                # Bounded waits: the launcher stores the wait record's address.
+                if peer is not None and peer.wait_record:
+                    out.append(f"_wait_record=({peer.slot}, {peer.wait_record})")
         env = CompileEnvironment.current()
         if env.pdl_entry or env.pdl_exit:
             out.append("launch_pdl=True")
@@ -1129,6 +1132,11 @@ class GluonBackend(TritonBackend):
     @property
     def tiles_exceed_extents(self) -> bool:
         # The ring's MMAs and TMA boxes take hardware-sized tiles.
+        return True
+
+    @property
+    def tma_row_gathers(self) -> bool:
+        # Blackwell's ``tma.async_gather`` (``gluon_ops._descriptor_gather``).
         return True
 
     def validate_environment(self) -> None:
@@ -1384,11 +1392,6 @@ class TileIRBackend(TritonBackend):
     def supports_inter_loop_barriers(self) -> bool:
         # ``tl.debug_barrier()`` lowers to ``ttg.barrier``, which the TileIR
         # pass pipeline does not legalize.
-        return False
-
-    @property
-    def orders_overlapping_inputs(self) -> bool:
-        # No barrier walk runs here.
         return False
 
     def supports_intra_loop_barriers(self, *, in_divergent_control_flow: bool) -> bool:

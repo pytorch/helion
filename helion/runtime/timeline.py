@@ -26,6 +26,30 @@ stamps are the compute partition's.  Stamps cost time themselves and quantize
 to the GPU's global-timer step (in the header), so compare times within one
 timeline rather than against unstamped runs.
 
+With ``megakernel_timeline_steps`` (``HELION_TIMELINE_STEPS=K``) a ring
+kernel's partitions stamp too, and each launch adds (``-`` for a word not
+stamped; root -1 is a worker's record before its first task, numbered by
+worker)::
+
+    part <root> <task> <taken> <posted> <gwait0> <gwait1> <commit> <acc>
+        <drained> <released> <waited>
+    step <root> <task> <channel> <k> <ready0> <issue0> <ready1> <issue1>
+        <full> <ascale> <bscale> <mma>
+
+``taken`` / ``posted``: the body's ``task_take`` and the claimer's
+``task_put`` of the task's ticket returned (the put once the next ticket's
+slot was free too); ``gwait<g>``: producer g's last kept readiness wait before
+the task's steps ended; ``commit``: the MMA partition's ``acc_commit`` issued;
+``acc``: the body's ``acc_take`` returned; ``drained`` / ``released`` /
+``waited``: after the task (until the worker's next one starts, so the gap
+before it), the body's last release sync (TMA-store drain, publication sync)
+done, release atomic issued and wait spin ended.  Step k of a task's channel
+(0: the MMA partition's steps, 1: the body's; its first K): producer g
+reached it (``ready<g>``) and its first put returned, the slot free and the
+TMA issued (``issue<g>``); the consumer's full wait ended; a scaled dot put
+its A and B block scales; the dot issued.  The header names K and the ring
+depth; ``load`` reads the records back for analysis.
+
 A launch's records go to the section of its epoch, which the kernel's launch
 state counts.  A single-process kernel keeps that state per stream: a CUDA
 graph whose capture first allocated it (no launch on the capturing stream
@@ -51,14 +75,20 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .._compiler.cross_loop_timeline import CHANNELS
 from .._compiler.cross_loop_timeline import EPOCHS
+from .._compiler.cross_loop_timeline import PART_NAMES
+from .._compiler.cross_loop_timeline import STEP_NAMES
+from .._compiler.cross_loop_timeline import STEP_WORDS
 from .._compiler.cross_loop_timeline import TASK_WORDS
 from .._compiler.cross_loop_timeline import WORKER_WORDS
 from .._compiler.cross_loop_timeline import TimelineMeta
+from .._compiler.cross_loop_timeline import record_words
 
 log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     from matplotlib.axes import Axes  # pyrefly: ignore [missing-import]
@@ -78,12 +108,41 @@ class Task:
 
 
 @dataclasses.dataclass
+class Part:
+    """A task's partition record (root -1: a worker's, before its first task;
+    ``task`` the worker): ``PART_NAMES`` words, None where not stamped."""
+
+    root: int
+    task: int
+    words: tuple[float | None, ...]
+
+    def __getitem__(self, name: str) -> float | None:
+        return self.words[PART_NAMES.index(name)]
+
+
+@dataclasses.dataclass
+class Step:
+    """Step ``step`` of a task's ``channel``: ``STEP_NAMES`` words."""
+
+    root: int
+    task: int
+    channel: int
+    step: int
+    words: tuple[float | None, ...]
+
+    def __getitem__(self, name: str) -> float | None:
+        return self.words[STEP_NAMES.index(name)]
+
+
+@dataclasses.dataclass
 class Launch:
     epoch: int
     origin_ns: int
     # worker -> (sm, entry, exit)
     workers: dict[int, tuple[int, float, float]]
     tasks: list[Task]
+    parts: list[Part] = dataclasses.field(default_factory=list)
+    steps: list[Step] = dataclasses.field(default_factory=list)
 
     @property
     def span(self) -> float:
@@ -101,6 +160,9 @@ class Timeline:
     # root -> (task count, name)
     roots: dict[int, tuple[int, str]]
     launches: list[Launch]
+    # Partition records: the steps a channel keeps (0: none) and the ring depth.
+    steps: int = 0
+    depth: int = 0
 
 
 @functools.cache
@@ -150,12 +212,18 @@ def write() -> list[str]:
 def decode(words: torch.Tensor, meta: TimelineMeta, rank: int = 0) -> Timeline:
     """The complete launches a timeline buffer holds, oldest first."""
     workers, section = meta["workers"], meta["section"]
+    parts = meta.get("parts")
+    # A worker's and a task's partition record follow their own words.
+    record = record_words(parts["steps"]) if parts else 0
     roots = {root: (first, count, name) for root, first, count, name in meta["roots"]}
     launches = []
     total = 0
     for index in range(EPOCHS):
         part = words[index * section : (index + 1) * section]
-        header = part[: workers * WORKER_WORDS].view(workers, WORKER_WORDS)
+        rows = part[: workers * (WORKER_WORDS + record)].view(
+            workers, WORKER_WORDS + record
+        )
+        header = rows[:, :WORKER_WORDS]
         epochs = header[:, 0] >> 32
         epoch = int(epochs.max())
         total = max(total, epoch)
@@ -177,9 +245,14 @@ def decode(words: torch.Tensor, meta: TimelineMeta, rank: int = 0) -> Timeline:
             for worker, (word, entry, leave) in enumerate(header.tolist())
         }
         tasks = []
+        records: list[tuple[tuple[int, int], torch.Tensor]] = []
         for root, (first, count, _name) in roots.items():
-            records = part[first : first + TASK_WORDS * count].view(count, TASK_WORDS)
-            for task, (word, start, ready, end) in enumerate(records.tolist()):
+            block = part[first : first + (TASK_WORDS + record) * count].view(
+                count, TASK_WORDS + record
+            )
+            for task, (word, start, ready, end) in enumerate(
+                block[:, :TASK_WORDS].tolist()
+            ):
                 if word >> 32 != epoch:
                     continue
                 tasks.append(
@@ -192,10 +265,21 @@ def decode(words: torch.Tensor, meta: TimelineMeta, rank: int = 0) -> Timeline:
                         us(end),
                     )
                 )
-        launches.append(Launch(epoch, origin, launch_workers, tasks))
+                records.append(((root, task), block[task, TASK_WORDS:]))
+        records += [
+            ((-1, worker), row[WORKER_WORDS:]) for worker, row in enumerate(rows)
+        ]
+        launch = Launch(epoch, origin, launch_workers, tasks)
+        if parts:
+            _decode_parts(launch, records, parts["steps"])
+        launches.append(launch)
     launches.sort(key=lambda launch: launch.epoch)
-    stamps = words.view(EPOCHS, section)[:, workers * WORKER_WORDS :]
-    stamps = torch.unique(stamps.reshape(-1, TASK_WORDS)[:, 1:])
+    start = workers * (WORKER_WORDS + record)
+    end = start + sum(count for _first, count, _name in roots.values()) * (
+        TASK_WORDS + record
+    )
+    stamps = words.view(EPOCHS, section)[:, start:end]
+    stamps = torch.unique(stamps.reshape(-1, TASK_WORDS + record)[:, 1:TASK_WORDS])
     steps = torch.diff(stamps[stamps > 0])
     return Timeline(
         kernel=meta["kernel"],
@@ -206,6 +290,80 @@ def decode(words: torch.Tensor, meta: TimelineMeta, rank: int = 0) -> Timeline:
         timer_step_ns=int(steps.min()) if steps.numel() else 0,
         roots={root: (count, name) for root, (_f, count, name) in roots.items()},
         launches=launches,
+        steps=parts["steps"] if parts else 0,
+        depth=parts["depth"] if parts else 0,
+    )
+
+
+# Partition words this much older than a launch's first entry are an earlier
+# epoch's (a partition reads the clock after its own grid wait, near the body).
+_STALE_NS = 1000
+
+
+def _decode_parts(
+    launch: Launch,
+    records: list[tuple[tuple[int, int], torch.Tensor]],
+    steps: int,
+) -> None:
+    """``launch``'s partition records (``Launch.parts`` / ``steps``): those of
+    its workers and of its tasks, by (root, task)."""
+    origin = launch.origin_ns
+    stale = origin - _STALE_NS
+    end = origin + round(launch.span * 1000) + _STALE_NS
+
+    def time(ns: int) -> float | None:
+        return (ns - origin) / 1000 if stale <= ns <= end else None
+
+    tail = len(STEP_WORDS)
+    rows = torch.stack([row for _owner, row in records]).tolist() if records else []
+    for ((root, task), _row), row in zip(records, rows, strict=True):
+        head = tuple(map(time, row[: len(PART_NAMES)]))
+        if any(v is not None for v in head):
+            launch.parts.append(Part(root, task, head))
+        for channel in range(CHANNELS):
+            for step in range(steps):
+                at = len(PART_NAMES) + (channel * steps + step) * tail
+                put0, put1, full, dot = row[at : at + tail]
+                times = (
+                    *_put_times(put0, origin, time),
+                    *_put_times(put1, origin, time),
+                    *(_dot_times(dot, origin, time) or (time(full), None, None, None)),
+                )
+                if any(v is not None for v in times):
+                    launch.steps.append(Step(root, task, channel, step, times))
+
+
+def _issued(word: int, origin: int) -> int:
+    """A step word's clock (``gluon_ops.stamp_dot``): its low 33 bits, nearest
+    ``origin``."""
+    span = 1 << 33
+    issued = origin - (origin - (word >> 30)) % span
+    return issued + span if origin - issued > span // 2 else issued
+
+
+def _put_times(
+    word: int, origin: int, time: Callable[[int], float | None]
+) -> tuple[float | None, float | None]:
+    """A producer's word (``gluon_ops.stamp_put``) as its ready and issue times
+    (None if not this launch's)."""
+    issued = _issued(word, origin)
+    if word <= 0 or time(issued) is None:
+        return None, None
+    return time(issued - (word & 0x3FFFFFFF)), time(issued)
+
+
+def _dot_times(
+    word: int, origin: int, time: Callable[[int], float | None]
+) -> tuple[float | None, ...] | None:
+    """A dot's word (``gluon_ops.stamp_dot``) as its full, A and B scales and
+    issue times (None if not this launch's): 8 ns units back from the issue."""
+    issued = _issued(word, origin)
+    if word <= 0 or time(issued) is None:
+        return None
+    backs = [(word >> shift) & 1023 for shift in (20, 10, 0)]
+    return (
+        *(None if back == 1023 else time(issued - 8 * back) for back in backs),
+        time(issued),
     )
 
 
@@ -243,6 +401,11 @@ def format_timeline(timeline: Timeline) -> str:
         (
             f"launches {len(launches)} kept of {timeline.launches_total}  "
             f"globaltimer step {timeline.timer_step_ns} ns"
+            + (
+                f"  steps {timeline.steps} depth {timeline.depth}"
+                if timeline.steps
+                else ""
+            )
         ),
         (
             "times in us from each launch's first worker entry; stamping adds "
@@ -291,7 +454,20 @@ def format_timeline(timeline: Timeline) -> str:
             f"task {t.root} {t.task} {t.worker} {t.start:.3f} {t.ready:.3f} {t.end:.3f}"
             for t in launch.tasks
         ]
+        lines += [f"part {p.root} {p.task} {_words(p.words)}" for p in launch.parts]
+        lines += [
+            f"step {s.root} {s.task} {s.channel} {s.step} {_words(s.words)}"
+            for s in launch.steps
+        ]
     return "\n".join(lines) + "\n"
+
+
+def _words(words: Sequence[float | None]) -> str:
+    return " ".join("-" if v is None else f"{v:.3f}" for v in words)
+
+
+def _times(fields: Sequence[str]) -> tuple[float | None, ...]:
+    return tuple(None if f == "-" else float(f) for f in fields)
 
 
 def load(path: str) -> Timeline:
@@ -308,6 +484,8 @@ def load(path: str) -> Timeline:
         timer_step_ns=int(counts[7]),
         roots={},
         launches=[],
+        steps=int(counts[10]) if len(counts) > 10 else 0,
+        depth=int(counts[12]) if len(counts) > 12 else 0,
     )
     summary = lines.index("") + 3
     for line in lines[summary:]:
@@ -331,6 +509,14 @@ def load(path: str) -> Timeline:
             start, ready, end = (float(x) for x in fields[3:])
             timeline.launches[-1].tasks.append(
                 Task(root, task, worker, start, ready, end)
+            )
+        elif kind == "part":
+            root, task = int(fields[0]), int(fields[1])
+            timeline.launches[-1].parts.append(Part(root, task, _times(fields[2:])))
+        elif kind == "step":
+            root, task, channel, step = (int(x) for x in fields[:4])
+            timeline.launches[-1].steps.append(
+                Step(root, task, channel, step, _times(fields[4:]))
             )
     return timeline
 
@@ -494,7 +680,7 @@ def plot(timeline: Timeline, output: str, launch: int = -1, view: str = "both") 
         len(heights), 1, sharex=True, gridspec_kw={"height_ratios": heights}
     )
     axes = list(axes) if len(heights) > 1 else [axes]
-    names = ("overlap", "sm") if view == "both" else (view,)
+    names = {"both": ("overlap", "sm")}.get(view, (view,))
     panels = dict(zip(names, axes, strict=True))
     if "overlap" in panels:
         _plot_overlap(panels["overlap"], timeline, chosen)

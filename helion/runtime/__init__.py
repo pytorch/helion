@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import ctypes
 import functools
 import logging
 from typing import TYPE_CHECKING
@@ -36,6 +37,7 @@ from .triton.launcher import default_launcher as _triton_default_launcher
 from .triton.launcher import get_num_sm as _triton_get_num_sm
 from .triton.launcher import get_num_xcd as get_num_xcd
 from .triton.launcher import set_triton_allocator as set_triton_allocator
+from .triton.launcher import wait_record as wait_record
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -48,6 +50,50 @@ if TYPE_CHECKING:
     )
 
 log: logging.Logger = logging.getLogger(__name__)
+
+# A bounded wait's site code (word 2 of its record) -> "file:line" of the peer
+# load it waited on, as this process compiled it (``Settings.wait_deadline_s``).
+wait_sites: dict[int, str] = {}
+
+
+def _wait_record_words(device: torch.device | int | None) -> ctypes.Array:
+    from .triton.launcher import WAIT_RECORD_WORDS
+
+    host, _ = wait_record(device)
+    return (ctypes.c_uint32 * WAIT_RECORD_WORDS).from_address(host)
+
+
+def arm_wait_record(
+    device: torch.device | int | None = None, armed: bool = True
+) -> None:
+    """Arm (or disarm) ``device``'s bounded waits: armed, a wait past its
+    deadline writes the record and traps; unarmed, it restarts its clock.  Set
+    it only while no kernel of the device runs (between graph captures and
+    replays, for example)."""
+    from .triton.launcher import WAIT_RECORD_ARMED
+
+    _wait_record_words(device)[WAIT_RECORD_ARMED] = int(armed)
+
+
+def read_wait_record(
+    device: torch.device | int | None = None,
+) -> dict[str, object] | None:
+    """The record of ``device``'s timed-out bounded wait, or None.  Reads host
+    memory only, so it works after the kernel's trap lost the CUDA context."""
+    from .triton.launcher import WAIT_RECORD_MAGIC
+
+    words = list(_wait_record_words(device))
+    if words[0] != WAIT_RECORD_MAGIC:
+        return None
+    return {
+        "kind": words[1],
+        "site": words[2],
+        "where": wait_sites.get(words[2]),
+        "epoch": words[4],
+        "elapsed_ms": words[5],
+        "tag": words[6],
+        "deadline_ms": words[7],
+    }
 
 
 def _grid_range_length(
@@ -98,6 +144,7 @@ def default_launcher(
     _persistent_state_process_group_name: str | None = None,
     _persistent_state_rank_digest: str | None = None,
     _persistent_state_rank_shares: tuple[int, ...] = (),
+    _wait_record: tuple[int, int] | None = None,
     _timeline: tuple[int, TimelineMeta] | None = None,
     _minimum_resident_programs: int = 0,
     _cluster_size: int = 1,
@@ -130,6 +177,7 @@ def default_launcher(
             _persistent_state_process_group_name=_persistent_state_process_group_name,
             _persistent_state_rank_digest=_persistent_state_rank_digest,
             _persistent_state_rank_shares=_persistent_state_rank_shares,
+            _wait_record=_wait_record,
             _timeline=_timeline,
             _timeline_register=None
             if _timeline is None

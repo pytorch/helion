@@ -94,6 +94,25 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
+# Config.indexing slots lowered as pointer accesses (``config_spec.memory_op_facts``;
+# see ``qwen3_5_moe_tp4``): the core's checkpoint rows, history keys and window
+# q / k rows, row gathers kept pointer accesses (as TMA gathers: not measured);
+# every other memory op is a tensor descriptor.
+_MEMORY_OPS = 90
+_POINTER_OPS = {
+    45: "load h0_2",
+    46: "load kc2",
+    47: "load mixed_qkv",
+    48: "load mixed_qkv",
+}
+
+
+def _indexing() -> list[str]:
+    return [
+        "pointer" if op in _POINTER_OPS else "tensor_descriptor"
+        for op in range(_MEMORY_OPS)
+    ]
+
 
 @helion.kernel(
     static_shapes=False,
@@ -113,7 +132,7 @@ import helion.language as hl
         num_sm_multiplier=1,
         num_stages=4,
         range_warp_specializes=[True] * 12,
-        indexing="tensor_descriptor",
+        indexing=_indexing(),
         # The core's two half-head tasks run on one 2-CTA cluster and send the
         # head's output into the gated norm's CTA (its rank 0) over DSMEM.
         cross_loop_dsmem=[False] * 14 + [True] + [False] * 3,

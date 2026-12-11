@@ -21,7 +21,8 @@ flashinfer_trtllm runner):
   gated-GEMM row shuffle of 128-row tiles: physical row 32 b + 16 h + 8 u + m of tile t
   holds intermediate 64 t + 16 b + 2 m + h, up for u = 0, gate for u = 1), W2 [288, 8,
   4096, 64] (physical row 32 b + 8 c + m of a 128-row tile holds hidden 32 b + 4 m + c);
-  SiLU(gate) * up with NO clamp (SGLang passes no swiglu_limit to trtllm_bf16_moe);
+  SiLU(gate) * up on the FP32 sums clamped (gate <= 10, |up| <= 10: the config's swiglu_limit,
+  which SGLang passes to trtllm_bf16_moe as gemm1_clamp_limit);
 - one BF16 shared expert: gate_up [gate 512 | up 512, 4096] rounded to BF16, then
   silu_and_mul_clamp (gate <= 10, |up| <= 10), down [4096, 512] rounded to BF16;
 - routed (BF16 finalize: the picks' rows weighted in pick order by BF16 weights) +=
@@ -113,6 +114,7 @@ RING_LOADS = frozenset(
 @helion.kernel(
     static_shapes=True,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
@@ -285,13 +287,16 @@ def glmf_mtp_moe_tp4(
             )
         w13_parts_a[pa_j.begin, pa_tile.begin, pa_t, pa_c.begin, :] = pa_acc.T
     # 7 / 10. routed SwiGLU per (slot, tile): the chunk sums in order,
-    # SiLU(gate) * up in FP32, BF16, at the tile's 64 intermediates
+    # SiLU(gate) * up in FP32 (gate <= 10, |up| <= 10), BF16, at the tile's 64
+    # intermediates
     for ga_j, ga_tile in hl.tile([split, w13_tiles], block_size=[1, 1]):
         ga_pre = w13_parts_a[ga_j.begin, ga_tile.begin, 0, 0, :]
         for ga_c in hl.static_range(1, w13_chunks):
             ga_pre = ga_pre + w13_parts_a[ga_j.begin, ga_tile.begin, 0, ga_c, :]
         # [block 4, half 2, up/gate 2, m 8] -> [block, m, half, up/gate]
         ga_up, ga_gate = hl.split(ga_pre.reshape(4, 2, 2, 8).permute(0, 3, 1, 2))
+        ga_gate = torch.clamp(ga_gate, max=10.0)
+        ga_up = torch.clamp(ga_up, min=-10.0, max=10.0)
         ga_act = (ga_gate * torch.sigmoid(ga_gate) * ga_up).reshape(64)
         routed_act_a[ga_j.begin, 0, ga_tile.begin * 64 + hl.arange(64)] = ga_act.to(
             torch.bfloat16
@@ -340,6 +345,8 @@ def glmf_mtp_moe_tp4(
             gb_pre = gb_pre + w13_parts_b[gb_j.begin, gb_tile.begin, 0, gb_c, :]
         # [block 4, half 2, up/gate 2, m 8] -> [block, m, half, up/gate]
         gb_up, gb_gate = hl.split(gb_pre.reshape(4, 2, 2, 8).permute(0, 3, 1, 2))
+        gb_gate = torch.clamp(gb_gate, max=10.0)
+        gb_up = torch.clamp(gb_up, min=-10.0, max=10.0)
         gb_act = (gb_gate * torch.sigmoid(gb_gate) * gb_up).reshape(64)
         routed_act_b[gb_j.begin, 0, gb_tile.begin * 64 + hl.arange(64)] = gb_act.to(
             torch.bfloat16
@@ -520,13 +527,13 @@ def compile_kernel(args: tuple):
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)
 
 
-def _case(w: dict, seed: int, partial, group_name) -> tuple:
+def _case(w: dict, seed: int, partial, group_name, x_scale: float = 1.0) -> tuple:
     """A draft row, a residual of the MoE output's scale (so that the check sees the
     MoE's bits through the norm), a norm weight, the output, the kernel's
     arguments."""
     device = w["bias"].device
     g = torch.Generator(device=device).manual_seed(seed)
-    x = torch.randn(1, HIDDEN, generator=g, device=device).bfloat16()
+    x = (x_scale * torch.randn(1, HIDDEN, generator=g, device=device)).bfloat16()
     residual = (0.02 * torch.randn(1, HIDDEN, generator=g, device=device)).bfloat16()
     norm_w = (1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device)).bfloat16()
     out = torch.empty(1, HIDDEN, device=device, dtype=torch.bfloat16)
@@ -540,8 +547,9 @@ def _case(w: dict, seed: int, partial, group_name) -> tuple:
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
-    """Rank-dependent weights (``_setup.mtp_moe_weights``) and rows; four
-    back-to-back launches with changing inputs (no host synchronization), each
+    """Rank-dependent weights (``_setup.mtp_moe_weights``) and rows; five
+    back-to-back launches with changing inputs (no host synchronization; the last's
+    rows are 8x larger, past the SwiGLU limit), each
     against ``_setup.mtp_moe_reference``: the top-8 ids as sets, this rank's
     partial, and the output (the all-reduce of every rank's reference partial in
     rank order, the residual add, the RMSNorm; ``_qwen3_5_tp4.all_reduce_norm``);
@@ -551,6 +559,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     w = _setup.mtp_moe_weights(seed=rank, device=device)
     partial = symmetric_buffer(*symmetric_partial_spec(1), group.group_name, device)
     cases = [_case(w, 100 + seed, partial, group.group_name) for seed in range(4)]
+    # rows 8x larger: a share of the routed and shared gate / up values exceeds the
+    # SwiGLU limit, so the clamps are checked
+    cases.append(_case(w, 104, partial, group.group_name, x_scale=8.0))
     torch.cuda.synchronize()
     dist.barrier()
     ids, partials = [], []

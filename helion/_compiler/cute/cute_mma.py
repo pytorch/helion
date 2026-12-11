@@ -147,6 +147,7 @@ from .grouped_row_union import physical_schedule
 from .grouped_row_union import resident_ctas_supported
 from .grouped_row_union import schedule_supported as row_union_schedule_supported
 from .grouped_static_tail import analyze_grouped_static_tail
+from .loop_nesting import k_loop_branches
 from .loop_nesting import k_loop_in_a_loop
 from .matmul_utils import _cute_matmul_reread_unsafe
 from .matmul_utils import analyze_direct_grouped_n_loads
@@ -9114,6 +9115,11 @@ def analyze_tcgen05_grouped_worklist(
                     device_ir=device_ir,
                 )
                 if proof is None or not proof.is_worklist:
+                    continue
+                # Code generation refuses a K loop under a branch the device
+                # decides (``_k_loop_is_nested``).
+                branches = k_loop_branches(device_ir.graphs, node.graph)
+                if not all(map(_config_picks_the_side, branches)):
                     continue
                 # Code generation replaces a worklist's scalar scaffolding by
                 # constants and takes no worklist whose scaffolding feeds a

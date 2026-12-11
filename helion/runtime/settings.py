@@ -131,6 +131,11 @@ def _env_get_optional_float(var_name: str) -> float | None:
         raise ValueError(f"{var_name} must be a float, got {value!r}") from err
 
 
+def _env_get_float(var_name: str, default: float) -> float:
+    result = _env_get_optional_float(var_name)
+    return default if result is None else result
+
+
 def _env_get_bool(var_name: str, default: bool) -> bool:
     return _parse_env_bool(var_name, os.environ.get(var_name), default)
 
@@ -517,6 +522,9 @@ class _Settings:
     distributed: bool = dataclasses.field(
         default_factory=functools.partial(_env_get_bool, "HELION_DISTRIBUTED", False)
     )
+    wait_deadline_s: float = dataclasses.field(
+        default_factory=functools.partial(_env_get_float, "HELION_WAIT_DEADLINE_S", 0.0)
+    )
     autotune_log_level: int = dataclasses.field(default_factory=_get_autotune_log_level)
     autotune_log: str | None = dataclasses.field(default_factory=_get_autotune_log_path)
     autotune_log_details: bool = dataclasses.field(
@@ -637,6 +645,9 @@ class _Settings:
     )
     megakernel_timeline: str | None = dataclasses.field(
         default_factory=_get_megakernel_timeline
+    )
+    megakernel_timeline_steps: int = dataclasses.field(
+        default_factory=functools.partial(_env_get_int, "HELION_TIMELINE_STEPS", 0)
     )
     output_origin_lines: bool = dataclasses.field(
         default_factory=functools.partial(
@@ -909,6 +920,15 @@ class Settings(_Settings):
         "autotune_force_persistent": (
             "If True, restrict pid_type choices to persistent kernels only during config selection. "
             "Set HELION_AUTOTUNE_FORCE_PERSISTENT=1 to force persistent kernel autotuning globally."
+        ),
+        "wait_deadline_s": (
+            "Seconds a CTA's in-band cross-GPU wait (the vote loop of a peer "
+            "load's poll) may spin before it faults: once the device's wait record "
+            "is armed (``helion.runtime.arm_wait_record``), the first CTA past the "
+            "deadline writes the record (``helion.runtime.read_wait_record``) and "
+            "the kernel traps; unarmed, the wait restarts its clock. 0 (default) "
+            "bounds nothing and emits no code. Set HELION_WAIT_DEADLINE_S=S or pass "
+            "wait_deadline_s=S to helion.kernel."
         ),
         "distributed": (
             "Force distributed compilation behavior (persistent-only PID types, signal-pad SM "
@@ -1232,6 +1252,22 @@ class Settings(_Settings):
             "config is used as usual. "
             "HELION_LOGS=timeline sets it to ./helion_timeline/timeline and logs "
             "the paths written."
+        ),
+        "megakernel_timeline_steps": (
+            "With megakernel_timeline set, K > 0 makes a Gluon ring megakernel's "
+            "partitions stamp too: per task, the body's task_take, acc_take and "
+            "the bookkeeping after the task (its last release sync done, release "
+            "atomic issued and wait spin ended, until the next task), the "
+            "claimer's task_put, the producers' readiness waits and the MMA "
+            "partition's acc_commit; per ring step of a task's first K (each "
+            "channel), each producer reaching the step and issuing its loads, "
+            "the consumer's full wait ending, a scaled dot's block scales put and "
+            "the dot issued. The files gain part and step lines "
+            "(helion.runtime.timeline.load reads them back). It costs a few "
+            "relaxed atomics a step in each partition: compare times within a "
+            "timeline. 0 (the "
+            "default) leaves the generated code as without it. "
+            "Set HELION_TIMELINE_STEPS=K."
         ),
         "output_origin_lines": (
             "If True, annotate generated code with source-origin comments. "

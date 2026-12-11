@@ -1088,7 +1088,7 @@ class TestConfigAPI(TestCase):
                 (
                     helion.Config(
                         cross_loop_pipeline="dynamic",
-                        cross_loop_tmem_prefetch=[True],
+                        cross_loop_tmem_prefetch=[4],
                         pid_type="persistent_blocked",
                     ),
                     False,
@@ -1096,14 +1096,14 @@ class TestConfigAPI(TestCase):
                 (
                     helion.Config(
                         cross_loop_pipeline="dynamic",
-                        cross_loop_tmem_prefetch=[True],
+                        cross_loop_tmem_prefetch=[4],
                         pid_type="persistent_blocked",
                     ),
                     True,  # the autotuner's fixing path drops them the same way
                 ),
                 (
                     helion.Config(
-                        cross_loop_tmem_prefetch=[True], pid_type="persistent_blocked"
+                        cross_loop_tmem_prefetch=[4], pid_type="persistent_blocked"
                     ),
                     False,
                 ),
@@ -1113,7 +1113,7 @@ class TestConfigAPI(TestCase):
                 self.assertNotIn("cross_loop_pipeline", config)
                 self.assertEqual(config.get("cross_loop_tmem_prefetch", []), [])
                 self.assertIn(
-                    "cross_loop_tmem_prefetch=[True]: this kernel",
+                    "cross_loop_tmem_prefetch=[4]: this kernel",
                     "\n".join(logs.output),
                 )
 

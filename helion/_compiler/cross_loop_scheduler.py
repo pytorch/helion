@@ -1043,6 +1043,9 @@ class StaticPipelinePlan:
     trailing_roots: frozenset[int] = frozenset()
     # Per-key cross-rank counters for the peer dependencies no edge carries.
     peer_counters: tuple[ReadinessCounterPlan, ...] = ()
+    # The first roots run at entry, before the grid wait (pre-wait loops: no
+    # dependencies), not on the schedule: not resident, and no slots.
+    pre_wait_roots: int = 0
     # Why each obligation a root barrier covers has no readiness counter.
     barrier_reasons: Mapping[DependencyObligation, str] = dataclasses.field(
         default_factory=dict, compare=False
@@ -1102,7 +1105,7 @@ class StaticPipelinePlan:
     def resident_roots(self) -> tuple[int, ...]:
         return tuple(
             root
-            for root in range(len(self.execution_orders))
+            for root in range(self.pre_wait_roots, len(self.execution_orders))
             if root not in self.continuation_roots
         )
 
@@ -1157,6 +1160,8 @@ class StaticPipelinePlan:
         return sum(self._padded_task_count(index) for index in range(root))
 
     def _padded_task_count(self, root: int) -> int:
+        if root < self.pre_wait_roots:
+            return 0
         tasks = self.execution_orders[root].task_count
         return -(-tasks // self.worker_count) * self.worker_count
 
@@ -3204,6 +3209,7 @@ def _try_finalize_pipeline_proposal(
     dispatch_mode: CrossLoopDispatchMode,
     trailing_roots: frozenset[int],
     charge: Callable[[int], bool],
+    pre_wait_roots: int = 0,
 ) -> StaticPipelinePlan | None:
     """Freeze one canonical placement, then lower its final counters."""
     emitted_continuations = _emitted_final_arrival_continuations(
@@ -3255,6 +3261,7 @@ def _try_finalize_pipeline_proposal(
             root_barrier_edges=root_barrier_edges,
             dispatch_mode=dispatch_mode,
             trailing_roots=trailing_roots,
+            pre_wait_roots=pre_wait_roots,
         )
     except (ValueError, exc.CrossLoopSchedulingError):
         return None
@@ -3329,8 +3336,11 @@ def build_static_pipeline_plan(
     continuation_ineligible_roots: frozenset[int] = frozenset(),
     prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
     cross_loop_dispatch_mode: CrossLoopDispatchMode = "static",
+    pre_wait_roots: int = 0,
 ) -> StaticPipelinePlan:
-    """Derive all generic readiness strategies without inspecting root bodies."""
+    """Derive all generic readiness strategies without inspecting root bodies.
+    The first ``pre_wait_roots`` roots run before the grid wait, off the
+    schedule (``StaticPipelinePlan.pre_wait_roots``)."""
     if cross_loop_dispatch_mode not in ("static", "claimed", "dynamic"):
         raise ValueError(
             f"invalid cross-loop dispatch mode {cross_loop_dispatch_mode!r}"
@@ -3444,6 +3454,7 @@ def build_static_pipeline_plan(
             dispatch_mode=dispatch_mode,
             trailing_roots=trailing_roots,
             charge=charge,
+            pre_wait_roots=pre_wait_roots,
         )
 
     def finalize_plan(

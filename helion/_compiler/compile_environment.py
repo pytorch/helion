@@ -311,11 +311,21 @@ def _concrete_tensor_base_is_aligned(value: object) -> bool:
     return tensor_descriptor_runtime_alignment_signature(value)[0]
 
 
-def _concrete_tensor_satisfies_alignment_guard(
-    value: object, requires_zero_storage_offset: bool
-) -> bool:
+# The mode of an alignment guard on an input's storage base
+# (``CompileEnvironment.tensor_descriptor_alignment_keys``), beside False (the
+# input's base) and True (its base, at a zero storage offset).
+STORAGE_BASE_ALIGNMENT = "storage_base"
+
+
+def _concrete_tensor_satisfies_alignment_guard(value: object, mode: bool | str) -> bool:
+    if mode == STORAGE_BASE_ALIGNMENT:
+        return (
+            isinstance(value, torch.Tensor)
+            and type(value).__name__ not in ("FakeTensor", "FunctionalTensor")
+            and value.untyped_storage().data_ptr() % 16 == 0
+        )
     aligned, zero_storage_offset = tensor_descriptor_runtime_alignment_signature(value)
-    return aligned and (not requires_zero_storage_offset or zero_storage_offset)
+    return aligned and (not mode or zero_storage_offset)
 
 
 # Wrapper factories whose result is a fresh allocation (new storage starting
@@ -997,7 +1007,8 @@ class CompileEnvironment:
         self._binds_outer_trace_inputs = False
         # With ``Backend.orders_overlapping_inputs``: the fake storage id of
         # each tensor argument that overlaps an earlier one at runtime, mapped
-        # to that one's, for the barrier walks (``_storage_ids``).
+        # to that one's, for the barrier walks (``_storage_ids``) and the tile
+        # dependencies (one allocation, ``DeviceIRAnalysis.tile_accesses``).
         self.input_storage_aliases: dict[int, int] = {}
         # Host integer helpers such as cdiv/next_power_of_2 deliberately return
         # unbacked SymInts during tracing. Preserve the config expression beside
@@ -1127,12 +1138,15 @@ class CompileEnvironment:
         self.tensor_descriptor_layout_guards: dict[
             Source, TensorDescriptorLayoutGuard
         ] = {}
-        # By ``tensor_descriptor_alignment_key``: one guard for an input's own
-        # accesses and one for the views derived from it.
+        # By ``tensor_descriptor_alignment_keys``: one guard for an input's own
+        # accesses, one for the views derived from it at a constant traced
+        # storage offset and one for its storage base.
         self.tensor_descriptor_alignment_guards: dict[
-            tuple[Source, bool], TensorDescriptorAlignmentGuard
+            tuple[Source, bool | str], TensorDescriptorAlignmentGuard
         ] = {}
-        self.bound_tensor_descriptor_alignments: dict[tuple[Source, bool], bool] = {}
+        self.bound_tensor_descriptor_alignments: dict[
+            tuple[Source, bool | str], bool
+        ] = {}
         self.runtime_input_specializations: dict[str, RuntimeInputSpecialization] = {}
         # Original inputs/proxies are retained only until frontend compilation
         # completes. Identity witnesses never become serialized cache-key data.
@@ -1209,6 +1223,13 @@ class CompileEnvironment:
         # hl.pdl_* ops in source order, run at kernel entry or exit.
         self.pdl_entry: list[str] = []
         self.pdl_exit: list[str] = []
+        # Top-level loops ahead of the entry hl.pdl_wait() (pre-wait loops: the
+        # first roots, prefetch-only), and how many of them run at entry before
+        # the wait (0 where the wait is not emitted: they stay ordinary roots),
+        # at ``pdl_entry[pdl_pre_wait_at]``.
+        self.pdl_pre_wait_loops: int = 0
+        self.pdl_pre_wait_roots: int = 0
+        self.pdl_pre_wait_at: int = 0
         # The root a trigger between top-level loops precedes (it also stays in
         # ``pdl_exit``, where a kernel that cannot place it runs it).
         self.pdl_trigger_root: int | None = None
@@ -1667,12 +1688,12 @@ class CompileEnvironment:
         # the address rounded down.  Other tensor-descriptor backends retain
         # their existing legality checks and must not acquire this runtime
         # specialization.
-        alignment_key = (
-            self.tensor_descriptor_alignment_key(fake_tensor)
+        alignment_keys = (
+            self.tensor_descriptor_alignment_keys(fake_tensor)
             if self.backend.uses_triton_compiler and self.device.type in ("cuda", "xpu")
-            else None
+            else ()
         )
-        if alignment_key is not None:
+        for alignment_key in alignment_keys:
             alignment_guard = self.tensor_descriptor_alignment_guards.setdefault(
                 alignment_key, TensorDescriptorAlignmentGuard()
             )
@@ -1709,12 +1730,18 @@ class CompileEnvironment:
         """Key the bound kernel on the base alignment of an input a prefetch
         can read as TMA boxes: its tensor map needs a 16-byte aligned base on
         every launch, and nothing else (a prefetch of a view derived from the
-        input too keys the input's own guard)."""
-        source = self.tensor_descriptor_alignment_source(fake_tensor)
-        if source is not None:
+        input too keys the input's own guard, and the storage bases its
+        ``tensor_descriptor_alignment_keys`` name)."""
+        for key in self._prefetch_alignment_keys(fake_tensor):
             self.tensor_descriptor_alignment_guards.setdefault(
-                (source, False), TensorDescriptorAlignmentGuard()
+                key, TensorDescriptorAlignmentGuard()
             ).prefetch = True
+
+    def _prefetch_alignment_keys(
+        self, fake_tensor: torch.Tensor
+    ) -> tuple[tuple[Source, bool | str], ...]:
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+        return ((keys[0][0], False), *keys[1:]) if keys else ()
 
     def register_native_packed_mxfp8_guard(self, fake_tensor: torch.Tensor) -> None:
         """Key the bound kernel on what the native packed MXFP8 lowering
@@ -1725,30 +1752,29 @@ class CompileEnvironment:
         source = self.tensor_input_source(fake_tensor)
         if source is not None and source in self.tensor_descriptor_layout_guards:
             self.tensor_descriptor_layout_guards[source].native_packed_mxfp8 = True
-        alignment_key = self.tensor_descriptor_alignment_key(fake_tensor)
-        if (
-            alignment_key is not None
-            and alignment_key in self.tensor_descriptor_alignment_guards
-        ):
-            self.tensor_descriptor_alignment_guards[
-                alignment_key
-            ].native_packed_mxfp8 = True
+        for alignment_key in self.tensor_descriptor_alignment_keys(fake_tensor):
+            if alignment_key in self.tensor_descriptor_alignment_guards:
+                self.tensor_descriptor_alignment_guards[
+                    alignment_key
+                ].native_packed_mxfp8 = True
 
     def prefetch_base_is_aligned(self, fake_tensor: torch.Tensor) -> bool | None:
         """Whether every launch of the bound kernel gives a prefetch of
         ``fake_tensor`` a 16-byte aligned base: the bound kernel's snapshot of
         its owner input, keyed by ``register_prefetch_alignment_guard``; None
         when no guard keys it (no tensor-form prefetch of it)."""
-        source = self.tensor_descriptor_alignment_source(fake_tensor)
-        if source is None:
+        keys = self._prefetch_alignment_keys(fake_tensor)
+        bound = self.bound_tensor_descriptor_alignments
+        if not keys or any(key not in bound for key in keys):
             return None
-        return self.bound_tensor_descriptor_alignments.get((source, False))
+        return all(bound[key] for key in keys)
 
     def tensor_descriptor_base_is_aligned(self, fake_tensor: torch.Tensor) -> bool:
         """Whether a tensor descriptor can prove its runtime base is 16B aligned."""
-        key = self.tensor_descriptor_alignment_key(fake_tensor)
-        if key in self.bound_tensor_descriptor_alignments:
-            return self.bound_tensor_descriptor_alignments[key]
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+        bound = self.bound_tensor_descriptor_alignments
+        if keys and all(key in bound for key in keys):
+            return all(bound[key] for key in keys)
         runtime_value = self.runtime_value_for_tensor(fake_tensor)
         if _concrete_tensor_base_is_aligned(runtime_value):
             return True
@@ -1823,20 +1849,36 @@ class CompileEnvironment:
         """The input whose runtime base ``fake_tensor`` starts a fixed number of bytes past.
 
         A direct input is its own owner at offset zero.  A statically exact
-        view of the storage of exactly one owner input starts the difference
-        of their byte storage offsets past that input's base, so its base
-        residue follows from the owner's bound residue whenever that
-        difference is a constant (with dynamic shapes, both offsets may carry
-        the input's symbolic storage offset).  The input at the storage's
-        start owns the views when there is one.  Layout legality remains a
+        view of the storage of exactly one input starts the difference of
+        their byte storage offsets past that input's base, so its base residue
+        follows from the owner's bound residue whenever that difference is a
+        constant (with dynamic shapes, both offsets may carry the input's
+        symbolic storage offset).  A view of a storage several inputs share
+        has none here: the residue also needs their storage bases
+        (``tensor_descriptor_alignment_keys``).  Layout legality remains a
         separate proof.  ``symbolic_sizes`` also admits a view with symbolic
         sizes and static strides (a dynamic kernel's ``x.view(m, ...)``):
         no size enters the base, which only the register-MMA DAG's
         callers (``cute_tensor_base_is_aligned``) read this way so far.
         """
+        owner = self._tensor_alignment_owner(fake_tensor, symbolic_sizes=symbolic_sizes)
+        if owner is None or len(owner[2]) > 1:
+            return None
+        return owner[0], owner[1]
+
+    def _tensor_alignment_owner(
+        self, fake_tensor: torch.Tensor, *, symbolic_sizes: bool = False
+    ) -> tuple[Source, int, tuple[Source, ...]] | None:
+        """``tensor_alignment_owner``, with the inputs whose storage
+        ``fake_tensor`` may lie in at run time.  Where several inputs share
+        the storage (views of one tensor, under dynamic shapes) the owner is
+        the one whose storage offset ``fake_tensor``'s is a constant distance
+        past, but a later call may pass those inputs in separate storages
+        (the cache key does not tell disjoint aliases from separate
+        allocations), and the view then lies in any one of them."""
         source = self.tensor_input_source(fake_tensor)
         if source is not None and _is_supported_tensor_input_source(source):
-            return source, 0
+            return source, 0, (source,)
         if (
             not (
                 self.settings.static_shapes
@@ -1859,58 +1901,69 @@ class CompileEnvironment:
             )
             return sympy.Mul(expr, tensor.element_size())
 
-        def at_storage_start(tensor: torch.Tensor) -> bool:
-            offset = tensor.storage_offset()
-            return isinstance(offset, int) and offset == 0
-
+        candidates = self._tensor_input_storage_owners(
+            fake_tensor, symbolic_sizes=symbolic_sizes
+        )
         owners = [
-            (candidate, delta, at_storage_start(tensor))
-            for tensor, candidate in self._tensor_input_storage_owners(
-                fake_tensor, symbolic_sizes=symbolic_sizes
-            )
+            (candidate, delta)
+            for tensor, candidate in candidates
             if (
                 # pyrefly: ignore [unsupported-operation]
                 delta := sympy.expand(byte_offset(fake_tensor) - byte_offset(tensor))
             ).is_Integer
-            and _is_supported_tensor_input_source(candidate)
             and id(tensor) not in self._ambiguous_tensor_input_source_ids
         ]
-        # The input at the start of the storage owns its views when there is
-        # one; with symbolic offsets (dynamic shapes), the one at a constant
-        # distance does.
-        owners = [owner for owner in owners if owner[2]] or owners
-        if len(owners) != 1:
+        if len(owners) != 1 or not all(
+            _is_supported_tensor_input_source(candidate) for _, candidate in candidates
+        ):
             return None
-        return owners[0][0], int(owners[0][1])
+        return (
+            owners[0][0],
+            int(owners[0][1]),
+            tuple(candidate for _, candidate in candidates),
+        )
+
+    def tensor_descriptor_alignment_keys(
+        self, fake_tensor: torch.Tensor
+    ) -> tuple[tuple[Source, bool | str], ...]:
+        """The alignment guards a descriptor of ``fake_tensor`` needs, empty
+        when none proves its base 16-byte aligned.
+
+        First its owner's (``_tensor_alignment_owner``, when ``fake_tensor``
+        starts a multiple of 16 bytes past it): the owner's base, and whether
+        ``fake_tensor`` is a view derived from it at a constant traced storage
+        offset.  Such a view's guard also requires the input at a zero storage
+        offset: there the view's storage offset, which the trace fixes, is its
+        distance past the input.  A view whose offset carries the input's
+        symbolic one (dynamic shapes) is a constant distance past the input's
+        base at any offset.  Where several inputs share the storage, then the
+        storage base of each (``STORAGE_BASE_ALIGNMENT``): the view lies that
+        distance past the owner's offset in one of their storages, so its base
+        residue is the distance's when every storage base is aligned."""
+        owner = self._tensor_alignment_owner(fake_tensor)
+        if owner is None or owner[1] % 16 != 0:
+            return ()
+        source, _, candidates = owner
+        key = (
+            source,
+            source != self.tensor_input_source(fake_tensor)
+            and not _storage_offset_is_symbolic(fake_tensor),
+        )
+        if len(candidates) == 1:
+            return (key,)
+        return (key, *((input_, STORAGE_BASE_ALIGNMENT) for input_ in candidates))
 
     def tensor_descriptor_alignment_source(
         self, fake_tensor: torch.Tensor
     ) -> Source | None:
-        """Find the input whose base-alignment predicate applies to ``fake_tensor``.
-
-        A statically exact view starting a constant multiple of 16 bytes past
-        its unique input storage owner (e.g. a row-block slice of a weight) has
-        a 16-byte aligned base exactly when that owner does.  Layout legality
-        remains a separate proof; this only lets the descriptor reuse that
-        owner's runtime alignment guard.
-        """
-        owner = self.tensor_alignment_owner(fake_tensor)
-        if owner is None or owner[1] % 16 != 0:
-            return None
-        return owner[0]
-
-    def tensor_descriptor_alignment_key(
-        self, fake_tensor: torch.Tensor
-    ) -> tuple[Source, bool] | None:
-        """The alignment guard a descriptor of ``fake_tensor`` reuses: its
-        ``tensor_descriptor_alignment_source`` and whether it is a view derived
-        from that input.  Such a view's guard also requires the input at a zero
-        storage offset: there the view's storage offset, which the trace fixes,
-        is its distance past the input."""
-        source = self.tensor_descriptor_alignment_source(fake_tensor)
-        if source is None:
-            return None
-        return source, source != self.tensor_input_source(fake_tensor)
+        """The input whose base-alignment guard a descriptor of
+        ``fake_tensor`` reuses (``tensor_descriptor_alignment_keys``): itself,
+        or the input ``_tensor_alignment_owner`` names for a statically exact
+        view starting a constant multiple of 16 bytes past it (e.g. a
+        row-block slice of a weight).  Layout legality remains a separate
+        proof."""
+        keys = self.tensor_descriptor_alignment_keys(fake_tensor)
+        return keys[0][0] if keys else None
 
     def snapshot_tensor_descriptor_alignments(
         self, root_values: typing.Mapping[str, object]
@@ -1980,8 +2033,9 @@ class CompileEnvironment:
         This is intentionally a positive proof.  Absence from ``input_sources``
         is insufficient: input views and aliases also commonly lack a direct
         source.  Storage identity lets deterministic views of either a proven
-        compiler allocation or one fully stride-specialized, unaliased input
-        share the proof without separately classifying every view operation.
+        compiler allocation or inputs that are all fully stride-specialized
+        (every input owning the storage) share the proof without separately
+        classifying every view operation.
         """
         storage = tensor.untyped_storage()
         if storage in self._invalidated_storage_provenance:
@@ -1990,24 +2044,25 @@ class CompileEnvironment:
             return True
 
         # A view does not have its own replayable input source.  Its layout is
-        # nevertheless fixed when the sole input owning its storage has every
-        # stride explicitly specialized.  Refuse shared input storage: another
-        # input alias has independent metadata (including storage offset), so
-        # blessing the storage from only one tensor would not be a proof.
+        # nevertheless fixed when every input owning its storage has every
+        # stride explicitly specialized: a deterministic view of any of them
+        # takes its strides from specialized ones.  Inputs share a storage
+        # when they are views of one tensor (dynamic shapes trace that
+        # aliasing); each has its own metadata, so each must be specialized,
+        # and an input bound twice has no single source.
         input_aliases = tuple(
             (input_tensor, source)
             for input_tensor, source in self.input_sources.items()
             if input_tensor.untyped_storage() == storage
         )
-        if len(input_aliases) != 1:
-            return False
-        input_tensor, source = input_aliases[0]
-        if id(input_tensor) in self._ambiguous_tensor_input_source_ids:
-            return False
-        return all(
-            TensorPropertySource(source, TensorProperty.STRIDE, dim)
-            in self.specialized_strides
-            for dim in range(input_tensor.ndim)
+        return bool(input_aliases) and all(
+            id(input_tensor) not in self._ambiguous_tensor_input_source_ids
+            and all(
+                TensorPropertySource(source, TensorProperty.STRIDE, dim)
+                in self.specialized_strides
+                for dim in range(input_tensor.ndim)
+            )
+            for input_tensor, source in input_aliases
         )
 
     def known_stride(self, tensor: torch.Tensor, dim: int) -> int | None:
@@ -5422,6 +5477,13 @@ def _symint_sympy_symbol(x: torch.SymInt) -> sympy.Symbol:
 def _symint_free_symbols(x: torch.SymInt) -> set[sympy.Symbol]:
     """Return the free symbols of ``x._sympy_()`` narrowed to ``set[sympy.Symbol]``."""
     return {s for s in x._sympy_().free_symbols if isinstance(s, sympy.Symbol)}
+
+
+def _storage_offset_is_symbolic(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor``'s traced storage offset is a symbolic expression
+    (dynamic shapes) rather than a constant."""
+    offset = tensor.storage_offset()
+    return isinstance(offset, torch.SymInt) and bool(_symint_free_symbols(offset))
 
 
 def _to_sympy(x: int | torch.SymInt | sympy.Expr) -> sympy.Expr:

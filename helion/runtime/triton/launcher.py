@@ -225,6 +225,7 @@ def default_launcher(
     _persistent_state_process_group_name: str | None = None,
     _persistent_state_rank_digest: str | None = None,
     _persistent_state_rank_shares: tuple[int, ...] = (),
+    _wait_record: tuple[int, int] | None = None,
     _timeline: tuple[int, object] | None = None,
     _timeline_register: Callable[[torch.Tensor], object] | None = None,
     _minimum_resident_programs: int = 0,
@@ -315,6 +316,10 @@ def default_launcher(
                     process_group_name=_persistent_state_process_group_name,
                     shares=_persistent_state_rank_shares,
                 )
+            # A bounded wait (``Settings.wait_deadline_s``): ``_wait_record`` is
+            # (the peer state's slot, its word holding the wait record's address).
+            if _wait_record is not None and slot == _wait_record[0]:
+                _bind_wait_record(cast("torch.Tensor", state_args[0]), _wait_record[1])
             # A megakernel_timeline launch: ``_timeline`` is (its state slot, the
             # compiler's metadata); helion.runtime's launcher also passes
             # ``_timeline_register``, which takes the slot's buffer (standalone
@@ -706,8 +711,28 @@ def check_cluster_device(device: torch.device, cluster_size: int) -> None:
 
 
 def get_cluster_capacity(device: torch.device, cluster_size: int) -> int:
-    """How many CTAs of one an SM fit at once in clusters of ``cluster_size``
-    (a GPC's SMs left over by its clusters stay idle).
+    """How many CTAs of one an SM stay resident at once in clusters of
+    ``cluster_size`` (a GPC's SMs left over by its clusters stay idle), also
+    while the GPU's occupancy drains: a dependent placed as a previous kernel's
+    CTAs leave (a PDL handoff, another stream's kernel finishing) gets its
+    clusters one at a time, and a megakernel whose resident workers wait on
+    unplaced ones never lets them in.
+
+    Clusters of odd size take the count of the next even size,
+    ``maxActiveClusters(c + c % 2)``, a lower bound on the clusters a
+    work-conserving placer keeps co-resident in every release order, given
+    that (1) a cluster lives in one GPC, (2) its CTA pairs take whole TPCs and
+    an odd cluster's last CTA one SM of another, (3) a TPC is 2 SMs, (4) the
+    placer places whenever a cluster fits and (5) each CTA takes an SM (with
+    ``num_sm_multiplier`` > 1 several share one: unproven). Per GPC of T TPCs,
+    clusters of 2m + 1 that leave no room touch at most m + 1 TPCs each and
+    leave at most m whole ones free, so at least floor(T / (m + 1)) stay, the
+    even size's count. The exact worst case is at most one cluster a GPC
+    larger (2 on GB300 at size 3), which no driver query can tell. Even sizes
+    compose from whole TPCs in any order: their empty-GPU count is reached.
+    Measured on GB300 (152 SMs, ``clsweep``): clusters of 3 and 5 failed to
+    co-reside at the driver's count in 267 and 258 of 300 handoffs; 7 and every
+    even size never did.
 
     CuTe asks the same of the driver through cutlass-dsl, which Triton and
     Gluon launches do not need, for clusters of up to 16 CTAs
@@ -720,12 +745,14 @@ def get_cluster_capacity(device: torch.device, cluster_size: int) -> int:
     if not 1 <= cluster_size <= MAX_CLUSTER_SIZE:
         raise ValueError(f"clusters of {cluster_size} (1 to {MAX_CLUSTER_SIZE})")
     index = torch.cuda.current_device() if device.index is None else device.index
-    return _cluster_capacity(index, cluster_size)
+    paired = cluster_size + cluster_size % 2 if cluster_size > 1 else 1
+    return _cluster_capacity(index, paired) // paired * cluster_size
 
 
 @functools.cache
 def _cluster_capacity(index: int, cluster_size: int) -> int:
-    """``get_cluster_capacity`` of device ``index``."""
+    """The CTAs clusters of ``cluster_size`` keep resident on an idle device
+    ``index`` (``cuOccupancyMaxActiveClusters``)."""
     device = torch.device("cuda", index)
     cuda_driver = _cuda_driver()
     with _empty_function(device) as function:
@@ -934,6 +961,73 @@ def _get_remote_copy_scratch(
         )
         cache[key] = scratch
     return scratch
+
+
+# A bounded wait's record (``Settings.wait_deadline_s``): host-mapped pinned
+# uint32 words, one record a device.  Words 0-7 take sgl-nvidia-mega's hop error
+# record layout: [magic, kind, site, rank | peer << 8 | row << 16, epoch,
+# elapsed ms, polled tag, deadline ms] (rank and peer 0xFF: the host knows its
+# rank); word 8 arms it (the waits fault only while it is nonzero).
+WAIT_RECORD_WORDS = 16
+WAIT_RECORD_ARMED = 8
+WAIT_RECORD_MAGIC = 0x48455252
+WAIT_KIND_INBAND_POLL = 5
+# Device index -> (host pointer, device pointer); records are never freed.
+_wait_records: dict[int, tuple[int, int]] = {}
+_wait_records_lock = threading.Lock()
+# (device, state pointer, word) of peer states holding their device's record.
+_bound_wait_records: set[tuple[torch.device, int, int]] = set()
+
+
+def wait_record(device: torch.device | int | None = None) -> tuple[int, int]:
+    """(host pointer, device pointer) of ``device``'s wait record, allocated and
+    zeroed once a process (``cuMemHostAlloc``, portable and device-mapped) and
+    never freed: the host reads it with ``ctypes`` and no CUDA call, so it
+    stays readable after a timed-out wait traps.  Raises if CUDA cannot
+    allocate it."""
+    index = torch.cuda._get_device_index(device, optional=True)
+    with _wait_records_lock:
+        record = _wait_records.get(index)
+        if record is not None:
+            return record
+        with torch.cuda.device(index):
+            torch.cuda.init()
+            torch.cuda.current_stream(index)  # the device's primary context
+            cuda = ctypes.CDLL("libcuda.so.1")
+            host = ctypes.c_void_p()
+            # CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP
+            result = cuda.cuMemHostAlloc(
+                ctypes.byref(host), ctypes.c_size_t(4 * WAIT_RECORD_WORDS), 0x3
+            )
+            if result != 0 or not host.value:
+                raise RuntimeError(f"cuMemHostAlloc of a wait record failed: {result}")
+            ctypes.memset(host.value, 0, 4 * WAIT_RECORD_WORDS)
+            device_ptr = ctypes.c_uint64()
+            result = cuda.cuMemHostGetDevicePointer_v2(
+                ctypes.byref(device_ptr), host, 0
+            )
+            if result != 0:
+                raise RuntimeError(
+                    f"cuMemHostGetDevicePointer of a wait record failed: {result}"
+                )
+        record = _wait_records[index] = (host.value, device_ptr.value)
+        return record
+
+
+def _bind_wait_record(state: torch.Tensor, word: int) -> None:
+    """Store the address of the device's wait record in word ``word`` of a
+    peer state, once (at its first launch, which runs eagerly)."""
+    key = (state.device, state.data_ptr(), word)
+    if key in _bound_wait_records:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Helion binds a bounded wait's record on first use; run the kernel "
+            "once before CUDA graph capture"
+        )
+    _, device_ptr = wait_record(state.device)
+    state.view(torch.int64)[word].fill_(device_ptr)
+    _bound_wait_records.add(key)
 
 
 def _get_persistent_state(

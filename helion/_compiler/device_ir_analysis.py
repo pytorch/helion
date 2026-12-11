@@ -265,6 +265,53 @@ def _may_access_memory_unseen(node: torch.fx.Node, state: CompilerState) -> bool
     )
 
 
+def check_pre_wait_loops(
+    device_ir: DeviceIR, env: CompileEnvironment, host: HostFunction
+) -> None:
+    """The contract of the top-level loops ahead of the entry ``hl.pdl_wait()``
+    (the first ``env.pdl_pre_wait_loops`` roots), on every target: they run
+    before the wait, so they read no tensor element (the previous launch may be
+    writing it) and have no effect but L2 prefetches."""
+    if not env.pdl_pre_wait_loops:
+        return
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+    from ..language.reduce_ops import _reduce
+    from ..language.scan_ops import _associative_scan
+    from .loop_dependency_checker import flat_offset_loads
+    from .tile_dependency import owner_roots_by_graph_id
+
+    reads = {memory_ops.load, *flat_offset_loads()}
+    # A reduction's or scan's combine function runs in the roots calling it.
+    callers = {
+        node.args[0]: info.graph_id
+        for info in device_ir.graphs
+        for node in info.graph.nodes
+        if node.op == "call_function" and node.target in (_reduce, _associative_scan)
+    }
+    owners = owner_roots_by_graph_id(device_ir)
+    for info in device_ir.graphs:
+        graph_id = info.graph_id
+        while graph_id in callers:
+            graph_id = callers[graph_id]
+        if not any(root < env.pdl_pre_wait_loops for root in owners[graph_id]):
+            continue
+        for node in info.graph.nodes:
+            if node.op != "call_function" or node.target is memory_ops.prefetch:
+                continue
+            if node.target in reads:
+                what = "it loads a tensor"
+            elif node.target is memory_ops.store or node.target in ATOMIC_OPS:
+                what = "it writes a tensor"
+            elif is_effectful_void_op(node) or _may_access_memory_unseen(
+                node, host.compiler_state
+            ):
+                what = f"it has an effect ({node.target})"
+            else:
+                continue
+            raise exc.PdlPreWaitLoop(what)
+
+
 def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
     """Fake tensor of the buffer a load/store accesses."""
     arg = node.args[0] if node.args else None
@@ -2543,7 +2590,7 @@ class DeviceIRAnalysis:
             return True
 
         hint_roots = {root for root in prefetching - effectful if steers_only(root)}
-        allocation_ids: dict[torch.UntypedStorage, int] = {}
+        allocation_ids: dict[int, int] = {}
         accesses: list[TileAccess] = []
         # The indexing slot of each load and store: codegen numbers them in
         # the order it lowers them (one in a ``while`` condition keeps its
@@ -2555,20 +2602,29 @@ class DeviceIRAnalysis:
             if node.target in (memory_ops.load, memory_ops.store):
                 slots.setdefault(node, slot)
 
-        def allocation_of(
-            fake: torch.Tensor,
-        ) -> tuple[torch.UntypedStorage, int | None] | None:
-            """The local allocation a tensor views and the rank whose copy a
-            peer view reaches (None: this rank's), or None when unknown."""
+        # Tensor arguments that overlap at run time are one allocation
+        # (``CompileEnvironment.input_storage_aliases``, which the binding's
+        # key partitions by), keyed by its first argument's storage.
+        aliases = env.input_storage_aliases
+        overlapping = set(aliases.values())
+
+        def allocation_of(fake: torch.Tensor) -> tuple[int, int | None] | None:
+            """The local allocation a tensor views (``id`` of its storage) and
+            the rank whose copy a peer view reaches (None: this rank's), or
+            None when unknown."""
             source = host.compiler_state.ssa_source(fake)
             if source is None:
                 return None
             storage = source.untyped_storage()
-            return host.compiler_state.peer_views.get(storage, (storage, None))
+            peer = host.compiler_state.peer_views.get(storage, (storage, None))
+            if peer is None:
+                return None  # a peer view of no known owner
+            storage, owner_rank = peer
+            return aliases.get(id(storage), id(storage)), owner_rank
 
         # Allocations some memory op of the kernel writes: a load of this
         # rank's copy of any other one reads one value for the whole launch.
-        written: set[torch.UntypedStorage] = set()
+        written: set[int] = set()
         for graph_analysis in self.graphs:
             for node in graph_analysis.nodes:
                 if node.op == "call_function" and (
@@ -2645,11 +2701,16 @@ class DeviceIRAnalysis:
                     # rank; an unmapped peer view has none (allocation_id
                     # stays -1 and the check below rejects the kernel).
                     allocation = allocation_of(fake)
+                    placed = True
                     if allocation is not None:
                         storage, owner_rank = allocation
                         allocation_id = allocation_ids.setdefault(
                             storage, len(allocation_ids)
                         )
+                        # Each of the overlapping arguments sits where the call
+                        # puts it: the binding fixes its layout, not its offset
+                        # from the others.
+                        placed = storage not in overlapping
 
                     def symbolic_layout_value(
                         value: int | torch.SymInt,
@@ -2670,7 +2731,7 @@ class DeviceIRAnalysis:
                     symbolic_layout = tuple(
                         symbolic_layout_value(value) for value in raw_layout
                     )
-                    layout_is_symbolically_exact = not any(
+                    layout_is_symbolically_exact = placed and not any(
                         _has_unbacked(expression) for expression in symbolic_layout
                     )
                     rank = fake.ndim

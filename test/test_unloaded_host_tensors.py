@@ -998,7 +998,7 @@ def stored_through_copies_in_a_fragments_arm(
 @skipUnlessBackends(["cute"])
 def test_a_copy_that_is_a_fragments_arm_result_has_an_entry() -> None:
     # The computed fragment compiles from copies of the kernel's graphs; the
-    # arm's copy `a` is the arm's result, met before the store through `b`.
+    # arm's copy `a` is no result of the arm, and the store takes it via `b`.
     with mock_cuda_unavailable(), tcgen05_target(), forbid_native_compile():
         code = _code_at(
             stored_through_copies_in_a_fragments_arm,
@@ -1006,7 +1006,7 @@ def test_a_copy_that_is_a_fragments_arm_result_has_an_entry() -> None:
             torch.tensor(3.0),
             block_sizes=[],
         )
-    assert list(_record(code).values()) == [("y", "branch")]
+    assert list(_record(code).values()) == [("y", "store")]
     assert not _placeholders_without_an_entry(code)
 
 

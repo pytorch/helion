@@ -79,9 +79,9 @@ CONFIG = {
     "block_sizes": [16, 64, 16, 64, 16, 64, 16, 64],
     "indexing": _indexing(),
     "range_warp_specializes": [None] * 2 + [True, None] * 4 + [None] * 2,
-    # W_UV's and o_proj's last weight tiles stream into tensor memory ahead of
-    # their tasks' waits.
-    "cross_loop_tmem_prefetch": [True] * 4,
+    # W_UV's 8 weight tiles (all its K steps) and o_proj's last 13 a chunk stream
+    # into tensor memory ahead of their tasks' waits.
+    "cross_loop_tmem_prefetch": [8, 13, 13, 13],
     "num_warps": 4,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",

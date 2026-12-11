@@ -701,6 +701,31 @@ class TritonB200PackedMXFP8Heuristic(AutotunerHeuristic):
         return config
 
 
+def tmem_columns(tiles: Sequence[tuple[int, int]]) -> int:
+    """Tensor-memory columns of allocations live together (``(rows, columns)``
+    each), placed as Triton's allocator does: in order, each at the lowest free
+    column range; a 64-row one takes half of every lane quadrant (row offset 0,
+    else 16), so 64-row ones share columns."""
+    halves: tuple[list[range], list[range]] = ([], [])
+    for rows, columns in tiles:
+        width = columns * -(-rows // 128)
+        options = [halves] if rows > 64 else [(half,) for half in halves]
+        start, i = min((_first_fit(o, width), i) for i, o in enumerate(options))
+        for half in options[i]:
+            half.append(range(start, start + width))
+    return max((r.stop for half in halves for r in half), default=0)
+
+
+def _first_fit(taken: tuple[list[range], ...], width: int) -> int:
+    """The lowest column with ``width`` free columns in each of ``taken``."""
+    starts = sorted({0, *(r.stop for half in taken for r in half)})
+    return next(
+        s
+        for s in starts
+        if all(r.stop <= s or s + width <= r.start for half in taken for r in half)
+    )
+
+
 class TritonH100MatmulHeuristic(AutotunerHeuristic):
     """H100 (sm90) seed for any static (possibly batched) ``MatmulFact`` — a budget/roofline
     ``_matmul_tile`` FORMULA (no lookup) so real GEMMs don't fall back to the catastrophic
@@ -991,7 +1016,9 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
         128 rows costs the SAME as a full-lane one. A byte model divides that by the lanes
         it does not use, so it under-charges every ``bm < 128`` accumulator.
 
-        Columns from separate live accumulators ADD. That is the term whose absence lets a
+        Columns from separate live accumulators ADD, placed as Triton's allocator
+        places them (``tmem_columns``: two 64-row ones share columns, one in each
+        half of the lanes). That is the term whose absence lets a
         seed size a tile off ONE matmul while three are resident: measured, a three-dot
         chunked kernel at chunk 256 emits a config that dies with
         ``OutOfResources: tensor memory, Required: 768, limit 512`` -- exactly
@@ -1010,10 +1037,9 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
         """
         if cls.TMEM_COLUMN_BUDGET is None:
             return 0
-        total = 0
-        for bm, bn in accumulator_tiles:
-            if bm >= cls.TCGEN05_MIN_BM:
-                total += max(1, -(-bm // cls.TMEM_LANES)) * bn
+        total = tmem_columns(
+            [(bm, bn) for bm, bn in accumulator_tiles if bm >= cls.TCGEN05_MIN_BM]
+        )
         for bm, bk, itemsize in lhs_scratch_tiles:
             if bm < cls.TCGEN05_MIN_BM:
                 continue
