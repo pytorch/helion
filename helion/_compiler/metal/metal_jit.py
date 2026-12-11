@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import inspect
@@ -185,6 +187,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -193,6 +196,25 @@ if TYPE_CHECKING:
 _RUNTIME_SCALAR_TYPES: dict[type, str] = {int: "long", float: "float"}
 _NO_SCALARS: Mapping[str, str] = types.MappingProxyType({})
 _NOTHING_APART: Mapping[str, frozenset[str]] = types.MappingProxyType({})
+
+#: The arguments each shader dispatch binds, one list per launch, while
+#: :func:`recording_dispatches` is active.
+_DISPATCHES: contextvars.ContextVar[list[list[object]] | None] = contextvars.ContextVar(
+    "helion_metal_dispatches", default=None
+)
+
+
+@contextlib.contextmanager
+def recording_dispatches() -> Iterator[list[list[object]]]:
+    """Record the arguments every ``@metal_jit`` launch binds while active: the
+    autotuner's timer proves from them which kernel queued before a call the
+    call's shaders run after (``autotune._Session``)."""
+    seen: list[list[object]] = []
+    token = _DISPATCHES.set(seen)
+    try:
+        yield seen
+    finally:
+        _DISPATCHES.reset(token)
 
 
 def metal_jit(fn: Callable[..., object]) -> _MetalKernel:
@@ -334,12 +356,11 @@ class _MetalKernel:
                 key = (*key, *self._run_facts(args))
             self._plans[key] = plan
         fn, dispatched = plan
+        bound = [args[i] for i in dispatched]
+        if (seen := _DISPATCHES.get()) is not None:
+            seen.append(bound)
         bx, by, bz = block_dims
-        fn(
-            *[args[i] for i in dispatched],
-            threads=(gx * bx, gy * by, gz * bz),
-            group_size=block_dims,
-        )
+        fn(*bound, threads=(gx * bx, gy * by, gz * bz), group_size=block_dims)
 
     @functools.cached_property
     def _lane_alias_checks(self) -> tuple[tuple[str, str, bool], ...]:
