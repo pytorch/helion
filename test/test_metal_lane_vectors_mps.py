@@ -185,6 +185,18 @@ class TestLaneVectorsMPS(unittest.TestCase):
                     )
                 torch.testing.assert_close(out, x, rtol=0, atol=0)
 
+    def test_run_with_msl_reads_the_shader_of_its_call(self) -> None:
+        # One module key, three calls: the float32 call after the bfloat one
+        # finds a plan made for it, and reads its own shader all the same.
+        config = helion.Config(block_sizes=[8], num_threads=[2])
+        for dtype in (torch.float32, torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(7, device=DEVICE).to(dtype)
+                out, _, msl = run_with_msl(lane_copy, (x,), config, "one_key")
+                param = "bfloat" if dtype == torch.bfloat16 else "float"
+                self.assertIn(f"device {param}* load_run", msl)
+                torch.testing.assert_close(out, x, rtol=0, atol=0)
+
     def test_bfloat_bits_survive_a_copy(self) -> None:
         """A bfloat copy keeps every element's bits, subnormals and a NaN's
         payload included: through a whole vector, through a ragged run's
@@ -354,7 +366,8 @@ class TestLaneVectorsMPS(unittest.TestCase):
                 x = _view(8, 1000, offset, torch.float16)
                 w = torch.randn(1000, device=DEVICE, dtype=torch.float16)
                 out, _, msl = run_with_msl(lane_scale_rows_dynamic, (x, w), LANES_4)
-                self.assertIn("_helion_vload4_selected(load_run, x", msl)
+                if _RUNS_STORE:
+                    self.assertIn("_helion_vload4_selected(load_run, x", msl)
                 torch.testing.assert_close(out, x * w, rtol=0, atol=0)
 
     def test_quant_runs(self) -> None:

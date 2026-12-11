@@ -63,7 +63,7 @@ def test_offset_rebind_cannot_reuse_base_pointer_shader() -> None:
     # Same underlying buffers and overlap relation, different alignment fact.
     assert kernel._plan_key((128, 1, 1), a, ()) == kernel._plan_key((128, 1, 1), b, ())
     with patch.object(
-        kernel, "_plan", return_value=(lambda *a, **kwargs: None, (0, 1))
+        kernel, "_plan", return_value=(lambda *a, **kwargs: None, (0, 1), "")
     ) as plan:
         for args in (a, b, a):
             kernel.launch((2,), (128, 1, 1), args, ())

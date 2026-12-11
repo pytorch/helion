@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import math
 from typing import TYPE_CHECKING
+from typing import TypeVar
+from typing import overload
 from unittest import mock
 
 import torch
@@ -20,7 +22,10 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
+    from helion._compiler.metal.metal_jit import LaunchPlan
     from helion.runtime.kernel import BoundKernel
+
+_T = TypeVar("_T")
 
 
 def _load(
@@ -36,20 +41,6 @@ def _load(
     args = kernel.normalize_args(*args)
     code = kernel.bind(args).to_code(config)
     return PyCodeCache.load(code, module_key), code, args
-
-
-def _compiled_msl(module: ModuleType) -> str:
-    """The MSL the generated ``module``'s Metal kernel compiled."""
-    # Imported here, on macOS: Linux CI imports the Metal test modules only to
-    # skip them, and they import metal_jit behind a darwin check.
-    from .._compiler.metal.metal_jit import _MetalKernel
-
-    (msl,) = [
-        obj.msl_source
-        for obj in vars(module).values()
-        if isinstance(obj, _MetalKernel) and obj.msl_source is not None
-    ]
-    return msl
 
 
 @helion.kernel(backend="metal", static_shapes=True, fp_contraction=False)
@@ -212,12 +203,55 @@ def run_with_msl(
     """Compile and run ``kernel`` on ``args`` at ``config`` (None: as
     ``BoundKernel.to_code`` picks one, the kernel's own config if it has
     one) through the normal Helion pipeline;
-    return its result, its generated Python and the MSL it compiled.  A new
-    ``module_key`` loads a fresh module, whose MSL is generated anew."""
+    return its result, its generated Python and the MSL of the plan the
+    call dispatched, which an earlier call of the module may have compiled.
+    A new ``module_key`` loads a fresh module, whose MSL is generated anew."""
+    # Imported here, on macOS: Linux CI imports the Metal test modules only to
+    # skip them, and they import metal_jit behind a darwin check.
+    from .._compiler.metal.metal_jit import _MetalKernel
+
     module, code, args = _load(kernel, args, config, module_key)
-    result = getattr(module, kernel.fn.__name__)(*args)
+    recorded = {
+        obj: _RecordedPlans(obj._plans)
+        for obj in vars(module).values()
+        if isinstance(obj, _MetalKernel)
+    }
+    for metal_kernel, plans in recorded.items():
+        metal_kernel._plans = plans
+    try:
+        result = getattr(module, kernel.fn.__name__)(*args)
+    finally:
+        for metal_kernel, plans in recorded.items():
+            metal_kernel._plans = dict(plans)
     torch.mps.synchronize()
-    return result, code, _compiled_msl(module)
+    ((key, plans),) = [(p.key, p) for p in recorded.values() if p.key is not None]
+    return result, code, plans[key][2]
+
+
+class _RecordedPlans(dict["tuple[object, ...]", "LaunchPlan"]):
+    """A Metal kernel's plans, which note the key of the last plan a launch
+    looked up or stored: the plan that launch dispatched."""
+
+    key: tuple[object, ...] | None = None
+
+    @overload
+    def get(
+        self, key: tuple[object, ...], default: None = None, /
+    ) -> LaunchPlan | None: ...
+
+    @overload
+    def get(self, key: tuple[object, ...], default: LaunchPlan, /) -> LaunchPlan: ...
+
+    @overload
+    def get(self, key: tuple[object, ...], default: _T, /) -> LaunchPlan | _T: ...
+
+    def get(self, key: tuple[object, ...], default: object = None, /) -> object:
+        self.key = key
+        return super().get(key, default)
+
+    def __setitem__(self, key: tuple[object, ...], value: LaunchPlan, /) -> None:
+        self.key = key
+        super().__setitem__(key, value)
 
 
 @helion.kernel(backend="metal", static_shapes=True)

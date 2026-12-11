@@ -190,6 +190,11 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from typing import TypeAlias
+
+    #: A launch plan: the kernel function, the positions of the arguments it
+    #: binds and the MSL it was compiled from.
+    LaunchPlan: TypeAlias = tuple[Callable[..., object], tuple[int, ...], str]
 
 #: The MSL type each runtime scalar's Python type binds as.  torch binds a
 #: Python int as 8 bytes and a float as 4.
@@ -229,9 +234,8 @@ class _MetalKernel:
         self._fn = fn
         self._name = fn.__name__
         self.msl_source: str | None = None
-        self._plans: dict[
-            tuple[object, ...], tuple[Callable[..., object], tuple[int, ...]]
-        ] = {}
+        #: The plan of each launch signature, by its key.
+        self._plans: dict[tuple[object, ...], LaunchPlan] = {}
         self._keys_overlaps: bool | None = None
         #: Whether a shader of the kernel has moved straight-line runs
         #: (``MSLKernel.straight_runs``): its plans key on the facts the runs
@@ -355,7 +359,7 @@ class _MetalKernel:
                 # on, never under the key that lacks them.
                 key = (*key, *self._run_facts(args))
             self._plans[key] = plan
-        fn, dispatched = plan
+        fn, dispatched, _ = plan
         bound = [args[i] for i in dispatched]
         if (seen := _DISPATCHES.get()) is not None:
             seen.append(bound)
@@ -505,12 +509,13 @@ class _MetalKernel:
         block_dims: tuple[int, int, int],
         args: tuple[object, ...],
         by_value: tuple[int, ...],
-    ) -> tuple[Callable[..., object], tuple[int, ...]]:
+    ) -> LaunchPlan:
         """Compile the kernel for a new launch signature.
 
-        Returns the kernel function and the positions of the arguments it
-        binds: tensors as buffers and runtime scalars by value, in launch
-        order, which is the order ``_generate_msl_kernel`` numbers their slots in.
+        Returns the kernel function, the positions of the arguments it
+        binds (tensors as buffers and runtime scalars by value, in launch
+        order, which is the order ``_generate_msl_kernel`` numbers their
+        slots in) and the MSL it was compiled from.
         """
         _check_runtime_scalars(args, by_value)
         lib, source = self._compile(args, by_value, block_dims)
@@ -525,14 +530,16 @@ class _MetalKernel:
             # build (``_compile``) is an error in the MSL itself.
             if f"{REDUCTION_NAMESPACE}::{COMPENSATED_SUM}" not in source:
                 raise
-            lib, _ = self._compile(args, by_value, block_dims, compensate_sums=False)
+            lib, source = self._compile(
+                args, by_value, block_dims, compensate_sums=False
+            )
             fn = getattr(lib, self._name)
         dispatched = tuple(
             i
             for i, arg in enumerate(args)
             if i in by_value or isinstance(arg, torch.Tensor)
         )
-        return fn, dispatched
+        return fn, dispatched, source
 
     def _compile(
         self,
