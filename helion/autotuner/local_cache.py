@@ -30,6 +30,7 @@ from .accuracy import keyable_accuracy_check
 from .base_cache import AutotuneCacheBase
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import StrictAutotuneCacheKey
+from .base_cache import _field_text
 from .base_cache import _requires_uncached_tuning
 from .base_cache import _UncachedAutotuneCache
 from .base_search import PopulationBasedSearch
@@ -584,7 +585,7 @@ class LocalAutotuneCache(AutotuneCacheBase):
         key_dict = {
             "type": type(self.key).__name__,
             "fields": {
-                k: str(v)
+                k: _field_text(v)
                 for k, v in vars(self.key).items()
                 if k != "search_policy_hash" or v
             },

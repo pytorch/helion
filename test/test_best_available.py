@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -22,6 +23,8 @@ from helion.autotuner import base_search
 from helion.autotuner import benchmark_provider
 from helion.autotuner.base_cache import LooseAutotuneCacheKey
 from helion.autotuner.base_search import PopulationBasedSearch
+from helion.autotuner.base_search import _code_digest
+from helion.autotuner.base_search import _code_text
 from helion.autotuner.base_search import _normalize_spec_key_str
 from helion.autotuner.config_fragment import Category
 from helion.autotuner.config_fragment import EnumFragment
@@ -47,6 +50,7 @@ from helion.autotuner.pattern_search import PatternSearch
 from helion.exc import InvalidConfig
 from helion.runtime.config import Config
 from helion.runtime.config_cache import ConfigSet
+from helion.runtime.kernel import _persistent_key_text
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_initial_population_strategy
 
@@ -866,7 +870,8 @@ class TestCacheMatching(unittest.TestCase):
             self.assertEqual(entries[0].config.config["block_sizes"], [64, 128])
 
     def test_current_spec_key_is_normalized_str_of_live_key(self):
-        """The live key is compared in exactly the form put() stores it."""
+        """The live key is compared in exactly the form put() stores it: its
+        str as it outlives the process (``CacheKeyBase.field_text``)."""
 
         def epilogue():
             pass
@@ -889,6 +894,12 @@ class TestCacheMatching(unittest.TestCase):
             )
 
         self.assertEqual(hardware, "hw")
+        self.assertEqual(
+            current,
+            _normalize_spec_key_str(
+                _persistent_key_text(str(base_spec_key), base_spec_key)
+            ),
+        )
         self.assertEqual(current, _normalize_spec_key_str(str(base_spec_key)))
         self.assertIn("torch.Size([16])", current)
         self.assertIn("<code>", current)
@@ -1276,6 +1287,45 @@ class TestSpecKeyNormalization(unittest.TestCase):
 
         self.assertEqual(result, raw)
 
+    def test_code_text_is_stripped(self):
+        """A code object as a key that outlives the process prints it
+        normalizes as its raw repr does."""
+
+        def helper(value):
+            return value * 2
+
+        code = helper.__code__
+        stored = f"(({_code_text(code)}, ()), 'outer')"
+        live = f"(({code!r}, ()), 'outer')"
+        self.assertEqual(_normalize_spec_key_str(stored), "((<code>, ()), 'outer')")
+        self.assertEqual(_normalize_spec_key_str(stored), _normalize_spec_key_str(live))
+
+    def test_code_digest_reads_contents_not_place(self):
+        """The digest of a code object is the same for the same function
+        compiled at another line of another file, and differs where the
+        function computes something else: a keyword argument binds by its
+        parameter's name, which the bytecode does not show."""
+        source = "def f(x, a=1, b=2):\n    return x * a + b\n"
+        swapped = "def f(x, b=1, a=2):\n    return x * b + a\n"
+
+        def code_of(text: str, filename: str) -> types.CodeType:
+            namespace: dict[str, object] = {}
+            exec(compile(text, filename, "exec"), namespace)
+            function = namespace["f"]
+            assert isinstance(function, types.FunctionType)
+            return function.__code__
+
+        here = code_of(source, "here.py")
+        there = code_of("\n\n" + source, "there.py")
+        self.assertNotEqual(here, there)
+        self.assertEqual(_code_digest(here), _code_digest(there))
+        self.assertEqual(_code_digest(here), _code_digest(here.replace()))
+        other = code_of(swapped, "here.py")
+        self.assertEqual(other.co_code, here.co_code)
+        self.assertNotEqual(_code_digest(other), _code_digest(here))
+        constant = code_of(source.replace("a + b", "a + b + 3"), "here.py")
+        self.assertNotEqual(_code_digest(constant), _code_digest(here))
+
     def test_end_to_end_matching(self):
         """Test that a stored cache entry with raw code object repr matches
         a current key computed with a different address."""
@@ -1289,8 +1339,11 @@ class TestSpecKeyNormalization(unittest.TestCase):
             _normalize_spec_key_str(current),
         )
 
-    def test_put_stores_raw_spec_key(self):
-        """Test that put() stores the raw specialization_key (with code object reprs)."""
+    def test_put_stores_spec_key_without_addresses(self):
+        """put() stores each key field's text as it outlives the process
+        (``CacheKeyBase.field_text``): a code object by its name and contents,
+        where its repr has its address. A warm start reads it as it reads the
+        raw repr of an entry that an earlier version stored."""
 
         def dummy_fn():
             pass
@@ -1325,9 +1378,13 @@ class TestSpecKeyNormalization(unittest.TestCase):
             data = json.loads(cache_path.read_text())
             spec_key_str = data["key"]["fields"]["specialization_key"]
 
-            # put() stores raw str(v), so code object reprs are present
-            self.assertIn("<code object", spec_key_str)
-            self.assertIn("tensor_spec", spec_key_str)
+            self.assertEqual(spec_key_str, key.field_text("specialization_key"))
+            self.assertIn(f"{_code_text(code_obj)}, 'tensor_spec'", spec_key_str)
+            self.assertNotIn(" at 0x", spec_key_str)
+            self.assertEqual(
+                _normalize_spec_key_str(spec_key_str),
+                _normalize_spec_key_str(str(key.specialization_key)),
+            )
 
     def test_put_stores_acf_aware_flat_config(self):
         """ACF cache keys and stored flat configs use the same flat layout."""
