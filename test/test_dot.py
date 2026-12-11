@@ -891,7 +891,8 @@ class TestDot(RefEagerTestBase, TestCase):
         check_journal = (
             check_code
             and is_cuda()
-            and min_dot_size(DEVICE, x.dtype, y.dtype) == (1, 1, 16)
+            and min_dot_size(DEVICE, x.dtype, y.dtype, mm_reshape_m_1.settings.backend)
+            == (1, 1, 16)
         )
 
         if check_journal:
@@ -1013,7 +1014,8 @@ class TestDot(RefEagerTestBase, TestCase):
         check_journal = (
             check_code
             and is_cuda()
-            and min_dot_size(DEVICE, x.dtype, y.dtype) == (1, 1, 16)
+            and min_dot_size(DEVICE, x.dtype, y.dtype, mm_reshape_k_2.settings.backend)
+            == (1, 1, 16)
         )
 
         if check_journal:
