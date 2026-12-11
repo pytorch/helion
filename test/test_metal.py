@@ -4,6 +4,7 @@ import ast
 import inspect
 import itertools
 import math
+import random
 import re
 import sys
 import textwrap
@@ -25,6 +26,7 @@ from helion._compiler import runtime_tensor_guards
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
 from helion._compiler.metal import buffer_overlap
 from helion._compiler.metal import free_arange
+from helion._compiler.metal import lane_alias
 from helion._compiler.metal import lane_reduction
 from helion._compiler.metal import row_reduction_heuristic
 from helion._compiler.metal.backend import MetalBackend
@@ -47,14 +49,20 @@ from helion._compiler.reduction_strategy import LoopedReductionStrategy
 from helion._compiler.rng_utils import philox_rand_ref
 from helion._testing import import_example
 from helion._testing import onlyBackends
+from helion._testing import pairwise
 from helion._testing import skipIfRefEager
 from helion._testing.inline_asm_kernels import store_between_reductions
+from helion._testing.metal import LAUNCH_KEY_BY_VALUE
+from helion._testing.metal import LAUNCH_KEY_DIMS
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
+from helion._testing.metal import direct_argument
 from helion._testing.metal import explicit_stats
+from helion._testing.metal import flagged_launch_kernel
 from helion._testing.metal import folded_rms_rotary
 from helion._testing.metal import grid_softmax
 from helion._testing.metal import heuristic_seeds
+from helion._testing.metal import launch_key_cases
 from helion._testing.metal import mpp_only
 from helion._testing.metal import mul_add_without_contraction
 from helion._testing.metal import previous_rows
@@ -65,6 +73,7 @@ from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
 from helion._testing.metal import slice_row_sums
 from helion._testing.metal import two_column_sums
+from helion._testing.metal import walked_launch_key
 from helion._testing.metal_multi_root import lane_rows_3
 from helion._testing.metal_multi_root import scale_beside_update_then_read
 from helion._testing.metal_multi_root import sums_after_two_roots
@@ -7761,6 +7770,7 @@ class TestMetalStorageIdentity(unittest.TestCase):
             self.assertTrue(guard(args))
 
     @_needs_ownership_proof
+    @skipIfRefEager("checks the prepared call's guards of a compiled binding")
     def test_fresh_outputs_reuse_the_bound_kernel(self) -> None:
         # Rolling the reductions reloads ``x`` after the store into
         # ``target``, which the storage-disjointness key licenses.
@@ -7771,14 +7781,31 @@ class TestMetalStorageIdentity(unittest.TestCase):
             config=helion.Config(reduction_loops=[256], num_warps=4),
         )
         x = torch.randn(64, 4096, device=DEVICE)
-        for _ in range(8):
-            target = torch.empty(64, device=DEVICE)
-            out = kernel(x, target, False)
+        for _ in range(2):
+            kernel(x, torch.empty(64, device=DEVICE), False)
         (bound,) = kernel._bound_kernels.values()
-        self.assertIn(
-            "tensor_storage_disjoint_matrix_v1",
-            bound.env.runtime_input_specializations,
+        self.assertLessEqual(
+            {"metal_lane_argument_overlap_v3", "tensor_storage_disjoint_matrix_v1"},
+            set(bound.env.runtime_input_specializations),
         )
+        # The prepared call checks the lane overlaps by a fact guard given the
+        # disjoint matrix, which reads only the pairs the matrix leaves open
+        # (none here): no classifier, span or owner check of its own.
+        prepared = kernel._prepared_call
+        self.assertEqual(prepared._extra_guards, ())
+        self.assertEqual(
+            sorted(guard.__qualname__.split(".")[0] for guard in prepared._fact_guards),
+            ["_guard_given_disjoint_storage", "guard"],
+        )
+        with (
+            patch.object(lane_alias, "_classify", side_effect=AssertionError),
+            patch.object(lane_alias, "_span", side_effect=AssertionError),
+            patch.object(lane_alias, "mps_allocator_owns", side_effect=AssertionError),
+        ):
+            for _ in range(6):
+                target = torch.empty(64, device=DEVICE)
+                out = kernel(x, target, False)
+        self.assertIs(kernel._prepared_call, prepared)
         # The proven disjointness keeps the reductions rolled, as configured.
         config = bound._normalized_config_copy(kernel.configs[0])
         self.assertEqual(config.config["reduction_loops"], [256])
@@ -14237,6 +14264,23 @@ def dynamic_rowsum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(
+    backend="metal",
+    static_shapes=True,
+    config=helion.Config(block_sizes=[4], num_threads=[32], num_warps=1),
+)
+def lane_row_scale(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Rows scaled by ``w`` over their sums: each thread walks its slice of
+    a row in a lane loop, so the launch keys its plan on the overlap
+    relations of the arguments."""
+    m, _ = x.size()
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        v = x[tile_m, :]
+        out[tile_m, :] = v * w[None, :] / v.sum(-1)[:, None]
+    return out
+
+
 def _metal_kernel(bound: helion.runtime.kernel.BoundKernel) -> _MetalKernel:
     """The ``@metal_jit`` kernel in a compiled ``bound``'s generated module."""
     assert bound._run is not None
@@ -14398,6 +14442,138 @@ class TestMetalWarmCall(unittest.TestCase):
             exc.BackendUnsupported, "binds runtime scalars as int or float"
         ):
             kernel.launch((2,), (64, 1, 1), (x, out, True, 1.0), (2, 3))
+
+    @_needs_ownership_proof
+    def test_launch_key_matches_the_walks_on_mps_buffers(self) -> None:
+        cases = launch_key_cases(DEVICE)
+        foreign = cases["distinct"][1].untyped_storage().data_ptr()
+        host_alias = torch._C._mps_host_alias_storage
+
+        def foreign_buffer(storage: torch.UntypedStorage) -> torch.UntypedStorage:
+            # A buffer the allocator does not own, as one DLPack brings in.
+            if storage.data_ptr() == foreign:
+                raise RuntimeError("not one of the allocator's buffers")
+            return host_alias(storage)
+
+        names = ("relations", "atomic", "overlaps", "visible_max", "tiles", "spans")
+        # All pairs of the seven flags, as in test_metal_launch_key.py.
+        for *flags, keys_runs in pairwise(
+            **dict.fromkeys((*names, "keys_runs"), (False, True))
+        ):
+            kernel = flagged_launch_kernel(
+                **{name: bool(flag) for name, flag in zip(names, flags, strict=True)}
+            )
+            for owner in (host_alias, foreign_buffer):
+                with patch.object(torch._C, "_mps_host_alias_storage", owner):
+                    for name, args in cases.items():
+                        with self.subTest(flags=flags, owner=owner, case=name):
+                            self.assertEqual(
+                                kernel._launch_key(
+                                    LAUNCH_KEY_DIMS,
+                                    args,
+                                    LAUNCH_KEY_BY_VALUE,
+                                    keys_runs=bool(keys_runs),
+                                ),
+                                walked_launch_key(
+                                    kernel, args, keys_runs=bool(keys_runs)
+                                ),
+                            )
+        # The pass covers the allocator's buffers, not a foreign one.
+        args = cases["distinct"]
+        self.assertIsNotNone(
+            metal_jit._launch_facts(args, LAUNCH_KEY_BY_VALUE, owned=True)
+        )
+        with patch.object(torch._C, "_mps_host_alias_storage", foreign_buffer):
+            self.assertIsNone(
+                metal_jit._launch_facts(args, LAUNCH_KEY_BY_VALUE, owned=True)
+            )
+
+    @_needs_ownership_proof
+    def test_warm_launch_on_allocator_buffers_skips_the_walks(self) -> None:
+        # Positive rows, so the sums the rows divide by are far from zero.
+        gen = torch.Generator().manual_seed(0)
+        w = torch.randn(256, generator=gen)
+        xs = [torch.rand(64, 256, generator=gen) for _ in range(3)]
+        out = lane_row_scale(xs[0].to(DEVICE), w.to(DEVICE))
+        torch.testing.assert_close(
+            out.cpu(), xs[0] * w / xs[0].sum(-1, keepdim=True), rtol=1e-4, atol=1e-4
+        )
+        kernel = _metal_kernel(lane_row_scale._prepared_call.bound)
+        self.assertTrue(kernel._plan_keys_relations)
+        # Fresh inputs and outputs on the allocator's buffers: one pass over
+        # the arguments keys the launch, and it finds the first plan.
+        with (
+            patch.object(metal_jit, "lane_arg_relations", side_effect=AssertionError),
+            patch.object(metal_jit, "_shared_storage", side_effect=AssertionError),
+        ):
+            for x in xs:
+                torch.testing.assert_close(
+                    lane_row_scale(x.to(DEVICE), w.to(DEVICE)).cpu(),
+                    x * w / x.sum(-1, keepdim=True),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+        self.assertEqual(len(kernel._plans), 1)
+
+    @_needs_ownership_proof
+    def test_lane_guards_match_the_classifier(self) -> None:
+        """The lane overlap specialization's prepared guards accept a call
+        exactly when its classifier repeats the expected relations: the
+        standalone guard on any call with the pinned shapes, and the guard
+        given the storage-disjoint matrix on calls that keep that matrix,
+        with views of shared and of separate buffers, empty tensors, and a
+        buffer the allocator does not own."""
+        rng = random.Random(0)
+        buffers = (torch.empty(256, device=DEVICE), torch.empty(256, device=DEVICE))
+
+        def view(length: int) -> torch.Tensor:
+            choice = rng.random()
+            if choice < 0.35:
+                return torch.empty(length, device=DEVICE)
+            offset = rng.randint(0, 24)
+            return buffers[choice < 0.8][offset : offset + length]
+
+        host_alias = torch._C._mps_host_alias_storage
+        checked = given_checked = 0
+        for _ in range(200):
+            lengths = [rng.choice((0, 1, 3, 8, 16)) for _ in range(rng.randint(2, 5))]
+            build = tuple(view(n) for n in lengths)
+            sources = tuple(direct_argument(i) for i in range(len(build)))
+            relations = lane_alias._classify(build)
+            matrix = _disjoint_matrix(build)
+            standalone = lane_alias._prepared_guard(sources, relations)
+            self.assertTrue(standalone(build))
+            try:
+                given = lane_alias._guard_given_disjoint_storage(
+                    sources, relations, sources, matrix
+                )
+            except ValueError as error:
+                # More pairs left open than tensors: the standalone guard.
+                self.assertIn("more pairs left open", str(error))
+                given = None
+            self.assertTrue(given is None or given(build))
+            for _ in range(6):
+                call = tuple(view(n) for n in lengths)
+                foreign = call[rng.randrange(len(call))].untyped_storage().data_ptr()
+
+                def alias(storage: torch.UntypedStorage, ptr: int = foreign) -> object:
+                    if storage.data_ptr() == ptr:
+                        raise RuntimeError("not the allocator's")
+                    return host_alias(storage)
+
+                with patch.object(
+                    torch._C,
+                    "_mps_host_alias_storage",
+                    alias if rng.random() < 0.25 else host_alias,
+                ):
+                    repeats = lane_alias._classify(call) == relations
+                    self.assertEqual(standalone(call), repeats)
+                    checked += 1
+                    if given is not None and _disjoint_matrix(call) == matrix:
+                        self.assertEqual(given(call), repeats)
+                        given_checked += 1
+        self.assertGreater(given_checked, 100)
+        self.assertEqual(checked, 1200)
 
 
 # ---------------------------------------------------------------------------

@@ -82,7 +82,7 @@ def test_replay_overlap_relation_is_in_warm_shader_key():
             metal_jit, "lane_arg_relations", side_effect=[(), ((0, 1, False),), ()]
         ),
         patch.object(
-            kernel, "_plan", return_value=(lambda *a, **kw: None, (0, 1))
+            kernel, "_plan", return_value=(lambda *a, **kw: None, (0, 1), "")
         ) as plan,
     ):
         for _ in range(3):
