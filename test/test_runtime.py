@@ -315,6 +315,9 @@ class TestTritonLauncher(unittest.TestCase):
             multi_processor_count=sum(gpcs),
             shared_memory_per_multiprocessor=per_sm,
             shared_memory_per_block_optin=optin,
+            # The HIP branch sizes the CTA in wavefronts; the model's blocks()
+            # ignores threads (registers cap it), as NVIDIA's does here.
+            warp_size=32,
         )
         argument = MagicMock(spec=torch.Tensor)
         argument.device = torch.device("cuda", 0)
@@ -361,6 +364,13 @@ class TestTritonLauncher(unittest.TestCase):
             patch.object(torch.cuda, "current_stream", lambda _: None),
             patch.object(torch.cuda, "current_device", lambda: 0),
             patch.object(torch.cuda, "get_device_properties", lambda _: properties),
+            # On HIP the same occupancy model answers through the HIP query
+            # (unused elsewhere; the branch that calls it is HIP-only).
+            patch.object(
+                triton_launcher,
+                "_hip_occupancy_blocks",
+                lambda function, threads, shared: blocks(function, threads, shared),
+            ),
         ):
             for columns, cluster_size, expected in (
                 (0, 1, (32, 3, 36)),

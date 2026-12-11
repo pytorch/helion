@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import functools
 import importlib
 import math
@@ -31,6 +32,10 @@ from typing import cast
 import weakref
 
 import torch
+
+# Inline rather than helion._compat: this module must stay importable when
+# exported verbatim into a standalone AOT kernel (see the module docstring).
+_IS_HIP = torch.version.hip is not None
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -627,6 +632,37 @@ def _cuda_driver() -> ModuleType:
         ) from error
 
 
+@functools.lru_cache(1)
+def _hip_runtime_library() -> ctypes.CDLL:
+    """``libamdhip64`` as a ``ctypes.CDLL``, resolved through Triton's own
+    driver lookup: the occupancy query below must be asked of the same HIP
+    runtime that loaded the kernel's function handle (a second runtime
+    instance would not own it).  Triton's resolver raises a ``RuntimeError``
+    listing the paths it tried when it cannot locate the library."""
+    from triton.backends.amd.driver import _get_path_to_hip_runtime_dylib
+
+    return ctypes.CDLL(_get_path_to_hip_runtime_dylib())
+
+
+def _hip_occupancy_blocks(function: int, threads: int, shared: int) -> int:
+    """How many CTAs of ``threads`` with ``shared`` dynamic shared memory fit
+    per CU on Triton's ``function``: ``hipModuleOccupancy-
+    MaxActiveBlocksPerMultiprocessor``, the module-kernel occupancy query
+    (Triton's ROCm driver loads kernels as HIP modules, so its handles go to
+    the module variant directly)."""
+    lib = _hip_runtime_library()
+    blocks = ctypes.c_int(0)
+    err = lib.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+        ctypes.byref(blocks),
+        ctypes.c_void_p(function),
+        threads,
+        ctypes.c_size_t(shared),
+    )
+    if err != 0:
+        raise RuntimeError(f"HIP occupancy query failed: error {err}")
+    return blocks.value
+
+
 @contextlib.contextmanager
 def _empty_function(device: torch.device) -> Iterator[object]:
     """``_EMPTY_PTX``'s function on ``device``, allowed all the dynamic shared
@@ -1096,6 +1132,22 @@ def _validate_resident_program_capacity(
     )
     key = (device, num_warps, shared, cluster_size)
     capacity = cache.get(key)
+    if capacity is None and _IS_HIP and cluster_size <= 1:
+        # HIP has no cuda-bindings: ask libamdhip64's occupancy query of the
+        # same runtime that loaded the kernel (Triton's resolver reports the
+        # error, with the paths it tried, if the library cannot be located).
+        # There are no thread block clusters on this target, so this branch
+        # covers its launches.
+        properties = torch.cuda.get_device_properties(device)
+        # The CTA is num_warps wavefronts, 64 lanes each on CDNA: asking
+        # about num_warps * 32 threads would overstate how many CTAs fit
+        # and pass a spin schedule whose consumers outlive their producers.
+        with torch.cuda.device(device):
+            blocks_per_cu = _hip_occupancy_blocks(
+                int(function), num_warps * int(properties.warp_size), shared
+            )
+        capacity = blocks_per_cu * int(properties.multi_processor_count)
+        cache[key] = capacity
     if capacity is None:
         cuda_driver = _cuda_driver()
         if cluster_size > 1:

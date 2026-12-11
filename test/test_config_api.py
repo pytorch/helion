@@ -2176,19 +2176,20 @@ class TestConfigAPI(TestCase):
         # through the range nor the sum over it masks them again.
         self.assertNotIn("tl.arange(0, 256) < 200", code)
 
-    def test_cross_loop_pipeline_is_barrier_only_on_amd(self) -> None:
+    def test_cross_loop_pipeline_is_barrier_and_static_on_amd(self) -> None:
         with patch("helion._compat.is_hip", return_value=True):
             backend = TritonBackend()
             # Barrier mode lowers to portable Triton (grid barrier plus a
-            # cooperative launch); static/dynamic emit PTX counter waits.
-            self.assertEqual(backend.cross_loop_pipelines(), ("barrier",))
+            # cooperative launch) and static mode's counter waits lower to
+            # acquire-atomic polls; only dynamic keeps PTX waits.
+            self.assertEqual(backend.cross_loop_pipelines(), ("barrier", "static"))
             spec = ConfigSpec(backend=backend)
             self.assertTrue(spec.supports_config_key("cross_loop_pipeline"))
             spec.enable_cross_loop_pipeline(choices=backend.cross_loop_pipelines())
             fragment = spec._flat_fields()["cross_loop_pipeline"]
             self.assertIsInstance(fragment, EnumFragment)
             assert isinstance(fragment, EnumFragment)
-            self.assertEqual(fragment.choices, ("barrier",))
+            self.assertEqual(fragment.choices, ("barrier", "static"))
             # The in-band multi-rank transport is still NVIDIA-only.
             self.assertFalse(spec.supports_config_key("cross_loop_inband_protocol"))
 

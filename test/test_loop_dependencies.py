@@ -333,27 +333,28 @@ class TestTileDependencyBarrierLowering(TestCase):
         fragment = bound.config_spec._flat_fields()["cross_loop_pipeline"]
         self.assertIsInstance(fragment, EnumFragment)
         assert isinstance(fragment, EnumFragment)
-        # The static/dynamic pipelines are Triton codegen (NVIDIA PTX waits);
-        # the CuTe backend and ROCm Triton lower only the grid barrier.
-        self.assertEqual(
-            fragment.choices,
-            ("barrier",)
-            if _get_backend() == "cute" or is_rocm()
-            else ("barrier", "static", "dynamic"),
-        )
+        # The dynamic pipeline is NVIDIA-only Triton codegen (PTX token
+        # waits); ROCm Triton lowers the static pipeline's counter waits to
+        # portable acquire-atomic polls; CuTe lowers only the grid barrier.
+        if _get_backend() == "cute":
+            choices = ("barrier",)
+        elif is_rocm():
+            choices = ("barrier", "static")
+        else:
+            choices = ("barrier", "static", "dynamic")
+        self.assertEqual(fragment.choices, choices)
         self.assertEqual(
             bound.config_spec.default_config()["cross_loop_pipeline"],
             "barrier",
         )
+        rejected = "static" if _get_backend() == "cute" else "dynamic"
         if _get_backend() == "cute" or is_rocm():
-            with self.assertRaisesRegex(
-                exc.InvalidConfig, r"must be one of \('barrier',\), got 'static'"
-            ):
+            with self.assertRaisesRegex(exc.InvalidConfig, rf"got '{rejected}'"):
                 bound.to_code(
                     helion.Config(
                         block_sizes=[8, 8],
                         pid_type="persistent_blocked",
-                        cross_loop_pipeline="static",
+                        cross_loop_pipeline=rejected,
                     )
                 )
 

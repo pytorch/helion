@@ -15,6 +15,7 @@ from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Max as SymbolicMax
 from torch.utils._sympy.functions import Min as SymbolicMin
 
+from .. import _compat
 from .. import exc
 from .._dist_utils import _resolve_process_group
 from .._utils import indexing_uses_tensor_descriptor
@@ -415,6 +416,26 @@ def _wait_for_counter(
     load_fence: bool = True,
 ) -> list[ast.stmt]:
     value = device_function.new_var(prefix, dce=False)
+    device_function.sync_roles[value] = SyncRole("wait")
+    if _compat.is_hip():
+        # No PTX acquire load or warp-sync broadcast on AMD: poll with a
+        # zero-add acquire atomic (the portable Triton read), and reconverge
+        # the threads with the portable CTA barrier.  The batched-wait pass
+        # below recognizes the PTX shape only, so HIP spins stay unbatched
+        # (correct, one extra round trip when several waits share a group).
+        device_function.spin_ends.add(value)
+        poll = f"tl.atomic_add({counter}, 0, sem='acquire', scope='gpu')"
+        return [
+            statement_from_string(f"{value} = {poll}"),
+            create(
+                ast.While,
+                test=expr_from_string(f"{value} != ({target})"),
+                body=[statement_from_string(f"{value} = {poll}")],
+                orelse=[],
+            ),
+            statement_from_string("tl.debug_barrier()"),
+            *(device_function.async_load_fence() if load_fence else []),
+        ]
     sync = device_function.new_var(f"{prefix}_sync", dce=False)
     warp_sync = (
         f"{sync} = tl.inline_asm_elementwise("
@@ -422,7 +443,6 @@ def _wait_for_counter(
         "constraints='=r,r', args=[VEHICLE], dtype=tl.uint32, is_pure=False, pack=1)"
     )
     scalar = warp_sync.replace("VEHICLE", "tl.full([], 0, tl.int32)")
-    device_function.sync_roles[value] = SyncRole("wait")
     device_function.sync_roles[sync] = SyncRole(
         "wait", scalar=statement_from_string(scalar)
     )
@@ -1238,7 +1258,10 @@ def cta_threads(device_function: DeviceFunction) -> int:
 
 
 def _publication_sync(device_function: DeviceFunction) -> ast.stmt:
-    if cta_threads(device_function) != 32:
+    if cta_threads(device_function) != 32 or _compat.is_hip():
+        # HIP has no bar.warp.sync; the portable CTA barrier is what the
+        # multi-thread case already uses (and ROCm launches at least 4 warps,
+        # but a pinned 32-thread config would otherwise take the PTX path).
         return statement_from_string("tl.debug_barrier()")
     sync = device_function.new_var("tile_dependency_publication_sync", dce=False)
     device_function.sync_roles[sync] = SyncRole("release")
@@ -5473,6 +5496,11 @@ def emit_cross_loop_schedule(
 
     def guarded_live_tasks(extent: _GuardedExtent) -> tuple[list[ast.stmt], str]:
         live = device_function.new_var("tile_dependency_live_tasks", dce=False)
+        if _compat.is_hip():
+            # redux.sync proves warp-uniformity to tcgen05's elected issue;
+            # there is no tcgen05 on AMD and the bound is already lane-
+            # uniform, so the raw bound serves.
+            return list(extent.hoisted), extent.live_tasks
         # redux.sync makes the bound provably warp-uniform, so tcgen05 issue
         # inside the task loop stays a single elected thread.
         return [
