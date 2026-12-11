@@ -135,11 +135,12 @@ def test_persistent_example_reaches_the_grouped_tcgen05_family(
         seed.config.get("tcgen05_grouped_mode") == "worklist_nm"
         for seed in spec.compiler_seed_configs
     )
-    # The schedule and its two registered tiles are gone from the program.
+    # The schedule and its schedule-only registrations are gone from the program.
     loop = _root_loop(bound)
     assert isinstance(loop.target, ast.Tuple)
     source = "\n".join(ast.unparse(statement) for statement in bound.host_function.body)
     assert "register_block_size" not in source
+    assert "register_tunable" not in source
     assert "arange" not in source
     # The same tcgen05 grouped program as the per-group tile loop's.
     assert "cute.gemm(" in persistent
@@ -149,8 +150,126 @@ def test_persistent_example_reaches_the_grouped_tcgen05_family(
 _SOURCE = textwrap.dedent(inspect.getsource(grouped_gemm_jagged_persistent.fn))
 _SOURCE = _SOURCE[_SOURCE.index("def ") :]
 
-# (replacements, rewritten): the schedule variants of the example's source.
+# (replacements, rewritten): schedule variants of the live persistent example
+# (stepped ``hl.grid`` + ``group_m`` L2 swizzle).
 _VARIANTS = {
+    "constant_worker_count": (
+        (("helion.runtime.get_num_sm(A_packed.device)", "8"),),
+        True,
+    ),
+    "constant_group_m": (
+        (
+            (
+                'hl.register_tunable(\n        "group_m", helion.autotuner.PowerOfTwoFragment(1, 16, 8)\n    )',
+                "8",
+            ),
+        ),
+        True,
+    ),
+    "modulo_swizzle_row": (
+        (
+            (
+                "pid_in_group - n_tile_idx * group_size_m",
+                "pid_in_group % group_size_m",
+            ),
+        ),
+        True,
+    ),
+    "skips_a_tile": (
+        (
+            (
+                "hl.grid(worker_id, num_group_tiles, num_workers)",
+                "hl.grid(worker_id + 1, num_group_tiles, num_workers)",
+            ),
+        ),
+        False,
+    ),
+    "zero_group_m_tunable": (
+        (
+            (
+                "helion.autotuner.PowerOfTwoFragment(1, 16, 8)",
+                "helion.autotuner.IntegerFragment(0, 16, 8)",
+            ),
+        ),
+        False,
+    ),
+    "wider_row_mask": ((("row_idx < group_end", "row_idx < group_end + 1"),), False),
+    "scaled_store": ((("acc.to(out.dtype)", "(acc * 2).to(out.dtype)"),), False),
+    "row_mask_only_store": (
+        (("extra_mask=valid_2d", "extra_mask=rows_valid[:, None]"),),
+        False,
+    ),
+}
+
+
+_STRIDED_SOURCE = textwrap.dedent(
+    """\
+    def grouped_gemm_jagged_persistent(
+        A_packed: torch.Tensor,
+        B: torch.Tensor,
+        group_offsets: torch.Tensor,
+    ) -> torch.Tensor:
+        num_workers = helion.runtime.get_num_sm(A_packed.device)
+        BLOCK_M = hl.register_block_size(32, 128)
+        BLOCK_N = hl.register_block_size(32, 128)
+        total_M, K = A_packed.shape
+        K2, N = B.shape
+        assert K == K2
+        out = torch.zeros(
+            total_M,
+            N,
+            dtype=torch.promote_types(A_packed.dtype, B.dtype),
+            device=A_packed.device,
+        )
+        G = group_offsets.size(0) - 1
+        for worker_id in hl.grid(num_workers):
+            for g in hl.grid(G):
+                group_start = group_offsets[g]
+                group_end = group_offsets[g + 1]
+                m_size = group_end - group_start
+                if m_size > 0:
+                    num_m_tiles = (m_size + BLOCK_M - 1) // BLOCK_M
+                    num_n_tiles = (N + BLOCK_N - 1) // BLOCK_N
+                    num_group_tiles = num_m_tiles * num_n_tiles
+                    for local_tile in hl.grid(num_group_tiles):
+                        tile_in_group = local_tile * num_workers + worker_id
+                        if tile_in_group < num_group_tiles:
+                            m_tile_idx = tile_in_group % num_m_tiles
+                            n_tile_idx = tile_in_group // num_m_tiles
+                            base_row = group_start + m_tile_idx * BLOCK_M
+                            base_col = n_tile_idx * BLOCK_N
+                            row_idx = base_row + hl.arange(BLOCK_M)
+                            col_idx = base_col + hl.arange(BLOCK_N)
+                            rows_valid = row_idx < group_end
+                            cols_valid = col_idx < N
+                            acc = hl.zeros([BLOCK_M, BLOCK_N], dtype=torch.float32)
+                            for k_tile in hl.tile(K):
+                                k_idx = k_tile.index
+                                a_blk = hl.load(
+                                    A_packed,
+                                    [row_idx, k_idx],
+                                    extra_mask=rows_valid[:, None],
+                                )
+                                b_blk = hl.load(
+                                    B,
+                                    [k_idx, col_idx],
+                                    extra_mask=cols_valid[None, :],
+                                )
+                                acc = torch.addmm(acc, a_blk, b_blk)
+                            valid_2d = rows_valid[:, None] & cols_valid[None, :]
+                            hl.store(
+                                out,
+                                [row_idx, col_idx],
+                                acc.to(out.dtype),
+                                extra_mask=valid_2d,
+                            )
+        return out
+    """
+)
+
+# (replacements, rewritten): classic strided 1-arg ``hl.grid`` + guard variants.
+_STRIDED_VARIANTS = {
+    "row_fastest": ((), True),
     "column_fastest": (
         (
             ("tile_in_group % num_m_tiles", "tile_in_group // num_n_tiles"),
@@ -167,10 +286,6 @@ _VARIANTS = {
         ),
         True,
     ),
-    "constant_worker_count": (
-        (("helion.runtime.get_num_sm(A_packed.device)", "8"),),
-        True,
-    ),
     "skips_a_tile": (
         (
             (
@@ -180,28 +295,26 @@ _VARIANTS = {
         ),
         False,
     ),
-    "wider_row_mask": ((("row_idx < group_end", "row_idx < group_end + 1"),), False),
-    "scaled_store": ((("acc.to(out.dtype)", "(acc * 2).to(out.dtype)"),), False),
-    "row_mask_only_store": (
-        (("extra_mask=valid_2d", "extra_mask=rows_valid[:, None]"),),
-        False,
-    ),
 }
 
 
-@pytest.mark.parametrize("variant", sorted(_VARIANTS))
-def test_schedule_variants(variant: str, tmp_path: Path) -> None:
-    replacements, rewritten = _VARIANTS[variant]
-    source = _SOURCE
+def _run_variant(
+    base_source: str,
+    name: str,
+    replacements: tuple[tuple[str, str], ...],
+    rewritten: bool,
+    tmp_path: Path,
+) -> None:
+    source = base_source
     for old, new in replacements:
         assert source.count(old) == 1, old
         source = source.replace(old, new)
     # Kernels are parsed from their source file.
-    path = tmp_path / f"{variant}.py"
+    path = tmp_path / f"{name}.py"
     path.write_text(
         "import helion\nimport helion.language as hl\nimport torch\n\n" + source
     )
-    spec = importlib.util.spec_from_file_location(f"_persistent_{variant}", path)
+    spec = importlib.util.spec_from_file_location(f"_persistent_{name}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -214,3 +327,17 @@ def test_schedule_variants(variant: str, tmp_path: Path) -> None:
     loop = _root_loop(bound)
     assert isinstance(loop.target, ast.Tuple) == rewritten
     assert bound.config_spec.tcgen05.search_enabled == rewritten
+
+
+@pytest.mark.parametrize("variant", sorted(_VARIANTS))
+def test_schedule_variants(variant: str, tmp_path: Path) -> None:
+    replacements, rewritten = _VARIANTS[variant]
+    _run_variant(_SOURCE, variant, replacements, rewritten, tmp_path)
+
+
+@pytest.mark.parametrize("variant", sorted(_STRIDED_VARIANTS))
+def test_strided_schedule_variants(variant: str, tmp_path: Path) -> None:
+    replacements, rewritten = _STRIDED_VARIANTS[variant]
+    _run_variant(
+        _STRIDED_SOURCE, f"strided_{variant}", replacements, rewritten, tmp_path
+    )

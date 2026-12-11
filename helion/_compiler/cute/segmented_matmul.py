@@ -13,8 +13,11 @@ Two source shapes reach that segment tile space:
   tile_k]`` and the store to the same rows;
 * the hand-rolled persistent worklist (TritonBench's variant): ``for w in
   hl.grid(num_sms)`` around that group loop, whose branch counts the group's
-  ``BLOCK_M x BLOCK_N`` tiles, walks them with ``for t in hl.grid(num_tiles)``
-  strided by the worker count under ``if t * num_sms + w < num_tiles``, and
+  ``BLOCK_M x BLOCK_N`` tiles, walks them either with ``for t in
+  hl.grid(num_tiles)`` strided by the worker count under ``if t * num_sms + w
+  < num_tiles`` or directly with ``for tile in hl.grid(w, num_tiles,
+  num_sms)``, maps each tile index bijectively onto ``(m_idx, n_idx)`` (row-
+  fastest, column-fastest, or L2-grouped with a positive ``group_m``), and
   builds the tile's rows and columns as ``start + m_idx * BLOCK_M +
   hl.arange(BLOCK_M)`` and ``n_idx * BLOCK_N + hl.arange(BLOCK_N)`` with the
   masks ``rows < end`` / ``cols < N`` on both loads and the store. With at
@@ -22,9 +25,10 @@ Two source shapes reach that segment tile space:
   tile's masked rows and columns are loaded as zero and never stored, so the
   program is the per-group tile loop with its schedule spelled out. The
   normalization keeps the group statements and the ``acc.to(out.dtype)``
-  conversion, drops the schedule and the two ``register_block_size`` tiles
-  it indexed with (the grouped scheduler brings its own tiles), and emits the
-  same segment tile space as for the first shape.
+  conversion, drops the schedule and its schedule-only prelude registrations
+  (the two ``register_block_size`` tiles, any positive ``group_m`` tunable,
+  and tile-count helpers derived from them — the grouped scheduler brings its
+  own tiles), and emits the same segment tile space as for the first shape.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ import torch
 
 from ... import language as hl
 from ... import runtime
+from ..._utils import cdiv
 from ..ast_extension import ExtendedAST
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
@@ -47,6 +52,7 @@ from .full_slice_matmul import _global_reference
 from .full_slice_matmul import _global_value
 from .full_slice_matmul import _host_prelude
 from .full_slice_matmul import _input_binding_is_stable
+from .full_slice_matmul import _is_positive_integer_tunable
 from .full_slice_matmul import _tensor_dimension
 
 if TYPE_CHECKING:
@@ -165,6 +171,24 @@ def _grid_loop(
         and not node.orelse
     ):
         return node
+    return None
+
+
+def _stepped_grid_loop(
+    node: ast.AST, host: HostFunction, local_names: set[str]
+) -> tuple[ast.For, ast.expr, ast.expr, ast.expr] | None:
+    """``for NAME in hl.grid(start, end, step):`` with no ``else``."""
+    if (
+        isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and isinstance(node.iter, ast.Call)
+        and _global_value(node.iter.func, host, local_names) is hl.grid
+        and len(node.iter.args) == 3
+        and not node.iter.keywords
+        and not node.orelse
+    ):
+        start, end, step = node.iter.args
+        return node, start, end, step
     return None
 
 
@@ -478,6 +502,7 @@ _MARKERS: tuple[tuple[object, str], ...] = (
     (hl.arange, "_helion_arange"),
     (hl.load, "_helion_load"),
     (hl.zeros, "_helion_zeros"),
+    (torch.clamp_max, "_torch_clamp_max"),
     (torch.float32, "_torch_float32"),
 )
 _COMMUTATIVE = (ast.Add, ast.Mult, ast.BitAnd)
@@ -546,6 +571,41 @@ class _Expand(ast.NodeTransformer):
         dimension = self._dimension(node)
         if dimension is not None:
             return dimension
+        function = _global_value(node.func, self.host, self.local_names)
+        if function is cdiv and len(node.args) == 2 and not node.keywords:
+            numerator = cast("ast.expr", self.visit(node.args[0]))
+            denominator = cast("ast.expr", self.visit(node.args[1]))
+            return ast.BinOp(
+                left=ast.BinOp(
+                    left=ast.BinOp(left=numerator, op=ast.Add(), right=denominator),
+                    op=ast.Sub(),
+                    right=ast.Constant(1),
+                ),
+                op=ast.FloorDiv(),
+                right=_plain(denominator),
+            )
+        if function is torch.clamp and (
+            (
+                len(node.args) == 1
+                and len(node.keywords) == 1
+                and node.keywords[0].arg == "max"
+            )
+            or (
+                len(node.args) == 3
+                and not node.keywords
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value is None
+            )
+        ):
+            limit = node.keywords[0].value if node.keywords else node.args[2]
+            return ast.Call(
+                func=ast.Name(id="_torch_clamp_max", ctx=ast.Load()),
+                args=[
+                    cast("ast.expr", self.visit(node.args[0])),
+                    cast("ast.expr", self.visit(limit)),
+                ],
+                keywords=[],
+            )
         marker = self._marked(node.func)
         self.generic_visit(node)
         if marker is not None:
@@ -662,17 +722,20 @@ def _match_worklist(
     aliases: dict[str, ast.expr],
     tensors: set[str],
     registered: tuple[str, ...],
+    tunables: tuple[str, ...],
     fresh: Callable[[str], str],
 ) -> _SegmentedMatmul | None:
     """The hand-rolled persistent worklist over the segments (module docstring).
 
     The proof expands every local name of the worker, group, tile and
     contraction bodies into the loop targets, the offsets loads, the
-    registered block sizes, the worker count and the tensor dimensions, and
-    compares the expansions (``_key``: modulo the order of ``+`` / ``*`` /
-    ``&`` operands and the direction of ``<``) with the admitted schedule,
-    either linearization of the group's tile grid; every local statement
-    must take part, so nothing else happens in the loops.
+    registered block sizes, any positive ``group_m`` tunable, the worker count
+    and the tensor dimensions, and compares the expansions (``_key``: modulo
+    the order of ``+`` / ``*`` / ``&`` operands and the direction of ``<``)
+    with an admitted schedule (strided or stepped ``hl.grid``; row-fastest,
+    column-fastest, or L2-grouped M-swizzled bijection over the group's tile
+    grid); every local statement must take part, so nothing else happens in
+    the loops.
     """
     if (
         _grid_loop(root, host, local_names) is None
@@ -682,34 +745,55 @@ def _match_worklist(
         or (segments := _match_segments(host, root.body[0], local_names, aliases))
         is None
         or len(registered) != 2
+        or len(tunables) > 1
     ):
         return None
     worker = cast("ast.Name", root.target).id
     *count_statements, tile_loop = segments.condition.body
     counts = _assignments(count_statements)
-    tiles = _grid_loop(tile_loop, host, local_names)
-    if (
-        counts is None
-        or tiles is None
-        or len(tiles.body) != 2
-        or (linear := name_assignment(tiles.body[0])) is None
-        or not isinstance(guard := tiles.body[1], ast.If)
-        or guard.orelse
-        or len(guard.body) < 3
-    ):
+    if counts is None:
         return None
-    local_tile = cast("ast.Name", tiles.target).id
-    tile_count = cast("ast.Call", tiles.iter).args[0]
+    extra_scope: dict[str, ast.expr] = {}
+    extra_local: list[str] = []
+    guard_test: ast.expr | None = None
+    if (tiles := _grid_loop(tile_loop, host, local_names)) is not None:
+        if (
+            len(tiles.body) != 2
+            or (linear := name_assignment(tiles.body[0])) is None
+            or not isinstance(guard := tiles.body[1], ast.If)
+            or guard.orelse
+            or len(guard.body) < 3
+        ):
+            return None
+        tile_target = cast("ast.Name", tiles.target).id
+        tile_count = cast("ast.Call", tiles.iter).args[0]
+        tile_body = guard.body
+        tile = f"({tile_target} * {workers.id} + {worker})"
+        guard_test = guard.test
+        extra_scope[linear[0]] = linear[1]
+        extra_local.append(linear[0])
+    elif (stepped := _stepped_grid_loop(tile_loop, host, local_names)) is not None:
+        tiles, start_arg, end_arg, step_arg = stepped
+        if (
+            not _name(start_arg, worker)
+            or not _name(step_arg, workers.id)
+            or len(tiles.body) < 3
+        ):
+            return None
+        tile_target = cast("ast.Name", tiles.target).id
+        tile_count = end_arg
+        tile_body = tiles.body
+        tile = tile_target
+    else:
+        return None
     # The tile body: definitions around one contraction loop, then the store.
-    loops = [
-        index for index, item in enumerate(guard.body) if isinstance(item, ast.For)
-    ]
+    loops = [index for index, item in enumerate(tile_body) if isinstance(item, ast.For)]
     if len(loops) != 1:
         return None
-    reduction = cast("ast.For", guard.body[loops[0]])
-    store = guard.body[-1]
+    reduction = cast("ast.For", tile_body[loops[0]])
+    store = tile_body[-1]
     definitions = _assignments(
-        statement for statement in guard.body[:-1] if statement is not reduction
+        statement for statement in tile_body[:-1] if statement is not reduction
     )
     if (
         definitions is None
@@ -766,17 +850,19 @@ def _match_worklist(
     # The schedule's local names, bound once each and shadowing nothing.
     local = [
         *counts,
-        linear[0],
+        *extra_local,
         *(name for name in definitions if name != acc),
         *(name for name in inner if name != acc),
     ]
-    targets = {worker, segments.group, local_tile, contraction}
-    reserved = tensors | set(registered) | targets | {workers.id, *prefix}
+    targets = {worker, segments.group, tile_target, contraction}
+    reserved = (
+        tensors | set(registered) | set(tunables) | targets | {workers.id, *prefix}
+    )
     if len(set(local)) != len(local) or len(targets) != 4 or set(local) & reserved:
         return None
     expand = _Expand(
-        {**aliases, **prefix, **counts, linear[0]: linear[1], **definitions, **inner},
-        tensors | set(registered) | {workers.id, acc},
+        {**aliases, **prefix, **counts, **extra_scope, **definitions, **inner},
+        tensors | set(registered) | set(tunables) | {workers.id, acc},
         tensors,
         contraction,
         host,
@@ -802,21 +888,59 @@ def _match_worklist(
     rhs, (rhs_k_index, columns), columns_mask = rhs_access
     block_m, block_n = blocks
     n = f"_dim_{rhs}_1"
-    tile = f"({local_tile} * {workers.id} + {worker})"
     start = f"{segments.offsets}[{segments.group}]"
     end = f"{segments.offsets}[{segments.group} + 1]"
     m_tiles = f"(({end} - {start} + {block_m} - 1) // {block_m})"
     n_tiles = f"(({n} + {block_n} - 1) // {block_n})"
-    # Row-fastest or column-fastest linearization of the group's tile grid.
-    for m_index, n_index in (
-        (f"{tile} % {m_tiles}", f"{tile} // {m_tiles}"),
-        (f"{tile} // {n_tiles}", f"{tile} % {n_tiles}"),
-    ):
+    # Admitted bijections of ``tile in [0, m_tiles * n_tiles)`` onto the
+    # group's ``(m_index, n_index)`` tile grid: row-fastest, column-fastest,
+    # or L2-grouped M-swizzled with a provably positive ``group_m``.
+    candidates: list[tuple[str | None, str, str]] = [
+        (None, f"{tile} % {m_tiles}", f"{tile} // {m_tiles}"),
+        (None, f"{tile} // {n_tiles}", f"{tile} % {n_tiles}"),
+    ]
+    if tunables:
+        group_candidates = [tunables[0]]
+    else:
+        group_candidates = list(
+            dict.fromkeys(
+                str(value.value)
+                for value in (
+                    *aliases.values(),
+                    *counts.values(),
+                    *definitions.values(),
+                )
+                if isinstance(value, ast.Constant)
+                and type(value.value) is int
+                and value.value > 0
+            )
+        )
+    for group_m in group_candidates:
+        pid_per_group = f"({group_m} * {n_tiles})"
+        first_m = f"(({tile} // {pid_per_group}) * {group_m})"
+        group_size_m = f"_torch_clamp_max(({m_tiles} - {first_m}), {group_m})"
+        pid_in_group = f"({tile} % {pid_per_group})"
+        n_idx = f"({pid_in_group} // {group_size_m})"
+        candidates.extend(
+            (
+                (
+                    group_m,
+                    f"({first_m} + ({pid_in_group} - {n_idx} * {group_size_m}))",
+                    n_idx,
+                ),
+                (group_m, f"({first_m} + ({pid_in_group} % {group_size_m}))", n_idx),
+            )
+        )
+    matched_group_m: str | None = None
+    for candidate_group_m, m_index, n_index in candidates:
         row_template = f"{start} + {m_index} * {block_m} + _helion_arange({block_m})"
         column_template = f"{n_index} * {block_n} + _helion_arange({block_n})"
         if _equal(rows, row_template) and _equal(columns, column_template):
+            matched_group_m = candidate_group_m
             break
     else:
+        return None
+    if tunables and matched_group_m != tunables[0]:
         return None
     rows_valid = f"({row_template}) < {end}"
     columns_valid = f"({column_template}) < {n}"
@@ -827,7 +951,10 @@ def _match_worklist(
         and _equal(rows_mask, f"({rows_valid})[:, None]")
         and _equal(columns_mask, f"({columns_valid})[None, :]")
         and _equal(expand.expand(tile_count), f"{m_tiles} * {n_tiles}")
-        and _equal(expand.expand(guard.test), f"{tile} < {m_tiles} * {n_tiles}")
+        and (
+            guard_test is None
+            or _equal(expand.expand(guard_test), f"{tile} < {m_tiles} * {n_tiles}")
+        )
         and _equal(store_rows, row_template)
         and _equal(store_columns, column_template)
         and _equal(
@@ -842,18 +969,30 @@ def _match_worklist(
         and _fresh_output(host, local_names, aliases, output, lhs, rhs)
     ):
         return None
-    removed = tuple(
-        statement
-        for statement in host.body
-        if (assigned := name_assignment(statement)) is not None
-        and assigned[0] in registered
-    )
-    # Nothing but the replaced loop reads the registered block sizes.
+    schedule_only: set[str] = set(registered) | set(tunables)
+    seen_schedule_targets: set[str] = set()
+    removed_list: list[ast.stmt] = []
+    for statement in host.body[: host.body.index(root)]:
+        assigned = name_assignment(statement)
+        if assigned is not None and (
+            assigned[0] in schedule_only
+            or any(
+                isinstance(node, ast.Name) and node.id in schedule_only
+                for node in ast.walk(assigned[1])
+            )
+        ):
+            if assigned[0] in tensors or assigned[0] in seen_schedule_targets:
+                return None
+            seen_schedule_targets.add(assigned[0])
+            schedule_only.add(assigned[0])
+            removed_list.append(statement)
+    removed = tuple(removed_list)
+    # Nothing but the replaced loop reads the schedule-only prelude bindings.
     for statement in host.body:
         if statement is root or statement in removed:
             continue
         if any(
-            isinstance(node, ast.Name) and node.id in registered
+            isinstance(node, ast.Name) and node.id in schedule_only
             for node in ast.walk(statement)
         ):
             return None
@@ -924,19 +1063,31 @@ def normalize_segmented_matmuls(host: HostFunction) -> bool:
     if env.backend_name != "cute" or not env.settings.cute_segmented_matmul_tiling:
         return False
     local_names = _bound_names(host)
-    prelude = _host_prelude(host, local_names, allow_block_size_registration=True)
+    prelude = _host_prelude(
+        host,
+        local_names,
+        allow_block_size_registration=True,
+        allow_tunable_registration=True,
+    )
     if prelude is None:
         return False
     roots = [statement for statement in host.body if isinstance(statement, ast.For)]
     if len(roots) != 1:
         return False
     root = roots[0]
+    prelude_statements = host.body[: host.body.index(root)]
     registered = tuple(
         assigned[0]
-        for statement in host.body[: host.body.index(root)]
+        for statement in prelude_statements
         if (assigned := name_assignment(statement)) is not None
         and isinstance(assigned[1], ast.Call)
         and _global_value(assigned[1].func, host, local_names) is hl.register_block_size
+    )
+    tunables = tuple(
+        assigned[0]
+        for statement in prelude_statements
+        if (assigned := name_assignment(statement)) is not None
+        and _is_positive_integer_tunable(assigned[1], host, local_names)
     )
     used = local_names | set(host.fn.__globals__)
 
@@ -947,10 +1098,19 @@ def normalize_segmented_matmuls(host: HostFunction) -> bool:
         return name
 
     aliases = _metadata_aliases(host)
-    matched = None if registered else _match(host, root, local_names, aliases)
+    matched = (
+        None if (registered or tunables) else _match(host, root, local_names, aliases)
+    )
     if matched is None:
         matched = _match_worklist(
-            host, root, local_names, aliases, prelude.tensors, registered, fresh
+            host,
+            root,
+            local_names,
+            aliases,
+            prelude.tensors,
+            registered,
+            tunables,
+            fresh,
         )
     if matched is None:
         return False
