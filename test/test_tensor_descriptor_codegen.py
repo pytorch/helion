@@ -342,3 +342,37 @@ def test_descriptor_fallback_widens_before_multiplying_a_large_stride(
     source = bound.to_code(config)
     assert f"_desc.{operation}(" in source
     assert "tl.cast(indices_0[:, None], tl.int64) * 536870912" in source
+
+
+def test_interleaved_tile_id_descriptor_skips_noop_permute(
+    sm90_descriptors: None,
+) -> None:
+    """Interleaved unit-tile scalar coordinates (``tile.id``) lower through a
+    permuted tensor descriptor without emitting a no-op ``tl.permute`` or
+    spurious bounds guards."""
+
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def copy_interleaved(x: torch.Tensor) -> torch.Tensor:
+        b, t, h, k = x.shape
+        out = torch.empty((b, t // 32, h, 32, k), dtype=x.dtype, device=x.device)
+        for tb, th in hl.tile([b, h], block_size=[1, 1]):
+            ib = tb.id
+            ih = th.id
+            for tt in hl.tile(t, block_size=32):
+                out[ib, tt.id, ih, :, :] = x[ib, tt, ih, :]
+        return out
+
+    x = torch.empty((4, 128, 6, 32), dtype=torch.bfloat16)
+    bound = cpu_bind(copy_interleaved, (x,))
+    config = helion.Config(indexing="tensor_descriptor")
+    source = bound.to_code(config)
+    kernel = next(
+        n
+        for n in ast.walk(ast.parse(source))
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("_helion_")
+    )
+    assert not any(isinstance(n, (ast.If, ast.IfExp)) for n in ast.walk(kernel))
+    assert "make_tensor_descriptor" in source
+    assert "x_desc.load(" in source
+    assert "out_desc.store(" in source
+    assert "tl.permute(" not in source
