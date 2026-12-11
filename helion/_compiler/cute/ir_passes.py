@@ -451,6 +451,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     ),
     DeviceIRStage.AFTER_POINTWISE_FACTS: (
         search_surface.restore_pointwise_flatten_choices,
+        search_surface.record_staged_batched_store_sites,
     ),
 }
 assert set(_STAGE_PASSES) == set(DeviceIRStage)

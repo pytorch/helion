@@ -483,7 +483,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     )
     # A load whose mask is more than its tiles' own (a computed or gathered
     # coordinate, an ``extra_mask``): running the lanes under their stores'
-    # guard is tunable at every extent (on pointwise kernels,
+    # guard is tunable at every extent (on kernels without a matmul,
     # ``guarded_lanes_offered``).
     config_spec.cute_guarded_lane_sites = has_guarded_lane_sites(device_ir)
     # An fp32 maximum or minimum of two computed values: its one-instruction
@@ -1410,9 +1410,16 @@ def detect_collective_knobs(
     # Knobs no contraction can act on leave the search surface: the
     # collective marker needs an addmm/dot site with a tiled or a
     # short full-slice K, and the epilogue store split does not
-    # survive a matmul on the direct/serial path.
+    # survive a matmul on the direct/serial path.  Without a contraction
+    # the split has no accumulator to take apart: it would stage every
+    # computed tile it splits through shared memory (``hl.split`` of a
+    # non-load tile), which most tiles refuse, and the search offers it
+    # to any kernel two of whose arguments share an extent the way matmul
+    # operands share K (``ConfigSpec._infer_epilogue_subtile_k_hint``: a
+    # ``[rows, n]`` input beside a transposed ``[n, rows]`` output).  A
+    # config that names the knob is still accepted and split as before.
     config_spec.cute_collective_knobs_enabled = collective_knobs_apply(env, device_ir)
-    if has_k_loop_less_matmul(env, device_ir):
+    if not config_spec.matmul_facts or has_k_loop_less_matmul(env, device_ir):
         config_spec.epilogue_subtile_candidate_enabled = False
 
 
@@ -1918,6 +1925,24 @@ def record_scratch_forwarding_sites(
     env = CompileEnvironment.current()
     env.config_spec.cute_scratch_forwarding_sites = (
         CuteReductionLaneJamForwardingHeuristic.is_eligible(env, device_ir)
+    )
+
+
+def record_staged_batched_store_sites(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """After the pointwise facts, which with the memory-op facts say it:
+    whether the kernel's structure takes ``cute_staged_store`` and
+    ``cute_vloop_sink``
+    (``ConfigSpec.cute_staged_batched_store_sites``).  A store of rank 3 or
+    more with a tile on every dim, into the kernel's only stored tensor,
+    beside a load over the same tiles: the kernel's structure and the
+    dtypes decide, never a stride or an extent."""
+    from .transposed_stores import staged_batched_store_sites
+
+    env = CompileEnvironment.current()
+    env.config_spec.cute_staged_batched_store_sites = staged_batched_store_sites(
+        env, device_ir
     )
 
 

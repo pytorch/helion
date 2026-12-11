@@ -523,7 +523,9 @@ def postprocess_seed_configs(
     """Append the carriers and derived seeds after every heuristic ran.
 
     The sequence is the historical one: each step sees the complete prefix the
-    steps before it produced and appends after it.
+    steps before it produced and appends after it.  Last, with every seed
+    sized, the search floors under a staged seed come down
+    (``CuteTransposedStoreSeedsHeuristic.lower_staged_floors``).
     """
     from ..indexed_row_epilogue import pointwise_epilogue_carrier
     from ..indexed_row_epilogue import reusable_row_axes
@@ -831,6 +833,7 @@ def postprocess_seed_configs(
     if thread_tiles:
         configs.extend(thread_tiles)
         env.config_spec.autotuner_heuristics.append(CuteThreadTileHeuristic.name)
+    CuteTransposedStoreSeedsHeuristic.lower_staged_floors(env, device_ir, configs)
     return configs
 
 

@@ -779,7 +779,9 @@ class CuteLaneState:
     # (``s[tile] = x[tile, :].sum(-1)`` with a vector width on ``tile``):
     # each V lane is a different output element, so
     # ``cute/hoist_warp_reduce.py`` must not fold the lanes into one
-    # accumulator before the cross-thread reduce.
+    # accumulator before the cross-thread reduce.  The V-loop is a tile's or
+    # that of a kept full-slice dim's reduction strategy
+    # (``out[tile, :] = x[tile, :, :].sum(-1)`` with vector lanes on the row).
     unfoldable_vec_lanes: set[str] = dataclasses.field(default_factory=set)
     # Matmul ``dot_acc`` running sums whose K-loop carry is only exact
     # once ``hoist_lane_invariant_chunk_recurrence`` restructures it to

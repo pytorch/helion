@@ -7872,8 +7872,10 @@ def _cute_vector_load_ctx(
     (``weight[idx[tile_b], tile_e]``) or is defined inside the V-loop body,
     provided ``_cute_tile_unroll_uniform_definitions`` can relocate those
     definitions above the V-loop, and a site whose lane coordinate is the
-    tile index shifted by a multiple of V (``y[tile0, tile1.index - n1]``)
-    or the remainder ``e % d`` of a de-linearized ``x[e // d, e % d]`` whose
+    tile index shifted by a multiple of V (``y[tile0, tile1.index - n1]``;
+    the index may be a whole re-read, ``tile1.index[None, :]``, beside
+    index tensors on the other dims) or the remainder ``e % d`` of a
+    de-linearized ``x[e // d, e % d]`` whose
     dividend adds one tile's index (``match_cute_lane_remainder``); the
     proof on the lowered expression then needs ``d`` and the shift to be
     multiples of V and evaluates the row ``e // d`` at the lane base.
@@ -8072,7 +8074,11 @@ def _cute_vector_load_ctx(
                 # concatenation); the tile strategy below admits it when
                 # ``k`` keeps the packet aligned and the load lowering places
                 # the packet at ``lane_base + k``.  The block comes from the
-                # ``tile_index`` node itself, not from the extent match.
+                # ``tile_index`` node itself, not from the extent match.  A
+                # subscript of index tensors names the lane's own index as a
+                # whole re-read, ``x[row // d, row % d, tile.index[None, :]]``
+                # (no shift): the rows are gathered coordinates of the dims
+                # before it, one per packet.
                 tile_index_node, lane_shift_terms = shifted_tile_index
                 shift_bid = _cute_tile_index_block_id(env, tile_index_node)
                 if shift_bid is None or _cute_lane_strategy(state, shift_bid) is None:

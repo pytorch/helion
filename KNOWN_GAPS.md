@@ -727,6 +727,79 @@ these labelled lines.
   device measurements of them.
 - Pinned by: none.
 
+## staged-load-offer-splits-autotune-multi-by-shape
+
+- Area: the CuTe search space (`cute_staged_load`, offered where
+  `helion/_compiler/cute/staged_loads.py`'s `transposed_load_sites` holds)
+  and `Kernel.autotune_multi`, which tunes several bindings of a kernel
+  together only when their structural fingerprints are equal; CuTe kernels
+  with static shapes whose loads run along another tile than a store (a
+  transposing copy).
+- What is wrong: `transposed_load_sites` compares the tiles on the dims of
+  stride 1 of a load and of a store, and those sets are equal for a
+  transposing kernel at a shape where every dim but one has size 1, so the
+  field is offered at some shapes of a kernel and not at others, and
+  `autotune_multi` refuses the two shapes together with `InvalidAPIUsage`
+  ("autotune_multi requires structurally compatible ConfigSpec instances;
+  arg_sets[1] is incompatible with the anchor"):
+
+  ```python
+  import torch
+
+  import helion
+  from helion._testing.cute_codegen import cpu_bind
+  import helion.language as hl
+
+
+  @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+  def from_channels_last(x: torch.Tensor) -> torch.Tensor:
+      n, plane, channels = x.shape
+      out = torch.empty([n, channels, plane], dtype=x.dtype, device=x.device)
+      for tile_n, tile_s, tile_c in hl.tile([n, plane, channels]):
+          out[tile_n, tile_c, tile_s] = x[tile_n, tile_s, tile_c].permute(0, 2, 1)
+      return out
+
+
+  wide = cpu_bind(from_channels_last, (torch.empty(4, 48, 96, dtype=torch.bfloat16),))
+  flat = cpu_bind(from_channels_last, (torch.empty(4, 1, 1, dtype=torch.bfloat16),))
+  a = wide.config_spec.structural_fingerprint()
+  b = flat.config_spec.structural_fingerprint()
+  print(a == b, [row[0] for row in a if row not in b])  # False ['cute_staged_load']
+  ```
+
+  `autotune_multi([(x_wide,), (x_flat,)])` on a GPU compares exactly these
+  fingerprints (`effective_fingerprint`, with no advanced-controls files
+  and no scalar overrides) and raises before it tunes. Measured on the CPU
+  at upstream `a5e5b3a09` (the call itself needs a current accelerator):
+  the pair above differs by the `cute_staged_load` entry alone, and over
+  the ten kinds of `test/test_cute_transposed_store_seeds.py`'s
+  `_SITE_SHAPES` (74 shapes), 26 of the 398 pairs of shapes of one kind
+  differ, all by that entry (from channels last 16, NCHW to NHWC 9, from
+  channels last with its dim 2 expanded 1).
+- Since: "[cutedsl] Stage a CTA's transposed loads in a swizzled
+  shared-memory image" (#4945), which added the knob and its offer.
+- Why deferred: At `[4, 1, 1]` the strides cannot tell a transposed
+  layout from a same-layout copy: every dim of the contiguous
+  `[4, 1, 1]` input and output has stride 1, so both sides' stride-1
+  tiles are `{n, s, c}`, and
+  `transposed_stores.stride_one_dims` (the dims of stride 1, and among
+  several of them the size-1 ones) gives `{s, c}` on both sides. The rule
+  that closes the reproducer's pair offers the field also when a load and
+  a store index the same tiles in another order. It has two costs. It
+  adds `cute_staged_load`, at every shape, to permuted-subscript kernels
+  whose bound layouts make the access a copy in memory, such as the
+  reproducer with `x` passed as `torch.empty(4, 96, 48).permute(0, 2, 1)`,
+  which has no such field today. And it leaves the split for kernels
+  transposed by strides with the same subscript order: `out[n, s, c] =
+  x[n, s, c]` with `x` a permuted view is offered the field at
+  `[4, 48, 96]` and not at `[4, 1, 1]`, where every stride is 1. So the
+  rule changes the search spaces of programs that work today, in the
+  staged-load subsystem, and judging it takes measurements; a complete fix
+  needs an admission that reads no strides at degenerate shapes.
+- Pinned by: none. `test/test_cute_transposed_store_seeds.py`'s
+  `_fingerprint`, which leaves the field out of the fingerprints that its
+  tests compare across shapes, names this entry.
+
 ## triton-explicit-range-scans-lose-the-logical-lane-domain
 
 - Area: Triton scans over a load indexed by a non-power-of-two

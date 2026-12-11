@@ -1996,10 +1996,37 @@ def cached_gathers_offered(config_spec: ConfigSpec) -> bool:
 
 
 def guarded_lanes_offered(config_spec: ConfigSpec) -> bool:
-    """Whether ``cute_guarded_lanes`` is offered: a pointwise kernel (no
-    reduction, matmul or atomic: the kernels the knob was measured on) with
-    a load whose mask is more than its tiles' own
-    (``guarded_lanes.has_guarded_lane_sites``).  Structure only."""
+    """Whether ``cute_guarded_lanes`` is offered: a kernel with a load whose
+    mask is more than its tiles' own
+    (``guarded_lanes.has_guarded_lane_sites``) and without a matmul, whose
+    operands are re-materialized under index overrides that the bound proof
+    of the gathered coordinates does not read (``gathered_bounds``).
+    Structure only, and not by what else the kernel does: beside a loop of
+    such loads and the stores they feed, it may reduce or accumulate (a
+    row's sum beside a store of the row and the next one, whose padded load
+    of the next row the knob moves under the store's guard).  Where the
+    loads take the flat NCHW form of a channel's elements (a BatchNorm's
+    channel pass), the knob renders the knob-off code."""
+    return config_spec.cute_guarded_lane_sites and not config_spec.matmul_facts
+
+
+def pointwise_guarded_lane_sites(config_spec: ConfigSpec) -> bool:
+    """A pointwise kernel (no reduction, matmul or atomic) with a load whose
+    mask is more than its tiles' own or whose coordinate is computed or
+    gathered (``guarded_lanes.has_guarded_lane_sites``): the kernels whose
+    search opens ``cute_lane_unroll``.  The site is a structural proxy for
+    lanes of element loads, not their only cause: such a load is an element
+    load wherever its mask or coordinate varies along the lane, and, like
+    any load, wherever its rows take no packets (an unaligned row length).
+    A kernel of plain tile loads forms the same lane loops in the second
+    case and takes the unroll there, but its search stays closed: the
+    unroll was measured on kernels with these sites, and opening it there
+    would add the field to the search of every pointwise kernel.  Narrower
+    than ``guarded_lanes_offered``, the offer of the ``cute_guarded_lanes``
+    knob, which also takes a kernel that reduces or accumulates beside such
+    loads: the unroll was measured on pointwise kernels, and the lane loops
+    of a reduction have openers of their own (a strided reduction, a lone
+    or a carried row).  Structure only."""
     return config_spec.cute_guarded_lane_sites and bool(config_spec.pointwise_facts)
 
 
@@ -5764,11 +5791,15 @@ def normalize_knobs(
     _normalize_gated_boolean(
         config,
         "cute_staged_store",
-        enabled=config_spec.cute_lane_gather_store_sites,
+        enabled=config_spec.cute_lane_gather_store_sites
+        or config_spec.cute_staged_batched_store_sites,
         requirement=(
             "a flattened gather along one hl.tile (index = row + tile.index) "
-            "stored along another, both tensors bf16, fp16, fp32, int16 or "
-            "int32, in a kernel with static shapes and without a matmul"
+            "stored along another, or a pointwise kernel that stores one "
+            "tensor of rank 3 or more (every dim an hl.tile's, the tensor "
+            "not loaded) beside a load over the same tiles, the stored "
+            "tensor bf16, fp16, fp32, int16 or int32, in a kernel with "
+            "static shapes and without a matmul"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -5779,7 +5810,7 @@ def normalize_knobs(
         enabled=guarded_lanes_offered(config_spec),
         requirement=(
             "a load through a computed or gathered coordinate or with an "
-            "extra_mask, in a pointwise kernel (no reduction, matmul or atomic)"
+            "extra_mask, in a kernel without a matmul"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -6266,8 +6297,11 @@ def _lead_threads_with_the_packet_axis(
     and so is a config without the knob, whose compute-bound code preferred
     the other layouts.
     """
-    if config.get("cute_guarded_lanes") is not True or not guarded_lanes_offered(
-        config_spec
+    if (
+        config.get("cute_guarded_lanes") is not True
+        or not guarded_lanes_offered(config_spec)
+        # The N-D packet tile is a pointwise kernel's.
+        or not config_spec.pointwise_facts
     ):
         return
     loop_orders = config.get("loop_orders")
@@ -7680,14 +7714,21 @@ def cute_flat_fields(
             # proven to read a box of rows per block (a masked load, a
             # gather) the code stays as it is (``staged_loads``).
             fields["cute_staged_load"] = BooleanFragment()
-        if config_spec.cute_lane_gather_store_sites:
+        if (
+            config_spec.cute_lane_gather_store_sites
+            or config_spec.cute_staged_batched_store_sites
+        ):
             # A CTA's scalar stores staged in shared memory and flushed as
             # 16-byte packets, each warp writing 32 consecutive ones; the
             # values and elements written are unchanged.  Offered where a
             # flattened gather runs along one tile and its store along
-            # another (``lane_gather_stores``), the layouts where packet
-            # loads leave the stores scattered, in a kernel with static
-            # shapes.  Where the generated kernel is not proven to write one
+            # another (``lane_gather_stores``) and on the structure of a
+            # batched layout change, which loads along one tile and stores
+            # along another (``staged_batched_store_sites``: read without a
+            # stride, so the kernels of that structure that keep their
+            # layout have the knob too), the layouts where packet loads
+            # leave the stores scattered, in a kernel with static shapes.
+            # Where the generated kernel is not proven to write one
             # aligned span per block (several tiles on the stored tensor's
             # last dimension, an unaligned output view) the code stays as it
             # is (``staged_stores``).
@@ -8018,8 +8059,15 @@ def cute_flat_fields(
         if len(config_spec.cute_lane_layouts) > 0 and (
             not config_spec.matmul_facts or _cute_fragment_mma_valid(config_spec)
         ):
+            # A batched layout change whose stores can be staged sinks on the
+            # kernel's structure (below): its staged seed opens no knob by
+            # being planted, and not the unroll that a sunk seed brings.
             sink_seeded = any(
                 seed.config.get("cute_vloop_sink") is True
+                and not (
+                    config_spec.cute_staged_batched_store_sites
+                    and seed.config.get("cute_staged_store") is True
+                )
                 for seed in config_spec.compiler_seed_configs
             )
             unroll_seeded = any(
@@ -8037,9 +8085,17 @@ def cute_flat_fields(
                 or config_spec.cute_strided_reduction_sites
                 or config_spec.cute_lane_gather_store_sites
             )
+            # The structure of a batched layout change whose stores can be
+            # staged (``staged_batched_store_sites``) opens the sink at
+            # every shape as well, and that alone: under the lanes of the
+            # store's tile the sunk V-loop gives a thread one packet of the
+            # load's tile per lane, the layout the staged store is for, and
+            # a seed of that layout fits only some shapes.
             fields["cute_vloop_sink"] = EnumFragment(
                 (False, True),
-                search_choices=(False, True) if sink_open else (False,),
+                search_choices=(False, True)
+                if sink_open or config_spec.cute_staged_batched_store_sites
+                else (False,),
             )
             # A lone persistent row walks synthetic lanes at many extents
             # and threads (``CutePersistentLaneUnrollHeuristic`` seeds the
@@ -8048,7 +8104,17 @@ def cute_flat_fields(
             # a device loop (``cute_lane_carry_row``): a tile of the loop on
             # one thread is a lane loop of rows, whose loads the unroll
             # issues ahead of the first row's reductions
-            # (``lane_loops/tile_trips.py``).
+            # (``lane_loops/tile_trips.py``).  And so does a pointwise
+            # kernel with a guarded-lane site
+            # (``pointwise_guarded_lane_sites``: a load under an
+            # ``extra_mask`` or through a computed or gathered coordinate),
+            # a structural proxy for lanes of element loads: such a load is
+            # an element load wherever its mask or coordinate varies along
+            # the lane or its rows take no packets, so a thread with several
+            # lanes loads, computes and stores them one after the other, and
+            # the unroll issues every lane's loads first.  (Plain tile loads
+            # on rows without packets form the same lane loops; the
+            # predicate says why their search stays closed.)
             fields["cute_lane_unroll"] = EnumFragment(
                 _CUTE_LANE_UNROLL_CHOICES,
                 search_choices=_CUTE_LANE_UNROLL_CHOICES
@@ -8056,6 +8122,7 @@ def cute_flat_fields(
                 or unroll_seeded
                 or cute_lone_row_reduction(config_spec) is not None
                 or carry_row
+                or pointwise_guarded_lane_sites(config_spec)
                 else (1,),
             )
         # A launch attribute plus one wait, live on every kernel of
