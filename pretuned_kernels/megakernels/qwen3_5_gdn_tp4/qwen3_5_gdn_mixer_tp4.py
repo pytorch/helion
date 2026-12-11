@@ -72,6 +72,7 @@ paths of the 2026-10-20 operator regroup (sgl-project/sglang#45112; checked at
 
 from __future__ import annotations
 
+import collections
 from itertools import starmap
 import os
 import sys
@@ -449,32 +450,30 @@ def qwen3_5_gdn_mixer_tp4(
         )
 
     # The z rows' in_proj output (the K chunks' partials in chunk order, BF16) and
-    # its SiLU gate, once per value head (several requests: every request's 8
-    # lanes), while the core runs.
-    for zs_h in hl.tile(v_heads, block_size=1):
-        # (several requests: lane l of the gate holds row l // 8 * T + l % 8)
-        zs_lanes = hl.arange(pad_rows)
-        zs_live = (zs_lanes if reqs == 1 else zs_lanes % lanes_n) < win
+    # its SiLU gate, once per value head (several requests: per value head and
+    # request; a head's tasks over every request's lanes, 5 us each at 8 requests,
+    # held the core tasks queued behind them, timeline 3142101), while the core runs.
+    for zs in hl.tile(
+        [v_heads] if reqs == 1 else [v_heads, pad_rows],
+        block_size=[1] if reqs == 1 else [1, lanes_n],
+    ):
+        zs_h = zs[0]
+        zs_lanes = hl.arange(lanes_n)
+        zs_live = zs_lanes < win
         zs_lane = torch.where(zs_live, zs_lanes, 0)
         zs_channels = zs_h.begin * head_v + hl.arange(head_v)
         zs_x = proj_rows(
             z_partials,
             ip_chunks,
             inproj_scales[1],
-            zs_lanes if reqs == 1 else zs_lanes // lanes_n * win + zs_lanes % lanes_n,
+            zs_lanes if reqs == 1 else zs[-1].id * win + zs_lanes,
             zs_live,
             conv_dim + zs_channels,
         )
         hl.store(
             qkvz,
             [
-                (
-                    zs_lane
-                    if reqs == 1
-                    else torch.where(
-                        zs_live, zs_lanes // lanes_n * win + zs_lanes % lanes_n, 0
-                    )
-                )[:, None],
+                (zs_lane if reqs == 1 else zs[-1].id * win + zs_lane)[:, None],
                 (conv_dim + zs_channels)[None, :],
             ],
             zs_x.to(torch.bfloat16),
@@ -482,7 +481,7 @@ def qwen3_5_gdn_mixer_tp4(
         )
         hl.store(
             z_gate,
-            [zs_lane[:, None], zs_channels[None, :]],
+            [(zs_lane if reqs == 1 else zs[-1].index)[:, None], zs_channels[None, :]],
             zs_x * torch.sigmoid(zs_x),
             extra_mask=zs_live[:, None],
         )
@@ -857,6 +856,23 @@ def qwen3_5_gdn_mixer_tp4(
     )
 
 
+def _wide_indexing(spec) -> list[str]:
+    """``indexing`` of a several-request binding: ``_POINTER_OPS``' accesses by
+    kind, tensor and occurrence (the n-th load of a tensor), as their positions
+    may shift in these images."""
+    occurrence = collections.Counter(_POINTER_OPS.values())
+    seen = collections.Counter()
+    picked = set()
+    for fact in sorted(spec.memory_op_facts, key=lambda f: f.indexing_index):
+        name = f"{fact.kind} {fact.tensor_name}"
+        if seen[name] < occurrence[name]:
+            picked.add(fact.indexing_index)
+        seen[name] += 1
+    assert len(picked) == len(_POINTER_OPS), picked
+    count = len(spec.default_config().config["indexing"])
+    return ["pointer" if op in picked else "tensor_descriptor" for op in range(count)]
+
+
 def token_lanes(rows: int) -> int:
     """The projections' token tile of ``rows`` window rows (16 up to 16 rows; a
     power of two over 16)."""
@@ -890,18 +906,9 @@ def mk_config(bound) -> helion.Config:
     if lanes > 32:  # the in_proj K step
         blocks[1] = blocks[3] = 128
     config = dict(base.config)
-    # ``_POINTER_OPS`` at their one-request positions (the several-request images
-    # add unnamed accesses after them)
-    facts = {f.indexing_index: f for f in spec.memory_op_facts}
-    for op, name in _POINTER_OPS.items():
-        assert f"{facts[op].kind} {facts[op].tensor_name}" == name, (op, name)
-    count = len(default["indexing"])
     config.update(
         block_sizes=blocks,
-        indexing=[
-            "pointer" if op in _POINTER_OPS else "tensor_descriptor"
-            for op in range(count)
-        ],
+        indexing=_wide_indexing(spec),
         num_stages=3 if lanes == 32 else 4,
         cross_loop_inband_protocol=["lamport"]
         * len(default["cross_loop_inband_protocol"]),
