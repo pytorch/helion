@@ -127,6 +127,7 @@ from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
 from .mpp_registers import grid_tiles
 from .mpp_support import mpp_preamble
+from .msl_ast_walker import BF16_MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
@@ -1640,6 +1641,8 @@ def _generate_msl_kernel(
         for node in ast.walk(stmt)
     ):
         msl_parts.append(MASKED_LOAD_PREAMBLE)
+        if torch.bfloat16 in tensor_dtypes.values():
+            msl_parts.append(BF16_MASKED_LOAD_PREAMBLE)
     helpers = {
         node.id
         for stmt in body_stmts
