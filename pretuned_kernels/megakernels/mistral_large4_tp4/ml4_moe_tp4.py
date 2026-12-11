@@ -257,7 +257,7 @@ def ml4_moe_tp4(
     symmetric_partial,  # [T, 6144] bf16 symmetric memory: this rank's MoE partial
     residual,  # [T, 6144] bf16
     norm_weight,  # [6144] bf16: the next layer's input_layernorm
-    norm_partial,  # [L, 6] fp32 scratch
+    norm_partial,  # [L, 6] fp32 scratch (past 16 tokens [L, 3])
     norm_input,  # [T, 6144] fp32 scratch
     output,  # [T, 6144] bf16 out: the next layer's attention input
     residual_output,  # [T, 6144] bf16 out
@@ -332,7 +332,12 @@ def ml4_moe_tp4(
     remote_partials = torch.ops.symm_mem.get_remote_tensors(
         symmetric_partial, group_name
     )
-    communication_n = 1024
+    # the all-reduce / norm columns a task (1024; past 16 tokens 2048: fewer waves)
+    communication_n = hidden // norm_partial.size(1)
+    # past 16 tokens 16 combine rows and 4 shared-activation rows a task
+    wide = 1 - 1 // (1 + tokens // 17)
+    combine_rows = 8 + 8 * wide
+    sa_rows = 1 + 3 * wide
 
     hl.pdl_wait()
     # The code toward L2 first: the previous launch's weight stream evicted it.
@@ -559,26 +564,59 @@ def ml4_moe_tp4(
     # 6. shared activation per (token, 128 intermediates): the gate / up
     # partials in chunk order, BF16 (DeepGEMM's output), SiLU(gate) * up in BF16
     # (SiluAndMul), FP8 with a UE8M0 scale per 128 (the down's input quant)
-    for sa_t, sa_j in hl.tile([tokens, shared_intermediate], block_size=[1, 128]):
-        sa_gate = hl.zeros([sa_j], dtype=torch.float32)
-        sa_up = hl.zeros([sa_j], dtype=torch.float32)
-        for sa_c in hl.static_range(4):  # shared_chunks, in order
-            sa_gate = sa_gate + shared_partials[sa_c, sa_t.begin, sa_j]
-            sa_up = (
-                sa_up
-                + shared_partials[sa_c, sa_t.begin, sa_j.index + shared_intermediate]
+    for sa_t, sa_j in hl.tile([tokens, shared_intermediate], block_size=[sa_rows, 128]):
+        if sa_rows == 1:
+            sa_gate = hl.zeros([sa_j], dtype=torch.float32)
+            sa_up = hl.zeros([sa_j], dtype=torch.float32)
+            for sa_c in hl.static_range(4):  # shared_chunks, in order
+                sa_gate = sa_gate + shared_partials[sa_c, sa_t.begin, sa_j]
+                sa_up = (
+                    sa_up
+                    + shared_partials[
+                        sa_c, sa_t.begin, sa_j.index + shared_intermediate
+                    ]
+                )
+            sa_g16 = sa_gate.to(torch.bfloat16).to(torch.float32)
+            sa_u16 = sa_up.to(torch.bfloat16).to(torch.float32)
+            sa_act = (sa_g16 * torch.sigmoid(sa_g16) * sa_u16).to(torch.bfloat16)
+            sa_q8, sa_e8 = fp8_ue8m0_groups(sa_act.to(torch.float32).reshape(1, 1, 128))
+            sact_q[sa_t.begin, sa_j] = sa_q8.reshape(128)
+            sa_group = sa_j.begin // 128
+            hl.store(
+                sact_s_groups,
+                [sa_group // 2, sa_t.begin, (sa_group % 2) * 4 + hl.arange(4)],
+                sa_e8.reshape(1) + hl.zeros([4], dtype=torch.uint8),
             )
-        sa_g16 = sa_gate.to(torch.bfloat16).to(torch.float32)
-        sa_u16 = sa_up.to(torch.bfloat16).to(torch.float32)
-        sa_act = (sa_g16 * torch.sigmoid(sa_g16) * sa_u16).to(torch.bfloat16)
-        sa_q8, sa_e8 = fp8_ue8m0_groups(sa_act.to(torch.float32).reshape(1, 1, 128))
-        sact_q[sa_t.begin, sa_j] = sa_q8.reshape(128)
-        sa_group = sa_j.begin // 128
-        hl.store(
-            sact_s_groups,
-            [sa_group // 2, sa_t.begin, (sa_group % 2) * 4 + hl.arange(4)],
-            sa_e8.reshape(1) + hl.zeros([4], dtype=torch.uint8),
-        )
+        else:
+            sa_rgate = hl.zeros([sa_t, sa_j], dtype=torch.float32)
+            sa_rup = hl.zeros([sa_t, sa_j], dtype=torch.float32)
+            for sa_rc in hl.static_range(4):  # shared_chunks, in order
+                sa_rgate = sa_rgate + shared_partials[sa_rc, sa_t, sa_j]
+                sa_rup = sa_rup + hl.load(
+                    shared_partials,
+                    [
+                        sa_rc,
+                        sa_t.index[:, None],
+                        (sa_j.index + shared_intermediate)[None, :],
+                    ],
+                )
+            sa_rg16 = sa_rgate.to(torch.bfloat16).to(torch.float32)
+            sa_ru16 = sa_rup.to(torch.bfloat16).to(torch.float32)
+            sa_ract = (sa_rg16 * torch.sigmoid(sa_rg16) * sa_ru16).to(torch.bfloat16)
+            sa_rq8, sa_re8 = fp8_ue8m0_groups(
+                sa_ract.to(torch.float32).reshape(sa_rows, 1, 128)
+            )
+            sact_q[sa_t, sa_j] = sa_rq8.reshape(sa_rows, 128)
+            sa_rgroup = sa_j.begin // 128
+            hl.store(
+                sact_s_groups,
+                [
+                    sa_rgroup // 2,
+                    sa_t.index[:, None],
+                    ((sa_rgroup % 2) * 4 + hl.arange(4))[None, :],
+                ],
+                sa_re8.reshape(sa_rows, 1) + hl.zeros([sa_t, 4], dtype=torch.uint8),
+            )
 
     # 7. shared down: 128-row tiles over the full K -> the shared output (BF16)
     for sd_tile in hl.tile(w2_tiles, block_size=1):
@@ -697,7 +735,7 @@ def ml4_moe_tp4(
     hl.prefetch_code()
     # 9. combine per part (it waits for that part's W2 tasks only): each token's
     # pick rows weighted in pick order (BF16 weights) plus the shared output
-    for c_t, c_n in hl.tile([tokens, hidden], block_size=[8, 256]):
+    for c_t, c_n in hl.tile([tokens, hidden], block_size=[combine_rows, 256]):
         # the shared output first: it is ready long before the routed rows
         c_shared = shared_output[c_t, c_n].to(torch.float32)
         c_columns = c_n.index - c_n.begin
@@ -839,7 +877,7 @@ def scratch(device: torch.device, tokens: int, hidden: int) -> dict[str, torch.T
             parts, TOP_K, tokens, W2_PART_TILES * 128, dtype=torch.bfloat16
         ),
         "shared_output": z(tokens, hidden, dtype=torch.bfloat16),
-        "norm_partial": z(lanes(tokens), hidden // 1024),
+        "norm_partial": z(lanes(tokens), hidden // (1024 if tokens <= 16 else 2048)),
         "norm_input": z(tokens, hidden),
     }
 
