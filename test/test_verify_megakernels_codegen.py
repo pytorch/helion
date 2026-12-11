@@ -822,6 +822,7 @@ def _glm5_3_args(
     ("name", "tokens"),
     [(name, tokens) for name, windows in _GLM5_3_KERNELS.items() for tokens in windows],
 )
+@skipUnlessCudaBuilt()
 def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
     module = importlib.import_module(f"pretuned_kernels.megakernels.glm5_3_tp4.{name}")
     kernel = getattr(module, name)
@@ -854,6 +855,7 @@ def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
         assert ring == expected, ring ^ expected
 
 
+@skipUnlessCudaBuilt()
 @_needs_gluon
 @pytest.mark.parametrize("world", [4, 8])
 def test_glm5_3_attn_out_dense(world: int) -> None:
@@ -1070,6 +1072,7 @@ def test_glm5_3_flash_ring_loads(name: str, tokens: int, raw: bool) -> None:
     assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
 
 
+@skipUnlessCudaBuilt()
 @_needs_gluon
 @pytest.mark.parametrize("tokens", [6, 1])
 def test_glm5_3_front_replicated_q_a(tokens: int) -> None:

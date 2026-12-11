@@ -27,6 +27,7 @@ from helion._testing import TestCase
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.distributed_kernels import fake_group as fake_group
@@ -494,6 +495,7 @@ class TestInbandCodegen(TestCase):
             digests.append(digest[1])
         self.assertEqual(*digests)
 
+    @skipUnlessCudaBuilt()
     def test_rank_digest_covers_peer_counter_relations(self) -> None:
         """A rank derives its keyed peer counters from its own build: here its
         slot's offset decides which keys a consumer task waits on, while every
