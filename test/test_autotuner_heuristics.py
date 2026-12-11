@@ -4589,11 +4589,14 @@ class TestHeuristicRegistry(TestCase):
                 "metal_staged_matmul",
                 "metal_fragment_matmul",
                 "metal_nax_matmul",
+                "metal_share_matmul",
                 "metal_mpp_matmul",
+                "metal_mpp_chain",
                 "metal_split_reduction",
                 "metal_slice_epilogue",
                 "metal_threaded_partial_reduction",
                 "metal_row_carry",
+                "metal_merge_rows",
             ),
         }
         for backend, names in expected.items():
