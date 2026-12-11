@@ -352,6 +352,13 @@ def ml4_moe_tp4(
     combine_rows = 8 + 8 * wide
     sa_rows = 1 + 3 * wide
 
+    # The shared expert's FP8 weights toward L2 before the grid wait (about 28 MB a
+    # rank: they stream under the previous kernel's all-reduce and norm, which read
+    # none of them; the shared gate / up lead the routed W13 below).
+    for pws_r in hl.tile(shared_twice, block_size=64):
+        hl.prefetch(sw13, [pws_r, slice(None)])
+    for pwd_r in hl.tile(hidden, block_size=128):
+        hl.prefetch(sw2, [pwd_r, slice(None)])
     hl.pdl_wait()
     # The code toward L2 first: the previous launch's weight stream evicted it.
     hl.prefetch_code()
