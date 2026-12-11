@@ -25,7 +25,10 @@ from helion._compiler.runtime_tensor_guards import _guard_canonical_layout
 from helion._compiler.variable_origin import ArgumentOrigin
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
+from helion._testing import skipIfTileIR
+from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cuda_metadata_trace
 from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
 from helion.runtime.kernel import _capture_safe_specialization
@@ -483,3 +486,37 @@ def test_layout_classifier_without_extent_partition() -> None:
     for size in (0, 1, 7):
         assert classifier((torch.empty(size),)) == (True, ())
     assert classifier((torch.empty_strided((1,), (7,)),)) == (False, ())
+
+
+def _opaque_host_value(value: object) -> object:
+    return value
+
+
+def _rows_after_host_call(x: torch.Tensor, kind: hl.constexpr) -> torch.Tensor:
+    out = torch.empty([x.size(0), 16], dtype=x.dtype, device=x.device)
+    if kind == "check":
+        torch._check(x.size(0) >= 1)
+    elif kind == "num_sm":
+        _ignored = helion.runtime.get_num_sm(x.device)
+    elif kind == "opaque":
+        _ignored = _opaque_host_value(x.size(0))
+    for tile in hl.tile(x.size(0)):
+        out[tile, :] = x[tile, :16] + 1
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("checks Triton's generated indexing")
+@skipIfRefEager("ref eager mode generates no code")
+@pytest.mark.parametrize("kind", ["none", "check", "num_sm", "opaque"])
+def test_an_allocation_keeps_its_layout_across_assertions_and_sm_counts(kind):
+    """A wrapper allocation's layout is its own in every call, so its strides
+    are literals, unless an opaque host call (one that may replace a tensor's
+    storage) runs after it.  torch._check and helion.runtime.get_num_sm reach
+    no tensor."""
+    with cuda_metadata_trace():
+        kernel = helion.kernel(_rows_after_host_call, static_shapes=False)
+        code = kernel.bind((torch.empty(64, 32), kind)).to_triton_code(
+            helion.Config(block_sizes=[16])
+        )
+    assert ("out_stride_0" in code) == (kind == "opaque"), code

@@ -41,6 +41,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import same
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import front_reference
@@ -248,7 +249,7 @@ def kernel_args(x, pw, cache_loc, kv_cache) -> tuple:
 
 def compile_kernel(args: tuple):
     """``glmf_mla_front_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_mla_front_tp4, mk_config, args)
+    return compiled(glmf_mla_front_tp4, mk_config, args)
 
 
 # ---------- check and timing (torch.distributed.run, 4 ranks; no communication)
