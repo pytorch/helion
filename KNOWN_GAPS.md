@@ -7919,41 +7919,32 @@ these labelled lines.
   reaper consumed the exit status. The numeric-ID reuse window has no
   direct test.
 
-## render-timeout-signals-a-reaped-group
+## precompile-timeout-signals-a-reaped-group
 
-- Area: the render pool's timeout branch (`RenderFuture.wait`), fork mode
-  on POSIX: CuTe candidates and, on NVIDIA GPUs, the built-in Triton
-  backend's.
-- What is wrong: a render worker that passes its deadline is sent
-  SIGTERM and waited for up to 10 seconds with
-  `render_pool._wait_for_exit`, which reaps it as soon as it has exited.
-  Its process group is then sent SIGKILL (`signal_process_tree`), for
-  what the worker started and left in the group. When the worker went at
-  the SIGTERM and nothing is left in its group, the reap has freed the
-  group's ID before that SIGKILL, and the system may have given the
-  number to a new process group, which `os.killpg` then signals. The
-  window is the time between the reap and the SIGKILL, and takes the
-  process IDs to wrap around to the worker's within it; it was read from
-  the code and not reproduced. The precompile queue's timeout branch has
-  the same sequence (`precompile-released-process-group-identity` holds
-  the queue's other paths to a freed group ID).
-- Since: `f26cff520` (#4085) for CuTe; "[autotuner] Render Triton
-  candidates in forked workers ahead of precompiles" brings Triton's
-  render timeouts to the branch.
-- Why deferred: the wait has to see that the worker exited without
-  reaping it, so that the worker's ID holds the group's number until the
-  last signal is sent, and `process_exited`, which every bounded wait of
-  the autotuner polls, reaps through `multiprocessing`. The benchmark
-  worker, the precompile queue and the render pool each have their own
-  kill-and-reap sequence; the maintainer decided that they are unified in
-  one helper that owns the group from launch to the last signal, after
-  the Triton render workers have landed, and that this fix goes there
-  instead of into each sequence beforehand.
-- Pinned by: none. Of the render pool's timeout tests
-  (`test/test_autotuner_render_pool.py`), one has a worker whose
-  descendant ignores SIGTERM and keeps the group alive at the SIGKILL;
-  the others have a worker that goes at the SIGTERM and leaves nothing
-  in its group, the sequence above without the reuse of the ID.
+- Area: the precompile queue's timeout branch
+  (`PrecompileFuture._mark_complete`), POSIX.
+- What is wrong: a compiler worker that passes its deadline is sent
+  SIGTERM and joined for up to 10 seconds, which reaps it as soon as it
+  has exited. Its process group is then sent SIGKILL
+  (`signal_process_tree`), for what the worker started and left in the
+  group. When the worker went at the SIGTERM and nothing is left in its
+  group, the reap has freed the group's ID before that SIGKILL, and the
+  system may have given the number to a new process group, which
+  `os.killpg` then signals. The window is the time between the reap and
+  the SIGKILL, and takes the process IDs to wrap around to the worker's
+  within it; it was read from the code and not reproduced.
+  (`precompile-released-process-group-identity` holds the queue's other
+  paths to a freed group ID.)
+- Since: `f0cfc58c1` (#3341). The render pool's timeout had the same
+  sequence and no longer has it: a render worker's group is signalled by
+  its supervisor (`process_utils.SupervisedWorker`), the one process that
+  reaps the worker.
+- Why deferred: the queue has to give its workers the same supervisor,
+  which changes how it starts, waits for, completes and cancels every
+  compile: the rework of the queue's ownership of its workers that
+  `precompile-released-process-group-identity` and
+  `precompile-reap-has-no-deadline` wait for as well.
+- Pinned by: none.
 
 ## render-history-changes-source
 
@@ -8057,11 +8048,11 @@ these labelled lines.
   that held such a `waitpid` for over a minute on a loaded GPU): it polls
   instead of blocking, refuses another worker while the killed one's
   sentinel stays open, and otherwise starts one beside it after a further
-  bounded wait, with a warning. The render pool bounds its workers' reaps
-  too (`render_pool._wait_for_exit`, `RenderFuture._reap_killed`): a
-  worker holds no device state, so one that outlives its kill is given up
-  with a warning and taken off `multiprocessing`'s list of children,
-  which its exit hook joins without a deadline.
+  bounded wait, with a warning. The render pool bounds its waits for a
+  killed worker too (`SupervisedWorker.wait`,
+  `RenderFuture._reap_killed`): a worker holds no device state, so one
+  that outlives its kill is given up with a warning, and its supervisor
+  exits without it.
   The timed join is reproduced with `multiprocessing` alone: a fork child
   that runs `os.closerange(3, 256); time.sleep(2)` holds the parent's
   `process.join(0.5)` for 2.0s (CPython 3.13.17). A child that stays

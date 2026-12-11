@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import gc
 import itertools
 import logging
 import multiprocessing as mp
-from multiprocessing import connection
 import multiprocessing.context
 import operator
 import os
@@ -41,7 +41,8 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
-from helion._testing.released_process import assert_released
+from helion._testing.released_process import assert_worker_released
+from helion._testing.released_process import recorded_workers
 from helion._testing.render_workers import render_all
 from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import PatternSearch
@@ -53,6 +54,7 @@ from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.precompile_future import PrecompileFuture
+from helion.autotuner.process_utils import SupervisedWorker
 from helion.autotuner.process_utils import isolate_forked_worker
 from helion.autotuner.process_utils import release_exited_process
 from helion.autotuner.process_utils import start_without_collection
@@ -288,7 +290,6 @@ def _leave_a_deaf_sleeper(
 ) -> None:
     """Fork target standing in for a worker whose code generation started a
     process that ignores SIGTERM."""
-    process_utils.start_isolated_process_group()
     # The shell says it is ready once it ignores the signal, which stays
     # ignored in the ``sleep`` it becomes.
     subprocess.Popen(
@@ -310,27 +311,6 @@ def _gone(pid: int) -> bool:
     except (FileNotFoundError, ProcessLookupError):
         return True
     return state.rpartition(")")[2].split()[0] == "Z"
-
-
-def _close_descriptors_and_sleep(seconds: float) -> None:
-    """Fork target: a child that closes its end of the sentinel long before
-    it exits, as one in teardown does."""
-    os.closerange(3, os.sysconf("SC_OPEN_MAX"))
-    time.sleep(seconds)
-    os._exit(0)
-
-
-def _exit_leaving_a_sentinel_holder(conn: object) -> None:
-    """Fork target: a child that exits shortly after it started and leaves
-    a process of its own, which holds the child's end of the sentinel open;
-    its pid goes to ``conn``."""
-    holder = os.fork()
-    if holder == 0:
-        time.sleep(600)
-        os._exit(0)
-    conn.send(holder)  # pyrefly: ignore[missing-attribute]
-    time.sleep(0.2)
-    os._exit(0)
 
 
 def _render_with_sigchld_ignored(conn: object, tmp: str) -> None:
@@ -362,6 +342,20 @@ def _leave_malformed_result(
     what a render leaves: a source without its record and time."""
     render_pool._write_result_file(result_path, {"status": "ok", "code": "source"})
     os._exit(0)
+
+
+def _close_then_interrupt_once() -> Callable[..., bool]:
+    """A ``SupervisedWorker.close`` whose first call is interrupted (Ctrl-C)
+    once it has let go of the worker."""
+    interrupts = [KeyboardInterrupt()]
+
+    def close(worker: process_utils.SupervisedWorker, timeout: float = 0.0) -> bool:
+        released = process_utils.SupervisedWorker.close(worker, timeout)
+        if interrupts:
+            raise interrupts.pop()
+        return released
+
+    return close
 
 
 def _stub_pool(tmp: str, count: int = 1, **kwargs: object) -> RenderAhead:
@@ -400,9 +394,14 @@ def _render_once(tmp: str) -> RenderFuture:
         pool.close()
 
 
-def _precompile_once(result_path: str) -> mp.process.BaseProcess:
+def _kill_if_there(pid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+
+
+def _precompile_once(result_path: str) -> int | None:
     """Run a fork-mode precompile worker whose precompiler collects garbage,
-    started by ``PrecompileFuture.start``; the exited process."""
+    started by ``PrecompileFuture.start``; the worker's exit code."""
     process = mp.get_context("fork").Process(
         target=precompile_future_module._run_kernel_in_subprocess_fork,
         args=(gc.collect, helion.Config(), None, result_path, ""),
@@ -415,7 +414,7 @@ def _precompile_once(result_path: str) -> mp.process.BaseProcess:
         result_path=result_path,
     ).start()
     _join(process, 60)
-    return process
+    return process.exitcode
 
 
 class _RecordedPools:
@@ -510,8 +509,7 @@ class TestForkedWorkerIsolation(TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp, _parent_cuda_event_garbage():
             result_path = os.path.join(tmp, "result.pkl")
-            process = _precompile_once(result_path)
-            self.assertEqual(process.exitcode, 0)
+            self.assertEqual(_precompile_once(result_path), 0)
             with open(result_path, "rb") as f:
                 self.assertEqual(pickle.load(f), {"status": "ok"})
 
@@ -586,56 +584,37 @@ class TestRenderAheadBookkeeping(TestCase):
     """The pool's handling of its workers, and the provider's plan for them."""
 
     def test_finished_and_cancelled_workers_are_closed(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
+            recorded_workers(render_pool) as started,
         ):
             pool = _stub_pool(tmp, count=4, jobs=2)
             try:
                 taken = [pool.take(0), pool.take(1)]
                 self.assertEqual([f.status for f in taken], ["ok", "ok"])
-                # A joined worker keeps two pipe descriptors until it is
-                # closed, and a batch's futures outlive its renders.
+                # A worker and its supervisor keep descriptors until they
+                # are released, and a batch's futures outlive its renders.
                 self.assertEqual(len(started), 3)
-                for process in started[:2]:
-                    assert_released(process)
+                for worker in started[:2]:
+                    assert_worker_released(worker)
             finally:
                 pool.close()
             self.assertEqual(
                 [f.status for f in pool.futures], ["ok", "ok", "cancelled", "pending"]
             )
-            assert_released(started[2])
-            self.assertEqual([f.process for f in pool.futures], [None] * 4)
+            assert_worker_released(started[2])
+            self.assertEqual([f.worker for f in pool.futures], [None] * 4)
 
     def test_interrupted_release_leaves_the_cleanup_working(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-        interrupts = [KeyboardInterrupt()]
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
-
-        def release_then_interrupt(process: mp.process.BaseProcess) -> None:
-            release_exited_process(process)
-            if interrupts:
-                raise interrupts.pop()
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
-            patch.object(render_pool, "release_exited_process", release_then_interrupt),
+            recorded_workers(
+                render_pool, close=_close_then_interrupt_once()
+            ) as started,
         ):
             pool = _stub_pool(tmp, count=3, jobs=2)
             try:
-                # Ctrl-C inside the close of the first worker's process
-                # object, which on Python 3.12 and later can no longer be
-                # asked or joined.
+                # Ctrl-C inside the release of the first worker.
                 with self.assertRaises(KeyboardInterrupt):
                     pool.take(0)
             finally:
@@ -643,31 +622,20 @@ class TestRenderAheadBookkeeping(TestCase):
                 # the one in flight.
                 pool.close()
             self.assertEqual(len(started), 2)
-            assert_released(started[1])
-            self.assertEqual([f.process for f in pool.futures], [None] * 3)
+            assert_worker_released(started[1])
+            self.assertEqual([f.worker for f in pool.futures], [None] * 3)
             self.assertEqual(pool.futures[1].status, "cancelled")
             self.assertEqual(os.listdir(tmp), [])
 
     def test_interrupt_in_a_release_inside_close_reaches_the_other_workers(
         self,
     ) -> None:
-        started: list[mp.process.BaseProcess] = []
-        interrupts = [KeyboardInterrupt()]
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
-
-        def release_then_interrupt(process: mp.process.BaseProcess) -> None:
-            release_exited_process(process)
-            if interrupts:
-                raise interrupts.pop()
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
+            recorded_workers(
+                render_pool, close=_close_then_interrupt_once()
+            ) as started,
             patch.object(render_pool, "_render_in_child", _sleep_in_child),
-            patch.object(render_pool, "release_exited_process", release_then_interrupt),
         ):
             pool = _stub_pool(tmp, count=3, jobs=3)
             pool._start_ahead(0)
@@ -677,9 +645,38 @@ class TestRenderAheadBookkeeping(TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 pool.close()
             self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 3)
-            self.assertEqual([f.process for f in pool.futures], [None] * 3)
-            for process in started[1:]:
-                assert_released(process)
+            # The first stays with its future, for the next close.
+            self.assertEqual([f.worker for f in pool.futures], [started[0], None, None])
+            for worker in started[1:]:
+                assert_worker_released(worker)
+            pool.close()
+            self.assertEqual([f.worker for f in pool.futures], [None] * 3)
+
+    def test_release_interrupted_before_the_close_is_made_again(self) -> None:
+        interrupts = [KeyboardInterrupt()]
+        close_connection = process_utils.SupervisedWorker._close_connection
+
+        def interrupted(worker: process_utils.SupervisedWorker) -> None:
+            # Ctrl-C before the worker's connection is closed.
+            if interrupts:
+                raise interrupts.pop()
+            close_connection(worker)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            recorded_workers(render_pool, _close_connection=interrupted) as started,
+        ):
+            pool = _stub_pool(tmp, count=1, jobs=1)
+            pool._start_ahead(0)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    pool.futures[0].wait(Mock())
+                self.assertIs(pool.futures[0].worker, started[0])
+                self.assertIsNotNone(started[0]._connection)
+            finally:
+                pool.close()
+            self.assertIsNone(pool.futures[0].worker)
+            assert_worker_released(started[0])
 
     def test_worker_starts_with_the_code_generation_locks_free(self) -> None:
         # Another parent thread may hold either at the fork (a torch.compile,
@@ -701,81 +698,55 @@ class TestRenderAheadBookkeeping(TestCase):
                 finally:
                     pool.close()
 
-    def test_worker_without_an_exit_status_is_dropped(self) -> None:
-        # With SIGCHLD ignored the system reaps the worker, and its process
-        # object never learns that it exited: ``close`` would refuse it.
+    def test_process_without_an_exit_status_is_dropped(self) -> None:
+        # With SIGCHLD ignored the system reaps a supervisor, and its
+        # process object never learns that it exited: ``close`` would
+        # refuse it.
         process = Mock(exitcode=None)
-        future = render_pool.RenderFuture(
-            config=helion.Config(), result_path="unused", timeout=1, process=process
-        )
         children = {process}
         with patch.object(mp.process, "_children", children):
-            future._release_process()
-        self.assertIsNone(future.process)
+            release_exited_process(process)
         process.close.assert_not_called()
         # Nor does multiprocessing keep it, with its two descriptors.
         self.assertEqual(children, set())
 
+    @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/<pid>/stat")
     def test_workers_that_outlive_their_kill_are_given_up(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            # (a join would wait for the worker without a deadline)
-            process.join = Mock(side_effect=AssertionError("unbounded join"))  # pyrefly: ignore[missing-attribute]
-            started.append(process)
-            start_without_collection(process)
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
-            patch.object(render_pool, "_render_in_child", _sleep_in_child),
             # Workers that SIGKILL does not end (uninterruptible I/O).
-            patch.object(render_pool, "signal_process_tree"),
+            recorded_workers(render_pool, kill=lambda self: None) as started,
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
             patch.object(render_pool, "_REAP_TIMEOUT_SECONDS", 1.0),
         ):
             pool = _stub_pool(tmp, count=4, jobs=4)
             pool._start_ahead(0)
             self.assertEqual(len(started), 4)
-            try:
-                before = time.monotonic()
-                pool.close()
-                # One deadline for the batch, not one per worker.
-                self.assertLess(time.monotonic() - before, 3.0)
-                # Each is reported in the autotuner's log.
-                warnings = pool.log.warning.call_args_list  # pyrefly: ignore[missing-attribute]
-                self.assertEqual(len(warnings), 4)
-                self.assertIn("did not exit", warnings[0].args[0])
-                # The search goes on without the workers.
-                self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 4)
-                self.assertEqual([f.process for f in pool.futures], [None] * 4)
-                # multiprocessing would join them without a deadline when
-                # the process exits; they are off its list of children.
-                children = mp.process._children  # pyrefly: ignore[missing-attribute]
-                self.assertTrue(children.isdisjoint(started))
-                self.assertTrue(all(process.is_alive() for process in started))
-            finally:
-                for process in started:
-                    process.kill()
-                for process in started:
-                    self.assertTrue(render_pool._wait_for_exit(process, 60))
+            before = time.monotonic()
+            pool.close()
+            # One deadline for the batch, not one per worker.
+            self.assertLess(time.monotonic() - before, 3.0)
+            # Each is reported in the autotuner's log.
+            warnings = pool.log.warning.call_args_list  # pyrefly: ignore[missing-attribute]
+            self.assertEqual(len(warnings), 4)
+            self.assertIn("did not exit", warnings[0].args[0])
+            # The search goes on without the workers.
+            self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 4)
+            self.assertEqual([f.worker for f in pool.futures], [None] * 4)
+            # Nothing of them is left to join when the process exits, and
+            # their supervisors killed them when they were let go.
+            for worker in started:
+                assert_worker_released(worker)
+                assert worker.pid is not None
+                deadline = time.monotonic() + 60
+                while not _gone(worker.pid) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(_gone(worker.pid))
 
     def test_interrupted_reap_leaves_the_worker_for_the_close(self) -> None:
-        started: list[mp.process.BaseProcess] = []
-        interrupts = [KeyboardInterrupt()]
-        wait_for_exit = render_pool._wait_for_exit
-
-        def recording_start(process: mp.process.BaseProcess) -> None:
-            started.append(process)
-            start_without_collection(process)
-
-        def interrupt_once(process: mp.process.BaseProcess, timeout: float) -> bool:
-            if interrupts:
-                raise interrupts.pop()
-            return wait_for_exit(process, timeout)
-
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(render_pool, "start_without_collection", recording_start),
+            recorded_workers(render_pool) as started,
             patch.object(render_pool, "_render_in_child", _sleep_in_child),
         ):
             pool = _stub_pool(tmp, count=2, jobs=2)
@@ -784,17 +755,17 @@ class TestRenderAheadBookkeeping(TestCase):
             # Ctrl-C in the wait for the first killed worker: the other is
             # cancelled all the same, and the first stays the pool's.
             with (
-                patch.object(render_pool, "_wait_for_exit", interrupt_once),
+                patch.object(started[0], "wait", side_effect=KeyboardInterrupt),
                 self.assertRaises(KeyboardInterrupt),
             ):
                 pool.close()
             self.assertEqual([f.status for f in pool.futures], ["pending", "cancelled"])
-            self.assertIs(pool.futures[0].process, started[0])
-            # A later close reaps it.
+            self.assertIs(pool.futures[0].worker, started[0])
+            # A later close waits for it again.
             pool.close()
             self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 2)
-            for process in started:
-                assert_released(process)
+            for worker in started:
+                assert_worker_released(worker)
 
     @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/<pid>/stat")
     def test_timeout_kills_what_a_worker_that_exited_left_behind(self) -> None:
@@ -826,51 +797,6 @@ class TestRenderAheadBookkeeping(TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(sleeper, signal.SIGKILL)
 
-    def test_wait_for_exit_keeps_its_deadline(self) -> None:
-        # ``join(timeout)`` waits for such a child until it exits.
-        process = mp.get_context("fork").Process(
-            target=_close_descriptors_and_sleep, args=(5,)
-        )
-        process.start()
-        try:
-            # The child has closed its end of the sentinel and runs on.
-            self.assertTrue(connection.wait([process.sentinel], 30))
-            self.assertTrue(process.is_alive())
-            started = time.monotonic()
-            self.assertFalse(render_pool._wait_for_exit(process, 0.5))
-            self.assertLess(time.monotonic() - started, 2.0)
-        finally:
-            process.kill()
-            self.assertTrue(render_pool._wait_for_exit(process, 60))
-
-    def test_wait_for_exit_does_not_wait_for_the_sentinel(self) -> None:
-        ctx = mp.get_context("fork")
-        parent_conn, child_conn = ctx.Pipe()
-        process = ctx.Process(
-            target=_exit_leaving_a_sentinel_holder, args=(child_conn,)
-        )
-        process.start()
-        self.assertTrue(parent_conn.poll(60))
-        holder = parent_conn.recv()
-        try:
-            # The worker exits in a moment; the process it left keeps the
-            # sentinel open, and a wait on that would last the whole timeout.
-            started = time.monotonic()
-            self.assertTrue(render_pool._wait_for_exit(process, 10))
-            self.assertLess(time.monotonic() - started, 3.0)
-            # Nor is a worker that was reaped before waited for.
-            started = time.monotonic()
-            self.assertTrue(render_pool._wait_for_exit(process, 10))
-            self.assertLess(time.monotonic() - started, 1.0)
-        finally:
-            os.kill(holder, signal.SIGKILL)
-            parent_conn.close()
-            child_conn.close()
-
-    @pytest.mark.skipif(
-        not hasattr(os, "waitid"),
-        reason="needs os.waitid (missing on macOS before Python 3.13)",
-    )
     def test_worker_is_seen_to_exit_where_sigchld_is_ignored(self) -> None:
         ctx = mp.get_context("fork")
         parent_conn, child_conn = ctx.Pipe()
@@ -1431,6 +1357,78 @@ class TestRenderPool(TestCase):
         )
         self.assertFalse(provider._render_pool_enabled())
 
+    def test_worker_that_its_supervisor_cannot_fork_falls_back(self) -> None:
+        # The supervisor starts and its fork of the worker fails, which is
+        # known only when the future is waited for: one warning, the batch
+        # rendered in the parent, and no workers for later batches.
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=4, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 4)
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        log = Mock(wraps=provider.log)
+        pools = _record_pools()
+        with (
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(provider, "log", log),
+            patch.object(
+                process_utils,
+                "_fork_worker",
+                side_effect=OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+            ),
+            pools,
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 4)
+        (pool,) = pools.created
+        self.assertEqual([f.status for f in pool.futures], ["unavailable"] * 4)
+        self.assertEqual(parent_renders.call_count, 4)
+        self.assertEqual(provider._autotune_metrics.num_compile_failures, 0)
+        warnings = [str(call.args[0]) for call in log.warning.call_args_list]
+        self.assertEqual(
+            [m for m in warnings if m.startswith("Could not fork a render worker")],
+            [
+                (
+                    "Could not fork a render worker (BlockingIOError: [Errno 11] "
+                    "Resource temporarily unavailable); rendering autotune "
+                    "candidates in-process."
+                )
+            ],
+        )
+        self.assertFalse(provider._render_pool_enabled())
+
+    def test_worker_whose_supervisor_was_killed_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            future = render_pool.RenderFuture(
+                config=helion.Config(),
+                result_path=os.path.join(tmp, "result.pkl"),
+                timeout=60,
+            )
+            worker = SupervisedWorker("fork", time.sleep, (600,))
+            self.addCleanup(worker.close)
+            future.worker = worker
+            future.start_time = time.time()
+            process = worker._process
+            assert process is not None and process.pid is not None
+            deadline = time.monotonic() + 60
+            while worker.pid is None and time.monotonic() < deadline:
+                self.assertFalse(worker.wait(0.01))
+            assert worker.pid is not None
+            self.addCleanup(_kill_if_there, worker.pid)
+            os.kill(process.pid, signal.SIGKILL)
+            log = Mock()
+            future.wait(log)
+        self.assertIn("exited before the worker", log.warning.call_args.args[0])
+        self.assertEqual(future.status, "error")
+        self.assertIn("supervisor exited before the worker", future.error or "")
+        self.assertIsNone(future.worker)
+        assert_worker_released(worker)
+
     def test_budget_cut_cancels_workers_in_flight(self) -> None:
         # A worker for every config, whatever the host's CPU count or
         # HELION_AUTOTUNE_PRECOMPILE_JOBS: a config without one stays pending.
@@ -1513,7 +1511,7 @@ class TestRenderPool(TestCase):
         self.assertEqual([r.status for r in results], ["ok"] * 4)
         (pool,) = pools.created
         self.assertEqual([f.status for f in pool.futures], ["ok", "cached", "ok", "ok"])
-        self.assertIsNone(pool.futures[1].process)
+        self.assertIsNone(pool.futures[1].worker)
         parent_renders.assert_not_called()
 
     def test_render_jobs_follow_affinity_and_local_ranks(self) -> None:

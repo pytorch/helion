@@ -5,7 +5,9 @@ for a 128K-row flash kernel), has no Triton-style precompile entry point and
 needs only the bound kernel and the config; the CuTe DSL JIT happens later,
 at the first call in the parent. A batch of candidates therefore renders in
 children forked one per config, up to ``jobs`` ahead of the autotuner, which
-loads, JIT-compiles and times the earlier configs meanwhile.
+loads, JIT-compiles and times the earlier configs meanwhile. Each child is
+forked by a supervisor process of its own, which owns its process group
+(``process_utils.SupervisedWorker``).
 
 A child forked after the parent initialised CUDA must not touch the driver
 (torch refuses with "Cannot re-initialize CUDA in forked subprocess"). Code
@@ -72,10 +74,8 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import multiprocessing as mp
 import os
 import pickle
-import signal
 import time
 import traceback
 from typing import TYPE_CHECKING
@@ -87,12 +87,8 @@ from torch._dynamo.convert_frame import compile_lock
 
 from .logger import capture_output
 from .precompile_future import _write_result_file
+from .process_utils import SupervisedWorker
 from .process_utils import isolate_forked_worker
-from .process_utils import process_exited
-from .process_utils import release_exited_process
-from .process_utils import signal_process_tree
-from .process_utils import start_isolated_process_group
-from .process_utils import start_without_collection
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -241,7 +237,6 @@ def _render_in_child(
     with the kernel's ``shape_state`` after the render."""
     global _in_render_worker
     _in_render_worker = True
-    start_isolated_process_group()
     isolate_forked_worker()
     # Code generation takes Dynamo's compile lock. Another parent thread may
     # have held it at the fork (a torch.compile, another kernel's render),
@@ -286,28 +281,21 @@ def _render_in_child(
         os._exit(status)
 
 
+# How long a worker that passed its deadline is given to exit after SIGTERM,
+# before the SIGKILL of its group.
+_TERM_GRACE_SECONDS = 10.0
+
 # How long a worker is waited for after SIGKILL before the pool gives it up
 # (``RenderFuture._reap_killed``).
 _REAP_TIMEOUT_SECONDS = 10.0
 
 
-def _wait_for_exit(process: mp.process.BaseProcess, timeout: float) -> bool:
-    """Wait up to ``timeout`` seconds for ``process`` to exit and reap it;
-    whether it has.
-
-    ``process.join(timeout)`` is no such wait: once the child has closed its
-    end of the sentinel it calls ``waitpid`` without ``WNOHANG``, which a
-    child still in teardown holds for as long as that takes. Nor is a wait
-    on the sentinel: a process the worker left behind may hold it open
-    after the worker has exited. This polls (``process_exited``), as
-    ``benchmark_worker._poll_until_reaped`` does.
-    """
-    deadline = time.monotonic() + max(0.0, timeout)
-    while not process_exited(process):
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.01)
-    return True
+def _lost_worker_warning(worker: SupervisedWorker) -> str:
+    return (
+        f"The supervisor of render worker {worker.pid} exited before the "
+        "worker (killed from outside?). The worker is killed with it on "
+        "Linux; elsewhere it, and anywhere what it started, may still run"
+    )
 
 
 @dataclasses.dataclass
@@ -317,7 +305,8 @@ class RenderFuture:
     config: Config
     result_path: str
     timeout: float
-    process: mp.process.BaseProcess | None = None
+    # The worker, from its start until the future is done with it.
+    worker: SupervisedWorker | None = None
     start_time: float | None = None
     status: RenderStatus = "pending"
     code: str | None = None
@@ -328,6 +317,8 @@ class RenderFuture:
     # parent when the worker was forked, and in the worker after its render.
     forked_shape_state: object = None
     rendered_shape_state: object = None
+    # Why the worker could not be forked, if it could not (``unavailable``).
+    fork_error: str | None = None
     # The worker's wall time for the render (code generation only).
     elapsed: float | None = None
     error: str | None = None
@@ -339,9 +330,9 @@ class RenderFuture:
 
     def running(self) -> bool:
         return (
-            self.process is not None
+            self.worker is not None
             and self.status == "pending"
-            and not process_exited(self.process)
+            and not self.worker.wait()
         )
 
     def wait(self, log: AutotuningLogger) -> None:
@@ -351,44 +342,39 @@ class RenderFuture:
         start: a worker that has exited by the time it is waited for is
         accepted however long it ran.
         """
-        process = self.process
-        if process is None or self.status != "pending":
+        worker = self.worker
+        if worker is None or self.status != "pending":
             return
-        if not _wait_for_exit(process, self.seconds_left()):
-            signal_process_tree(process, signal.SIGTERM)
-            _wait_for_exit(process, 10)
-            # Also when the worker went at SIGTERM: for what it started
-            # and left in its process group.
-            signal_process_tree(process, signal.SIGKILL)
+        if not worker.wait(self.seconds_left()):
+            # SIGTERM, then SIGKILL to the worker's group. (What a worker
+            # that goes at the SIGTERM leaves there is killed as for any
+            # exit.)
+            worker.stop(_TERM_GRACE_SECONDS)
             self._reap_killed(log, "timeout")
+            if worker.state == "not_started":
+                # (told only now)
+                self.status = "unavailable"
+                self.fork_error = worker.start_error
             self._remove_result()
             return
-        self._release_process()
+        self._release_worker()
+        if worker.state == "not_started":
+            # The supervisor started and could not fork the worker: as a
+            # supervisor that could not start, which the pool learns of at
+            # once (``RenderAhead._start``).
+            self.status = "unavailable"
+            self.fork_error = worker.start_error
+            self._remove_result()
+            return
         error: str | None = None
         try:
-            with open(self.result_path, "rb") as f:
-                message: dict[str, object] = pickle.load(f)
-            if message["status"] == "ok":
-                self.code = str(message["code"])
-                self.record = message["record"]
-                self.elapsed = float(message["elapsed"])  # pyrefly: ignore[bad-argument-type]
-                self.rendered_shape_state = message.get("shape_state")
+            if worker.state == "lost":
+                # (killed from outside; what its worker wrote is not
+                # known to be whole)
+                error = "the render worker's supervisor exited before the worker"
+                log.warning(_lost_worker_warning(worker))
             else:
-                error = str(message.get("traceback") or message.get("error"))
-        except FileNotFoundError:
-            error = "the render worker exited without writing a result"
-        except Exception as load_error:
-            # A result that cannot be read (no descriptor left, an I/O error,
-            # a damaged or incomplete file), that this process cannot load
-            # (the backend's record in it, ``Backend.render_record``) or that
-            # is not what a render leaves (no status, no record or time) is
-            # a failed render, like every worker problem: the parent renders
-            # the config itself.
-            error = (
-                "the render worker's result does not load: "
-                f"{type(load_error).__name__}: {load_error}\n"
-                f"{traceback.format_exc()}"
-            )
+                error = self._read_result()
         finally:
             self._remove_result()
         if error is None:
@@ -399,23 +385,50 @@ class RenderFuture:
             self.record = None
             self.error = error
 
+    def _read_result(self) -> str | None:
+        """Take the worker's result from its file; the error, if it left
+        none that is a render's."""
+        try:
+            with open(self.result_path, "rb") as f:
+                message: dict[str, object] = pickle.load(f)
+            if message["status"] == "ok":
+                self.code = str(message["code"])
+                self.record = message["record"]
+                self.elapsed = float(message["elapsed"])  # pyrefly: ignore[bad-argument-type]
+                self.rendered_shape_state = message.get("shape_state")
+                return None
+            return str(message.get("traceback") or message.get("error"))
+        except FileNotFoundError:
+            return "the render worker exited without writing a result"
+        except Exception as load_error:
+            # A result that cannot be read (no descriptor left, an I/O error,
+            # a damaged or incomplete file), that this process cannot load
+            # (the backend's record in it, ``Backend.render_record``) or that
+            # is not what a render leaves (no status, no record or time) is
+            # a failed render, like every worker problem: the parent renders
+            # the config itself.
+            return (
+                "the render worker's result does not load: "
+                f"{type(load_error).__name__}: {load_error}\n"
+                f"{traceback.format_exc()}"
+            )
+
     def kill(self) -> None:
-        """SIGKILL a render still in flight, without waiting for it."""
-        process = self.process
-        # (not a worker the system reaped: its pid may be another's by now)
-        if (
-            process is not None
-            and self.status == "pending"
-            and not process_exited(process)
-        ):
-            signal_process_tree(process, signal.SIGKILL)
+        """SIGKILL a render still in flight and what it started, without
+        waiting for it."""
+        if self.worker is not None and self.status == "pending":
+            self.worker.kill()
 
     def cancel(self, log: AutotuningLogger, deadline: float) -> None:
         """Kill a render still in flight (its source is no longer wanted)
-        and reap it, until ``deadline`` (``time.monotonic()``)."""
-        if self.process is not None and self.status == "pending":
-            self.kill()
-            self._reap_killed(log, "cancelled", deadline)
+        and wait for it to go, until ``deadline`` (``time.monotonic()``)."""
+        if self.worker is not None:
+            if self.status == "pending":
+                self.kill()
+                self._reap_killed(log, "cancelled", deadline)
+            else:
+                # (its release was interrupted)
+                self._release_worker()
         self._remove_result()
 
     def _reap_killed(
@@ -424,57 +437,52 @@ class RenderFuture:
         status: RenderStatus,
         deadline: float | None = None,
     ) -> None:
-        """Reap the worker after its SIGKILL, until ``deadline`` (by default
-        ``_REAP_TIMEOUT_SECONDS`` from now); the future then gets ``status``.
+        """Wait for the worker to go after its SIGKILL, until ``deadline``
+        (by default ``_REAP_TIMEOUT_SECONDS`` from now); the future then
+        gets ``status``.
 
         A worker that has not gone by then (stuck in uninterruptible I/O:
         the ``fsync`` of its result file) is given up with a warning, as the
         benchmark worker gives up one it cannot reap
         (``benchmark_worker._reap_exiting``): the search goes on without it.
-        It holds no device state. It is also taken off ``multiprocessing``'s
-        list of children (``multiprocessing.process._children``, a set,
-        private to CPython), which is joined without a timeout when the
-        process exits; nothing reaps it after that, so once it has exited it
-        stays a zombie until this process does.
+        It holds no device state. Its supervisor exits without it.
 
         An interrupt (Ctrl-C) during the wait leaves the future as it was,
-        pending with its killed worker: a later cancel reaps it, and
-        otherwise ``multiprocessing`` does when the process exits.
+        pending with its killed worker: a later cancel waits for it again.
+        One during the release leaves the worker with the future, for a
+        later cancel to release.
         """
-        process = self.process
-        assert process is not None
+        worker = self.worker
+        assert worker is not None
         if deadline is None:
             deadline = time.monotonic() + _REAP_TIMEOUT_SECONDS
-        exited = _wait_for_exit(process, deadline - time.monotonic())
-        # (before the release: an interrupt inside it leaves a reaped worker)
+        gone = worker.wait(deadline - time.monotonic())
+        # (before the release: an interrupt inside it leaves a worker that
+        # has gone)
         self.status = status
-        if exited:
-            self._release_process()
-            return
-        self.process = None
-        mp.process._children.discard(process)  # pyrefly: ignore[missing-attribute]
-        log.warning(
-            f"Render worker {process.pid} did not exit within "
-            f"{_REAP_TIMEOUT_SECONDS:g}s of SIGKILL; the search goes on "
-            "without it"
-        )
+        self._release_worker()
+        if worker.state == "lost":
+            log.warning(_lost_worker_warning(worker))
+        if not gone:
+            log.warning(
+                f"Render worker {worker.pid} did not exit within "
+                f"{_REAP_TIMEOUT_SECONDS:g}s of SIGKILL; the search goes on "
+                "without it"
+            )
 
-    def _release_process(self) -> None:
-        """Close the joined worker's process object.
+    def _release_worker(self) -> None:
+        """Let go of the worker and its supervisor (``SupervisedWorker.close``).
 
-        It holds two pipe descriptors until it is closed or collected, and
-        the futures of a batch live until the batch is benchmarked: unclosed,
-        a few hundred configs reach the usual limit of 1024 open files.
+        They hold descriptors until then, and the futures of a batch live
+        until the batch is benchmarked: unreleased, a few hundred configs
+        reach the usual limit of 1024 open files.
         """
-        process = self.process
-        assert process is not None
-        # Cleared first: a close that is interrupted (Ctrl-C) leaves an
-        # object that ``cancel`` could neither ask nor join, and its error
-        # would end the pool's cleanup of the other workers.
-        self.process = None
-        # (a worker without an exit status, which the system reaped itself
-        # with SIGCHLD ignored, is dropped there: ``close`` would refuse it)
-        release_exited_process(process)
+        worker = self.worker
+        assert worker is not None
+        # Kept until it is closed: a close that was interrupted (Ctrl-C)
+        # is made again by ``cancel``.
+        worker.close()
+        self.worker = None
 
     def _remove_result(self) -> None:
         # The result, and what a worker killed while writing it left.
@@ -500,9 +508,10 @@ class RenderAhead:
     now both equal the parent's state at the fork; otherwise the future is
     ``stale`` and has no source.
     When a worker cannot be forked (an OS limit, a daemonic
-    parent that may not have children, ...) the remaining futures turn
-    ``unavailable``; whatever a future's status, the consumer still compiles
-    the config in-process, loading the worker's source when there is one.
+    parent that may not have children, ...) its future and the ones that
+    have no worker yet turn ``unavailable``; whatever a future's status,
+    the consumer still compiles the config in-process, loading the
+    worker's source when there is one.
     ``take`` never raises for a worker problem.
     """
 
@@ -545,6 +554,8 @@ class RenderAhead:
         self._start_ahead(index)
         future = self.futures[index]
         future.wait(self.log)
+        if future.fork_error is not None and not self.unavailable:
+            self._give_up(f"Could not fork a render worker ({future.fork_error})")
         if future.status == "ok" and self.shape_state is not None:
             forked = future.forked_shape_state
             if not (
@@ -593,13 +604,23 @@ class RenderAhead:
                 self._start(future)
             self._next += 1
 
+    def _give_up(self, reason: str) -> None:
+        """No more workers for this kernel: the futures from the next one on
+        turn ``unavailable``."""
+        self.unavailable = True
+        for pending in self.futures[self._next :]:
+            if pending.status == "pending":
+                pending.status = "unavailable"
+        self.log.warning(f"{reason}; rendering autotune candidates in-process.")
+
     def _start(self, future: RenderFuture) -> None:
         if self.shape_state is not None:
             future.forked_shape_state = self.shape_state(self.kernel)
         try:
-            process = mp.get_context("fork").Process(
-                target=_render_in_child,
-                args=(
+            worker = SupervisedWorker(
+                "fork",
+                _render_in_child,
+                (
                     self.kernel,
                     future.config,
                     self.facts,
@@ -607,17 +628,10 @@ class RenderAhead:
                     self.shape_state,
                 ),
             )
-            process.daemon = True
-            start_without_collection(process)
         except Exception as error:
-            self.unavailable = True
-            for pending in self.futures[self._next :]:
-                if pending.status == "pending":
-                    pending.status = "unavailable"
-            self.log.warning(
-                f"Could not fork a render worker ({type(error).__name__}: "
-                f"{error}); rendering autotune candidates in-process."
+            self._give_up(
+                f"Could not fork a render worker ({type(error).__name__}: {error})"
             )
             return
-        future.process = process
+        future.worker = worker
         future.start_time = time.time()
