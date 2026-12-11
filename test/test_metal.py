@@ -41,6 +41,7 @@ from helion._compiler.metal.mpp_support import mpp_available
 from helion._compiler.metal.msl_ast_walker import _ast_expr_to_msl
 from helion._compiler.metal.msl_expr import parse_msl_expression
 from helion._compiler.metal.msl_reduction import GROUP_PATHS
+from helion._compiler.metal.row_carry_heuristic import MetalRowCarryHeuristic
 from helion._compiler.metal.row_reduction_heuristic import MetalRowReductionHeuristic
 from helion._compiler.metal.search_surface import METAL_TILE_STASH
 from helion._compiler.metal.strided_reduction_heuristic import (
@@ -13300,6 +13301,18 @@ def row_pass_int_sum(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def row_pass_float_sum(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm], dtype=torch.float32)
+        for tn in hl.tile(n):
+            acc = acc + x[tm, tn].to(torch.float32).sum(-1)
+        out[tm] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def row_pass_narrow_pass(x: torch.Tensor) -> torch.Tensor:
     m, n = x.size()
     out = torch.empty_like(x)
@@ -13506,21 +13519,30 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
     structure."""
 
     def _bound_seeds(
-        self, kernel: helion.Kernel, args: tuple[torch.Tensor, ...]
+        self,
+        kernel: helion.Kernel,
+        args: tuple[torch.Tensor, ...],
+        *,
+        row_carry: bool = False,
     ) -> tuple[helion.runtime.kernel.BoundKernel, list[helion.Config]]:
         """Bind ``kernel`` and return the heuristic's seeds, checking that the
         registry planted exactly those at bind, ahead of the search surface's
         own (``MetalSearchSurface.seed_configs``: a lane-walk seed for a row
-        wider than its threads)."""
+        wider than its threads).  With ``row_carry``, the kernel walks its
+        row block row by row into a carried row (rms_norm_bwd), and
+        ``MetalRowCarryHeuristic``'s seed follows the heuristic's."""
         bound = kernel.bind(args)
         seeds = _heuristic_seeds(bound)
-        self.assertLessEqual(len(seeds), 2)
+        self.assertLessEqual(len(seeds), 3)
         spec = bound.config_spec
+        carry = heuristic_seeds(MetalRowCarryHeuristic, bound) if row_carry else []
+        self.assertEqual(len(carry), int(row_carry))
         surface = [s for s in spec.autotune_seed_configs() if s not in seeds]
-        self.assertEqual(spec.compiler_seed_configs, [*seeds, *surface])
+        self.assertEqual(spec.compiler_seed_configs, [*seeds, *carry, *surface])
         self.assertEqual(
             spec.autotuner_heuristics,
-            [MetalRowReductionHeuristic.name] if seeds else [],
+            [MetalRowReductionHeuristic.name] * bool(seeds)
+            + [MetalRowCarryHeuristic.name] * row_carry,
         )
         return bound, seeds
 
@@ -13529,9 +13551,10 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         kernel: helion.Kernel,
         *shapes: tuple[int, ...],
         dtype: torch.dtype = torch.float32,
+        row_carry: bool = False,
     ) -> list[tuple[list[int], list[int]]]:
         args = tuple(torch.empty(*s, device=DEVICE, dtype=dtype) for s in shapes)
-        _, seeds = self._bound_seeds(kernel, args)
+        _, seeds = self._bound_seeds(kernel, args, row_carry=row_carry)
         return _shapes(seeds)
 
     def test_bind_plants_the_seeds_through_the_registry(self) -> None:
@@ -13815,6 +13838,13 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
             y64 = y.double()
             expected = (y64 - y64.mean(-1, keepdim=True)).float()
             self._assert_seeds_match(kernel, (y,), expected, 1e-4)
+        # The long pass's seed walks a row in steps of 8192 fp32 (16384 bf16,
+        # two 16-byte loads a thread) with a tail.
+        for dtype, n in ((torch.float32, 16300), (torch.bfloat16, 32700)):
+            y = _row_pass_input(64, n, dtype)
+            self._assert_seeds_match(
+                row_pass_float_sum, (y,), y.double().sum(-1).float(), 1e-4
+            )
         z = _row_pass_input(37, 1024, torch.float32)
         z64 = z.double()
         expected = (z64 - z64.sum(-1, keepdim=True)).float()
@@ -13930,7 +13960,10 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
         # be left one thread.
         kernel = helion.kernel(rms_norm_bwd.fn, backend="metal", static_shapes=True)
         self.assertEqual(
-            self._seeds(kernel, (2048, 1024), (2048, 1024), (1024,), (2048, 1)), []
+            self._seeds(
+                kernel, (2048, 1024), (2048, 1024), (1024,), (2048, 1), row_carry=True
+            ),
+            [],
         )
 
     def test_reduction_dimension_beside_an_after_loop_reduction_gets_no_seed(
