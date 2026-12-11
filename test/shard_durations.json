@@ -72,6 +72,7 @@
  "test/test_cute_cluster_fma_pair.py": 7.8,
  "test/test_cute_cluster_online_pair.py": 17.3,
  "test/test_cute_cluster_tail_native.py": 6.5,
+ "test/test_cute_coalesced_transpose_copy.py": 8.2,
  "test/test_cute_collective_atomic.py": 27.5,
  "test/test_cute_collective_b_major.py": 52.2,
  "test/test_cute_collective_chunk_seeds.py": 31.0,

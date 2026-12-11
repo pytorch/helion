@@ -58,9 +58,11 @@ from helion._testing import code_and_output
 from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipUnlessCuteAvailable
 from helion._testing.binding_state import with_binding_state
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import mock_cuda_unavailable
 import helion.language as hl
 
 rms_norm_batched = import_example("aot_example").rms_norm_batched
@@ -1532,3 +1534,80 @@ def test_a_single_slot_needs_no_trip_budget() -> None:
     fallback = "\n".join(ast.unparse(stmt) for stmt in group.orelse)
     assert "s = _fuse_cache_0[0]" in fast, fast
     assert "_fuse_cache_" not in fallback, fallback
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scale_rolled_columns_bf16(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    _rows, cols = x.shape
+    for tile_n in hl.tile(cols):
+        data = x[:, tile_n].to(torch.float32)
+        maximum = torch.clamp(data.abs().amax(0), min=1.0)
+        out[:, tile_n] = (data / maximum[None, :]).to(out.dtype)
+    return out
+
+
+def _col_rolled_config(bound: Any, vec_width: int) -> helion.Config:
+    spec = bound.config_spec
+    reduction = _reduction_block_id(bound)
+    return helion.Config(
+        block_sizes=[4],
+        reduction_loops=[128],
+        num_threads=[
+            128 // vec_width if block == reduction else 4
+            for block in spec.num_threads.valid_block_ids()
+        ],
+        cute_vector_widths=[
+            vec_width if block == reduction else 1
+            for block in spec.cute_vector_widths.valid_block_ids()
+        ],
+        cute_lane_layouts=[
+            "strided" if block == reduction else "blocked"
+            for block in spec.cute_lane_layouts.valid_block_ids()
+        ],
+    )
+
+
+def test_rolled_reduction_uses_actual_non_trailing_lane_axis_for_load_and_store() -> (
+    None
+):
+    # Column-major [256, 16] bf16 views (strides (1, 256)) place the stride-1
+    # reduction axis at subscript position 0 rather than ``len(index_exprs) - 1``.
+    x = torch.empty((16, 256), dtype=torch.bfloat16).t()
+    out = torch.empty((16, 256), dtype=torch.bfloat16).t()
+    with mock_cuda_unavailable(), forbid_native_compile():
+        bound = cpu_bind(_scale_rolled_columns_bf16, (x, out))
+        code = bound.to_code(_col_rolled_config(bound, 8))
+    load_line = next(
+        line
+        for line in code.splitlines()
+        if "x.iterator" in line and "VectorType.get([8]" in line
+    )
+    assert "_pipe_lane_base_" in load_line.split("x.layout.stride[0]")[0] or (
+        "reduction_lane_base_" in load_line.split("x.layout.stride[0]")[0]
+    ), load_line
+    assert "indices_0" in load_line.split("x.layout.stride[0]")[1], load_line
+    flush_line = next(
+        line for line in code.splitlines() if "_cute_store_u16_vec(" in line
+    )
+    assert "reduction_lane_base_" in flush_line.split("out.layout.stride[0]")[0], (
+        flush_line
+    )
+    assert "indices_0" in flush_line.split("out.layout.stride[0]")[1], flush_line
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipUnlessCuteAvailable("requires CuTe DSL")
+def test_cuda_rolled_column_reduction_matches_scalar() -> None:
+    x = (torch.randn((16, 256), dtype=torch.bfloat16, device=DEVICE) * 4).t()
+    out_ref = torch.full((16, 256), -999.0, dtype=torch.bfloat16, device=DEVICE).t()
+    out_vec = torch.full((16, 256), -999.0, dtype=torch.bfloat16, device=DEVICE).t()
+    b_ref = _scale_rolled_columns_bf16._bind_isolated((x, out_ref))
+    b_ref.compile_config(_col_rolled_config(b_ref, 1))(x, out_ref)
+    b_vec = _scale_rolled_columns_bf16._bind_isolated((x, out_vec))
+    vec_cfg = _col_rolled_config(b_vec, 8)
+    vec_code = b_vec.to_code(vec_cfg)
+    assert "VectorType.get([8]" in vec_code, vec_code
+    assert "_cute_store_u16_vec(out.iterator" in vec_code, vec_code
+    b_vec.compile_config(vec_cfg)(x, out_vec)
+    assert torch.equal(out_vec, out_ref)

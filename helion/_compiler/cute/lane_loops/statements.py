@@ -136,7 +136,14 @@ class LanePlacement:
     barriers: list[int] = dataclasses.field(default_factory=list)
 
 
-_PLAIN_STORE_HELPERS = frozenset({"_cute_store_u16_vec", "_cute_store_u32_vec"})
+_PLAIN_STORE_HELPERS = frozenset(
+    {
+        "_cute_store_u16_vec",
+        "_cute_store_u32_vec",
+        "_cute_store_fp8e4m3fn_vec",
+        "_cute_store_fp8e5m2_vec",
+    }
+)
 # Inline-PTX cache-hinted loads (16-, 8- and 4-byte variants).
 _PLAIN_LOAD_HELPERS = _CUTE_CACHE_LOAD_HELPER_NAMES
 # The persistent-reduction markers (``cute/persistent_branch_vec.py``) a later

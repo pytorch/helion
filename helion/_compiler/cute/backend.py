@@ -278,6 +278,13 @@ _CUTE_PER_THREAD_HELPERS = frozenset(
         "_cute_silu_exact_f32x2",
         "_cute_stg_v2_f32",
         "_cute_tanh_exact_f32x2",
+        "_cute_ctc_ldg_u32",
+        "_cute_ctc_ldg_u32x2",
+        "_cute_ctc_ldg_u32x4",
+        "_cute_ctc_ldg_f32x4_to_e4m3x4",
+        "_cute_ctc_ldg_f32x2_to_bf16x2",
+        "_cute_ctc_ldg_f32x2_to_fp16x2",
+        "_cute_ctc_stg_u32x4",
     }
 )
 # The ``cute`` entry points through which a body partitions a tile across
@@ -4138,6 +4145,13 @@ class CuteBackend(Backend):
             "_cute_store_u32x4_l2_evict_last": "from helion._compiler.cute.l2_policy import store_u32x4_l2_evict_last as _cute_store_u32x4_l2_evict_last",
             "_cute_store_u16x8_streaming": "from helion._compiler.cute.l2_policy import store_u16x8_streaming as _cute_store_u16x8_streaming",
             "_cute_store_u32x4_streaming": "from helion._compiler.cute.l2_policy import store_u32x4_streaming as _cute_store_u32x4_streaming",
+            "_cute_ctc_stg_u32x4": "from helion._compiler.cute.l2_policy import store_u32x4 as _cute_ctc_stg_u32x4",
+            "_cute_ctc_ldg_u32": "from helion._compiler.cute.l2_policy import load_u32_evict_first as _cute_ctc_ldg_u32",
+            "_cute_ctc_ldg_u32x2": "from helion._compiler.cute.l2_policy import load_u32x2_evict_first as _cute_ctc_ldg_u32x2",
+            "_cute_ctc_ldg_u32x4": "from helion._compiler.cute.l2_policy import load_u32x4_evict_first as _cute_ctc_ldg_u32x4",
+            "_cute_ctc_ldg_f32x4_to_e4m3x4": "from helion._compiler.cute.l2_policy import load_f32x4_to_e4m3x4_evict_first as _cute_ctc_ldg_f32x4_to_e4m3x4",
+            "_cute_ctc_ldg_f32x2_to_bf16x2": "from helion._compiler.cute.l2_policy import load_f32x2_to_bf16x2_evict_first as _cute_ctc_ldg_f32x2_to_bf16x2",
+            "_cute_ctc_ldg_f32x2_to_fp16x2": "from helion._compiler.cute.l2_policy import load_f32x2_to_fp16x2_evict_first as _cute_ctc_ldg_f32x2_to_fp16x2",
             "_cute_store_fp8e4m3fn_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e4m3fn_vec_streaming as _cute_store_fp8e4m3fn_vec_streaming",
             "_cute_store_fp8e5m2_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e5m2_vec_streaming as _cute_store_fp8e5m2_vec_streaming",
             "_cute_toolkit_grid_sync": "from helion._compiler.cute.cooperative_grid_op import toolkit_grid_sync as _cute_toolkit_grid_sync",
@@ -6577,6 +6591,7 @@ class CuteBackend(Backend):
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:
+        from .coalesced_transpose_copy import lower_coalesced_transpose_copy
         from .direct_affine_lowering import try_lower_direct_affine_root
         from .ordered_column_sum import lower_ordered_columns
         from .single_row_publication import partition_row_publication
@@ -6584,6 +6599,8 @@ class CuteBackend(Backend):
         from .warp_row_partition import partition_row_sums
 
         record_root_read_axes(codegen, grid_state, body)
+        if lower_coalesced_transpose_copy(codegen, grid_state, body):
+            return True
         if lower_ordered_columns(codegen, grid_state, body):
             return True
         partition_row_sums(codegen, grid_state, body)
