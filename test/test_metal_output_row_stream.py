@@ -96,19 +96,23 @@ def _args(
     return x, labels, out, scratch, variation
 
 
-def test_output_stream_adds_single_lane_seed_without_default_promotion() -> None:
+def test_output_stream_defaults_to_a_single_lane_layout() -> None:
     args = _args("row_lookup")
     spec = output_stream.bind(args).config_spec
     assert spec.autotuner_heuristics == [
         MetalOutputRowStreamHeuristic.name,
         "metal_row_reduction",
     ]
-    assert spec.default_config() == spec.autotune_reference_config()
-    assert spec.compiler_default_config is None
     seed = spec.compiler_seed_configs[0]
     assert seed == helion.Config(
         block_sizes=[1, 512, 512], num_threads=[1, 512, 512], num_warps=16
     )
+    # The seed is the default; the autotuning reference stays the generic one.
+    assert spec.compiler_default_config == seed
+    default = spec.default_config()
+    assert default.block_sizes == [1, 512, 512]
+    assert default.num_threads == [1, 512, 512]
+    assert spec.autotune_reference_config().block_sizes == [16, 16, 16]
     msl = render_msl(output_stream, args, seed)
     assert "required_threads_per_threadgroup(512, 1, 1)" in msl
     assert "< 131081" in msl
@@ -136,12 +140,12 @@ def test_output_stream_seeds_medium_padded_rows_with_two_stores() -> None:
     extent = 49_157
     args = _args("two_stores", extent)
     spec = output_stream.bind(args).config_spec
-    assert spec.compiler_default_config is None
     seed = spec.compiler_seed_configs[0]
     fixed = helion.Config(
         block_sizes=[1, 256, 256], num_threads=[1, 256, 256], num_warps=8
     )
     assert seed == fixed
+    assert spec.compiler_default_config == seed
     msl = render_msl(output_stream, args, seed)
     assert "required_threads_per_threadgroup(256, 1, 1)" in msl
     assert f"< {extent}" in msl
