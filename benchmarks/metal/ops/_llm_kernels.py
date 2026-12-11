@@ -46,7 +46,7 @@ def affine_qmm(
     This is the kernel as the study's ExecuTorch program runs it.  The
     benchmark's qmm_affine4 runs ``affine_qmm_rounded``
     (``_affine_qmm_rounded.py``), a copy of it that rounds the weight to x's
-    dtype past 32 rows."""
+    dtype from 4 rows."""
     m, k = x.size()
     n, kw = w.size()
     bits = 16 * kw // k
@@ -66,9 +66,10 @@ def affine_qmm(
                 q = ((lo | (hi << 16)) >> (bit % 16)[None, :]) & mask
             grp = tile_k.index // group
             deq = q.to(F32) * scales[tile_n, grp].to(F32) + biases[tile_n, grp].to(F32)
-            # fp32 operands: the weight is not rounded to x's dtype.  MLX's
-            # mat-vec kernels keep it in float too; its mat-mat kernels round
-            # it to x's dtype in threadgroup memory.
+            # fp32 operands: the weight is not rounded to x's dtype.  Which
+            # rows MLX rounds it for depends on the bit width, the shapes and
+            # the GPU; ``affine_qmm_rounded``'s docstring gives qmm_affine4's
+            # case (4-bit weights at the benchmark's sizes on an M5).
             acc = torch.addmm(acc, x[tile_m, tile_k].to(F32), deq.T)
         out[tile_m, tile_n] = acc.to(x.dtype)
     return out

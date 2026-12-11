@@ -334,8 +334,8 @@ LLM_KERNELS: tuple[Kernel, ...] = (
         dtype="float16",
         # Outputs reach |20| (fp16 ulp 0.016): fp16-rounded weights (eager)
         # are off by up to 0.015 at K = 14336; Helion's fp32 operands (up to
-        # 32 rows), 0.008, and its weight rounded once to fp16 past them, as
-        # MLX's mat-mat kernels round it, 0.011.
+        # 3 rows), 0.008, and its weight rounded once to fp16 from 4 rows, as
+        # MLX's neural-accelerator kernels round it, 0.011.
         tolerance={"float16": (1e-2, 2e-2)},
         notes="q/o projection, fused gate+up, down projection; M = decode, "
         "draft-verify and prefill rows.",

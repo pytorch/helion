@@ -801,8 +801,8 @@ _TINY_ROWS = {
     "mamba2_chunk_scan": [
         {"B": 1, "H": 2, "G": 1, "L": 128, "chunk": 64, "P": 16, "N": 16}
     ],
-    # Both of affine_qmm_rounded's operand types: fp32 up to 32 rows, fp16 past.
-    "qmm_affine4": [{"M": 2, "N": 64, "K": 128}, {"M": 40, "N": 64, "K": 128}],
+    # Both of affine_qmm_rounded's operand types: fp32 below 4 rows, fp16 from 4.
+    "qmm_affine4": [{"M": 2, "N": 64, "K": 128}, {"M": 8, "N": 64, "K": 128}],
     "qmv_affine4": [{"M": 1, "N": 64, "K": 128}],
     # Two super-blocks per row; one row runs llama.cpp's mat-vec kernel.
     "q6k_matmul": [{"M": 2, "N": 32, "K": 512}, {"M": 1, "N": 32, "K": 512}],
@@ -1004,25 +1004,25 @@ class TestHarness(unittest.TestCase):
                     args = (t.to("mps") for t in (x, w, scales, biases))
                     got = kernel(*args).cpu().double()
                 torch.testing.assert_close(got, expected, rtol=1e-2, atol=2e-2)
-            # Past 32 rows, the copied decode feeds fp16 operands.
+            # From 4 rows, the copied decode feeds fp16 operands.
             rounded = _affine_qmm_rounded.affine_qmm_rounded
-            x40 = x.repeat(20, 1)
+            x4 = x.repeat(2, 1)
             with patch.object(rounded.settings, "autotune_effort", "none"):
-                args = (t.to("mps") for t in (x40, w, scales, biases))
+                args = (t.to("mps") for t in (x4, w, scales, biases))
                 got = rounded(*args).cpu().double()
             torch.testing.assert_close(
-                got, expected.repeat(20, 1), rtol=1e-2, atol=2e-2
+                got, expected.repeat(2, 1), rtol=1e-2, atol=2e-2
             )
 
-    def test_qmm_affine4_rounds_its_weight_past_32_rows(self) -> None:
-        """qmm_affine4's kernel multiplies x by the weight rounded to fp16 past
-        32 rows, as MLX's mat-mat kernels do, and by the float weight up to
-        them, as MLX's mat-vec kernels do: its output is the closer to that
-        product."""
+    def test_qmm_affine4_rounds_its_weight_from_4_rows(self) -> None:
+        """qmm_affine4's kernel multiplies x by the weight rounded to fp16 from
+        4 rows, as MLX's neural-accelerator kernels do on an M5, and by the
+        float weight below them, as MLX's mat-vec kernels do: its output is
+        the closer to that product."""
         from benchmarks.metal.ops import qmm_affine4
 
         kernel = qmm_affine4.affine_qmm_rounded
-        for m, rounded in ((32, False), (33, True)):
+        for m, rounded in ((3, False), (4, True)):
             case = Case("qmm_affine4", 0, "", "float16", {"M": m, "N": 64, "K": 1024})
             args = qmm_affine4.inputs(case, torch.Generator().manual_seed(0))
             x, w, scales, biases = (args[key].to("mps") for key in args)
@@ -1031,7 +1031,9 @@ class TestHarness(unittest.TestCase):
             with patch.object(kernel.settings, "autotune_effort", "none"):
                 got = qmm_affine4.helion(x, w, scales, biases).float()
             near = [(got - p).abs().mean().item() for p in products]
-            self.assertEqual(near[1] < near[0], rounded, (m, near))
+            # Strictly closer to the product it takes, on either side.
+            closer, farther = (near[1], near[0]) if rounded else (near[0], near[1])
+            self.assertLess(closer, farther, (m, near))
 
     def test_helion_runs_metal_code_and_is_timed(self) -> None:
         from benchmarks.metal.ops import softmax

@@ -15,7 +15,7 @@ def affine_qmm_rounded(
     x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor
 ) -> torch.Tensor:
     """``_llm_kernels.affine_qmm`` with the dequantized weight rounded to x's
-    dtype past 32 rows of x.
+    dtype from 4 rows of x.
 
     Written for the Metal benchmark separately from ``affine_qmm``, the LLM
     study's kernel, which ExecuTorch runs with fp32 operands at every row
@@ -24,13 +24,14 @@ def affine_qmm_rounded(
     than the 8x8 simdgroup MMAs (16 TFLOP/s).  The compiler keeps the operand
     types a program gives it, since rounding them would change its results,
     so only the kernel can choose half operands.  This one follows MLX, the
-    benchmark's baseline: MLX's mat-mat kernels dequantize the weight to x's
-    dtype in threadgroup memory, and its mat-vec kernels keep it in float.
-    MLX switches from the latter to the former at 13 or 25 rows of this
-    benchmark's matrices on an M5 Max, this kernel at 33, so at 16 rows of
-    the two larger matrices MLX rounds and this kernel does not.  Rounding
-    once is still more accurate than eager, which dequantizes in fp16
-    arithmetic.
+    benchmark's baseline, on an M5 (MLX 0.32.5): from 4 rows of this
+    benchmark's matrices MLX's kernels run on the neural accelerators and
+    round the dequantized weight to x's dtype (``affine_qmv_nax`` up to 16
+    rows, ``affine_qmm_t_nax`` or its split-K variant past them), and below
+    4 rows its mat-vec kernels keep it in float.  On a GPU without neural
+    accelerators (an M4) MLX's 4-16-row kernel (``affine_qmv_mma``) keeps
+    float weights where this kernel rounds them.  Rounding once is still
+    more accurate than eager, which dequantizes in fp16 arithmetic.
 
     The arguments are ``affine_qmm``'s, and its decode of the codes is
     copied: in a helper function both kernels call, the same code traces to
@@ -42,7 +43,7 @@ def affine_qmm_rounded(
     mask = (1 << bits) - 1
     # The operands' type, fixed for the row count the kernel is bound to (a
     # literal: a module-level int is no constant to the kernel's types).
-    dtype = x.dtype if m > 32 else F32
+    dtype = x.dtype if m >= 4 else F32
     out = torch.empty([m, n], dtype=x.dtype, device=x.device)
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=F32)
