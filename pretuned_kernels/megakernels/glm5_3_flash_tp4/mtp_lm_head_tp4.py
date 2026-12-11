@@ -55,6 +55,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import VOCAB
@@ -319,7 +320,7 @@ def kernel_args(
 
 def compile_kernel(args: tuple):
     """``glmf_mtp_lm_head_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_mtp_lm_head_tp4, mk_config, args)
+    return compiled(glmf_mtp_lm_head_tp4, mk_config, args)
 
 
 def launch(

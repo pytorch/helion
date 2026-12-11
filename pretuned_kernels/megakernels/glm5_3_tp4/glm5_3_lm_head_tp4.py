@@ -47,6 +47,8 @@ from pretuned_kernels.megakernels._distributed import benchmark as paired_timing
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import VOCAB
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import check_greedy
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import lm_head_inputs
@@ -63,12 +65,9 @@ TOKENS = (1,)
 G_BLOCK = 64
 M_BLOCK = 512
 
-# The G weight stream rides the TMA ring with its activation operand
-# (``_ring_config.ring_config_fields(bound, RING_LOADS)``); every other memory
-# op is a pointer access. G is the first root, so its two loads are slots 0 and
-# 1 (of 35 at 4 ranks).
+# The G weight stream rides the TMA ring with its activation operand; every
+# other memory op is a pointer access (``mk_config``).
 RING_LOADS = ("w_chunked", "x_chunked")
-_MEMORY_OPS = 35
 
 
 def glm5_3_lm_head(
@@ -216,21 +215,22 @@ def glm5_3_lm_head(
 # 128 x 12 exceed shared memory). Pointer loads (a cp.async pipe a CTA per G
 # task) at their best, 256 x 3: 83.1. (Stock: the cuBLAS GEMM + gather + argmax
 # 93.8.)
-CONFIG = helion.Config(
-    block_sizes=[256, 16, 16, 16],
-    cross_loop_pipeline="dynamic",
-    indexing=[
-        "tensor_descriptor" if op < 2 else "pointer" for op in range(_MEMORY_OPS)
-    ],
-    range_warp_specializes=[True, None, None, None, None, None],
-    num_stages=4,
-    num_warps=4,
-)
+CONFIG = {
+    "block_sizes": [256, 16, 16, 16],
+    "cross_loop_pipeline": "dynamic",
+    "num_stages": 4,
+    "num_warps": 4,
+}
+
+
+def mk_config(bound) -> helion.Config:
+    """``CONFIG`` with the ring's indexing and warp specialization (the roots
+    whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
+    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
 
 
 glm5_3_lm_head_tp4 = helion.kernel(
     glm5_3_lm_head,
-    config=CONFIG,
     static_shapes=True,
     backend="gluon",
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
@@ -260,8 +260,9 @@ def make_workspaces(
 ) -> LmHeadWorkspaces:
     """The group's buffers (its vocab shard: the vocabulary over its ranks) on
     ``device`` (default: the current CUDA device)."""
-    # The G root reads whole 64-row blocks (unmasked TMA): 605 of them a rank.
-    assert VOCAB % (world * G_BLOCK) == 0, world
+    # The G root reads 64-row blocks by TMA: 605 whole ones a TP4 rank; a TP8
+    # shard (19360 rows) ends in a half block, whose missing rows TMA zero-fills.
+    assert VOCAB % world == 0, world
     rows = VOCAB // world
     blocks = math.ceil(rows / M_BLOCK)
     device = device or torch.device("cuda", torch.cuda.current_device())
@@ -292,7 +293,7 @@ def launch(
     is 0) and the greedy tokens into ``workspaces.greedy_ids``, on every rank
     (``weight``: this rank's [vocab / W, H] shard)."""
     tokens = hidden.size(0)
-    glm5_3_lm_head_tp4(
+    args = (
         hidden,
         weight,
         workspaces.shard,
@@ -307,6 +308,7 @@ def launch(
         rank,
         world,
     )
+    compiled(glm5_3_lm_head_tp4, mk_config, args)(*args)
     return out
 
 

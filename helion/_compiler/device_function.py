@@ -449,7 +449,12 @@ class DeviceFunction:
         self.name = name
         self.config = config
         self.codegen = codegen
-        self.has_barrier = CompileEnvironment.current().has_barrier
+        # A megakernel lowers its hl.barrier() calls to root barriers (its
+        # 'barrier' pipeline sets this again for its grid barriers).
+        graph = HostFunction.current().device_ir.tile_dependency_graph
+        self.has_barrier = CompileEnvironment.current().has_barrier and not (
+            graph is not None and graph.barrier_starts
+        )
         self.uses_async_proxy_global = _selects_tma_access(config)
         # Set when the kernel's packed MXFP8 dot loads every operand and scale
         # word through a descriptor (``triton/packed_mxfp8.py``), with the
@@ -595,6 +600,9 @@ class DeviceFunction:
         # awaiting their first use, the inband accesses emitted so far, and the
         # done-word asm of each root with inband scatter stores.
         self.peer_state: PeerState | None = None
+        # The peer edges, done roots and keyed peer counters' relations of the
+        # schedule (TileDependencyGraph.rank_digest).
+        self.peer_counter_facts: tuple[object, ...] = ()
         self.inband_polls: list[InbandPoll] = []
         self.inband_access_ids: set[int] = set()
         self.inband_scatter_done: dict[int, str] = {}
@@ -1431,7 +1439,7 @@ class DeviceFunction:
             return  # device pointers may name any allocation
         state = HostFunction.current().compiler_state
         written = [t.meta["val"] for t in targets]
-        described = [key[0] for key in self._tensor_descriptor_args]
+        described = self.described_tensors()
         if any(state.ssa_source(t) is None for t in (*written, *described)):
             return  # an ambiguous SSA join: unknown allocation
         written_ids = {_allocation(t) for t in written}
@@ -1582,6 +1590,12 @@ class DeviceFunction:
                 node.name = final[node.name]
             elif isinstance(node, ast.Name) and isinstance(node.id, _ModuleHelperName):
                 node.id = final[node.id]
+
+    def described_tensors(self) -> list[torch.Tensor]:
+        """The tensors a tensor descriptor reaches: host descriptor arguments'
+        and those the preamble makes (``tl.make_tensor_descriptor``, no kernel
+        argument)."""
+        return [key[0] for key in self._tensor_descriptor_args]
 
     def tensor_descriptor_arg(
         self,
