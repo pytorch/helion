@@ -77,6 +77,7 @@ the check. Both need FlashInfer and SGLang with its kernels' module paths of the
 
 from __future__ import annotations
 
+import collections
 from itertools import starmap
 import os
 import sys
@@ -208,6 +209,30 @@ def _norm_rope_head(parts, chunks, scale, t_tile, head, w1, cos, sin, head_dim):
     )
 
 
+def _proj_rows(parts, chunks, scale, rows, live, head, head_dim):
+    """_proj of one head over all columns at the input rows ``rows`` (several
+    requests: a request's 8 lanes, those past its window ``live`` False)."""
+    cols = hl.arange(head_dim)
+    heads = (head + rows * 0)[:, None]  # (no scalar between index tensors)
+    acc = hl.load(
+        parts, [0, rows[:, None], heads, cols[None, :]], extra_mask=live[:, None]
+    )
+    for c in hl.static_range(1, chunks):
+        acc = acc + hl.load(
+            parts, [c, rows[:, None], heads, cols[None, :]], extra_mask=live[:, None]
+        )
+    return (acc * scale).to(torch.bfloat16).to(torch.float32)
+
+
+def _rope_rows(cos_sin, positions, axis_map, rows, head_dim):
+    """_rope_tables at the input rows ``rows``."""
+    rot = hl.arange(head_dim) % 32
+    pos = hl.load(positions, [hl.load(axis_map, [rot])[None, :], rows[:, None]])
+    cos = hl.load(cos_sin, [pos, rot[None, :]])
+    sin = hl.load(cos_sin, [pos, (rot + 32)[None, :]])
+    return cos, sin
+
+
 # Config.indexing slots (one per load / store, in the order Helion visits them: a
 # loop's ops at the loop's place in its root) lowered as pointer accesses, each
 # with its load or store and tensor (``config_spec.memory_op_facts``; see
@@ -247,6 +272,16 @@ _POINTER_OPS = {
 }
 
 
+# The accesses of the all-reduce and norm roots (none with ``local_partial``).
+_LOCAL_ONLY = {
+    "load residual",
+    "store residual_output",
+    "load norm_partial",
+    "load norm_input",
+    "store output",
+}
+
+
 def _indexing():
     return [
         "pointer" if op in _POINTER_OPS else "tensor_descriptor"
@@ -255,7 +290,7 @@ def _indexing():
 
 
 @helion.kernel(
-    static_shapes=False,
+    static_shapes=True,
     backend="gluon",
     triton_do_not_specialize=False,
     config=helion.Config(
@@ -271,7 +306,7 @@ def _indexing():
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def qwen3_5_attn_mixer_tp4(
-    hidden_states,  # [T, 4096] bf16: the layer's input RMSNorm output
+    hidden_states,  # [T, 4096] bf16: the layer's input RMSNorm output (or e4m3: its qkv_proj static FP8 input)
     qkv_weight,  # [4608, 4096] e4m3: q|gate per head (8 x 512), k (256), v (256)
     qkv_scales,  # [2] f32: input_scale, input_scale * weight_scale
     q_norm_weight,  # [256] bf16 (GemmaRMSNorm.weight; the norm adds 1)
@@ -290,6 +325,7 @@ def qwen3_5_attn_mixer_tp4(
     norm_weight,  # [4096] bf16, the next norm's (1 + w)
     symmetric_partial,  # [T, 4096] bf16 symmetric memory
     group_name: hl.ProcessGroupName,
+    local_partial: hl.constexpr = False,  # True: stop at this rank's o_proj partial
 ):
     hl.specialize(hidden_states.size())
     hl.specialize(hidden_states.stride())
@@ -340,7 +376,29 @@ def qwen3_5_attn_mixer_tp4(
     merge_n = 16  # splits per merge load
     splits = 64
     ip_chunks = 4
-    assert tokens <= lanes_n and heads * lanes_n == rows_n
+    # Several requests (``seq_lens`` [B], B > 1): request b's window token t at row
+    # b T + t of the inputs and outputs. The projections, o_proj and the all-reduce
+    # take every row; the q / k prep, the cache splits, the merge and the cache write
+    # run per request: the attention's buffers hold request b's 8 lanes at rows
+    # 8 b .. 8 b + 7 (q8, k_win, v_win; a tile of those rows), its splits' partials
+    # at splits b r_splits .. (b + 1) r_splits - 1.
+    reqs = hl.specialize(seq_lens.size(0))
+    # (the input already in qkv_proj's static FP8: the projections read it as it is)
+    fp8_in = hidden_states.dtype == torch.float8_e4m3fn
+    win = tokens // reqs  # T, the window of each request
+    pad_rows = lanes_n * reqs
+    # Each request's cache splits: 64 for one or two requests, then about 128 over
+    # all requests (16 at the least: one merge group).
+    r_splits = (
+        splits
+        if reqs <= 2
+        else max(merge_n, min(splits, 1 << ((128 // reqs).bit_length() - 1)))
+    )
+    r_groups = r_splits // merge_n
+    # The merge's columns a task (over 2 requests: 64, half the tasks)
+    mg_cols_n = 32 if reqs <= 2 else 64
+    assert tokens == reqs * win and win <= lanes_n and heads * lanes_n == rows_n
+    assert page_table.size(0) == reqs and cache_loc.size(0) == tokens
     assert qkv_weight.shape == (2 * q_width + 2 * head_dim, hidden_dim)
     assert o_proj_weight.shape == (hidden, q_width)
     assert symmetric_partial.size() == (tokens, hidden)
@@ -369,16 +427,21 @@ def qwen3_5_attn_mixer_tp4(
     # past the window are never written: their rows only reach their own rows), so a
     # partial's rows are [token, 2048] = [token, o_proj K chunk, 512] (the merge's
     # tiles are boxes); lse is stored [split, head, token].
-    q8 = torch.empty((lanes_n, heads, head_dim), dtype=torch.float8_e4m3fn, device=dev)
+    q8 = torch.empty((pad_rows, heads, head_dim), dtype=torch.float8_e4m3fn, device=dev)
+    # (several requests: each request's 64 query rows, a split's q tile)
+    q8_r = q8.view(reqs, rows_n, head_dim)
     # The window's FP8 K / V rows (the merge reads them; then the cache write).
-    k_win = torch.empty((lanes_n, head_dim), dtype=torch.float8_e4m3fn, device=dev)
-    v_win = torch.empty((lanes_n, head_dim), dtype=torch.float8_e4m3fn, device=dev)
-    att_ws = torch.empty((splits, rows_n, head_dim), dtype=torch.bfloat16, device=dev)
-    lse_ws = torch.empty((splits, rows_n), dtype=torch.float32, device=dev)
+    k_win = torch.empty((pad_rows, head_dim), dtype=torch.float8_e4m3fn, device=dev)
+    v_win = torch.empty((pad_rows, head_dim), dtype=torch.float8_e4m3fn, device=dev)
+    att_ws = torch.empty(
+        (reqs * r_splits, rows_n, head_dim), dtype=torch.bfloat16, device=dev
+    )
+    lse_ws = torch.empty((reqs * r_splits, rows_n), dtype=torch.float32, device=dev)
     merge_groups = splits // merge_n
-    # The merge root is unrolled over four lse groups (mg_l0..mg_l3).
+    # The merge root is unrolled over four lse groups (mg_l0..mg_l3; several
+    # requests: those past the request's r_groups masked).
     assert merge_groups == 4, f"the merge reads 4 lse groups, not {merge_groups}"
-    att_grp = att_ws.view(merge_groups, merge_n, lanes_n, heads, head_dim)
+    att_grp = att_ws.view(reqs * r_groups, merge_n, lanes_n, heads, head_dim)
     kv_pages = kv_cache.view(2, kv_cache.size(1) // page, page, head_dim)
 
     # Checks: what SGLang materializes (one tensor per writing root: q, gate and
@@ -393,8 +456,15 @@ def qwen3_5_attn_mixer_tp4(
     # o_proj: K chunks of 2 heads.
     op_chunks = 4
     op_chunk_k = q_width // op_chunks
-    attn_fp8 = torch.empty((tokens, q_width), dtype=torch.float8_e4m3fn, device=dev)
-    attn_fp8_chunked = attn_fp8.view(tokens, op_chunks, op_chunk_k)
+    # (several requests: rows to o_proj's token tile, ``token_lanes``; those past the
+    # window never stored, so its boxes read no row out of bounds)
+    op_rows = (
+        tokens
+        if reqs == 1
+        else (16 if tokens <= 16 else 1 << (tokens - 1).bit_length())
+    )
+    attn_fp8 = torch.empty((op_rows, q_width), dtype=torch.float8_e4m3fn, device=dev)
+    attn_fp8_chunked = attn_fp8.view(op_rows, op_chunks, op_chunk_k)
     op_weight_chunked = o_proj_weight.view(hidden, op_chunks, op_chunk_k)
     op_partials = torch.empty(
         (op_chunks, tokens, hidden), dtype=torch.float32, device=dev
@@ -405,7 +475,8 @@ def qwen3_5_attn_mixer_tp4(
     )
     output = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=dev)
     residual_output = torch.empty_like(output)
-    communication_n = 512
+    # (over 2 requests: 2048 columns a task, the publish's tasks one round)
+    communication_n = 512 if reqs <= 2 else 2048
     norm_tasks = hidden // communication_n
     norm_partial = torch.empty((tokens, norm_tasks), dtype=torch.float32, device=dev)
     norm_input = torch.empty((tokens, hidden), dtype=torch.float32, device=dev)
@@ -414,61 +485,69 @@ def qwen3_5_attn_mixer_tp4(
     hl.pdl_wait()
     # The code toward L2 first: in a decoder layer the MoE's weight stream evicted it.
     hl.prefetch_code()
-    # q rows of each head: 64-row tasks, one FP8 K chunk each.
+    # q rows of each head: 64-row tasks, one FP8 K chunk each (several requests:
+    # 128-row tasks, so the projections' tasks are one wave).
     for iq_h, iq_n, iq_c, iq_t in hl.tile(
-        [heads, head_dim, ip_chunks, tokens], block_size=[1, 64, 1, None]
+        [heads, head_dim, ip_chunks, tokens],
+        block_size=[1, 64 if reqs == 1 else 128, 1, None],
     ):
         iq_acc = hl.zeros([iq_n, iq_t], dtype=torch.float32)
         for iq_k in hl.tile(chunk_k):
             iq_acc = hl.dot(
                 qg_weight[iq_h.begin, 0, iq_n, iq_c.begin, iq_k],
-                torch.clamp(
-                    hidden_chunked[iq_t, iq_c.begin, iq_k].to(torch.float32)
-                    * (1.0 / qkv_scales[0]),
-                    -FP8_MAX,
-                    FP8_MAX,
-                )
-                .to(torch.float8_e4m3fn)
-                .T,
+                (
+                    hidden_chunked[iq_t, iq_c.begin, iq_k]
+                    if fp8_in
+                    else torch.clamp(
+                        hidden_chunked[iq_t, iq_c.begin, iq_k].to(torch.float32)
+                        * (1.0 / qkv_scales[0]),
+                        -FP8_MAX,
+                        FP8_MAX,
+                    ).to(torch.float8_e4m3fn)
+                ).T,
                 acc=iq_acc,
             )
         q_parts[iq_c.begin, iq_t, iq_h.begin, iq_n] = iq_acc.T
 
-    # k | v rows.
+    # k | v rows (one request: each task also writes the window lanes' rope table;
+    # several requests: the k prep gathers its request's).
     for ik_s, ik_n, ik_c, ik_t in hl.tile(
         [2, head_dim, ip_chunks, tokens], block_size=[1, 128, 1, None]
     ):
-        ik_lanes = hl.arange(lanes_n)
-        ik_live = ik_lanes < tokens
-        ik_lane = torch.where(ik_live, ik_lanes, 0)
-        ik_rot = hl.arange(head_dim) % 32
-        ik_pos = hl.load(
-            positions, [hl.load(axis_map, [ik_rot])[None, :], ik_lane[:, None]]
-        )
-        hl.store(
-            rope_cs,
-            [0, ik_lane[:, None], hl.arange(head_dim)[None, :]],
-            hl.load(cos_sin_cache, [ik_pos, ik_rot[None, :]]),
-            extra_mask=ik_live[:, None],
-        )
-        hl.store(
-            rope_cs,
-            [1, ik_lane[:, None], hl.arange(head_dim)[None, :]],
-            hl.load(cos_sin_cache, [ik_pos, (ik_rot + 32)[None, :]]),
-            extra_mask=ik_live[:, None],
-        )
+        if reqs == 1:
+            ik_lanes = hl.arange(lanes_n)
+            ik_live = ik_lanes < tokens
+            ik_lane = torch.where(ik_live, ik_lanes, 0)
+            ik_rot = hl.arange(head_dim) % 32
+            ik_pos = hl.load(
+                positions, [hl.load(axis_map, [ik_rot])[None, :], ik_lane[:, None]]
+            )
+            hl.store(
+                rope_cs,
+                [0, ik_lane[:, None], hl.arange(head_dim)[None, :]],
+                hl.load(cos_sin_cache, [ik_pos, ik_rot[None, :]]),
+                extra_mask=ik_live[:, None],
+            )
+            hl.store(
+                rope_cs,
+                [1, ik_lane[:, None], hl.arange(head_dim)[None, :]],
+                hl.load(cos_sin_cache, [ik_pos, (ik_rot + 32)[None, :]]),
+                extra_mask=ik_live[:, None],
+            )
         ik_acc = hl.zeros([ik_n, ik_t], dtype=torch.float32)
         for ik_k in hl.tile(chunk_k):
             ik_acc = hl.dot(
                 kv_weight[ik_s.begin, ik_n, ik_c.begin, ik_k],
-                torch.clamp(
-                    hidden_chunked[ik_t, ik_c.begin, ik_k].to(torch.float32)
-                    * (1.0 / qkv_scales[0]),
-                    -FP8_MAX,
-                    FP8_MAX,
-                )
-                .to(torch.float8_e4m3fn)
-                .T,
+                (
+                    hidden_chunked[ik_t, ik_c.begin, ik_k]
+                    if fp8_in
+                    else torch.clamp(
+                        hidden_chunked[ik_t, ik_c.begin, ik_k].to(torch.float32)
+                        * (1.0 / qkv_scales[0]),
+                        -FP8_MAX,
+                        FP8_MAX,
+                    ).to(torch.float8_e4m3fn)
+                ).T,
                 acc=ik_acc,
             )
         kv_parts[ik_c.begin, ik_t, ik_s.begin, ik_n] = ik_acc.T
@@ -481,49 +560,130 @@ def qwen3_5_attn_mixer_tp4(
         for ig_k in hl.tile(chunk_k):
             ig_acc = hl.dot(
                 qg_weight[ig_h.begin, 1, ig_n, ig_c.begin, ig_k],
-                torch.clamp(
-                    hidden_chunked[ig_t, ig_c.begin, ig_k].to(torch.float32)
-                    * (1.0 / qkv_scales[0]),
-                    -FP8_MAX,
-                    FP8_MAX,
-                )
-                .to(torch.float8_e4m3fn)
-                .T,
+                (
+                    hidden_chunked[ig_t, ig_c.begin, ig_k]
+                    if fp8_in
+                    else torch.clamp(
+                        hidden_chunked[ig_t, ig_c.begin, ig_k].to(torch.float32)
+                        * (1.0 / qkv_scales[0]),
+                        -FP8_MAX,
+                        FP8_MAX,
+                    ).to(torch.float8_e4m3fn)
+                ).T,
                 acc=ig_acc,
             )
         g_parts[ig_c.begin, ig_t, ig_h.begin, ig_n] = ig_acc.T
 
-    # q prep per head: norm + rope (BF16), FP8 with scale 1.
-    for qp_h, qp_t in hl.tile([heads, tokens], block_size=[1, lanes_n]):
+    # q prep per head: norm + rope (BF16), FP8 with scale 1 (several requests: per
+    # (head, request), its 8 lanes; a lane past the window holds lane 0's values).
+    for qp_h, qp_t in hl.tile(
+        [heads, tokens if reqs == 1 else pad_rows], block_size=[1, lanes_n]
+    ):
         qp_head = qp_h.begin
         qp_w1 = hl.load(q_norm_weight, [hl.arange(head_dim)]).to(torch.float32) + 1.0
         qp_scale = qkv_scales[1]
-        qp_cos, qp_sin = _rope_tables(
-            cos_sin_cache, positions, axis_map, qp_t, tokens, head_dim
-        )
-        qp_x, qp_out = _norm_rope_head(
-            q_parts, ip_chunks, qp_scale, qp_t, qp_head, qp_w1, qp_cos, qp_sin, head_dim
-        )
-        q_x[qp_t, qp_head, :] = qp_x.to(torch.bfloat16)
-        q_rope[qp_t, qp_head, :] = qp_out.to(torch.bfloat16)
+        if reqs == 1:
+            qp_cos, qp_sin = _rope_tables(
+                cos_sin_cache, positions, axis_map, qp_t, tokens, head_dim
+            )
+            qp_x, qp_out = _norm_rope_head(
+                q_parts,
+                ip_chunks,
+                qp_scale,
+                qp_t,
+                qp_head,
+                qp_w1,
+                qp_cos,
+                qp_sin,
+                head_dim,
+            )
+            q_x[qp_t, qp_head, :] = qp_x.to(torch.bfloat16)
+            q_rope[qp_t, qp_head, :] = qp_out.to(torch.bfloat16)
+        else:
+            qp_lanes = qp_t.index - qp_t.begin
+            qp_live = qp_lanes < win
+            qp_row = qp_t.id * win + torch.where(qp_live, qp_lanes, 0)
+            qp_cos, qp_sin = _rope_rows(
+                cos_sin_cache, positions, axis_map, qp_row, head_dim
+            )
+            qp_x, qp_out = _norm_rope_x(
+                _proj_rows(
+                    q_parts, ip_chunks, qp_scale, qp_row, qp_live, qp_head, head_dim
+                ),
+                qp_w1,
+                qp_cos,
+                qp_sin,
+                head_dim,
+            )
+            qp_cols = hl.arange(head_dim)
+            hl.store(
+                q_x,
+                [qp_row[:, None], (qp_head + qp_row * 0)[:, None], qp_cols[None, :]],
+                qp_x.to(torch.bfloat16),
+                extra_mask=qp_live[:, None],
+            )
+            hl.store(
+                q_rope,
+                [qp_row[:, None], (qp_head + qp_row * 0)[:, None], qp_cols[None, :]],
+                qp_out.to(torch.bfloat16),
+                extra_mask=qp_live[:, None],
+            )
         q8[qp_t, qp_head, :] = qp_out.to(torch.float8_e4m3fn)
 
     # k prep (norm + rope, BF16) and v (BF16): the window's FP8 K / V rows
     # (* (1 / scale)).
-    for kp_t in hl.tile(tokens, block_size=2):
+    # (several requests: per request, its 8 lanes; the rope table gathered here)
+    for kp_t in hl.tile(
+        tokens if reqs == 1 else pad_rows, block_size=2 if reqs == 1 else lanes_n
+    ):
         kp_w1 = hl.load(k_norm_weight, [hl.arange(head_dim)]).to(torch.float32) + 1.0
         kp_scale = qkv_scales[1]
         kp_kscale = kv_scales[0]
         kp_vscale = kv_scales[1]
-        kp_rlane = torch.where(kp_t.index < tokens, kp_t.index, 0)
-        kp_rcols = hl.arange(head_dim)
-        kp_cos = hl.load(rope_cs, [0, kp_rlane[:, None], kp_rcols[None, :]])
-        kp_sin = hl.load(rope_cs, [1, kp_rlane[:, None], kp_rcols[None, :]])
-        kp_k, kp_v = _proj_kv(kv_parts, ip_chunks, kp_scale, kp_t)
+        if reqs == 1:
+            kp_rlane = torch.where(kp_t.index < tokens, kp_t.index, 0)
+            kp_rcols = hl.arange(head_dim)
+            kp_cos = hl.load(rope_cs, [0, kp_rlane[:, None], kp_rcols[None, :]])
+            kp_sin = hl.load(rope_cs, [1, kp_rlane[:, None], kp_rcols[None, :]])
+            kp_k, kp_v = _proj_kv(kv_parts, ip_chunks, kp_scale, kp_t)
+        else:
+            kp_lanes = kp_t.index - kp_t.begin
+            kp_live = kp_lanes < win
+            kp_row = kp_t.id * win + torch.where(kp_live, kp_lanes, 0)
+            kp_cos, kp_sin = _rope_rows(
+                cos_sin_cache, positions, axis_map, kp_row, head_dim
+            )
+            kp_k = _proj_rows(
+                kv_parts, ip_chunks, kp_scale, kp_row, kp_live, 0, head_dim
+            )
+            kp_v = _proj_rows(
+                kv_parts, ip_chunks, kp_scale, kp_row, kp_live, 1, head_dim
+            )
         kp_x, kp_out = _norm_rope_x(kp_k, kp_w1, kp_cos, kp_sin, head_dim)
-        kv_x[kp_t, 0, :] = kp_x.to(torch.bfloat16)
-        kv_x[kp_t, 1, :] = kp_v.to(torch.bfloat16)
-        k_rope[kp_t, :] = kp_out.to(torch.bfloat16)
+        if reqs == 1:
+            kv_x[kp_t, 0, :] = kp_x.to(torch.bfloat16)
+            kv_x[kp_t, 1, :] = kp_v.to(torch.bfloat16)
+            k_rope[kp_t, :] = kp_out.to(torch.bfloat16)
+        else:
+            kp_cols = hl.arange(head_dim)
+            hl.store(
+                kv_x,
+                [kp_row[:, None], (kp_row * 0)[:, None], kp_cols[None, :]],
+                kp_x.to(torch.bfloat16),
+                extra_mask=kp_live[:, None],
+            )
+            hl.store(
+                kv_x,
+                [kp_row[:, None], (kp_row * 0 + 1)[:, None], kp_cols[None, :]],
+                kp_v.to(torch.bfloat16),
+                extra_mask=kp_live[:, None],
+            )
+            hl.store(
+                k_rope,
+                [kp_row[:, None], kp_cols[None, :]],
+                kp_out.to(torch.bfloat16),
+                extra_mask=kp_live[:, None],
+            )
         k_win[kp_t, :] = (kp_out * kp_kscale).to(torch.float8_e4m3fn)
         # V stored finite (NaN / inf as 0): the next step's splits read this
         # window's slots past their cache_end (its rejected drafts) with a P of 0.
@@ -535,15 +695,24 @@ def qwen3_5_attn_mixer_tp4(
     # split per 2 pages (fewer partials to merge at short prefixes; below 128 pages,
     # an odd count leaves one split a single page). The first page is loaded ahead
     # of q, so the ring streams it before q is ready.
-    for cs_s in hl.tile(splits, block_size=1):
-        split = cs_s.begin
-        cache_end = seq_lens[0] - tokens
+    # (several requests: per (request, split), the request's pages and q rows)
+    for cs_s in hl.tile(
+        [splits] if reqs == 1 else [reqs, r_splits],
+        block_size=[1] if reqs == 1 else [1, 1],
+    ):
+        split = cs_s[-1].begin
+        cs_req = 0 if reqs == 1 else cs_s[0].begin
+        cache_end = seq_lens[cs_req] - win
         bmm1_log2 = kv_scales[2]
         out_scale = kv_scales[3] / 256.0
-        q_tile = q8[:, :, :].reshape(rows_n, head_dim)
+        if reqs == 1:
+            q_tile = q8[:, :, :].reshape(rows_n, head_dim)
+        else:
+            q_tile = q8_r[cs_req, :, :]
         blocks = (cache_end + page - 1) // page
         active = torch.maximum(
-            torch.minimum(cache_end * 0 + splits, (blocks + 1) // 2), cache_end * 0 + 1
+            torch.minimum(cache_end * 0 + r_splits, (blocks + 1) // 2),
+            cache_end * 0 + 1,
         )
         base = blocks // active
         extra = blocks - base * active
@@ -560,8 +729,8 @@ def qwen3_5_attn_mixer_tp4(
         run_sum = hl.zeros([rows_n], dtype=torch.float32)
         acc = hl.zeros([rows_n, head_dim], dtype=torch.float32)
         for blk in hl.grid(lo, hi, 2):
-            pg_a = page_table[0, blk]
-            pg_b = page_table[0, torch.minimum(hi * 0 + blk + 1, hi - 1)]
+            pg_a = page_table[cs_req, blk]
+            pg_b = page_table[cs_req, torch.minimum(hi * 0 + blk + 1, hi - 1)]
             key_a = kv_pages[0, pg_a, :, :]
             key_b = kv_pages[0, pg_b, :, :]
             value_a = kv_pages[1, pg_a, :, :]
@@ -582,13 +751,16 @@ def qwen3_5_attn_mixer_tp4(
                 bmm1_log2,
             )
         seen = run_sum > 0.0
-        att_ws[split, :, :] = (
+        att_ws[split if reqs == 1 else cs_req * r_splits + split, :, :] = (
             acc * (out_scale / torch.where(seen, run_sum, 1.0))[:, None]
         ).to(torch.bfloat16)
         lse_rows = hl.arange(rows_n)
         hl.store(
             lse_ws,
-            [split, (lse_rows % heads) * lanes_n + lse_rows // heads],
+            [
+                split if reqs == 1 else cs_req * r_splits + split,
+                (lse_rows % heads) * lanes_n + lse_rows // heads,
+            ],
             torch.where(
                 seen,
                 run_max + torch.log2(torch.where(seen, run_sum, 1.0)),
@@ -597,22 +769,35 @@ def qwen3_5_attn_mixer_tp4(
         )
 
     # The window's K / V into their cache slots (after every cache reader: the splits; the merge's window reads k_win / v_win).
-    for _wr_t in hl.tile(1, block_size=1):
+    # (several requests: per request, its 8 lanes)
+    for _wr_t in hl.tile(
+        1 if reqs == 1 else pad_rows, block_size=1 if reqs == 1 else lanes_n
+    ):
         wr_lanes = hl.arange(lanes_n)
-        wr_live = wr_lanes < tokens
+        wr_live = wr_lanes < win
         wr_lane = torch.where(wr_live, wr_lanes, 0)
-        wr_slot = hl.load(cache_loc, [wr_lane], extra_mask=wr_live)
+        wr_slot = hl.load(
+            cache_loc,
+            [wr_lane if reqs == 1 else _wr_t.id * win + wr_lane],
+            extra_mask=wr_live,
+        )
         wr_cols = hl.arange(head_dim)
         hl.store(
             kv_cache,
             [0, wr_slot[:, None], wr_cols[None, :]],
-            hl.load(k_win, [wr_lanes[:, None], wr_cols[None, :]]),
+            hl.load(
+                k_win,
+                [(wr_lanes if reqs == 1 else _wr_t.index)[:, None], wr_cols[None, :]],
+            ),
             extra_mask=wr_live[:, None],
         )
         hl.store(
             kv_cache,
             [1, wr_slot[:, None], wr_cols[None, :]],
-            hl.load(v_win, [wr_lanes[:, None], wr_cols[None, :]]),
+            hl.load(
+                v_win,
+                [(wr_lanes if reqs == 1 else _wr_t.index)[:, None], wr_cols[None, :]],
+            ),
             extra_mask=wr_live[:, None],
         )
 
@@ -620,24 +805,29 @@ def qwen3_5_attn_mixer_tp4(
     # (those past the committed pages hold nothing) in a fixed order (each of 16
     # slots summed over the groups of 16 splits, then the 16 slots as one sum);
     # the output gate; o_proj's static FP8 input.
+    # (several requests: per (head, 32 columns, request), its 8 lanes)
     for mg_j, mg_h, mg_cb, mg_t in hl.tile(
-        [op_chunks, 2, head_dim, lanes_n], block_size=[1, 1, 32, lanes_n]
+        [op_chunks, 2, head_dim, lanes_n if reqs == 1 else pad_rows],
+        block_size=[1, 1, mg_cols_n, lanes_n],
     ):
         mg_head = mg_j.begin * 2 + mg_h.begin
-        mg_cols = mg_cb.begin + hl.arange(32)
-        mg_lanes = mg_t.index
-        mg_live = mg_lanes < tokens
+        mg_cols = mg_cb.begin + hl.arange(32) if reqs == 1 else mg_cb.index
+        mg_lanes = mg_t.index if reqs == 1 else mg_t.index - mg_t.begin
+        mg_req = 0 if reqs == 1 else mg_t.id
+        mg_live = mg_lanes < win
         mg_lane = torch.where(mg_live, mg_lanes, 0)
         mg_gscale = qkv_scales[1]
         mg_oscale = 1.0 / o_scales[0]
         # The gate (its GEMM long done): loaded ahead of the partials' wait.
-        mg_gate = hl.zeros([lanes_n, 32], dtype=torch.float32)
+        mg_gate = hl.zeros(
+            [lanes_n, 32] if reqs == 1 else [mg_t, mg_cb], dtype=torch.float32
+        )
         for mg_c in hl.static_range(ip_chunks):
             mg_gate = mg_gate + hl.load(
                 g_parts,
                 [
                     mg_c,
-                    mg_lane[:, None],
+                    (mg_lane if reqs == 1 else mg_req * win + mg_lane)[:, None],
                     (mg_head + mg_lane * 0)[:, None],
                     mg_cols[None, :],
                 ],
@@ -651,8 +841,12 @@ def qwen3_5_attn_mixer_tp4(
         wm_bmm1 = kv_scales[2]
         wm_oscale = kv_scales[3] / 256.0
         wm_keys = hl.arange(lanes_n)
-        wm_valid = (wm_keys[None, :] <= mg_lane[:, None]) & (wm_keys[None, :] < tokens)
-        wm_scores = hl.dot(q8[mg_t, mg_head, :], k_win[:, :].T, out_dtype=torch.float32)
+        wm_valid = (wm_keys[None, :] <= mg_lane[:, None]) & (wm_keys[None, :] < win)
+        wm_scores = hl.dot(
+            q8[mg_t, mg_head, :],
+            (k_win[:, :] if reqs == 1 else k_win[mg_t, :]).T,
+            out_dtype=torch.float32,
+        )
         wm_scores = torch.where(wm_valid, wm_scores * wm_bmm1, float("-inf"))
         wm_max = torch.amax(wm_scores, dim=1)
         wm_prob = torch.exp2(wm_scores - wm_max[:, None])
@@ -660,7 +854,10 @@ def qwen3_5_attn_mixer_tp4(
         wm_acc = torch.sum(
             torch.where(
                 wm_valid[:, :, None],
-                wm_p8[:, :, None] * v_win[:, mg_cb].to(torch.float32)[None, :, :],
+                wm_p8[:, :, None]
+                * (v_win[:, mg_cb] if reqs == 1 else v_win[mg_t, mg_cb]).to(
+                    torch.float32
+                )[None, :, :],
                 0.0,
             ),
             dim=1,
@@ -672,10 +869,10 @@ def qwen3_5_attn_mixer_tp4(
             .to(torch.float32)
         )
         mg_lse_new = wm_max + torch.log2(wm_sum)
-        mg_cache_end = seq_lens[0] - tokens
+        mg_cache_end = seq_lens[mg_req] - win
         # The splits' active count (0 with no committed keys).
         mg_active = torch.minimum(
-            splits + mg_cache_end * 0, ((mg_cache_end + page - 1) // page + 1) // 2
+            r_splits + mg_cache_end * 0, ((mg_cache_end + page - 1) // page + 1) // 2
         )
         # Every group's lse up front (loads issued together), the window's: their max.
         mg_ids = hl.arange(merge_n)
@@ -685,7 +882,7 @@ def qwen3_5_attn_mixer_tp4(
             hl.load(
                 lse_ws,
                 [
-                    (0 * merge_n + mg_ids)[:, None],
+                    (mg_req * r_splits + 0 * merge_n + mg_ids)[:, None],
                     (mg_head * lanes_n + mg_lanes)[None, :],
                 ],
                 extra_mask=mg_ok0[:, None],
@@ -698,7 +895,7 @@ def qwen3_5_attn_mixer_tp4(
             hl.load(
                 lse_ws,
                 [
-                    (1 * merge_n + mg_ids)[:, None],
+                    (mg_req * r_splits + 1 * merge_n + mg_ids)[:, None],
                     (mg_head * lanes_n + mg_lanes)[None, :],
                 ],
                 extra_mask=mg_ok1[:, None],
@@ -711,7 +908,7 @@ def qwen3_5_attn_mixer_tp4(
             hl.load(
                 lse_ws,
                 [
-                    (2 * merge_n + mg_ids)[:, None],
+                    (mg_req * r_splits + 2 * merge_n + mg_ids)[:, None],
                     (mg_head * lanes_n + mg_lanes)[None, :],
                 ],
                 extra_mask=mg_ok2[:, None],
@@ -724,7 +921,7 @@ def qwen3_5_attn_mixer_tp4(
             hl.load(
                 lse_ws,
                 [
-                    (3 * merge_n + mg_ids)[:, None],
+                    (mg_req * r_splits + 3 * merge_n + mg_ids)[:, None],
                     (mg_head * lanes_n + mg_lanes)[None, :],
                 ],
                 extra_mask=mg_ok3[:, None],
@@ -740,8 +937,13 @@ def qwen3_5_attn_mixer_tp4(
         mg_num = mg_den[:, None] * mg_new
         # Groups of 16 splits: [split, token, cols] boxes. Splits past the active ones
         # hold anything (NaN included): selected away, not multiplied by 0.
-        mg_den3 = hl.zeros([merge_n, lanes_n], dtype=torch.float32)
-        mg_num3 = hl.zeros([merge_n, lanes_n, 32], dtype=torch.float32)
+        mg_den3 = hl.zeros(
+            [merge_n, lanes_n if reqs == 1 else mg_t], dtype=torch.float32
+        )
+        mg_num3 = hl.zeros(
+            [merge_n, lanes_n, 32] if reqs == 1 else [merge_n, mg_t, mg_cb],
+            dtype=torch.float32,
+        )
         for mg_g in hl.grid((mg_active + merge_n - 1) // merge_n):
             mg_use = mg_g * merge_n + mg_ids < mg_active
             mg_sel = (mg_ids * 0 + mg_g)[:, None]
@@ -752,7 +954,9 @@ def qwen3_5_attn_mixer_tp4(
             mg_w = torch.where(
                 mg_use[:, None], torch.exp2(mg_lse - mg_max[None, :]), 0.0
             )
-            mg_part = att_grp[mg_g, :, :, mg_head, mg_cb].to(torch.float32)
+            mg_part = att_grp[
+                mg_g if reqs == 1 else mg_req * r_groups + mg_g, :, :, mg_head, mg_cb
+            ].to(torch.float32)
             mg_den3 = mg_den3 + mg_w
             mg_num3 = mg_num3 + torch.where(
                 mg_use[:, None, None], mg_w[:, :, None] * mg_part, 0.0
@@ -762,7 +966,11 @@ def qwen3_5_attn_mixer_tp4(
         mg_attn = (mg_num * (1.0 / mg_den)[:, None]).to(torch.bfloat16)
         hl.store(
             attn,
-            [mg_lane[:, None], (mg_head + mg_lane * 0)[:, None], mg_cols[None, :]],
+            [
+                (mg_lane if reqs == 1 else mg_req * win + mg_lane)[:, None],
+                (mg_head + mg_lane * 0)[:, None],
+                mg_cols[None, :],
+            ],
             mg_attn,
             extra_mask=mg_live[:, None],
         )
@@ -772,7 +980,7 @@ def qwen3_5_attn_mixer_tp4(
         hl.store(
             attn_fp8_chunked,
             [
-                mg_lane[:, None],
+                (mg_lane if reqs == 1 else mg_req * win + mg_lane)[:, None],
                 (mg_j.begin + mg_lane * 0)[:, None],
                 (mg_h.begin * head_dim + mg_cols)[None, :],
             ],
@@ -783,7 +991,11 @@ def qwen3_5_attn_mixer_tp4(
         )
         hl.store(
             g_x,
-            [mg_lane[:, None], (mg_head + mg_lane * 0)[:, None], mg_cols[None, :]],
+            [
+                (mg_lane if reqs == 1 else mg_req * win + mg_lane)[:, None],
+                (mg_head + mg_lane * 0)[:, None],
+                mg_cols[None, :],
+            ],
             mg_gate16,
             extra_mask=mg_live[:, None],
         )
@@ -813,42 +1025,152 @@ def qwen3_5_attn_mixer_tp4(
     # The next kernel may launch once this one reaches its all-reduce.
     hl.pdl_launch_dependents()
 
-    # Each token's sum over ranks (in rank order), then the residual.
+    # Each token's sum over ranks (in rank order), then the residual. With
+    # ``local_partial`` the caller all-reduces the partial: this root and the norm's
+    # are empty (one row of tasks each).
     for comm_tile_t, comm_tile_n in hl.tile(
-        [tokens, hidden], block_size=[1, communication_n]
+        [1 if local_partial else tokens, hidden], block_size=[1, communication_n]
     ):
-        comm_token = comm_tile_t.begin
-        comm_residual = residual[comm_token, comm_tile_n].to(torch.float32)
-        comm_total = hl.zeros([comm_tile_n], dtype=torch.float32)
-        for remote_partial in remote_partials:
-            comm_total = comm_total + remote_partial[comm_token, comm_tile_n].to(
-                torch.float32
+        if not local_partial:
+            comm_token = comm_tile_t.begin
+            comm_residual = residual[comm_token, comm_tile_n].to(torch.float32)
+            comm_total = hl.zeros([comm_tile_n], dtype=torch.float32)
+            for remote_partial in remote_partials:
+                comm_total = comm_total + remote_partial[comm_token, comm_tile_n].to(
+                    torch.float32
+                )
+            comm_sum = comm_total + comm_residual
+            residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
+            comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
+            norm_partial[comm_token, comm_tile_n.begin // communication_n] = torch.sum(
+                comm_sum * comm_sum
             )
-        comm_sum = comm_total + comm_residual
-        residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
-        comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
-        norm_partial[comm_token, comm_tile_n.begin // communication_n] = torch.sum(
-            comm_sum * comm_sum
-        )
-        norm_input[comm_token, comm_tile_n] = comm_sum
+            norm_input[comm_token, comm_tile_n] = comm_sum
     for norm_tile_t, norm_tile_n in hl.tile(
-        [tokens, hidden], block_size=[1, communication_n]
+        [1 if local_partial else tokens, hidden], block_size=[1, communication_n]
     ):
-        norm_token = norm_tile_t.begin
-        norm_w = norm_weight[norm_tile_n].to(torch.float32)
-        norm_scale = torch.rsqrt(
-            torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
-        )
-        output[norm_token, norm_tile_n] = (
-            norm_input[norm_token, norm_tile_n] * norm_scale * norm_w
-        ).to(torch.bfloat16)
+        if not local_partial:
+            norm_token = norm_tile_t.begin
+            norm_w = norm_weight[norm_tile_n].to(torch.float32)
+            norm_scale = torch.rsqrt(
+                torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
+            )
+            output[norm_token, norm_tile_n] = (
+                norm_input[norm_token, norm_tile_n] * norm_scale * norm_w
+            ).to(torch.bfloat16)
 
     return output, residual_output, q_x, g_x, kv_x, q_rope, k_rope, attn, attn_fp8
 
 
+def _wide_indexing(spec) -> list[str]:
+    """``indexing`` of a several-request binding: ``_POINTER_OPS``' accesses by
+    kind, tensor and occurrence (the n-th load of a tensor), as their positions
+    shift in these images (the splits read q8 through its per-request view q8_r);
+    every other access a tensor descriptor where it can be."""
+    occurrence = collections.Counter(_POINTER_OPS.values())
+    seen = collections.Counter()
+    picked = set()
+    for fact in sorted(spec.memory_op_facts, key=lambda f: f.indexing_index):
+        tensor = "q8" if fact.tensor_name == "q8_r" else fact.tensor_name
+        name = f"{fact.kind} {tensor}"
+        if seen[name] < occurrence[name]:
+            picked.add(fact.indexing_index)
+        seen[name] += 1
+    # (with ``local_partial`` the all-reduce's and the norm's accesses are gone)
+    missing = {n for n in occurrence if seen[n] < occurrence[n]}
+    assert missing <= _LOCAL_ONLY, missing
+    assert len(picked) == sum(min(seen[n], k) for n, k in occurrence.items()), picked
+    count = len(spec.default_config().config["indexing"])
+    return ["pointer" if op in picked else "tensor_descriptor" for op in range(count)]
+
+
+def token_lanes(rows: int) -> int:
+    """The projections' token tile of ``rows`` window rows (16 up to 16 rows; a
+    power of two over 16)."""
+    return 16 if rows <= 16 else 1 << (rows - 1).bit_length()
+
+
+def mk_config(bound) -> helion.Config:
+    """The config for ``bound``'s requests: one request's is the kernel's own, the
+    served B=1 image. Several requests' rows: the q, k | v, gate and o_proj token
+    tiles at every row (each weight tile streams once a step); the q rows' K step
+    128 (their 128-row weight box and the BF16 input box fit 4 ring stages: K step
+    256 is out of shared memory from 32 lanes; 3 stages of it +0.4 us at B=3,
+    3148424); the partial's in-band words Lamport words (as the GDN mixer's)."""
+    base = qwen3_5_attn_mixer_tp4.configs[0]
+    if bound.fake_args[12].size(0) == 1:
+        return base
+    lanes = token_lanes(bound.fake_args[0].size(0))
+    spec = bound.config_spec
+    default = spec.default_config().config
+    blocks = list(base.config["block_sizes"])
+    for i in (0, 2, 4, 6):  # the q, k | v, gate and o_proj token tiles
+        blocks[i] = lanes
+    blocks[1] = 128
+    config = dict(base.config)
+    config.update(
+        block_sizes=blocks,
+        indexing=_wide_indexing(spec),
+        range_warp_specializes=[True] * len(default["range_warp_specializes"]),
+    )
+    if "cross_loop_inband_protocol" in default:  # (none with ``local_partial``)
+        config["cross_loop_inband_protocol"] = ["lamport"] * len(
+            default["cross_loop_inband_protocol"]
+        )
+    return helion.Config(**config)
+
+
+# The same source without the one-request config, for several requests (static
+# shapes: ``mk_config`` derives each width's config).
+_qwen3_5_attn_mixer_tp4_rows = helion.kernel(
+    qwen3_5_attn_mixer_tp4.fn,
+    static_shapes=True,
+    backend="gluon",
+    triton_do_not_specialize=False,
+    ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
+)
+
+
+def compile_kernel(args: tuple):
+    """``qwen3_5_attn_mixer_tp4`` compiled for ``args`` with ``mk_config`` (once per
+    binding)."""
+    from pretuned_kernels.megakernels._ring_config import compiled
+
+    one = args[12].size(0) == 1
+    kernel = qwen3_5_attn_mixer_tp4 if one else _qwen3_5_attn_mixer_tp4_rows
+    return compiled(kernel, mk_config, args)
+
+
+def _call(*args: object) -> tuple:
+    """The kernel on ``args``: its own config for one request, ``mk_config``'s for
+    several (``compile_kernel``)."""
+    if args[12].size(0) == 1:
+        return qwen3_5_attn_mixer_tp4(*args)
+    return compile_kernel(args)(*args)
+
+
+# Q35_ATTN_LOCAL=1 (several requests): the kernel stops at its o_proj partial
+# (``local_partial``), the caller's all-reduce; the check judges up to the partial.
+LOCAL = os.environ.get("Q35_ATTN_LOCAL") == "1" and s.B > 1
+# Q35_ATTN_FP8IN=1: the input handed over in qkv_proj's static FP8 (as a producer that
+# quantizes it would).
+FP8IN = os.environ.get("Q35_ATTN_FP8IN") == "1"
+
+
+def _args(*args: object) -> tuple:
+    """``s.kernel_args(*args)``, + ``local_partial`` under ``LOCAL``; the input in FP8
+    under ``FP8IN``."""
+    out = s.kernel_args(*args)
+    if FP8IN:
+        out = (sglang_quant(out[0], args[0]["qkv_input_scale"]), *out[1:])
+    return (*out, *((True,) if LOCAL else ()))
+
+
 # The committed prefix lengths the check and the timing run at.
 CHECK_PREFIXES = (77, 2048, 8192, 8100)
-BENCHMARK_PREFIXES = (2048, 8192)
+BENCHMARK_PREFIXES = tuple(
+    int(p) for p in os.environ.get("Q35_ATTN_PREFIXES", "2048,8192").split(",")
+)
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -863,16 +1185,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     attention of the same FP8 inputs: no worse than 1.5x the TRT-LLM kernel's
     own error (both round P to E4M3 their own way). The "chain" rows run SGLang's
     whole sequence from the inputs. A second launch on the same inputs and state
-    must be bitwise equal."""
+    must be bitwise equal. Several requests (``_setup.B``): request b's committed
+    prefix the case's + 37 b; with ``LOCAL`` the check stops at the partial."""
     rank = group.rank()
     dev = torch.device("cuda", torch.cuda.current_device())
     rope = s.rope_tables(dev)
-    partials = symmetric_partials(s.T, s.HIDDEN, group.group_name, dev)
+    partials = symmetric_partials(s.ROWS, s.HIDDEN, group.group_name, dev)
 
     def run(layer, state, x, partial):
-        out = qwen3_5_attn_mixer_tp4(
-            *s.kernel_args(layer, state, x, rope, partial, group.group_name)
-        )
+        out = _call(*_args(layer, state, x, rope, partial, group.group_name))
         torch.cuda.synchronize()
         return out, partial.clone()
 
@@ -888,14 +1209,19 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         state0 = s.make_state(200 + 10 * ci, prefix, dev)
         sk = s.clone_state(state0)
         outs, partial = run(layer, sk, x, partials[0])
+        # (o_proj's FP8 input: its window rows)
+        outs = (*outs[:-1], outs[-1][: s.ROWS])
         output, residual_out, q_x, g_x, kv_x, q_rope, k_rope, attn, attn8 = outs
         # qkv_proj's output as SGLang lays it out: [q_h | gate_h] x 8, k, v.
         qkv = torch.cat(
-            (torch.stack((q_x, g_x), dim=2).reshape(s.T, -1), kv_x.reshape(s.T, -1)),
+            (
+                torch.stack((q_x, g_x), dim=2).reshape(s.ROWS, -1),
+                kv_x.reshape(s.ROWS, -1),
+            ),
             dim=1,
         )
-        q_rope = q_rope.reshape(s.T, -1)
-        attn = attn.reshape(s.T, -1)
+        q_rope = q_rope.reshape(s.ROWS, -1)
+        attn = attn.reshape(s.ROWS, -1)
         rows = []
         # qkv_proj (from the hidden input)
         ok &= report(rows, "qkv_proj", qkv, s.torch_qkv(x["hidden"], layer), 1e-2)
@@ -928,11 +1254,12 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         # o_proj (on the kernel's FP8 input), AR + residual + norm (on its partials)
         partial_ref = s.torch_o_proj(attn8, layer)
         ok &= report(rows, "o_proj partial", partial, partial_ref, 1e-2)
-        out_ref, res_ref = all_reduce_norm(
-            partial, x["residual"], norm_weight, NORM_EPS
-        )
-        ok &= report(rows, "residual_out", residual_out, res_ref, 1e-2)
-        ok &= report(rows, "normed output", output, out_ref, 1e-2)
+        if not LOCAL:
+            out_ref, res_ref = all_reduce_norm(
+                partial, x["residual"], norm_weight, NORM_EPS
+            )
+            ok &= report(rows, "residual_out", residual_out, res_ref, 1e-2)
+            ok &= report(rows, "normed output", output, out_ref, 1e-2)
         # the whole SGLang chain from the inputs
         sch = s.clone_state(state0)
         qkv_ch = s.torch_qkv(x["hidden"], layer)
@@ -944,20 +1271,26 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         o_ch, r_ch = all_reduce_norm(p_ch, x["residual"], norm_weight, NORM_EPS)
         ok &= report(rows, "chain attention", attn, a_ch, 5e-2)
         ok &= report(rows, "chain partial", partial, p_ch, 5e-2)
-        ok &= report(rows, "chain residual_out", residual_out, r_ch, 2e-2)
-        ok &= report(rows, "chain normed output", output, o_ch, 2e-2)
-        # determinism
+        if not LOCAL:
+            ok &= report(rows, "chain residual_out", residual_out, r_ch, 2e-2)
+            ok &= report(rows, "chain normed output", output, o_ch, 2e-2)
+        # determinism (with ``LOCAL``: from the partial on)
         s2 = s.clone_state(state0)
         out2, partial2 = run(layer, s2, x, partials[1])
+        out2 = (*out2[:-1], out2[-1][: s.ROWS])
+        judged = slice(2, None) if LOCAL else slice(None)
         deterministic = all(
-            starmap(same, zip((*outs, partial), (*out2, partial2), strict=True))
+            starmap(
+                same,
+                zip((*outs[judged], partial), (*out2[judged], partial2), strict=True),
+            )
         ) and all(same(sk[n], s2[n]) for n in ("k_cache", "v_cache"))
         rows.append(
             f"  {'determinism':<22} {'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
         )
         ok &= deterministic
         if verbose or not ok:
-            say(f"rank{rank} prefix={prefix}\n" + "\n".join(rows))
+            say(f"rank{rank} B={s.B} prefix={prefix}\n" + "\n".join(rows))
     if not ok:
         raise AssertionError(f"rank {rank}: qwen3_5_attn_mixer_tp4 differs from SGLang")
 
@@ -981,7 +1314,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     assert n_layers % 2 == 0, "LAYERS must be even"
     reps = int(os.environ.get("REPS", "4"))
     rope = s.rope_tables(dev)
-    partials = symmetric_partials(s.T, s.HIDDEN, group.group_name, dev)
+    partials = symmetric_partials(s.ROWS, s.HIDDEN, group.group_name, dev)
     layers = [s.make_layer(1000 * i + rank, dev) for i in range(n_layers)]
     x = s.make_inputs(77 + rank, dev)
     x["residual"] = s.make_inputs(4242, dev)["residual"]
@@ -991,8 +1324,8 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
         def ours(states=states):
             for i in range(n_layers):
-                qwen3_5_attn_mixer_tp4(
-                    *s.kernel_args(
+                _call(
+                    *_args(
                         layers[i], states[i], x, rope, partials[i % 2], group.group_name
                     )
                 )
@@ -1023,7 +1356,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         results[prefix] = {"latency_us": t_ours[0], "sglang_latency_us": t_stock[0]}
         if verbose:
             say(
-                f"rank{rank} T={s.T} prefix={prefix} layers={n_layers} us/layer: "
+                f"rank{rank} B={s.B} T={s.T} local={int(LOCAL)} prefix={prefix} layers={n_layers} us/layer: "
                 f"megakernel med {t_ours[0]:.2f} min {t_ours[1]:.2f} (incl. "
                 f"AR+residual+norm) | SGLang stock med {t_stock[0]:.2f} min "
                 f"{t_stock[1]:.2f} (excl. AR+residual+norm)",
