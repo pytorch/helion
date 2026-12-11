@@ -1992,6 +1992,39 @@ def _renamed_tensors_and_disjoint(
     return tensors, disjoint
 
 
+def _hoist_transposed_vector_loads(s: _KernelDefState) -> None:
+    from ..cache_policy_loads import hint_wide_packets
+    from ..hoist_transposed_vector_loads import hoist_transposed_vector_loads
+    from ..memory_ops import cute_tensor_base_is_aligned
+    from ..target_facts import widest_packet_bytes
+
+    ctx = s.ctx
+    renamed = ctx.rename_groups
+    tensors, disjoint = _renamed_tensors_and_disjoint(s)
+    s.definition.body = hoist_transposed_vector_loads(
+        s.definition.body,
+        tensors=tensors,
+        base_aligned=lambda tensor, nbytes: cute_tensor_base_is_aligned(
+            ctx.env, tensor, nbytes
+        ),
+        proven_disjoint_tensor_pairs=disjoint,
+        proven_tensor_stride_values={
+            (renamed.get(name, name), dim): value
+            for (name, dim), value in ctx.proven_tensor_stride_values.items()
+        },
+        constexpr_values=ctx.constexpr_values,
+        packet_policies={
+            renamed.get(name, name): policy
+            for name, policy in s.fn.cute_state.element_packet_policies.items()
+        },
+        max_packet_bytes=widest_packet_bytes(
+            ctx.env.config_spec.target_device_capability
+        ),
+        wide_packets=hint_wide_packets(ctx.config.cute_wide_packet_hints),
+        new_var=ctx.new_var,
+    )
+
+
 def _hoist_vector_broadcast_loads(s: _KernelDefState) -> None:
     from ..hoist_vector_broadcast_loads import hoist_vector_broadcast_loads
 
@@ -2573,6 +2606,15 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # would leave a kernel whose lanes moved under that mask unstaged.
         # Before ``hint_element_loads``: the proof takes plain loads, not the
         # hinted helper calls, and would leave a hinted kernel unstaged.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "hoist_transposed_vector_loads",
+        _always,
+        _hoist_transposed_vector_loads,
+        # After ``stage_cta_loads``/``stage_cta_stores`` (so explicit SMEM
+        # staging takes priority when enabled) and before ``guard_lanes`` /
+        # ``predicate_element_loads`` / ``hint_element_loads``.
         requires=(RENAMED,),
     ),
     KernelDefPass(

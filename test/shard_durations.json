@@ -210,6 +210,7 @@
  "test/test_cute_guarded_lanes_cuda.py": 8.1,
  "test/test_cute_half_extremum_folds.py": 2.9,
  "test/test_cute_hoist_loop_invariant_recip.py": 3.5,
+ "test/test_cute_hoist_transposed_vector_loads.py": 2.0,
  "test/test_cute_hoist_vector_broadcast_loads.py": 3.6,
  "test/test_cute_hoist_warp_reduce.py": 1.9,
  "test/test_cute_host_full_sum.py": 0.7,
