@@ -19,6 +19,11 @@ import sympy
 import torch
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.codegen.wrapper import pexpr
+from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloorToInt
+from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import ToFloat
+from torch.utils._sympy.functions import TruncToInt
 from torch.utils._sympy.interp import sympy_interp
 from torch.utils._sympy.reference import PythonReferenceAnalysis
 from torch.utils._sympy.symbol import SymT
@@ -223,6 +228,93 @@ def _binding_counts(args: ast.arguments, body: list[ast.stmt]) -> Counter[str]:
             elif isinstance(node, ast.MatchMapping):
                 counts[node.rest or ""] += 1
     return counts
+
+
+class FloatSymbol(sympy.Symbol):
+    """A float scalar's symbol under the name of the variable that holds it.
+
+    It has no assumptions, as the scalar's own symbol has none: a float may
+    be a whole number, an infinity or a NaN.  The class says that the value
+    is a float, to a printer that has a float form to choose (a remainder,
+    a cast), where a symbol without assumptions may as well name an integer:
+    code generation builds such symbols for indices and offsets.
+    """
+
+    __slots__ = ()
+
+
+def named_symbol(symbol: sympy.Symbol, name: str) -> sympy.Symbol:
+    """``symbol`` under ``name``, the variable that holds its value in
+    generated code, for printing an expression of it.
+
+    The name stands for the same value: an integer where ``symbol`` is one,
+    and a ``FloatSymbol`` where it is a float scalar's.  A float argument's
+    symbol named as an integer lets the expression rebuilt around it
+    simplify with a false fact: ``math.floor(s)`` becomes ``s``, and ``s ==
+    1.5`` becomes False."""
+    if symbol.is_integer:  # pyrefly: ignore [missing-attribute]
+        return sympy.Symbol(name, integer=True)
+    if symbol_is_type(symbol, (SymT.FLOAT, SymT.UNBACKED_FLOAT)):
+        return FloatSymbol(name)
+    return sympy.Symbol(name)
+
+
+# ``math.floor``, ``math.ceil``, ``math.trunc`` and ``round`` of a scalar, by
+# the name ``Backend.float_rounding_expr`` takes for each.
+_FLOAT_ROUNDINGS: dict[type, str] = {
+    FloorToInt: "floor",
+    CeilToInt: "ceil",
+    TruncToInt: "trunc",
+    RoundToInt: "round",
+}
+
+
+def float_rounding(value: object) -> tuple[str | None, sympy.Expr] | None:
+    """The rounding's name and its operand where ``value`` is one rounding
+    of float scalars to an integer: ``math.floor(s)``, ``math.ceil(s)``,
+    ``math.trunc(s)``, ``torch.sym_int(s)`` or ``round(s)`` of a float
+    argument, or of an expression of float scalars alone; or the float of one
+    (``torch.sym_float``, which PyTorch makes of ``masked_fill``'s number).
+    Otherwise None.
+
+    A rounding that a host statement computed (``n = math.ceil(s)`` above
+    the loop) is the host's number, which the kernel takes as an argument:
+    the host rounds the float64 argument, and the kernel has its float32.
+    Such an integer is none of these (None), and for the float of one the
+    name is None and the expression is the host's rounding.
+
+    Where a float takes such an integer (an operand among float tensors, a
+    value stored to a float tensor), it can take the float rounding, with
+    no integer in between (``DeviceFunction.float_rounding_expr``): an int64
+    does not hold a whole float from 2**63, for which a kernel was right
+    while SymPy dropped the rounding and it computed with the scalar
+    (``round(s)`` was never dropped, and was wrong there).  The
+    float rounding of float32 scalars is a float32, so nothing is rounded
+    twice; an operand with an integer in it may be a float64, and is left
+    to the integer."""
+    if not isinstance(value, (torch.SymInt, torch.SymFloat)):
+        return None
+    expr = value._sympy_()
+    if isinstance(value, torch.SymFloat):
+        if not isinstance(expr, ToFloat):
+            return None
+        (expr,) = expr.args
+    rounding = _FLOAT_ROUNDINGS.get(type(expr))
+    if rounding is None:
+        return None
+    if expr in HostFunction.current().expr_to_origin:
+        if isinstance(value, torch.SymInt):
+            return None
+        return None, typing.cast("sympy.Expr", expr)
+    (operand,) = expr.args
+    symbols = operand.free_symbols
+    if not symbols or not all(
+        isinstance(symbol, sympy.Symbol)
+        and symbol_is_type(symbol, (SymT.FLOAT, SymT.UNBACKED_FLOAT))
+        for symbol in symbols
+    ):
+        return None
+    return rounding, typing.cast("sympy.Expr", operand)
 
 
 class SymbolOrigin(NamedTuple):
@@ -652,10 +744,10 @@ class HostFunction:
             if config is not None and sym not in self.expr_to_origin:
                 selected = self.resolve_tunable_expr(sym, config)
                 assert isinstance(selected, (int, float, bool))
-                replacements[sym] = sympy.Symbol(f"({constant_repr(selected)})")
+                replacements[sym] = named_symbol(sym, f"({constant_repr(selected)})")
                 continue
             origin = self.expr_to_origin[sym].origin
-            replacements[sym] = sympy.Symbol(origin.host_str(), integer=True)
+            replacements[sym] = named_symbol(sym, origin.host_str())
         # pyrefly: ignore [bad-argument-type]
         return pexpr(expr.xreplace(replacements))
 

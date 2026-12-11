@@ -51,9 +51,11 @@ def _tile_mask_expr(
         ):
             expand = fn.tile_strategy.expand_str(input_sizes, dim)
             if env.is_jagged_tile(index):
+                # Along this dim: the value may have the tile's size at
+                # another one as well.
                 mask_shape = env.jagged_tile_mask_shapes[index]
                 expand = fn.tile_strategy.jagged_tile_expand_str(
-                    mask_shape, input_sizes
+                    mask_shape, input_sizes, dim
                 )
 
             expr = f"({mask_var}{expand})"

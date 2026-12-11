@@ -405,6 +405,22 @@ def codegen_where(ctx: LoweringContext, node: Node) -> object:
     )
 
 
+def _number_ast(ctx: LoweringContext, arg: object, dtype: torch.dtype) -> ast.AST:
+    """The number ``arg`` that fills a tensor of ``dtype``.  One rounding
+    of float scalars to an integer is the float rounding for a float dtype,
+    with no integer in between
+    (``DeviceFunction.float_rounding_expr``)."""
+    if isinstance(arg, Node) and dtype.is_floating_point:
+        text = ctx.cg.device_function.float_rounding_expr(arg.meta["val"])
+        if text is not None:
+            return expr_from_string(text)
+    value = _env_arg(ctx, arg) if isinstance(arg, Node) else arg
+    if isinstance(value, (int, float, bool)):
+        value = expr_from_string(constant_repr(value))
+    assert isinstance(value, ast.AST), value
+    return value
+
+
 @full_lowering.register_codegen("common")
 def codegen_full(ctx: LoweringContext, node: Node) -> object:
     env = CompileEnvironment.current()
@@ -414,10 +430,7 @@ def codegen_full(ctx: LoweringContext, node: Node) -> object:
     device = node.kwargs.get("device", env.device)
     assert device == env.device, f"expected {env.device}, got {device}"
     assert not node.kwargs.get("pin_memory"), "pin_memory not supported"
-    value_ast = map_arg(node.args[1], lambda arg: _env_arg(ctx, arg))
-    if isinstance(value_ast, (int, float, bool)):
-        value_ast = expr_from_string(constant_repr(value_ast))
-    assert isinstance(value_ast, ast.AST), value_ast
+    value_ast = _number_ast(ctx, node.args[1], dtype)
     # pyrefly: ignore [not-iterable]
     shape_dims = ctx.cg.device_function.tile_strategy.shape_dims([*size])
     return expr_from_string(
@@ -436,11 +449,7 @@ def codegen_scalar_tensor(ctx: LoweringContext, node: Node) -> object:
     layout = node.kwargs.get("layout", torch.strided)
     assert layout in (None, torch.strided), f"layout={layout}"
     assert not node.kwargs.get("pin_memory"), "pin_memory not supported"
-    value_arg = node.args[0]
-    value_ast = _env_arg(ctx, value_arg) if isinstance(value_arg, Node) else value_arg
-    if isinstance(value_ast, (int, float, bool)):
-        value_ast = expr_from_string(constant_repr(value_ast))
-    assert isinstance(value_ast, ast.AST), value_ast
+    value_ast = _number_ast(ctx, node.args[0], dtype)
     return expr_from_string(
         env.backend.full_expr([], "{value}", dtype),
         value=value_ast,

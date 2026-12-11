@@ -30,6 +30,7 @@ import torch
 from ...language import memory_ops
 from ..ast_extension import clone_ast
 from ..compile_environment import CompileEnvironment
+from ..host_function import named_symbol
 from ._ast_pass_utils import substitute_names
 from .cute_mma_dag import AXIS_LEAD
 from .cute_mma_dag import AXIS_LOOP
@@ -1785,9 +1786,7 @@ class MmaDagEmitterBase:
                     values[symbols[symbol]], integer=True
                 )
             else:
-                replacements[symbol] = sympy.Symbol(
-                    self.df.sympy_expr(symbol), integer=True
-                )
+                replacements[symbol] = named_symbol(symbol, self.df.sympy_expr(symbol))
         return self.env.backend.sympy_printer_expr(expr.xreplace(replacements))
 
     def bound(self, value: object) -> str:

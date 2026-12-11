@@ -113,6 +113,12 @@ def _codegen_common(
         raise exc.AtomicOnDeviceTensor(op)
 
     device_fn = state.device_function
+    # One rounding of float scalars for a float tensor: the float rounding,
+    # with no integer in between.
+    if target.dtype.is_floating_point:
+        text = device_fn.float_rounding_expr(state.proxy_arg(2))
+        if text is not None:
+            value_exprs = [expr_from_string(text)]
     _sync_before(state, target)
     fx_node = state.fx_node
     epilogue_subtile_group_id = (
@@ -222,6 +228,15 @@ def _(state: CodegenState) -> ast.AST:
     offset = indices.broadcast_offset(state, output_size)
 
     exp_ast, val_ast = _to_ast_values([exp_expr, val_expr])
+    # One rounding of float scalars for a float tensor: the float rounding,
+    # with no integer in between, as the other atomics' value.
+    if target.dtype.is_floating_point:
+        exp_text = device_fn.float_rounding_expr(state.proxy_arg(2))
+        if exp_text is not None:
+            exp_ast = expr_from_string(exp_text)
+        val_text = device_fn.float_rounding_expr(state.proxy_arg(3))
+        if val_text is not None:
+            val_ast = expr_from_string(val_text)
     # Triton's CAS neither broadcasts nor converts cmp and val to the
     # pointer's block and element type (a value computed in float32 for a
     # float16 target is not converted either), so make them match.

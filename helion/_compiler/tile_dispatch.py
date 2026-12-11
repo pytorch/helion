@@ -1735,14 +1735,28 @@ class TileStrategyDispatch:
             return ""
         return f"[{', '.join(result)}]"
 
-    def jagged_tile_expand_str(self, src_shape: ShapeLike, dst_shape: ShapeLike) -> str:
+    def jagged_tile_expand_str(
+        self,
+        src_shape: ShapeLike,
+        dst_shape: ShapeLike,
+        position: int,
+    ) -> str:
         """Return suffix to transform src to dst using permute + None indexing.
 
         Examples:
-            (u0, u2) -> (u0, u2, u1) => "[:, :, None]"
-            (u2, u0) -> (u0, u2, u1) => ".permute(1, 0)[:, :, None]"
-            (u0, u2) -> (1, u2)      => ""   (u0 absorbed by dst size-1 via
-                                              broadcast; no transform needed)
+            (u0, u2) -> (u0, u2, u1), position=1 => "[:, :, None]"
+            (u2, u0) -> (u0, u2, u1), position=0 => ".permute(1, 0)[:, :, None]"
+            (u0, u2) -> (1, u2), position=1 => ""   (u0 absorbed by dst size-1
+                                              via broadcast; no transform needed)
+            (u0, u2) -> (u0, u2, u2), position=2 => "[:, None, :]"
+
+        ``src_shape`` is the shape of a jagged tile's mask: a dim for each
+        tile it depends on, then the tile's own.  Each finds its place in
+        ``dst_shape`` by its size.  A jagged tile can stand at several dims
+        of one value, which all have its size, so the first of them would be
+        found whichever the mask is wanted for.  ``position`` names the dim
+        of ``dst_shape`` that the tile's own dim lies along: the other dims
+        of that size are left out of the matching.
         """
         if not self.supports_index_rank_expansion():
             return ""
@@ -1755,6 +1769,12 @@ class TileStrategyDispatch:
         # Map each source dim to a unique destination dim with equal symbolic size.
         src_to_dst: list[int] = []
         used_dst: set[int] = set()
+        if env.known_equal(src_shape[-1], dst_shape[position]):
+            used_dst = {
+                dst_i
+                for dst_i, dst_dim in enumerate(dst_shape)
+                if dst_i != position and env.known_equal(dst_dim, dst_shape[position])
+            }
         for src_dim in src_shape:
             match: int | None = None
             for dst_i, dst_dim in enumerate(dst_shape):

@@ -71,6 +71,7 @@ from .._compiler.compile_environment import _concrete_tensor_satisfies_alignment
 from .._compiler.compile_environment import _is_supported_tensor_input_source
 from .._compiler.compile_environment import _replay_tensor_input_source
 from .._compiler.compile_environment import _symint_free_symbols
+from .._compiler.compile_environment import namedtuple_fields
 from .._compiler.compile_environment import shape_env_var_hints
 from .._compiler.compile_environment import (
     tensor_descriptor_layout_signature_from_strides,
@@ -4775,7 +4776,15 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
         Returns:
             str: The generated code as a string.
+
+        Raises:
+            RefEagerModeCodePrintError: The kernel is in reference mode
+                (``ref_mode=RefMode.EAGER`` or ``HELION_INTERPRET=1``), which
+                runs the kernel's Python and generates no code.
         """
+        if is_ref_mode_enabled(self.kernel.settings):
+            # ``__init__`` builds no host function in reference mode.
+            raise exc.RefEagerModeCodePrintError
         if config is None:
             config = self._require_implicit_config()
         with self.env, measure("BoundKernel.to_code"):
@@ -6860,6 +6869,14 @@ def _mapping_key(
     )
 
 
+def _namedtuple_key(fn: Kernel, obj: tuple[object, ...]) -> Hashable:
+    # Every binding asks for the key, also one that an equal key lets it
+    # reuse: a record that does not iterate its fields in order is refused
+    # here as well.
+    # pyrefly: ignore [bad-argument-type]
+    return _mapping_key(fn, namedtuple_fields(obj), type(obj))
+
+
 def _number_key(fn: Kernel, n: float | bool) -> object:
     return type(n)
 
@@ -7887,8 +7904,7 @@ _specialization_extractors: dict[
     tuple: _sequence_key,
     # pyrefly: ignore [bad-argument-type]
     dict: lambda fn, x: _mapping_key(fn, x, type(x)),
-    # pyrefly: ignore [missing-attribute]
-    "namedtuple": lambda fn, x: _mapping_key(fn, x._asdict(), type(x)),
+    "namedtuple": _namedtuple_key,
     # pyrefly: ignore [no-matching-overload, bad-argument-type]
     "dataclass": lambda fn, x: _mapping_key(
         fn,

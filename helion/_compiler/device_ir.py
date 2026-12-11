@@ -30,6 +30,7 @@ from torch._dynamo.source import TensorPropertySource
 from torch._inductor.decomposition import select_decomp_table
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.traceback import preserve_node_meta
 from torch.utils import _pytree as pytree
 
@@ -2549,10 +2550,58 @@ _StaticOrigin: TypeAlias = Origin | _SequenceOrigin | _MappingOrigin | None
 def _item_origin(origin: _StaticOrigin, index: int | str) -> _StaticOrigin:
     if isinstance(origin, _SequenceOrigin):
         assert isinstance(index, int)
+        if not -len(origin.items) <= index < len(origin.items):
+            raise _item_added_in_place("list")
         return origin.items[index]
     if isinstance(origin, _MappingOrigin):
+        if index not in origin.items:
+            raise _item_added_in_place("dict")
         return origin.items[index]
     return GetItemOrigin(origin, index) if origin is not None else None
+
+
+def _item_added_in_place(kind: str) -> exc.StatementNotSupported:
+    """The error for an item that a container holds and its record does
+    not.  The record is the container as device code built it; a call that
+    adds an item in place does not reach it, and where the item comes from
+    is not known.  Every caller asks for an item that the container has."""
+    return exc.StatementNotSupported(
+        f"that reads an item that a call added to a {kind} built in device code"
+    )
+
+
+def _merge_hint(lhs: object, rhs: object) -> str:
+    """What to write in place of a merge that ``_phi`` refuses, for the two
+    kinds of value that it never takes: a container, and every scalar but a
+    float computed from the kernel's scalar arguments (a ``SymFloat``). Empty
+    for anything else.
+
+    The text names less than ``_phi`` takes: the shape that is right on
+    every backend.  ``_phi`` also merges a float that two arms of a branch
+    bind, which one backend's DSL does not compile on a device, whatever
+    the float is computed from: the name is not defined behind the branch.
+    A float of float arguments that is bound ahead of the branch and
+    rebound in one arm, or that a loop carries, compiles and is right on
+    every backend."""
+    values = (lhs, rhs)
+    if any(isinstance(value, (tuple, list, dict)) for value in values):
+        return (
+            "a loop or branch that runs on the device does not merge a tuple, "
+            "list or dict. Bind its elements to names of their own."
+        )
+    if any(
+        isinstance(value, (int, float, torch.SymInt, torch.SymBool)) for value in values
+    ):
+        return (
+            "a loop or branch that runs on the device merges a scalar only "
+            "when it is a float computed from the kernel's float arguments, "
+            "not an int, a bool or a constant; for a branch, bind the float "
+            "ahead of it and rebind it in one arm. Keep the value in a tensor "
+            "(for example `hl.full`), or bind it to another name if nothing "
+            "reads this name afterwards, which in a loop includes the next "
+            "iteration."
+        )
+    return ""
 
 
 class WalkDeviceAST(NodeVisitor):
@@ -2632,11 +2681,38 @@ class WalkDeviceAST(NodeVisitor):
                     _item_origin(origin, i),
                 )
         elif isinstance(target, ast.Subscript):
-            dst = self.visit(target.value)
-            assert isinstance(value, torch.Tensor)
-            assert isinstance(dst, torch.Tensor)
+            # The target of an augmented assignment or of a loop: a tensor
+            # stored into a host tensor or a stack tensor.  An assignment
+            # statement does more (``visit_Assign``): it assigns an item of a
+            # list and stores a number.  Neither is done here.  A number is
+            # a loop's index or element, and this branch does not know its
+            # loop: the iterations of a grid loop run side by side.
+            assert isinstance(target.value, ExtendedAST)
+            container_type = target.value._type_info
+            if (
+                isinstance(container_type, TensorType)
+                and not container_type.origin.is_host()
+            ):
+                raise exc.DeviceTensorSubscriptAssignmentNotAllowed(
+                    target.value.id
+                    if isinstance(target.value, ast.Name)
+                    else str(target.value)
+                )
+            if not isinstance(
+                container_type, (TensorType, StackTensorType)
+            ) or not isinstance(value, torch.Tensor):
+                raise exc.NonTensorSubscriptAssign(container_type, type(value))
+            host_origin = HostFunction.current().tensor_to_origin.get(value)
+            if host_origin is not None:
+                # A loop's element that is a tensor of the host: no device
+                # statement has loaded it, and the store would name a
+                # placeholder.  It is not loaded here: the element is read
+                # from a container, whose type a later statement can change
+                # (KNOWN_GAPS.md, container-changed-in-place).
+                raise exc.HostTensorDirectUsage(host_origin.host_str(), "store")
             hl.store(
-                dst,
+                # pyrefly: ignore [bad-argument-type]
+                self.visit(target.value),
                 self._subscript_slice_proxy(target.slice),
                 value,
             )
@@ -3051,6 +3127,11 @@ class WalkDeviceAST(NodeVisitor):
         else:
             begin = self.visit(args[0])
             end = self.visit(args[1])
+            if end is None:
+                # An end written as `None` is an end left out, as reference
+                # mode and the binding branch above read it: the first
+                # argument is the end and the begin is 0.
+                begin, end = None, begin
             step = (
                 self.visit(args[2])
                 if supports_step and len(args) >= 3
@@ -3121,7 +3202,11 @@ class WalkDeviceAST(NodeVisitor):
 
     def visit_For(self, node: ast.For) -> None:
         assert isinstance(node, ExtendedAST)
-        assert not node.orelse
+        if node.orelse:
+            # There is no `else` block for a loop over a sequence or a range
+            # in device code.  Refused here and not in type propagation,
+            # which also types the branches that this walk never reaches.
+            raise exc.StatementNotSupported("for ... else ... in device code")
         assert isinstance(node.iter, ExtendedAST)
         iter_type = node.iter._type_info
 
@@ -3160,6 +3245,13 @@ class WalkDeviceAST(NodeVisitor):
             )
             if isinstance(inner_type, SequenceType):
                 iter_vars = inner_type.unpack()
+                # The loop node takes its bounds and steps as lists, and a
+                # ``torch.Size`` or another tuple a loop may be written
+                # with is not a list.
+                begin, end, step = (
+                    [*bound] if isinstance(bound, tuple) else bound
+                    for bound in (begin, end, step)
+                )
                 if begin is None:
                     begin = [0] * len(iter_vars)
                 if step is None:
@@ -3199,12 +3291,12 @@ class WalkDeviceAST(NodeVisitor):
             for var in iter_vars:
                 assert isinstance(var, (TileIndexType, GridIndexType))
                 block_ids.append(var.block_id)
-            begin_values = begin if isinstance(begin, (list, tuple)) else [begin]
-            step_values = (
-                step if isinstance(step, (list, tuple)) else [step] * len(block_ids)
-            )
+            # One entry per dim: type propagation takes no single number
+            # for a loop of several dims.
+            assert isinstance(begin, list)
+            assert isinstance(step, list)
             for block_id, begin_value, step_value in zip(
-                block_ids, begin_values, step_values, strict=True
+                block_ids, begin, step, strict=True
             ):
                 if (
                     not isinstance(begin_value, int)
@@ -3219,8 +3311,7 @@ class WalkDeviceAST(NodeVisitor):
                 graph_info_cls=ForLoopGraphInfo,
                 block_ids=block_ids,
             )
-            step_list = step if isinstance(step, list) else None
-            if step_list is None or all(s is None for s in step_list):
+            if all(s is None for s in step):
                 args = (
                     graph_idx,
                     begin,
@@ -3234,7 +3325,7 @@ class WalkDeviceAST(NodeVisitor):
                     begin,
                     end,
                     inputs.get_graph_args(),
-                    step_list,
+                    step,
                 )
                 loop_target = _tracing_ops._for_loop_step
             mode = proxy_tensor.get_proxy_mode()
@@ -3256,12 +3347,7 @@ class WalkDeviceAST(NodeVisitor):
                 if isinstance(value, Tile):
                     continue
                 if name in self.scope:
-                    try:
-                        self.scope[name] = _tracing_ops._phi(self.scope[name], value)
-                    except Exception as e:
-                        raise exc.CantCombineTypesInControlFlow(
-                            name, self.scope[name], value
-                        ) from e
+                    self.scope[name] = self._merge(name, self.scope[name], value)
                 else:
                     self.scope[name] = value
         else:
@@ -3346,12 +3432,7 @@ class WalkDeviceAST(NodeVisitor):
             if isinstance(value, Tile):
                 continue
             if name in self.scope:
-                try:
-                    self.scope[name] = _tracing_ops._phi(self.scope[name], value)
-                except Exception as e:
-                    raise exc.CantCombineTypesInControlFlow(
-                        name, self.scope[name], value
-                    ) from e
+                self.scope[name] = self._merge(name, self.scope[name], value)
             else:
                 self.scope[name] = value
 
@@ -3525,26 +3606,37 @@ class WalkDeviceAST(NodeVisitor):
         for name in common_output_names:
             if_value = if_output_values[name]
             else_value = else_output_values[name]
-            self.scope[name] = _tracing_ops._phi(if_value, else_value)
+            self.scope[name] = self._merge(name, if_value, else_value)
             if_output_index = get_output_idx(name, if_outputs)
             else_output_index = get_output_idx(name, else_outputs)
             if_graph.branches_outputs.append((if_output_index, else_output_index))
 
         for name in if_nonlocal_outputs_names:
-            self.scope[name] = _tracing_ops._phi(
-                self.scope[name], if_output_values[name]
+            self.scope[name] = self._merge(
+                name, self.scope[name], if_output_values[name]
             )
             if_output_index = get_output_idx(name, if_outputs)
             if_graph.branches_outputs.append((if_output_index, name))
 
         for name in else_nonlocal_output_names:
-            self.scope[name] = _tracing_ops._phi(
-                self.scope[name], else_output_values[name]
+            self.scope[name] = self._merge(
+                name, self.scope[name], else_output_values[name]
             )
             else_output_index = get_output_idx(name, else_outputs)
             if_graph.branches_outputs.append((name, else_output_index))
 
         return if_graph_idx
+
+    @staticmethod
+    def _merge(name: str, lhs: object, rhs: object) -> object:
+        """The value of ``name`` after a loop or branch that leaves it
+        ``lhs`` on one path and ``rhs`` on the other."""
+        try:
+            return _tracing_ops._phi(lhs, rhs)
+        except Exception as e:
+            raise exc.CantCombineTypesInControlFlow(
+                name, lhs, rhs, hint=_merge_hint(lhs, rhs)
+            ) from e
 
     def _identity_operand(self, node: ast.AST) -> object:
         if isinstance(node, ast.Name) and node.id not in self.scope:
@@ -3691,6 +3783,11 @@ class WalkDeviceAST(NodeVisitor):
             origins.append(self._value_origin(elt))
             # If the result is a SymInt that can be evaluated to a concrete value, do so
             if isinstance(result, torch.SymInt):
+                if free_unbacked_symbols(result):
+                    # A value that only the run knows (an integer argument
+                    # of the kernel, a host number merged over a branch, a
+                    # block size) has a hint, not a value.
+                    return result
                 try:
                     return int(result)
                 except (ValueError, TypeError):
@@ -3852,7 +3949,10 @@ class WalkDeviceAST(NodeVisitor):
             val = self.visit(node.value)
             base_list = self.visit(target.value)
             assert isinstance(base_list, list)
-            base_list[index_value] = val
+            try:
+                base_list[index_value] = val
+            except IndexError as e:
+                raise target.value._type_info.subscript_error(e) from None
             origin = self._value_origin(target.value)
             if isinstance(origin, _SequenceOrigin):
                 origin.items[index_value] = self._value_origin(node.value)
@@ -3938,9 +4038,16 @@ class WalkDeviceAST(NodeVisitor):
             index_value = self.visit(node.slice)
             if isinstance(index_value, int):
                 sequence = self.visit(value)
+                # The item first: an index that the sequence does not hold
+                # gets the sequence's own error, not the one for an item
+                # that its record misses.
+                try:
+                    # pyrefly: ignore [bad-index]
+                    item = sequence[index_value]
+                except IndexError as e:
+                    raise type_info.subscript_error(e) from None
                 self.expression_origins[node] = self._index_origin(value, index_value)
-                # pyrefly: ignore [bad-index]
-                return sequence[index_value]
+                return item
             raise exc.InvalidSequenceSubscription(node.slice)
         # Check StackTensorType before DictType since StackTensorType inherits from DictType
         if isinstance(type_info, StackTensorType):
@@ -3950,9 +4057,13 @@ class WalkDeviceAST(NodeVisitor):
             key_value = self.visit(node.slice)
             if isinstance(key_value, (str, int)):
                 mapping = self.visit(value)
+                try:
+                    # pyrefly: ignore [bad-index]
+                    item = mapping[key_value]
+                except KeyError as e:
+                    raise type_info.subscript_error(e) from None
                 self.expression_origins[node] = self._index_origin(value, key_value)
-                # pyrefly: ignore [bad-index]
-                return mapping[key_value]
+                return item
             raise exc.TypeInferenceError(
                 f"Dict subscript must be a literal str or int, got {type(key_value).__name__}"
             )

@@ -1491,6 +1491,56 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
             torch.stack(tensor_list), torch.where(keep > 0, x, -1.0)
         )
 
+    def test_stack_store_augmented(self):
+        """``tensors[tile] += v`` stores what its plain assignment stores,
+        and neither writes outside its tensors: each tensor is a window of
+        a larger buffer."""
+
+        @helion.kernel
+        def augmented(
+            x: torch.Tensor,
+            dev_ptrs: torch.Tensor,
+            example_tensor: torch.Tensor,
+        ) -> None:
+            N = x.size(0)
+            hl.specialize(dev_ptrs.size(0))
+
+            for tile in hl.tile(N, block_size=4):
+                tensors = hl.stacktensor_like(example_tensor, dev_ptrs[:])
+                tensors[tile] += x[tile][None, :]
+
+        @helion.kernel
+        def plain(
+            x: torch.Tensor,
+            dev_ptrs: torch.Tensor,
+            example_tensor: torch.Tensor,
+        ) -> None:
+            N = x.size(0)
+            hl.specialize(dev_ptrs.size(0))
+
+            for tile in hl.tile(N, block_size=4):
+                tensors = hl.stacktensor_like(example_tensor, dev_ptrs[:])
+                tensors[tile] = tensors[tile] + x[tile][None, :]
+
+        x = torch.randn(15, device=DEVICE)
+        start = torch.arange(15.0, device=DEVICE)
+        stored = []
+        for kernel in (plain, augmented):
+            buffers = [torch.full((31,), -7.0, device=DEVICE) for _ in range(3)]
+            windows = [buffer[8:23] for buffer in buffers]
+            for i, window in enumerate(windows):
+                window.copy_(start + i)
+            pointers = torch.as_tensor(
+                [w.data_ptr() for w in windows], device=DEVICE, dtype=torch.uint64
+            )
+            code_and_output(kernel, (x, pointers, windows[0]))
+            for i, (buffer, window) in enumerate(zip(buffers, windows, strict=True)):
+                torch.testing.assert_close(window, start + i + x)
+                self.assertTrue(bool((buffer[:8] == -7.0).all()))
+                self.assertTrue(bool((buffer[23:] == -7.0).all()))
+            stored.append(torch.stack(windows))
+        torch.testing.assert_close(stored[0], stored[1], rtol=0, atol=0)
+
     def test_stack_store_scatter(self):
         @helion.kernel
         def stack_store_arange_kernel(

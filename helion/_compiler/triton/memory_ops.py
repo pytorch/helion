@@ -27,6 +27,7 @@ from ...language.memory_ops import prefetch
 from ...language.memory_ops import prefetch_is_bulk
 from ...language.memory_ops import store
 from .. import loop_dependency_checker
+from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from ..compile_environment import CompileEnvironment
@@ -81,6 +82,12 @@ def _(state: CodegenState) -> ast.AST:
     subscript = state.proxy_arg(1)
     assert isinstance(subscript, (list, tuple))
     value = state.ast_arg(2)
+    # One rounding of float scalars stored to a float tensor: the float
+    # rounding, with no integer in between.
+    if isinstance(tensor, torch.Tensor) and tensor.dtype.is_floating_point:
+        text = state.device_function.float_rounding_expr(state.proxy_arg(2))
+        if text is not None:
+            value = expr_from_string(text)
     extra_mask = state.ast_args[3]
     assert isinstance(extra_mask, (type(None), ast.AST))
 
@@ -407,6 +414,7 @@ def _tensor_prefetch_box(
         state,
         tensor,
         [s if _is_scalar_index(s) else 0 for s in subscript],
+        hint=True,
     )
     coords = [
         f"tl.cast({offsets[d]}, tl.int32)"
@@ -499,6 +507,8 @@ def _prefetch_map_arg(
 
 @_decorators.codegen(prefetch, "triton")
 def _(state: CodegenState) -> None:
+    # The index of a hint: its reads say so (``compute_shape``'s ``hint``),
+    # and a bool in it is not refused.
     env = CompileEnvironment.current()
     capability = env.ptx_capability
     if capability is None:
@@ -564,17 +574,17 @@ def _(state: CodegenState) -> None:
         # One bulk prefetch per element of the leading indices.
         start, count = segment
         index = [*subscript[:-1], 0]
-        indexing = SubscriptIndexing.create(state, tensor, index)
+        indexing = SubscriptIndexing.create(state, tensor, index, hint=True)
         nbytes = f"({count}) * {tensor.element_size()}"
         operand = f"tl.where({{mask}}, {nbytes}, 0)" if indexing.has_mask() else nbytes
         pointer = f"{name} + ({{offset}} + {start})"
     else:
         index = [*subscript]
-        indexing = SubscriptIndexing.create(state, tensor, index, extra_mask)
+        indexing = SubscriptIndexing.create(state, tensor, index, extra_mask, hint=True)
         operand = "{mask}" if indexing.has_mask() else "1"
         pointer = f"{name} + {{offset}}"
     scalar = extra_mask is None and not SubscriptIndexing.compute_shape(
-        tensor, index, state
+        tensor, index, state, hint=True
     )
     asm = prefetch_asm(
         bulk=segment is not None, scalar=scalar, elect=capability >= (9, 0)

@@ -12,6 +12,48 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+def bool_index_entry(value: bool | None) -> str:
+    """How ``InvalidIndexingType`` names a bool entry of a device index
+    (``None``: a bool whose value is not known when the kernel is
+    compiled, of which ``int(...)`` does not compile either).  A bool is no
+    index: PyTorch reads it as a mask of no dims.  Beside slices and
+    integers ``x[i, True]`` is ``x[i, None]`` and ``False`` gives the new
+    axis the size 0; beside an index tensor the mask broadcasts with it."""
+    which, index = "a bool", "an index"
+    advice = "write None for that axis, or pass the index as an int"
+    if value is not None:
+        which, index = f"the bool {value}", f"the index {int(value)}"
+        advice = "write int(...) for the index or None for that axis"
+    return (
+        f"{which} (PyTorch reads a bool as a mask, not as {index}: beside "
+        f"slices and integers True adds an axis and False an empty dim; {advice})"
+    )
+
+
+def refuse_bool_index_entry(entry: object) -> None:
+    """Refuse an entry of a device index that PyTorch reads as a mask, with
+    the errors that the typing of a subscript raises for one
+    (``TensorType._device_indexing_size``): a bool is no integer index
+    (``bool_index_entry``), and a bool tensor of one or more dims selects as
+    many elements as it holds ``True``.
+
+    A zero-dimensional bool tensor is left to the entry's reader: a
+    subscript raises the mask's error for it, and the scalar lowering of an
+    index list refuses it with ``InvalidIndexingType`` (scalar tensor indices
+    must have an integer dtype).
+
+    The index of ``hl.prefetch`` is not passed here: its readers say so to
+    ``SubscriptIndexing.compute_shape`` (``hint``)."""
+    if isinstance(entry, (bool, torch.SymBool)):
+        raise exc.InvalidIndexingType(
+            bool_index_entry(entry if isinstance(entry, bool) else None)
+        )
+    if isinstance(entry, torch.Tensor) and entry.dtype == torch.bool and entry.ndim > 0:
+        raise exc.DataDependentOutputShapeNotSupported(
+            op_desc="Boolean mask indexing (tensor[boolean_mask])"
+        )
+
+
 def is_full_slice(value: object) -> bool:
     """Whether a subscript is the bare ``:`` without bounds or a step."""
     return (

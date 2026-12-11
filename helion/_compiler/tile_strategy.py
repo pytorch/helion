@@ -29,6 +29,7 @@ from .ast_extension import statement_from_string
 from .ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from .ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from .compile_environment import CompileEnvironment
+from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _has_unbacked
 from .compile_environment import _to_sympy
 from .cute.lane_loops.markers import _ascending_lane_loop_form
@@ -2730,7 +2731,19 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         self.trip_counts: dict[int, sympy.Expr | str] = {}
 
         key = (*self.block_ids,)
-        assert key not in fn.block_size_var_cache
+        if key in fn.block_size_var_cache:
+            # An earlier flattened loop holds these blocks: loops that are
+            # given the same ``hl.register_block_size`` sizes share one
+            # flatten slot.  The dispatch lays out one flattened tile per
+            # block tuple; two would index every load and store by the
+            # outer product of their flat lanes.
+            raise exc.InvalidConfig(
+                "flatten_loops cannot flatten two loops over the same block "
+                "sizes (hl.register_block_size sizes that both loops are "
+                "given): this loop would be flattened over blocks that an "
+                "earlier flattened loop holds; leave flatten_loops off for "
+                "these loops"
+            )
         fn.block_size_var_cache[key] = bs_var = self.new_var("_BLOCK_SIZE")
         for block_index in block_ids:
             fn.block_size_var_cache[(block_index,)] = bs_var
@@ -2741,6 +2754,17 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         )
 
     def offset_var(self, block_idx: int) -> str:
+        if not CompileEnvironment.current().backend.flattened_tile_shares_one_index():
+            # Each dim of this backend's flattened tile keeps its block.  Its
+            # index code asks for a block's offset where it does not address
+            # a tensor's dim in the loop's blocks (an explicit block size the
+            # backend does not tile that dim with), and a flattened loop has
+            # one offset for all its dims.
+            raise exc.InvalidConfig(
+                "flatten_loops is not supported for this loop: an index along "
+                "one of its dims needs that tile's own offset, which a "
+                "flattened loop does not have; leave flatten_loops off for it"
+            )
         raise NotImplementedError("offset_var not used in FlattenedTileStrategy")
 
     def grid_origin_var(self, block_idx: int) -> str:
@@ -2938,6 +2962,48 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
         assert len(begins) == len(self.block_ids)
         assert len(ends) == len(self.block_ids)
         return begins, ends, steps
+
+    def _require_named_block_sizes(self, block_size_arg: object) -> None:
+        """Refuse a registered block size that ``hl.tile`` is given when its
+        expression names a value that the device function has no source for.
+
+        The expression of a block size that the config sets is its own symbol
+        until the trace ties it to other values, which a Python number taken
+        at a hint does: ``int(tile.block_size + x.storage_offset())`` leaves
+        ``18 - s`` for the size, ``s`` the storage offset's symbol.  The loop
+        prints the flattened block's size variable, not this expression, so
+        nothing else stops a kernel whose block size cannot be written down.
+        A block size written in the code has its own check where its value is
+        printed (``_setup_block_size_constexpr``).
+
+        ``codegen_grid`` asks for the loop that walks the block's elements
+        itself.  The per-thread strategy's lane loop does not ask: there such
+        a kernel renders, with the number taken at the hint.
+        """
+        env = CompileEnvironment.current()
+        for block_id, block_size in zip(
+            self.block_ids,
+            self._normalize_loop_steps(block_size_arg, len(self.block_ids)),
+            strict=True,
+        ):
+            if not isinstance(block_size, torch.SymInt) or isinstance(
+                env.block_sizes[block_id].block_size_source, FixedBlockSizeSource
+            ):
+                continue
+            unnamed = self.fn.unnamed_symbols(_to_sympy(block_size))
+            if unnamed:
+                raise exc.BackendUnsupported(
+                    env.backend.name,
+                    "an hl.tile block size that stands for an expression of a "
+                    "value the kernel cannot name "
+                    f"({', '.join(s.name for s in unnamed)}): a Python number "
+                    "taken at a hint from an expression of the block size and "
+                    "such a value, as in "
+                    "int(tile.block_size + x.storage_offset()), rewrites the "
+                    "block size. Take the number from that value alone, ahead "
+                    "of the loop, or keep a storage offset out of expressions "
+                    "of the block size",
+                )
 
     def _extract_device_loop_bounds(
         self, state: CodegenState
@@ -3165,6 +3231,15 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                     block_thread_axes=tracker.block_axes,
                 )
         begins, ends, steps = self._extract_root_bounds(state)
+        from .type_info import TileIndexType
+
+        axes = self._root_indices()
+        if axes and all(isinstance(axis, TileIndexType) for axis in axes):
+            # ``hl.tile``'s third argument is its block size, which is no
+            # step and which this loop therefore does not print.  A block
+            # size that could not be printed is refused here; the
+            # per-thread strategy's lane loop renders it.
+            self._require_named_block_sizes(state.proxy_args[2])
         block_size_var, offsets_var, total_numel, statements = self._codegen_common(
             state,
             begins=begins,

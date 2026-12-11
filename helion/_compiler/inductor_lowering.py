@@ -67,6 +67,7 @@ from .compile_environment import _symint_sympy_expr
 from .device_function import DeviceFunction
 from .device_function import VarInfo
 from .device_function import contains_only_block_size_symbols
+from .host_function import float_rounding
 from .node_masking import inductor_masked_value
 from .node_masking import mask_node_inputs
 
@@ -222,6 +223,62 @@ def _value_input_occurrences(node: Node) -> list[Node]:
         lambda source: inputs.append(source),
     )
     return inputs
+
+
+def _is_a_number_of(node: Node, arg: Node) -> bool:
+    """Whether ``arg`` stands where ``node``'s operator takes a number: a
+    ``Tensor`` or ``Scalar`` parameter of its schema, which the operator
+    converts to the dtype it computes in.  An ``int`` parameter (a dim, a
+    shift, an index) is none."""
+    if not isinstance(node.target, torch._ops.OpOverload):
+        return False
+    schema = node.target._schema
+    parameters = {parameter.name: parameter for parameter in schema.arguments}
+    bound = dict(zip(parameters, node.args, strict=False))
+    bound.update(node.kwargs)
+    for name, value in bound.items():
+        if value is not arg or name not in parameters:
+            continue
+        kind = parameters[name].type
+        if isinstance(kind, torch.OptionalType):
+            kind = kind.getElementType()
+        if not isinstance(kind, (torch.TensorType, torch.NumberType)):
+            return False
+    return any(value is arg for value in bound.values())
+
+
+def float_rounding_dtype(node: Node, arg: Node) -> torch.dtype | None:
+    """The float dtype in which ``node`` takes ``arg``, one rounding of
+    float scalars to an integer (``host_function.float_rounding``), where
+    it takes it as a float: as a number of its operator among float
+    tensors, on a backend that rounds a float as a float.  Otherwise None.
+
+    The operator converts such an integer to the float dtype of its
+    tensors, so it takes the float rounding itself, in that dtype.  As an
+    ``int`` parameter or among integer tensors the rounding stays the
+    integer."""
+    if (
+        not CompileEnvironment.current().backend.rounds_floats_as_floats
+        or float_rounding(arg.meta["val"]) is None
+        or not _is_a_number_of(node, arg)
+    ):
+        return None
+    dtypes = [
+        value.dtype
+        for source in _value_input_occurrences(node)
+        if isinstance(value := source.meta["val"], torch.Tensor)
+    ]
+    if (
+        dtypes
+        and (dtype := functools.reduce(torch.promote_types, dtypes)).is_floating_point
+    ):
+        return dtype
+    # Integer operands with a float result: a true division.  A
+    # comparison's result is no float.
+    result = node.meta["val"]
+    if isinstance(result, torch.Tensor) and result.dtype.is_floating_point:
+        return result.dtype
+    return None
 
 
 def lowering_input_nodes(node: Node) -> list[Node]:
@@ -396,6 +453,10 @@ def prepare_node_lowering(
         ):
             if isinstance(example, (bool, torch.SymBool)):
                 dtype = torch.bool
+            elif (rounding_dtype := float_rounding_dtype(node, arg)) is not None:
+                # A float's rounding among float tensors is a float to the
+                # operation.
+                dtype = rounding_dtype
             elif isinstance(example, (int, torch.SymInt)):
                 dtype = torch.int64
             else:
@@ -693,6 +754,16 @@ class InductorLowering(Lowering):
                             "{tensor}[" + ", ".join(expand) + "]",
                             tensor=ast_val,
                         )
+            elif (dtype := float_rounding_dtype(node, n)) is not None:
+                # ``math.floor(s)`` of a float scalar among float tensors:
+                # the float rounding, in the dtype the operator converts an
+                # integer to (float32 for the opmath of 16-bit tensors, as
+                # below).  The rounding of float32 scalars is a float32.
+                text = device_function.float_rounding_expr(fake_val)
+                assert text is not None
+                if opmath_dtype is not None:
+                    dtype = torch.float32
+                ast_val = backend.cast_ast(expr_from_string(text), dtype)
             elif isinstance(fake_val, (torch.SymFloat, float)):
                 # Or a float a scalar node holds: a value computed from a
                 # reduction dim's extent (``resolve_reduction_sizes``).

@@ -79,6 +79,7 @@ from .tensor_utils import host_modes_trusted
 from .utils import compute_slice_size
 from .utils import host_subscript_geometry
 from .utils import is_basic_host_subscript
+from .utils import refuse_bool_index_entry
 from .variable_origin import AttributeOrigin
 from .variable_origin import GetItemOrigin
 from .variable_origin import GridOrigin
@@ -947,6 +948,19 @@ class TypeInfo:
         except NotImplementedError:
             pass
         else:
+            if not values:
+                # The body of a loop is typed with the type of an element.
+                # A sequence whose contents only the run knows may have
+                # some, of a type that is not known here.
+                known = not isinstance(self, CollectionType) or self.contents_exact
+                reason = (
+                    "it has no elements"
+                    if known
+                    else "the type of its elements is not known"
+                )
+                raise exc.TypeInferenceError(
+                    f"Iteration over {self!s} is not supported: {reason}"
+                )
             return functools.reduce(lambda x, y: x.merge(y), values)
         raise exc.TypeInferenceError(f"Iteration over {self!s} is not supported")
 
@@ -1090,6 +1104,12 @@ class TensorType(TypeInfo):
         env = CompileEnvironment.current()
         group = env.tensor_indexer_broadcast_group(keys)
         for position, k in enumerate(keys):
+            # A bool is an int to isinstance and a mask is a tensor, but
+            # neither is an index.
+            if isinstance(k, (LiteralType, SymBoolType)):
+                refuse_bool_index_entry(k.value)
+            elif isinstance(k, TensorType):
+                refuse_bool_index_entry(k.fake_value)
             if isinstance(k, LiteralType):
                 if isinstance(k.value, (int, torch.SymInt)):
                     inputs_consumed += 1
@@ -1163,6 +1183,8 @@ class TensorType(TypeInfo):
                 inputs_consumed += 1
                 output_sizes.append(env.block_sizes[k.block_id].var)
             elif isinstance(k, TensorType) and k.fake_value.dtype == torch.bool:
+                # A zero-dimensional bool tensor, which the check above
+                # leaves to its reader: a subscript's is a mask too.
                 raise exc.DataDependentOutputShapeNotSupported(
                     op_desc="Boolean mask indexing (tensor[boolean_mask])"
                 )
@@ -1269,8 +1291,19 @@ class TensorType(TypeInfo):
                                 if isinstance(index, tuple)
                                 else example_index(index)
                             )
-                        # pyrefly: ignore [bad-index]
-                        result = self.fake_value[example]
+                        try:
+                            # pyrefly: ignore [bad-index]
+                            result = self.fake_value[example]
+                        except IndexError as e:
+                            # PyTorch's count of the index's entries against
+                            # the tensor's dims is the kernel's error, as
+                            # where type propagation writes out an `...`
+                            # and counts them itself.
+                            if "too many indices" not in str(e):
+                                raise
+                            raise exc.TypeInferenceError(
+                                f"{e} (subscript of {self!s} with key={key!s})"
+                            ) from None
                         geometry = host_subscript_geometry(self.fake_value, index)
                         if geometry is not None:
                             with torch.no_grad():
@@ -1601,8 +1634,13 @@ class LiteralType(TypeInfo):
         try:
             literal_key = key.as_literal()
             with _track_host_storage_effects((self.value, literal_key), origin):
-                # pyrefly: ignore [bad-index]
-                result = self.value[literal_key]
+                try:
+                    # pyrefly: ignore [bad-index]
+                    result = self.value[literal_key]
+                except (TypeError, IndexError, KeyError) as e:
+                    # A value that has no items (None, a number), or no item
+                    # at this index: Python's error for the subscript.
+                    raise exc.TypeInferenceError(f"{type(e).__name__}: {e}") from None
             return TypeInfo.from_example(result, origin)
         except NotImplementedError:
             pass
@@ -2287,8 +2325,25 @@ class CallableType(LiteralType):
         except exc.Base:
             raise
         except Exception as e:
+            note = ""
+            for arg in (*args, *kwargs.values()):
+                if (
+                    isinstance(arg, CollectionType)
+                    and not arg.contents_exact
+                    and not arg.element_types
+                ):
+                    # The call ran on a stand-in for contents that only the
+                    # run knows, and the stand-in holds nothing.  The call
+                    # may have failed for that alone, where the kernel's
+                    # values would not fail it: the error says what it ran on.
+                    note = (
+                        f" (the call ran on a stand-in for {arg!s} that holds "
+                        "no elements: the contents of that collection are not "
+                        "known when the kernel is compiled)"
+                    )
+                    break
             # TODO(jansel): point to other tracing modes
-            raise exc.TorchOpTracingError(e) from e
+            raise exc.TorchOpTracingError(e, note) from e
 
     @staticmethod
     @functools.cache
@@ -2415,6 +2470,16 @@ class NumericType(TypeInfo):
                     return self.new_unbacked(self.origin)
                 return self
             if self.python_type == other.python_type:
+                if isinstance(self, (BlockSizeType, GridIndexType)):
+                    # Each is the value of one block and is built with its
+                    # block id: a merged value has none.
+                    raise exc.TypeInferenceError(
+                        f"Can't combine types from control flow: {self!s} and "
+                        f"{other!s}. A block size or a grid index is the value "
+                        "of its own block: a loop over several of them, or a "
+                        "name that branches bind to different ones, has no "
+                        "single value when the kernel is compiled."
+                    )
                 return self.new_unbacked(self.origin)
         return super().merge(other, var_name=var_name)
 
@@ -2934,10 +2999,28 @@ class CollectionType(TypeInfo):
                     # pyrefly: ignore [bad-index, unsupported-operation]
                     elements[k] = elements[k].merge(value)
                 else:
-                    # pyrefly: ignore [unsupported-operation]
-                    elements[k] = value
+                    try:
+                        # pyrefly: ignore [unsupported-operation]
+                        elements[k] = value
+                    except (IndexError, TypeError) as e:
+                        raise self.subscript_error(e) from None
                 return self
         return super().propagate_setitem(key, value, origin)
+
+    def subscript_error(self, error: LookupError | TypeError) -> exc.TypeInferenceError:
+        """The error for a subscript of this list, tuple or dict that fails
+        when the kernel is compiled, with Python's text.  Where this type is
+        a stand-in for contents that only the run knows, the item may be
+        there then, and the text says that the subscript ran on a stand-in.
+        (A container with exact contents can be behind Python's as well:
+        KNOWN_GAPS.md, container-changed-in-place.)"""
+        note = ""
+        if isinstance(error, LookupError) and not self.contents_exact:
+            note = (
+                f" (the subscript ran on a stand-in for {self!s}: the contents "
+                "of that collection are not known when the kernel is compiled)"
+            )
+        return exc.TypeInferenceError(f"{type(error).__name__}: {error}{note}")
 
     def propagate_getitem(self, key: TypeInfo, origin: Origin) -> TypeInfo:
         try:
@@ -2957,8 +3040,8 @@ class CollectionType(TypeInfo):
             try:
                 # pyrefly: ignore [bad-index]
                 result = self.element_types[element_key]
-            except (KeyError, IndexError) as e:
-                raise exc.TypeInferenceError(f"{type(e).__name__}: {e}") from None
+            except (KeyError, IndexError, TypeError) as e:
+                raise self.subscript_error(e) from None
             if isinstance(result, TypeInfo):
                 if not self.contents_exact and origin.is_host():
                     return self._runtime_item(result, origin)

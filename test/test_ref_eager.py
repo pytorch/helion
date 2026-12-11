@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import contextlib
 import io
+from itertools import starmap
 import math
+import operator
 import unittest
 from unittest.mock import patch
 
@@ -251,11 +253,13 @@ def _out_of_range_store_forms(
 ) -> torch.Tensor:
     """A store in a device loop through an index tensor with elements out of
     range, beside a tile: of a tensor or a scalar, as a subscript (with the
-    tile or with its index tensor) or as ``hl.store``."""
+    tile, with its index tensor or behind a ``None``) or as ``hl.store``."""
     for tile_r, tile_c in hl.tile([out.size(0), idx.size(0)]):
         col = idx[tile_c]
         if form == "subscript":
             out[tile_r, col] = x[tile_r, tile_c]
+        elif form == "new_axis":
+            out[None, tile_r, col] = x[None, tile_r, tile_c]
         elif form == "subscript_scalar":
             out[tile_r, col] = 1.5
         elif form == "cartesian":
@@ -264,6 +268,114 @@ def _out_of_range_store_forms(
             hl.store(out, [tile_r, col], x[tile_r, tile_c])
         else:
             hl.store(out, [tile_r, col], 1.5)
+    return out
+
+
+def _new_axis_index_forms(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    """A ``None`` (ahead of index tensors, between them, behind them, two of
+    them) or an ``...``, so that the index tensors are not at the positions
+    of the dims they index or have something between them: in a
+    subscript, in ``hl.load`` and ``hl.store`` (the masked ones leave out
+    column 0) and in the atomics, whose ``atomic_max_between`` has only the
+    slice between its index tensors.  ``integer_load`` copies plane 0 of the
+    middle dim and the two maxima the elements above zero; every other form
+    copies all of ``x``."""
+    rows, _, cols = x.shape
+    out = torch.zeros_like(x)
+    for tile_r, tile_c in hl.tile([rows, cols]):
+        keep = (tile_c.index >= 1)[None, None, None, :]
+        if form == "load_first":
+            out[None, tile_r, :, tile_c] = x[None, tile_r.index, :, tile_c.index]
+        elif form == "load_between":
+            out[tile_r, None, :, tile_c] = x[tile_r.index, None, :, tile_c.index]
+        elif form == "store_first":
+            out[None, tile_r.index, :, tile_c.index] = x[None, tile_r, :, tile_c]
+        elif form == "store_between":
+            out[tile_r.index, None, :, tile_c.index] = x[tile_r, None, :, tile_c]
+        elif form == "load_last":
+            out[tile_r, :, tile_c, None] = x[tile_r.index, :, tile_c.index, None]
+        elif form == "store_two":
+            out[None, tile_r.index, None, :, tile_c.index] = x[
+                None, tile_r, None, :, tile_c
+            ]
+        elif form == "ellipsis_load":
+            out[:, :, tile_c] = x[..., tile_c.index]
+        elif form == "ellipsis_store":
+            out[..., tile_c.index] = x[:, :, tile_c]
+        elif form == "integer_load":
+            out[None, tile_r, 0, tile_c] = x[None, tile_r.index, 0, tile_c]
+        elif form == "hl_load":
+            out[None, tile_r, :, tile_c] = hl.load(
+                x, [None, tile_r, slice(None), tile_c.index]
+            )
+        elif form == "masked_load":
+            out[None, tile_r, :, tile_c] = hl.load(
+                x, [None, tile_r, slice(None), tile_c], extra_mask=keep
+            )
+        elif form == "masked_store":
+            hl.store(
+                out,
+                [None, tile_r, slice(None), tile_c],
+                x[None, tile_r, :, tile_c],
+                extra_mask=keep,
+            )
+        elif form == "atomic_add":
+            hl.atomic_add(
+                out,
+                [None, tile_r.index, slice(None), tile_c.index],
+                x[None, tile_r, :, tile_c],
+            )
+        elif form == "atomic_max":
+            hl.atomic_max(
+                out,
+                [None, tile_r.index, slice(None), tile_c.index],
+                x[None, tile_r, :, tile_c],
+            )
+        elif form == "atomic_max_between":
+            hl.atomic_max(
+                out,
+                [tile_r.index, slice(None), tile_c.index],
+                x[tile_r, :, tile_c],
+            )
+        else:
+            hl.atomic_cas(
+                out,
+                [tile_r.index, None, slice(None), tile_c.index],
+                0.0,
+                x[tile_r, None, :, tile_c],
+            )
+    return out
+
+
+def _new_axis_index_forms_expected(x: torch.Tensor, form: str) -> torch.Tensor:
+    if form == "integer_load":
+        expected = torch.zeros_like(x)
+        expected[:, 0] = x[:, 0]
+        return expected
+    if form.startswith("atomic_max"):
+        return x.clamp_min(0)
+    expected = x.clone()
+    if form.startswith("masked"):
+        expected[:, :, 0] = 0
+    return expected
+
+
+def _store_of_too_few_dims_through_none(
+    out: torch.Tensor, x: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A value of rows x 3 stored where the index's ``None`` asks for rows x
+    1 x 3 or rows x 3 x 1, and the value of the right shape."""
+    for tile in hl.tile(out.size(0)):
+        if form == "subscript, None in the middle":
+            out[tile.index, None, :] = x[tile, :]
+        elif form == "subscript, None at the end":
+            out[tile.index, :, None] = x[tile, :]
+        elif form == "hl.store, None in the middle":
+            hl.store(out, [tile.index, None, slice(None)], x[tile, :])
+        elif form == "hl.store through a tile":
+            hl.store(out, [tile, None, slice(None)], x[tile, :])
+        else:
+            out[tile.index, None, :] = x[tile, :][:, None, :]
     return out
 
 
@@ -279,10 +391,13 @@ def _host_index_forms_expected(x: torch.Tensor, form: str) -> torch.Tensor:
     return torch.stack([x[row, col] for row, col in pairs])
 
 
-# A kernel function, its expected result, its forms and two shapes.  For the
+# A kernel function, its expected result, its forms and its shapes.  For the
 # first three kernels a layout that does not follow compiled code can still
 # broadcast at the first shape, to other elements (as many planes as rows; a
-# slice as long as a tile); at the second it cannot.
+# slice as long as a tile); at the second it cannot.  For the last kernel the
+# dim at an index tensor's position is shorter than the dim it indexes at one
+# of the first two shapes, where a bound taken from it would clamp elements;
+# at the third every index tensor has one element, and keeps its dim.
 _INDEX_FORM_CASES = (
     (
         _broadcast_index_forms,
@@ -335,7 +450,519 @@ _INDEX_FORM_CASES = (
         ),
         ((3, 5), (2, 4)),
     ),
+    (
+        _new_axis_index_forms,
+        _new_axis_index_forms_expected,
+        (
+            "load_first",
+            "load_between",
+            "store_first",
+            "store_between",
+            "load_last",
+            "store_two",
+            "ellipsis_load",
+            "ellipsis_store",
+            "integer_load",
+            "hl_load",
+            "masked_load",
+            "masked_store",
+            "atomic_add",
+            "atomic_max",
+            "atomic_max_between",
+            "atomic_cas",
+        ),
+        ((5, 3, 2), (2, 3, 5), (1, 3, 1)),
+    ),
 )
+
+
+# The atomics by name, and what each leaves in an element that held ``old``.
+# The compare-and-swap expects 7, the value the tests' targets start with.
+_ATOMICS = {
+    "add": hl.atomic_add,
+    "max": hl.atomic_max,
+    "min": hl.atomic_min,
+    "and": hl.atomic_and,
+    "or": hl.atomic_or,
+    "xor": hl.atomic_xor,
+    "xchg": hl.atomic_xchg,
+    "cas": lambda target, index, value: hl.atomic_cas(target, index, 7, value),
+}
+_ATOMIC_UPDATES = {
+    "add": operator.add,
+    "max": max,
+    "min": min,
+    "and": operator.and_,
+    "or": operator.or_,
+    "xor": operator.xor,
+    "xchg": lambda old, value: value,
+    "cas": lambda old, value: value if old == 7 else old,
+}
+# The ones that take a float target
+_FLOAT_ATOMICS = ("add", "max", "min", "xchg", "cas")
+
+
+def _atomic_gather(
+    out: torch.Tensor, cells: torch.Tensor, x: torch.Tensor, op: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    old = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        old[tile] = _ATOMICS[op](out, [cells[tile]], x[tile])
+    return out, old
+
+
+def _atomic_at_tiles(
+    out: torch.Tensor, x: torch.Tensor, op: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    old = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+        old[tile_r, tile_c] = _ATOMICS[op](out, [tile_r, tile_c], x[tile_r, tile_c])
+    return out, old
+
+
+def _atomic_at_a_tile_and_a_slice(
+    out: torch.Tensor, x: torch.Tensor, op: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    old = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        old[tile, :] = _ATOMICS[op](out, [tile, slice(None)], x[tile, :])
+    return out, old
+
+
+def _atomic_pair(
+    out: torch.Tensor,
+    rows: torch.Tensor,
+    cols: torch.Tensor,
+    x: torch.Tensor,
+    op: hl.constexpr,
+) -> torch.Tensor:
+    for tile_r, tile_c in hl.tile([x.size(0), x.size(1)], block_size=[4, 4]):
+        _ATOMICS[op](out, [rows[tile_r], cols[tile_c]], x[tile_r, tile_c])
+    return out
+
+
+def _atomic_new_axis(
+    out: torch.Tensor, x: torch.Tensor, form: hl.constexpr, op: hl.constexpr
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        if form == "index_last":
+            _ATOMICS[op](out, [tile.index, None], x[tile][:, None])
+        elif form == "index_first":
+            _ATOMICS[op](out, [None, tile.index], x[tile][None, :])
+        else:
+            _ATOMICS[op](out, [tile.index], x[tile][None, :])
+    return out
+
+
+def _atomic_cas_expected(
+    out: torch.Tensor, expected: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        hl.atomic_cas(out, [tile], expected[tile], x[tile])
+    return out
+
+
+def _atomic_at_element(
+    out: torch.Tensor, cells: torch.Tensor, x: torch.Tensor, op: hl.constexpr
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        _ATOMICS[op](out, [cells[0]], x[tile].sum())
+    return out
+
+
+def _atomic_at_a_float_column(out: torch.Tensor, op: hl.constexpr) -> torch.Tensor:
+    """An atomic whose index holds a float number."""
+    for tile in hl.tile(out.size(0)):
+        _ATOMICS[op](out, [tile.index, 1.5], 5)
+    return out
+
+
+def _bool_beside_two_index_tensors(
+    out: torch.Tensor, flag: hl.constexpr, form: hl.constexpr, op: hl.constexpr
+) -> torch.Tensor:
+    """A subscript load or a subscript store through the indexes of two
+    tiles and a Python bool in front of them, between them or behind them."""
+    for tile_r, tile_c in hl.tile([out.size(0), out.size(1)]):
+        rows, cols = tile_r.index, tile_c.index
+        index = {
+            "front": (flag, rows, cols),
+            "between": (rows, flag, cols),
+            "behind": (rows, cols, flag),
+        }[form]
+        if op == "load":
+            out[tile_r, tile_c] = out[index].sum()
+        else:
+            out[index] = 5
+    return out
+
+
+def _bool_beside_one_index_tensor(
+    out: torch.Tensor,
+    flag: hl.constexpr,
+    zero_dim: hl.constexpr,
+    form: hl.constexpr,
+    op: hl.constexpr,
+) -> torch.Tensor:
+    """A subscript load or a subscript store through a bool entry (a Python
+    bool, or a zero-dimensional bool tensor) and one index tensor: on a 2-D
+    target the second tile's index behind the first tile and the bool, on a
+    1-D target the tile's index behind the bool or in front of it."""
+    entry = torch.tensor(flag) if zero_dim else flag
+    if form == "behind a tile":
+        for tile_r, tile_c in hl.tile([out.size(0), out.size(1)]):
+            index = (tile_r, entry, tile_c.index)
+            if op == "load":
+                out[tile_r, tile_c] = out[index].sum()
+            else:
+                out[index] = 5
+        return out
+    for tile in hl.tile(out.size(0)):
+        if form == "behind the bool":
+            index = (entry, tile.index)
+        else:
+            index = (tile.index, entry)
+        if op == "load":
+            out[tile] = out[index].sum()
+        else:
+            out[index] = 5
+    return out
+
+
+def _atomic_tile_sized_value(
+    out: torch.Tensor, cells: torch.Tensor, form: hl.constexpr, op: hl.constexpr
+) -> torch.Tensor:
+    if form == "columns":
+        for tile_m, tile_n in hl.tile([out.size(0), out.size(1)], block_size=[4, 4]):
+            value = torch.full([tile_n], 3, dtype=out.dtype)
+            _ATOMICS[op](out, [tile_m, tile_n], value)
+        return out
+    for tile in hl.tile(out.size(-1), block_size=4):
+        if form == "tile":
+            _ATOMICS[op](out, [tile], torch.full([tile], 3, dtype=out.dtype))
+        elif form == "beside":
+            value = torch.full([cells.size(0), tile], 3, dtype=out.dtype)
+            _ATOMICS[op](out, [cells, tile], value)
+        else:
+            _ATOMICS[op](out, [cells, tile], torch.full([tile], 3, dtype=out.dtype))
+    return out
+
+
+def _atomic_mismatched_value(
+    out: torch.Tensor,
+    column: torch.Tensor,
+    cells: torch.Tensor,
+    x: torch.Tensor,
+    wide: torch.Tensor,
+    form: hl.constexpr,
+    op: hl.constexpr,
+) -> torch.Tensor:
+    if form == "new_axis":
+        for tile in hl.tile(x.size(0)):
+            _ATOMICS[op](out, [tile.index, None], x[tile])
+    elif form == "one_lane":
+        for tile in hl.tile(x.size(0)):
+            _ATOMICS[op](out, [cells[0:1]], x[tile])
+    else:
+        for tile_m, tile_n in hl.tile([column.size(0), column.size(1)]):
+            if form == "lower_rank":
+                _ATOMICS[op](column, [tile_m, tile_n], x[tile_m])
+            else:
+                _ATOMICS[op](column, [tile_m, tile_n], wide[tile_m, :])
+    return out
+
+
+def _atomic_cas_expected_at(
+    out: torch.Tensor, cells: torch.Tensor, expected: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        hl.atomic_cas(out, [cells[tile]], expected[tile], x[tile])
+    return out
+
+
+def _atomic_rows(
+    out: torch.Tensor, cells: torch.Tensor, x: torch.Tensor, op: hl.constexpr
+) -> torch.Tensor:
+    for tile in hl.tile(x.size(0)):
+        _ATOMICS[op](out, [cells[tile]], x[tile, :])
+    return out
+
+
+def _load_through_none_between_index_tensors(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    rows: torch.Tensor,
+    cols: torch.Tensor,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """A subscript load through a ``None`` between two index tensors that
+    are not both one-dimensional."""
+    if form == "two Nones":
+        for tile_r, tile_c in hl.tile([out.size(1), out.size(3)]):
+            r = tile_r.index[:, None]
+            c = tile_c.index[None, :]
+            out[:, tile_r, :, tile_c] = x[None, r, None, c]
+        return out
+    for tile_r, tile_c in hl.tile([out.size(0), out.size(2)], block_size=[4, 4]):
+        if form == "between":
+            r = tile_r.index[:, None]
+            out[tile_r, :, tile_c] = x[r, None, tile_c.index[None, :]]
+        elif form == "other way":
+            r = tile_r.index[None, :]
+            out[tile_r, :, tile_c] = x[r, None, tile_c.index[:, None]]
+        else:
+            out[tile_r, :, tile_c] = x[rows[tile_r][:, None], None, cols[tile_c]]
+    return out
+
+
+def _store_through_none_between_index_tensors(
+    out: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A subscript store of a number through a ``None`` between two index
+    tensors that are not both one-dimensional."""
+    for tile_r, tile_c in hl.tile([out.size(0), out.size(1)], block_size=[2, 2]):
+        if form == "two columns":
+            out[tile_r.index[:, None], None, tile_c.index[:, None]] = 1
+        elif form == "two rows":
+            out[tile_r.index[None, :], None, tile_c.index[None, :]] = 1
+        else:
+            out[tile_r.index[:, None], None, tile_c.index[None, :]] = 1
+    return out
+
+
+def _index_tensor_past_the_last_dim(
+    out: torch.Tensor, x: torch.Tensor, rows: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A subscript whose last index tensor stands at a position past the
+    tensor's last dim, behind an ``...`` that stands for no dim or behind a
+    ``None`` in front of a zero-dimensional index tensor."""
+    if form == "a load through an ... between two columns":
+        for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+            r = tile_r.index[:, None]
+            out[tile_r, tile_c] = x[r, ..., tile_c.index[:, None]]
+    elif form == "a store through an ... between a 1-D tensor and a row":
+        for tile_r, tile_c in hl.tile([out.size(0), out.size(1)]):
+            out[tile_r.index, ..., tile_c.index[None, :]] = 5
+    elif form == "a load behind None and a zero-dimensional index tensor":
+        for tile_r, tile_c in hl.tile([x.size(1), x.size(2)]):
+            out[:, tile_r, tile_c] = x[None, rows[0], tile_r.index, tile_c.index]
+    elif form == "a store behind None and a zero-dimensional index tensor":
+        for tile_r, tile_c in hl.tile([out.size(1), out.size(2)]):
+            out[None, rows[0], tile_r.index, tile_c.index] = 5
+    elif form == "a load through an ... between a column and a row":
+        for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+            r = tile_r.index[:, None]
+            out[tile_r, tile_c] = x[r, ..., tile_c.index[None, :]]
+    elif form == "a number through an ... between a column and a row":
+        for tile_r, tile_c in hl.tile([out.size(0), out.size(1)]):
+            out[tile_r.index[:, None], ..., tile_c.index[None, :]] = 5
+    elif form == "a number in blocks of one element":
+        for tile_r, tile_c in hl.tile([out.size(0), out.size(1)], block_size=[1, 1]):
+            out[tile_r.index, ..., tile_c.index[None, :]] = 5
+    else:
+        # One-dimensional index tensors are laid out as their product.
+        for tile_r, tile_c in hl.tile([x.size(0), x.size(1)]):
+            out[tile_r, tile_c] = x[tile_r.index, ..., tile_c.index]
+    return out
+
+
+def _load_through_none_beside_a_zero_dim_index_tensor(
+    out: torch.Tensor, x: torch.Tensor, rows: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A subscript load through a ``None`` between a zero-dimensional index
+    tensor and one of two dims."""
+    if form == "first":
+        for tile_c in hl.tile(out.size(1)):
+            out[:, tile_c] = x[rows[0], None, tile_c.index[None, :]]
+    else:
+        for tile_r in hl.tile(out.size(0)):
+            out[tile_r, :] = x[tile_r.index[None, :], None, rows[1]]
+    return out
+
+
+def _through_none_behind_a_zero_dim_index_tensor(
+    out: torch.Tensor, x: torch.Tensor, rows: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A zero-dimensional index tensor, a ``None`` and two more index
+    tensors: compiled code keeps the two apart, each with its own dim."""
+    for tile_r, tile_c in hl.tile([x.size(1), x.size(2)]):
+        if form == "load, two columns":
+            columns = tile_c.index[:, None]
+            out[:, tile_r, tile_c] = x[rows[0], None, tile_r.index[:, None], columns]
+        elif form == "load, one-dimensional":
+            out[:, tile_r, tile_c] = x[rows[0], None, tile_r.index, tile_c.index]
+        elif form == "store, one-dimensional":
+            out[rows[0], None, tile_r.index, tile_c.index] = 1
+        elif form == "hl.store, None in front":
+            hl.store(out, [None, rows[0], tile_r.index, tile_c.index], 1)
+        else:
+            hl.atomic_add(out, [rows[0], None, tile_r.index, tile_c.index], 1)
+    return out
+
+
+def _atomics_through_index_tensors_of_one_element(
+    out: torch.Tensor, rows: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """An atomic through a zero-dimensional index tensor, a ``None`` and two
+    more index tensors, in tiles of one element: one lane each."""
+    for tile_r, tile_c in hl.tile([out.size(1), out.size(2)], block_size=[1, 1]):
+        row = rows[0]
+        column = tile_r.index[:, None]
+        if form == "max, None between":
+            hl.atomic_max(out, [row, None, column, tile_c.index[None, :]], 1)
+        elif form == "max, None behind":
+            hl.atomic_max(out, [row, tile_r.index, tile_c.index, None], 1)
+        elif form == "max, None in front":
+            hl.atomic_max(out, [None, row, tile_r.index, tile_c.index], 1)
+        elif form == "cas, None between":
+            hl.atomic_cas(out, [row, None, column, tile_c.index[None, :]], 0, 1)
+        else:
+            hl.atomic_add(out, [row, None, column, tile_c.index[None, :]], 1)
+    return out
+
+
+def _through_index_tensors_apart_beside_a_zero_dim_one(
+    out: torch.Tensor, rows: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A ``None``, a zero-dimensional index tensor, a slice or an integer,
+    and two one-dimensional index tensors, which the slice and the integer
+    keep apart from the zero-dimensional one."""
+    for tile_r, tile_c in hl.tile([out.size(2), out.size(3)]):
+        index = [None, rows[0], slice(None), tile_r.index, tile_c.index]
+        if form == "atomic, a slice":
+            hl.atomic_add(out, index, 1)
+        elif form == "hl.store, a slice":
+            hl.store(out, index, 1)
+        else:
+            hl.atomic_add(out, [None, rows[0], 1, tile_r.index, tile_c.index], 1)
+    return out
+
+
+def _through_none_with_dims_behind_the_index(
+    out: torch.Tensor, x: torch.Tensor, rows: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A ``None`` between index tensors in an index that leaves a dim of
+    the tensor behind it: no index tensor stands past the last dim."""
+    if form == "load, tiles of one":
+        blocks = [1, 1]
+        for tile_r, tile_c in hl.tile([out.size(0), out.size(2)], block_size=blocks):
+            r = tile_r.index[:, None]
+            out[tile_r, :, tile_c, :] = x[r, None, tile_c.index[None, :]]
+        return out
+    for tile_r, tile_c in hl.tile([out.size(0), out.size(1)]):
+        if form == "store of a number, the 0-d tensor last":
+            r = tile_r.index[:, None]
+            out[r, tile_c.index[None, :], None, rows[0]] = 1
+        elif form == "store of a tensor of no dim":
+            r = tile_r.index[:, None]
+            out[r, None, tile_c.index[None, :]] = rows[0] + 4
+        else:
+            value = x[:, tile_r, tile_c, :]
+            out[rows[0], None, tile_r.index, tile_c.index[:, None]] = value
+    return out
+
+
+def _store_of_a_tile_sized_value_through_none(out: torch.Tensor) -> torch.Tensor:
+    """A subscript store of a tensor that a tile sizes, through a ``None``
+    between two index tensors of one element and that tile behind them."""
+    for tile_r, tile_c in hl.tile([out.size(0), out.size(1)], block_size=[1, 1]):
+        for tile_t in hl.tile(out.size(2), block_size=4):
+            value = torch.full([1, 1, 1, tile_t], 7, dtype=out.dtype)
+            r = tile_r.index[:, None]
+            out[r, None, tile_c.index[:, None], tile_t] = value
+    return out
+
+
+def _store_through_none_and_a_gathered_index(
+    out: torch.Tensor, rows: torch.Tensor, cols: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A subscript store of a tensor of no dim through a ``None`` between
+    two columns, one of a tile's index and one gathered from ``cols``."""
+    if form == "a slice in front":
+        for tile_r, tile_c in hl.tile([out.size(1), cols.size(0)]):
+            r = tile_r.index[:, None]
+            out[:, r, None, cols[tile_c][:, None]] = rows[0] + 4
+    else:
+        for tile_r, tile_c in hl.tile([out.size(0), cols.size(0)]):
+            r = (tile_r.index + 1)[:, None]
+            out[r, None, cols[tile_c][:, None]] = rows[0] + 4
+    return out
+
+
+def _store_through_a_tile_beside_a_column(
+    out: torch.Tensor, rows: torch.Tensor, x: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """A tensor stored through a tile between a column and a zero-dimensional
+    index tensor: a constant, and a value that varies along the column."""
+    for tile_r, tile_m in hl.tile([out.size(0), out.size(1)]):
+        if form == "a constant":
+            value = torch.full([tile_r, tile_m], 5, dtype=out.dtype)
+            out[tile_r.index[:, None], tile_m, rows[0]] = value
+        else:
+            out[tile_r.index[:, None], tile_m, rows[0]] = x[tile_r, tile_m] + 0
+    return out
+
+
+def _store_of_a_number_through_none_and_a_gathered_index(
+    out: torch.Tensor, cols: torch.Tensor
+) -> torch.Tensor:
+    for tile_r, tile_c in hl.tile([out.size(1), cols.size(0)]):
+        out[:, tile_r.index[:, None], None, cols[tile_c][:, None]] = 7
+    return out
+
+
+def _atomics_beside_an_index_tensor_of_one_element(
+    out: torch.Tensor, x: torch.Tensor, one: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """An atomic through an index tensor of one element and two dims that
+    the shared reference lays out: between two ranges, and as a column
+    beside a tile, in tiles of one element."""
+    if form == "between two ranges":
+        for _ in hl.grid(1):
+            r = hl.arange(2)
+            hl.atomic_max(out, [r, one, r], 5)
+        return out
+    for tile_m, tile_r in hl.tile([out.size(0), out.size(1)], block_size=[2, 1]):
+        column = tile_r.index[:, None]
+        hl.atomic_max(out, [tile_m, column], x[tile_m, column])
+    return out
+
+
+def _atomic_xor_of_repeated_rows_through_none(
+    out: torch.Tensor, old: torch.Tensor, r: torch.Tensor, c: torch.Tensor
+) -> torch.Tensor:
+    """``hl.atomic_xor`` through a column, a ``None`` and a row; ``old``
+    takes the values that the lanes replaced."""
+    for _ in hl.grid(1):
+        old[:, :, :] = hl.atomic_xor(out, [r, None, c, 0], 1)
+    return out
+
+
+def _through_a_mask_beside_two_index_tensors(
+    out: torch.Tensor,
+    got: torch.Tensor,
+    mask: torch.Tensor,
+    r: torch.Tensor,
+    c: torch.Tensor,
+    form: hl.constexpr,
+) -> torch.Tensor:
+    """A subscript store and a subscript load through a mask and two 1-D
+    index tensors; ``got`` takes the loaded elements."""
+    for _ in hl.grid(1):
+        if form == "store":
+            out[mask, r, c] = 5
+        else:
+            got[:] = out[mask, r, c]
+    return out
+
+
+def _atomic_xchg_through_a_gathered_row(
+    out: torch.Tensor, old: torch.Tensor, r: torch.Tensor, cols: torch.Tensor
+) -> torch.Tensor:
+    """``hl.atomic_xchg`` through a column, a ``None`` and a gathered row;
+    ``old`` takes the values that the lanes return."""
+    for _ in hl.grid(1):
+        old[:, :, :] = hl.atomic_xchg(out, [r, None, cols, 0], 5)
+    return out
 
 
 @onlyBackends(["triton", "cute"])
@@ -376,7 +1003,8 @@ class TestRefEagerMisc(TestCase):
     @pytest.mark.cpu_only
     def test_atomic_index_tensors_stay_cartesian(self):
         """The reference implementations index through the same mode: in a
-        device loop their index tensors still form a Cartesian product."""
+        device loop their index tensors still form a Cartesian product, one
+        of a single element included."""
 
         @helion.kernel(ref_mode=helion.RefMode.EAGER)
         def fn(x: torch.Tensor) -> torch.Tensor:
@@ -385,8 +1013,836 @@ class TestRefEagerMisc(TestCase):
                 hl.atomic_xchg(out, [tile_r.index, tile_c.index], x[tile_r, tile_c])
             return out
 
-        x = torch.randn(3, 5)
-        torch.testing.assert_close(fn(x), x, rtol=0, atol=0)
+        for shape in ((3, 5), (1, 5), (3, 1)):
+            with self.subTest(shape=shape):
+                x = torch.randn(shape)
+                torch.testing.assert_close(fn(x), x, rtol=0, atol=0)
+
+    @pytest.mark.cpu_only
+    def test_atomics_apply_every_update_of_a_repeated_index(self):
+        """An index tensor may name an element more than once.  Every update
+        applies, one after another in the tile's order, and returns the value
+        it replaced, where an indexed assignment would keep the last one.  A
+        compare-and-swap of such an element succeeds once."""
+        kernel = helion.kernel(_atomic_gather, ref_mode=helion.RefMode.EAGER)
+        cells = torch.tensor([0, 2, 0, 0, 1, 2])
+        values = [5, 12, 6, 3, 9, 10]
+        # Every atomic has its own reference entry point; a float target has
+        # no bitwise ops.
+        cases = [(torch.int32, op) for op in _ATOMIC_UPDATES]
+        cases += [(torch.float32, op) for op in _FLOAT_ATOMICS]
+        for dtype, op in cases:
+            with self.subTest(dtype=dtype, op=op):
+                update = _ATOMIC_UPDATES[op]
+                want, want_old = [7, 7, 7], []
+                for cell, value in zip(cells.tolist(), values, strict=True):
+                    want_old.append(want[cell])
+                    want[cell] = update(want[cell], value)
+                out, old = kernel(
+                    torch.full((3,), 7, dtype=dtype),
+                    cells,
+                    torch.tensor(values, dtype=dtype),
+                    op,
+                )
+                self.assertEqual(out.tolist(), want)
+                self.assertEqual(old.tolist(), want_old)
+
+    @pytest.mark.cpu_only
+    def test_atomics_apply_every_lane_where_the_targets_elements_overlap(self):
+        """Tiles and slices name every element of a target once, but the
+        target may hold one element under several of them: a stride-0 dim
+        that ``expand`` gave it (Inductor passes such a target), or strides
+        of ``torch.as_strided`` that overlap.  Every lane's update applies,
+        the lanes of an element in row-major order, and returns the value it
+        replaced.  An indexed assignment would raise for the stride-0 dim and
+        keep one lane's update where the strides overlap."""
+        # The base's elements, the target as a view of the base, and the
+        # element of the base under the lane (row, column).
+        targets = {
+            "column": (3, lambda base: base[:, None].expand(3, 2), lambda r, c: r),
+            "row": (2, lambda base: base.expand(3, 2), lambda r, c: c),
+            "both": (1, lambda base: base.expand(3, 2), lambda r, c: 0),
+            "strides": (
+                4,
+                lambda base: torch.as_strided(base, (3, 2), (1, 1)),
+                operator.add,
+            ),
+            "distinct": (6, lambda base: base.view(3, 2), lambda r, c: 2 * r + c),
+        }
+        values = [[5, 12], [6, 3], [9, 10]]
+        cases = [(torch.int32, op) for op in _ATOMIC_UPDATES]
+        cases += [(torch.float32, op) for op in _FLOAT_ATOMICS]
+        for body in (_atomic_at_tiles, _atomic_at_a_tile_and_a_slice):
+            kernel = helion.kernel(body, ref_mode=helion.RefMode.EAGER)
+            for name, (size, view, element) in targets.items():
+                for dtype, op in cases:
+                    with self.subTest(body=body.__name__, target=name, op=op):
+                        update = _ATOMIC_UPDATES[op]
+                        want = [7] * size
+                        want_old = [[0, 0] for _ in values]
+                        for r, row in enumerate(values):
+                            for c, value in enumerate(row):
+                                want_old[r][c] = want[element(r, c)]
+                                want[element(r, c)] = update(want_old[r][c], value)
+                        base = torch.full((size,), 7, dtype=dtype)
+                        _out, old = kernel(
+                            view(base), torch.tensor(values, dtype=dtype), op
+                        )
+                        self.assertEqual(base.tolist(), want)
+                        self.assertEqual(old.tolist(), want_old)
+
+    @pytest.mark.cpu_only
+    def test_atomics_keep_the_dim_of_a_one_element_index_tensor(self):
+        """An index tensor of one element keeps its dim, as in compiled code:
+        the index of a tensor with one row or one column, and of the last
+        tile of a dim when it holds one element."""
+        kernel = helion.kernel(_atomic_pair, ref_mode=helion.RefMode.EAGER)
+        # Every atomic has its own reference entry point.  The shapes put the
+        # single element in the first dim, in the second, in the last tile of
+        # the first (5 in blocks of 4) and in the last tiles of both.
+        for shape in ((1, 5), (3, 1), (5, 3), (5, 5)):
+            rows = torch.arange(shape[0]).flip(0)
+            cols = torch.arange(shape[1]).flip(0) + 1
+            x = torch.arange(1, shape[0] * shape[1] + 1, dtype=torch.int32)
+            x = x.reshape(shape)
+            for op, update in _ATOMIC_UPDATES.items():
+                with self.subTest(shape=shape, op=op):
+                    want = torch.full((shape[0], shape[1] + 1), 7, dtype=torch.int32)
+                    for i, row in enumerate(rows.tolist()):
+                        for j, col in enumerate(cols.tolist()):
+                            want[row, col] = update(7, int(x[i, j]))
+                    out = kernel(torch.full_like(want, 7), rows, cols, x, op)
+                    self.assertEqual(out.tolist(), want.tolist())
+
+    @pytest.mark.cpu_only
+    def test_atomics_take_a_new_axis(self):
+        """``None`` in an atomic's index is a dim of one lane that names no
+        dim of the target, after an index tensor or before it.  A value may
+        have a leading dim of one element that the index does not have, as
+        in an indexed assignment."""
+        kernel = helion.kernel(_atomic_new_axis, ref_mode=helion.RefMode.EAGER)
+        x = torch.tensor([5, 12, 6, 3], dtype=torch.int32)
+        # Every atomic has its own reference entry point; the three forms
+        # are the two places of the new axis and the value's.
+        for form in ("index_last", "index_first", "value"):
+            for op, update in _ATOMIC_UPDATES.items():
+                with self.subTest(form=form, op=op):
+                    out = kernel(torch.full((4,), 7, dtype=torch.int32), x, form, op)
+                    self.assertEqual(
+                        out.tolist(), [update(7, value) for value in x.tolist()]
+                    )
+
+    @pytest.mark.cpu_only
+    def test_atomics_convert_their_operands_and_refuse_a_float_index(self):
+        """As compiled code does, an atomic converts its value to the target's
+        dtype before the update (an int64 value past int32 wraps first), and
+        a compare-and-swap its expected value too.  An index tensor of
+        floats raises, as in PyTorch."""
+        kernel = helion.kernel(_atomic_gather, ref_mode=helion.RefMode.EAGER)
+        at_element = helion.kernel(_atomic_at_element, ref_mode=helion.RefMode.EAGER)
+        cells = torch.tensor([0, 2, 1])
+        wide = torch.tensor([2**32 + 5, 12, -(2**32) + 9])
+        narrow = torch.tensor([5, 12, 9], dtype=torch.int32)
+        for op, update in _ATOMIC_UPDATES.items():
+            with self.subTest(op=op):
+                want = [7, 7, 7]
+                for cell, value in zip(cells.tolist(), [5, 12, 9], strict=True):
+                    want[cell] = update(7, value)
+                out, _ = kernel(torch.full((3,), 7, dtype=torch.int32), cells, wide, op)
+                self.assertEqual(out.tolist(), want)
+                with self.assertRaisesRegex(IndexError, "tensors used as indices"):
+                    kernel(
+                        torch.full((3,), 7, dtype=torch.int32), cells.float(), wide, op
+                    )
+                # A 0-d index tensor of floats, where an integer one names
+                # the element
+                out = at_element(
+                    torch.full((3,), 7, dtype=torch.int32), cells, narrow, op
+                )
+                self.assertEqual(out.tolist(), [update(7, 26), 7, 7])
+                with self.assertRaisesRegex(IndexError, "tensors used as indices"):
+                    at_element(
+                        torch.full((3,), 7, dtype=torch.int32),
+                        cells.float(),
+                        narrow,
+                        op,
+                    )
+        swap = helion.kernel(_atomic_cas_expected, ref_mode=helion.RefMode.EAGER)
+        out = swap(
+            torch.tensor([7, 7, 8], dtype=torch.int32),
+            torch.tensor([7.5, 6.5, 8.0]),
+            torch.tensor([1, 2, 3], dtype=torch.int32),
+        )
+        self.assertEqual(out.tolist(), [1, 7, 3])
+
+    @pytest.mark.cpu_only
+    def test_atomics_refuse_a_float_number_in_the_index(self):
+        """A float number in an atomic's index raises, as a float index
+        tensor does and as in PyTorch's indexing; the lanes' coordinates
+        truncated it, to column 1 here.  Compiled code refuses it too."""
+        kernel = helion.kernel(_atomic_at_a_float_column, ref_mode=helion.RefMode.EAGER)
+        for op in _ATOMICS:
+            with (
+                self.subTest(op=op),
+                self.assertRaisesRegex(IndexError, "must hold integers"),
+            ):
+                kernel(torch.full((2, 3), 7, dtype=torch.int32), op)
+
+    @pytest.mark.cpu_only
+    def test_a_bool_in_front_of_two_index_tensors_stays_an_error(self):
+        """A Python bool takes no dim, so two index tensors behind or around
+        it index dims that exist: the subscript would lay them out as their
+        product with the axis that ``True`` adds, which is no reference's
+        result (PyTorch pairs the index tensors beside a bool, and compiled
+        code refuses a bool entry).  The index raised before the entries
+        were matched with their dims, the bound of the last index tensor
+        being taken from its position past the tensor's dims, and it still
+        raises, in a load and in a store.  A bool behind both index tensors
+        is laid out as it was."""
+        kernel = helion.kernel(
+            _bool_beside_two_index_tensors, ref_mode=helion.RefMode.EAGER
+        )
+        behind = {"load": [[15] * 3] * 2, "store": [[5] * 3] * 2}
+        for op, expected in behind.items():
+            for flag in (True, False):
+                for form in ("front", "between"):
+                    with (
+                        self.subTest(op=op, flag=flag, form=form),
+                        self.assertRaisesRegex(IndexError, "the bool"),
+                    ):
+                        kernel(
+                            torch.arange(6, dtype=torch.int32).reshape(2, 3),
+                            flag,
+                            form,
+                            op,
+                        )
+            with self.subTest(op=op, form="behind"):
+                out = kernel(
+                    torch.arange(6, dtype=torch.int32).reshape(2, 3), True, "behind", op
+                )
+                self.assertEqual(out.tolist(), expected)
+
+    @pytest.mark.cpu_only
+    def test_a_bool_in_front_of_one_index_tensor_past_the_dims_stays_an_error(self):
+        """One index tensor behind a bool entry, a Python bool or a
+        zero-dimensional bool tensor, stands at a position past the tensor's
+        last dim when every dim in front of it has its entry: a 1-D tensor's
+        ``x[True, tile.index]``, a 2-D one's ``x[tile_r, True,
+        tile_c.index]``.  Matched with its dim it would index as PyTorch
+        does.  The index raised before the entries were matched with their
+        dims, compiled code refuses a bool entry, and it still raises, in a
+        load and in a store.  The bool behind the index tensor is laid out
+        as it was."""
+        kernel = helion.kernel(
+            _bool_beside_one_index_tensor, ref_mode=helion.RefMode.EAGER
+        )
+        behind = {"load": [15] * 6, "store": [5] * 6}
+        for op, expected in behind.items():
+            for zero_dim in (False, True):
+                for flag in (True, False):
+                    for form, shape in (
+                        ("behind the bool", (6,)),
+                        ("behind a tile", (2, 3)),
+                    ):
+                        with (
+                            self.subTest(
+                                op=op, zero_dim=zero_dim, flag=flag, form=form
+                            ),
+                            self.assertRaisesRegex(IndexError, "the bool"),
+                        ):
+                            kernel(
+                                torch.arange(6, dtype=torch.int32).reshape(shape),
+                                flag,
+                                zero_dim,
+                                form,
+                                op,
+                            )
+                with self.subTest(op=op, zero_dim=zero_dim, form="in front"):
+                    out = kernel(
+                        torch.arange(6, dtype=torch.int32),
+                        True,
+                        zero_dim,
+                        "in front of the bool",
+                        op,
+                    )
+                    self.assertEqual(out.tolist(), expected)
+
+    @pytest.mark.cpu_only
+    def test_atomics_take_a_value_that_a_tile_sizes(self):
+        """A value that a tile sizes (``torch.full([tile], 3)``) is as long
+        as the block also in the last, shorter tile; an atomic at that tile
+        drops its lanes past the tile's, as compiled code masks them.  The
+        value may have fewer dims than the result: it lines up with the
+        result's last dims."""
+        kernel = helion.kernel(_atomic_tile_sized_value, ref_mode=helion.RefMode.EAGER)
+        cells = torch.tensor([2, 0, 1])
+        # Every atomic has its own reference entry point, at a tile alone (an
+        # indexed assignment) and beside an index tensor (lane by lane), each
+        # with a value of the result's rank and one of its last dim only.  In
+        # tiles of 4, six elements leave a last tile of two, five one of one.
+        for size in (6, 5):
+            shapes = {
+                "tile": (size,),
+                "beside": (3, size),
+                "columns": (5, size),
+                "columns_beside": (3, size),
+            }
+            for form, shape in shapes.items():
+                for op, update in _ATOMIC_UPDATES.items():
+                    with self.subTest(size=size, form=form, op=op):
+                        out = kernel(
+                            torch.full(shape, 7, dtype=torch.int32), cells, form, op
+                        )
+                        want = torch.full(shape, update(7, 3), dtype=torch.int32)
+                        self.assertEqual(out.tolist(), want.tolist())
+
+    @pytest.mark.cpu_only
+    def test_atomics_refuse_a_value_of_another_shape(self):
+        """A value that does not broadcast to the result, and is not as long
+        as a tile's block along that tile's dim, raises: a dim of the value
+        beside a new axis of the index, more lanes than a sliced index tensor
+        has, a tile's rows for a rows-by-one result, three columns for one
+        and for two."""
+        kernel = helion.kernel(_atomic_mismatched_value, ref_mode=helion.RefMode.EAGER)
+        x = torch.tensor([5, 12, 6, 3], dtype=torch.int32)
+        wide = torch.arange(12, dtype=torch.int32).reshape(4, 3)
+        # Every atomic has its own reference entry point; each form is one
+        # way for a value to be longer than the result.  Reference mode's
+        # arithmetic cuts two operands of one rank to their overlap unless a
+        # dim has one element, so the last two forms differ for an add.  The
+        # error is the one of the operand's expansion to the elements.
+        for form in ("new_axis", "one_lane", "lower_rank", "wider", "wider_of_two"):
+            for op in _ATOMIC_UPDATES:
+                with (
+                    self.subTest(form=form, op=op),
+                    self.assertRaisesRegex(RuntimeError, "expand"),
+                ):
+                    kernel(
+                        torch.full((4,), 7, dtype=torch.int32),
+                        torch.full(
+                            (4, 2 if form == "wider_of_two" else 1),
+                            7,
+                            dtype=torch.int32,
+                        ),
+                        torch.tensor([0]),
+                        x,
+                        wide,
+                        form,
+                        op,
+                    )
+
+    @pytest.mark.cpu_only
+    def test_atomic_cas_compares_bit_patterns(self):
+        """A compare-and-swap compares bit patterns, as both backends' does:
+        a NaN is swapped for the NaN it expects, and 0.0 is not the -0.0 it
+        expects."""
+        nan = float("nan")
+        at_tile = helion.kernel(_atomic_cas_expected, ref_mode=helion.RefMode.EAGER)
+        at_index = helion.kernel(_atomic_cas_expected_at, ref_mode=helion.RefMode.EAGER)
+        for dtype, bits in ((torch.float32, torch.int32), (torch.float64, torch.int64)):
+            with self.subTest(dtype=dtype):
+                expected = torch.tensor([nan, -0.0, -0.0, 1.0], dtype=dtype)
+                x = torch.tensor([5.0, 6.0, 7.0, 8.0], dtype=dtype)
+                want = torch.tensor([5.0, 0.0, 7.0, 8.0], dtype=dtype).view(bits)
+                target = torch.tensor([nan, 0.0, -0.0, 1.0], dtype=dtype)
+                out = at_tile(target.clone(), expected, x)
+                self.assertEqual(out.view(bits).tolist(), want.tolist())
+                out = at_index(target.clone(), torch.arange(4), expected, x)
+                self.assertEqual(out.view(bits).tolist(), want.tolist())
+
+    @pytest.mark.cpu_only
+    def test_atomics_take_the_dims_that_a_short_index_does_not_reach(self):
+        """An index of fewer entries than the target has dims takes the other
+        dims whole, as in an indexed assignment (compiled code refuses such
+        an index)."""
+        kernel = helion.kernel(_atomic_rows, ref_mode=helion.RefMode.EAGER)
+        cells = torch.tensor([0, 2, 0])
+        x = torch.arange(1, 7, dtype=torch.int32).reshape(3, 2)
+        for op, update in _ATOMIC_UPDATES.items():
+            with self.subTest(op=op):
+                want = [[7, 7], [7, 7], [7, 7]]
+                for cell, row in zip(cells.tolist(), x.tolist(), strict=True):
+                    want[cell] = list(
+                        starmap(update, zip(want[cell], row, strict=True))
+                    )
+                out = kernel(torch.full((3, 2), 7, dtype=torch.int32), cells, x, op)
+                self.assertEqual(out.tolist(), want)
+
+    @pytest.mark.cpu_only
+    def test_a_load_through_none_between_index_tensors_of_two_dims_raises(self):
+        """A ``None`` between two index tensors that are not both
+        one-dimensional has no layout in reference mode.  Compiled code keeps
+        each index tensor's dims and the ``None``'s at their places; the load
+        took PyTorch's layout, the tensors broadcast together with their
+        dims first, and returned other elements without an error."""
+        kernel = helion.kernel(
+            _load_through_none_between_index_tensors, ref_mode=helion.RefMode.EAGER
+        )
+        rows = torch.tensor([4, 2, 0, 1, 3])
+        cols = torch.tensor([5, 0, 3, 1, 4, 2])
+        # The index tensors of two dims both ways round, behind a second
+        # ``None``, and one gathered tensor of two dims beside a
+        # one-dimensional one in partial tiles.
+        shapes = {
+            "between": (2, 1, 4),
+            "other way": (2, 1, 4),
+            "two Nones": (1, 2, 1, 4),
+            "gathered": (5, 1, 6),
+        }
+        for form, shape in shapes.items():
+            count = shape[-3] * shape[-1]
+            x = torch.arange(1, count + 1, dtype=torch.int32)
+            x = x.reshape(shape[-3], shape[-1])
+            with (
+                self.subTest(form=form),
+                self.assertRaisesRegex(IndexError, "None between index tensors"),
+            ):
+                kernel(torch.zeros(shape, dtype=torch.int32), x, rows, cols, form)
+
+    @pytest.mark.cpu_only
+    def test_a_store_through_none_between_index_tensors_of_two_dims_raises(self):
+        """The store has no layout either.  Through two index tensors that
+        broadcast together, matched with their dims alone, it would write a
+        number to the diagonal alone, where compiled code writes every
+        element; a value's shape does not catch a number.  Two tensors that
+        form a product raise as well: no shape tells them from the others in
+        a tile of one element."""
+        kernel = helion.kernel(
+            _store_through_none_between_index_tensors, ref_mode=helion.RefMode.EAGER
+        )
+        for form in ("two columns", "two rows", "a product"):
+            with (
+                self.subTest(form=form),
+                self.assertRaisesRegex(IndexError, "None between index tensors"),
+            ):
+                kernel(torch.zeros((2, 2), dtype=torch.int32), form)
+
+    @pytest.mark.cpu_only
+    def test_an_index_tensor_past_the_last_dim_without_a_layout_raises(self):
+        """An ``...`` that stands for no dim between index tensors that are
+        not both one-dimensional, and a ``None`` in front of a
+        zero-dimensional index tensor with two more beside it, put the last
+        index tensor at a position past the tensor's last dim and have no
+        layout in reference mode.  The index raised for that tensor's bound
+        before the entries were matched with their dims, and stays an
+        error: matched, PyTorch pairs the index tensors, and the two stores
+        of a number that raise below wrote the pairs where Triton's code
+        writes the product.
+
+        A number through index tensors that form a product, a column and a
+        row, has one result in every layout and is stored; a load through
+        them is not.  A 1-D tensor and a row pair in a block of two
+        elements and are a product in blocks of one.  One-dimensional index
+        tensors with the ``...`` between them are laid out."""
+        kernel = helion.kernel(
+            _index_tensor_past_the_last_dim, ref_mode=helion.RefMode.EAGER
+        )
+        rows = torch.tensor([1, 0])
+        square = torch.arange(1, 5, dtype=torch.int32).reshape(2, 2)
+        cube = torch.arange(1, 9, dtype=torch.int32).reshape(2, 2, 2)
+        refused = {
+            "a load through an ... between two columns": ((2, 2), square),
+            "a store through an ... between a 1-D tensor and a row": ((2, 2), square),
+            "a load behind None and a zero-dimensional index tensor": ((1, 2, 2), cube),
+            "a store behind None and a zero-dimensional index tensor": (
+                (2, 2, 2),
+                cube,
+            ),
+            "a load through an ... between a column and a row": ((2, 2), square),
+        }
+        for form, (shape, x) in refused.items():
+            with (
+                self.subTest(form=form),
+                self.assertRaisesRegex(IndexError, "past the tensor's last dim"),
+            ):
+                kernel(torch.zeros(shape, dtype=torch.int32), x, rows, form)
+        for form in (
+            "a number through an ... between a column and a row",
+            "a number in blocks of one element",
+        ):
+            with self.subTest(form=form):
+                out = kernel(torch.zeros((2, 2), dtype=torch.int32), square, rows, form)
+                self.assertEqual(out.tolist(), [[5, 5], [5, 5]])
+        out = kernel(torch.zeros((2, 2), dtype=torch.int32), square, rows, "1-D")
+        self.assertEqual(out.tolist(), square.tolist())
+
+    @pytest.mark.cpu_only
+    def test_a_zero_dim_index_tensor_beside_none_selects_as_an_integer(self):
+        """A zero-dimensional index tensor selects one element and has no
+        dim, in PyTorch and in compiled code, so a ``None`` between it and
+        an index tensor of two dims stands between no two layouts."""
+        kernel = helion.kernel(
+            _load_through_none_beside_a_zero_dim_index_tensor,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        x = torch.arange(1, 9, dtype=torch.int32).reshape(2, 4)
+        rows = torch.tensor([1, 0])
+        first = kernel(torch.zeros((1, 4), dtype=torch.int32), x, rows, "first")
+        self.assertEqual(first.tolist(), [[5, 6, 7, 8]])
+        last = kernel(torch.zeros((2, 1), dtype=torch.int32), x, rows, "last")
+        self.assertEqual(last.tolist(), [[1], [5]])
+
+    @pytest.mark.cpu_only
+    def test_none_behind_a_zero_dim_index_tensor_and_two_more_raises(self):
+        """Behind a zero-dimensional index tensor and a ``None``, compiled
+        code gives each of two more index tensors its own dim: the product
+        of their elements.  The subscripts would take PyTorch's layout, which
+        broadcasts the two together, also where both are one-dimensional
+        (the zero-dimensional tensor keeps ``positional_index`` from laying
+        them out), and raise.  The atomics lay one-dimensional index tensors
+        out as a product themselves, which is the compiled result behind the
+        ``None``.  With the ``None`` in front of all three, compiled code
+        broadcasts the one-dimensional tensors next to the zero-dimensional
+        one, ``hl.store`` would write the product, and it raises as it did
+        before it took a ``None``."""
+        kernel = helion.kernel(
+            _through_none_behind_a_zero_dim_index_tensor,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        x = torch.arange(8, dtype=torch.int32).reshape(2, 2, 2)
+        rows = torch.tensor([1, 0])
+        between = "None between index tensors"
+        beside = "None beside a zero-dimensional index tensor"
+        forms = {
+            "load, two columns": ((1, 2, 2), between),
+            "load, one-dimensional": ((1, 2, 2), between),
+            "store, one-dimensional": ((2, 2, 2), between),
+            "hl.store, None in front": ((2, 2, 2), beside),
+        }
+        for form, (shape, message) in forms.items():
+            with (
+                self.subTest(form=form),
+                self.assertRaisesRegex(IndexError, message),
+            ):
+                kernel(torch.zeros(shape, dtype=torch.int32), x, rows, form)
+        out = kernel(torch.zeros((2, 2, 2), dtype=torch.int32), x, rows, "atomic")
+        self.assertEqual(out.tolist(), [[[0, 0], [0, 0]], [[1, 1], [1, 1]]])
+
+    @pytest.mark.cpu_only
+    def test_atomics_through_index_tensors_of_one_element_and_none(self):
+        """An index tensor of one element is one lane, the same update in
+        every layout, and counts as an integer for an atomic: no ``None``
+        beside it is refused."""
+        kernel = helion.kernel(
+            _atomics_through_index_tensors_of_one_element,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        rows = torch.tensor([1])
+        for form in (
+            "max, None between",
+            "max, None behind",
+            "max, None in front",
+            "cas, None between",
+            "add, None between",
+        ):
+            with self.subTest(form=form):
+                out = kernel(torch.zeros((2, 2, 2), dtype=torch.int32), rows, form)
+                self.assertEqual(out.tolist(), [[[0, 0], [0, 0]], [[1, 1], [1, 1]]])
+
+    @pytest.mark.cpu_only
+    def test_index_tensors_apart_beside_a_zero_dim_one_form_a_product(self):
+        """A slice or an integer between a zero-dimensional index tensor and
+        two one-dimensional ones keeps them apart for compiled code, which
+        then gives the product of the two, as ``hl.store`` and the atomics
+        lay them out: a ``None`` in front is not refused."""
+        kernel = helion.kernel(
+            _through_index_tensors_apart_beside_a_zero_dim_one,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        rows = torch.tensor([1, 0])
+        whole = torch.zeros((2, 2, 2, 2), dtype=torch.int32)
+        whole[1] = 1
+        one = torch.zeros((2, 2, 2, 2), dtype=torch.int32)
+        one[1, 1] = 1
+        for form, expected in (
+            ("atomic, a slice", whole),
+            ("hl.store, a slice", whole),
+            ("atomic, an integer", one),
+        ):
+            with self.subTest(form=form):
+                out = kernel(torch.zeros((2, 2, 2, 2), dtype=torch.int32), rows, form)
+                self.assertEqual(out.tolist(), expected.tolist())
+
+    @pytest.mark.cpu_only
+    def test_none_with_dims_behind_the_index(self):
+        """The refusal goes by the position of the last index tensor: a
+        ``None`` in front of it raises where it puts the tensor past the
+        last dim, as the handlers did when they took an index tensor's
+        bound from the dim at its position.  With a dim left behind the
+        index, or the zero-dimensional tensor last, they took PyTorch's
+        layout, which is the compiled one in a tile of one element and for
+        a store of a number through a column and a row.  A store of a
+        tensor through two index tensors with dims masks its value by
+        their bounds, laid out behind the dims of the entries in front of
+        them: a value of no dim fits PyTorch's layout and is stored, and
+        one with the compiled layout's shape does not fit where a ``None``
+        has moved the index tensors' dims, and raises."""
+        kernel = helion.kernel(
+            _through_none_with_dims_behind_the_index, ref_mode=helion.RefMode.EAGER
+        )
+        rows = torch.tensor([1, 0])
+        x = torch.arange(1, 9, dtype=torch.int32).reshape(2, 2, 2)
+        out = kernel(
+            torch.zeros((2, 1, 2, 2), dtype=torch.int32), x, rows, "load, tiles of one"
+        )
+        self.assertEqual(out.tolist(), x[:, None].tolist())
+        expected = torch.zeros((2, 2, 2, 2), dtype=torch.int32)
+        expected[:, :, 1] = 1
+        out = kernel(
+            torch.zeros((2, 2, 2, 2), dtype=torch.int32),
+            x,
+            rows,
+            "store of a number, the 0-d tensor last",
+        )
+        self.assertEqual(out.tolist(), expected.tolist())
+        out = kernel(
+            torch.zeros((2, 2, 2), dtype=torch.int64),
+            x,
+            rows,
+            "store of a tensor of no dim",
+        )
+        self.assertEqual(out.tolist(), torch.full((2, 2, 2), 5).tolist())
+        with self.assertRaisesRegex(RuntimeError, "shape mismatch"):
+            kernel(
+                torch.zeros((2, 2, 2, 2), dtype=torch.int32),
+                x.reshape(1, 2, 2, 2),
+                rows,
+                "store of a tensor",
+            )
+
+    @pytest.mark.cpu_only
+    def test_store_of_a_tile_sized_value_through_none_in_tiles_of_one(self):
+        """A value that a tile sizes is as long as the tile's block; the
+        store through that tile cuts it to the tile, also behind a ``None``
+        between two index tensors, which are one lane each in tiles of one
+        element."""
+        kernel = helion.kernel(
+            _store_of_a_tile_sized_value_through_none, ref_mode=helion.RefMode.EAGER
+        )
+        out = kernel(torch.zeros((1, 1, 1), dtype=torch.int32))
+        self.assertEqual(out.tolist(), [[[7]]])
+
+    @pytest.mark.cpu_only
+    def test_store_through_none_with_a_gathered_index_out_of_range(self):
+        """Whether a store of a tensor through a ``None`` between two
+        columns raises does not depend on the bounds: the value is masked
+        and assigned also where an element of a gathered index is out of
+        range, and raises as it does with every index in range.  Where the
+        value fits, the pair out of range is not stored, and does not
+        disturb the store of the pair in range that it was clamped onto."""
+        kernel = helion.kernel(
+            _store_through_none_and_a_gathered_index, ref_mode=helion.RefMode.EAGER
+        )
+        rows = torch.tensor([1, 0])
+        # Every column in range, one past the dim, one below it.
+        for cols in ([0, 2], [0, 5], [0, -1]):
+            with (
+                self.subTest(cols=cols),
+                self.assertRaisesRegex(RuntimeError, "shape mismatch"),
+            ):
+                kernel(
+                    torch.zeros((2, 2, 3, 2), dtype=torch.int64),
+                    rows,
+                    torch.tensor(cols),
+                    "a slice in front",
+                )
+        # Rows 1 and 2 with columns 0 and -1: the pair (1, 0) is in range,
+        # and (2, -1), clamped, names the same elements.
+        out = kernel(
+            torch.zeros((2, 3, 2), dtype=torch.int64),
+            rows,
+            torch.tensor([0, -1]),
+            "rows past the dim",
+        )
+        expected = torch.zeros((2, 3, 2), dtype=torch.int64)
+        expected[1, 0] = 5
+        self.assertEqual(out.tolist(), expected.tolist())
+
+    @pytest.mark.cpu_only
+    def test_store_through_a_tile_beside_a_column_as_before(self):
+        """A tensor stored through a tile between a column and a
+        zero-dimensional index tensor takes the handler's masked store where
+        that store runs: the value is broadcast against the indexed elements
+        and the tile cuts the result, which is right for a constant.
+
+        A value that varies along the column is stored by its FIRST ROW, as
+        it was: PyTorch's layout for the indexed elements, the gap of
+        KNOWN_GAPS.md, reference-mode-index-tensors-apart-broadcast-together.
+        CuTe's generated code stores each row, and Triton's code generation
+        does not compile the store (the entry says how both were measured).
+        The second half of this test pins the gap and changes with its fix."""
+        kernel = helion.kernel(
+            _store_through_a_tile_beside_a_column, ref_mode=helion.RefMode.EAGER
+        )
+        rows = torch.tensor([1, 0])
+        x = torch.arange(1, 7, dtype=torch.int64).reshape(2, 3)
+        out = kernel(torch.zeros((2, 3, 4), dtype=torch.int64), rows, x, "a constant")
+        want = torch.zeros((2, 3, 4), dtype=torch.int64)
+        want[:, :, 1] = 5
+        self.assertEqual(out.tolist(), want.tolist())
+        out = kernel(torch.zeros((2, 3, 4), dtype=torch.int64), rows, x, "varying")
+        want[:, :, 1] = x[0]
+        self.assertEqual(out.tolist(), want.tolist())
+
+    @pytest.mark.cpu_only
+    def test_store_of_a_number_through_none_keeps_the_clamped_store(self):
+        """A number stored through an index that keeps a ``None``, with an
+        element of a gathered index out of range, is stored at the clamped
+        indices, each index tensor clamped to the dim at its position in the
+        index, as it was (KNOWN_GAPS.md,
+        reference-mode-index-tensors-apart-broadcast-together, which has a
+        store of each kind and names the other choice).
+
+        With columns 0 and -1 the pair out of range, clamped onto column 0,
+        names an element that the layout with each index tensor's dims at
+        its own place writes: right through the clamped store, and wrong if
+        the pair is dropped.  With columns 0 and 5 it is clamped to column
+        1, the last of the dim at the index tensor's POSITION, an element
+        that no layout writes: wrong through the clamped store, and wrong
+        if the pair is dropped as well, which leaves the second row
+        unwritten.  Both halves change if a number takes the padded copy
+        here."""
+        kernel = helion.kernel(
+            _store_of_a_number_through_none_and_a_gathered_index,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        out = kernel(
+            torch.zeros((2, 2, 3, 2), dtype=torch.int64), torch.tensor([0, -1])
+        )
+        want = torch.zeros((2, 2, 3, 2), dtype=torch.int64)
+        want[:, :, 0] = 7
+        self.assertEqual(out.tolist(), want.tolist())
+        out = kernel(torch.zeros((2, 2, 3, 2), dtype=torch.int64), torch.tensor([0, 5]))
+        want = torch.zeros((2, 2, 3, 2), dtype=torch.int64)
+        want[:, 0, 0] = 7
+        want[:, 1, 1] = 7
+        self.assertEqual(out.tolist(), want.tolist())
+        # The clamped store is taken only where it ran.  Clamped to the last
+        # of five (the dim at its position), column 3 stays outside its own
+        # dim of two, where the assignment raised: the pair is dropped.
+        out = kernel(torch.zeros((2, 2, 2, 5), dtype=torch.int64), torch.tensor([0, 3]))
+        want = torch.zeros((2, 2, 2, 5), dtype=torch.int64)
+        want[:, 0, 0] = 7
+        self.assertEqual(out.tolist(), want.tolist())
+
+    @pytest.mark.cpu_only
+    def test_atomics_keep_their_lanes_beside_an_index_tensor_of_one_element(self):
+        """An index tensor of one element and two dims is an integer only
+        where the lanes raise.  Where they run, the layout is the compiled
+        one and stays: between two ranges the three index tensors broadcast
+        and name the diagonal, and a column of one element beside a tile
+        keeps its dims for a value of that shape."""
+        kernel = helion.kernel(
+            _atomics_beside_an_index_tensor_of_one_element,
+            ref_mode=helion.RefMode.EAGER,
+        )
+        one = torch.zeros((1, 1), dtype=torch.int64)
+        x = torch.arange(6, dtype=torch.int32).reshape(2, 3)
+        out = kernel(
+            torch.zeros((2, 1, 2), dtype=torch.int32), x, one, "between two ranges"
+        )
+        self.assertEqual(out.tolist(), [[[5, 0]], [[0, 5]]])
+        out = kernel(torch.zeros((2, 3), dtype=torch.int32), x, one, "a column")
+        self.assertEqual(out.tolist(), x.tolist())
+
+    @pytest.mark.cpu_only
+    def test_atomics_without_a_layout_combine_repeated_elements(self):
+        """Where the atomics index as a subscript does, they still update
+        lane by lane: the lanes that name one element all apply, and each
+        returns the value it replaced.  Three rows that are all row 0 flip
+        each element three times."""
+        kernel = helion.kernel(
+            _atomic_xor_of_repeated_rows_through_none, ref_mode=helion.RefMode.EAGER
+        )
+        old = torch.full((3, 2, 1), -1, dtype=torch.int32)
+        out = kernel(
+            torch.zeros((1, 2, 2), dtype=torch.int32),
+            old,
+            torch.tensor([[0], [0], [0]]),
+            torch.tensor([[0, 1]]),
+        )
+        self.assertEqual(out.tolist(), [[[1, 0], [1, 0]]])
+        self.assertEqual(old.tolist(), [[[0], [0]], [[1], [1]], [[0], [0]]])
+
+    @pytest.mark.cpu_only
+    def test_index_tensors_beside_a_mask_pair_as_in_eager_indexing(self):
+        """Two 1-D index tensors beside a mask are paired element by element,
+        as eager indexing pairs them, in a subscript store and load.  Without
+        a mask they are a product, the compiled layout; compiled code refuses
+        a mask in an index, so there is no layout of its own to follow.  (An
+        atomic reads a bool index tensor as the offsets 0 and 1.)"""
+        kernel = helion.kernel(
+            _through_a_mask_beside_two_index_tensors, ref_mode=helion.RefMode.EAGER
+        )
+        mask = torch.tensor([True, False])
+        r = torch.tensor([2, 0])
+        c = torch.tensor([1, 0])
+        want = torch.arange(12, dtype=torch.int32).reshape(2, 3, 2)
+        want[0, 2, 1] = 5
+        want[0, 0, 0] = 5
+        out = kernel(
+            torch.arange(12, dtype=torch.int32).reshape(2, 3, 2),
+            torch.zeros(2, dtype=torch.int32),
+            mask,
+            r,
+            c,
+            "store",
+        )
+        self.assertEqual(out.tolist(), want.tolist())
+        got = torch.zeros(2, dtype=torch.int32)
+        kernel(
+            torch.arange(12, dtype=torch.int32).reshape(2, 3, 2),
+            got,
+            mask,
+            r,
+            c,
+            "load",
+        )
+        self.assertEqual(got.tolist(), [5, 0])
+
+    @pytest.mark.cpu_only
+    def test_atomics_without_a_layout_skip_a_lane_out_of_range(self):
+        """Where the atomics index as a subscript does, a lane with an
+        element of a gathered index out of range stores nothing and returns
+        the edge element that a load reads for it, and the lanes in range
+        are stored.  Below zero the lane is clamped onto column 0, which a
+        lane in range names: that store stays."""
+        kernel = helion.kernel(
+            _atomic_xchg_through_a_gathered_row, ref_mode=helion.RefMode.EAGER
+        )
+        r = torch.tensor([[0], [1]])
+        want = torch.arange(12, dtype=torch.int32).reshape(2, 3, 2)
+        want[:, 0, 0] = 5
+        for cols, edge in (([[0, 5]], [4, 10]), ([[0, -1]], [0, 6])):
+            with self.subTest(cols=cols):
+                old = torch.full((2, 2, 1), -1, dtype=torch.int32)
+                out = kernel(
+                    torch.arange(12, dtype=torch.int32).reshape(2, 3, 2),
+                    old,
+                    r,
+                    torch.tensor(cols),
+                )
+                self.assertEqual(out.tolist(), want.tolist())
+                self.assertEqual(old.tolist(), [[[0], [edge[0]]], [[6], [edge[1]]]])
+
+    @pytest.mark.cpu_only
+    def test_atomics_without_a_layout_skip_a_lane_out_of_range_before_none(self):
+        """As above with the element out of range in the index tensor in
+        front of the ``None``."""
+        kernel = helion.kernel(
+            _atomic_xchg_through_a_gathered_row, ref_mode=helion.RefMode.EAGER
+        )
+        old = torch.full((2, 2, 1), -1, dtype=torch.int32)
+        out = kernel(
+            torch.arange(12, dtype=torch.int32).reshape(2, 3, 2),
+            old,
+            torch.tensor([[0], [5]]),
+            torch.tensor([[0, 1]]),
+        )
+        want = torch.arange(12, dtype=torch.int32).reshape(2, 3, 2)
+        want[0, :2, 0] = 5
+        self.assertEqual(out.tolist(), want.tolist())
+        self.assertEqual(old.tolist(), [[[0], [2]], [[6], [8]]])
 
     @pytest.mark.cpu_only
     def test_atomics_where_lanes_share_an_element(self):
@@ -747,6 +2203,7 @@ class TestRefEagerMisc(TestCase):
         idx = torch.tensor([3, 4, -1, 2, 1])
         for form in (
             "subscript",
+            "new_axis",
             "subscript_scalar",
             "cartesian",
             "store",
@@ -794,6 +2251,149 @@ class TestRefEagerMisc(TestCase):
                     rtol=0,
                     atol=0,
                 )
+
+    @pytest.mark.cpu_only
+    def test_store_through_none_refuses_a_value_of_too_few_dims(self):
+        """A ``None`` of the index adds a dim of one element to the elements
+        a store writes.  A value of rows x 3 does not broadcast to rows x 1 x
+        3 or rows x 3 x 1: eager PyTorch raises, and compiled code refuses
+        the subscript (``RankMismatch``).  With the ``None`` taken out of the
+        index (``positional_index``) the value would have the shape of the
+        elements that are left and would be stored."""
+        kernel = helion.kernel(
+            _store_of_too_few_dims_through_none, ref_mode=helion.RefMode.EAGER
+        )
+        x = torch.arange(6, dtype=torch.int32).reshape(2, 3)
+        for form in (
+            "subscript, None in the middle",
+            "subscript, None at the end",
+            "hl.store, None in the middle",
+            "hl.store through a tile",
+        ):
+            with (
+                self.subTest(form=form),
+                self.assertRaisesRegex(RuntimeError, "shape mismatch"),
+            ):
+                kernel(torch.zeros((2, 3), dtype=torch.int32), x, form)
+        out = kernel(torch.zeros((2, 3), dtype=torch.int32), x, "the right shape")
+        self.assertEqual(out.tolist(), x.tolist())
+
+    @pytest.mark.cpu_only
+    def test_index_tensor_behind_a_mask_of_two_dims(self):
+        """A mask indexes as many dims as it has, so an index tensor behind a
+        mask of two dims is bounded by the third dim: a load reads, and a
+        store writes, the elements PyTorch indexes, with a dim left behind
+        the index tensor, and a store leaves out a lane that is out of
+        range.  (Compiled code refuses a mask in a device loop; reference
+        mode indexes as PyTorch does.)"""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def fn(
+            x: torch.Tensor,
+            keep: torch.Tensor,
+            shift: hl.constexpr,
+            new_axis: hl.constexpr,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out = torch.zeros_like(x)
+            read = torch.zeros([x.size(2), x.size(3)], dtype=x.dtype)
+            for tile in hl.tile(x.size(2)):
+                value = x[0, 1, tile, :]
+                if new_axis:
+                    read[None, tile, :] = x[None, keep, tile.index, :]
+                    out[None, keep, tile.index + shift, :] = value[None]
+                else:
+                    read[tile, :] = x[keep, tile.index, :]
+                    out[keep, tile.index + shift, :] = value
+            return out, read
+
+        x = torch.randn(2, 3, 5, 4)
+        keep = torch.zeros(2, 3, dtype=torch.bool)
+        keep[1, 2] = True
+        columns = torch.arange(5)
+        # Elements in range and one lane out of it, without and with a None
+        # ahead of the mask.
+        for shift, new_axis in ((0, False), (1, False), (0, True), (1, True)):
+            with self.subTest(shift=shift, new_axis=new_axis):
+                out, read = fn(x, keep, shift, new_axis)
+                expected = torch.zeros_like(x)
+                inside = columns + shift < 5
+                expected[1, 2, columns[inside] + shift] = x[0, 1, inside]
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                torch.testing.assert_close(read, x[1, 2], rtol=0, atol=0)
+
+    @pytest.mark.cpu_only
+    def test_atomics_combine_lanes_with_the_same_index(self):
+        """Lanes that index the same element each apply their update, as
+        the lanes of compiled code do: the element holds the largest of
+        their values after ``hl.atomic_max`` and their sum after
+        ``hl.atomic_add``, with or without a ``None`` ahead of the index
+        tensor."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def fn(
+            idx: torch.Tensor,
+            values: torch.Tensor,
+            op: hl.constexpr,
+            new_axis: hl.constexpr,
+        ) -> torch.Tensor:
+            out = torch.zeros([4], dtype=values.dtype)
+            for tile in hl.tile(idx.size(0)):
+                if new_axis:
+                    index = [None, idx[tile]]
+                    value = values[tile][None, :]
+                else:
+                    index = [idx[tile]]
+                    value = values[tile]
+                if op == "max":
+                    hl.atomic_max(out, index, value)
+                else:
+                    hl.atomic_add(out, index, value)
+            return out
+
+        idx = torch.tensor([0, 2, 0, 3, 2, 0])
+        values = torch.tensor([5.0, 1.0, 2.0, 4.0, 7.0, 3.0])
+        expected = {
+            "max": torch.tensor([5.0, 0.0, 7.0, 4.0]),
+            "add": torch.tensor([10.0, 0.0, 8.0, 4.0]),
+        }
+        for op in ("max", "add"):
+            for new_axis in (False, True):
+                with self.subTest(op=op, new_axis=new_axis):
+                    torch.testing.assert_close(
+                        fn(idx, values, op, new_axis), expected[op], rtol=0, atol=0
+                    )
+
+    @pytest.mark.cpu_only
+    def test_atomic_operands_take_the_target_dtype(self):
+        """An atomic's operands are cast to the target's dtype, as compiled
+        code casts them: ``hl.atomic_cas`` compares in that dtype (a float64
+        ``expected`` just above one equals the float32 one), also lane by
+        lane through an index tensor, where each lane's operands are
+        scalars, and ``hl.atomic_max`` takes float64 values."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def fn(
+            out: torch.Tensor, operand: torch.Tensor, form: hl.constexpr
+        ) -> torch.Tensor:
+            for tile in hl.tile(out.size(0)):
+                if form == "cas_index":
+                    hl.atomic_cas(out, [tile.index], operand[0], 7.0)
+                elif form == "cas_tile":
+                    hl.atomic_cas(out, [tile], operand[0], 7.0)
+                else:
+                    hl.atomic_max(out, [tile.index], operand[tile])
+            return out
+
+        above_one = torch.tensor([1.0 + 2**-25] * 3, dtype=torch.float64)
+        for form, expected in (
+            ("cas_index", [7.0, 7.0, 7.0]),
+            ("cas_tile", [7.0, 7.0, 7.0]),
+            ("max_index", [1.0, 1.0, 1.0]),
+        ):
+            with self.subTest(form=form):
+                out = fn(torch.ones(3), above_one, form)
+                self.assertEqual(out.dtype, torch.float32)
+                self.assertEqual(out.tolist(), expected)
 
     @pytest.mark.cpu_only
     def test_subscript_store_refuses_value_past_index_tensor(self):
@@ -1053,6 +2653,30 @@ class TestRefEagerMisc(TestCase):
             result = kernel(x)
             expected = torch.arange(8, device=DEVICE, dtype=torch.float32)
             torch.testing.assert_close(result, expected)
+
+    def test_tile_count_is_the_number_of_tiles_of_the_loop(self):
+        """Ten elements in tiles of four are three tiles, and eight from
+        element 2 are two, in every tile of the loop, as in compiled code:
+        not the count of the tile's own slice, which is always one."""
+
+        @helion.kernel(ref_mode=helion.RefMode.EAGER)
+        def kernel(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            n = x.size(0)
+            whole = torch.zeros_like(x)
+            rest = torch.zeros_like(x)
+            for tile in hl.tile(n, block_size=4):
+                whole[tile] = x[tile] + tile.count
+            for tile in hl.tile(2, n, block_size=4):
+                rest[tile] = x[tile] + tile.count
+            return whole, rest
+
+        with assert_ref_eager_mode():
+            x = torch.zeros(10, device=DEVICE)
+            whole, rest = kernel(x)
+            torch.testing.assert_close(whole, torch.full_like(x, 3.0))
+            expected = torch.full_like(x, 2.0)
+            expected[:2] = 0.0
+            torch.testing.assert_close(rest, expected)
 
     def test_tile_over_an_empty_dimension_runs_no_iterations(self):
         @helion.kernel(ref_mode=helion.RefMode.EAGER)

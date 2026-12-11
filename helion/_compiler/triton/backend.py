@@ -523,6 +523,22 @@ class TritonBackend(Backend):
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
         return f"tl.cast({expr_str}, {dtype_str})"
 
+    @property
+    def rounds_floats_as_floats(self) -> bool:
+        # TileIR's compiler fails on libdevice's calls.
+        return self.uses_triton_compiler
+
+    def float_rounding_expr(self, rounding: str, operand: str) -> str:
+        from .printer import scalar_float_type
+
+        # Widened first, as the integer rounding is: libdevice's float32
+        # floor and ceiling flush a subnormal to zero.  ``nearbyint`` takes
+        # a half to the even neighbour, as ``round`` does.  ``+ 0.0`` makes
+        # a negative zero (the ceiling of -0.25) the +0.0 of the integer.
+        function = "nearbyint" if rounding == "round" else rounding
+        widened = f"tl.cast({operand}, {scalar_float_type()})"
+        return f"(libdevice.{function}({widened}) + 0.0)"
+
     def join_cast_template(self) -> str | None:
         # A 16-bit true division stays fp32 (the consumer casts), so a value
         # can hold fp32 although its FX dtype is fp16/bf16.

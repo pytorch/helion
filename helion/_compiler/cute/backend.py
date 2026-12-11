@@ -5015,6 +5015,19 @@ class CuteBackend(Backend):
 
         return cute_texpr(expr)
 
+    @property
+    def rounds_floats_as_floats(self) -> bool:
+        return True
+
+    def float_rounding_expr(self, rounding: str, operand: str) -> str:
+        # The rounding that a float takes, with no Int64 in between: a
+        # whole float from 2**63 is itself.  Widened first, as the integer
+        # rounding of the printer is.  ``+ 0.0`` makes a negative zero (the
+        # ceiling of -0.25) the +0.0 of the integer.
+        from .printer import cute_float_rounding
+
+        return f"({cute_float_rounding(rounding, operand)} + 0.0)"
+
     def range_str(
         self,
         begin: str | None,

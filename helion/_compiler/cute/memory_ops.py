@@ -4599,6 +4599,15 @@ def _(state: CodegenState) -> ast.AST:
     ast_subscript = state.ast_args[1]
     assert isinstance(ast_subscript, (list, tuple))
     raw_value = state.ast_args[2]
+    # One rounding of float scalars stored to a float tensor: the float
+    # rounding, with no Int64 in between (a whole float from 2**63 is
+    # itself; ``DeviceFunction.float_rounding_expr``).
+    float_rounding: ast.AST | None = None
+    if isinstance(tensor, torch.Tensor) and tensor.dtype.is_floating_point:
+        rounding_text = state.device_function.float_rounding_expr(state.proxy_arg(2))
+        if rounding_text is not None:
+            float_rounding = expr_from_string(rounding_text)
+            raw_value = float_rounding
     extra_mask = state.ast_args[3]
     if (
         state.fx_node is not None
@@ -4794,7 +4803,12 @@ def _(state: CodegenState) -> ast.AST:
             state.add_statement(strided_slice_store)
             return ast.Constant(value=None)
 
-    value = exchanged if exchanged is not None else state.ast_arg(2)
+    if exchanged is not None:
+        value = exchanged
+    elif float_rounding is not None:
+        value = float_rounding
+    else:
+        value = state.ast_arg(2)
 
     if value_node is not None and exchanged is None:
         if value_node.op == "call_function":

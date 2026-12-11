@@ -78,6 +78,10 @@ behavior. Passing these proxies to opaque Python helpers is rejected because the
 helper could invoke a runtime record method that tracing cannot see.
 This can reject a pure helper too; pass its declared fields explicitly, for
 example `helper(record.tensor)`, so the compiler can trace the actual operands.
+A named tuple whose class defines an `__iter__` that yields anything else than
+its fields in their order is rejected as a kernel argument or global, also when
+the kernel only reads its fields: copies of the record are made by iterating
+it. Pass its fields as separate arguments instead.
 Accessing declared fields, native named-tuple length/truth, and inspecting the
 length or truth of a plain builtin collection containing such records remain
 supported. `type(record)`, ordinary `isinstance(record, RecordType)`, and

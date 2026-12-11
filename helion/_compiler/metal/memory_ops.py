@@ -207,6 +207,12 @@ def _(state: CodegenState) -> ast.AST | None:
             )
             return None
         value = state.ast_arg(2)
+        # One rounding of float scalars stored to a float tensor: the
+        # float rounding, with no integer in between.
+        if tensor.dtype.is_floating_point:
+            text = device_fn.float_rounding_expr(state.proxy_arg(2))
+            if text is not None:
+                value = expr_from_string(text)
         lanes, masks = _position_lane_indices(state, tensor, [*subscript])
         if lanes:
             return _position_lane_store(

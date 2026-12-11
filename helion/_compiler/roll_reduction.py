@@ -403,7 +403,9 @@ class ReductionRoller:
             index = [*map_arg(index_arg, lambda arg: arg.meta["val"])]
             if prefetch_is_bulk(target.meta["val"], index, extra_mask is not None):
                 index_arg = [*index_arg[:-1], 0]
-            num_rdims = self._count_rdim_axes_in_subscript(target, index_arg)
+            # The index of a hint, as its fake reads it: a bool in it is not
+            # refused.
+            num_rdims = self._count_rdim_axes_in_subscript(target, index_arg, hint=True)
         else:
             val = node.meta.get("val", None)
             num_rdims = self._count_rdim_axes_in_val(val)
@@ -437,13 +439,16 @@ class ReductionRoller:
             count_for_tensor(item) for item in val if isinstance(item, torch.Tensor)
         )
 
-    def _count_rdim_axes_in_subscript(self, target: object, index: object) -> int:
+    def _count_rdim_axes_in_subscript(
+        self, target: object, index: object, *, hint: bool = False
+    ) -> int:
         """Count axes in the LHS indexing pattern that match ``self.rdim``.
 
         Used for store/atomic ops with scalar values: their meta val carries
         no shape, so axis counts have to come from the indexing pattern
         itself. The shape is computed the same way as for loads, so the
         store and load resolve their slices to the same block_id.
+        ``hint`` is ``compute_shape``'s: the index of ``hl.prefetch``.
         """
         if reaches_through_pointers(target) and target:
             # A stack tensor ``(tensor_like, dev_ptrs)``: the subscript
@@ -463,7 +468,7 @@ class ReductionRoller:
         # as torch.fx.Node references; compute_shape wants the underlying values,
         # the same form it receives at register_fake time (memory_ops.load).
         normalized = [*torch.fx.node.map_arg(index, lambda node: node.meta["val"])]
-        shape = SubscriptIndexing.compute_shape(target_val, normalized)
+        shape = SubscriptIndexing.compute_shape(target_val, normalized, hint=hint)
         env = CompileEnvironment.current()
         rdim_block_id = self.rdim.block_id
         return sum(env.get_block_id(s) == rdim_block_id for s in shape)

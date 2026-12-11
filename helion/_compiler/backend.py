@@ -1055,6 +1055,24 @@ class Backend(abc.ABC):
         return texpr(expr)
 
     @property
+    def rounds_floats_as_floats(self) -> bool:
+        """Whether ``float_rounding_expr`` has a text.  Where it has none,
+        a float takes the integer that ``sympy_printer_expr`` prints for the
+        rounding of a float scalar."""
+        return False
+
+    def float_rounding_expr(self, rounding: str, operand: str) -> str:
+        """Device text for the floor, the ceiling, the truncation or the
+        nearest integer (``rounding``: ``floor``, ``ceil``, ``trunc``,
+        ``round``, a half to the even neighbour) of ``operand``, the text of
+        a float scalar expression, as a float: what a float takes for
+        ``math.floor(s)``, where an integer in between would not hold a
+        whole float from 2**63 (``host_function.float_rounding``).  A zero
+        is +0.0, as the float of Python's integer 0 is.  Only on a backend
+        with ``rounds_floats_as_floats``."""
+        raise exc.BackendUnsupported(self.name, "the rounding of a float as a float")
+
+    @property
     def range_requires_python_int(self) -> bool:
         """Whether range bounds must be plain Python ints (not traced values).
 

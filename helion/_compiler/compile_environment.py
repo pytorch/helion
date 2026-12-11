@@ -534,6 +534,35 @@ if TYPE_CHECKING:
     from .pallas.compact_worklist import ResidentPrepHoist
 
 
+def namedtuple_fields(record: tuple[object, ...]) -> dict[str, object]:
+    """The fields of the namedtuple ``record`` by name, read off the tuple's
+    items.  Refuses a record that iterating does not yield as those items,
+    all of them, in their order.
+
+    A kernel's host records are rebuilt from this mapping
+    (``CompileEnvironment.to_fake``) and keyed by it
+    (``Kernel._specialization_key``, for every binding, also one it reuses).
+    The class's ``_asdict()`` is not asked: it pairs the names with what the
+    record iterates, and a subclass can override it.  The refusal is for the
+    copies that are made by iteration all the same (the autotuner's, and the
+    host's own unpacking): a class whose ``__iter__`` yields anything else
+    than the items would hand the kernel other values than it was typed for.
+    """
+    fields = list(tuple.__iter__(record))
+    items = list(itertools.islice(iter(record), len(fields) + 1))
+    if len(items) != len(fields) or any(
+        a is not b for a, b in zip(items, fields, strict=False)
+    ):
+        raise exc.TypeInferenceError(
+            f"Namedtuple {type(record).__name__} cannot be used in a kernel: "
+            "its class iterates other values than its fields in their order, "
+            "and copies of a kernel's host records are made by iterating "
+            "them. Read its fields by name and pass those instead."
+        )
+    # pyrefly: ignore [missing-attribute]
+    return dict(zip(record._fields, fields, strict=True))
+
+
 class _TLS(threading.local):
     env: CompileEnvironment | None = None
 
@@ -3977,8 +4006,7 @@ class CompileEnvironment:
             result = type(obj)(
                 **{
                     k: self.to_fake(e, AttributeOrigin(origin, k))
-                    # pyrefly: ignore [missing-attribute]
-                    for k, e in obj._asdict().items()
+                    for k, e in namedtuple_fields(obj).items()
                 }
             )
             self.record_container_identity(result, obj)
@@ -5410,6 +5438,14 @@ def _to_sympy(x: int | torch.SymInt | sympy.Expr) -> sympy.Expr:
 def compute_symbolic_min_max(
     args: tuple[int | torch.SymInt, ...], op: object
 ) -> torch.SymInt | int:
+    if any(isinstance(arg, (float, torch.SymFloat)) for arg in args):
+        # The symbolic min and max are those of sizes and block sizes: a
+        # SymInt with an integer hint, which a float scalar does not have.
+        name = "min" if op is builtins.min else "max"
+        raise exc.TypeInferenceError(
+            f"{name}() of a float scalar is not supported in device code: it "
+            "takes ints, block sizes and scalar tensors"
+        )
     env = CompileEnvironment.current()
     # Over config values, the argument every config picks is the value.
     if (position := env.picked_by_every_config(args, op)) is not None:

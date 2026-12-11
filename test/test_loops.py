@@ -37,6 +37,9 @@ from helion._testing import skipUnlessBackends
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
+from helion._testing.device_loop_bound_kernels import LOOPS_OVER_A_SIZE
+from helion._testing.device_loop_bound_kernels import loop_args
+from helion._testing.device_loop_bound_kernels import loop_expected
 import helion.language as hl
 
 datadir = Path(__file__).parent / "data"
@@ -688,6 +691,104 @@ class TestLoops(RefEagerTestBase, TestCase):
         code, result = code_and_output(silu_kernel, (x,))
         torch.testing.assert_close(result, torch.sigmoid(x) * x, rtol=1e-3, atol=1e-3)
 
+    def _run_flattened_in_guarded_buffers(
+        self, fn: object, shape: tuple[int, int], **config: object
+    ) -> None:
+        """``fn(x, out)``, which doubles ``x``, at ``flatten_loops=[True]``.
+        Both tensors lead larger buffers: a load past ``x`` reads its buffer,
+        and a store past ``out`` lands in the zeros behind it."""
+        size = shape[0] * shape[1]
+        x_buffer = torch.arange(12 * size, dtype=torch.float32, device=DEVICE) % 1024
+        out_buffer = torch.zeros(12 * size, device=DEVICE)
+        x = x_buffer[:size].view(shape)
+        _code, result = code_and_output(
+            fn, (x, out_buffer[:size].view(shape)), flatten_loops=[True], **config
+        )
+        torch.testing.assert_close(result, x * 2.0, rtol=0, atol=0)
+        self.assertEqual(int(out_buffer[size:].count_nonzero()), 0)
+
+    @skipUnlessBackends(["triton", "cute"])
+    @skipIfRefEager("checks configs, which reference mode does not read")
+    def test_flatten_loops_asked_for_a_tile_with_explicit_block_sizes(self):
+        """A guard of the layout that the compiler has: at
+        ``flatten_loops=[True]`` the lanes of a root tile with a
+        ``block_size`` argument walk the loop's elements, as with sizes the
+        config sets.  Read as a step between elements, which the argument is
+        for ``hl.grid``, each lane would index a tile's begin, and the lanes
+        past the last tile would store out of bounds (2032 of 2048 elements
+        wrong and 112 stores past the tensor for block sizes of 8 and 16)."""
+
+        @helion.kernel(static_shapes=True)
+        def both_explicit(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size(), block_size=[8, 16]):
+                out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def one_explicit(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size(), block_size=[8, None]):
+                out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+            return out
+
+        @helion.kernel(static_shapes=True)
+        def wider_than_a_block(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile_m, tile_n in hl.tile(out.size(), block_size=[2048, None]):
+                out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+            return out
+
+        for fn, block_sizes in ((both_explicit, []), (one_explicit, [16])):
+            with self.subTest(fn=fn.__name__):
+                self._run_flattened_in_guarded_buffers(
+                    fn, (64, 32), block_sizes=block_sizes
+                )
+        with self.subTest(fn=wider_than_a_block.__name__):
+            # 8192 elements a tile.  CuTe's block has fewer threads: its
+            # threads walk the tile in a lane loop.
+            threads = {"num_threads": [0]} if _get_backend() == "cute" else {}
+            self._run_flattened_in_guarded_buffers(
+                wider_than_a_block, (4096, 64), block_sizes=[4], **threads
+            )
+
+    @skipUnlessBackends(["triton", "cute"])
+    @skipIfRefEager("checks configs, which reference mode does not read")
+    def test_flatten_loops_asked_for_tiles_with_registered_block_sizes(self):
+        """Block sizes from ``hl.register_block_size`` reach the tile as its
+        ``block_size`` argument too.  A guard, as above: read as steps, the
+        flattened lanes would index rows and columns a block size apart, far
+        past the tensor.  (Two loops over the same registered sizes share
+        the slot and are refused flattened: test_config_api.py.)"""
+
+        @helion.kernel(static_shapes=True)
+        def registered(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            block_m = hl.register_block_size(out.size(0))
+            block_n = hl.register_block_size(out.size(1))
+            for tile_m, tile_n in hl.tile(out.size(), block_size=[block_m, block_n]):
+                out[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+            return out
+
+        self._run_flattened_in_guarded_buffers(
+            registered, (64, 32), block_sizes=[8, 16]
+        )
+
+    # Pallas runs its loops over a size in test_pallas.py.
+    @skipUnlessBackends(["triton", "cute"])
+    def test_device_loop_over_a_size_or_a_tuple(self):
+        """A loop inside a root loop takes its bounds and steps as they are
+        written: ``hl.tile(w.size())``, a tuple of begins, a grid with a
+        tuple of steps (test_device_loop_bounds.py runs the same kernels'
+        code on the CPU)."""
+        for fn, block_sizes in LOOPS_OVER_A_SIZE:
+            with self.subTest(fn=fn.__name__):
+                x, w, out = loop_args(fn, DEVICE)
+                _code, result = code_and_output(
+                    helion.kernel(fn, static_shapes=True),
+                    (x, w, out),
+                    block_sizes=block_sizes,
+                )
+                torch.testing.assert_close(
+                    result, loop_expected(fn, x, w), rtol=0, atol=0
+                )
+
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfTileIR("TileIR does not support block_ptr indexing")
     @xfailIfPallasTpu(
@@ -809,9 +910,6 @@ class TestLoops(RefEagerTestBase, TestCase):
                     self.assertIn(f"_BLOCK_SIZE_0 = tl.constexpr({block_size})", code)
                     self.assertIn("tl.arange(0, _BLOCK_SIZE_0)", code)
 
-    @skipIfRefEager(
-        "Test is block size dependent which is not supported in ref eager mode"
-    )
     @skipIfPallas("scalar tile.count stores are not supported on pallas")
     def test_tile_count_with_begin_end(self) -> None:
         @helion.kernel

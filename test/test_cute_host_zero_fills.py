@@ -119,6 +119,32 @@ def _prefix_rows_with_host_fill(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _last_row_fill_with_ellipsis(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0) + 1, x.size(1)], dtype=x.dtype, device=x.device)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j] + 1
+    out[-1, ...] = 0
+    return out
+
+
+def _last_columns_fill_with_ellipsis(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), x.size(1) + 3], dtype=torch.int32, device=x.device)
+    for i, j in hl.tile([x.size(0), x.size(1)]):
+        out[i, j] = x[i, j].to(torch.int32)
+    out[..., -3:] = 7
+    return out
+
+
+def _middle_dim_fill_with_a_short_index(x: torch.Tensor) -> torch.Tensor:
+    b, length, v = x.shape
+    out = torch.empty([b, length + 1, v], dtype=x.dtype, device=x.device)
+    for i, j in hl.tile([b, length]):
+        for k in hl.tile(v):
+            out[i, j, k] = x[i, j, k] * 2
+    out[:, -1] = 1.5
+    return out
+
+
 def _prefix_rows_without_host_fill(x: torch.Tensor) -> torch.Tensor:
     out = torch.zeros_like(x)
     for tile_m in hl.tile(x.size(0) - 1):
@@ -568,6 +594,42 @@ def test_prefix_coverage_completed_by_a_host_fill() -> None:
     assert (
         "_cute_remainder_fill(out, dim=0, remainder=1, value=0, is_float=True)" in code
     )
+
+
+@pytest.mark.parametrize(
+    "fn,shape,fill,call",
+    [
+        (
+            _last_row_fill_with_ellipsis,
+            (64, 128),
+            "out[-1, :] = 0",
+            "_cute_remainder_fill(out, dim=0, remainder=1, value=0, is_float=True)",
+        ),
+        (
+            _last_columns_fill_with_ellipsis,
+            (64, 128),
+            "out[:, -3:] = 7",
+            "_cute_remainder_fill(out, dim=1, remainder=3, value=7, is_float=False)",
+        ),
+        (
+            _middle_dim_fill_with_a_short_index,
+            (2, 16, 64),
+            "out[:, -1, :] = 1.5",
+            "_cute_remainder_fill(out, dim=1, remainder=1, value=1.5, is_float=True)",
+        ),
+    ],
+)
+def test_remainder_fill_written_with_ellipsis_or_a_short_index(
+    fn: Callable[..., object], shape: tuple[int, ...], fill: str, call: str
+) -> None:
+    """The host passes read a subscript written as a tuple with ``...``
+    written out and an entry for every dim (``fill`` is that form), so a
+    fill written as a tuple with an ``...``, or without its trailing dims,
+    is the kernel's as the full spelling is.  (A lone key on a tensor with
+    more dims, ``out[-1] = 0``, stays as written and is PyTorch's.)"""
+    code = _host_code(fn, torch.empty(shape))
+    assert call in code
+    assert fill not in code
 
 
 @pytest.mark.parametrize(

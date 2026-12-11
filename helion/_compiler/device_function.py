@@ -45,6 +45,8 @@ from .backend_registry import all_reserved_launch_param_names
 from .compile_environment import CompileEnvironment
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
+from .host_function import float_rounding
+from .host_function import named_symbol
 from .lane_loop_context import LaneLoopContext
 from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
@@ -1124,23 +1126,55 @@ class DeviceFunction:
             )
             prefix = self.grid_factor_product(prefix, size)
 
+    def _resolve_for_config(
+        self, expr: sympy.Expr
+    ) -> tuple[sympy.Expr, sympy.Expr | int | float | bool]:
+        """``expr`` simplified and specialized, and what this config makes of
+        it: a number when the config's tunables settle it, else the
+        expression with the config's constants in place."""
+        env = CompileEnvironment.current()
+        with contextlib.suppress(Exception):
+            expr = env.shape_env.simplify(expr)
+        expr = env.specialize_expr(expr)
+        resolved = HostFunction.current().resolve_tunable_expr(expr, self.config)
+        if isinstance(resolved, (int, float, bool)):
+            return expr, resolved
+        return expr, env.config_constants(resolved, self.config)
+
+    def _symbol_source(
+        self, sym: sympy.Symbol
+    ) -> int | float | bool | str | sympy.Symbol | None:
+        """What stands for ``sym`` in generated code: the number that the
+        config selects for it, the name of its device variable, the symbol
+        itself when the host function has an origin for it (to be lifted),
+        or None when nothing names it."""
+        host = HostFunction.current()
+        expr_to_origin = host.expr_to_origin
+        selected = (
+            host.resolve_tunable_expr(sym, self.config)
+            if sym not in expr_to_origin
+            else sym
+        )
+        if isinstance(selected, (int, float, bool)):
+            return selected
+        if sym in self.expr_to_var_info:
+            return self.expr_to_var_info[sym].name
+        if sym in expr_to_origin:
+            return sym
+        return None
+
     def sympy_expr(self, expr: sympy.Expr) -> str:
         if expr in self._device_grid_products:
             return self._device_grid_products[expr]
         if expr in self._host_grid_operands:
             return self._host_grid_operands[expr]
         env = CompileEnvironment.current()
-        with contextlib.suppress(Exception):
-            expr = env.shape_env.simplify(expr)
-        expr = env.specialize_expr(expr)
-        host = HostFunction.current()
-        resolved = host.resolve_tunable_expr(expr, self.config)
-        if isinstance(resolved, (int, float, bool)):
-            return env.backend.scalar_literal_expr(resolved)
-        constants = env.config_constants(resolved, self.config)
+        expr, constants = self._resolve_for_config(expr)
+        if isinstance(constants, (int, float, bool)):
+            return env.backend.scalar_literal_expr(constants)
         if not constants.free_symbols:
             return env.backend.sympy_printer_expr(constants)
-        expr_to_origin = host.expr_to_origin
+        expr_to_origin = HostFunction.current().expr_to_origin
         # A name for the whole expression passes its value in where the
         # config's values leave a symbol nothing names alone
         # (``HostFunction.sympy_expr``).
@@ -1163,29 +1197,45 @@ class DeviceFunction:
         replacements = {}
         for sym in sorted(expr.free_symbols, key=lambda x: x.name):
             assert isinstance(sym, sympy.Symbol)
-            selected = (
-                host.resolve_tunable_expr(sym, self.config)
-                if sym not in expr_to_origin
-                else sym
-            )
-            if isinstance(selected, (int, float, bool)):
+            source = self._symbol_source(sym)
+            if isinstance(source, (int, float, bool)):
                 # A selected constant cannot depend on an inner-loop alias:
                 # lift_symnode may hoist this expression outside that loop.
-                replacements[sym] = sympy.Symbol(
-                    f"({env.backend.scalar_literal_expr(selected)})"
+                replacements[sym] = named_symbol(
+                    sym, f"({env.backend.scalar_literal_expr(source)})"
                 )
-            elif sym in self.expr_to_var_info:
-                replacements[sym] = sympy.Symbol(
-                    self.expr_to_var_info[sym].name, integer=True
-                )
-            elif sym in expr_to_origin:
-                replacements[sym] = sympy.Symbol(
-                    self._lift_sympy_arg(sym), integer=True
-                )
+            elif isinstance(source, str):
+                replacements[sym] = named_symbol(sym, source)
+            elif source is not None:
+                replacements[sym] = named_symbol(sym, self._lift_sympy_arg(sym))
             else:
                 raise AssertionError(f"no origin found for {sym.name}")
         # pyrefly: ignore [bad-argument-type]
         return env.backend.sympy_printer_expr(expr.xreplace(replacements))
+
+    def unnamed_symbols(self, expr: sympy.Expr) -> list[sympy.Symbol]:
+        """The symbols of ``expr`` that ``sympy_expr`` would find no origin
+        for, by its own two questions (``_resolve_for_config``,
+        ``_symbol_source``).  Unlike ``sympy_expr`` this lifts no argument
+        and names no variable."""
+        if expr in self._device_grid_products or expr in self._host_grid_operands:
+            # ``sympy_expr`` prints these by the name it recorded for them.
+            return []
+        expr, constants = self._resolve_for_config(expr)
+        if isinstance(constants, (int, float, bool)):
+            return []
+        expr_to_origin = HostFunction.current().expr_to_origin
+        if any(
+            whole in self.expr_to_var_info or whole in expr_to_origin
+            for whole in (expr, constants)
+        ):
+            return []
+        unnamed: list[sympy.Symbol] = []
+        for sym in sorted(constants.free_symbols, key=lambda x: x.name):
+            assert isinstance(sym, sympy.Symbol)
+            if self._symbol_source(sym) is None:
+                unnamed.append(sym)
+        return unnamed
 
     def _lift_sympy_arg(self, expr: sympy.Expr) -> str:
         env = CompileEnvironment.current()
@@ -1296,6 +1346,24 @@ class DeviceFunction:
             # pyrefly: ignore [bad-assignment]
             expr = expr.xreplace(replacements)
         return self.sympy_expr(expr)
+
+    def float_rounding_expr(self, value: object) -> str | None:
+        """Device text for ``value`` as a float where it is one rounding of
+        float scalars to an integer (``host_function.float_rounding``) and
+        the backend rounds a float as a float
+        (``Backend.rounds_floats_as_floats``); otherwise None.  For a consumer
+        that is a float: it then needs no integer in between.  The float of
+        a rounding that the host computed is the host's number."""
+        rounded = float_rounding(value)
+        backend = CompileEnvironment.current().backend
+        if rounded is None or not backend.rounds_floats_as_floats:
+            return None
+        rounding, operand = rounded
+        if rounding is None:
+            # The float of a rounding that a host statement computed: the
+            # host's number, which the consumer converts.
+            return self.sympy_expr(operand)
+        return backend.float_rounding_expr(rounding, self.user_sympy_expr(operand))
 
     def literal_expr(self, expr: object) -> str:
         if isinstance(expr, (torch.SymInt, torch.SymFloat, torch.SymBool)):

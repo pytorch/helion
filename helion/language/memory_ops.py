@@ -239,7 +239,7 @@ def _ref_broadcast_indices(
         if isinstance(idx, torch.Tensor) and not isinstance(idx, RefTile)
     }
     if (
-        # A None would shift the dims that the entries after it index.
+        # An entry of another kind does not index the dim at its position.
         not all(isinstance(idx, (torch.Tensor, slice, int)) for idx in index)
         # An index tensor beside integers alone needs no layout.
         or sum(not isinstance(idx, int) for idx in index) < 2
@@ -303,11 +303,23 @@ def _(
     from ..runtime.ref_mode import DEVICE_LOAD_NAME
     from ..runtime.ref_mode import enclosed_slice_indices
     from ..runtime.ref_mode import is_device_load
+    from ..runtime.ref_mode import positional_index
+    from ..runtime.ref_mode import refuse_none_beside_zero_dim_index_tensor
     from ..runtime.ref_mode import slice_indices
+    from ..runtime.ref_mode import without_new_axes
     from .ref_tile import RefTile
 
     if is_device_load(tensor):
         raise exc.DeviceTensorSubscriptAssignmentNotAllowed(DEVICE_LOAD_NAME)
+
+    refuse_none_beside_zero_dim_index_tensor(tensor, list(index))
+    # What follows matches an entry with the dim at its position: a None
+    # leaves the index, and its dim the value and the mask.
+    index, new_axes, rank = positional_index(tensor, list(index))
+    if isinstance(value, torch.Tensor):
+        value = without_new_axes(value, new_axes, rank, refuse=True)
+    if extra_mask is not None:
+        extra_mask = without_new_axes(extra_mask, new_axes, rank)
 
     # Normalize indices and identify tensor indices
     indices = [idx.index if isinstance(idx, RefTile) else idx for idx in index]
@@ -521,8 +533,15 @@ def _(
 ) -> torch.Tensor:
     from ..runtime.ref_mode import device_load
     from ..runtime.ref_mode import enclosed_slice_indices
+    from ..runtime.ref_mode import positional_index
     from ..runtime.ref_mode import slice_indices
+    from ..runtime.ref_mode import with_new_axes
+    from ..runtime.ref_mode import without_new_axes
     from .ref_tile import RefTile
+
+    # What follows matches an entry with the dim at its position: a None
+    # leaves the index and the mask, and the result gets its dim back.
+    index, new_axes, rank = positional_index(tensor, list(index))
 
     if extra_mask is None:
         # Tiles, and slices that lie between index tensors, become index tensors
@@ -534,9 +553,10 @@ def _(
         # Integer and slice indices give a view.
         return device_load(
             # pyrefly: ignore [bad-argument-type, bad-index]
-            tensor[tuple(indices)]
+            with_new_axes(tensor[tuple(indices)], new_axes)
         )
 
+    extra_mask = without_new_axes(extra_mask, new_axes, rank)
     # Create zero result matching mask shape
     result = torch.zeros(extra_mask.shape, dtype=tensor.dtype, device=tensor.device)
 
@@ -553,8 +573,11 @@ def _(
             if isinstance(idx, torch.Tensor):
                 valid_mask = valid_mask & (idx >= 0) & (idx < tensor.shape[dim])
                 broadcast[dim] = idx.clamp(0, source.shape[dim] - 1)
-        # pyrefly: ignore [bad-index]
-        return torch.where(valid_mask, source[tuple(broadcast)], result)
+        return with_new_axes(
+            # pyrefly: ignore [bad-index]
+            torch.where(valid_mask, source[tuple(broadcast)], result),
+            new_axes,
+        )
 
     index = slice_indices(
         tensor, [idx.index if isinstance(idx, RefTile) else idx for idx in index]
@@ -621,7 +644,7 @@ def _(
                 in_bounds = in_bounds.unsqueeze(0)
             valid_mask = valid_mask & in_bounds
 
-    return torch.where(valid_mask, values, result)
+    return with_new_axes(torch.where(valid_mask, values, result), new_axes)
 
 
 @has_side_effect
@@ -639,6 +662,8 @@ def prefetch(
     later loads see anything, so dropping it never changes a result.  Unlike
     :func:`load` it takes no ``indexing``, eviction-policy or cache-modifier
     config slot, so adding one leaves every load's tunables where they were.
+    A bool in ``index``, which :func:`load` refuses, is read as the integer 0
+    or 1 here.
 
     On the Triton and Gluon backends compiling for NVIDIA GPUs (PTX) its form
     is its entry in the ``prefetch_indexing`` config key (one per
@@ -747,7 +772,8 @@ def _(
     # form's box spans it too).
     if prefetch_is_bulk(tensor, index, extra_mask is not None):
         index = [*index[:-1], 0]
-    SubscriptIndexing.compute_shape(tensor, index)
+    # The index of a hint: a bool in it is not refused.
+    SubscriptIndexing.compute_shape(tensor, index, hint=True)
     return None
 
 
