@@ -16,12 +16,14 @@ reproduce SGLang's target-verify path:
 - in_proj: ``in_proj_qkvz`` (ModelOpt per-tensor FP8 [5120, 4096], the physical
   layout of SGLang's transposed ``weight``) as FP32 partials of 4 K chunks of 128
   rows: the q|k|v rows (96 tasks) and, in a root of their own that only the z
-  gate waits for, the z rows (64 tasks). Its static FP8 input (``clamp(x * (1 /
+  gate waits for, the z rows (64 tasks; over 2 requests 2 K chunks, 32 tasks, which
+  fit the workers the earlier roots leave idle). Its static FP8 input (``clamp(x * (1 /
   input_scale))`` -> E4M3) is quantized in the operand path, each K step's tile
   written to its ring slot by the body. Partials sum in chunk order,
   * input_scale * weight_scale, and round to BF16 as SGLang's GEMM output does.
 - conv: ``causal_conv1d_update`` (width 4, SiLU, no bias), one task per 128 of the
-  3072 q|k|v channels (and request; each channel's state has one owner). Token t sees
+  3072 q|k|v channels (and request, 256 channels over 2 requests; each channel's
+  state has one owner). Token t sees
   ``[x_{t-3}, x_{t-2}, x_{t-1}, x_t]`` with ``x_{-3..-1}`` = the slot's
   ``conv_state``; products round to BF16 and add in FP32 (Triton's bf16 * bf16
   then ``acc +=``). ``conv_state`` becomes the post-window state ``[x_{T-3},
@@ -31,7 +33,8 @@ reproduce SGLang's target-verify path:
   SGLang's commit (``fused_conv_window_scatter_with_mask``) still restores the
   accepted state.
 - z gate: the z rows' in_proj output (BF16, as for q|k|v) and its SiLU, the
-  gated norm's gate, per value head while the core runs.
+  gated norm's gate, per value head while the core runs (several requests: in the
+  gated norm's tasks; this root is one empty task).
 - core: the ReplaySSM circular verify, one task per (request, value head, 64 value
   columns), the key head's normalized q / k and the ring records written as
   SGLang's kernel writes them. Its small causal FP32 products (``T = (I +
@@ -245,7 +248,6 @@ def qwen3_5_gdn_mixer_tp4(
     # The core's K in one step (2 steps of 64: +2%): the checkpoint / history keys
     # load whole rows.
     assert head_k == 128
-    conv_block = 128
     ba_slice_n = 256  # in_proj_ba's K slice (one partial each)
     # Several requests (``state_index`` [B], B > 1): request b's window token t at
     # row b T + t of the inputs and outputs. The projections and the all-reduce take
@@ -254,6 +256,10 @@ def qwen3_5_gdn_mixer_tp4(
     # the rows, so a task waits for its own request's producer tasks only).
     reqs = state_index.size(0)
     win = tokens // reqs  # T, the window of each request
+    # (over 2 requests: 256 channels a task, so the conv's tasks fit the in_proj's
+    # workers rather than wrapping onto the z rows' and the core's; B=8 -7 us with the
+    # z rows' 2 K chunks and the gated norm's own gate, 3144397; at B=2 128: -0.1 us)
+    conv_block = 128 if reqs <= 2 else 256
     pad_rows = lanes_n * reqs
     # in_proj_ba's token tile: every row (16 lanes up to 16 rows)
     ba_tile = 16 if tokens <= 16 else 1 << (tokens - 1).bit_length()
@@ -292,6 +298,11 @@ def qwen3_5_gdn_mixer_tp4(
     qkvz_rows = conv_dim + value_dim
     ip_weight = inproj_weight.view(qkvz_rows, ip_chunks, hidden_dim // ip_chunks)
     hidden_chunked = hidden_states.view(tokens, ip_chunks, hidden_dim // ip_chunks)
+    # The z rows' K chunks (over 2 requests: 2, so their 32 tasks fit the workers the
+    # ba and q|k|v tasks leave idle, beside them; at B=2 +0.6 us, 3144730)
+    z_chunks = ip_chunks if reqs <= 2 else 2
+    ip_weight_z = inproj_weight.view(qkvz_rows, z_chunks, hidden_dim // z_chunks)
+    hidden_chunked_z = hidden_states.view(tokens, z_chunks, hidden_dim // z_chunks)
     ba_partials2 = ba_partials.view(ba_slices * tokens, 2 * v_heads)
     qkv_partials = torch.empty(
         (ip_chunks, tokens, conv_dim), dtype=torch.float32, device=dev
@@ -372,17 +383,24 @@ def qwen3_5_gdn_mixer_tp4(
 
     # in_proj_qkvz, z rows (read by the z gate only), the same way.
     for iz_n, iz_c, iz_t in hl.tile(
-        [conv_dim, 0, 0], [qkvz_rows, ip_chunks, tokens], block_size=[128, 1, None]
+        [conv_dim, 0, 0], [qkvz_rows, z_chunks, tokens], block_size=[128, 1, None]
     ):
         iz_inv = 1.0 / inproj_scales[0]
         iz_acc = hl.zeros([iz_n, iz_t], dtype=torch.float32)
-        for iz_k in hl.tile(hidden_dim // ip_chunks):
+        for iz_k in hl.tile(hidden_dim // z_chunks):
             iz_q = torch.clamp(
-                hidden_chunked[iz_t, iz_c.begin, iz_k].to(torch.float32) * iz_inv,
+                (hidden_chunked if reqs == 1 else hidden_chunked_z)[
+                    iz_t, iz_c.begin, iz_k
+                ].to(torch.float32)
+                * iz_inv,
                 -FP8_MAX,
                 FP8_MAX,
             ).to(torch.float8_e4m3fn)
-            iz_acc = hl.dot(ip_weight[iz_n, iz_c.begin, iz_k], iz_q.T, acc=iz_acc)
+            iz_acc = hl.dot(
+                (ip_weight if reqs == 1 else ip_weight_z)[iz_n, iz_c.begin, iz_k],
+                iz_q.T,
+                acc=iz_acc,
+            )
         z_partials[iz_c.begin, iz_t, iz_n] = iz_acc.T
 
     # The in_proj rows (the K chunks' partials in chunk order, BF16) and the causal
@@ -452,41 +470,37 @@ def qwen3_5_gdn_mixer_tp4(
         )
 
     # The z rows' in_proj output (the K chunks' partials in chunk order, BF16) and
-    # its SiLU gate, once per value head (several requests: per value head and
-    # request; a head's tasks over every request's lanes, 5 us each at 8 requests,
-    # held the core tasks queued behind them, timeline 3142101), while the core runs.
-    for zs in hl.tile(
-        [v_heads] if reqs == 1 else [v_heads, pad_rows],
-        block_size=[1] if reqs == 1 else [1, lanes_n],
-    ):
-        zs_h = zs[0]
-        zs_lanes = hl.arange(lanes_n)
-        zs_live = zs_lanes < win
-        zs_lane = torch.where(zs_live, zs_lanes, 0)
-        zs_channels = zs_h.begin * head_v + hl.arange(head_v)
-        zs_x = proj_rows(
-            z_partials,
-            ip_chunks,
-            inproj_scales[1],
-            zs_lanes if reqs == 1 else zs[-1].id * win + zs_lanes,
-            zs_live,
-            conv_dim + zs_channels,
-        )
-        hl.store(
-            qkvz,
-            [
-                (zs_lane if reqs == 1 else zs[-1].id * win + zs_lane)[:, None],
-                (conv_dim + zs_channels)[None, :],
-            ],
-            zs_x.to(torch.bfloat16),
-            extra_mask=zs_live[:, None],
-        )
-        hl.store(
-            z_gate,
-            [(zs_lane if reqs == 1 else zs[-1].index)[:, None], zs_channels[None, :]],
-            zs_x * torch.sigmoid(zs_x),
-            extra_mask=zs_live[:, None],
-        )
+    # its SiLU gate, once per value head, while the core runs. Several requests: the
+    # gated norm makes its head's gate itself and this root is one empty task (its
+    # tasks per (head, request) took the workers of the core tasks queued behind
+    # them, timeline 3144073).
+    for zs in hl.tile([v_heads if reqs == 1 else 1], block_size=[1]):
+        if reqs == 1:
+            zs_h = zs[0]
+            zs_lanes = hl.arange(lanes_n)
+            zs_live = zs_lanes < win
+            zs_lane = torch.where(zs_live, zs_lanes, 0)
+            zs_channels = zs_h.begin * head_v + hl.arange(head_v)
+            zs_x = proj_rows(
+                z_partials,
+                ip_chunks,
+                inproj_scales[1],
+                zs_lanes,
+                zs_live,
+                conv_dim + zs_channels,
+            )
+            hl.store(
+                qkvz,
+                [zs_lane[:, None], (conv_dim + zs_channels)[None, :]],
+                zs_x.to(torch.bfloat16),
+                extra_mask=zs_live[:, None],
+            )
+            hl.store(
+                z_gate,
+                [zs_lane[:, None], zs_channels[None, :]],
+                zs_x * torch.sigmoid(zs_x),
+                extra_mask=zs_live[:, None],
+            )
 
     # ReplaySSM circular verify core, one task per (value head = key
     # head h, group member g; 64 value columns): half a head per task is ~1.2 us
@@ -704,8 +718,53 @@ def qwen3_5_gdn_mixer_tp4(
         # unmasked slab of the head, its two halves' tasks the producers).
         if reqs == 1:
             o_part5[:, c_h.begin, c_g.begin, v_tile.id, :] = o_bf.to(torch.float32)
-        else:
+        elif reqs <= 2:
             o_part4[c_r, c_h.begin, c_g.begin, v_tile] = o_bf.to(torch.float32)
+        else:
+            # (over 2 requests the task holds the whole head: its gated RMSNorm and
+            # out_proj's FP8 input here, the gate from the z rows' partials; the gated
+            # norm's root and its wait are gone)
+            gc_live = lanes < win
+            gc_rows = c_req * win + torch.where(gc_live, lanes, 0)
+            gc_channels = hv * head_v + v_tile.index
+            gc_z = proj_rows(
+                z_partials,
+                z_chunks,
+                inproj_scales[1],
+                c_req * win + lanes,
+                gc_live,
+                conv_dim + gc_channels,
+            )
+            hl.store(
+                qkvz,
+                [gc_rows[:, None], (conv_dim + gc_channels)[None, :]],
+                gc_z.to(torch.bfloat16),
+                extra_mask=gc_live[:, None],
+            )
+            gc_o = o_bf.to(torch.float32)
+            gc_rstd = torch.rsqrt(torch.sum(gc_o * gc_o, dim=1) / head_v + NORM_EPS)
+            gc_gated = (
+                gc_o
+                * gc_rstd[:, None]
+                * gate_norm_weight[v_tile].to(torch.float32)[None, :]
+            ) * (gc_z * torch.sigmoid(gc_z))
+            gc_bf = gc_gated.to(torch.bfloat16)
+            hl.store(
+                gated_out,
+                [gc_rows[:, None], gc_channels[None, :]],
+                gc_bf,
+                extra_mask=gc_live[:, None],
+            )
+            hl.store(
+                attn_fp8,
+                [gc_rows[:, None], gc_channels[None, :]],
+                torch.clamp(
+                    gc_bf.to(torch.float32) * (1.0 / out_proj_scales[0]),
+                    -FP8_MAX,
+                    FP8_MAX,
+                ).to(torch.float8_e4m3fn),
+                extra_mask=gc_live[:, None],
+            )
 
         # This window's records at the circular spec positions.
         d_hi = d_spec.to(torch.bfloat16)
@@ -739,48 +798,76 @@ def qwen3_5_gdn_mixer_tp4(
             )
 
     # Gated RMSNorm over each value head (norm_before_gate, SiLU gate from the z
-    # gate root), BF16 out, then out_proj's static FP8 input quant (several
-    # requests: per request and value head).
+    # gate root), BF16 out, then out_proj's static FP8 input quant. Two requests: per
+    # request and value head, the gate its own; over 2: in the core's tasks, and this
+    # root is one empty task.
     for gn in hl.tile(
-        [heads, group] if reqs == 1 else [pad_rows, heads, group],
-        block_size=[1, 1] if reqs == 1 else [lanes_n, 1, 1],
+        [heads, group]
+        if reqs == 1
+        else ([pad_rows, heads, group] if reqs <= 2 else [1]),
+        block_size=[1, 1] if reqs == 1 else ([lanes_n, 1, 1] if reqs <= 2 else [1]),
     ):
-        gn_h, gn_g = gn[-2], gn[-1]
-        gn_hv = gn_h.begin * group + gn_g.begin
-        gn_lanes = hl.arange(lanes_n)
-        gn_live = gn_lanes < win
-        gn_lane = torch.where(gn_live, gn_lanes, 0)
-        gn_channels = gn_hv * head_v + hl.arange(head_v)
-        gn_cols = gn_channels[None, :]
-        # Every global load first: they issue before the wait for the head's core
-        # output (none moves past that wait).
-        if reqs == 1:
-            z_g = z_gate4[:, gn_h.begin, gn_g.begin, :]
-        else:
-            z_g = z_gate4[gn[0], gn_h.begin, gn_g.begin, :]
-        gn_w = gate_norm_weight[:].to(torch.float32)
-        gn_inv = 1.0 / out_proj_scales[0]
-        if reqs == 1:
-            o_f = o_part4[:, gn_h.begin, gn_g.begin, :]
-        else:
-            o_f = o_part4[gn[0], gn_h.begin, gn_g.begin, :]
-        rstd = torch.rsqrt(torch.sum(o_f * o_f, dim=1) / head_v + NORM_EPS)
-        gated = (o_f * rstd[:, None] * gn_w[None, :]) * z_g
-        gated_bf = gated.to(torch.bfloat16)
-        hl.store(
-            gated_out,
-            [(gn_lane if reqs == 1 else gn[0].id * win + gn_lane)[:, None], gn_cols],
-            gated_bf,
-            extra_mask=gn_live[:, None],
-        )
-        hl.store(
-            attn_fp8,
-            [(gn_lane if reqs == 1 else gn[0].id * win + gn_lane)[:, None], gn_cols],
-            torch.clamp(gated_bf.to(torch.float32) * gn_inv, -FP8_MAX, FP8_MAX).to(
-                torch.float8_e4m3fn
-            ),
-            extra_mask=gn_live[:, None],
-        )
+        if reqs <= 2:
+            gn_h, gn_g = gn[-2], gn[-1]
+            gn_hv = gn_h.begin * group + gn_g.begin
+            gn_lanes = hl.arange(lanes_n)
+            gn_live = gn_lanes < win
+            gn_lane = torch.where(gn_live, gn_lanes, 0)
+            gn_channels = gn_hv * head_v + hl.arange(head_v)
+            gn_cols = gn_channels[None, :]
+            # Every global load first: they issue before the wait for the head's core
+            # output (none moves past that wait).
+            if reqs == 1:
+                z_g = z_gate4[:, gn_h.begin, gn_g.begin, :]
+            else:
+                # (the head's gate here: the z rows' in_proj output, BF16, and its SiLU)
+                gn_z = proj_rows(
+                    z_partials,
+                    z_chunks,
+                    inproj_scales[1],
+                    gn[0].id * win + gn_lanes,
+                    gn_live,
+                    conv_dim + gn_channels,
+                )
+                hl.store(
+                    qkvz,
+                    [
+                        (gn[0].id * win + gn_lane)[:, None],
+                        (conv_dim + gn_channels)[None, :],
+                    ],
+                    gn_z.to(torch.bfloat16),
+                    extra_mask=gn_live[:, None],
+                )
+                z_g = gn_z * torch.sigmoid(gn_z)
+            gn_w = gate_norm_weight[:].to(torch.float32)
+            gn_inv = 1.0 / out_proj_scales[0]
+            if reqs == 1:
+                o_f = o_part4[:, gn_h.begin, gn_g.begin, :]
+            else:
+                o_f = o_part4[gn[0], gn_h.begin, gn_g.begin, :]
+            rstd = torch.rsqrt(torch.sum(o_f * o_f, dim=1) / head_v + NORM_EPS)
+            gated = (o_f * rstd[:, None] * gn_w[None, :]) * z_g
+            gated_bf = gated.to(torch.bfloat16)
+            hl.store(
+                gated_out,
+                [
+                    (gn_lane if reqs == 1 else gn[0].id * win + gn_lane)[:, None],
+                    gn_cols,
+                ],
+                gated_bf,
+                extra_mask=gn_live[:, None],
+            )
+            hl.store(
+                attn_fp8,
+                [
+                    (gn_lane if reqs == 1 else gn[0].id * win + gn_lane)[:, None],
+                    gn_cols,
+                ],
+                torch.clamp(gated_bf.to(torch.float32) * gn_inv, -FP8_MAX, FP8_MAX).to(
+                    torch.float8_e4m3fn
+                ),
+                extra_mask=gn_live[:, None],
+            )
 
     # out_proj over the whole K in one task of 64 output rows (the weights fill the ring
     # before its input is ready), its BF16 result straight into the symmetric partial.
