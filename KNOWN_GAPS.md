@@ -17830,3 +17830,37 @@ these labelled lines.
   and dots that the Triton backend does not have, judged on its own.
 - Pinned by: none (the head-group tests in `test/test_examples.py` run on
   CuTe only).
+
+## xpu-bound-kernel-reuses-another-models-dot-minimum
+
+- Area: the in-memory bound-kernel cache on XPU.
+  `_device_specialization_key` in `helion/runtime/kernel.py` keys
+  `device.type`, CUDA capability, and the promotion key. Capability is
+  `None` for every non-CUDA device, and the device index is not in the
+  key.
+- What is wrong: the second bind of one kernel on a different XPU model
+  reuses the first bind, including the `min_dot_size` taken from the
+  first device's properties. Identical models have the same properties,
+  so the minimum matches. A floor that is too small allows a tile the
+  other model's `min_dot_size` rejects. Stock Triton's frontend asserts
+  at compile time that a dot's extents are at least that minimum, so
+  an undersized tile should fail the compile rather than return a wrong
+  value. That was read from the stock frontend; the Intel Triton fork
+  was not installed, and it was not run on an XPU. A floor that is too
+  large raises a smaller tile to that floor
+  (`BlockSizeSpec.update_min`), so that model never runs the smaller
+  tile. Before "[compiler] Pass the device to
+  torch.xpu.get_device_properties in _min_dot_size", `_min_dot_size`
+  read the current XPU's properties. With cold caches, two models whose
+  minima differ, and `xpu:1` current, binding a static-shape matmul on
+  `xpu:0` and then on `xpu:1` with the same shapes, strides and dtypes
+  made the second bind right: the first bind stored `xpu:1`'s
+  properties and the reuse handed them back. With `xpu:0` current for
+  the first bind, the second bind on `xpu:1` is wrong on main as well.
+- Since: on main when the entry was added. The properties read is what
+  "[compiler] Pass the device to torch.xpu.get_device_properties in
+  _min_dot_size" corrects.
+- Why deferred: the fix covers the in-memory bound-kernel key, the fast
+  dispatch key, and the per-model extractor schemas, as in "[compiler]
+  Key the in-memory bound-kernel cache on the XPU hardware name".
+- Pinned by: none.
