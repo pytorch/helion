@@ -48,7 +48,8 @@ reproduce SGLang's target-verify path:
 - the tensor-parallel all-reduce (rank order, FP32) + residual, and the next
   GemmaRMSNorm, as SGLang's CuTe DSL ``kARResidualRMSNorm`` fusion computes them:
   the residual output and the sum of squares use the BF16-rounded sum, and the
-  norm weight is the pre-folded ``1 + w`` (``gemma_weight``).
+  norm weight is the pre-folded ``1 + w`` (``gemma_weight``). With
+  ``local_partial`` the kernel stops at its partial and the caller all-reduces it.
 
 ``hl.prefetch_code()`` after the PDL wait brings the code toward L2: in a decoder
 layer the MoE's weight stream evicted it (SGLang serving, 4 x GB300: -30..-50 us per
@@ -174,6 +175,7 @@ def qwen3_5_gdn_mixer_tp4(
     norm_weight,  # [4096] bf16, the next norm's (1 + w)
     symmetric_partial,  # [T, 4096] bf16 symmetric memory
     group_name: hl.ProcessGroupName,
+    local_partial: hl.constexpr = False,  # True: stop at this rank's out_proj partial
 ):
     hl.specialize(hidden_states.size())
     hl.specialize(hidden_states.stride())
@@ -814,36 +816,40 @@ def qwen3_5_gdn_mixer_tp4(
             )
 
     hl.pdl_launch_dependents()
-    # Each token's sum over ranks (in rank order), then the residual.
+    # Each token's sum over ranks (in rank order), then the residual. With
+    # ``local_partial`` the caller all-reduces the partial: this root and the norm's
+    # are empty (one row of tasks each).
     for comm_tile_t, comm_tile_n in hl.tile(
-        [tokens, hidden], block_size=[1, communication_n]
+        [1 if local_partial else tokens, hidden], block_size=[1, communication_n]
     ):
-        comm_token = comm_tile_t.begin
-        comm_residual = residual[comm_token, comm_tile_n].to(torch.float32)
-        comm_total = hl.zeros([comm_tile_n], dtype=torch.float32)
-        for remote_partial in remote_partials:
-            comm_total = comm_total + remote_partial[comm_token, comm_tile_n].to(
-                torch.float32
+        if not local_partial:
+            comm_token = comm_tile_t.begin
+            comm_residual = residual[comm_token, comm_tile_n].to(torch.float32)
+            comm_total = hl.zeros([comm_tile_n], dtype=torch.float32)
+            for remote_partial in remote_partials:
+                comm_total = comm_total + remote_partial[comm_token, comm_tile_n].to(
+                    torch.float32
+                )
+            comm_sum = comm_total + comm_residual
+            residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
+            comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
+            norm_partial[comm_token, comm_tile_n.begin // communication_n] = torch.sum(
+                comm_sum * comm_sum
             )
-        comm_sum = comm_total + comm_residual
-        residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
-        comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
-        norm_partial[comm_token, comm_tile_n.begin // communication_n] = torch.sum(
-            comm_sum * comm_sum
-        )
-        norm_input[comm_token, comm_tile_n] = comm_sum
+            norm_input[comm_token, comm_tile_n] = comm_sum
     for norm_tile_t, norm_tile_n in hl.tile(
-        [tokens, hidden], block_size=[1, communication_n]
+        [1 if local_partial else tokens, hidden], block_size=[1, communication_n]
     ):
-        norm_token = norm_tile_t.begin
-        norm_scale = torch.rsqrt(
-            torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
-        )
-        output[norm_token, norm_tile_n] = (
-            norm_input[norm_token, norm_tile_n]
-            * norm_scale
-            * norm_weight[norm_tile_n].to(torch.float32)
-        ).to(torch.bfloat16)
+        if not local_partial:
+            norm_token = norm_tile_t.begin
+            norm_scale = torch.rsqrt(
+                torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
+            )
+            output[norm_token, norm_tile_n] = (
+                norm_input[norm_token, norm_tile_n]
+                * norm_scale
+                * norm_weight[norm_tile_n].to(torch.float32)
+            ).to(torch.bfloat16)
     return (
         output,
         residual_output,
@@ -910,10 +916,12 @@ def mk_config(bound) -> helion.Config:
         block_sizes=blocks,
         indexing=_wide_indexing(spec),
         num_stages=3 if lanes == 32 else 4,
-        cross_loop_inband_protocol=["lamport"]
-        * len(default["cross_loop_inband_protocol"]),
         cross_loop_dsmem=[False] * len(default["cross_loop_dsmem"]),
     )
+    if "cross_loop_inband_protocol" in default:  # (none with ``local_partial``)
+        config["cross_loop_inband_protocol"] = ["lamport"] * len(
+            default["cross_loop_inband_protocol"]
+        )
     return helion.Config(**config)
 
 
@@ -949,6 +957,14 @@ def _call(*args: object) -> tuple:
 
 # (write_pos, cache_base) of the request's ring slot in each checked case.
 CASES = ((0, 0), (2, 5), (3, 14), (9, 11))
+# Q35_GDN_LOCAL=1 (several requests): the kernel stops at its out_proj partial
+# (``local_partial``), the caller's all-reduce; the check judges up to the partial.
+LOCAL = os.environ.get("Q35_GDN_LOCAL") == "1" and ms.B > 1
+
+
+def _args(*args: object) -> tuple:
+    """``ms.kernel_args(*args)``, + ``local_partial`` under ``LOCAL``."""
+    return (*ms.kernel_args(*args), *((True,) if LOCAL else ()))
 
 
 def _clone(d: dict) -> dict:
@@ -974,7 +990,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     partials = symmetric_partials(ms.ROWS, ms.HIDDEN, group.group_name, device)
 
     def run(layer, state, x, partial) -> tuple:
-        out = _call(*ms.kernel_args(layer, state, x, partial, group.group_name))
+        out = _call(*_args(layer, state, x, partial, group.group_name))
         torch.cuda.synchronize()
         return out, partial.clone()
 
@@ -1050,8 +1066,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         out_ref, res_ref = all_reduce_norm(
             partial, x["residual"][live], layer["norm_weight"], NORM_EPS
         )
-        ok &= report(rows, "residual_out", residual_out, res_ref, 1e-2)
-        ok &= report(rows, "normed output", output, out_ref, 1e-2)
+        if not LOCAL:
+            ok &= report(rows, "residual_out", residual_out, res_ref, 1e-2)
+            ok &= report(rows, "normed output", output, out_ref, 1e-2)
         # the whole SGLang chain from the inputs
         sch = _clone(state0)
         m_ch = ms.sglang_conv(qkvz_ref, layer, sch)
@@ -1063,8 +1080,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         )
         ok &= report(rows, "chain core out", core, c_ch[live], 2e-2)
         ok &= report(rows, "chain partial", partial, p_ch[live], 2e-2)
-        ok &= report(rows, "chain residual_out", residual_out, r_ch[live], 2e-2)
-        ok &= report(rows, "chain normed output", output, o_ch[live], 2e-2)
+        if not LOCAL:
+            ok &= report(rows, "chain residual_out", residual_out, r_ch[live], 2e-2)
+            ok &= report(rows, "chain normed output", output, o_ch[live], 2e-2)
         # determinism
         s2 = _clone(state0)
         out2, partial2 = run(layer, s2, x, partials[1])
@@ -1072,8 +1090,13 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             (ms.unpad_rows(t) if i == 4 else t)[live] for i, t in enumerate(out2)
         )
         partial2 = partial2[live]
+        # (``LOCAL``: the all-reduce outputs are not written)
+        judged = slice(2 if LOCAL else 0, None)
         deterministic = all(
-            starmap(same, zip((*outs, partial), (*out2, partial2), strict=True))
+            starmap(
+                same,
+                zip((*outs[judged], partial), (*out2[judged], partial2), strict=True),
+            )
         ) and all(same(sk[n], s2[n]) for n in sk)
         rows.append(
             f"  {'determinism':<22} {'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
@@ -1128,11 +1151,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
     def ours() -> None:
         for i in range(n_layers):
-            _call(
-                *ms.kernel_args(
-                    layers[i], states[i], x, partials[i % 2], group.group_name
-                )
-            )
+            _call(*_args(layers[i], states[i], x, partials[i % 2], group.group_name))
 
     def stock() -> None:
         for i in range(n_layers):
@@ -1216,7 +1235,9 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     if verbose:
         say(
             f"rank{rank} B={ms.B} T={ms.T} layers={n_layers} us/layer: megakernel med "
-            f"{t_ours[0]:.2f} min {t_ours[1]:.2f} (incl. AR+residual+norm) | SGLang "
+            f"{t_ours[0]:.2f} min {t_ours[1]:.2f} "
+            f"({'local partial, excl.' if LOCAL else 'incl.'} AR+residual+norm) | "
+            "SGLang "
             f"stock med {t_stock[0]:.2f} min {t_stock[1]:.2f} (excl. AR+residual+norm)",
         )
     return {"latency_us": t_ours[0], "sglang_latency_us": t_stock[0]}

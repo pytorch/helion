@@ -186,6 +186,7 @@ def qwen3_5_moe_tp4(
     norm_weight,  # [4096] bf16, the next layer's (1 + w)
     symmetric_partial,  # [T, 4096] bf16 symmetric memory
     group_name: hl.ProcessGroupName,
+    local_partial: hl.constexpr = False,  # True: stop at this rank's partial
 ):
     hl.specialize(hidden_input.size())
     hl.specialize(hidden_input.stride())
@@ -686,34 +687,38 @@ def qwen3_5_moe_tp4(
         ).to(torch.bfloat16)
 
     hl.pdl_launch_dependents()
-    # Each token's sum over ranks (in rank order), then the residual.
+    # Each token's sum over ranks (in rank order), then the residual. With
+    # ``local_partial`` the caller all-reduces the partial: this root and the norm's
+    # are empty (one row of tasks each).
     for comm_tile_t, comm_tile_n in hl.tile(
-        [rows, hidden], block_size=[1, communication_n]
+        [1 if local_partial else rows, hidden], block_size=[1, communication_n]
     ):
-        comm_token = comm_tile_t.begin
-        comm_residual = residual[comm_token, comm_tile_n].to(torch.float32)
-        comm_total = hl.zeros([comm_tile_n], dtype=torch.float32)
-        for remote_partial in remote_partials:
-            comm_total = comm_total + remote_partial[comm_token, comm_tile_n].to(
-                torch.float32
-            )
-        comm_sum = comm_total + comm_residual
-        residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
-        comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
-        norm_partial[comm_token, comm_tile_n.id] = torch.sum(comm_sum * comm_sum)
-        norm_input[comm_token, comm_tile_n] = comm_sum
+        if not local_partial:
+            comm_token = comm_tile_t.begin
+            comm_residual = residual[comm_token, comm_tile_n].to(torch.float32)
+            comm_total = hl.zeros([comm_tile_n], dtype=torch.float32)
+            for remote_partial in remote_partials:
+                comm_total = comm_total + remote_partial[comm_token, comm_tile_n].to(
+                    torch.float32
+                )
+            comm_sum = comm_total + comm_residual
+            residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
+            comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
+            norm_partial[comm_token, comm_tile_n.id] = torch.sum(comm_sum * comm_sum)
+            norm_input[comm_token, comm_tile_n] = comm_sum
     for norm_tile_t, norm_tile_n in hl.tile(
-        [rows, hidden], block_size=[1, communication_n]
+        [1 if local_partial else rows, hidden], block_size=[1, communication_n]
     ):
-        norm_token = norm_tile_t.begin
-        # The weights first: they do not wait for the all-reduce.
-        norm_weights = norm_weight[norm_tile_n].to(torch.float32)
-        norm_scale = torch.rsqrt(
-            torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
-        )
-        output[norm_token, norm_tile_n] = (
-            norm_input[norm_token, norm_tile_n] * norm_scale * norm_weights
-        ).to(torch.bfloat16)
+        if not local_partial:
+            norm_token = norm_tile_t.begin
+            # The weights first: they do not wait for the all-reduce.
+            norm_weights = norm_weight[norm_tile_n].to(torch.float32)
+            norm_scale = torch.rsqrt(
+                torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
+            )
+            output[norm_token, norm_tile_n] = (
+                norm_input[norm_token, norm_tile_n] * norm_scale * norm_weights
+            ).to(torch.bfloat16)
     return (
         output,
         residual_output,
@@ -781,6 +786,8 @@ def mk_config(bound) -> helion.Config:
         cross_loop_dsmem=[False]
         * len(spec.default_config().config["cross_loop_dsmem"]),
     )
+    if "cross_loop_inband_protocol" not in spec.default_config().config:
+        config.pop("cross_loop_inband_protocol", None)  # (``local_partial``)
     return helion.Config(**config)
 
 
@@ -815,6 +822,9 @@ def _call(*args: object):
 # The verify window the checks and timings use (speculative-num-draft-tokens; Q35_ROWS
 # = several requests' rows, e.g. 7 B).
 TOKENS = int(os.environ.get("Q35_ROWS", "7"))
+# Q35_MOE_LOCAL=1 (several requests' rows): the kernel stops at its partial
+# (``local_partial``, the caller's all-reduce); the check judges the partial.
+LOCAL = os.environ.get("Q35_MOE_LOCAL") == "1" and TOKENS > 8
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -863,8 +873,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     for name, xf in cases.items():
         tokens = xf.size(0)
         x, res = xf.to(torch.bfloat16), residual[:tokens]
+        local = (True,) if LOCAL else ()
         out = _call(
-            x, *weight_args, res, norm_weight, partials[tokens][0], group.group_name
+            x,
+            *weight_args,
+            res,
+            norm_weight,
+            partials[tokens][0],
+            group.group_name,
+            *local,
         )
         torch.cuda.synchronize()
         ids = out[4][:tokens, : shape.top_k]
@@ -901,13 +918,30 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         ok &= report(
             rows, "shared output", out[6][:tokens], stages["shared output"], 2e-2
         )
-        output, residual_output = all_reduce_norm(partial, res, norm_weight, NORM_EPS)
-        ok &= report(rows, "residual_out", out[1], residual_output, 2e-2)
-        ok &= report(rows, "output", out[0], output, 2e-2)
+        if LOCAL:
+            got = partials[tokens][0][:tokens].clone()
+            ok &= report(rows, "partial", got, partial, 2e-2)
+        else:
+            output, residual_output = all_reduce_norm(
+                partial, res, norm_weight, NORM_EPS
+            )
+            ok &= report(rows, "residual_out", out[1], residual_output, 2e-2)
+            ok &= report(rows, "output", out[0], output, 2e-2)
         again = _call(
-            x, *weight_args, res, norm_weight, partials[tokens][1], group.group_name
+            x,
+            *weight_args,
+            res,
+            norm_weight,
+            partials[tokens][1],
+            group.group_name,
+            *local,
         )
-        deterministic = torch.equal(again[0], out[0])
+        torch.cuda.synchronize()
+        deterministic = (
+            torch.equal(partials[tokens][1][:tokens], got)
+            if LOCAL
+            else torch.equal(again[0], out[0])
+        )
         rows.append(
             f"  {'determinism':<22} {'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
         )
@@ -957,7 +991,13 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     def launch(i: int) -> tuple[torch.Tensor, ...]:
         # The same input every layer, which each layer's router routes its own way.
         return _call(
-            x, *args[i], residual, norm_weight, partials[i % 2], group.group_name
+            x,
+            *args[i],
+            residual,
+            norm_weight,
+            partials[i % 2],
+            group.group_name,
+            *((True,) if LOCAL else ()),
         )
 
     def step() -> None:
