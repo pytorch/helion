@@ -454,6 +454,9 @@ def deepseek_v3_moe_nvfp4_tp_verify(
                 w13_block_scale
             )
 
+    # The code of the roots after the routed W13 stream toward L2: the stream
+    # evicted it.
+    hl.prefetch_code()
     # The shared expert's W2 before the routed one: it is ready long before.
     for shared_w2_tile_n, shared_w2_tile_t in hl.tile(
         [hidden, rows], block_size=[128, None]
