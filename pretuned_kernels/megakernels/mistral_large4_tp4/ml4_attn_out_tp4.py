@@ -100,7 +100,7 @@ GATHER_LOADS = ("kv_cache",)
 CONFIG = {
     # the router fold's residual term (rows, K), W_UV's K, the fold's attention
     # term (rows, K)
-    "block_sizes": [16, 64, 64, 16, 64],
+    "block_sizes": [16, 128, 128, 16, 128],
     "num_warps": 8,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
@@ -127,10 +127,17 @@ def mk_config(bound) -> helion.Config:
     config["cross_loop_inband_protocol"] = ["lamport"] * len(
         default["cross_loop_inband_protocol"]
     )
+    # the router fold's residual-term tasks take every row (one pow2 box of them);
+    # its attention-term tasks too at 64 rows (past 32: fewer, longer tasks)
+    rows_box = max(16, 1 << (int(bound.fake_args[0].size(0)) - 1).bit_length())
+    config["block_sizes"] = list(CONFIG["block_sizes"])
+    config["block_sizes"][0] = rows_box
+    if rows_box >= 64:
+        config["block_sizes"][3] = rows_box
     if len(default["block_sizes"]) < len(CONFIG["block_sizes"]):
         # ``route=False``: the router fold's roots are empty, their K loops gone
         config["block_sizes"] = [
-            b for i, b in enumerate(CONFIG["block_sizes"]) if i not in (1, 4)
+            b for i, b in enumerate(config["block_sizes"]) if i not in (1, 4)
         ]
     return helion.Config(
         **config,
@@ -165,7 +172,12 @@ def e8m0_bytes(scale):
 def ml4_attn_out_tp4(
     q,  # [T, 16, 576] e4m3: the absorbed queries (latent 512 | rope 64)
     kv_cache,  # [slots, 576] e4m3: the layer's (or its KV provider's) raw MLA cache
-    topk,  # [T, 2048] int32: each row's picked slots (-1: none)
+    topk,  # [T, 2048] int32: each row's picked slots (-1: none; unused when dense)
+    # ``dense`` (a step whose rows have at most 2048 keys each: SGLang's top-k would
+    # pick every one): the picks are each row's first seq_lens[row] positions through
+    # its page table (SGLang's top-k transform), not ``topk``
+    page_table,  # [T, P >= 32] int32: each row's KV pages of 64 slots (dense)
+    seq_lens,  # [T] int32: each row's keys (dense)
     w_uv,  # [16, 128, 512] bf16: W_UV per head (K contiguous)
     o_proj,  # [6144, 2048] e4m3
     o_mx,  # [48, 8, 8, 128] uint8: its E8M0 scale bytes per (row, 32 columns), K steps of 256
@@ -194,12 +206,17 @@ def ml4_attn_out_tp4(
     rank: int,  # this rank's index in the group: its residual slice r
     group_name: hl.ProcessGroupName,
     route: hl.constexpr = False,
+    dense: hl.constexpr = False,
 ):
     hl.specialize(q.size())
     hl.specialize(q.stride())
     hl.specialize(kv_cache.stride())
     hl.specialize(topk.size())
     hl.specialize(topk.stride())
+    hl.specialize(page_table.size())
+    hl.specialize(page_table.stride())
+    hl.specialize(seq_lens.size())
+    hl.specialize(seq_lens.stride())
     hl.specialize(w_uv.size())
     hl.specialize(w_uv.stride())
     hl.specialize(o_proj.size())
@@ -333,7 +350,14 @@ def ml4_attn_out_tp4(
     # its log2-sum-exp2 -inf, its partials unwritten (the merge weights it 0).
     for sp_t, sp_s in hl.tile([rows, splits], block_size=[1, 1]):
         sp_token = sp_t.begin
-        slot = topk[sp_token, sp_s.begin * split_n + hl.arange(split_n)]
+        if dense:
+            sp_pos = sp_s.begin * split_n + hl.arange(split_n)
+            sp_page = hl.load(page_table, [sp_token, sp_pos // 64])
+            slot = torch.where(
+                sp_pos < hl.load(seq_lens, [sp_token]), sp_page * 64 + sp_pos % 64, -1
+            )
+        else:
+            slot = topk[sp_token, sp_s.begin * split_n + hl.arange(split_n)]
         valid = slot >= 0
         if torch.sum(valid.to(torch.int32)) > 0:
             sp_q_lat = q[sp_token, :, :kv_lora]
@@ -734,13 +758,47 @@ HEAD_SCRATCH = (
 )
 
 
+def dense_tables(c: dict, context: int) -> dict:
+    """``c`` with the page table and key counts of the dense mode (every row of
+    ``_setup.make_cache``'s window is one sequence: row t has context + t + 1 keys,
+    all picked when they fit the top-k): pages read off the last row's picks."""
+    tokens, top_k = c["topk"].shape
+    assert context + tokens <= top_k, (context, tokens)
+    pages = (context + tokens + 63) // 64
+    table = torch.zeros((tokens, top_k // 64), dtype=torch.int32, device=c["q"].device)
+    table[:, :pages] = (c["topk"][-1, : pages * 64 : 64] // 64)[None, :]
+    lens = context + 1 + torch.arange(tokens, dtype=torch.int32, device=c["q"].device)
+    return dict(c, page_table=table, seq_lens=lens)
+
+
 def launch_args(
-    c, w, residual, norm_weight, partial, head, rank, group_name, route=False
+    c,
+    w,
+    residual,
+    norm_weight,
+    partial,
+    head,
+    rank,
+    group_name,
+    route=False,
+    dense=False,
 ):
+    if "page_table" not in c:
+        # (unused off the dense mode)
+        tokens, top_k = c["topk"].shape
+        c = dict(
+            c,
+            page_table=torch.zeros(
+                (tokens, top_k // 64), dtype=torch.int32, device=c["q"].device
+            ),
+            seq_lens=torch.zeros((tokens,), dtype=torch.int32, device=c["q"].device),
+        )
     return (
         c["q"],
         c["kv_cache"],
         c["topk"],
+        c["page_table"],
+        c["seq_lens"],
         w["w_uv"],
         w["o_proj"],
         w["o_mx"],
@@ -756,6 +814,7 @@ def launch_args(
         rank,
         group_name,
         route,
+        dense,
     )
 
 
@@ -790,9 +849,17 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         partials = symmetric_partials(tokens, shape.hidden, group.group_name, device)
         routers = router_buffers(tokens, group.group_name, device)
         hilo = router_fold_weights(router, norm_weight, o_proj, rank, group.size())
-        for context, route in ((300, False), (5000, False), (5000, True)):
+        for context, route, dense in (
+            (300, False, False),
+            (300, False, True),
+            (5000, False, False),
+            (5000, True, False),
+            (1500, True, True),
+        ):
             head = moe_head(device, tokens, hilo if route else None, routers[0], 2.0)
             c = _setup.make_cache(tokens, context, shape, seed=11 + rank, device=device)
+            if dense:
+                c = dense_tables(c, context)
             launch = launch_args(
                 c,
                 w,
@@ -803,6 +870,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 rank,
                 group.group_name,
                 route,
+                dense,
             )
             out = compile_kernel(launch)(*launch)
             torch.cuda.synchronize()
@@ -873,6 +941,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 rank,
                 group.group_name,
                 route,
+                dense,
             )
             again = compile_kernel(launch)(*launch)
             deterministic = torch.equal(again[0], out[0])
@@ -883,8 +952,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             ok &= deterministic
             if verbose or not ok:
                 say(
-                    f"rank{rank} T={tokens} context={context} route={route}\n"
-                    + "\n".join(rows)
+                    f"rank{rank} T={tokens} context={context} route={route} "
+                    f"dense={dense}\n" + "\n".join(rows)
                 )
     verdict(ok, group, "ml4_attn_out_tp4")
 
@@ -908,6 +977,9 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     contexts = [int(c) for c in os.environ.get("CONTEXT", "1024,8192").split(",")]
     for tokens, context in [(t, c) for t in TOKENS for c in contexts]:
         c = _setup.make_cache(tokens, context, shape, seed=11 + rank, device=device)
+        dense = os.environ.get("DENSE", "0") == "1"
+        if dense:
+            c = dense_tables(c, context)
         g = torch.Generator(device=device).manual_seed(3)
         residual = torch.randn(tokens, shape.hidden, generator=g, device=device).to(
             torch.bfloat16
@@ -938,7 +1010,12 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
             ]
 
             def step(
-                c=c, residual=residual, partials=partials, heads=heads, route=route
+                c=c,
+                residual=residual,
+                partials=partials,
+                heads=heads,
+                route=route,
+                dense=dense,
             ) -> None:
                 for i, w in enumerate(ws):
                     launch = launch_args(
@@ -951,6 +1028,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
                         rank,
                         group.group_name,
                         route,
+                        dense,
                     )
                     compile_kernel(launch)(*launch)
 
@@ -958,7 +1036,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
             if verbose:
                 say(
                     f"rank{rank} T={tokens} context={context} route={route} "
-                    f"us/launch med {median:.2f} min {minimum:.2f}"
+                    f"dense={dense} us/launch med {median:.2f} min {minimum:.2f}"
                 )
             results[(tokens, context, route)] = {
                 "latency_us": median,
