@@ -29,10 +29,14 @@ from ...target_facts import static_smem_budget
 from ...target_facts import widest_packet_bytes
 from ...thread_budget import MAX_THREAD_BLOCK_DIMS
 from ...transposed_stores import BatchedLayoutStore
+from ...transposed_stores import GatheredTransposedStore
+from ...transposed_stores import PermutedInnerStore
 from ...transposed_stores import RolledTransposedStore
 from ...transposed_stores import TransposedStore
 from ...transposed_stores import batched_layout_stores
+from ...transposed_stores import gathered_transposed_stores
 from ...transposed_stores import moves_values
+from ...transposed_stores import permuted_inner_stores
 from ...transposed_stores import rolled_transposed_stores
 from ...transposed_stores import root_tile_begins_at_multiple
 from ...transposed_stores import transposed_accesses
@@ -290,6 +294,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             cls._stores(env, device_ir)
             or cls._batched_stores(env, device_ir)
             or cls._rolled_stores(env, device_ir)
+            or cls._gathered_stores(env, device_ir)
+            or cls._permuted_inner_stores(env, device_ir)
         )
 
     @classmethod
@@ -359,6 +365,24 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             seed = cls._staged_seed(env, layout)
             if seed not in seeds:
                 seeds.append(seed)
+        gathered_stores = cls._gathered_stores(env, device_ir)
+        if gathered_stores:
+            assert host_function is not None
+            with host_function:
+                for gathered in gathered_stores:
+                    for seed in cls._gathered_staged_store_seeds(
+                        env, device_ir, gathered
+                    ):
+                        if seed not in seeds:
+                            seeds.append(seed)
+        permuted_stores = cls._permuted_inner_stores(env, device_ir)
+        if permuted_stores:
+            assert host_function is not None
+            with host_function:
+                for perm in permuted_stores:
+                    for seed in cls._permuted_inner_seeds(env, device_ir, perm):
+                        if seed not in seeds:
+                            seeds.append(seed)
         return seeds
 
     # A batched layout change whose loads ``cute_staged_load`` stages: 16- or
@@ -882,6 +906,300 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         if not spec.cute_proven_bounds_enabled or row <= chunk or row % chunk == 0:
             return [seed]
         return [seed, Config.from_dict({**seed.config, "cute_proven_bounds": True})]
+
+    @classmethod
+    def _gathered_stores(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[GatheredTransposedStore]:
+        """Gathered-load transposed stores whose blocks are tiled, threaded,
+        vectorized, ordered by one loop, and eligible under ``_layout_holds``."""
+        spec = env.config_spec
+        tiled = (
+            set(spec.block_sizes.valid_block_ids())
+            & set(spec.num_threads.valid_block_ids())
+            & set(spec.cute_vector_widths.valid_block_ids())
+        )
+        ordered = [set(item.block_ids) for item in spec.loop_orders]
+        return [
+            store
+            for store in gathered_transposed_stores(env, device_ir)
+            if (blocks := {store.other, store.contiguous, *store.batch}) <= tiled
+            and blocks in ordered
+            and cls._layout_holds(spec, blocks)
+        ]
+
+    # Store-staging shapes for gathered/windowed loads feeding a transposed
+    # store (``_gathered_staged_store_seeds``):
+    # ``(store_block, load_threads, load_bytes)``.
+    GATHERED_STAGED_STORE_SHAPES = (
+        (32, 4, 32),
+        (32, 8, 32),
+        (32, 8, 16),
+        (16, 8, 32),
+        (16, 16, 16),
+    )
+
+    @classmethod
+    def _gathered_staged_store_seeds(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: GatheredTransposedStore,
+    ) -> list[Config]:
+        """Seed ``cute_staged_load=True`` 2D swizzled store staging for
+        gathered/windowed loads contiguous along ``store.other`` feeding a
+        transposed store contiguous along ``store.contiguous`` (e.g.
+        channels-last max-pool writing channels-first)."""
+        spec = env.config_spec
+        if (
+            not spec.supports_config_key("cute_staged_load")
+            or not spec.cute_transposed_load_sites
+        ):
+            return []
+        store_dtype = store.tensor.dtype
+        if store_dtype not in _CUTE_VECTOR_DTYPES:
+            return []
+        store_itemsize = store_dtype.itemsize
+        store_extent = env.block_sizes[store.contiguous].size
+        if not isinstance(store_extent, int) or store_extent < 16:
+            return []
+        flush_width: int | None = None
+        for cand_bytes in (16, 8):
+            w = cand_bytes // store_itemsize
+            if (
+                w >= 2
+                and root_tile_begins_at_multiple(env, device_ir, store.contiguous, w)
+                and _packet_layout_aligned(env, store.tensor, store.lane_dim, w)
+            ):
+                flush_width = w
+                break
+        if flush_width is None:
+            return []
+        load_packets: dict[int, int] = {}
+        for cand_bytes in (32, 16):
+            pkt = cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                store.other,
+                cand_bytes,
+                store.load_masked,
+                store.load_shifted,
+            )
+            if pkt is not None and pkt >= 2:
+                load_packets[cand_bytes] = pkt
+        if not load_packets:
+            return []
+        blocks = {store.other, store.contiguous, *store.batch}
+        orders: dict[int, list[int]] = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks:
+                # Batch tiles outermost, store-contiguous tile next,
+                # load-contiguous tile innermost so gathered loads vectorize
+                # into 16B/32B packets (``stage_cta_loads`` then orders thread
+                # axes and CTAs for coalesced loads and swizzles ``_cta_store``).
+                ordered_blocks = [*store.batch, store.contiguous, store.other]
+                order = [item.block_ids.index(b) for b in ordered_blocks]
+                if order != list(range(len(item.block_ids))):
+                    orders[item.block_id] = order
+        results: list[Config] = []
+        for (
+            want_store_block,
+            want_load_threads,
+            want_load_bytes,
+        ) in cls.GATHERED_STAGED_STORE_SHAPES:
+            load_packet = load_packets.get(want_load_bytes)
+            if load_packet is None or want_store_block > store_extent:
+                continue
+            store_block = cls._block_size(spec, store.contiguous, want_store_block)
+            if store_block > store_extent or store_block % flush_width:
+                continue
+            load_block = cls._block_size(
+                spec, store.other, want_load_threads * load_packet
+            )
+            if load_block % load_packet:
+                continue
+            load_threads = load_block // load_packet
+            store_threads = min(store_block, 32)
+            cta_threads = store_threads * load_threads
+            if (
+                load_threads < 1
+                or cta_threads < 32
+                or cta_threads > cls.SEED_CTA_THREADS
+                or store_block * load_block * store_itemsize > static_smem_budget()
+            ):
+                continue
+            sizes = cls._default_block_sizes(spec)
+            sizes.update({store.contiguous: store_block, store.other: load_block})
+            threads: dict[int, int] = {
+                store.contiguous: store_threads,
+                store.other: load_threads,
+            }
+            for block_id in store.batch:
+                sizes[block_id] = max(
+                    1, spec.block_sizes.block_id_lookup(block_id).min_size
+                )
+                threads[block_id] = 1
+            if (
+                store.batch
+                and math.prod(
+                    -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
+                    for b in blocks
+                )
+                > _MAX_BLOCKS
+            ):
+                for block_id in store.batch:
+                    sizes[block_id] = cls._block_size(spec, block_id, 1)
+            values: dict[str, object] = {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths,
+                    dict.fromkeys(blocks, 1) | {store.other: load_packet},
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+                ),
+                "cute_staged_load": True,
+            }
+            if orders:
+                values["loop_orders"] = _seq_config_list(spec.loop_orders, orders)
+            cfg = Config.from_dict(values)
+            if cfg not in results:
+                results.append(cfg)
+        return results
+
+    @classmethod
+    def _permuted_inner_stores(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[PermutedInnerStore]:
+        """4D+ same-inner-dim permuted stores whose blocks are tiled, threaded,
+        vectorized, ordered by one loop, and eligible under ``_layout_holds``."""
+        spec = env.config_spec
+        tiled = (
+            set(spec.block_sizes.valid_block_ids())
+            & set(spec.num_threads.valid_block_ids())
+            & set(spec.cute_vector_widths.valid_block_ids())
+        )
+        ordered = [set(item.block_ids) for item in spec.loop_orders]
+        return [
+            store
+            for store in permuted_inner_stores(env, device_ir)
+            if (blocks := {store.inner, store.store_mid, store.load_mid, *store.batch})
+            <= tiled
+            and blocks in ordered
+            and cls._layout_holds(spec, blocks)
+        ]
+
+    # 2D mid-axis tile shapes ``(load_mid_block, store_mid_block)`` for 4D+
+    # permuted same-inner-dim copies (``[B, H, S, D] <-> [B, S, H, D]``).
+    PERMUTED_INNER_SHAPES = ((8, 8), (8, 4), (4, 8))
+
+    @classmethod
+    def _permuted_inner_seeds(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: PermutedInnerStore,
+    ) -> list[Config]:
+        """Seed 2D ``(load_mid, store_mid)`` tiles with unit batch and wide
+        inner-dim packets so both load and store access contiguous multi-vector
+        blocks instead of striding across outer batch gaps."""
+        spec = env.config_spec
+        if store.tensor.dtype not in _CUTE_VECTOR_DTYPES:
+            return []
+        inner_extent = env.block_sizes[store.inner].size
+        lm_extent = env.block_sizes[store.load_mid].size
+        sm_extent = env.block_sizes[store.store_mid].size
+        if not (
+            isinstance(inner_extent, int)
+            and isinstance(lm_extent, int)
+            and isinstance(sm_extent, int)
+        ):
+            return []
+        packet: int | None = None
+        for cand_bytes in (32, 16):
+            pkt = cls._packet(
+                env,
+                device_ir,
+                store.load_tensor,
+                store.load_lane_dim,
+                store.inner,
+                cand_bytes,
+                store.load_masked,
+                store.load_shifted,
+            )
+            if (
+                pkt is not None
+                and pkt >= 2
+                and _packet_layout_aligned(env, store.tensor, store.lane_dim, pkt)
+            ):
+                packet = pkt
+                break
+        if packet is None:
+            return []
+        inner_block = cls._block_size(spec, store.inner, min(inner_extent, 64))
+        if inner_block < packet or inner_block % packet:
+            return []
+        inner_threads = max(1, inner_block // packet)
+        blocks = {store.inner, store.store_mid, store.load_mid, *store.batch}
+        orders: dict[int, list[int]] = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks:
+                ordered_blocks = [
+                    *store.batch,
+                    store.inner,
+                    store.load_mid,
+                    store.store_mid,
+                ]
+                order = [item.block_ids.index(b) for b in ordered_blocks]
+                if order != list(range(len(item.block_ids))):
+                    orders[item.block_id] = order
+        lm_cap = 1 << (max(1, lm_extent) - 1).bit_length()
+        sm_cap = 1 << (max(1, sm_extent) - 1).bit_length()
+        results: list[Config] = []
+        for want_lm, want_sm in cls.PERMUTED_INNER_SHAPES:
+            lm_block = cls._block_size(spec, store.load_mid, min(lm_cap, want_lm))
+            sm_block = cls._block_size(spec, store.store_mid, min(sm_cap, want_sm))
+            cta_threads = lm_block * sm_block * inner_threads
+            if cta_threads < 32 or cta_threads > cls.SEED_CTA_THREADS:
+                continue
+            sizes = cls._default_block_sizes(spec)
+            sizes.update(
+                {
+                    store.inner: inner_block,
+                    store.load_mid: lm_block,
+                    store.store_mid: sm_block,
+                }
+            )
+            threads: dict[int, int] = {
+                store.inner: inner_threads,
+                store.load_mid: lm_block,
+                store.store_mid: sm_block,
+            }
+            for block_id in store.batch:
+                sizes[block_id] = max(
+                    1, spec.block_sizes.block_id_lookup(block_id).min_size
+                )
+                threads[block_id] = 1
+            values: dict[str, object] = {
+                "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths,
+                    dict.fromkeys(blocks, 1) | {store.inner: packet},
+                ),
+                "cute_lane_layouts": _seq_config_list(
+                    spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+                ),
+            }
+            if orders:
+                values["loop_orders"] = _seq_config_list(spec.loop_orders, orders)
+            cfg = Config.from_dict(values)
+            if cfg not in results:
+                results.append(cfg)
+        return results
 
     @classmethod
     def _layout_holds(cls, spec: ConfigSpec, blocks: set[int]) -> bool:
@@ -1597,7 +1915,8 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         A store with an ``extra_mask`` stays scalar, and a load with one
         keeps its packet only where the mask is uniform over it
         (``memory_ops._cute_lane_uniform_mask``): neither gets packets of
-        its own.  ``transposed_accesses`` and, for an N-D store,
+        its own.  ``transposed_accesses``, ``gathered_transposed_stores``,
+        ``permuted_inner_stores`` and, for an N-D store,
         ``batched_layout_stores`` prove one case for a seed and do not report
         it as masked: the mask
         of a load that reads nothing of the tile on the load's contiguous
