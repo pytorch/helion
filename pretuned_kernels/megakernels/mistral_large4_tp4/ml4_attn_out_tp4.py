@@ -325,24 +325,6 @@ def ml4_attn_out_tp4(
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # The router fold's residual term per (64 experts' hi + lo rows, K chunk of
-    # this rank's slice): first in root order, beside the splits' wave (no wait).
-    for rr_e, rr_c, rr_t in hl.tile(
-        [2 * experts, residual_chunks, rows], block_size=[128, 1, None]
-    ):
-        if route:
-            rr_acc = hl.zeros([rr_e, rr_t], dtype=torch.float32)
-            for rr_k in hl.tile(v_head):
-                rr_acc = hl.dot(
-                    router_chunks[rr_e, heads + rr_c.begin, rr_k],
-                    residual_rows[rr_t, rank * residual_chunks + rr_c.begin, rr_k].T,
-                    acc=rr_acc,
-                )
-            rr_sum = torch.sum(rr_acc.reshape(2, 64, rr_acc.size(1)), dim=0)
-            router_parts[heads + rr_c.begin, rr_t, rr_e.begin // 2 + hl.arange(64)] = (
-                rr_sum.T
-            )
-
     # Sparse MLA splits: one block of picks of one token's top-k (no online
     # rescaling), swapped operands: S^T = K q^T over the latent and the rope dims,
     # O^T = V^T P^T. A block without picks (a short context's tail) gathers nothing:
@@ -383,6 +365,25 @@ def ml4_attn_out_tp4(
         else:
             lse_ws[sp_token, sp_s.begin, :] = hl.full(
                 [heads], float("-inf"), dtype=torch.float32
+            )
+
+    # The router fold's residual term per (64 experts' hi + lo rows, K chunk of
+    # this rank's slice): after the splits in root order (their first wave takes
+    # the workers first: the splits lead the critical path), no wait.
+    for rr_e, rr_c, rr_t in hl.tile(
+        [2 * experts, residual_chunks, rows], block_size=[128, 1, None]
+    ):
+        if route:
+            rr_acc = hl.zeros([rr_e, rr_t], dtype=torch.float32)
+            for rr_k in hl.tile(v_head):
+                rr_acc = hl.dot(
+                    router_chunks[rr_e, heads + rr_c.begin, rr_k],
+                    residual_rows[rr_t, rank * residual_chunks + rr_c.begin, rr_k].T,
+                    acc=rr_acc,
+                )
+            rr_sum = torch.sum(rr_acc.reshape(2, 64, rr_acc.size(1)), dim=0)
+            router_parts[heads + rr_c.begin, rr_t, rr_e.begin // 2 + hl.arange(64)] = (
+                rr_sum.T
             )
 
     # Value up-projection per (head, up to 4 tokens) over the tokens' split

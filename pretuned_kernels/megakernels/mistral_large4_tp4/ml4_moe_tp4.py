@@ -864,6 +864,11 @@ def mk_config(bound) -> helion.Config:
     of 32 or 64 lanes overrun the shared memory)."""
     fields = ring_config_fields(bound, RING_LOADS, warp_specialize="root_loops")
     tokens = int(bound.fake_args[0].size(0))
+    # (Lamport for every in-band transport the binding has: a 256-row binding has
+    # no Lamport candidate)
+    inband = bound.config_spec.default_config().config.get(
+        "cross_loop_inband_protocol", []
+    )
     return helion.Config(
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
@@ -872,7 +877,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_inband_protocol=["lamport"],
+        cross_loop_inband_protocol=["lamport"] * len(inband),
     )
 
 
