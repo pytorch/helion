@@ -96,14 +96,17 @@ import helion.language as hl
 
 def lanes(tokens: int) -> int:
     """The window's token lanes, a power of two from 8 (2 requests of 4 rows) to
-    64: the routing's rows and the routed GEMMs' token columns (one task a weight
-    tile over every row)."""
-    assert tokens <= 64
+    256: the routing's rows and (token-dense, up to 64) the routed GEMMs' token
+    columns (one task a weight tile over every row)."""
+    assert tokens <= 256
     return max(8, 1 << (tokens - 1).bit_length())
 
 
 # the MXFP8 MMAs' fewest token columns (block-scaled e4m3 MMAs take N >= 16)
 MX_ROWS = 16
+# the shared expert's token columns a task (past 64 rows: row blocks of 64, the
+# ring slot's operand)
+SHARED_ROW_BLOCK = 64
 
 TOP_K = 4
 ROUTE_LANES = 128  # the routing's expert lanes (128 experts)
@@ -233,7 +236,8 @@ def ml4_moe_tp4(
     xq8,  # [M, 6144] e4m3: the shared expert's FP8 input (M = mx_rows(T); rows
     # past T stay 0)
     xs8,  # [24, 8, M] uint8: its E8M0 bytes per (row, 32 columns), a K step's
-    # [M rows, 8 groups] as [8, M] (a tensor-descriptor box)
+    # [M rows, 8 groups] row-major; read as [M / B, 8, B] boxes (B = min(M, 64)
+    # rows: a block's [B, 8] bytes as one tensor-descriptor box)
     topk_ids,  # [L, 4] int32
     topk_weights,  # [L, 4] fp32
     token_experts,  # [L, 4] int32
@@ -245,13 +249,15 @@ def ml4_moe_tp4(
     # chunk of 16 picking tokens of an expert (C = chunk_slots(T))
     activation_scale,  # [S, T, 96] e4m3 (packed [C, 16, 96])
     # packed the routed-token chunks (else [1]-row placeholders):
-    slot_expert,  # [C] int32: each chunk's expert
+    slot_expert,  # [C] int32: each chunk slot's expert
+    slot_chunk,  # [C] int32: its chunk of the expert's picking tokens
     slot_count,  # [C] int32: its tokens (0: no chunk)
-    slot_rows,  # [C, 16] int32: its picks' routed rows (pick k of token t: k T +
-    # t; tokens ascending; past the count stale)
-    packed_q,  # [C, 16, 3072] uint8: their NVFP4 input rows (past the count stale:
-    # those columns are never stored)
-    packed_scale,  # [C, 16, 384] e4m3
+    stage_rows,  # [128, L] int32: per (expert, position among its picking tokens,
+    # ascending) the pick's routed row (pick k of token t: k T + t)
+    packed_q,  # [128, L, 3072] uint8: per (expert, position) the token's NVFP4
+    # input row (a chunk: 16 consecutive positions; past the count stale, those
+    # columns are never stored)
+    packed_scale,  # [128, L, 384] e4m3
     routed_output,  # [24, 4, T, 256] bf16: each pick's W2 row, by (part, pick)
     shared_output,  # [T, 6144] bf16
     symmetric_partial,  # [T, 6144] bf16 symmetric memory: this rank's MoE partial
@@ -312,23 +318,30 @@ def ml4_moe_tp4(
     activation_scale_groups = activation_scale.view(slot_n, lane_n, w13_tiles, 4)
     activation_q_steps = activation_q.view(slot_n, lane_n, w2_steps, 256)
     activation_scale_steps = activation_scale.view(slot_n, lane_n, w2_steps, 32)
-    slot_rows_flat = slot_rows.view(chunk_grid * chunk)
-    packed_q_rows = packed_q.view(chunk_grid * chunk, packed_hidden)
-    packed_scale_rows = packed_scale.view(chunk_grid * chunk, hidden_groups)
-    packed_q_steps = packed_q.view(chunk_grid, chunk, w13_steps, 256)
-    packed_scale_steps = packed_scale.view(chunk_grid, chunk, w13_steps, 32)
+    stage_lanes = stage_rows.size(1)
+    stage_rows_flat = stage_rows.view(stage_rows.size(0) * stage_lanes)
+    # (a chunk = 16 consecutive positions of an expert: row e L / 16 + chunk)
+    stage_chunks = packed_q.size(0) * stage_lanes // chunk
+    packed_q_steps = packed_q.view(stage_chunks, chunk, w13_steps, 256)
+    packed_scale_steps = packed_scale.view(stage_chunks, chunk, w13_steps, 32)
+    # the plan / pack roots' token row blocks (a [64, 128] bit matrix a block)
+    row_block = min(padded_rows, 64)
+    row_blocks = padded_rows // row_block
     routed_rows = routed_output.view(w2_parts, top_k * tokens, part_columns)
     # Shared expert: FP8 K steps of 256 values (8 E8M0 bytes per row).
     s_steps = hidden // 256
     s_chunk_steps = s_steps // shared_chunks
     s_tiles = shared_twice // 128
     sw13_view = sw13.view(shared_twice, s_steps, 256)
+    srb = min(mx_rows, 64)  # SHARED_ROW_BLOCK
     xq8_steps = xq8.view(mx_rows, s_steps, 256)
     xs8_flat = xs8.view(s_steps * mx_rows * 8)
+    xs8_blocks = xs8.view(s_steps, mx_rows // srb, 8, srb)
     sd_steps = shared_intermediate // 256
     sw2_view = sw2.view(hidden, sd_steps, 256)
     sact_q_steps = sact_q.view(mx_rows, sd_steps, 256)
     sact_s_groups = sact_s.view(sd_steps, mx_rows, 8)
+    sact_s_blocks = sact_s.view(sd_steps, mx_rows // srb, 8, srb)
     remote_partials = torch.ops.symm_mem.get_remote_tensors(
         symmetric_partial, group_name
     )
@@ -412,154 +425,118 @@ def ml4_moe_tp4(
             topk_weights[rk_t, :] = rk_w[None, :]
             token_experts[rk_t, :] = rk_u[None, :]
 
-    # 3b. (packed) per token: its picks' chunk slots (the experts in
-    # ascending order, each its picking tokens in ascending order by 16 a slot),
-    # its NVFP4 input row copied to each, their routed rows, and the slots'
-    # expert and count (token 0: the slots past the last chunk count 0)
+    # 3b. (packed) the chunk slots (one task): the experts in ascending order,
+    # each ceil(n / 16) chunks of its n picking tokens; per slot its expert, chunk
+    # and count (the slots past the last chunk count 0)
+    for pl_t in hl.tile(1, block_size=1):
+        if packed:
+            pl_e = hl.arange(128)
+            pl_n = hl.zeros([128], dtype=torch.int32)
+            for pl_rb in hl.static_range(row_blocks):
+                pl_rows = pl_rb * row_block + hl.arange(row_block)
+                pl_words = hl.load(
+                    token_experts, [pl_rows[:, None], (pl_e // 32)[None, :]]
+                )
+                pl_bit = (
+                    ((pl_words & (1 << (pl_e % 32))[None, :]) != 0)
+                    & (pl_rows < tokens)[:, None]
+                ).to(torch.int32)
+                pl_n = pl_n + torch.sum(pl_bit, dim=0).to(torch.int32)
+            pl_chunks = (pl_n + 15) // 16
+            pl_start = hl.cumsum(pl_chunks, dim=0) - pl_chunks
+            pl_c = hl.arange(padded_rows // 16)
+            pl_slot = pl_start[:, None] + pl_c[None, :] + pl_t.begin
+            pl_live = pl_c[None, :] < pl_chunks[:, None]
+            hl.store(
+                slot_expert,
+                [pl_slot],
+                (pl_e[:, None] + pl_c[None, :] * 0).to(torch.int32),
+                extra_mask=pl_live,
+            )
+            hl.store(
+                slot_chunk,
+                [pl_slot],
+                (pl_c[None, :] + pl_e[:, None] * 0).to(torch.int32),
+                extra_mask=pl_live,
+            )
+            hl.store(
+                slot_count,
+                [pl_slot],
+                torch.clamp(pl_n[:, None] - 16 * pl_c[None, :], 0, 16).to(torch.int32),
+                extra_mask=pl_live,
+            )
+            pl_rest = hl.arange(256)
+            pl_total = torch.sum(pl_chunks)
+            hl.store(
+                slot_count,
+                [pl_rest],
+                (pl_rest * 0).to(torch.int32),
+                extra_mask=(pl_rest >= pl_total) & (pl_rest < chunk_grid),
+            )
+
+    # 3c. (packed) per token: its position among each of its experts' picking
+    # tokens (ascending), its NVFP4 input row staged at each (expert, position)
+    # and the pick's routed row
     for pk_t in hl.tile(tokens, block_size=1):
         if packed:
             pk_tok = pk_t.begin
-            pk_e = hl.arange(128)
-            pk_rows = hl.arange(padded_rows)
-            pk_words = hl.load(token_experts, [pk_rows[:, None], (pk_e // 32)[None, :]])
-            pk_bit = (
-                ((pk_words & (1 << (pk_e % 32))[None, :]) != 0)
-                & (pk_rows < tokens)[:, None]
-            ).to(torch.int32)
-            pk_n = torch.sum(pk_bit, dim=0)
-            pk_chunks = (pk_n + 15) // 16
-            pk_start = hl.cumsum(pk_chunks, dim=0) - pk_chunks
-            pk_before = torch.sum(
-                torch.where((pk_rows < pk_tok)[:, None], pk_bit, 0), dim=0
-            )
             pk_k = hl.arange(top_k)
-            pk_ids = hl.load(topk_ids, [pk_tok, pk_k])
-            pk_sel = pk_e[None, :] == pk_ids[:, None]
-            pk_pos = torch.sum(torch.where(pk_sel, pk_before[None, :], 0), dim=1)
-            pk_slot = (
-                torch.sum(torch.where(pk_sel, pk_start[None, :], 0), dim=1)
-                + pk_pos // 16
-            )
-            pk_lane = pk_slot * chunk + pk_pos % 16
-            for pk_c in hl.tile(packed_hidden, block_size=1024):
-                pk_q = input_q[pk_tok, pk_c]
-                for pk_i in hl.static_range(4):  # top_k picks
-                    pk_to = torch.sum(torch.where(pk_k == pk_i, pk_lane, 0))
-                    packed_q_rows[pk_to, pk_c] = pk_q
-            for pk_g in hl.tile(hidden_groups, block_size=128):
-                pk_s = input_scale[pk_tok, pk_g]
-                for pk_i in hl.static_range(4):  # top_k picks
-                    pk_to = torch.sum(torch.where(pk_k == pk_i, pk_lane, 0))
-                    packed_scale_rows[pk_to, pk_g] = pk_s
+            pk_ids = topk_ids[pk_tok, :]
+            pk_pos = hl.zeros([top_k], dtype=torch.int32)
+            for pk_rb in hl.static_range(row_blocks):
+                pk_rows = pk_rb * row_block + hl.arange(row_block)
+                pk_words = hl.load(
+                    token_experts, [pk_rows[:, None], hl.arange(4)[None, :]]
+                )
+                for pk_j in hl.static_range(4):  # top_k picks
+                    pk_ej = torch.sum(torch.where(pk_k == pk_j, pk_ids, 0))
+                    pk_word = torch.sum(
+                        torch.where(hl.arange(4)[None, :] == pk_ej // 32, pk_words, 0),
+                        dim=1,
+                    )
+                    pk_bit = ((pk_word & (1 << (pk_ej % 32))) != 0) & (pk_rows < pk_tok)
+                    pk_pos = pk_pos + torch.where(
+                        pk_k == pk_j, torch.sum(pk_bit.to(torch.int32)), 0
+                    ).to(torch.int32)
+            # the row whole (one load each, masked to pow2 widths), then its copies
+            pk_cols = hl.arange(4096)
+            pk_cm = pk_cols < packed_hidden
+            pk_q = hl.load(input_q, [pk_tok, pk_cols], extra_mask=pk_cm)
+            pk_gcols = hl.arange(512)
+            pk_gm = pk_gcols < hidden_groups
+            pk_s = hl.load(input_scale, [pk_tok, pk_gcols], extra_mask=pk_gm)
+            for pk_i in hl.static_range(4):  # top_k picks
+                pk_ei = torch.sum(torch.where(pk_k == pk_i, pk_ids, 0))
+                pk_pi = torch.sum(torch.where(pk_k == pk_i, pk_pos, 0))
+                hl.store(packed_q, [pk_ei, pk_pi, pk_cols], pk_q, extra_mask=pk_cm)
+                hl.store(packed_scale, [pk_ei, pk_pi, pk_gcols], pk_s, extra_mask=pk_gm)
             hl.store(
-                slot_rows_flat, [pk_lane], (pk_k * tokens + pk_tok).to(torch.int32)
-            )
-            pk_head = pk_pos % 16 == 0
-            hl.store(slot_expert, [pk_slot], pk_ids.to(torch.int32), extra_mask=pk_head)
-            pk_count = torch.sum(torch.where(pk_sel, pk_n[None, :], 0), dim=1) - pk_pos
-            hl.store(
-                slot_count,
-                [pk_slot],
-                torch.clamp(pk_count, 0, 16).to(torch.int32),
-                extra_mask=pk_head,
-            )
-            pk_rest = hl.arange(256)
-            pk_total = torch.sum(pk_chunks)
-            hl.store(
-                slot_count,
-                [pk_rest],
-                (pk_rest * 0).to(torch.int32),
-                extra_mask=(pk_rest >= pk_total)
-                & (pk_rest < chunk_grid)
-                & (pk_tok == 0),
+                stage_rows_flat,
+                [pk_ids * stage_lanes + pk_pos],
+                (pk_k * tokens + pk_tok).to(torch.int32),
             )
 
     # 4. shared gate / up: FP32 partials of K chunks (MXFP8 MMAs)
-    for sg_tile, sg_c in hl.tile([s_tiles, shared_chunks], block_size=[1, 1]):
-        sg_acc = hl.zeros([128, mx_rows], dtype=torch.float32)
+    # (per row block of 64 past 64 rows)
+    for sg_tile, sg_c, sg_r in hl.tile(
+        [s_tiles, shared_chunks, mx_rows], block_size=[1, 1, srb]
+    ):
+        sg_acc = hl.zeros([128, sg_r], dtype=torch.float32)
         for sg_s in hl.tile(s_chunk_steps, block_size=1):
             sg_step = sg_c.begin * s_chunk_steps + sg_s.begin
             sg_acc = hl.dot_scaled(
                 sw13_view[sg_tile.begin * 128 + hl.arange(128), sg_step, :],
                 _scale_tile(sw13_mx[sg_tile.begin, sg_step, :, :], 2),
                 "e4m3",
-                xq8_steps[:, sg_step, :].permute(1, 0),
-                xs8[sg_step, :, :].reshape(mx_rows, 8),
+                xq8_steps[sg_r, sg_step, :].permute(1, 0),
+                xs8_blocks[sg_step, sg_r.begin // srb, :, :].reshape(srb, 8),
                 "e4m3",
                 acc=sg_acc,
                 out_dtype=torch.float32,
             )
-        shared_partials[sg_c.begin, :, sg_tile.begin * 128 + hl.arange(128)] = (
+        shared_partials[sg_c.begin, sg_r, sg_tile.begin * 128 + hl.arange(128)] = (
             sg_acc.permute(1, 0)
         )
-
-    # 5. routed W13 per (row tile, distinct expert): the window's j-th distinct
-    # expert (ascending ids), one 128-row tile over the full K, then SwiGLU and
-    # the NVFP4 activation of its 64 intermediates for every window token.
-    # Tiles first: an expert's tiles go to different workers, the live slots
-    # lead.
-    # (Packed per (row tile, chunk slot) over the chunk's packed rows.)
-    for p_tile, p_t, p_j in hl.tile(
-        [w13_tiles, lane_n, slot_n], block_size=[1, lane_block, 1]
-    ):
-        if packed:
-            p_gs = hl.load(scales, [1])
-            if hl.load(slot_count, [p_j.begin]) > 0:
-                p_expert = hl.load(slot_expert, [p_j.begin])
-                p_alpha = alpha1[p_expert]
-                p_acc = hl.zeros([128, p_t], dtype=torch.float32)
-                for p_s in hl.tile(w13_steps, block_size=1):
-                    p_acc = hl.dot_scaled(
-                        w13_view[
-                            p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
-                        ],
-                        scale_tile(
-                            w13_scale[
-                                p_expert, p_tile.begin * w13_steps + p_s.begin, :, :
-                            ]
-                        ),
-                        "e2m1",
-                        packed_q_steps[p_j.begin, p_t, p_s.begin, :].T,
-                        packed_scale_steps[p_j.begin, p_t, p_s.begin, :],
-                        "e2m1",
-                        acc=p_acc,
-                        out_dtype=torch.float32,
-                    )
-                p_up, p_gate = up_gate(p_acc)
-                p_packed, p_bs = swiglu_nvfp4(p_up * p_alpha, p_gate * p_alpha, p_gs)
-                activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = p_packed
-                activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_bs
-        else:
-            p_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
-            p_counts = popcount(p_words)
-            p_before = hl.cumsum(p_counts, dim=0) - p_counts
-            p_distinct = torch.sum(p_counts)
-            p_gs = hl.load(scales, [1])
-            if p_j.begin < p_distinct:
-                p_expert = _expert_of(p_words, p_counts, p_before, p_j.begin)
-                p_alpha = alpha1[p_expert]
-                p_acc = hl.zeros([128, p_t], dtype=torch.float32)
-                for p_s in hl.tile(w13_steps, block_size=1):
-                    p_acc = hl.dot_scaled(
-                        w13_view[
-                            p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
-                        ],
-                        scale_tile(
-                            w13_scale[
-                                p_expert, p_tile.begin * w13_steps + p_s.begin, :, :
-                            ]
-                        ),
-                        "e2m1",
-                        input_q_steps[p_t, p_s.begin, :].T,
-                        input_scale_steps[p_t, p_s.begin, :],
-                        "e2m1",
-                        acc=p_acc,
-                        out_dtype=torch.float32,
-                    )
-                p_up, p_gate = up_gate(p_acc)
-                p_packed, p_bs = swiglu_nvfp4(p_up * p_alpha, p_gate * p_alpha, p_gs)
-                activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = p_packed
-                activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_bs
 
     # 6. shared activation per (token, 128 intermediates): the gate / up
     # partials in chunk order, BF16 (DeepGEMM's output), SiLU(gate) * up in BF16
@@ -619,15 +596,16 @@ def ml4_moe_tp4(
             )
 
     # 7. shared down: 128-row tiles over the full K -> the shared output (BF16)
-    for sd_tile in hl.tile(w2_tiles, block_size=1):
-        sd_acc = hl.zeros([128, mx_rows], dtype=torch.float32)
+    # (per row block of 64 past 64 rows)
+    for sd_tile, sd_r in hl.tile([w2_tiles, mx_rows], block_size=[1, srb]):
+        sd_acc = hl.zeros([128, sd_r], dtype=torch.float32)
         for sd_s in hl.tile(sd_steps, block_size=1):
             sd_acc = hl.dot_scaled(
                 sw2_view[sd_tile.begin * 128 + hl.arange(128), sd_s.begin, :],
                 _scale_tile(sw2_mx[sd_tile.begin, sd_s.begin, :, :], 2),
                 "e4m3",
-                sact_q_steps[:, sd_s.begin, :].permute(1, 0),
-                sact_s[sd_s.begin, :, :].reshape(mx_rows, 8),
+                sact_q_steps[sd_r, sd_s.begin, :].permute(1, 0),
+                sact_s_blocks[sd_s.begin, sd_r.begin // srb, :, :].reshape(srb, 8),
                 "e4m3",
                 acc=sd_acc,
                 out_dtype=torch.float32,
@@ -636,12 +614,83 @@ def ml4_moe_tp4(
         hl.store(
             shared_output,
             [
-                hl.arange(mx_rows)[:, None],
+                sd_r.index[:, None],
                 (sd_tile.begin * 128 + hl.arange(128))[None, :],
             ],
             sd_rows,
-            extra_mask=(hl.arange(mx_rows) < tokens)[:, None],
+            extra_mask=(sd_r.index < tokens)[:, None],
         )
+
+    # 5. routed W13 per (row tile, distinct expert): the window's j-th distinct
+    # expert (ascending ids), one 128-row tile over the full K, then SwiGLU and
+    # the NVFP4 activation of its 64 intermediates for every window token.
+    # Tiles first: an expert's tiles go to different workers, the live slots
+    # lead.
+    # (Packed per (row tile, chunk slot) over the chunk's packed rows.)
+    for p_tile, p_t, p_j in hl.tile(
+        [w13_tiles, lane_n, slot_n], block_size=[1, lane_block, 1]
+    ):
+        if packed:
+            p_gs = hl.load(scales, [1])
+            if hl.load(slot_count, [p_j.begin]) > 0:
+                p_expert = hl.load(slot_expert, [p_j.begin])
+                p_row = p_expert * (stage_lanes // chunk) + hl.load(
+                    slot_chunk, [p_j.begin]
+                )
+                p_alpha = alpha1[p_expert]
+                p_acc = hl.zeros([128, p_t], dtype=torch.float32)
+                for p_s in hl.tile(w13_steps, block_size=1):
+                    p_acc = hl.dot_scaled(
+                        w13_view[
+                            p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
+                        ],
+                        scale_tile(
+                            w13_scale[
+                                p_expert, p_tile.begin * w13_steps + p_s.begin, :, :
+                            ]
+                        ),
+                        "e2m1",
+                        packed_q_steps[p_row, p_t, p_s.begin, :].T,
+                        packed_scale_steps[p_row, p_t, p_s.begin, :],
+                        "e2m1",
+                        acc=p_acc,
+                        out_dtype=torch.float32,
+                    )
+                p_up, p_gate = up_gate(p_acc)
+                p_packed, p_bs = swiglu_nvfp4(p_up * p_alpha, p_gate * p_alpha, p_gs)
+                activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = p_packed
+                activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_bs
+        else:
+            p_words = hl.reduce(operator.or_, token_experts[:, :], dim=0)
+            p_counts = popcount(p_words)
+            p_before = hl.cumsum(p_counts, dim=0) - p_counts
+            p_distinct = torch.sum(p_counts)
+            p_gs = hl.load(scales, [1])
+            if p_j.begin < p_distinct:
+                p_expert = _expert_of(p_words, p_counts, p_before, p_j.begin)
+                p_alpha = alpha1[p_expert]
+                p_acc = hl.zeros([128, p_t], dtype=torch.float32)
+                for p_s in hl.tile(w13_steps, block_size=1):
+                    p_acc = hl.dot_scaled(
+                        w13_view[
+                            p_expert, p_tile.begin * 128 + hl.arange(128), p_s.begin, :
+                        ],
+                        scale_tile(
+                            w13_scale[
+                                p_expert, p_tile.begin * w13_steps + p_s.begin, :, :
+                            ]
+                        ),
+                        "e2m1",
+                        input_q_steps[p_t, p_s.begin, :].T,
+                        input_scale_steps[p_t, p_s.begin, :],
+                        "e2m1",
+                        acc=p_acc,
+                        out_dtype=torch.float32,
+                    )
+                p_up, p_gate = up_gate(p_acc)
+                p_packed, p_bs = swiglu_nvfp4(p_up * p_alpha, p_gate * p_alpha, p_gs)
+                activation_q_groups[p_j.begin, p_t, p_tile.begin, :, :] = p_packed
+                activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_bs
 
     # 8. routed W2 per (part, distinct expert): 128-row tiles of 3 K steps for
     # every window token that picked the expert, stored in the token's row of
@@ -654,7 +703,10 @@ def ml4_moe_tp4(
             q_count = hl.load(slot_count, [q_j.begin])
             if q_count > 0:
                 q_expert = hl.load(slot_expert, [q_j.begin])
-                q_row = slot_rows[q_j.begin, q_t]
+                q_row = hl.load(
+                    stage_rows,
+                    [q_expert, hl.load(slot_chunk, [q_j.begin]) * chunk + q_t.index],
+                )
                 q_live = q_t.index < q_count
                 q_alpha = alpha2[q_expert]
                 for q_n in hl.tile(w2_part_tiles, block_size=1):
@@ -792,11 +844,11 @@ RING_LOADS = frozenset(
         "sw13_view",
         "sw13_mx",
         "xq8_steps",
-        "xs8",
+        "xs8_blocks",
         "sw2_view",
         "sw2_mx",
         "sact_q_steps",
-        "sact_s",
+        "sact_s_blocks",
     ]
 )
 
@@ -822,7 +874,25 @@ def mk_config(bound) -> helion.Config:
     )
 
 
-def _routed_scratch(z, tokens: int, hidden: int, N: int) -> dict[str, torch.Tensor]:
+@functools.cache
+def _staging(device: torch.device, lanes: int, hidden: int) -> dict[str, torch.Tensor]:
+    """The packed mode's per-(expert, position) staging, shared by the windows of
+    the same lanes (every launch rewrites what it reads)."""
+    E = ROUTE_LANES
+    return {
+        "stage_rows": torch.zeros(E, lanes, dtype=torch.int32, device=device),
+        "packed_q": torch.zeros(
+            E, lanes, hidden // 2, dtype=torch.uint8, device=device
+        ),
+        "packed_scale": torch.zeros(
+            E, lanes, hidden // 16, dtype=torch.float8_e4m3fn, device=device
+        ),
+    }
+
+
+def _routed_scratch(
+    z, device: torch.device, tokens: int, hidden: int, N: int
+) -> dict[str, torch.Tensor]:
     """The routed GEMMs' activation slots and (packed) chunk tables."""
     u8, e4m3, i32 = torch.uint8, torch.float8_e4m3fn, torch.int32
     if not packed(tokens):
@@ -830,8 +900,9 @@ def _routed_scratch(z, tokens: int, hidden: int, N: int) -> dict[str, torch.Tens
             "activation_q": z(slots(tokens), tokens, N // 2, dtype=u8),
             "activation_scale": z(slots(tokens), tokens, N // 16, dtype=e4m3),
             "slot_expert": z(1, dtype=i32),
+            "slot_chunk": z(1, dtype=i32),
             "slot_count": z(1, dtype=i32),
-            "slot_rows": z(1, CHUNK, dtype=i32),
+            "stage_rows": z(1, CHUNK, dtype=i32),
             "packed_q": z(1, CHUNK, hidden // 2, dtype=u8),
             "packed_scale": z(1, CHUNK, hidden // 16, dtype=e4m3),
         }
@@ -840,10 +911,9 @@ def _routed_scratch(z, tokens: int, hidden: int, N: int) -> dict[str, torch.Tens
         "activation_q": z(c, CHUNK, N // 2, dtype=u8),
         "activation_scale": z(c, CHUNK, N // 16, dtype=e4m3),
         "slot_expert": z(c, dtype=i32),
+        "slot_chunk": z(c, dtype=i32),
         "slot_count": z(c, dtype=i32),
-        "slot_rows": z(c, CHUNK, dtype=i32),
-        "packed_q": z(c, CHUNK, hidden // 2, dtype=u8),
-        "packed_scale": z(c, CHUNK, hidden // 16, dtype=e4m3),
+        **_staging(device, lanes(tokens), hidden),
     }
 
 
@@ -872,7 +942,7 @@ def scratch(device: torch.device, tokens: int, hidden: int) -> dict[str, torch.T
         "shared_partials": z(SHARED_CHUNKS, mx, 2 * SI),
         "sact_q": z(mx, SI, dtype=e4m3),
         "sact_s": z(SI // 256, 8, mx, dtype=u8),
-        **_routed_scratch(z, tokens, hidden, N),
+        **_routed_scratch(z, device, tokens, hidden, N),
         "routed_output": z(
             parts, TOP_K, tokens, W2_PART_TILES * 128, dtype=torch.bfloat16
         ),
@@ -897,8 +967,9 @@ SCRATCH_A = (
     "activation_q",
     "activation_scale",
     "slot_expert",
+    "slot_chunk",
     "slot_count",
-    "slot_rows",
+    "stage_rows",
     "packed_q",
     "packed_scale",
     "routed_output",
@@ -951,7 +1022,9 @@ def compile_kernel(args: tuple):
 # ---------------------------- check and timing (torch.distributed.run)
 
 # The served verify windows: 4 rows a request (DSpark gamma 3 + 1), 1-16 requests.
-TOKENS = tuple(int(t) for t in os.environ.get("TOKENS", "4,8,16,32,64").split(","))
+TOKENS = tuple(
+    int(t) for t in os.environ.get("TOKENS", "4,8,16,32,64,128,256").split(",")
+)
 # Distinct experts of a window per row count (uniform routing: ~15.3 at 4 rows,
 # ~28 at 8, ~51 at 16, ~81 at 32, ~111 at 64; at most 4 a row).
 DISTINCT = {
@@ -983,8 +1056,9 @@ def dense_activation(sc: dict, tokens: int, nd: int) -> tuple:
         n = int(sc["slot_count"][c])
         if n == 0:
             continue
-        j = rank[int(sc["slot_expert"][c])]
-        rows = sc["slot_rows"][c, :n].long() % tokens
+        e, ch = int(sc["slot_expert"][c]), int(sc["slot_chunk"][c])
+        j = rank[e]
+        rows = sc["stage_rows"][e, 16 * ch : 16 * ch + n].long() % tokens
         q[j, rows] = aq[c, :n]
         s[j, rows] = as_[c, :n]
     return q, s
