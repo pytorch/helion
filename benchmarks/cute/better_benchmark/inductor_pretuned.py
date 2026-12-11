@@ -121,8 +121,9 @@ def matching_entry(
 ) -> dict[str, Any] | None:
     """The entry whose key matches ``key_fields`` on MATCHED_FIELDS, the
     fields of a cache key as ``LocalAutotuneCache.put`` records them (each
-    field's str); None when none does. Entries that match but name different
-    configs are an error: they cannot tell which one to pin."""
+    field's text, ``CacheKeyBase.field_text``); None when none does. Entries
+    that match but name different configs are an error: they cannot tell
+    which one to pin."""
     found = [
         entry
         for entry in entries
@@ -153,7 +154,7 @@ def configs_from(
     original = local_cache.LocalAutotuneCache.get
 
     def get(self: local_cache.LocalAutotuneCache) -> local_cache.Config | None:
-        fields = {k: str(getattr(self.key, k)) for k in MATCHED_FIELDS}
+        fields = {k: self.key.field_text(k) for k in MATCHED_FIELDS}
         entry = matching_entry(entries, fields)
         if entry is not None:
             self._validate_config_policy(entry)

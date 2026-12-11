@@ -4614,6 +4614,85 @@ def test_text_of_a_default_that_shares_or_holds_itself() -> None:
     assert text_of(back).endswith(", (), (_SeenKey(2 up),), ()),))")
 
 
+def test_text_that_outlives_the_process_has_no_address_of_a_function() -> None:
+    """What outlives the process (the autotune cache's file name and the
+    text that its entry stores, a warm start) reads a key's text with each
+    object that prints its address, but that another process has as well,
+    printed by what the two share (``_persistent_key_text``): a code object
+    by its contents, a function by its name and its code's contents, a
+    built-in method of a type by its name. So the text of a function
+    argument whose cells and defaults hold functions has no address, and
+    copies of its functions at other addresses print alike. A value keyed
+    by its identity keeps its address. A set prints two functions of one
+    name in the order of their contents, not of their addresses."""
+    x = torch.empty(8)
+    lasting_text = kernel_module._persistent_key_text
+
+    def lasting(fn: object) -> str:
+        key = _dynamic_add_scalar.specialization_key((x, fn))
+        return lasting_text(str(key), key)
+
+    def copy(function: types.FunctionType) -> types.FunctionType:
+        return types.FunctionType(
+            function.__code__.replace(),
+            function.__globals__,
+            function.__name__,
+            function.__defaults__,
+            function.__closure__,
+        )
+
+    helper, _ = _adding(2)
+    defaults: dict[str, Callable[[types.FunctionType], object]] = {
+        "a function": lambda f: f,
+        "a closure in a list": lambda f: [helper, f],
+        "a tuple of functions": lambda f: (f, _plus_two),
+        "a partial": lambda f: functools.partial(f, 2),
+        "a built-in method of a type": lambda f: (torch.relu, f),
+    }
+    for name, default_of in defaults.items():
+        fn = _with_default(default_of(_plus_one))
+        text = lasting(fn)
+        assert " at 0x" not in text, (name, text)
+        assert lasting(copy(_with_default(default_of(copy(_plus_one))))) == text
+        assert lasting(_with_default(default_of(_plus_two))) != text, name
+    assert "<built-in method torch._VariableFunctionsClass.relu>" in lasting(
+        _with_default(torch.relu)
+    )
+    # A built-in method of an object and an object that compares by its
+    # identity: no other process has them.
+
+    class Opaque:
+        pass
+
+    for default in ([].append, Opaque()):
+        assert repr(default) in lasting(_with_default(default)), default
+    # Two lambdas in a set, behind holders whose repr does not show them,
+    # as copies at addresses in either order (made in either order until
+    # each order is seen): one text.
+    one, two = (lambda t: t + 1), (lambda t: t + 2)
+    made: list[tuple[types.FunctionType, types.FunctionType]] = []
+    orders: dict[bool, tuple[types.FunctionType, types.FunctionType]] = {}
+    while len(orders) < 2 and len(made) < 100:
+        if len(made) % 2:
+            later, earlier = copy(two), copy(one)
+            made.append((earlier, later))
+        else:
+            made.append((copy(one), copy(two)))
+        first, second = made[-1]
+        orders.setdefault(id(first.__code__) < id(second.__code__), made[-1])
+    assert len(orders) == 2
+    texts = {
+        lasting(_with_default(frozenset({_Unprinted(first), _Unprinted(second)})))
+        for first, second in orders.values()
+    }
+    assert len(texts) == 1, texts
+    (text,) = texts
+    first_code, second_code = sorted(
+        kernel_module._code_text(f.__code__) for f in (one, two)
+    )
+    assert text.index(first_code) < text.index(second_code)
+
+
 @pytest.mark.parametrize("kind", ["boolean", "threads", "boolean_threads_high"])
 @onlyBackends(["triton", "cute"])
 def test_constexpr_container_persistent_keys_are_structural(kind):

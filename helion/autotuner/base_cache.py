@@ -122,13 +122,35 @@ def triton_key_wrapper() -> str:
     return hashlib.sha256(full_key.encode("utf-8")).hexdigest()
 
 
+def _field_text(value: object) -> str:
+    """The str of a cache key's field as a cache writes it beside its entry
+    and compares it with what another process wrote: as ``stable_hash``
+    reads the field (``_persistent_key_text``)."""
+    from ..runtime.kernel import _persistent_key_text
+
+    return _persistent_key_text(str(value), value)
+
+
 class CacheKeyBase:
     """
     Base class to provide utility functions to all cache key dataclasses
     """
 
     def stable_hash(self) -> str:
-        return hashlib.sha256(repr(self).encode("utf-8")).hexdigest()
+        """SHA-256 of the key's repr, with each object that prints its
+        address but that another process has as well (the code object of a
+        function argument) printed by what the two share
+        (``_persistent_key_text``), so the key hashes alike in every
+        process. A key without such an object hashes its repr as it is."""
+        from ..runtime.kernel import _persistent_key_text
+
+        text = _persistent_key_text(repr(self), self)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def field_text(self, name: str) -> str:
+        """The str of field ``name`` as a cache writes it beside its entry
+        (``_field_text``)."""
+        return _field_text(getattr(self, name))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -441,8 +463,8 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                     print(f"\n[Entry {i}] {desc}", file=sys.stderr)
                     print("  Key differences:", file=sys.stderr)
                     has_diff = False
-                    for field_name in vars(current_key):
-                        current_val = str(getattr(current_key, field_name))
+                    for field_name, value in vars(current_key).items():
+                        current_val = _field_text(value)
                         cached_val = str(getattr(cached_key, field_name, "<missing>"))
                         if current_val != cached_val:
                             has_diff = True
