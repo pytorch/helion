@@ -485,6 +485,32 @@ def _(node: torch.fx.Node) -> int:
     return 0  # loads are always masked to 0
 
 
+def _ref_gather_source(
+    tensor: torch.Tensor, index: list[object]
+) -> tuple[torch.Tensor, list[object], bool]:
+    """The tensor and the index a masked load gathers through, and whether an
+    integer of ``index`` addresses an empty dim of ``tensor``.
+
+    An index tensor or an integer into an empty dim is out of bounds at every
+    element, so the load masks every element it reads, but the gather that the
+    mask selects from needs an element to read in that dim: the source is then
+    zeros with each such dim widened to one, and an integer into it reads its
+    only element.
+    """
+    shape = list(tensor.shape)
+    index = list(index)
+    integer_out = False
+    for d, idx in enumerate(index):
+        if d < len(shape) and shape[d] == 0 and isinstance(idx, (torch.Tensor, int)):
+            shape[d] = 1
+            if not isinstance(idx, torch.Tensor):
+                index[d] = 0
+                integer_out = True
+    if shape == list(tensor.shape):
+        return tensor, index, False
+    return tensor.new_zeros(shape), index, integer_out
+
+
 # TODO(joydddd): Add support for stack tensor in ref mode.
 @_decorators.ref(load)
 def _(
@@ -517,22 +543,28 @@ def _(
     broadcast = _ref_broadcast_indices(tensor, index)
     if broadcast is not None:
         # Clamp each index tensor; an element it had to clamp reads as masked.
-        valid_mask = extra_mask
+        source, broadcast, integer_out = _ref_gather_source(tensor, broadcast)
+        valid_mask = (
+            torch.zeros_like(extra_mask, dtype=torch.bool)
+            if integer_out
+            else extra_mask
+        )
         for dim, idx in enumerate(broadcast):
             if isinstance(idx, torch.Tensor):
                 valid_mask = valid_mask & (idx >= 0) & (idx < tensor.shape[dim])
-                broadcast[dim] = idx.clamp(0, tensor.shape[dim] - 1)
+                broadcast[dim] = idx.clamp(0, source.shape[dim] - 1)
         # pyrefly: ignore [bad-index]
-        return torch.where(valid_mask, tensor[tuple(broadcast)], result)
+        return torch.where(valid_mask, source[tuple(broadcast)], result)
 
     index = slice_indices(
         tensor, [idx.index if isinstance(idx, RefTile) else idx for idx in index]
     )
     # Process indices: clamp tensor indices
+    source, index, integer_out = _ref_gather_source(tensor, index)
     orig_indices, safe_indices, is_tensor_mask = [], [], []
     for i, idx in enumerate(index):
         if isinstance(idx, torch.Tensor):
-            dim_size = tensor.shape[i] if i < len(tensor.shape) else tensor.numel()
+            dim_size = source.shape[i] if i < len(source.shape) else source.numel()
             orig_indices.append(idx)
             safe_indices.append(torch.clamp(idx, 0, dim_size - 1))
             is_tensor_mask.append(True)
@@ -559,12 +591,16 @@ def _(
                 broadcast_indices.append(new_idx)
             else:
                 broadcast_indices.append(idx)
-        values = tensor[tuple(broadcast_indices)]
+        values = source[tuple(broadcast_indices)]
     else:
-        values = tensor[tuple(safe_indices)]
+        values = source[tuple(safe_indices)]
 
     # Build validity mask
-    valid_mask = extra_mask.clone()
+    valid_mask = (
+        torch.zeros_like(extra_mask, dtype=torch.bool)
+        if integer_out
+        else extra_mask.clone()
+    )
     for i, (orig_idx, is_tensor) in enumerate(
         zip(orig_indices, is_tensor_mask, strict=False)
     ):
