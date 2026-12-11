@@ -13,8 +13,8 @@ positionally in the order ``inputs`` returns them:
   ``torch_compile`` compiles.
 - ``helion(*inputs)``: for a nightly kernel, the Helion example the
   dashboard runs (int4_gemm's copy of it in ``_int4_gemm_metal.py``); for
-  an LLM operator, kernels of ``_llm_kernels.py`` (qmm_affine4's of
-  ``_affine_qmm_rounded.py``).
+  an LLM operator, kernels of ``_llm_kernels.py`` (qmm_affine4's and
+  qmv_affine4's of ``_affine_qmm_rounded.py``).
 - ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
   provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
@@ -27,15 +27,30 @@ returns the gradients directly.  ``HELION_KERNELS`` lists the Helion kernels
 Deliberate differences from the dashboard: forward inputs do not require
 grad (TritonBench's do, which adds autograd bookkeeping to eager calls);
 ``eager`` is the example's baseline rather than TritonBench's (e.g. softmax's
-is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written); and
+is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written); the
+``helion`` of gemm, layer_norm, rms_norm, rope and softmax calls the
+example's forward kernel itself (``matmul``, ``layer_norm_fwd``,
+``rms_norm_fwd``, ``rope_fwd``, ``softmax_two_pass``) rather than its
+``torch.autograd.Function`` wrapper, as ``eager`` and ``mlx`` call plain ops,
+while layer_norm-bwd and rms_norm-bwd keep the wrapper, which the harness
+differentiates; and
 every kernel uses the same timing budgets, where ``benchmarks/run.py`` raises
 gemm's ``--rep`` to 3000 ms; and grouped_gemm's ``helion`` runs a kernel of
 this package (``_grouped_gemm_grid``) rather than the example's, so that its
-config chooses the launch (see ``grouped_gemm.py``); qmm_affine4's runs
+config chooses the launch, and it reads the groups' row offsets as an
+input built outside timing (see ``grouped_gemm.py``); qmm_affine4's runs
 ``_affine_qmm_rounded`` rather than the LLM study's ``affine_qmm``, so that
-its many-row cells multiply fp16 operands as MLX's do (see its docstring);
-and int4_gemm's runs ``_int4_gemm_metal``, the example's kernel without the
-zero fill of its output.
+its cells of 4 rows or more multiply fp16 operands as MLX's do on an M5 and
+its 1-row cells take a mat-vec form as MLX's do (see its docstring);
+qmv_affine4's runs that kernel too rather than the LLM study's
+``affine_qmv``, so that its 4-row cells leave the mat-vec form as MLX's
+dispatch does (see ``qmv_affine4.py``); int4_gemm's runs
+``_int4_gemm_metal``, the example's kernel without the zero fill of its
+output; and q6k_matmul's ``q6k_qmm`` takes the LLM study's form, weights
+rounded to fp16, only from two rows, and at one row keeps every product
+exact and scales each 16-weight group's float32 sum once, as its llama.cpp
+baseline's mat-vec keeps them exact and scales partial sums (see its
+docstring).
 """
 
 from __future__ import annotations

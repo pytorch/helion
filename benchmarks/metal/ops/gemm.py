@@ -10,7 +10,6 @@ from helion._testing import import_example
 
 _examples_matmul = import_example("matmul")
 matmul = _examples_matmul.matmul
-matmul_autograd = _examples_matmul.matmul_autograd
 
 if TYPE_CHECKING:
     import mlx.core as mx
@@ -40,7 +39,7 @@ def eager(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def helion(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    return matmul_autograd(a, w)
+    return matmul(a, w)
 
 
 def mlx(a: mx.array, w: mx.array) -> mx.array:
