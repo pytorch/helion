@@ -4932,7 +4932,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         to-code-specializes-sizes-for-later-configs and
         render-history-changes-source).
 
-        On the others (Triton) the kernel loaded from ``code`` is the one
+        On the others (Triton, Gluon) the kernel loaded from ``code`` is the one
         that runs wherever it stays in the compile cache, like one rendered
         here (the ephemeral cache of :meth:`autotune` still evicts the
         winner, which is rendered again). ``code`` then has to be the source

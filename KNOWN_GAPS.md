@@ -9719,8 +9719,8 @@ these labelled lines.
   rendered again where its source came from a render worker of a backend
   whose renders register specializations (CuTe). Where the timed kernel
   stays in the compile cache (a config that CuTe rendered in the parent,
-  or one that Triton loaded from a render worker's source), it is the one
-  that runs.
+  or one that Triton or Gluon loaded from a render worker's source), it is
+  the one that runs.
   A render worker's source is the render in the parent's state at the
   worker's fork, and what the worker's render records is lost with it. The
   parent's state therefore stays where it was while workers render, and
@@ -9732,11 +9732,11 @@ these labelled lines.
   `render_pool.RenderAhead` can hand out a worker's source only when it is
   the one the parent would render at that point (`shape_state`,
   `render_pool.shape_env_state`), for a consumer that keeps the kernel it
-  loads from that source. The Triton search asks for it: a config whose
-  worker source is not that one is rendered in the parent, so a batch has
-  the sources, and the parent the state, of a batch rendered in turn
-  without workers, and workers add nothing to the gap there. The CuTe
-  search does not ask for it, because
+  loads from that source. The Triton and Gluon searches ask for it: a
+  config whose worker source is not that one is rendered in the parent,
+  so a batch has the sources, and the parent the state, of a batch
+  rendered in turn without workers, and workers add nothing to the gap
+  there. The CuTe search does not ask for it, because
   every config the parent then rendered itself would move the state under
   the sources already timed. That check also counts the reduction blocks a
   render allocates with static shapes (Triton's tensor-descriptor check,

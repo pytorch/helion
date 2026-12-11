@@ -18,7 +18,12 @@ device before forking (:meth:`CudaDeviceFacts.capture`) and the child serves
 them from that snapshot (:meth:`CudaDeviceFacts.install`). Any other CUDA
 call in a child still fails loudly; the parent then renders that config
 itself, so a new CUDA dependency in code generation degrades to the serial
-path rather than to wrong code. Code generation is a function of the config
+path rather than to wrong code. That holds only while code generation does
+not take the failure for an answer: a query whose ``RuntimeError`` means the
+device refuses (the cluster capacity of Gluon's dsmem transports) would turn
+torch's refusal in the child into another config's source, so the backend
+captures its answers before the fork as well and serves them in the child
+(``Backend.render_worker_setup``). Code generation is a function of the config
 and of the bound kernel's state, so a worker's source is the source the
 parent would generate at the moment of the fork; the facts it records on
 the kernel stay in the child, but for what the backend sends with the
@@ -48,7 +53,7 @@ to-code-specializes-sizes-for-later-configs; a render that compares a size
 with 1 leaves its answer there in the same way
 (render-history-changes-source).
 
-On the others (Triton) the backend's hooks register nothing, and the kernel
+On the others (Triton, Gluon) the backend's hooks register nothing, and the kernel
 loaded from a worker's source is the one that runs wherever it stays cached,
 like one rendered in the parent (``Backend.render_registers_specializations``);
 the parent publishes the guard facts when it loads the source. For them the
@@ -64,9 +69,9 @@ ephemeral compile cache still evicts the winner of a
 that renders the selected config again is not given the check: every stale
 config would move the parent's state under the sources already timed.
 
-Triton, which has a precompile pool, renders a batch in these workers too,
-ahead of the precompiles: a megakernel's code generation takes a second or
-more per config. The workers serve kernels on NVIDIA GPUs only; kernels on
+Triton and Gluon, which have a precompile pool, render a batch in these
+workers too, ahead of the precompiles: a megakernel's code generation takes
+a second or more per config. The workers serve kernels on NVIDIA GPUs only; kernels on
 other devices (ROCm, XPU, MTIA, CPU) render in the parent.
 """
 
@@ -232,9 +237,11 @@ def _render_in_child(
     facts: CudaDeviceFacts | None,
     result_path: str,
     shape_state: Callable[[BoundKernel], object] | None = None,
+    setup: Callable[[], None] | None = None,
 ) -> None:
     """Fork target: render ``config`` and leave the source at ``result_path``,
-    with the kernel's ``shape_state`` after the render."""
+    with the kernel's ``shape_state`` after the render. ``setup`` is the
+    backend's own (``Backend.render_worker_setup``)."""
     global _in_render_worker
     _in_render_worker = True
     isolate_forked_worker()
@@ -249,6 +256,8 @@ def _render_in_child(
     try:
         if facts is not None:
             facts.install()
+        if setup is not None:
+            setup()
         started = time.perf_counter()
         with capture_output() as captured:
             code = kernel.to_triton_code(
@@ -508,7 +517,9 @@ class RenderAhead:
     now both equal the parent's state at the fork; otherwise the future is
     ``stale`` and has no source.
     When a worker cannot be forked (an OS limit, a daemonic
-    parent that may not have children, ...) its future and the ones that
+    parent that may not have children, ...), or the backend cannot
+    prepare what the workers serve (``Backend.render_worker_setup``), its
+    future and the ones that
     have no worker yet turn ``unavailable``; whatever a future's status,
     the consumer still compiles the config in-process, loading the
     worker's source when there is one.
@@ -532,6 +543,11 @@ class RenderAhead:
         self.shape_state = shape_state
         self.jobs = max(1, jobs)
         self.facts = facts
+        # The backend's own answers for the workers
+        # (``Backend.render_worker_setup``), asked for when the batch starts
+        # its first worker: a batch may start none.
+        self._setup: Callable[[], None] | None = None
+        self._setup_asked = False
         self.log = log
         if needs_worker is None:
             needs_worker = [True] * len(configs)
@@ -545,7 +561,8 @@ class RenderAhead:
             for config, worker in zip(configs, needs_worker, strict=True)
         ]
         self._next = 0
-        # ``unavailable``: a fork failed, no more workers for this kernel;
+        # ``unavailable``: a fork or the backend's setup failed, no more
+        # workers for this kernel;
         # ``closed``: the consumer is done with this batch.
         self.unavailable = False
         self.closed = False
@@ -616,6 +633,16 @@ class RenderAhead:
     def _start(self, future: RenderFuture) -> None:
         if self.shape_state is not None:
             future.forked_shape_state = self.shape_state(self.kernel)
+        if not self._setup_asked:
+            try:
+                self._setup = self.kernel.env.backend.render_worker_setup(self.kernel)
+            except Exception as error:
+                self._give_up(
+                    "Could not prepare the render workers "
+                    f"({type(error).__name__}: {error})"
+                )
+                return
+            self._setup_asked = True
         try:
             worker = SupervisedWorker(
                 "fork",
@@ -626,6 +653,7 @@ class RenderAhead:
                     self.facts,
                     future.result_path,
                     self.shape_state,
+                    self._setup,
                 ),
             )
         except Exception as error:

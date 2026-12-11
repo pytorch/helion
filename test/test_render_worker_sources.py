@@ -6,13 +6,18 @@ only, on kernels bound on CPU."""
 from __future__ import annotations
 
 import contextlib
+import os
+import sys
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import sympy
 import torch
 
 import helion
+from helion._compat import gluon_api_available
 from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
@@ -20,9 +25,17 @@ from helion._testing import skipIfTileIR
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.gluon_kernels import dot_mm
+from helion._testing.gluon_kernels import scale_then_wx
+from helion._testing.gluon_kernels import split_k_parts
 from helion._testing.render_workers import render_all
+from helion._testing.triton_codegen import GLUON_RING_CONFIG
+from helion._testing.triton_codegen import gluon_cpu_codegen
+from helion._testing.triton_codegen import gluon_tail_ring_config
 from helion.autotuner import render_pool
+from helion.autotuner.logger import AutotuningLogger
 import helion.language as hl
+from helion.runtime.triton import launcher
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -302,3 +315,311 @@ class TestRenderWorkerSources(TestCase):
             render_pool.shape_env_state(pooled),  # pyrefly: ignore[bad-argument-type]
             render_pool.shape_env_state(serial),  # pyrefly: ignore[bad-argument-type]
         )
+
+
+def _bind_gluon(kernel: object, args: tuple[object, ...]) -> object:
+    """A binding of its own for ``kernel``'s function on the gluon backend:
+    the kernel itself gives one binding for equal arguments, to every test of
+    the process."""
+    fresh = helion.kernel(kernel.fn, static_shapes=True, backend="gluon")  # pyrefly: ignore[missing-attribute, no-matching-overload]
+    return fresh.bind(args)
+
+
+def _bind_split_k_parts(splits: int) -> object:
+    """``split_k_parts`` over 16 blocks: its one dsmem candidate travels in
+    clusters of ``splits`` CTAs."""
+    x = torch.empty([16, 1024], dtype=torch.bfloat16)
+    w4 = torch.empty([16, 8, 64, 128], dtype=torch.bfloat16)
+    return _bind_gluon(split_k_parts, (x, w4, torch.zeros([splits, 16, 1024])))
+
+
+def _render_pooled(
+    pooled: object, configs: list[helion.Config]
+) -> tuple[list[str], list[str]]:
+    """``configs`` rendered by a pool on ``pooled``, the parent rendering
+    what a worker gave no source for: the sources and the workers' statuses."""
+    statuses: list[str] = []
+    sources: list[str] = []
+
+    def take(index: int, future: RenderFuture) -> None:
+        statuses.append(future.status)
+        if future.status == "ok":
+            assert future.code is not None
+            sources.append(future.code)
+        else:
+            sources.append(pooled.to_triton_code(configs[index]))  # pyrefly: ignore[missing-attribute]
+
+    render_all(
+        pooled,
+        configs,
+        timeout=120,
+        each=take,
+        shape_state=render_pool.shape_env_state,
+    )
+    return sources, statuses
+
+
+def _render_both(
+    serial: object, pooled: object, configs: list[helion.Config]
+) -> tuple[list[str], list[str], list[str]]:
+    """``configs`` rendered in turn on ``serial`` and then by a pool on
+    ``pooled`` (``_render_pooled``): the sources of each, and the workers'
+    statuses."""
+    expected = [serial.to_triton_code(config) for config in configs]  # pyrefly: ignore[missing-attribute]
+    return expected, *_render_pooled(pooled, configs)
+
+
+@onlyBackends(["triton"])
+@skipIfTileIR("the Gluon kernels are bound in the Triton lane")
+@skipIfRefEager("Rendering requires compilation, not supported in ref eager mode")
+@pytest.mark.skipif(not gluon_api_available(), reason="needs Triton's Gluon API")
+class TestGluonRenderWorkerSources(TestCase):
+    """Gluon source for a modeled sm100 target (``gluon_cpu_codegen``), which
+    the forked workers inherit; CUDA is hidden as in ``_cpu_codegen``."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(gluon_cpu_codegen())
+        stack.enter_context(patch("torch.cuda.is_available", return_value=False))
+
+    def test_backend_takes_the_sources_of_its_workers(self) -> None:
+        backend = _bind_split_k_parts(2).env.backend  # pyrefly: ignore[missing-attribute]
+        self.assertEqual(backend.name, "gluon")
+        self.assertTrue(backend.supports_parallel_render())
+        self.assertFalse(backend.render_registers_specializations())
+        # A backend derived from Gluon's has to say so for its own hooks.
+        plugin = type("PluginBackend", (type(backend),), {})()
+        self.assertFalse(plugin.supports_parallel_render())
+        self.assertTrue(plugin.render_registers_specializations())
+
+    def test_sources_match_a_batch_in_turn(self) -> None:
+        # A single matmul and a two-root megakernel, each with its ring
+        # (producer and MMA partitions, the software pipeline) and without:
+        # the batch has the sources, and the parent the state, of a batch
+        # rendered in turn, and every source is a worker's.
+        bf16 = torch.bfloat16
+        mm_args = (torch.empty(256, 256, dtype=bf16), torch.empty(256, 256, dtype=bf16))
+        wx_args = (
+            torch.empty(64, 1024, dtype=bf16),
+            torch.empty(1024, 1024, dtype=bf16),
+        )
+        for kernel, args, ring in (
+            (
+                dot_mm,
+                mm_args,
+                lambda bound: {**GLUON_RING_CONFIG, "block_sizes": [64, 64, 64]},
+            ),
+            (scale_then_wx, wx_args, gluon_tail_ring_config),
+        ):
+            with self.subTest(kernel=kernel.name):
+                serial = _bind_gluon(kernel, args)
+                pooled = _bind_gluon(kernel, args)
+                self.assertIsNot(serial, pooled)
+                base = ring(serial)
+                configs = [
+                    helion.Config(**base),  # pyrefly: ignore[bad-argument-type]
+                    helion.Config(**{**base, "num_warps": 8}),  # pyrefly: ignore[bad-argument-type]
+                    helion.Config(**{**base, "num_stages": 3}),  # pyrefly: ignore[bad-argument-type]
+                    helion.Config(**{**base, "num_stages": 1}),  # pyrefly: ignore[bad-argument-type]
+                    serial.config_spec.default_config(),
+                ]
+                expected, sources, statuses = _render_both(serial, pooled, configs)
+                self.assertEqual(sources, expected)
+                self.assertEqual(statuses, ["ok"] * len(configs))
+                self.assertEqual(len(set(expected)), len(configs))
+                self.assertIn("ring_put(", expected[0])
+                self.assertNotIn("ring_put(", expected[-1])
+                self.assertEqual(
+                    render_pool.shape_env_state(pooled),  # pyrefly: ignore[bad-argument-type]
+                    render_pool.shape_env_state(serial),  # pyrefly: ignore[bad-argument-type]
+                )
+
+    def test_workers_answer_for_the_cluster_capacity_as_the_parent(self) -> None:
+        # A dsmem transport asks the driver how many SMs its clusters keep
+        # resident, and a refusal (a RuntimeError) switches the transport
+        # off. A forked worker cannot ask: torch's refusal to initialize
+        # CUDA there is a RuntimeError too, so without the parent's answers
+        # the worker would return the source of the config without dsmem.
+        parent = os.getpid()
+        probe_failures = [0]
+
+        def capacity(index: int, cluster_size: int) -> int:
+            if os.getpid() != parent:
+                raise RuntimeError("Cannot re-initialize CUDA in forked subprocess")
+            if cluster_size == 4:
+                raise launcher.ClusterQueryRefused(
+                    "CUDA cluster occupancy query failed: modeled"
+                )
+            if probe_failures[0]:
+                probe_failures[0] -= 1
+                raise RuntimeError("unable to load a probe kernel: modeled")
+            return 148 // cluster_size * cluster_size
+
+        ring = {**GLUON_RING_CONFIG, "num_warps": 4, "cross_loop_pipeline": "static"}
+        configs = [
+            helion.Config(**ring, cross_loop_dsmem=[True]),  # pyrefly: ignore[bad-argument-type]
+            helion.Config(**ring),  # pyrefly: ignore[bad-argument-type]
+            helion.Config(**{**ring, "num_warps": 8}, cross_loop_dsmem=[True]),  # pyrefly: ignore[bad-argument-type]
+        ]
+        with (
+            # ``gluon_cpu_codegen`` models the capacity above the query.
+            patch(
+                "helion._compiler.cross_loop_dsmem.get_cluster_capacity",
+                launcher.get_cluster_capacity,
+            ),
+            patch.object(launcher, "_cluster_capacity", capacity),
+        ):
+            # Clusters of two, which the device launches, and of four, which
+            # it refuses: the transport stays, or goes, as in the parent.
+            for splits, sends in ((2, True), (4, False)):
+                with self.subTest(splits=splits):
+                    serial = _bind_split_k_parts(splits)
+                    pooled = _bind_split_k_parts(splits)
+                    self.assertEqual(serial.config_spec.cross_loop_dsmem.length, 1)  # pyrefly: ignore[missing-attribute]
+                    expected, sources, statuses = _render_both(serial, pooled, configs)
+                    self.assertEqual(sources, expected)
+                    self.assertEqual(statuses, ["ok"] * len(configs))
+                    self.assertEqual("cluster_send(" in expected[0], sends)
+                    self.assertNotIn("cluster_send(", expected[1])
+            # A capacity the parent did not capture fails the worker, whose
+            # config the parent then renders: never another config's source.
+            serial = _bind_split_k_parts(2)
+            pooled = _bind_split_k_parts(2)
+            with patch.object(launcher, "capture_cluster_capacities", return_value={}):
+                expected, sources, statuses = _render_both(serial, pooled, configs)
+            self.assertEqual(sources, expected)
+            self.assertEqual(statuses, ["error", "ok", "error"])
+            # So is a query that failed for the capture without the device
+            # refusing the size (the probe kernel did not load, once): the
+            # failure is not handed to the batch's workers as the answer.
+            serial = _bind_split_k_parts(2)
+            pooled = _bind_split_k_parts(2)
+            expected = [serial.to_triton_code(config) for config in configs]  # pyrefly: ignore[missing-attribute]
+            self.assertIn("cluster_send(", expected[0])
+            probe_failures[0] = 1
+            sources, statuses = _render_pooled(pooled, configs)
+            self.assertEqual(probe_failures[0], 0)
+            self.assertEqual(sources, expected)
+            self.assertEqual(statuses, ["error", "ok", "error"])
+
+    def test_only_an_invalid_cluster_size_is_the_devices_refusal(self) -> None:
+        # The capture hands a refusal to every worker of the batch, so only
+        # the driver's "invalid cluster size" is one: another error of the
+        # occupancy query stays a plain RuntimeError, which is not captured.
+        codes = SimpleNamespace(
+            CUDA_SUCCESS=0, CUDA_ERROR_INVALID_CLUSTER_SIZE=912, CUDA_ERROR_UNKNOWN=999
+        )
+        answer = [(codes.CUDA_SUCCESS, 74)]
+        driver = SimpleNamespace(
+            CUresult=codes,
+            cuOccupancyMaxActiveClusters=lambda function, config: answer[0],
+        )
+        query = launcher._cluster_capacity.__wrapped__
+        with (
+            patch.object(launcher, "_cuda_driver", return_value=driver),
+            patch.object(
+                launcher, "_empty_function", return_value=contextlib.nullcontext()
+            ),
+            patch.object(launcher, "_cluster_launch_config", return_value=None),
+        ):
+            self.assertEqual(query(0, 2), 148)
+            answer[0] = (codes.CUDA_ERROR_INVALID_CLUSTER_SIZE, 0)
+            with self.assertRaises(launcher.ClusterQueryRefused):
+                query(0, 2)
+            answer[0] = (codes.CUDA_ERROR_UNKNOWN, 0)
+            with self.assertRaises(RuntimeError) as raised:
+                query(0, 2)
+            self.assertNotIsInstance(raised.exception, launcher.ClusterQueryRefused)
+            with patch.object(launcher, "_cluster_capacity", query):
+                self.assertEqual(
+                    launcher.capture_cluster_capacities(torch.device("cuda", 0)), {}
+                )
+                answer[0] = (codes.CUDA_ERROR_INVALID_CLUSTER_SIZE, 0)
+                captured = launcher.capture_cluster_capacities(torch.device("cuda", 0))
+            self.assertEqual(sorted(captured), [(0, size) for size in range(2, 9)])
+            self.assertEqual(len(set(captured.values())), 1)
+            self.assertIsInstance(captured[0, 2], str)
+
+    def test_failed_setup_is_reported_and_renders_in_the_parent(self) -> None:
+        pooled = _bind_split_k_parts(2)
+        ring = {**GLUON_RING_CONFIG, "num_warps": 4, "cross_loop_pipeline": "static"}
+        configs = [helion.Config(**ring), helion.Config(**{**ring, "num_warps": 8})]  # pyrefly: ignore[bad-argument-type]
+        warnings: list[str] = []
+        with (
+            patch.object(
+                type(pooled.env.backend),  # pyrefly: ignore[missing-attribute]
+                "render_worker_setup",
+                side_effect=ValueError("modeled"),
+            ),
+            patch.object(
+                AutotuningLogger,
+                "warning",
+                lambda log, message: warnings.append(message),
+            ),
+        ):
+            sources, statuses = _render_pooled(pooled, configs)
+        self.assertEqual(statuses, ["unavailable", "unavailable"])
+        self.assertEqual(len(set(sources)), 2)
+        self.assertEqual(
+            warnings,
+            [
+                (
+                    "Could not prepare the render workers (ValueError: modeled); "
+                    "rendering autotune candidates in-process."
+                )
+            ],
+        )
+
+    def test_worker_source_imports_the_prefetch_code_hook_of_its_render(self) -> None:
+        # A ring's render moves the code prefetches into the MMA partition as
+        # inline assembly, and imports the module whose compiler hook defines
+        # what the assembly calls. A worker's import stays in the worker:
+        # the source's own import has the searching process install the
+        # hook when it loads the source.
+        module = "helion.runtime.triton.prefetch_code"
+
+        @helion.kernel(static_shapes=True, backend="gluon")
+        def scale_prefetch_wx(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            y = torch.empty_like(x)
+            out = torch.empty([n, m], dtype=torch.float32, device=x.device)
+            for tile_r, tile_c in hl.tile([m, k]):
+                y[tile_r, tile_c] = x[tile_r, tile_c] * 2
+            hl.prefetch_code()
+            for tile_n, tile_m in hl.tile([n, m]):
+                acc = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = hl.dot(w[tile_n, tile_k], y[tile_m, tile_k].T, acc=acc)
+                out[tile_n, tile_m] = acc
+            return out
+
+        bf16 = torch.bfloat16
+        bound = scale_prefetch_wx.bind(
+            (torch.empty(64, 1024, dtype=bf16), torch.empty(1024, 1024, dtype=bf16))
+        )
+        configs = [helion.Config(**gluon_tail_ring_config(bound))] * 2  # pyrefly: ignore[bad-argument-type]
+        futures: list[RenderFuture] = []
+        # The workers start without the module, as in a process whose first
+        # render of such a ring is a worker's.
+        with patch.dict(sys.modules):
+            sys.modules.pop(module, None)
+            render_all(
+                bound,
+                configs,
+                timeout=120,
+                each=lambda index, future: futures.append(future),
+            )
+            self.assertNotIn(module, sys.modules)
+        for future in futures:
+            self.assertEqual(future.status, "ok")
+            assert future.code is not None
+            self.assertIn("helion_prefetch_code_fn", future.code)
+            self.assertIn(
+                "from helion.runtime.triton import prefetch_code as "
+                "helion_prefetch_code",
+                future.code.splitlines(),
+            )
+            self.assertIsNone(future.record)

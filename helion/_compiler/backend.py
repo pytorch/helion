@@ -1762,7 +1762,8 @@ class Backend(abc.ABC):
 
         Code generation for such a backend is a function of the bound
         kernel's state and the config whose only CUDA reads are the device
-        facts ``helion.autotuner.render_pool.CudaDeviceFacts`` captures, so a
+        facts ``helion.autotuner.render_pool.CudaDeviceFacts`` captures and
+        what the backend captures itself (``render_worker_setup``), so a
         child forked from the autotuning process renders the source the
         parent would at that moment, without touching the driver. A backend
         without a precompile pool renders each streamed config ahead of its
@@ -3454,6 +3455,15 @@ class Backend(abc.ABC):
         for ``args`` where that is another one, and raises the error where
         it is not.  Not called after an unrecoverable error or in a
         distributed search, where the error is raised as it is."""
+        return None
+
+    def render_worker_setup(self, bound: BoundKernel[Any]) -> Callable[[], None] | None:
+        """Runs in the searching process before it forks the first render
+        worker of a batch (``autotuner.render_pool``): what each worker is to call
+        before it renders, or None. A backend whose code generation asks the
+        driver for more than ``render_pool.CudaDeviceFacts`` holds captures
+        the answers here and returns the function that serves them in the
+        worker, which cannot ask."""
         return None
 
     def render_record(self, bound: BoundKernel[Any], config: Config) -> object:

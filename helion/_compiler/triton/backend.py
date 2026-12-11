@@ -34,6 +34,7 @@ from ..output_code_utils import private_module_statements
 from .spin_loops import pin_spin_loops_of
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Generator
 
     from torch._inductor.ops_handler import OpsHandler
@@ -136,8 +137,8 @@ class TritonBackend(Backend):
 
     def supports_parallel_render(self) -> bool:
         # The built-in Triton code generation reads only the device facts the
-        # render pool captures. A subclass says so for its own: Gluon and
-        # TileIR were not measured, and a backend registered through
+        # render pool captures. A subclass says so for its own (Gluon does):
+        # TileIR was not measured, and a backend registered through
         # ``helion.backend_api`` may keep state in its code generation hooks,
         # which a forked worker would not hand back to the parent.
         return type(self) is TritonBackend
@@ -1138,6 +1139,40 @@ class GluonBackend(TritonBackend):
         ):
             return True
         return key not in self._IGNORED_KEYS and super().supports_config_key(key)
+
+    def supports_parallel_render(self) -> bool:
+        # Gluon's code generation is Triton's with the ring, the software
+        # pipeline and the dsmem transports on top. They read the device
+        # properties the render pool captures and, for a dsmem transport, the
+        # cluster capacity (``render_worker_setup``); what one render leaves
+        # behind is on the regeneration scope, which restores it. (The
+        # compiler hook of a moved code prefetch, which a render installs,
+        # is installed again by the import in the source.) A subclass says
+        # so for its own, as for Triton.
+        return type(self) is GluonBackend
+
+    def render_registers_specializations(self) -> bool:
+        # No code generation hook of its own, as Triton.
+        return type(self) is not GluonBackend
+
+    def render_worker_setup(self, bound: BoundKernel[Any]) -> Callable[[], None] | None:
+        # ``dsmem_worker_count`` asks the driver how many SMs clusters keep
+        # resident and takes a ``RuntimeError`` as the device's refusal, which
+        # switches the transports off: in a forked worker a query that has
+        # to reach the driver fails that way, and the worker would return
+        # the source of another config. The workers answer from what the
+        # device says when the batch starts its first one.
+        if (
+            bound.env.device.type != "cuda"
+            or not bound.env.config_spec.cross_loop_dsmem.length
+        ):
+            return None
+        from ...runtime.triton.launcher import capture_cluster_capacities
+        from ...runtime.triton.launcher import serve_cluster_capacities
+
+        return functools.partial(
+            serve_cluster_capacities, capture_cluster_capacities(bound.env.device)
+        )
 
     def tmem_prefetch_candidates(self, device_ir: DeviceIR) -> list[list[int]]:
         from .gluon_ring import tmem_prefetch_candidates

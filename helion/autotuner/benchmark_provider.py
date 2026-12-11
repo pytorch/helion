@@ -761,7 +761,8 @@ def _keeps_loaded_kernels(backend: Backend) -> bool:
     """Whether the kernel loaded from a render worker's source is the one
     that runs, as one rendered in this process would. It is where no render
     has to follow the load (``Backend.render_registers_specializations``:
-    the built-in Triton backend); CuTe renders the selected config again.
+    the built-in Triton and Gluon backends); CuTe renders the selected config
+    again.
 
     The render pool's policy follows from it (``_needs_render_worker``,
     ``_render_ahead``): such a pool takes only the source this process
@@ -1062,7 +1063,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     _compile_deadline_failures: int = 0
     _longest_cold_start_seconds: float = 0.0
     # Render workers (see ``_render_ahead``): the CUDA facts they serve,
-    # captured once; whether they were given up (a fork failed, or they
+    # captured once; whether they were given up (a fork or setup failed, or they
     # kept failing where the parent renders fine); the fork-only failure
     # streak; and whether a worker timeout was already warned about. Class
     # defaults, as the facts above: a batch with a precompile pool asks for
@@ -3108,7 +3109,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         Fork mode on a backend whose code generation is fork-safe
         (``supports_parallel_render``), with or without a precompile pool,
         for a real bound kernel on an NVIDIA GPU (the device a forked child
-        can answer for), until a fork fails.
+        can answer for), until a fork or the backend's setup of the workers
+        fails.
         """
         if self.settings.autotune_precompile != "fork" or self._render_pool_unavailable:
             return False
@@ -3152,8 +3154,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         No worker for
 
         - a config that leaves out a user-defined tunable, on a backend
-          whose pool takes only the source the parent would render (Triton;
-          ``_render_ahead``): the parent's compile resolves the default,
+          whose pool takes only the source the parent would render (Triton
+          and Gluon; ``_render_ahead``): the parent's compile resolves the default,
           after the batch's budget check, as it does without workers, and
           renders the config: that pool's sources are the parent's renders
           in turn anyway. On a backend that renders the selected config
@@ -3240,7 +3242,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         timed in turn ("streaming"): results exist as soon as the first
         config finishes, and a budget that runs out mid-batch leaves at most
         one compiled-but-untimed config. A backend whose code generation is
-        fork-safe (``supports_parallel_render``: CuTe, Triton) renders the
+        fork-safe (``supports_parallel_render``: CuTe, Triton, Gluon) renders the
         configs in forked workers ahead of their turn in fork mode (see
         :mod:`helion.autotuner.render_pool`); the parent then only loads the
         source (and, streaming, JIT-compiles at first call and times). With a
