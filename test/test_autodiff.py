@@ -1589,9 +1589,9 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         def same_rank_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
             out = torch.empty_like(x)
             for tile_m in hl.tile(x.size(0)):
-                out[tile_m, :] = (
-                    x[tile_m, :].unsqueeze(2) > t[None, :, :]
-                ).sum(2) * x[tile_m, :]
+                out[tile_m, :] = (x[tile_m, :].unsqueeze(2) > t[None, :, :]).sum(2) * x[
+                    tile_m, :
+                ]
             return out
 
         x = torch.randn(16, 32, device=DEVICE)

@@ -3266,7 +3266,7 @@ class FXToHelionConverter:
         forward_reduce_dims: tuple[int, ...] = (),
         forward_full_slice_dims: tuple[int, ...] = (),
         forward_untiled_inputs: frozenset[str] = frozenset(),
-        forward_whole_inputs: Mapping[str, int] | frozenset[str] = frozenset(),
+        forward_whole_inputs: Mapping[str, int] | None = None,
         has_root_matmul: bool = False,
         bw_module: torch.fx.GraphModule | None = None,
         init_specs: list | None = None,
@@ -3305,11 +3305,7 @@ class FXToHelionConverter:
         self.forward_reduce_dims = forward_reduce_dims
         self.forward_full_slice_dims = forward_full_slice_dims
         self.forward_untiled_inputs = forward_untiled_inputs
-        self.forward_whole_inputs: dict[str, int] = (
-            dict(forward_whole_inputs)
-            if isinstance(forward_whole_inputs, Mapping)
-            else dict.fromkeys(forward_whole_inputs, 0)
-        )
+        self.forward_whole_inputs: dict[str, int] = dict(forward_whole_inputs or {})
         self._has_root_matmul = has_root_matmul
 
         if not _has_scan_nodes(backward_graph):
