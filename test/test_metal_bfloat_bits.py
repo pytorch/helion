@@ -1,8 +1,11 @@
 """bfloat values that keep their bits through a kernel: the masked loads of
-lane copies (``msl_ast_walker.BF16_MASKED_LOAD_PREAMBLE``)."""
+lane copies (``msl_ast_walker.BF16_MASKED_LOAD_PREAMBLE``), and the
+conversions to bfloat of floats that are bfloat values
+(``metal/exact_bf16.py``)."""
 
 from __future__ import annotations
 
+import contextlib
 import math
 from unittest.mock import patch
 
@@ -94,3 +97,81 @@ def test_masked_loads_keep_bfloat_subnormals() -> None:
     )
     (copied,) = [t for t in written if t.dtype == torch.bfloat16]
     assert torch.equal(copied.cpu().view(torch.int16), x.view(torch.int16))
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def _emulated_rows(
+    x: torch.Tensor, keep: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # The round trips Inductor's emulate_precision_casts writes beside a row
+    # reduction, whose lanes the kernel unrolls: bfloat loads widened and
+    # narrowed again (trip), a select of a value and its negation (pick), a
+    # rounded difference, a select of it, a bool's 0 and 1.
+    m, n = x.shape
+    out = torch.empty_like(x)
+    trip = torch.empty_like(x)
+    pick = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        held = x[tile_m, :].to(torch.float32).to(torch.bfloat16).to(torch.float32)
+        trip[tile_m, :] = held.to(torch.bfloat16)
+        kept = keep[tile_m, :]
+        pick[tile_m, :] = torch.where(kept, held, -held).to(torch.bfloat16)
+        peak = held.amax(-1, keepdim=True)
+        scaled = ((held - peak) * 1.5).to(torch.bfloat16).to(torch.float32)
+        picked = torch.where(held > 0, held, scaled)
+        weight = kept.to(torch.bfloat16).to(torch.float32)
+        picked = picked.to(torch.bfloat16).to(torch.float32)
+        out[tile_m, :] = (picked * weight).to(torch.bfloat16)
+    return out, trip, pick
+
+
+def _emulated_rows_ref(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    held = x.float().to(torch.bfloat16).float()
+    peak = held.amax(-1, keepdim=True)
+    scaled = ((held - peak) * 1.5).to(torch.bfloat16).float()
+    picked = torch.where(held > 0, held, scaled).to(torch.bfloat16).float()
+    return (picked * keep.to(torch.bfloat16).float()).to(torch.bfloat16)
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """``t``'s bits, every NaN's as one."""
+    return t.view(torch.int16).where(~t.isnan(), 0x7FC0)
+
+
+@_requires_mps
+def test_converted_values_match_eager() -> None:
+    # Signed zeros, infinities, NaN and the largest finite values; then bfloat
+    # subnormals, which the copies keep as the rounding did (arithmetic on
+    # them flushes, as on origin/main).  Without the MPS allocator's ownership
+    # check (Torch 2.9 to 2.11) x's loads stay under their masks.
+    x = _rows([0.0, -0.0, math.inf, -math.inf, math.nan, 3.38e38, -3.38e38, -2.5])
+    tiny = _rows(_SPECIALS)
+    keep = torch.rand(37, 300, generator=torch.Generator().manual_seed(1)) > 0.3
+    for owned in (True, False):
+        alias = (
+            None
+            if owned
+            else patch.object(torch._C, "_mps_host_alias_storage", None, create=True)
+        )
+        for values in (x, tiny):
+            with alias or contextlib.nullcontext():
+                (out, trip, pick), _, msl = run_with_msl(
+                    _emulated_rows,
+                    (values.to("mps"), keep.to("mps")),
+                    module_key="" if owned else "conditional",
+                )
+            body = kernel_body(msl)
+            if not owned or MPS_PROVES_BUFFERS_APART:
+                assert ("_helion_masked(x[" in body) == owned
+            # Each lane rounds its scaled difference and its product, and
+            # converts nothing else: its round trips, selects and bool are
+            # bfloat values.
+            lanes = body.count("trip[")
+            assert lanes > 1
+            assert body.count("helion_bf16_cast(") == 2 * lanes
+            assert torch.equal(trip.cpu().view(torch.int16), values.view(torch.int16))
+            expected = torch.where(keep, values, -values)
+            assert torch.equal(_bits(pick.cpu()), _bits(expected))
+            if values is x:
+                expected = _emulated_rows_ref(x, keep)
+                assert torch.equal(_bits(out.cpu()), _bits(expected))
