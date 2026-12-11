@@ -244,6 +244,20 @@ def ml4_attn_front_tp4(
             qt_bytes,
         )
 
+    # kv: the kv weight's 64-row tiles per K chunk -> FP32 partials (ahead of q in
+    # source order: it reads the input as it lands, q waits for the quant)
+    for kv_r, kv_c, kv_t in hl.tile(
+        [kv_n, a_chunks, rows], block_size=[64, 1, mx_rows]
+    ):
+        kv_acc = hl.zeros([kv_r, kv_t], dtype=torch.float32)
+        for kv_k in hl.tile(a_chunk_k, block_size=128):
+            kv_acc = hl.dot(
+                kv_view[kv_r, kv_c.begin, kv_k],
+                x_chunked[kv_t, kv_c.begin, kv_k].T,
+                acc=kv_acc,
+            )
+        kv_parts[kv_c.begin, kv_t, kv_r] = kv_acc.T
+
     # q: per (head, K chunk), MXFP8 MMAs -> FP32 partials
     for q_h, q_c in hl.tile([heads, q_chunks], block_size=[1, 1]):
         q_acc = hl.zeros([qk_head, mx_rows], dtype=torch.float32)
@@ -262,19 +276,6 @@ def ml4_attn_front_tp4(
         q_parts[q_c.begin, :, q_h.begin * qk_head + hl.arange(qk_head)] = q_acc.permute(
             1, 0
         )
-
-    # kv: the kv weight's 64-row tiles per K chunk -> FP32 partials
-    for kv_r, kv_c, kv_t in hl.tile(
-        [kv_n, a_chunks, rows], block_size=[64, 1, mx_rows]
-    ):
-        kv_acc = hl.zeros([kv_r, kv_t], dtype=torch.float32)
-        for kv_k in hl.tile(a_chunk_k, block_size=128):
-            kv_acc = hl.dot(
-                kv_view[kv_r, kv_c.begin, kv_k],
-                x_chunked[kv_t, kv_c.begin, kv_k].T,
-                acc=kv_acc,
-            )
-        kv_parts[kv_c.begin, kv_t, kv_r] = kv_acc.T
 
     hl.pdl_launch_dependents()
     # absorb per (head, 128 latent rows): W_UK over the head's SSMax-scaled nope dims
