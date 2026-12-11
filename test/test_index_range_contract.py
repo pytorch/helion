@@ -56,6 +56,7 @@ from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
+from helion._testing import skipUnlessCudaBuilt
 from helion._testing import tile_dependency_oracle as oracle
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cuda_metadata_trace
@@ -914,6 +915,7 @@ _ORACLE = sorted(n for n, case in CASES.items() if case[0].settings.static_shape
     + sorted(_MONOTONE)
     + [f"oracle:{n}" for n in _ORACLE],
 )
+@skipUnlessCudaBuilt()
 def test_every_claim_holds_on_the_enumerated_values(name: str) -> None:
     config = {"pid_type": "persistent_blocked", "cross_loop_pipeline": "static"}
     if name.startswith("oracle:"):
