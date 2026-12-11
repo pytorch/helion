@@ -896,7 +896,7 @@ def fits_row_split(
     return rows > 0 and rows % split == 0
 
 
-def _rows_fastest(config_spec: ConfigSpec, block: int) -> list[list[int]] | None:
+def rows_fastest(config_spec: ConfigSpec, block: int) -> list[list[int]] | None:
     """The default ``loop_orders`` with ``block``'s dim of its loop first,
     the dim its tiles' program ids run fastest over, or None when no
     searched loop order holds it."""
@@ -1216,7 +1216,7 @@ class MetalSearchSurface(BackendSearchSurface):
                 seed.config[METAL_FRAGMENT_HOIST] = True
             if nax:
                 assert block is not None
-                orders = _rows_fastest(config_spec, block)
+                orders = rows_fastest(config_spec, block)
                 if orders is not None:
                     seed.config["loop_orders"] = orders
             seeds.append(seed)

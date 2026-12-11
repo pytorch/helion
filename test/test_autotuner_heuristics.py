@@ -4590,6 +4590,7 @@ class TestHeuristicRegistry(TestCase):
                 "metal_fragment_matmul",
                 "metal_nax_matmul",
                 "metal_mpp_matmul",
+                "metal_mpp_chain",
                 "metal_split_reduction",
                 "metal_slice_epilogue",
                 "metal_threaded_partial_reduction",

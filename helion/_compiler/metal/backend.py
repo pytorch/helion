@@ -821,6 +821,7 @@ class MetalBackend(Backend):
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .grid_row_heuristic import MetalGridRowReductionHeuristic
+        from .mpp_chain_heuristic import MetalMppChainHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .nibble_stage_heuristic import MetalNibbleStageHeuristic
@@ -860,6 +861,7 @@ class MetalBackend(Backend):
             MetalFragmentMatmulHeuristic,
             MetalNaxMatmulHeuristic,
             MetalMppMatmulHeuristic,
+            MetalMppChainHeuristic,
             MetalSplitReductionHeuristic,
             MetalSliceEpilogueHeuristic,
             MetalThreadedPartialReductionHeuristic,

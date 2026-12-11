@@ -334,13 +334,13 @@ WRITES = (
 
 #: One ``matmul2d`` op's hardware-validated tile range (M, N, K).
 MAX_OP_TILE = (128, 128, 256)
-#: M or N up to this when the op's scope has ``_WIDE_MIN_SIMDGROUPS`` or more.
+#: M or N up to this when the op's scope has ``WIDE_MIN_SIMDGROUPS`` or more.
 #: Measured on an M4 Pro: a wide M or N miscomputes on one SIMD group and a
 #: wide N on two, while device views, staged and transposed operands, loaded
 #: seeds, f16, bf16 and f32, M, N and K tails and K 16 to 256 are exact on
 #: four and eight.
-_WIDE_TILE = 256
-_WIDE_MIN_SIMDGROUPS = 4
+WIDE_TILE = 256
+WIDE_MIN_SIMDGROUPS = 4
 
 _REBIND = (
     "an MPP epilogue re-run at each cooperative element would read another element"
@@ -1650,8 +1650,7 @@ def _nibble_view(
         # tensor's extents (``view_span``, which codegen checks): an MPP
         # handle indexes in int32, while the bytes' loads compute 64-bit
         # offsets.
-        or max(2 * k_size, MAX_OP_TILE[2])
-        + (max(n_size, _WIDE_TILE) - 1) * 2 * n_stride
+        or max(2 * k_size, MAX_OP_TILE[2]) + (max(n_size, WIDE_TILE) - 1) * 2 * n_stride
         > 2**31 - 1
         or env.known_equal(tensor.size(k_pos), 1)
         or env.known_equal(tensor.size(n_pos), 1)
@@ -2400,8 +2399,8 @@ def _dot_admissible(matmul: Node, dot_ks: set[int]) -> bool:
     lval, rval = _node(lhs).meta["val"], _node(rhs).meta["val"]
     env = CompileEnvironment.current()
     for size, low, high, is_k in (
-        (lval.size(-2), 8, _WIDE_TILE, False),
-        (rval.size(-1), 8, _WIDE_TILE, False),
+        (lval.size(-2), 8, WIDE_TILE, False),
+        (rval.size(-1), 8, WIDE_TILE, False),
         (lval.size(-1), 16, MAX_OP_TILE[2], True),
     ):
         block = block_id_of(size)
@@ -4771,10 +4770,10 @@ def check_mpp_launch(plan: MppPlan, block_dims: Sequence[int]) -> None:
         plan.split,
     )
     for m, n in plan.wide.values():
-        if threads // 32 < _WIDE_MIN_SIMDGROUPS:
+        if threads // 32 < WIDE_MIN_SIMDGROUPS:
             raise metal_unsupported(
                 f"an MPP matmul tile {m}x{n} on {threads // 32} SIMD groups; over "
-                f"{MAX_OP_TILE[0]} rows or columns it needs {_WIDE_MIN_SIMDGROUPS} "
+                f"{MAX_OP_TILE[0]} rows or columns it needs {WIDE_MIN_SIMDGROUPS} "
                 "(raise num_warps)"
             )
 
@@ -5038,7 +5037,7 @@ def _acc_expr(
     current_plan().register_specs[group.gid] = spec
     tile = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     tile[2] *= group.k_factor
-    limits = (_WIDE_TILE, _WIDE_TILE, MAX_OP_TILE[2])
+    limits = (WIDE_TILE, WIDE_TILE, MAX_OP_TILE[2])
     if (
         lowering is None
         and spec is None
@@ -5046,7 +5045,7 @@ def _acc_expr(
     ):
         raise metal_unsupported(
             f"an MPP matmul tile {tile[0]}x{tile[1]}x{tile[2]}: one op covers M, "
-            f"N <= {_WIDE_TILE} and K <= {MAX_OP_TILE[2]}"
+            f"N <= {WIDE_TILE} and K <= {MAX_OP_TILE[2]}"
         )
     m, n, k = tile
     block_m, block_n = m, n
