@@ -1042,9 +1042,14 @@ def qwen3_5_attn_mixer_tp4(
             comm_sum = comm_total + comm_residual
             residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
             comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
-            norm_partial[comm_token, comm_tile_n.begin // communication_n] = torch.sum(
-                comm_sum * comm_sum
-            )
+            if reqs == 1:
+                norm_partial[comm_token, comm_tile_n.begin // communication_n] = (
+                    torch.sum(comm_sum * comm_sum)
+                )
+            else:  # (at the tile id, whose interval the norm's DSMEM transport takes)
+                norm_partial[comm_token, comm_tile_n.id] = torch.sum(
+                    comm_sum * comm_sum
+                )
             norm_input[comm_token, comm_tile_n] = comm_sum
     for norm_tile_t, norm_tile_n in hl.tile(
         [1 if local_partial else tokens, hidden], block_size=[1, communication_n]
@@ -1084,6 +1089,10 @@ def _wide_indexing(spec) -> list[str]:
     return ["pointer" if op in picked else "tensor_descriptor" for op in range(count)]
 
 
+# The norm's cluster slabs (``cross_loop_dsmem`` entries by their load's tensor).
+_NORM_SLABS = frozenset({"norm_partial", "norm_input"})
+
+
 def token_lanes(rows: int) -> int:
     """The projections' token tile of ``rows`` window rows (16 up to 16 rows; a
     power of two over 16)."""
@@ -1096,9 +1105,13 @@ def mk_config(bound) -> helion.Config:
     tiles at every row (each weight tile streams once a step); the q rows' K step
     128 (their 128-row weight box and the BF16 input box fit 4 ring stages: K step
     256 is out of shared memory from 32 lanes; 3 stages of it +0.4 us at B=3,
-    3148424); the partial's in-band words Lamport words (as the GDN mixer's)."""
+    3148424); the partial's in-band words Lamport words (as the GDN mixer's); over
+    2 requests up to 32 rows the norm's row sums and input over DSMEM (the
+    all-reduce's 2 tasks a token one wave, clusters of 2: B=3 -0.7 us; at 2
+    requests its 8 tasks a token would make clusters of 8, +8.3 us, 3150787)."""
     base = qwen3_5_attn_mixer_tp4.configs[0]
-    if bound.fake_args[12].size(0) == 1:
+    reqs = bound.fake_args[12].size(0)
+    if reqs == 1:
         return base
     lanes = token_lanes(bound.fake_args[0].size(0))
     spec = bound.config_spec
@@ -1112,6 +1125,10 @@ def mk_config(bound) -> helion.Config:
         block_sizes=blocks,
         indexing=_wide_indexing(spec),
         range_warp_specializes=[True] * len(default["range_warp_specializes"]),
+        cross_loop_dsmem=[
+            reqs > 2 and lanes <= 32 and facts is not None and facts.name in _NORM_SLABS
+            for facts in spec.cross_loop_dsmem_slabs
+        ],
     )
     if "cross_loop_inband_protocol" in default:  # (none with ``local_partial``)
         config["cross_loop_inband_protocol"] = ["lamport"] * len(

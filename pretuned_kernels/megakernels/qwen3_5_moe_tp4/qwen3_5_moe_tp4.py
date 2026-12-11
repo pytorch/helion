@@ -739,6 +739,10 @@ def qwen3_5_moe_tp4(
 _POINTER_NAMES = frozenset(tuple(op.split(" ", 1)) for op in _POINTER_OPS.values())
 
 
+# The norm's cluster slabs (``cross_loop_dsmem`` entries by their load's tensor).
+_NORM_SLABS = frozenset({"norm_partial", "norm_input"})
+
+
 def token_lanes(rows: int) -> int:
     """The MMA token lanes of ``rows`` window rows (8 at one request; a power of
     two over 8)."""
@@ -751,9 +755,12 @@ def mk_config(bound) -> helion.Config:
     token tiles of the router, the shared expert and the routed W13 / W2 at the
     lanes, so each weight tile streams once for every row; the input quant a row
     a task over 32 lanes; the ring 4 deep up to
-    32 lanes, 3 at 64 (shared memory); the routing's bitmaps and the norm's row
-    sums through global memory (the replicated routing would run every token's
-    top-k on each cluster); ``indexing`` by tensor name (``_POINTER_NAMES``)."""
+    32 lanes, 3 at 64 (shared memory); the routing's bitmaps through global
+    memory (the replicated routing would run every token's top-k on each
+    cluster); up to 32 lanes the norm's row sums and input over
+    DSMEM, as at one request (the all-reduce's 4 tasks a token one wave; 3150653:
+    14 rows -1.1 us, 21 rows -0.1, 28 rows -1.0); ``indexing`` by tensor name
+    (``_POINTER_NAMES``)."""
     base = qwen3_5_moe_tp4.configs[0]
     rows = bound.fake_args[0].size(0)
     if rows <= 8:
@@ -783,8 +790,10 @@ def mk_config(bound) -> helion.Config:
         indexing=indexing,
         # one entry per cluster candidate of this binding (the wide images' graphs
         # differ from the one-request image's)
-        cross_loop_dsmem=[False]
-        * len(spec.default_config().config["cross_loop_dsmem"]),
+        cross_loop_dsmem=[
+            lanes <= 32 and facts is not None and facts.name in _NORM_SLABS
+            for facts in spec.cross_loop_dsmem_slabs
+        ],
     )
     if "cross_loop_inband_protocol" not in spec.default_config().config:
         config.pop("cross_loop_inband_protocol", None)  # (``local_partial``)

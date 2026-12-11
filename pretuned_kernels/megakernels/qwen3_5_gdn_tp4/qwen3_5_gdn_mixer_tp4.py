@@ -920,9 +920,14 @@ def qwen3_5_gdn_mixer_tp4(
             comm_sum = comm_total + comm_residual
             residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
             comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
-            norm_partial[comm_token, comm_tile_n.begin // communication_n] = torch.sum(
-                comm_sum * comm_sum
-            )
+            if reqs == 1:
+                norm_partial[comm_token, comm_tile_n.begin // communication_n] = (
+                    torch.sum(comm_sum * comm_sum)
+                )
+            else:  # (at the tile id, whose interval the norm's DSMEM transport takes)
+                norm_partial[comm_token, comm_tile_n.id] = torch.sum(
+                    comm_sum * comm_sum
+                )
             norm_input[comm_token, comm_tile_n] = comm_sum
     for norm_tile_t, norm_tile_n in hl.tile(
         [1 if local_partial else tokens, hidden], block_size=[1, communication_n]
@@ -966,6 +971,10 @@ def _wide_indexing(spec) -> list[str]:
     return ["pointer" if op in picked else "tensor_descriptor" for op in range(count)]
 
 
+# The norm's cluster slabs (``cross_loop_dsmem`` entries by their load's tensor).
+_NORM_SLABS = frozenset({"norm_partial", "norm_input"})
+
+
 def token_lanes(rows: int) -> int:
     """The projections' token tile of ``rows`` window rows (16 up to 16 rows; a
     power of two over 16)."""
@@ -982,8 +991,9 @@ def mk_config(bound) -> helion.Config:
     128 and 4 stages (shared memory, 232 KB; 2 stages of K step 256: +1.5 us at
     B=8, 3141346); the partial's in-band words Lamport words, unkeyed (half the
     tagged bytes: -11 us at B=8, -4 at B=4, 3141346); the core -> gated norm
-    hand-off through global memory (one entry per cluster candidate of this
-    binding)."""
+    hand-off through global memory; up to 32 lanes the norm's row sums and input
+    over DSMEM (the all-reduce's 4 tasks a token one wave; 3150787: B=2 -1.7 us,
+    B=3 -1.0, B=4 -1.5); one entry per cluster candidate of this binding."""
     base = qwen3_5_gdn_mixer_tp4.configs[0]
     if bound.fake_args[15].size(0) == 1:
         return base
@@ -1003,7 +1013,10 @@ def mk_config(bound) -> helion.Config:
         block_sizes=blocks,
         indexing=_wide_indexing(spec),
         num_stages=3 if lanes == 32 else 4,
-        cross_loop_dsmem=[False] * len(default["cross_loop_dsmem"]),
+        cross_loop_dsmem=[
+            lanes <= 32 and facts is not None and facts.name in _NORM_SLABS
+            for facts in spec.cross_loop_dsmem_slabs
+        ],
     )
     if "cross_loop_inband_protocol" in default:  # (none with ``local_partial``)
         config["cross_loop_inband_protocol"] = ["lamport"] * len(
