@@ -209,6 +209,16 @@ def pallas_matmul_broadcast_bias(
 
 
 @helion.kernel(backend="pallas", static_shapes=True)
+def pallas_matmul_non_pow2_n(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m = x.size(0)
+    n = y.size(0)
+    out = torch.empty([n, m], device=x.device, dtype=torch.float32)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_n, tile_m] = (x[tile_m, :] @ y[tile_n, :].T).T
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
 def pallas_matmul_bf16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """bf16 matmul kernel mirroring the perf harness's helion variant.
 
@@ -5880,6 +5890,22 @@ class TestPallas(TestCase):
         torch.testing.assert_close(result, expected, rtol=1e-2, atol=1e-2)
         # The bias block_spec_info must have None for dim 0 (not a grid index).
         self.assertIn("(None, 1)", code)
+
+    @parametrize("n,expected_min", [(20, 32), (100, 128)])
+    def test_dot_extent_below_min_dot_size_runs(
+        self, n: int, expected_min: int
+    ) -> None:
+        """A non-power-of-two N matches eager at its rounded-up block-size floor."""
+        torch.manual_seed(0)
+        x = torch.randint(-4, 5, (16, 16), device=DEVICE).float()
+        y = torch.randint(-4, 5, (n, 16), device=DEVICE).float()
+        expected = (x @ y.T).T
+        spec = pallas_matmul_non_pow2_n.bind((x, y)).config_spec
+        self.assertEqual(spec.block_sizes[1].min_size, expected_min)
+        _, at_min = code_and_output(
+            pallas_matmul_non_pow2_n, (x, y), block_sizes=[16, expected_min]
+        )
+        torch.testing.assert_close(at_min, expected, atol=0, rtol=0)
 
     def test_pallas_launcher_fast_path_hits_on_repeat_invocations(self) -> None:
         """Repeat calls on a cached static-shape kernel take the launcher fast path.
