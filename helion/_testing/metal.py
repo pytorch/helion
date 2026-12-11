@@ -19,6 +19,7 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
+    from collections.abc import Sequence
     from types import ModuleType
 
     from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
@@ -193,6 +194,18 @@ def msl_renderer(
         return launch.source
 
     return code, render
+
+
+def direct_argument(index: int) -> Callable[[Sequence[object]], object]:
+    """A source projection of argument ``index`` that carries the index, as
+    the prepared call's projections of direct arguments do
+    (``_helion_arg_index``), for tests of prepared guard factories."""
+
+    def extract(args: Sequence[object]) -> object:  # noqa: FURB118
+        return args[index]
+
+    extract._helion_arg_index = index  # pyrefly: ignore[missing-attribute]
+    return extract
 
 
 def run_with_msl(

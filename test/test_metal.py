@@ -4,6 +4,7 @@ import ast
 import inspect
 import itertools
 import math
+import random
 import re
 import sys
 import textwrap
@@ -25,6 +26,7 @@ from helion._compiler import runtime_tensor_guards
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
 from helion._compiler.metal import buffer_overlap
 from helion._compiler.metal import free_arange
+from helion._compiler.metal import lane_alias
 from helion._compiler.metal import lane_reduction
 from helion._compiler.metal import row_reduction_heuristic
 from helion._compiler.metal.backend import MetalBackend
@@ -54,6 +56,7 @@ from helion._testing.metal import LAUNCH_KEY_BY_VALUE
 from helion._testing.metal import LAUNCH_KEY_DIMS
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
+from helion._testing.metal import direct_argument
 from helion._testing.metal import explicit_stats
 from helion._testing.metal import flagged_launch_kernel
 from helion._testing.metal import folded_rms_rotary
@@ -7767,6 +7770,7 @@ class TestMetalStorageIdentity(unittest.TestCase):
             self.assertTrue(guard(args))
 
     @_needs_ownership_proof
+    @skipIfRefEager("checks the prepared call's guards of a compiled binding")
     def test_fresh_outputs_reuse_the_bound_kernel(self) -> None:
         # Rolling the reductions reloads ``x`` after the store into
         # ``target``, which the storage-disjointness key licenses.
@@ -7777,14 +7781,31 @@ class TestMetalStorageIdentity(unittest.TestCase):
             config=helion.Config(reduction_loops=[256], num_warps=4),
         )
         x = torch.randn(64, 4096, device=DEVICE)
-        for _ in range(8):
-            target = torch.empty(64, device=DEVICE)
-            out = kernel(x, target, False)
+        for _ in range(2):
+            kernel(x, torch.empty(64, device=DEVICE), False)
         (bound,) = kernel._bound_kernels.values()
-        self.assertIn(
-            "tensor_storage_disjoint_matrix_v1",
-            bound.env.runtime_input_specializations,
+        self.assertLessEqual(
+            {"metal_lane_argument_overlap_v3", "tensor_storage_disjoint_matrix_v1"},
+            set(bound.env.runtime_input_specializations),
         )
+        # The prepared call checks the lane overlaps by a fact guard given the
+        # disjoint matrix, which reads only the pairs the matrix leaves open
+        # (none here): no classifier, span or owner check of its own.
+        prepared = kernel._prepared_call
+        self.assertEqual(prepared._extra_guards, ())
+        self.assertEqual(
+            sorted(guard.__qualname__.split(".")[0] for guard in prepared._fact_guards),
+            ["_guard_given_disjoint_storage", "guard"],
+        )
+        with (
+            patch.object(lane_alias, "_classify", side_effect=AssertionError),
+            patch.object(lane_alias, "_span", side_effect=AssertionError),
+            patch.object(lane_alias, "mps_allocator_owns", side_effect=AssertionError),
+        ):
+            for _ in range(6):
+                target = torch.empty(64, device=DEVICE)
+                out = kernel(x, target, False)
+        self.assertIs(kernel._prepared_call, prepared)
         # The proven disjointness keeps the reductions rolled, as configured.
         config = bound._normalized_config_copy(kernel.configs[0])
         self.assertEqual(config.config["reduction_loops"], [256])
@@ -14493,6 +14514,66 @@ class TestMetalWarmCall(unittest.TestCase):
                     atol=1e-4,
                 )
         self.assertEqual(len(kernel._plans), 1)
+
+    @_needs_ownership_proof
+    def test_lane_guards_match_the_classifier(self) -> None:
+        """The lane overlap specialization's prepared guards accept a call
+        exactly when its classifier repeats the expected relations: the
+        standalone guard on any call with the pinned shapes, and the guard
+        given the storage-disjoint matrix on calls that keep that matrix,
+        with views of shared and of separate buffers, empty tensors, and a
+        buffer the allocator does not own."""
+        rng = random.Random(0)
+        buffers = (torch.empty(256, device=DEVICE), torch.empty(256, device=DEVICE))
+
+        def view(length: int) -> torch.Tensor:
+            choice = rng.random()
+            if choice < 0.35:
+                return torch.empty(length, device=DEVICE)
+            offset = rng.randint(0, 24)
+            return buffers[choice < 0.8][offset : offset + length]
+
+        host_alias = torch._C._mps_host_alias_storage
+        checked = given_checked = 0
+        for _ in range(200):
+            lengths = [rng.choice((0, 1, 3, 8, 16)) for _ in range(rng.randint(2, 5))]
+            build = tuple(view(n) for n in lengths)
+            sources = tuple(direct_argument(i) for i in range(len(build)))
+            relations = lane_alias._classify(build)
+            matrix = _disjoint_matrix(build)
+            standalone = lane_alias._prepared_guard(sources, relations)
+            self.assertTrue(standalone(build))
+            try:
+                given = lane_alias._guard_given_disjoint_storage(
+                    sources, relations, sources, matrix
+                )
+            except ValueError as error:
+                # More pairs left open than tensors: the standalone guard.
+                self.assertIn("more pairs left open", str(error))
+                given = None
+            self.assertTrue(given is None or given(build))
+            for _ in range(6):
+                call = tuple(view(n) for n in lengths)
+                foreign = call[rng.randrange(len(call))].untyped_storage().data_ptr()
+
+                def alias(storage: torch.UntypedStorage, ptr: int = foreign) -> object:
+                    if storage.data_ptr() == ptr:
+                        raise RuntimeError("not the allocator's")
+                    return host_alias(storage)
+
+                with patch.object(
+                    torch._C,
+                    "_mps_host_alias_storage",
+                    alias if rng.random() < 0.25 else host_alias,
+                ):
+                    repeats = lane_alias._classify(call) == relations
+                    self.assertEqual(standalone(call), repeats)
+                    checked += 1
+                    if given is not None and _disjoint_matrix(call) == matrix:
+                        self.assertEqual(given(call), repeats)
+                        given_checked += 1
+        self.assertGreater(given_checked, 100)
+        self.assertEqual(checked, 1200)
 
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import cast
 
@@ -11,6 +12,10 @@ from torch._subclasses import FakeTensor
 
 from ..runtime_tensor_guards import mps_allocator_owns
 from ..tensor_utils import exact_tensor
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from collections.abc import Sequence
 
 
 class _Span(NamedTuple):
@@ -86,9 +91,17 @@ def lane_arg_relations(
     groups = _owned_buffer_groups(args)
     if groups is None:
         return _span_relations(args)
-    # Two owned, distinct buffers are apart (``_relation``): only the views of
-    # one buffer need their bytes compared, and their buffer's owner is
-    # already proven, so an intersection is a proven overlap.
+    return owned_group_relations(args, groups)
+
+
+def owned_group_relations(
+    args: Sequence[object], groups: Iterable[Sequence[int]]
+) -> tuple[tuple[int, int, bool], ...]:
+    """:func:`lane_arg_relations` of tensors on owned MPS buffers, given the
+    positions of those that share a buffer (``groups``, each ascending).
+    Two owned, distinct buffers are apart (``_relation``): only the views of
+    one buffer need their bytes compared, and their buffer's owner is
+    already proven, so an intersection is a proven overlap."""
     pairs = []
     for group in groups:
         bounds = {i: _byte_bounds(cast("torch.Tensor", args[i])) for i in group}
