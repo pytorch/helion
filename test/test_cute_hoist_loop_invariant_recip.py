@@ -250,6 +250,33 @@ class TestCuteHoistRecip(TestCase):
         self.assertNotIn("_helion_inv_div_", code)
 
 
+# A loop that binds ``prev`` ahead of a read of its old value (through ``d``),
+# with its torch reference.
+def _old_difference(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        low = torch.tanh(x[tile_m, 0])
+        prev = hl.full([tile_m], 1.0, dtype=torch.float32)
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for j in hl.grid(n):
+            d = prev - low
+            prev = torch.exp(x[tile_m, j])
+            acc = acc + torch.exp(d)
+        out[tile_m] = acc
+    return out
+
+
+def _old_difference_ref(x: torch.Tensor) -> torch.Tensor:
+    low = torch.tanh(x[:, 0])
+    prev, acc = torch.ones_like(low), torch.zeros_like(low)
+    for j in range(x.size(1)):
+        d = prev - low
+        prev = torch.exp(x[:, j])
+        acc = acc + torch.exp(d)
+    return acc
+
+
 @onlyBackends(["cute"])
 class TestCuteAliasDCE(TestCase):
     """Alias DCE sub-pass (inline SSA-style ``NAME = ANOTHER_NAME`` chains)."""
@@ -274,6 +301,23 @@ class TestCuteAliasDCE(TestCase):
         # was to capture the value at a specific point; with the
         # snapshot removed the inner use reads the root directly.
         self.assertEqual(code.count("_copy"), 0)
+
+    def test_a_scaled_difference_keeps_the_old_operand(self) -> None:
+        """``d = prev - m``, ``prev = ...``, ``exp(d)`` under ``fast_math``:
+        the scale hoist turns ``exp2((prev - m) * c)`` into
+        ``exp2(prev * c - m * c)`` only where it still reads the ``prev`` of
+        the subtraction."""
+        x = torch.rand(64, 6, device=DEVICE) - 0.5
+        kernel = helion.kernel(
+            _old_difference,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="none",
+            fast_math=True,
+        )
+        torch.testing.assert_close(
+            kernel(x), _old_difference_ref(x), rtol=1e-4, atol=1e-5
+        )
 
     def test_useless_cascade_alias_removed(self) -> None:
         """The original inner-first hoist produced a cascade of useless
