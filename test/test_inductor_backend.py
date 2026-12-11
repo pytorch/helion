@@ -763,6 +763,45 @@ class InductorBackendTestCase(TestCase):
         )
         self.assertIn("torch.amax(", source)
 
+    def check_pow(self, backend):
+        """Floating-point ops.pow lowers to torch.pow(a, b) with scalar operands
+        promoted to 0-d tensors, covering scalar bases (sinusoidal positional
+        encodings), non-integer scalar exponents, and tensor-tensor powers
+        across float32, float64 and bfloat16."""
+        exponents = (
+            torch.arange(0, 1024, 2, device=DEVICE, dtype=torch.float32) / 1024.0
+        )
+        (source,) = self.compile(
+            lambda t: torch.pow(10000.0, t) + torch.pow(t + 0.5, 1.5),
+            exponents,
+            tol=1e-4,
+            backend=backend,
+        )
+        self.assertIn("torch.pow(", source)
+        self.assertIn("hl.full([], tmp", source)
+
+        base = torch.tensor(
+            [2.0, 0.0, -2.0, -2.0, -2.0, 1.0, 0.5, float("nan"), 10000.0, 3.0],
+            device=DEVICE,
+            dtype=torch.float32,
+        )
+        power = torch.tensor(
+            [3.0, 0.0, 2.0, 3.0, 0.5, float("nan"), -2.0, 0.0, 0.5, 0.0],
+            device=DEVICE,
+            dtype=torch.float32,
+        )
+        for u, v, tol in (
+            (base, power, 1e-5),
+            (base.double(), power.double(), 1e-12),
+            (
+                (torch.rand(64, device=DEVICE, dtype=torch.bfloat16) + 0.1),
+                (torch.rand(64, device=DEVICE, dtype=torch.bfloat16) * 2.0),
+                1e-2,
+            ),
+        ):
+            (source,) = self.compile(torch.pow, u, v, tol=tol, backend=backend)
+            self.assertIn("torch.pow(", source)
+
     def check_softmax_reciprocal(self, backend):
         """A softmax divides its exps by their sum, which lies in [1, rdim]
         or is NaN, so helion.inductor.lowering.softmax_division multiplies
@@ -2814,6 +2853,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # the CuTe backend.
         self.check_softmax_reciprocal("cute")
 
+    def test_pow(self):
+        self.check_pow("cute")
+
     def test_unsupported_op(self):
         # Helion's CuTe backend compiles no lgamma.
         x = torch.rand(64, 100, device=DEVICE) + 0.5
@@ -4710,6 +4752,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the Triton backend.
         self.check_softmax_reciprocal("triton")
+
+    def test_pow(self):
+        self.check_pow("triton")
 
     def test_proven_mask(self):
         # (cat([x, y], -1) * 2)[:, :50] reads only x, inside its part, which

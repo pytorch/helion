@@ -386,7 +386,7 @@ class HelionParam:
 # The ops Inductor writes as Python operators (BasicMathOpsMixin), which take
 # a Python number for an operand: ops.add(x, 0.5) is x + 0.5.
 OPERATOR_OPS = OrderedSet(
-    ["add", "sub", "mul", "truediv", "pow", "eq", "ne", "lt", "le", "gt", "ge", "neg"]
+    ["add", "sub", "mul", "truediv", "eq", "ne", "lt", "le", "gt", "ge", "neg"]
 )
 
 

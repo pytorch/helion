@@ -9,6 +9,7 @@ from torch._inductor.codegen.triton import triton_compute_type
 from torch._inductor.utils import device_supports_fp64
 from torch._inductor.utils import triton_type
 from torch._inductor.virtualized import V
+from torch._prims_common import Number
 from torch._prims_common import is_integer_dtype
 
 from ..._utils import next_power_of_2
@@ -471,3 +472,43 @@ class HelionTritonOverrides(TritonOverrides):
         if HelionTritonOverrides._can_simplify_div():
             return f"{a} % {b}"
         return TritonOverrides.remainder(a, b)
+
+    @classmethod
+    def pow(cls, a: str, b: str) -> str:  # type: ignore[override]
+        """Power lowering for Helion's string AST operands.
+
+        Inductor's ``TritonOverrides.pow`` queries ``get_dtype_handler().pow(a, b)``,
+        which expects ``CSEVariable`` operands and raises ``AssertionError:
+        expected non-str arg`` on the string expressions Helion's
+        ``GenerateASTFromInductor`` passes.  Resolve the output dtype from
+        ``V.current_node`` instead, emit ``libdevice.pow`` in float32/float64
+        (casting operands with ``tl.cast`` so both tensors and scalar literals
+        work), and cast back to narrower floating dtypes when needed.
+        """
+        node = V.current_node
+        assert node is not None, "HelionTritonOverrides.pow requires V.current_node"
+        val = node.meta.get("val")
+        assert isinstance(val, torch.Tensor), (
+            f"HelionTritonOverrides.pow expected Tensor val, got {type(val)}"
+        )
+        result_dtype = val.dtype
+        assert not is_integer_dtype(result_dtype), (
+            f"ops.pow does not support integer result dtype {result_dtype}"
+        )
+        pow_dtype = torch.float64 if result_dtype == torch.float64 else torch.float32
+        if pow_dtype == torch.float64 and not device_supports_fp64(
+            CompileEnvironment.current().device
+        ):
+            pow_dtype = torch.float32
+            result_dtype = torch.float32
+        pow_triton_type = triton_type(pow_dtype)
+
+        def _cast(arg: object) -> str:
+            if isinstance(arg, Number):
+                return cls.constant(arg, pow_dtype)
+            return f"tl.cast({arg}, {pow_triton_type})"
+
+        result = f"libdevice.pow({_cast(a)}, {_cast(b)})"
+        if result_dtype != pow_dtype:
+            result = f"tl.cast({result}, {triton_type(result_dtype)})"
+        return result
