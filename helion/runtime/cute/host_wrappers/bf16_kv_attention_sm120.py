@@ -39,6 +39,7 @@ def emit_bf16_kv_attention(ctx: HostWrapperContext, plan: dict[str, object]) -> 
         or ctx.plan_int("lk") <= 0
         or ctx.plan_int("columns") <= 0
         or ctx.plan_int("lk") * ctx.plan_int("columns") >= 1 << 31
+        or ctx.plan_int("segments") < 1
     ):
         raise exc.BackendUnsupported(
             "cute", "invalid SM120 BF16-KV attention wrapper geometry"
@@ -52,7 +53,8 @@ def bf16_kv_attention_namespace(plan: dict[str, object]) -> dict[str, object]:
     launch = make_kernel(
         int(plan["window"]), int(plan["lk"]), int(plan["columns"]), int(plan["hkv"]), lq,  # type: ignore[arg-type]
         P=int(plan["warps"]), BN=int(plan["bn"]), REV=bool(plan["rev"]), FAST_MATH=bool(plan["fast_math"]),  # type: ignore[arg-type]
-        CTAS=int(plan["ctas"]), TAIL=int(plan["tail"]),  # type: ignore[arg-type]
+        CTAS=int(plan["ctas"]), TAIL=int(plan["tail"]), SEGS=int(plan["segments"]),  # type: ignore[arg-type]
+        MULTI=bool(plan["segmented"]),
     )  # fmt: skip
     return {"_helion_bf16_kv_attention_launch": launch}
 

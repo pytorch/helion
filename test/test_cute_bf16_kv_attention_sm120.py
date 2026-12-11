@@ -1,9 +1,11 @@
 """SM120 BF16-KV pool prefill attention (``bf16_kv_attention_sm120``): the structural proof, the whole-root plan and
 the CuTe-DSL runtime.
 
-The source, ``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention``, attends one sequence's column of a
-``[rows, columns, H_kv, D]`` BF16 pool and reads its segment at run time from the first row of the int32 ``seq_info``
-table ``(0, q_len, col, kv_end)``.  The CPU tests bind it for a modelled RTX 5090 (capability 12.0): both layer kinds
+The source, ``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention``, attends a packed step of sequences over
+a ``[rows, columns, H_kv, D]`` BF16 pool and reads its segments at run time from the rows ``(q_start, q_len, col,
+kv_end)`` of the int32 ``seq_info`` table; its earlier spelling, ``bf16_kv_prefill_attention_one_segment``, reads the
+first row only, a step of one sequence from query row 0, and takes the plan too (as the unsegmented launch).  The
+CPU tests bind them for a modelled RTX 5090 (capability 12.0): both layer kinds
 over several pool, ring, column and window sizes take the plan with the constants of their shapes, and kernels that
 differ from the source in one captured scalar, the positions or the segment they read, the pool addressing, the
 softmax base, the masks, the root grid or the head tile are not proved; the knobs of the lowering the plan displaces
@@ -11,7 +13,8 @@ collapse to their defaults.  The CPU tests also compile the kernels the GPU test
 The GPU tests (SM120, and SM100, where the kernels bind as for SM120 and the plan's runtime, which has no SM120-only
 instruction, compiles for the device) compare the plan with an fp32 reference of ``triton::sdpa_varlen``'s semantics
 and with eager Helion, at the model's shapes too (Lq 4096, a 6143-slot ring for window 2048, a flat history of
-16384), and run one compiled kernel at several positions, columns and segment lengths; the pool rows that hold no
+16384), and run one compiled kernel at several positions, columns and segment lengths, and over packed steps of several
+segments; the two spellings give the same bits on a step of one segment; the pool rows that hold no
 key of the sequence (the other columns among them), and the memory past each storage tensor, are NaN, so a read
 outside the visible keys shows in the output.  With ``static_shapes=False`` the plan takes the query's length at
 launch: the CPU tests check that the source's specializations are what admits it and the launch it renders, the GPU
@@ -50,6 +53,7 @@ from helion._testing.bf16_kv_attention import bf16_kv_attention_reference
 from helion._testing.bf16_kv_attention import bf16_kv_live_rows
 from helion._testing.bf16_kv_attention import bf16_kv_prefill_attention
 from helion._testing.bf16_kv_attention import bf16_kv_prefill_attention_module_source
+from helion._testing.bf16_kv_attention import bf16_kv_prefill_attention_one_segment
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_sm120_offline
@@ -150,6 +154,33 @@ def test_source_kernel_takes_the_plan(shape: tuple[int, int, int, int, int]) -> 
     assert "scale * 1.4426950408889634" in source
 
 
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "runtime_length"])
+def test_both_spellings_take_the_plan(dynamic: bool) -> None:
+    # The segmented source serves every row of seq_info (32 here, a program of 16 sequences); the earlier spelling,
+    # the first row from query row 0, takes the plan too, as an unsegmented launch.
+    args = bf16_kv_attention_args(
+        256,
+        1000,
+        256,
+        1024,
+        segments=32,
+        packing=[(0, 100, 0, 600), (100, 156, 1, 900)],
+    )
+    for fn, segmented in (
+        (bf16_kv_prefill_attention, True),
+        (bf16_kv_prefill_attention_one_segment, False),
+    ):
+        with sm120_render_target():
+            kernel = (_dynamic_kernel if dynamic else _kernel)(
+                fn, autotune_effort="none"
+            )
+            bound = kernel._bind_isolated(args)
+            assert bound.config_spec.cute_bf16_kv_attention_available
+            (plan,) = _plans(bound.to_code(bound.config_spec.default_config()))
+        assert (plan["segments"], plan["segmented"]) == (32, segmented)
+        assert plan["lq"] == (None if dynamic else 256)
+
+
 def _tensor_only(
     directory: Path, window: int, scale: float, **settings: object
 ) -> Kernel[torch.Tensor]:
@@ -196,16 +227,20 @@ def test_tensor_only_form_takes_the_plan(
 
 
 def _variant(
-    tmp_path: Path, *replacements: tuple[str, str], **settings: object
+    tmp_path: Path,
+    *replacements: tuple[str, str],
+    fn: Callable[..., torch.Tensor] = bf16_kv_prefill_attention,
+    **settings: object,
 ) -> Kernel[torch.Tensor]:
-    """``bf16_kv_prefill_attention`` with its source edited, as a cute kernel."""
-    source = inspect.getsource(bf16_kv_prefill_attention)
+    """``fn`` (``bf16_kv_prefill_attention`` or its one-segment spelling) with its source edited, as a cute
+    kernel."""
+    source = inspect.getsource(fn)
     for old, new in replacements:
         assert old in source
         source = source.replace(old, new)
     path = tmp_path / "bf16_kv_attention_variant.py"
     path.write_text("import torch\n\nimport helion.language as hl\n\n\n" + source)
-    return _kernel(load_generated_module(path).bf16_kv_prefill_attention, **settings)
+    return _kernel(getattr(load_generated_module(path), fn.__name__), **settings)
 
 
 _SIGNATURE = (
@@ -221,9 +256,15 @@ _NOT_PROVED = {
     # the queries placed at the end of the keys, ignoring q_len: the plan reads q_len from seq_info
     "offset_ignores_q_len": ((("q_offset = kv_len - q_len", "q_offset = kv_len - lq"),), False),
     # the column and kv_end read from each other's slot
-    "swapped_slots": ((("col = seq_info[0, 2]\n        kv_len = seq_info[0, 3]", "col = seq_info[0, 3]\n        kv_len = seq_info[0, 2]"),), False),
-    # the second segment's row: the plan serves the first
-    "second_segment": ((("q_len = seq_info[0, 1]", "q_len = seq_info[1, 1]"),), False),
+    "swapped_slots": ((("col = seq_info[seg, 2]\n        kv_len = seq_info[seg, 3]", "col = seq_info[seg, 3]\n        kv_len = seq_info[seg, 2]"),), False),
+    # the first segment's length for every program's segment
+    "first_segment_length": ((("q_len = seq_info[seg, 1]", "q_len = seq_info[0, 1]"),), False),
+    # the segment's rows read from row 0 of the step, ignoring q_start
+    "rows_ignore_q_start": ((("qrow = q_start + tile_m.index", "qrow = tile_m.index"),), False),
+    # the first row of a segment read from the kv_end slot
+    "q_start_slot": ((("q_start = seq_info[seg, 0]", "q_start = seq_info[seg, 3]"),), False),
+    # the output store not masked to the segment's rows: it would write the rows of the next segment
+    "unmasked_store": ((("(acc * inv_l[:, None]).to(out.dtype).reshape(groups, bm, d),\n            extra_mask=live[None, :, None],", "(acc * inv_l[:, None]).to(out.dtype).reshape(groups, bm, d),"),), False),
     # column-major pool addressing
     "column_major_rows": ((("row = slot * columns + col", "row = col * rows + slot"),), False),
     # a natural-exp softmax over the log2(e)-scaled scores is another function
@@ -237,9 +278,13 @@ _NOT_PROVED = {
     # the rows past the segment not masked: the plan gives them zeros
     "rows_past_the_segment": ((("& (key[None, :] < end) & live[:, None]", "& (key[None, :] < end)"),), False),
     # the root covers fewer query positions than the output has
-    "root_grid": ((("hl.tile([hkv, lq], block_size=[1, None])", "hl.tile([hkv, lq - 8], block_size=[1, None])"),), False),
+    "root_grid": ((("[hkv, segments, lq], block_size=[1, 1, None]", "[hkv, segments, lq - 8], block_size=[1, 1, None]"),), False),
+    # the root covers fewer segments than seq_info has
+    "root_segments": ((("[hkv, segments, lq], block_size=[1, 1, None]", "[hkv, segments - 1, lq], block_size=[1, 1, None]"),), False),
     # two kv heads per program, of which the source reads only the first
-    "head_tile": ((("block_size=[1, None]", "block_size=[2, None]"),), False),
+    "head_tile": ((("block_size=[1, 1, None]", "block_size=[2, 1, None]"),), False),
+    # two segments per program, of which the source reads only the first
+    "segment_tile": ((("block_size=[1, 1, None]", "block_size=[1, 2, None]"),), False),
     # a non-finite score scale written into the source: the host call could not pass its value
     "non_finite_constant_scale": ((("(scale * 1.4426950408889634)", '(float("inf") * 1.4426950408889634)'),), False),
     # a side effect that no output depends on: the plan, which replaces the root, would drop it
@@ -260,6 +305,35 @@ def test_other_kernels_are_not_proved(
         assert not bound.config_spec.cute_bf16_kv_attention_available
 
 
+# The one-segment spelling's own cases: its first-row reads, its two-axis root grid and its head tile.
+_NOT_PROVED_ONE_SEGMENT = {
+    # the second segment's row: the one-segment launch serves the first
+    "second_segment": ("q_len = seq_info[0, 1]", "q_len = seq_info[1, 1]"),
+    # the root covers fewer query positions than the output has
+    "root_grid": ("hl.tile([hkv, lq], block_size=[1, None])", "hl.tile([hkv, lq - 8], block_size=[1, None])"),
+    # two kv heads per program, of which the source reads only the first
+    "head_tile": ("block_size=[1, None]", "block_size=[2, None]"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "replacement", _NOT_PROVED_ONE_SEGMENT.values(), ids=_NOT_PROVED_ONE_SEGMENT.keys()
+)
+def test_other_one_segment_kernels_are_not_proved(
+    tmp_path: Path, replacement: tuple[str, str]
+) -> None:
+    args = bf16_kv_attention_args(256, 1000, 256, 1024)
+    with sm120_render_target():
+        bound = _variant(
+            tmp_path, fn=bf16_kv_prefill_attention_one_segment
+        )._bind_isolated(args)
+        assert bound.config_spec.cute_bf16_kv_attention_available
+        bound = _variant(
+            tmp_path, replacement, fn=bf16_kv_prefill_attention_one_segment
+        )._bind_isolated(args)
+        assert not bound.config_spec.cute_bf16_kv_attention_available
+
+
 def _meta_args(hkv: int, rows: int = 8, columns: int = 2) -> tuple[object, ...]:
     """``bf16_kv_attention_args``' shapes and dtypes for ``hkv`` kv heads and a ``rows`` x ``columns`` pool, on the
     meta device."""
@@ -274,19 +348,24 @@ def _meta_args(hkv: int, rows: int = 8, columns: int = 2) -> tuple[object, ...]:
 
 
 def test_runtime_limits() -> None:
-    # The runtime launches a one-dimensional grid of (Lq / warps + 3 * min(tail, Lq / warps)) * H_kv CTAs (CUDA caps
-    # grid X at 2^31 - 1; the matcher bounds it for 4 warps and the largest tail, 64), and the source's int32 pool row
-    # slot * columns + col must not overflow. _meta_args has Lq = 8: at most 8 CTAs per kv head.
-    most_kv_heads = ((1 << 31) - 1) // 8
-    for meta_args, proved in (
-        (_meta_args(most_kv_heads), True),
-        (_meta_args(most_kv_heads + 1), False),
-        (_meta_args(2, rows=(1 << 30) - 1), True),
-        (_meta_args(2, rows=1 << 30), False),
+    # The runtime launches a one-dimensional grid of (U + 3 * min(tail, U)) * H_kv CTAs over U = Lq / warps + S - 1
+    # position groups (Lq / warps for the one-segment spelling; CUDA caps grid X at 2^31 - 1; the matcher bounds it
+    # for 4 warps and the largest tail, 64), and the source's int32 pool row slot * columns + col must not overflow.
+    # _meta_args has Lq = 8 and S = 2: at most 12 CTAs per kv head (8 for the one-segment spelling).
+    for fn, ctas in (
+        (bf16_kv_prefill_attention, 12),
+        (bf16_kv_prefill_attention_one_segment, 8),
     ):
-        with sm120_render_target():
-            bound = _kernel(autotune_effort="none")._bind_isolated(meta_args)
-            assert bound.config_spec.cute_bf16_kv_attention_available is proved
+        most_kv_heads = ((1 << 31) - 1) // ctas
+        for meta_args, proved in (
+            (_meta_args(most_kv_heads), True),
+            (_meta_args(most_kv_heads + 1), False),
+            (_meta_args(2, rows=(1 << 30) - 1), True),
+            (_meta_args(2, rows=1 << 30), False),
+        ):
+            with sm120_render_target():
+                bound = _kernel(fn, autotune_effort="none")._bind_isolated(meta_args)
+                assert bound.config_spec.cute_bf16_kv_attention_available is proved
 
 
 def test_output_sharing_an_input_storage_is_not_proved(tmp_path: Path) -> None:
@@ -300,7 +379,7 @@ def test_output_sharing_an_input_storage_is_not_proved(tmp_path: Path) -> None:
             _variant(
                 tmp_path,
                 (
-                    "out = torch.empty_like(q)",
+                    "out = torch.zeros_like(q)",
                     "out = v_cache.view(-1)[: hq * lq * d].view(hq, lq, d)",
                 ),
             ),
@@ -440,7 +519,7 @@ def test_runtime_length_needs_a_fresh_output(
             "    scale: float,\n) -> torch.Tensor:",
             "    scale: float,\n    o: torch.Tensor,\n) -> torch.Tensor:",
         ),
-        ("out = torch.empty_like(q)", "out = o"),
+        ("out = torch.zeros_like(q)", "out = o"),
         ("o4 = out.view(hkv, groups, lq, d)", "o4 = o"),
     )
     keyed = (
@@ -701,12 +780,13 @@ def test_displaced_lowering_knobs_collapse() -> None:
 
 def _poisoned_pool(args: list[object]) -> None:
     """Move the K / V pools of ``args`` to the start of buffers whose elements past each tensor's end, and every pool
-    row that holds no key of the segment's sequence (the other columns, and the rows no key was written to), are
+    row that holds no key of a segment's sequence (the other columns, and the rows no key was written to), are
     NaN."""
     _, k, _, seq_info, window, _ = args
     assert isinstance(k, torch.Tensor) and isinstance(seq_info, torch.Tensor)
-    _, _, col, kv_end = (int(x) for x in seq_info[0].tolist())
-    live = bf16_kv_live_rows(kv_end, cast("int", window), k.shape[0]).to(k.device)
+    segments = [
+        (col, kv_end) for _, q_len, col, kv_end in seq_info.tolist() if q_len > 0
+    ] or [(int(seq_info[0, 2]), int(seq_info[0, 3]))]
     for index in (1, 2):
         tensor = args[index]
         assert isinstance(tensor, torch.Tensor)
@@ -717,7 +797,11 @@ def _poisoned_pool(args: list[object]) -> None:
             device=tensor.device,
         )
         view = buffer[: tensor.numel()].view(tensor.shape)
-        view[live, col] = tensor[live, col]
+        for col, kv_end in segments:
+            live = bf16_kv_live_rows(kv_end, cast("int", window), k.shape[0]).to(
+                k.device
+            )
+            view[live, col] = tensor[live, col]
         args[index] = view
 
 
@@ -1096,6 +1180,109 @@ class TestBf16KvAttentionSm120(TestCase):
             if hasattr(value, "_helion_cute_compiled_launchers")
         ]
         self.assertEqual(sum(len(cache) for cache in launchers), 1)
+
+    # (lq, segments, window, rows, packing): steps of several sequences, each segment (q_start, q_len, col, kv_end)
+    # its own column and positions, both layer kinds.  Packings that cover every row; that leave rows no segment
+    # covers (a gap and a tail, zeros); with unused rows of seq_info between used ones; segments of one row and of
+    # fewer rows than a position group; a segment whose rows start mid-group; a sliding segment past the ring's wrap;
+    # and a segment longer than its history (queries before position 0 see no key).
+    _PACKINGS = (
+        (256, 32, 0, 2048, [(0, 100, 0, 600), (100, 1, 1, 37), (101, 3, 2, 900), (104, 152, 3, 2000)]),
+        (256, 32, 128, 511, [(0, 100, 0, 600), (100, 1, 1, 37), (101, 3, 2, 900), (104, 152, 3, 2000)]),
+        (256, 8, 0, 2048, [(5, 40, 4, 1000), (0, 0, 0, 0), (50, 77, 1, 77), (200, 30, 2, 30)]),
+        (256, 8, 128, 511, [(5, 40, 4, 1000), (0, 0, 0, 0), (50, 77, 1, 77), (200, 30, 2, 30)]),
+        (384, 32, 2048, 6143, [(0, 255, 0, 8000), (255, 1, 1, 5), (256, 128, 2, 300)]),
+        (64, 32, 0, 1024, [(c, 1, c, 10 * c + 1) for c in range(5)] + [(5, 59, 3, 400)]),
+    )  # fmt: skip
+
+    def _packed_args(
+        self,
+        lq: int,
+        segments: int,
+        window: int,
+        rows: int,
+        packing: list[tuple[int, int, int, int]],
+    ) -> list[object]:
+        args = list(
+            bf16_kv_attention_args(
+                lq,
+                1,
+                window,
+                rows,
+                columns=5,
+                segments=segments,
+                packing=packing,
+                device=DEVICE,
+                seed=lq + len(packing),
+            )
+        )
+        _poisoned_pool(args)
+        return args
+
+    def _check_packed(
+        self, out: torch.Tensor, args: list[object], what: object
+    ) -> None:
+        ref = bf16_kv_attention_reference(*args)
+        self.assertTrue(out.isfinite().all(), what)
+        self.assertLess(_relative_error(out, ref), 5e-3, what)
+        seq_info = args[3]
+        assert isinstance(seq_info, torch.Tensor)
+        covered = torch.zeros(out.shape[1], dtype=torch.bool)
+        for q_start, q_len, _, _ in seq_info.tolist():
+            covered[q_start : q_start + q_len] = True
+        # the rows no segment covers are zeros
+        self.assertTrue((out[:, ~covered] == 0).all(), what)
+
+    def test_packed_steps_match_reference(self) -> None:
+        # Static and runtime-length launches, whole CTAs and tail-split ones, 4 and 8 warps.
+        for lq, segments, window, rows, packing in self._PACKINGS:
+            args = self._packed_args(lq, segments, window, rows, packing)
+            for dynamic, bn, rev, warps, tail in (
+                (False, 32, True, 4, None),
+                (True, 48, False, 4, 0),
+                (True, 16, True, 8, 0),
+            ):
+                config = _config(bn, rev, warps, tail=tail)
+                kernel = (_dynamic_kernel if dynamic else _kernel)(config=config)
+                out = kernel(*args)
+                self._check_packed(
+                    out, args, (lq, window, packing[:2], dynamic, bn, warps)
+                )
+
+    def test_one_compiled_kernel_serves_every_packing(self) -> None:
+        # One compiled launch serves every packing of a step: only seq_info changes.
+        config = _config()
+        for window, rows in ((0, 2048), (128, 511)):
+            args = self._packed_args(256, 32, window, rows, self._PACKINGS[0][4])
+            kernel = _dynamic_kernel(config=config)
+            compiled = kernel.bind(tuple(args)).compile_config(config)
+            for packing in (
+                self._PACKINGS[0][4],
+                self._PACKINGS[2][4],
+                [(0, 256, 4, 1500)],
+                [(10, 20, 0, 20)],
+            ):
+                packed = self._packed_args(256, 32, window, rows, packing)
+                out = compiled(*packed)
+                self._check_packed(out, packed, (window, packing))
+
+    def test_one_segment_spelling_matches_the_segmented_source(self) -> None:
+        # The earlier spelling (the first row of seq_info from query row 0, its rows past q_len written with zeros)
+        # takes the unsegmented launch; on a step of one sequence the segmented source gives the same bits.  q_len 65
+        # leaves a position group partly past the segment, whose zeros the unsegmented launch writes itself.
+        for shape, q_len in (
+            ((256, 1000, 0, 1024), 200),
+            ((384, 900, 128, 511), None),
+            ((128, 256, 0, 256), 65),
+        ):
+            args = self._args(shape, col=1, q_len=q_len)
+            for dynamic in (False, True):
+                make = _dynamic_kernel if dynamic else _kernel
+                one = make(bf16_kv_prefill_attention_one_segment, config=_config())(
+                    *args
+                )
+                segmented = make(config=_config())(*args)
+                self.assertTrue(torch.equal(one, segmented), (shape, dynamic))
 
     def test_matches_eager_helion(self) -> None:
         # Eager Helion runs the source as written; its tiles must be full (the source reshapes by block size).
