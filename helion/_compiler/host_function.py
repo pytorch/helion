@@ -439,6 +439,20 @@ class CompilerState:
         return tensor
 
 
+@dataclasses.dataclass
+class CollapseCandidate:
+    """A device tile loop that collapsed under a root ``hl.grid`` during
+    type propagation.  The warning is decided after device IR lowering
+    (``KernelCompiler.emit_collapse_warnings``), where ``root_id`` indexes
+    the root graph's ``grid_block_ids``: a backend pass may have promoted
+    this loop's ``block_ids`` into the launch grid, in which case the loop
+    did not collapse and must not warn."""
+
+    node: ast.For
+    root_id: int
+    block_ids: frozenset[int]
+
+
 class HostFunction:
     """Mutable compilation state for a @helion.kernel function.
 
@@ -475,6 +489,9 @@ class HostFunction:
         self.partial_program = False
         # Its kernel-local scratch tensors (``find_kernel_local_scratch``).
         self.scratch_tensors: ScratchTensors | None = None
+        # Tile loops collapsed under a root ``hl.grid`` (recorded during
+        # type propagation; warned after device IR lowering).
+        self.collapse_candidates: list[CollapseCandidate] = []
 
     # Backward-compatible accessors
 

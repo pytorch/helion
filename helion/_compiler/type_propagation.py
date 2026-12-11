@@ -4,6 +4,7 @@ import ast
 import builtins
 from collections import Counter
 import contextlib
+import copy
 import dataclasses
 import functools
 import inspect
@@ -12,6 +13,7 @@ import types
 from typing import TYPE_CHECKING
 from typing import NoReturn
 from typing import Protocol
+from typing import cast
 
 import sympy
 import torch
@@ -29,6 +31,8 @@ from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
 from .ast_extension import checked_call_keyword
 from .ast_extension import create
+from .ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
+from .ast_read_writes import _carries_a_value
 from .compile_environment import CompileEnvironment
 from .compile_environment import FixedBlockSizeSource
 from .compile_environment import _constrain_unify
@@ -47,6 +51,7 @@ from .type_info import BarrierResultType
 from .type_info import CallableType
 from .type_info import CollectionType
 from .type_info import DictType
+from .type_info import IterType
 from .type_info import LiteralType
 from .type_info import NestedFunctionType
 from .type_info import NoType
@@ -230,6 +235,67 @@ def _unsupported(
     return visit
 
 
+class _MetadataReadStripper(ast.NodeTransformer):
+    """Replace ``x.dtype``/``x.shape``-style metadata reads with constants.
+
+    Reading tensor metadata is not reading the tensor's value: a kernel that
+    writes ``out[...]`` and reads ``out.dtype`` (e.g. ``acc.to(out.dtype)``)
+    carries nothing between iterations, and the liveness analysis must not
+    count that as a read-before-write.  Matching is by attribute name on any
+    base expression (the re-parsed copy carries no type info); a non-tensor
+    value read through a colliding attribute name is then also stripped,
+    which can only miss a carry - the conservative direction for an advisory
+    warning, risking one extra warning rather than silencing one.
+    """
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        self.generic_visit(node)
+        if node.attr in _TENSOR_METADATA_ATTRIBUTES:
+            return ast.Constant(value=None)
+        return node
+
+
+def _device_loop_has_carried_state(node: ast.For) -> bool:
+    """True if a device loop's body feeds a value from one iteration to the next.
+
+    A name the body writes (a register rebinding or a ``buf[i] += v`` element
+    update) but reads before defining it in the same iteration is a
+    loop-carried accumulator (e.g. the ``acc`` of a tiled-K matmul reduction).
+    Such loops are sequentially dependent by design, so lowering them to
+    in-kernel loops is expected and they must not be flagged as lost launch
+    parallelism.  Reuses the rename-pass liveness analysis, which walks the
+    body with If/For scoping.
+
+    The analysis sees per-iteration name flow only.  Buffer flow through a
+    call - a sibling loop stage that writes ``stats`` via ``hl.store`` and
+    another that reads it back, or an ``hl.atomic_add`` accumulator - is
+    invisible to it, so staged kernels under ``hl.grid`` can draw one extra
+    warning; silence those with ``ignore_warnings``.  The body is analyzed
+    through an unparsed copy so metadata reads (``out.dtype``) do not
+    masquerade as value reads on a store target; if the round-trip fails,
+    the statements are deep-copied instead, so the live kernel AST is never
+    rewritten.
+    """
+    try:
+        source = "\n".join(ast.unparse(stmt) for stmt in node.body)
+        body: list[ast.stmt] = ast.parse(source).body
+    except (SyntaxError, ValueError, TypeError):
+        body = [copy.deepcopy(stmt) for stmt in node.body]
+    body = [_MetadataReadStripper().visit(stmt) for stmt in body]
+    return _carries_a_value(cast("list[ast.stmt]", body), {})
+
+
+def _grid_is_literal_one(call_node: object, fn: object) -> bool:
+    """True for a literal ``hl.grid(1)``: a single-program grid the author
+    asked for on purpose (Pallas-style sequential stages, test fixtures).
+    Nested tile work under such a grid is the documented way to run one
+    program, so it is exempt from the collapse warning."""
+    if fn is not language_module.grid or not isinstance(call_node, ast.Call):
+        return False
+    args = [a for a in call_node.args if not isinstance(a, ast.Starred)]
+    return len(args) == 1 and isinstance(args[0], ast.Constant) and args[0].value == 1
+
+
 class TypePropagation(ast.NodeVisitor):
     def __init__(self, func: HostFunction, scope: LocalScope) -> None:
         super().__init__()
@@ -244,6 +310,13 @@ class TypePropagation(ast.NodeVisitor):
         self.range_symbols: set[sympy.Basic] = set()
         self.range_reads: dict[ast.AST, str] = {}
         self.range_names: set[str] = set()
+        # Stack of (is_hl_grid, ast id, literal-one-extent) for enclosing
+        # device loops, used by the nested-loop collapse diagnostic below.
+        self.device_loop_stack: list[tuple[bool, int, bool]] = []
+        self._recorded_collapse_loops: set[int] = set()
+        # Loops whose carry check already suppressed the warning (the
+        # fixed-point second pass must not redo the analysis).
+        self._collapse_carried_loops: set[int] = set()
         # Names bound inside device code; they never exist on the host.
         self.device_names: set[str] = set()
 
@@ -1948,24 +2021,38 @@ class TypePropagation(ast.NodeVisitor):
         outer_root_id = env.typing_root_id
         if device_loop and self.device_loop_depth == 0:
             env.typing_root_id = node._root_id
+        if device_loop and self.device_loop_depth > 0:
+            self._check_device_loop_collapse(node, fn, iter_type)
         self.device_loop_depth += device_loop
-        _maybe_patch_tensor_factories = (
-            patch_tensor_factories
-            if (
-                self.device_loop_depth > 0
-                and CompileEnvironment.current().backend.pad_factory_tensors_to_power_of_2
+        if device_loop:
+            self.device_loop_stack.append(
+                (
+                    fn is language_module.grid,
+                    id(node),
+                    _grid_is_literal_one(call_node, fn),
+                )
             )
-            else contextlib.nullcontext
-        )
-        with _maybe_patch_tensor_factories():
-            body = self._loop_body(node.body)
-            with self.swap_scope(body):
-                # second pass for fixed point
-                body.merge(self._loop_body(node.body))
-            orelse = self._body(node.orelse)
-            self.scope.merge_if_else(body, orelse)
-        self.device_loop_depth -= device_loop
-        env.typing_root_id = outer_root_id
+        try:
+            _maybe_patch_tensor_factories = (
+                patch_tensor_factories
+                if (
+                    self.device_loop_depth > 0
+                    and CompileEnvironment.current().backend.pad_factory_tensors_to_power_of_2
+                )
+                else contextlib.nullcontext
+            )
+            with _maybe_patch_tensor_factories():
+                body = self._loop_body(node.body)
+                with self.swap_scope(body):
+                    # second pass for fixed point
+                    body.merge(self._loop_body(node.body))
+                orelse = self._body(node.orelse)
+                self.scope.merge_if_else(body, orelse)
+        finally:
+            self.device_loop_depth -= device_loop
+            env.typing_root_id = outer_root_id
+            if device_loop:
+                self.device_loop_stack.pop()
         return NoType(origin=self.origin())
 
     def _check_root_tensor_bounds(self, call: ast.Call, api_name: str) -> None:
@@ -2004,6 +2091,88 @@ class TypePropagation(ast.NodeVisitor):
                     "variable that holds one): pass it to the kernel as a 0-dim "
                     "tensor argument."
                 )
+
+    def _check_device_loop_collapse(
+        self, node: ast.For, fn: object, iter_type: TypeInfo
+    ) -> None:
+        """Record a tile loop that collapses under a root ``hl.grid`` loop.
+
+        A tile loop nested under a root-level ``hl.grid`` loop runs every
+        tile sequentially inside each grid program.  When the tile
+        iterations are independent (no loop-carried accumulator), that is
+        pure lost launch parallelism and can be recovered by flattening the
+        iteration space.  The carry test is conservative: a loop reading
+        and writing the same buffer (``buf[tile] = buf[tile] + ...``) is
+        treated as carried even when the read is only the previous root
+        graph's output, so such loops stay quiet rather than risk a false
+        positive.  A loop whose enclosing device loops start with a
+        tile root is not checked (those routinely consume a preceding
+        in-kernel stage -- softmax two-pass, welford -- cannot be flattened
+        to the grid, and the launch grid is not the ``hl.grid``'s), and a
+        nested ``hl.grid`` itself is not checked (the documented sequential
+        scalar loop).  Grids whose levels are all literal ``1`` extents are
+        exempt: a single program is what the author asked for there.
+
+        The warning is not emitted here: a backend pass may move the tile's
+        blocks into the launch grid after lowering (CuTe's
+        ``promote_partitioned_output_axis``), which would make the
+        warning's claim about the launch grid false.  The candidate loop,
+        its block ids and the root graph it lives under are recorded on the
+        host function; ``KernelCompiler.emit_collapse_warnings`` emits once
+        device IR lowering is done and ``grid_block_ids`` is final.
+        """
+        if fn is not language_module.tile:
+            return
+        if getattr(node, "_compiler_inserted", False):
+            return
+        if not self.device_loop_stack or not self.device_loop_stack[0][0]:
+            # Not under a ROOT hl.grid: the outermost device loop is a tile
+            # root, so the launch grid is not the hl.grid's and the warning
+            # would describe a launch grid this kernel does not have.
+            return
+        grid_levels = [
+            lit_one for is_grid, _, lit_one in self.device_loop_stack if is_grid
+        ]
+        if all(grid_levels):
+            # Every enclosing grid is a literal ``hl.grid(1)``.
+            return
+        if id(node) in self._recorded_collapse_loops or any(
+            loop_id in self._recorded_collapse_loops
+            for _, loop_id, _ in self.device_loop_stack
+        ):
+            # Type propagation visits each loop body twice for its fixed
+            # point, and an enclosing loop that already warned covers the
+            # nesting under it.  If that enclosing candidate is later
+            # skipped at emit (its blocks were promoted to the launch
+            # grid), the deeper loops stay quiet by the same rule: one
+            # record per collapsed nest.
+            return
+        if id(node) in self._collapse_carried_loops:
+            return
+        if _device_loop_has_carried_state(node):
+            self._collapse_carried_loops.add(id(node))
+            return
+        self._recorded_collapse_loops.add(id(node))
+        root_id = CompileEnvironment.current().typing_root_id
+        if root_id is None:
+            return
+        assert isinstance(iter_type, IterType)
+        inner = iter_type.inner  # TypeInfo of the hl.tile() call variable
+        if isinstance(inner, SequenceType):
+            block_ids = frozenset(
+                x.block_id for x in inner.unpack() if isinstance(x, TileIndexType)
+            )
+        else:
+            assert isinstance(inner, TileIndexType)
+            block_ids = frozenset({inner.block_id})
+        if not block_ids:
+            return
+        from .host_function import CollapseCandidate
+        from .host_function import HostFunction
+
+        HostFunction.current().collapse_candidates.append(
+            CollapseCandidate(node=node, root_id=root_id, block_ids=block_ids)
+        )
 
     def visit_While(self, node: ast.While) -> TypeInfo:
         self.visit(node.test)

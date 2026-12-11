@@ -181,6 +181,39 @@ class KernelCompiler:
             factory_padding,
         ):
             hf.device_ir = lower_to_device_ir(hf)
+        self.emit_collapse_warnings(hf)
+
+    def emit_collapse_warnings(self, hf: HostFunction) -> None:
+        """Warn about tile loops collapsed under a root ``hl.grid``.
+
+        Deferred from type propagation (see ``CollapseCandidate``): by now
+        device IR lowering is final, so ``grid_block_ids`` shows whether a
+        backend pass (e.g. CuTe's ``promote_partitioned_output_axis``) put
+        the loop's blocks into the launch grid after all.  A loop whose
+        blocks are all in the grid did not collapse; the warning's claim
+        about the launch grid would be false for it.
+        """
+        if not hf.collapse_candidates:
+            return
+        from .compile_environment import warning
+
+        grid_ids = [set(ids) for ids in hf.device_ir.grid_block_ids]
+        for candidate in hf.collapse_candidates:
+            promoted = (
+                grid_ids[candidate.root_id]
+                if candidate.root_id < len(grid_ids)
+                else set()
+            )
+            if candidate.block_ids and candidate.block_ids <= promoted:
+                continue
+            # Re-enter the loop's AST node so BaseWarning's
+            # "While processing:" trailer carries its source location.
+            # The assert narrows the node to ExtendedAST for the type
+            # checker, matching ast_extension.NodeVisitor.visit.
+            node = candidate.node
+            assert isinstance(node, ast_extension.ExtendedAST)
+            with node:
+                warning(exc.NestedTileUnderGridCollapse())
 
     @contextlib.contextmanager
     def _compilation_context(self) -> typing.Generator[None, None, None]:

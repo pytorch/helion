@@ -28,7 +28,15 @@ import helion.language as hl
 
 
 # %%
-@helion.kernel(static_shapes=False)
+@helion.kernel(
+    # Known collapse: the token/hidden tiles run sequentially under the
+    #  expert grid, and a flat one-wide expert tile is faster on Triton. The
+    #  nested form is kept because CuTe's gathered tensor-core MMA and its
+    #  output-axis promotion match it and refuse the flat one. Flatten once
+    #  CuTe accepts the one-wide spelling.
+    ignore_warnings=[helion.exc.NestedTileUnderGridCollapse],
+    static_shapes=False,
+)
 def moe_matmul_ogs(
     A: torch.Tensor,  # [T, K] - Input activations (T tokens, K features)
     W: torch.Tensor,  # [E, K, N] - Expert weights (E experts, K input features, N output features)
