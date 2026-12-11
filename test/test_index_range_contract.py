@@ -423,15 +423,26 @@ def _calls(bound, args) -> dict[str, tuple[object, ...]]:
     for symbol, places in sizes.items():
         example = args[places[0][0]].size(places[0][1])
         for value in (0, 1, example + 3):
-            call = list(args)
-            for i in {i for i, _d in places}:
-                shape = [
+            shapes = {
+                i: [
                     value if (i, d) in places else n
                     for d, n in enumerate(args[i].size())
                 ]
-                call[i] = args[i].new_zeros(shape)
-            calls[f"{symbol}={value}"] = tuple(call)
+                for i, _d in places
+            }
+            if all(_fits(args[i], shape) for i, shape in shapes.items()):
+                call = list(args)
+                for i, shape in shapes.items():
+                    call[i] = args[i].new_zeros(shape)
+                calls[f"{symbol}={value}"] = tuple(call)
     return calls
+
+
+def _fits(tensor: torch.Tensor, shape: list[int]) -> bool:
+    """Whether a varied input stays small enough to allocate: an empty
+    example beside a dimension of 2**32 (a wide grid's begin) would take tens
+    of GB once the empty dimension is 1 or 3."""
+    return math.prod(shape) * tensor.element_size() <= 1 << 30
 
 
 def _serves(bound, args, call) -> bool:

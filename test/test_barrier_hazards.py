@@ -23,6 +23,7 @@ import pytest
 import torch
 
 import helion
+from helion import _compat
 from helion._compiler.cross_loop_codegen import _allocation
 from helion._compiler.device_function import SyncRole
 from helion._compiler.loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
@@ -1213,9 +1214,9 @@ def test_a_squeezed_scalar_indexes_its_one_element() -> None:
 def test_a_box_of_a_tile_shifted_down_meets_what_follows(indexing: str) -> None:
     # The second tile (40 to 71, of a loop ending at the dim's end) shifted
     # by -8: its box stores 32 to 47, lanes past the loop's end on 40 to 47,
-    # which the read after the loop takes.
-    bound = _bind(_stores_a_tile_shifted_down, (torch.randn(4, 48),))
-    default = bound.config_spec.default_config()
+    # which the read after the loop takes.  The code is only rendered, so
+    # neither access form needs this Triton to lower it (main has no block
+    # pointers).
     with (
         patch(
             "helion._compiler.device_function._selects_tma_access", return_value=True
@@ -1225,8 +1226,11 @@ def test_a_box_of_a_tile_shifted_down_meets_what_follows(indexing: str) -> None:
             "TensorDescriptorIndexingStrategy.is_supported",
             return_value=True,
         ),
+        patch.object(_compat, "_supports_block_ptr", lambda: True),
         cpu_render_target(),
     ):
+        bound = _bind(_stores_a_tile_shifted_down, (torch.randn(4, 48),))
+        default = bound.config_spec.default_config()
         code = bound.to_code(
             helion.Config(
                 **{**default.config, "indexing": [indexing] * len(default.indexing)}

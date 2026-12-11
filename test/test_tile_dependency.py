@@ -2042,9 +2042,9 @@ class TestTileDependency(TestCase):
                         (e, direction, held, values),
                     )
         self.assertGreater(claims, 200)
-        # A number of unknown sign (torch's Identity) or none (I) proves no
-        # direction: 5 - x times it is not nondecreasing.
-        for unknown in (Identity(2), sympy.I):
+        # A factor of unknown sign (torch's Identity of the held s) or none
+        # (I) proves no direction: 5 - x times it is not nondecreasing.
+        for unknown in (Identity(s), sympy.I):
             self.assertIsNone(_monotonicity(unknown * (5 - x), x))
 
     def test_only_an_emptying_clip_bounds_the_source_box(self) -> None:
