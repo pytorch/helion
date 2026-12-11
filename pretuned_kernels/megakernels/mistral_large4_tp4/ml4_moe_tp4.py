@@ -80,7 +80,6 @@ from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_tile
-from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import _top2
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import nvfp4_pairs
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import swiglu_nvfp4
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import up_gate
@@ -118,37 +117,18 @@ def _expert_of(words, counts, before, j):
 
 def route_softmax(logits, live, experts, routed_scale):
     """A token's top 4 from its FP32 router logits [128]: FP32 softmax (max
-    subtracted), the largest probabilities (ties to the lower expert; one int64
-    max per pick: the key packs the probability's bits above the reversed
-    expert index, two picks per reduction), renormalized over their sum + 1e-20,
-    times ``routed_scale``. Returns the ids in pick order (``experts`` where
-    ``live`` fails), the FP32 weights and the picks as a bitmap of 4 int32
-    words (bit b of word w: expert 32 w + b)."""
+    subtracted), the largest probabilities (one sort network over their bits,
+    which order like the values: probabilities are >= 0; largest first, ties to
+    the lower expert), renormalized over their sum + 1e-20, times
+    ``routed_scale``. Returns the ids in pick order (``experts`` where ``live``
+    fails), the FP32 weights and the picks as a bitmap of 4 int32 words (bit b
+    of word w: expert 32 w + b)."""
     lanes = 128
     m = torch.amax(logits)
     e = torch.exp(logits - m)
     probs = e / torch.sum(e)
     indices = hl.arange(lanes).to(torch.int32)
-    # probabilities are >= 0: their bits order like their values
-    keys = (probs.view(torch.int32).to(torch.int64) << 32) | (lanes - 1 - indices).to(
-        torch.int64
-    )
-    picks = hl.arange(4)
-    ids = hl.full([4], 0, dtype=torch.int32)
-    floor = hl.full([lanes], -9223372036854775807, dtype=torch.int64)
-    for pair in hl.static_range(2):
-        first, second = hl.reduce(_top2, (keys, floor), dim=0)
-        keys = torch.where(
-            (keys == first) | (keys == second), -9223372036854775807, keys
-        )
-        ids = torch.where(
-            picks == 2 * pair, lanes - 1 - (first & 4294967295).to(torch.int32), ids
-        )
-        ids = torch.where(
-            picks == 2 * pair + 1,
-            lanes - 1 - (second & 4294967295).to(torch.int32),
-            ids,
-        )
+    ids = torch.topk(probs.view(torch.int32), 4).indices.to(torch.int32)
     weights = torch.sum(
         torch.where(indices[None, :] == ids[:, None], probs[None, :], 0.0), dim=1
     )
@@ -228,6 +208,9 @@ def ml4_moe_tp4(
     output,  # [T, 6144] bf16 out: the next layer's attention input
     residual_output,  # [T, 6144] bf16 out
     group_name: hl.ProcessGroupName,
+    # True: the previous kernel (ml4_attn_out_tp4's route) wrote the picks and the
+    # quantized inputs (topk_ids .. xs8): the router, quant and routing roots run empty
+    prerouted: hl.constexpr = False,
 ) -> None:
     tokens, hidden = x.shape
     experts = w13.size(0)
@@ -290,66 +273,70 @@ def ml4_moe_tp4(
     for rt_e, rt_c, rt_t in hl.tile(
         [experts, router_chunks, tokens], block_size=[128, 1, 16]
     ):
-        rt_acc = hl.zeros([rt_e, rt_t], dtype=torch.float32)
-        for rt_k in hl.tile(router_k, block_size=128):
-            rt_acc = hl.dot(
-                router_weight[rt_e, rt_c.begin, rt_k],
-                xr[rt_t, rt_c.begin, rt_k].T,
-                acc=rt_acc,
-            )
-        router_partials[rt_t, rt_c, rt_e] = rt_acc.T[:, None, :]
+        if not prerouted:
+            rt_acc = hl.zeros([rt_e, rt_t], dtype=torch.float32)
+            for rt_k in hl.tile(router_k, block_size=128):
+                rt_acc = hl.dot(
+                    router_weight[rt_e, rt_c.begin, rt_k],
+                    xr[rt_t, rt_c.begin, rt_k].T,
+                    acc=rt_acc,
+                )
+            router_partials[rt_t, rt_c, rt_e] = rt_acc.T[:, None, :]
 
     # 2. the input's copies per (token, 1024 columns): the routed experts' NVFP4
     # (64 groups of 16) and the shared expert's FP8 (UE8M0 per 128 columns, its
     # E8M0 byte repeated for the block-scaled MMA's 4 groups of 32)
     for qt_row, qt_grp in hl.tile([tokens, hidden_groups], block_size=[1, 64]):
-        qt_lane = hl.arange(8)[None, :]
-        qt_offsets = qt_grp.index[:, None] * 16
-        qt_low = x[qt_row, qt_offsets + qt_lane * 2].to(torch.float32)
-        qt_high = x[qt_row, qt_offsets + qt_lane * 2 + 1].to(torch.float32)
-        qt_amax = torch.maximum(
-            torch.amax(torch.abs(qt_low), dim=-1),
-            torch.amax(torch.abs(qt_high), dim=-1),
-        )
-        qt_q, qt_bs = nvfp4_pairs(qt_low, qt_high, qt_amax, hl.load(scales, [0]))
-        input_q_groups[qt_row, qt_grp, :] = qt_q
-        input_scale[qt_row, qt_grp] = qt_bs
-        # the same 1024 columns as FP8 (8 UE8M0 groups)
-        qt_cols = qt_grp.begin * 16 + hl.arange(1024)
-        qt_v = x[qt_row.begin, qt_cols].to(torch.float32)
-        qt_q8, qt_e8 = fp8_ue8m0_groups(qt_v.reshape(1, 8, 128))
-        xq8[qt_row.begin, qt_cols] = qt_q8.reshape(1024)
-        # each group's byte for the MMA's 4 groups of 32: the 4 K steps' 8 bytes
-        qt_bytes = (
-            qt_e8.reshape(4, 2)[:, :, None] + hl.zeros([4, 2, 4], dtype=torch.uint8)
-        ).reshape(4, 8)
-        hl.store(
-            xs8_flat,
-            [
-                (qt_grp.begin // 16 + hl.arange(4))[:, None] * (mx_rows * 8)
-                + qt_row.begin * 8
-                + hl.arange(8)[None, :]
-            ],
-            qt_bytes,
-        )
+        if not prerouted:
+            qt_lane = hl.arange(8)[None, :]
+            qt_offsets = qt_grp.index[:, None] * 16
+            qt_low = x[qt_row, qt_offsets + qt_lane * 2].to(torch.float32)
+            qt_high = x[qt_row, qt_offsets + qt_lane * 2 + 1].to(torch.float32)
+            qt_amax = torch.maximum(
+                torch.amax(torch.abs(qt_low), dim=-1),
+                torch.amax(torch.abs(qt_high), dim=-1),
+            )
+            qt_q, qt_bs = nvfp4_pairs(qt_low, qt_high, qt_amax, hl.load(scales, [0]))
+            input_q_groups[qt_row, qt_grp, :] = qt_q
+            input_scale[qt_row, qt_grp] = qt_bs
+            # the same 1024 columns as FP8 (8 UE8M0 groups)
+            qt_cols = qt_grp.begin * 16 + hl.arange(1024)
+            qt_v = x[qt_row.begin, qt_cols].to(torch.float32)
+            qt_q8, qt_e8 = fp8_ue8m0_groups(qt_v.reshape(1, 8, 128))
+            xq8[qt_row.begin, qt_cols] = qt_q8.reshape(1024)
+            # each group's byte for the MMA's 4 groups of 32: the 4 K steps' 8 bytes
+            qt_bytes = (
+                qt_e8.reshape(4, 2)[:, :, None] + hl.zeros([4, 2, 4], dtype=torch.uint8)
+            ).reshape(4, 8)
+            hl.store(
+                xs8_flat,
+                [
+                    (qt_grp.begin // 16 + hl.arange(4))[:, None] * (mx_rows * 8)
+                    + qt_row.begin * 8
+                    + hl.arange(8)[None, :]
+                ],
+                qt_bytes,
+            )
 
     # 3. routing, one token a task (padding rows pick no experts)
     for rk_t in hl.tile(padded_rows, block_size=1):
-        rk_tok = rk_t.begin
-        rk_e = hl.arange(128)
-        rk_c = hl.arange(router_chunks)
-        rk_p = hl.load(
-            router_partials, [rk_tok + rk_c[:, None] * 0, rk_c[:, None], rk_e[None, :]]
-        )
-        rk_id, rk_w, rk_u = route_softmax(
-            torch.sum(rk_p, dim=0),
-            hl.arange(top_k) * 0 + rk_tok < tokens,
-            experts,
-            1.0,  # the routed scaling factor
-        )
-        topk_ids[rk_t, :] = rk_id[None, :]
-        topk_weights[rk_t, :] = rk_w[None, :]
-        token_experts[rk_t, :] = rk_u[None, :]
+        if not prerouted:
+            rk_tok = rk_t.begin
+            rk_e = hl.arange(128)
+            rk_c = hl.arange(router_chunks)
+            rk_p = hl.load(
+                router_partials,
+                [rk_tok + rk_c[:, None] * 0, rk_c[:, None], rk_e[None, :]],
+            )
+            rk_id, rk_w, rk_u = route_softmax(
+                torch.sum(rk_p, dim=0),
+                hl.arange(top_k) * 0 + rk_tok < tokens,
+                experts,
+                1.0,  # the routed scaling factor
+            )
+            topk_ids[rk_t, :] = rk_id[None, :]
+            topk_weights[rk_t, :] = rk_w[None, :]
+            token_experts[rk_t, :] = rk_u[None, :]
 
     # 4. shared gate / up: FP32 partials of K chunks (MXFP8 MMAs)
     for sg_tile, sg_c in hl.tile([s_tiles, shared_chunks], block_size=[1, 1]):
@@ -642,12 +629,21 @@ SCRATCH_A = (
 
 
 def kernel_args(
-    x, weight_args, symmetric_partial, residual, norm_weight, out, group_name
+    x,
+    weight_args,
+    symmetric_partial,
+    residual,
+    norm_weight,
+    out,
+    group_name,
+    prerouted=False,
 ):
     """``ml4_moe_tp4``'s arguments: the input ``x`` [T, 6144] (contiguous BF16, T
     <= 8; two views), the weights (``_setup.moe_kernel_weight_args``), the
     scratch (cached per device and T), the symmetric partial, the residual, the
-    next layer's norm weight and ``out`` = (output, residual_output)."""
+    next layer's norm weight and ``out`` = (output, residual_output); ``prerouted``:
+    the scratch already holds the picks and quantized inputs (ml4_attn_out_tp4's
+    route)."""
     tokens, hidden = x.shape
     sc = scratch(x.device, tokens, hidden)
     xr = x.view(tokens, ROUTER_CHUNKS, hidden // ROUTER_CHUNKS)
@@ -665,6 +661,7 @@ def kernel_args(
         sc["norm_input"],
         *out,
         group_name,
+        prerouted,
     )
 
 
@@ -771,6 +768,24 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 f"{'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
             )
             ok &= deterministic
+            # prerouted: the scratch holds this window's picks and inputs
+            args = kernel_args(
+                x,
+                _setup.moe_kernel_weight_args(w, shape),
+                partials[0],
+                residual,
+                norm_weight,
+                out,
+                group.group_name,
+                prerouted=True,
+            )
+            compile_kernel(args)(*args)
+            torch.cuda.synchronize()
+            same = torch.equal(first, out[0])
+            rows.append(
+                f"  {'prerouted':<22} {'bitwise' if same else 'DIFFERS  <-- FAIL'}"
+            )
+            ok &= same
             if verbose or not ok:
                 say(f"rank{rank} T={T} D={distinct}\n" + "\n".join(rows))
     verdict(ok, group, "ml4_moe_tp4")
@@ -780,7 +795,9 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     """Cold-weight timing: ``LAYERS`` distinct weight copies (default 6, about
     2.1 GB each) back to back, ``REPS`` times (default 4) in one CUDA graph, each
     copy's router routing the window to ``DISTINCT`` experts (env DISTINCT: one
-    count)."""
+    count); ``PREROUTED`` = 0,1: also (1) or only prerouted launches (as served
+    after ``ml4_attn_out_tp4``'s route: the scratch holds one launch's picks and
+    inputs, every copy streams its own weights for them)."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "6"))
@@ -809,7 +826,8 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
             torch.empty(T, H, device=device, dtype=torch.bfloat16),
             torch.empty(T, H, device=device, dtype=torch.bfloat16),
         )
-        for distinct in counts:
+        modes = [m == "1" for m in os.environ.get("PREROUTED", "0").split(",")]
+        for distinct, prerouted in [(d, m) for d in counts for m in modes]:
             calls = []
             for i, w in enumerate(weights):
                 wi = dict(w, router=_setup.window_router(x, distinct, shape, seed=i))
@@ -822,8 +840,28 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
                         norm_weight,
                         out,
                         group.group_name,
+                        prerouted=prerouted,
                     )
                 )
+            if prerouted:
+                # the picks and inputs of copy 0's routing
+                first = kernel_args(
+                    x,
+                    _setup.moe_kernel_weight_args(
+                        dict(
+                            weights[0],
+                            router=_setup.window_router(x, distinct, shape, seed=0),
+                        ),
+                        shape,
+                    ),
+                    partials[0],
+                    residual,
+                    norm_weight,
+                    out,
+                    group.group_name,
+                )
+                compile_kernel(first)(*first)
+                torch.cuda.synchronize()
             kernel = compile_kernel(calls[0])
 
             def step(calls=calls, kernel=kernel) -> None:
@@ -836,10 +874,14 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
             mb = (distinct * expert_bytes + shared_bytes) / 1e6
             if verbose:
                 say(
-                    f"rank{rank} T={T} D={distinct} us/launch med {median:.2f} "
+                    f"rank{rank} T={T} D={distinct} prerouted={int(prerouted)} "
+                    f"us/launch med {median:.2f} "
                     f"min {minimum:.2f} (~{mb:.0f} MB -> {mb / median:.2f} TB/s)"
                 )
-            results[(T, distinct)] = {"latency_us": median, "min_latency_us": minimum}
+            results[(T, distinct, prerouted)] = {
+                "latency_us": median,
+                "min_latency_us": minimum,
+            }
     return results
 
 
