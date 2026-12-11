@@ -540,29 +540,43 @@ def stacked(ctx: LoweringContext, node: Node) -> StackedValue:
     return StackedValue(dim % out.ndim, tuple(parts), first.meta["val"].to(out.dtype))
 
 
-def merged_stack(node: Node, value: StackedValue) -> FactoredValue:
-    """A view of ``stack(ts, dim=d)`` merging dims ``d - 1`` (a block ``u``)
-    and ``d`` into one of length ``c * u``, row-major: index ``c * k + r`` is
-    ``ts[r]`` at ``k``."""
+def merged_block(view: Node, dim: int, factor: int) -> int | None:
+    """The block ``u`` of dim ``dim - 1`` of a stack of ``factor`` tensors
+    along ``dim`` where ``view``, a view of the stack, merges dims ``dim - 1``
+    and ``dim`` into one of length ``factor * u``, row-major (index
+    ``factor * k + r`` is part ``r`` at ``k``); None for any other view."""
     env = CompileEnvironment.current()
-    source = node.args[0]
+    source = view.args[0]
     assert isinstance(source, Node)
     in_shape = [*source.meta["val"].shape]
-    out_shape = [*node.meta["val"].shape]
-    d = value.dim
-    c = len(value.parts)
+    out_shape = [*view.meta["val"].shape]
     # The dim before the stacked one: a tile's block, or the reduction dim
     # of a whole-dim ':' slice, whose index is a block's like any other.
-    block_id = env.resolve_block_id(in_shape[d - 1]) if d >= 1 else None
-    merged = [*in_shape[: d - 1], c * in_shape[d - 1], *in_shape[d + 1 :]]
+    block_id = env.resolve_block_id(in_shape[dim - 1]) if dim >= 1 else None
+    merged = [*in_shape[: dim - 1], factor * in_shape[dim - 1], *in_shape[dim + 1 :]]
     if not (
         block_id is not None
         and len(out_shape) == len(merged)
         and all(starmap(env.known_equal, zip(out_shape, merged, strict=True)))
     ):
+        return None
+    return block_id
+
+
+def merged_stack(node: Node, value: StackedValue) -> FactoredValue:
+    """A view of ``stack(ts, dim=d)`` merging dims ``d - 1`` (a block ``u``)
+    and ``d`` into one of length ``c * u``, row-major: index ``c * k + r`` is
+    ``ts[r]`` at ``k`` (:func:`merged_block`)."""
+    d = value.dim
+    c = len(value.parts)
+    block_id = merged_block(node, d, c)
+    if block_id is None:
+        source = node.args[0]
+        assert isinstance(source, Node)
         raise _unsupported(
-            f"a view of a stack from {in_shape} to {out_shape}; Metal only merges "
-            "the stacked dim into a block dim right before it"
+            f"a view of a stack from {[*source.meta['val'].shape]} to "
+            f"{[*node.meta['val'].shape]}; Metal only merges the stacked dim into "
+            "a block dim right before it"
         )
     _check_value_users(node, "the view")
     return FactoredValue(d - 1, block_id, c, value.parts, value.part_fake)

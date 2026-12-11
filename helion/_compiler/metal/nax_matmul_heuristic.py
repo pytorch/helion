@@ -33,6 +33,7 @@ from .search_surface import METAL_FRAGMENT_ROW_SPLIT
 from .search_surface import METAL_MATMUL
 from .search_surface import fits_row_split
 from .search_surface import kernel_facts
+from .search_surface import parts_unseeded
 
 if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
@@ -94,6 +95,10 @@ class MetalNaxMatmulHeuristic(AutotunerHeuristic):
         if not facts.fragment_nax or len(blocks) != 1:
             return []
         if len(facts.fragment_blocks) != len(spec.matmul_facts):
+            return []
+        # A K held as parts past 32 rows: MPP's tiles serve it
+        # (search_surface.parts_unseeded).
+        if parts_unseeded(spec):
             return []
         ((m, n, k),) = blocks
         tunable = set(spec.block_sizes.valid_block_ids())

@@ -1814,7 +1814,7 @@ def _parity_shift(node: Node, k_block: int, k_axis: int, graphs: Graphs) -> bool
 def _few_rows(view: View) -> bool:
     """Whether an lhs ``view``'s rows number at most :data:`_WIDENED_ROWS`. A
     fragment group that reads such an activation as its view, beside a
-    computed weight, takes the transposed form
+    computed weight over a K not held as parts, takes the transposed form
     (``fragment_mma.transposed``): the weight is the MMA's A, each lane's
     elements one run of K positions of one row."""
     from .backend import static_extent

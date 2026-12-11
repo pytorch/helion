@@ -517,6 +517,51 @@ def _quantized(
     return (x, wq, s), _mm_t(x, w)
 
 
+#: The int4_gemm example's kernel on Metal: its rhs unpacks two 4-bit codes
+#: to a byte along K, a K held as per-thread parts (``factored_dims``).
+int4_gemm_metal = helion.kernel(import_example("int4_gemm").matmul_bf16_int4.fn, **S)
+
+
+@functools.cache
+def _int4_args(
+    m: int, k: int, n: int
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """int4_gemm's bf16 activation and its codes packed two to a byte along
+    K ([K / 2, N], the even k in the low nibble), with every code in [-8, 7],
+    and their float64 product, once per shape."""
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(m, k, generator=gen).to(torch.bfloat16)
+    w = torch.randint(-8, 8, (k, n), generator=gen, dtype=torch.int32)
+    pairs = w.to(torch.int8).reshape(k // 2, 2, n)
+    b = ((pairs[:, 0] & 0xF) | (pairs[:, 1] << 4)).to(torch.int8)
+    ref = a.double() @ w.double()
+    return (a.to(DEVICE), b.to(DEVICE)), ref
+
+
+def _factored_k(test: unittest.TestCase, nax: bool) -> None:
+    """int4_gemm's K held as per-thread parts on fragments, on the GPU
+    against float64: under a K split (``num_warps=2``), loading a tile ahead
+    (``range_num_stages=2``), with tails along M (5 rows of a 16-row tile),
+    N (48 in tiles of 32) and K (96, K tiles of 64).  The accumulator is not
+    transposed (``fragment_mma.transposed``); on the 16x16 atom, a lane's B
+    rows are the two codes of one byte (``FragmentAtom.side_decls``'
+    ``kperm``)."""
+    for m, k, n, blocks, knobs in (
+        (16, 256, 64, [32, 16, 32], {}),
+        (16, 256, 64, [16, 16, 32], {"num_warps": 2}),
+        (16, 256, 64, [16, 16, 32], {"range_num_stages": [2]}),
+        (5, 128, 48, [16, 16, 32], {"num_warps": 2}),
+        (16, 96, 64, [32, 16, 32], {}),
+    ):
+        with test.subTest(m=m, k=k, n=n, blocks=blocks, **knobs):
+            args, ref = _int4_args(m, k, n)
+            out, msl = _run(int4_gemm_metal, args, fragment_config(blocks, **knobs))
+            torch.testing.assert_close(out.cpu().double(), ref, atol=1e-2, rtol=1e-2)
+            test.assertFalse(fragment_transposed(msl))
+            test.assertEqual("2 * _fm + ((_fi >> 2) & 1)" in msl, nax)
+            test.assertEqual("_nax_op.run(_nax_a, _nax_b, _nax_c);" in msl, nax)
+
+
 @helion.kernel(**S)
 def signed_zero_rows(
     x: torch.Tensor, y: torch.Tensor
@@ -644,6 +689,11 @@ class TestFragmentMma(unittest.TestCase):
         self.assertRegex(msl, r"auto _early_\d+_next = s\[")
         self.assertIn("constant float _helion_table_0[16] = {", msl)
         self.assertNotIn("_helion_table_1", msl)
+
+    def test_factored_k(self) -> None:
+        """int4_gemm's two codes to a byte along K (:func:`_factored_k`) on
+        the 8x8 atom."""
+        _factored_k(self, nax=False)
 
     def test_rows_past_end(self) -> None:
         """Rows past M's end and columns past N's read at their tile's first
@@ -1548,6 +1598,11 @@ class TestFragmentNax(unittest.TestCase):
         out, msl = _run(filled, (x, y), fragment_config([32, 32, 64]))
         self._close(out, xd @ yd + 0.5)
         self._assert_nax(msl)
+
+    def test_factored_k(self) -> None:
+        """int4_gemm's two codes to a byte along K (:func:`_factored_k`) on
+        the 16x16 atom."""
+        _factored_k(self, nax=True)
 
     def test_padded(self) -> None:
         """Op dims their loops' extents cut below a multiple of 16, padded to

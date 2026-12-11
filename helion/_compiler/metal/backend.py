@@ -1631,6 +1631,10 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     if g.levels
                 ),
+                fragment_k_factor=max(
+                    (g.k_factor for g in plan.by_matmul.values() if g.levels),
+                    default=1,
+                ),
                 fragment_column_loops=column_loops(plan),
                 fragment_row_block=rows,
                 fragment_row_extent=row_extent if isinstance(row_extent, int) else None,

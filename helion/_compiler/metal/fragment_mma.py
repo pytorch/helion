@@ -96,6 +96,7 @@ from .bit_windows import code_windows
 from .bit_windows import find_codes
 from .bit_windows import plan_windows
 from .coop_layout import fast_half_inputs
+from .factored_dims import FactoredValue
 from .free_arange import live_graphs
 from .lane_fold import INSIDE_LOAD
 from .lane_fold import load_mask_other
@@ -159,6 +160,7 @@ if TYPE_CHECKING:
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
+    from .mpp_matmul import _Operand
     from .msl_ast_walker import EmitState
     from .msl_ast_walker import _RunStore as RunStore
 
@@ -353,6 +355,7 @@ class FragmentAtom:
         n_steps: int,
         b_trans: bool = False,
         lanes: bool = False,
+        kperm: int = 1,
     ) -> tuple[str, str]:
         """The declarations of an operand element ``_fi`` at step ``_fs``:
         its A fragment's (``role`` 0) row in ``position`` (past
@@ -369,7 +372,17 @@ class FragmentAtom:
         ``8 n_steps g + 8 s + 7``, the element's ``4 ((_fi >> 3) & 1) +
         (_fi & 3)``: a lane's elements of a row over the steps are its run
         of ``8 n_steps`` adjacent K positions, as MLX's ``affine_qmv_nax``
-        gives a thread 32 of a weight row."""
+        gives a thread 32 of a weight row.
+
+        A 16x16 atom's run over a K held as two parts (``kperm`` 2: two
+        4-bit codes to a byte, ``mpp_matmul.MppGroup.k_factor``) takes,
+        within each 16-deep half of a step, the K positions in the order
+        ``pi(c) = 2 (c % 8) + c / 8`` of its natural ones ``c``: a lane's B
+        fragment rows ``fm`` and ``fm + 8`` are then K positions ``2 fm`` and
+        ``2 fm + 1``, the two parts of one index of the K block (one byte
+        per column), and an A fragment's four adjacent columns of a lane run
+        two positions apart.  Both sides take the order, so the products
+        are the same."""
         if lanes:
             assert self.nax and (role == 0 or b_trans), (role, b_trans)
             k_decl = (
@@ -381,10 +394,24 @@ class FragmentAtom:
             return (pos_decl, k_decl) if role == 0 else (k_decl, pos_decl)
         if self.nax:
             if role == 0 or b_trans:
-                k = "16 * ((_fi >> 3) & 1) + 2 * _fn + (_fi & 3)"
+                # Columns ``c = 2 fn + (_fi & 3)`` of a 16-deep half; under
+                # ``kperm`` 2, ``pi(c)``.
+                within = (
+                    "4 * (_fn & 3) + 2 * (_fi & 3) + (_fn >> 2)"
+                    if kperm == 2
+                    else "2 * _fn + (_fi & 3)"
+                )
+                k = f"16 * ((_fi >> 3) & 1) + {within}"
                 pos = f"16 * (_fi >> 4) + 8 * ((_fi >> 2) & 1) + _fm{row_base}"
             else:
-                k = "16 * ((_fi >> 3) & 1) + 8 * ((_fi >> 2) & 1) + _fm"
+                # Rows ``c = 8 ((_fi >> 2) & 1) + fm`` of a 16-deep half;
+                # under ``kperm`` 2, ``pi(c)``.
+                within = (
+                    "2 * _fm + ((_fi >> 2) & 1)"
+                    if kperm == 2
+                    else "8 * ((_fi >> 2) & 1) + _fm"
+                )
+                k = f"16 * ((_fi >> 3) & 1) + {within}"
                 pos = "16 * (_fi >> 4) + 2 * _fn + (_fi & 3)"
         elif role == 0:
             k, pos = "_fn + (_fi & 1)", f"8 * (_fi >> 1) + _fm{row_base}"
@@ -451,6 +478,8 @@ def nax_refusal(cg: GenerateAST, plan: MppPlan) -> str | None:
         block_m, block_n, k = static_tile(
             cg, (group.m_block, group.n_block, group.k_block)
         )
+        # The op's K: a K held as parts is ``k_factor`` positions per index.
+        k *= group.k_factor
         m, n = op_dims(group, block_m, block_n, edge=16)
         rows = n if transposed(group) else m
         if m % 16 or n % 16 or (rows // plan.row_split) % 16:
@@ -545,8 +574,16 @@ def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None
     if not group.lhs.dtype.is_floating_point:
         # MSL's is_simdgroup_matrix_element: half, bfloat and float only.
         refuse(f"{group.lhs.dtype} operands, which simdgroup_matrix can't hold")
-    if group.k_factor != 1:
-        refuse("a matmul over a K held as per-thread parts")
+    if group.k_factor != 1 and whole_k(group):
+        # A ':' K held as parts is a merged stack over a persistent dim,
+        # whose parts the elements would read by a slice's lanes.
+        refuse("a matmul over a ':' K held as per-thread parts")
+    if group.k_factor != 1 and any(
+        o.elements is not None for o in (group.lhs, group.rhs)
+    ):
+        # A chained side reads its source's fragments in natural K order,
+        # which a K held as parts permutes (``FragmentAtom.side_decls``).
+        refuse("a chained operand over a K held as per-thread parts")
     if whole_k(group):
         k = _whole_k_tile(group.k_block)
         if k is not None and (why := k_tile_refusal(k)) is not None:
@@ -739,12 +776,17 @@ def transposed(group: MppGroup) -> bool:
     elements lie in one row.  A rhs built from another group's fragments
     (a chain, :func:`_chain_refusal`) keeps the orientation, as does a rhs
     the SIMD groups share through a threadgroup tile (``MppGroup.share``),
-    whose lanes build each element once for all of them."""
+    whose lanes build each element once for all of them, and a rhs over a K
+    held as per-thread parts (``k_factor``, int4_gemm's two codes to a
+    byte), whose lanes then hold its B fragments' rows in pairs of parts of
+    one index (:attr:`FragmentAtom.side_decls`' ``kperm``) and their four
+    adjacent elements along N: the bytes' unit-stride dim."""
     return (
         group.rhs.staged
         and group.rhs.elements is None
         and not group.lhs.staged
         and not group.share
+        and group.k_factor == 1
     )
 
 
@@ -837,14 +879,21 @@ def _dim_mode(
         return _MASKED if size is None or op > size else _UNMASKED
     if dim.base is not None and not (isinstance(dim.base, int) and dim.base >= 0):
         return _SIGNED
+    k_end = None
+    if dim.block_id == k_block:
+        # The view's K extent is the loop's end (view_args), ``c`` times it
+        # for a widened hl.arange over K, which covers [c * begin, c * end).
+        states = cg.active_device_loops[k_block]
+        k_end = static_int(states[-1].block_id_to_info[k_block].end_expr)
+    if dim.factor != 1 and dim.base is None and k_end is not None:
+        # Every position lies inside where every tile of the loop does.
+        return _UNMASKED if tiles_in_range(cg, k_block, op, k_end) else _MASKED
     if dim.iota is not None or dim.base is not None or dim.factor != 1:
         return _MASKED
     if size == 1:
         return _BROADCAST
-    if dim.block_id == k_block:
-        # The view's K extent is the loop's end (view_args).
-        states = cg.active_device_loops[k_block]
-        size = static_int(states[-1].block_id_to_info[k_block].end_expr)
+    if k_end is not None:
+        size = k_end
     if tiles_in_range(cg, dim.block_id, op, size):
         return _UNMASKED
     if dim.block_id != k_block:
@@ -943,10 +992,11 @@ def codegen_fragment_run(
 ) -> ast.AST:
     """``_helion_mpp_run(acc, gid, lhs..., rhs..., ..., fragment=[lhs, rhs])``
     of a fragment group: each operand as a view's nine run arguments
-    (``view_args``) or the name of its value cast to the operand's dtype,
-    and per operand ``(computed, view dims masked, bindings, wide, past,
-    chain, hoisted, tile, share, whole)``, where the bindings make a lane act
-    as the
+    (``view_args``) or the names of its value cast to the operand's dtype,
+    one per part over a K held as parts (:func:`_computed_parts`), and per
+    operand ``(computed, view dims masked, bindings, wide, past, chain,
+    hoisted, tile, share, whole, parts)``, where the bindings make a lane
+    act as the
     thread holding the element at
     ``(_e_m or _e_n, _e_k)`` of a computed operand, ``wide`` marks a view
     whose indices may pass 2**31 and ``past`` names a computed operand's M
@@ -966,8 +1016,10 @@ def codegen_fragment_run(
     config's
     ``metal_tabulate_max_entries``, ``k_step`` the K loop's offset and
     step when it loads its operands a tile ahead (``range_num_stages=2``),
-    else None, and ``split`` the K loop's offset and the SIMD groups that
-    split it (:func:`_split`), None for one."""
+    else None, ``split`` the K loop's offset and the SIMD groups that
+    split it (:func:`_split`), None for one, and ``kperm`` 2 where a 16x16
+    atom's run over a K held as two parts takes K in permuted order
+    (:meth:`FragmentAtom.side_decls`), else 1."""
     backend = CompileEnvironment.current().backend
     m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     op = dict(
@@ -993,14 +1045,21 @@ def codegen_fragment_run(
         hoisted = None if operand.hoist is None else hoist_name(group, side)
         tile = None
         whole: list[str] = []
+        factor = 1
         if view is None:
-            assert isinstance(value, ast.AST)
-            name = cg.lift(backend.cast_ast(value, operand.dtype), prefix="_mpp_fv")
-            op_parts = [name.id]
+            values_of = _computed_parts(group, operand, side, k_pos, value)
+            op_parts = [
+                cg.lift(backend.cast_ast(v, operand.dtype), prefix="_mpp_fv").id
+                for v in values_of
+            ]
+            factor = len(op_parts)
             masks: list[int] = []
             wide = 0
+            # Element ``_e_k`` of a K held as ``factor`` parts is part
+            # ``_e_k % factor`` at index ``_e_k / factor`` of the K block.
+            k_index = "_e_k" if factor == 1 else f"_e_k / {factor}"
             binds = virtual_thread(
-                cg, ((blocks[1 - k_pos], e), (group.k_block, "_e_k"))
+                cg, ((blocks[1 - k_pos], e), (group.k_block, k_index))
             )
             outer = ""
             whole = whole_masks(
@@ -1056,9 +1115,13 @@ def codegen_fragment_run(
         outers.append(f"[{outer}]")
         sides.append(
             f"({int(operand.staged)}, {masks}, [{', '.join(binds)}], {wide}, "
-            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r}, {whole!r})"
+            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r}, {whole!r}, "
+            f"{factor})"
         )
     k_live = _k_live(cg, group, k) if group.lhs.staged or group.rhs.staged else "None"
+    if group.k_factor != 1 and k_live != "None":
+        # In the op's K positions, ``k_factor`` per index of the K block.
+        k_live = f"{group.k_factor} * ({k_live})"
     anchor_list = ", ".join(f"({p}, {a})" for p, a in anchors)
     facts = [
         fact
@@ -1101,14 +1164,54 @@ def codegen_fragment_run(
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts)}, "
         f"anchors=[{anchor_list}], outer=[{', '.join(outers)}], "
-        f"steps={k // atom.depth}, "
+        f"steps={k * group.k_factor // atom.depth}, "
         f"k_live={k_live}, facts={facts!r}, "
         f"tables={metal_tabulate_max_entries(cg.device_function.config)}, "
         f"k_step={k_step!r}, split={_split(cg, group, k_tiles)!r}, "
         f"natural={int(natural)}, element={element!r}, pipe={int(pipe)}, "
         f"b_trans={int(b_transposed(group, atom))}, "
+        f"kperm={2 if atom.nax and group.k_factor == 2 else 1}, "
         f"fragment=[{', '.join(sides)}])"
     )
+
+
+def _computed_parts(
+    group: MppGroup, operand: _Operand, side: int, k_pos: int, value: object
+) -> list[ast.AST]:
+    """A computed operand's value as the expressions a lane's elements read:
+    the value itself, or, over a K held as ``k_factor`` per-thread parts
+    (``factored_dims``: a ``torch.stack`` merged into K, the computed form
+    ``operand_elements.OperandRecomputable`` admits), its parts, part ``r``
+    the elements at the op's K positions ``k_factor * k + r``
+    (:func:`fragment_run`).  Refuses (``BackendUnsupported``) parts over
+    another dim, which an element computed at its own K position would read
+    in only one of each ``factor`` rows, and a value of a K that long held
+    as no parts, which has no thread layout."""
+    if isinstance(value, FactoredValue):
+        # The op's dims are the value's last two, after a batched op's batch.
+        dim = value.dim - (value.part_fake.ndim - 2)
+        if (value.block_id, value.factor, dim) != (
+            group.k_block,
+            group.k_factor,
+            k_pos,
+        ):
+            raise metal_unsupported(
+                f"a fragment operand held as {value.factor} parts over a dim "
+                "other than its K (only a torch.stack merged into K is held as "
+                "parts over K)"
+            )
+        # Neither forms over a K held as parts: an operand over its K loop's
+        # block is never hoisted (``mpp_matmul._hoist_invariant``), and a
+        # shared rhs needs one part (``can_share``).
+        assert operand.hoist is None and not (side == 1 and group.share)
+        return list(value.parts)
+    if group.k_factor != 1:
+        raise metal_unsupported(
+            f"a fragment operand over a K of {group.k_factor} * a block that is "
+            "not held as per-thread parts (only a merged torch.stack is)"
+        )
+    assert isinstance(value, ast.AST)
+    return [value]
 
 
 def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
@@ -1122,9 +1225,10 @@ def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
     take float fragments, which hold either operand's values exactly, so
     each product and the float accumulation are those of a mixed MMA.  A
     16x16 atom's run takes K in order, so a lane's four adjacent elements
-    of a fragment that run along K are adjacent K positions, and holds the
-    operands' type (:func:`nax_refusal`), the cooperative tensors' input
-    type, which their values take exactly."""
+    of a fragment that run along K are adjacent K positions (two apart over
+    a K held as two parts, whose order ``FragmentAtom.side_decls``'
+    ``kperm`` permutes), and holds the operands' type (:func:`nax_refusal`),
+    the cooperative tensors' input type, which their values take exactly."""
     natural = (
         atom.nax
         or any(o.elements is not None for o in (group.lhs, group.rhs))
@@ -1210,7 +1314,14 @@ def can_stage(group: MppGroup, side: int) -> bool:
     the GPU."""
     operand = (group.lhs, group.rhs)[side]
     view = tile_view(group, side)
-    if view is None or operand.hoist is not None or operand.few_rows:
+    if (
+        view is None
+        or operand.hoist is not None
+        or operand.few_rows
+        or group.k_factor != 1
+    ):
+        # A tile side's loads take K in natural order, which a K held as
+        # parts permutes (``FragmentAtom.side_decls``).
         return False
     dtype = operand.dtype
     if dtype not in _TILE_TYPES or {group.lhs.dtype, group.rhs.dtype} != {dtype}:
@@ -1323,6 +1434,9 @@ def codegen_fragment_hoist(state: CodegenState, group: MppGroup, side: int) -> a
     holding an element.  Its run reads them (:func:`emit_fragment_run`)."""
     cg = state.codegen
     backend = CompileEnvironment.current().backend
+    # An operand over its K loop's block is never hoisted
+    # (``mpp_matmul._hoist_invariant``), and one over a K held as parts is.
+    assert group.k_factor == 1
     m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     atom = plan_atom(cg)
     rows, cols, flipped = fragment_grid(group, *op_dims(group, m, n, cg), k, atom)
@@ -1601,6 +1715,7 @@ def fragment_run(
         element_arg,
         pipe,
         b_trans,
+        kperm,
         sides,
     ) = (
         keyword(call, name)
@@ -1615,13 +1730,14 @@ def fragment_run(
             "element",
             "pipe",
             "b_trans",
+            "kperm",
             "fragment",
         )
     )
     assert grid is not None and steps is not None and facts is not None
     assert tables is not None and k_step is not None and split is not None
     assert natural is not None and element_arg is not None and pipe is not None
-    assert b_trans is not None and isinstance(sides, ast.List)
+    assert b_trans is not None and kperm is not None and isinstance(sides, ast.List)
     element = ast.literal_eval(element_arg)
     flipped = ast.literal_eval(grid)[2]
     outer = run_outer(call)
@@ -1639,8 +1755,8 @@ def fragment_run(
         zip(sides.elts, fragment_run_binds(call), strict=True)
     ):
         assert isinstance(side, ast.Tuple)
-        staged, masks, wide, past, chain, hoisted, share, whole = (
-            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8, 9)
+        staged, masks, wide, past, chain, hoisted, share, whole, factor = (
+            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8, 9, 10)
         )
         chains.append(chain)
         hoists.append(hoisted)
@@ -1680,8 +1796,16 @@ def fragment_run(
         index = ("_e_m", "_e_k") if i == 0 else ("_e_k", "_e_n")
         views.append(ast.Constant(None))
         if staged:
-            value = parse_expr(f"static_cast({element}, {src(call.args[pos])})")
-            pos += 1
+            # Over a K held as ``factor`` parts (:func:`_computed_parts`), the
+            # element at K position ``_e_k`` is part ``_e_k % factor``, which
+            # the fold resolves where a lane's K positions have known
+            # residues.
+            names = call.args[pos : pos + factor]
+            pos += factor
+            picked = src(names[-1])
+            for r in range(factor - 2, -1, -1):
+                picked = f"({src(names[r])} if _e_k % {factor} == {r} else {picked})"
+            value = parse_expr(f"static_cast({element}, {picked})")
             if not (isinstance(k_live, ast.Constant) and k_live.value is None):
                 assert k_live is not None
                 # 0 of the fragments' type: a half or bfloat select of a
@@ -1753,6 +1877,7 @@ def fragment_run(
                 # Whether it works around Metal's compiler (``_Run.guarded``):
                 # bfloat fragments over a computed operand.
                 ast.Constant(computed and element == "bfloat"),
+                kperm,
             ],
             [],
         ),
@@ -1950,7 +2075,9 @@ def _run_setup(
     lane's run of K positions over the steps; any other the order
     :func:`emit_fragment_run` describes."""
     assert isinstance(stmt.iter, ast.Call)
-    _, steps, facts_arg, tables, _, _, natural, _, _, b_trans, _ = stmt.iter.args
+    _, steps, facts_arg, tables, _, _, natural, _, _, b_trans, _, kperm_arg = (
+        stmt.iter.args
+    )
     rows, cols, flipped = _grid(state, root)
     row, col = _element_names(flipped)
     a_loop, b_loop = stmt.body
@@ -1963,6 +2090,7 @@ def _run_setup(
     atom = state_atom(state)
     transposed = bool(ast.literal_eval(b_trans))
     table_cap = ast.literal_eval(tables)
+    kperm = ast.literal_eval(kperm_arg)
 
     def make(lanes: bool) -> list[tuple[ast.For, str, int, tuple[str, str]]]:
         return [
@@ -1970,13 +2098,17 @@ def _run_setup(
                 a_loop,
                 "_frag_a",
                 rows,
-                atom.side_decls(0, row, state.row_base, in_order, n_steps, lanes=lanes),
+                atom.side_decls(
+                    0, row, state.row_base, in_order, n_steps, lanes=lanes, kperm=kperm
+                ),
             ),
             (
                 b_loop,
                 "_frag_b",
                 cols,
-                atom.side_decls(1, col, "", in_order, n_steps, transposed, lanes),
+                atom.side_decls(
+                    1, col, "", in_order, n_steps, transposed, lanes, kperm=kperm
+                ),
             ),
         ]
 
@@ -1988,6 +2120,7 @@ def _run_setup(
         atom.nax
         and in_order
         and transposed
+        and kperm == 1
         and ast.literal_eval(stmt.iter.args[4]) is None
         and _side_share(b_loop) is None
         and _lane_order(sides, lambda: make(True), n_steps, facts, table_cap, state)
